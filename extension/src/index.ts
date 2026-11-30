@@ -808,6 +808,38 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     for (const rec of records) {
       if (registry.handle(rec.child_id)) continue;
       try {
+        const turn = rec.turn && rec.turn > 1 ? rec.turn : 1;
+        const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
+        const runChildKey = `${rec.run_id}:${rec.child_id}`;
+        if (replayedChildWakes.has(genKey) || noticed.has(genKey)) continue;
+        if (turn === 1 && (replayedChildWakes.has(runChildKey) || noticed.has(runChildKey) || noticed.has(rec.child_id))) continue;
+        const dueTerminal = rec.wake_due === true && rec.status !== "running" && rec.status !== "pending";
+        const replayFromRecord = (childStatus: "completed" | "failed" | "interrupted", text: string, error?: string) => {
+          replayedChildWakes.add(genKey);
+          replayedChildWakes.add(runChildKey);
+          const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
+          const endedAt = rec.ended_at ?? clock.now();
+          center?.notify(formatSubagentNotification({
+            runId: rec.run_id,
+            status: runStatus,
+            durationMs: Math.max(0, endedAt - rec.started_at),
+            children: [{
+              childId: rec.child_id,
+              name: rec.name,
+              status: childStatus,
+              text,
+              turn,
+              ...(childStatus !== "completed" ? { error: error ?? rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended") } : {}),
+              ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
+            }],
+          }));
+          writeAgentChildRecord(home, { ...rec, wake_due: true });
+        };
+        if (dueTerminal) {
+          const childStatus = rec.status === "failed" ? "failed" : rec.status === "completed" ? "completed" : "interrupted";
+          replayFromRecord(childStatus, rec.result_tail ?? "", rec.error);
+          continue;
+        }
         const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
         if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
         const activity = typeof found?.activity === "string" ? found.activity : "";
@@ -849,38 +881,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           }
           if (client !== manager || subagentRegistry !== registry) return;
           watchResume(rec.child_id);
-          continue;
-        }
-        const turn = rec.turn && rec.turn > 1 ? rec.turn : 1;
-        const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
-        const runChildKey = `${rec.run_id}:${rec.child_id}`;
-        if (replayedChildWakes.has(genKey) || noticed.has(genKey)) continue;
-        if (turn === 1 && (replayedChildWakes.has(runChildKey) || noticed.has(runChildKey) || noticed.has(rec.child_id))) continue;
-        const dueTerminal = rec.wake_due === true && rec.status !== "running" && rec.status !== "pending";
-        const replayFromRecord = (childStatus: "completed" | "failed" | "interrupted", text: string, error?: string) => {
-          replayedChildWakes.add(genKey);
-          replayedChildWakes.add(runChildKey);
-          const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
-          const endedAt = rec.ended_at ?? clock.now();
-          center?.notify(formatSubagentNotification({
-            runId: rec.run_id,
-            status: runStatus,
-            durationMs: Math.max(0, endedAt - rec.started_at),
-            children: [{
-              childId: rec.child_id,
-              name: rec.name,
-              status: childStatus,
-              text,
-              turn,
-              ...(childStatus !== "completed" ? { error: error ?? rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended") } : {}),
-              ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
-            }],
-          }));
-          writeAgentChildRecord(home, { ...rec, wake_due: true });
-        };
-        if (dueTerminal) {
-          const childStatus = rec.status === "failed" ? "failed" : rec.status === "completed" ? "completed" : "interrupted";
-          replayFromRecord(childStatus, rec.result_tail ?? "", rec.error);
           continue;
         }
         const finishedWhileGone = rec.status === "running" || rec.status === "pending";
@@ -1392,6 +1392,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           status: c.status,
           started_at: c.startedAt,
           ...(c.turn !== undefined && c.turn > 1 ? { turn: c.turn } : {}),
+          ...(c.status === "running" || c.status === "pending" ? { wake_due: false } : {}),
           tokens_input: c.tokenUsage?.input ?? 0,
           tokens_output: c.tokenUsage?.output ?? 0,
           tokens_cache_read: c.tokenUsage?.cacheRead ?? 0,
