@@ -428,7 +428,9 @@ class InProcessChildHandle implements DisposableChildHandle {
     this.armHardCeiling(1);
     if (this.isSettled(1)) return;
     this.armSoftDeadline(1);
-    this.armStall(1);
+    // Do not arm stall until a session event arrives: a child mid-tool or
+    // waiting on need_decision has no start event in this process, and a
+    // default 5-minute stall would abort a long hosted bash.
     const join = this.session.joinLiveRun?.bind(this.session);
     if (!join) return;
     join().then(

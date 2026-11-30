@@ -725,6 +725,14 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     createSubagentTool({
       getRegistry: () => subagentRegistry,
       getNotifyCenter: () => notifyCenter,
+      onTerminalWake: (run) => {
+        const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
+        for (const child of run.children) {
+          const rec = findAgentChildRecord(home, child.childId);
+          if (!rec || (sid && rec.session_id !== sid)) continue;
+          writeAgentChildRecord(home, { ...rec, wake_due: true });
+        }
+      },
       getIndex: () => workIndex,
       budgetMs: () => subagentConfig.budgetMs,
       defaultTimeoutMs: subagentConfig.timeoutMs,
@@ -844,7 +852,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           continue;
         }
         const finishedWhileGone = rec.status === "running" || rec.status === "pending";
-        if (!finishedWhileGone) continue;
+        if (!finishedWhileGone && rec.wake_due !== true) continue;
         if (!found) continue; // settleDeadHostedChildren reports a true loss
         const turn = rec.attempts && rec.attempts > 1 ? rec.attempts : 1;
         const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
@@ -883,6 +891,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
           }],
         }));
+        writeAgentChildRecord(home, { ...rec, wake_due: true });
       } catch {
         // One bad record must not skip shell/monitor recovery.
       }
@@ -1544,10 +1553,20 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       // Hosted supervisor: release this process's socket without aborting
       // children or stopping shells/monitors. The daemon applies disconnect
       // grace; a later process rebinds the same session_id.
+      noticeSessionId = ctx?.sessionManager.getSessionId();
+      noticeSessionFile = ctx?.sessionManager.getSessionFile?.();
+      for (const message of notifyCenter?.drainPendingWakes() ?? []) {
+        appendWakeToOldSessionFile(stampWakeAsOf(
+          { customType: message.customType, content: message.content, details: message.details, display: true },
+          clock.now(),
+        ));
+      }
       fleetWidget?.dispose();
       fleetWidget = null;
       compactRecovery.dispose();
       exitWatchdog.dispose();
+      notifyCenter?.dispose();
+      notifyCenter = null;
       binding.detach();
       ctx = null;
       const current = client;

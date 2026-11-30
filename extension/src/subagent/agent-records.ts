@@ -54,6 +54,8 @@ export interface AgentChildRecord {
   wall_approximate?: boolean;
   /** Absolute path of the live `<child_id>.jsonl` transcript. */
   transcript?: string;
+  /** A subagent-done wake still needs to land in the session file. */
+  wake_due?: boolean;
 }
 
 export type AgentEndReason =
@@ -253,7 +255,7 @@ export function loadAgentChildRecords(
             : rec;
         const terminal =
           shown.status === "completed" || shown.status === "failed" || shown.status === "interrupted";
-        if (!opts.includeTerminal && terminal) continue;
+        if (!opts.includeTerminal && terminal && rec.wake_due !== true) continue;
         out.push(shown);
       } catch {
         // skip bad files

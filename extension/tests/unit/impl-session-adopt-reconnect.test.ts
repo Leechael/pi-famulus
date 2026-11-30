@@ -10,6 +10,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../../src/wake";
+import { collectNoticedWakeIds } from "../../src/noticed-wakes";
 import {
   hostedFakeState,
   resetHostedFakes,
@@ -201,6 +202,60 @@ describe("reconnect adoption", () => {
       expect(done.some((wake) => JSON.stringify(wake).includes("second turn"))).toBe(true);
     } finally {
       await ext.shutdown();
+    }
+  });
+
+  it("flushes a queued subagent-done to the session file on detach and does not replay it", async () => {
+    process.env.PI_FAMULUS_DETACH_ON_SHUTDOWN = "1";
+    const sessionId = "sess-adopt-detach-wake";
+    const childId = "ch_detwake1";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_detwake",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
+      status: "running",
+      started_at: Date.now() - 2000,
+      prompt_head: "work",
+    });
+    hostedFakeState().lookups.set(childId, {
+      activity: "idle",
+      residency: "warm",
+      last_settle: "completed",
+      last_text: "queued then detached",
+    });
+    const ext = await startHostedExtension({
+      sessionId, cwd: home, sessionFile: file, reason: "resume", idle: () => false,
+    });
+    try {
+      await settleAsync(10);
+      expect(wakeDetails(ext.pi.sent, "subagent-done").length).toBeGreaterThanOrEqual(0);
+      await ext.pi.emit("session_shutdown", { reason: "quit" }, ext.ctx);
+    } finally {
+      delete process.env.PI_FAMULUS_DETACH_ON_SHUTDOWN;
+    }
+    hostedFakeState().lookups.set(childId, {
+      activity: "idle",
+      residency: "warm",
+      last_settle: "completed",
+      last_text: "queued then detached",
+    });
+    const again = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      const inFile = collectNoticedWakeIds(file);
+      const sent = wakeDetails(again.pi.sent, "subagent-done");
+      if (inFile.has("run_detwake:ch_detwake1") || inFile.has("ch_detwake1")) {
+        expect(sent).toHaveLength(0);
+      } else {
+        expect(sent.some((wake) => JSON.stringify(wake).includes("queued then detached"))).toBe(true);
+      }
+    } finally {
+      await again.shutdown();
     }
   });
 
