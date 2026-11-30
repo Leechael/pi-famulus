@@ -1442,11 +1442,25 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       }
     });
     startFleetWidget(startCtx);
+    let sessionRecovery: Promise<void> | null = null;
+    const recoverSessionWork = (sid: string, file: string | undefined): Promise<void> => {
+      sessionRecovery ??= (async () => {
+        await adoptHostedChildren(sid, file).catch(() => {});
+        void recoverCrashedSession(sid, file);
+        void syncWithManager();
+        if (!client?.isAvailable()) return;
+        try {
+          const tasks = await client.list(true);
+          if (client !== sessionClient) return;
+          await adoptParentMonitors(tasks, collectNoticedWakeIds(file ?? noticeSessionFile));
+        } catch {
+          /* list/adopt is best-effort */
+        }
+      })();
+      return sessionRecovery;
+    };
     if (client?.isAvailable()) {
-      const sid = startCtx.sessionManager.getSessionId();
-      const file = startCtx.sessionManager.getSessionFile?.();
-      await adoptHostedChildren(sid, file).catch(() => {});
-      await recoverCrashedSession(sid, file);
+      await recoverSessionWork(startCtx.sessionManager.getSessionId(), startFile);
     }
 
     // Connect in the background: a cold manager spawn must not stall the
@@ -1468,18 +1482,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           const file = startCtx.sessionManager.getSessionFile?.();
           const sid = startCtx.sessionManager.getSessionId();
           void promptIfHostedSession(c, () => ctx, { sessionFile: file, sessionId: sid }, "start").catch(() => {});
-          void (async () => {
-            await adoptHostedChildren(sid, file);
-            void recoverCrashedSession(sid, file);
-            try {
-              const tasks = await c.list(true);
-              if (client !== c) return;
-              await adoptParentMonitors(tasks, collectNoticedWakeIds(file ?? noticeSessionFile));
-            } catch {
-              /* list/adopt is best-effort; shells still sync below */
-            }
-            void syncWithManager();
-          })().catch(() => {});
+          void recoverSessionWork(sid, file).catch(() => {});
           return;
         }
         // A /reload may have replaced startCtx by now; report to the live one.
