@@ -225,7 +225,12 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
         # One architecture per OS on PRs; main pushes and releases run all.
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"}]' || '[]') }}
+        # PRs also skip macOS e2e: a queued GitHub-hosted macOS job is cancelled
+        # at ~15m with no runner, and that cancels the whole e2e family so the
+        # required aggregate fails even when ubuntu/windows passed. Keep
+        # macos-latest on main. Do not pin e2e to macos-15: that contends with
+        # native-packages darwin-arm64 for the same runner pool.
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"},{"os":"macos-latest"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
