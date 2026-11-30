@@ -1397,6 +1397,7 @@ fn register_conn(
                 "protocol": info.protocol,
             }),
         );
+        st.hosted.cancel_parent_close(&sid);
         st.sessions.insert(
             sid,
             SessionEntry {
@@ -1446,7 +1447,15 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
             if let Some(sid) = h.session_id.clone() {
                 let owns = st.sessions.get(&sid).and_then(|s| s.conn_id) == Some(conn_id);
                 if owns && why == "closed" {
-                    st.hosted.on_parent_closed(&sid);
+                    let ended_clean = st.sessions.get(&sid).is_some_and(|s| s.ended_clean);
+                    let grace = crate::hosted::parent_disconnect_grace_ms(&st.home);
+                    if ended_clean || grace == 0 {
+                        st.hosted.cancel_parent_close(&sid);
+                        st.hosted.on_parent_closed(&sid);
+                    } else {
+                        let deadline = st.clock.now_ms().saturating_add(grace);
+                        st.hosted.schedule_parent_close(&sid, deadline);
+                    }
                 }
             }
         }
@@ -1458,7 +1467,9 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                     s.last_seen = now_ms();
                     st.pending_agents.retain(|p| p.session_id != *sid);
                     st.cancelled_acquires.retain(|(owner, _, _)| owner != sid);
-                    if why == "closed" {
+                    let ended_clean = s.ended_clean;
+                    let grace = crate::hosted::parent_disconnect_grace_ms(&st.home);
+                    if why == "closed" && (ended_clean || grace == 0) {
                         st.agent_permits.retain(|(owner, _), _| owner != sid);
                         st.undelivered_agent_grants
                             .retain(|(owner, _), _| owner != sid);
@@ -1824,7 +1835,17 @@ fn start_agent_loops(state: &Shared) {
             if state.lock().unwrap().shutdown {
                 break;
             }
-            state.lock().unwrap().hosted.tick();
+            let home = {
+                let mut st = state.lock().unwrap();
+                let now = st.clock.now_ms();
+                for sid in st.hosted.tick(now) {
+                    st.hosted.on_parent_closed(&sid);
+                    st.agent_permits.retain(|(owner, _), _| owner != &sid);
+                    st.undelivered_agent_grants.retain(|(owner, _), _| owner != &sid);
+                }
+                st.home.clone()
+            };
+            crate::lifecycle::rotate_home_logs(&home);
         }
     });
 }

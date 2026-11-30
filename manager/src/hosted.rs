@@ -37,6 +37,8 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
+    /// Parent sessions whose disconnect abort is waiting for reconnect.
+    parent_close: HashMap<String, u64>,
 }
 
 struct Agent {
@@ -111,6 +113,7 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
+                parent_close: HashMap::new(),
             })),
             notices,
         };
@@ -572,8 +575,19 @@ impl Hosted {
         }
     }
 
-    pub fn tick(&self) {
-        let now = now_ms();
+    /// Remember when this parent session's running children should be aborted
+    /// if it has not reconnected. `deadline_ms` is on the daemon clock.
+    pub fn schedule_parent_close(&self, parent_session: &str, deadline_ms: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.parent_close.entry(parent_session.to_string()).or_insert(deadline_ms);
+    }
+
+    /// Same-session Hello: the parent came back before the abort was due.
+    pub fn cancel_parent_close(&self, parent_session: &str) {
+        self.inner.lock().unwrap().parent_close.remove(parent_session);
+    }
+
+    pub fn tick(&self, now: u64) -> Vec<String> {
         let limits = limits_of(&self.inner.lock().unwrap().home);
         let mut park = Vec::new();
         let mut detach = Vec::new();
@@ -610,6 +624,19 @@ impl Hosted {
         for id in detach {
             self.release_driver(&id);
         }
+        let mut due = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.parent_close.retain(|sid, deadline| {
+                if now >= *deadline {
+                    due.push(sid.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        due
     }
 
     fn ensure_warm(&self, child_id: &str) -> impl std::future::Future<Output = Result<(), ProtoError>> + '_ {
@@ -1182,6 +1209,17 @@ fn fresh_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How long a crashed parent may stay gone before running children are aborted.
+/// `hosted.parentDisconnectGraceMs` in config.json; 0 (default) aborts immediately.
+pub fn parent_disconnect_grace_ms(home: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return 0 };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return 0 };
+    v.get("hosted")
+        .and_then(|h| h.get("parentDisconnectGraceMs"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0)
+}
+
 fn limits_of(home: &Path) -> Limits {
     let mut limits = Limits { idle_min: 120_000, grace: 15_000, idle_max: 3_600_000, max_warm: 4 };
     let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return limits };
@@ -1234,5 +1272,32 @@ mod tests {
             .expect("the rpc wrapper must exit after stdin is closed")
             .expect("wait");
         assert!(status.success(), "cat should exit 0 on stdin EOF, got {status}");
+    }
+
+    #[test]
+    fn parent_close_grace_is_cancelled_or_expires() {
+        let dir = std::env::temp_dir().join(format!("pi-famulus-hosted-grace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        hosted.schedule_parent_close("sess-a", 100);
+        hosted.schedule_parent_close("sess-a", 50); // first deadline kept
+        assert!(hosted.tick(99).is_empty());
+        assert_eq!(hosted.tick(100), vec!["sess-a".to_string()]);
+        assert!(hosted.tick(200).is_empty());
+        hosted.schedule_parent_close("sess-b", 300);
+        hosted.cancel_parent_close("sess-b");
+        assert!(hosted.tick(300).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_disconnect_grace_reads_hosted_section() {
+        let dir = std::env::temp_dir().join(format!("pi-famulus-hosted-grace-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 0);
+        std::fs::write(dir.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 15000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
