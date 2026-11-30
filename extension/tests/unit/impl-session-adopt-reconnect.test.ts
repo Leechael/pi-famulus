@@ -180,7 +180,7 @@ describe("reconnect adoption", () => {
       name: "worker",
       agent: "worker",
       status: "running",
-      attempts: 2,
+      turn: 2,
       started_at: Date.now() - 2000,
       prompt_head: "turn two",
     });
@@ -205,7 +205,7 @@ describe("reconnect adoption", () => {
     }
   });
 
-  it("flushes a queued subagent-done to the session file on detach and does not replay it", async () => {
+  it("replays a queued subagent-done after detach instead of burying it in the session file", async () => {
     process.env.PI_FAMULUS_DETACH_ON_SHUTDOWN = "1";
     const sessionId = "sess-adopt-detach-wake";
     const childId = "ch_detwake1";
@@ -233,8 +233,8 @@ describe("reconnect adoption", () => {
     });
     try {
       await settleAsync(10);
-      expect(wakeDetails(ext.pi.sent, "subagent-done").length).toBeGreaterThanOrEqual(0);
       await ext.pi.emit("session_shutdown", { reason: "quit" }, ext.ctx);
+      expect(collectNoticedWakeIds(file).has("ch_detwake1")).toBe(false);
     } finally {
       delete process.env.PI_FAMULUS_DETACH_ON_SHUTDOWN;
     }
@@ -247,15 +247,42 @@ describe("reconnect adoption", () => {
     const again = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
       await settleAsync(10);
-      const inFile = collectNoticedWakeIds(file);
       const sent = wakeDetails(again.pi.sent, "subagent-done");
-      if (inFile.has("run_detwake:ch_detwake1") || inFile.has("ch_detwake1")) {
-        expect(sent).toHaveLength(0);
-      } else {
-        expect(sent.some((wake) => JSON.stringify(wake).includes("queued then detached"))).toBe(true);
-      }
+      expect(sent).toHaveLength(1);
+      expect(JSON.stringify(sent[0])).toContain("queued then detached");
     } finally {
       await again.shutdown();
+    }
+  });
+
+  it("replays a wake_due terminal record from disk when the daemon no longer has the child", async () => {
+    const sessionId = "sess-adopt-due";
+    const childId = "ch_due0001";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_due01",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
+      status: "completed",
+      started_at: Date.now() - 2000,
+      ended_at: Date.now() - 100,
+      prompt_head: "work",
+      result_tail: "saved on disk",
+      wake_due: true,
+    });
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      const done = wakeDetails(ext.pi.sent, "subagent-done");
+      expect(done).toHaveLength(1);
+      expect(JSON.stringify(done[0])).toContain("saved on disk");
+      expect(JSON.stringify(done[0])).toContain("completed");
+    } finally {
+      await ext.shutdown();
     }
   });
 

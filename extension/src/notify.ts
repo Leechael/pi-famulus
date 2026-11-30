@@ -425,7 +425,17 @@ export class NotifyCenter {
    * Held output for those terminal ids comes first, in held order; the terminal wake is last.
    * Taking a held output message counts as delivery for its acknowledgement.
    */
-  /** Pending wakes to persist on detach, without sending through pi. */
+  /** Drop queued wakes without sending or acknowledging delivery. */
+  discardPendingWakes(): void {
+    this.clearTimer();
+    this.clearTerminalTimer();
+    this.pendingExits = [];
+    this.pendingMonitors.clear();
+    this.pendingTerminals = [];
+    this.held = [];
+  }
+
+  /** Pending wakes to persist on file teardown, without sending through pi. */
   drainPendingWakes(): NotifyMessage[] {
     const messages: NotifyMessage[] = [];
     if (this.pendingExits.length > 0) {

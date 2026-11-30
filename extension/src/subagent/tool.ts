@@ -237,6 +237,7 @@ function toNotificationInfo(record: RunRecord, now: number) {
       ...(c.result?.retryAfter !== undefined ? { retryAfter: c.result.retryAfter } : {}),
       ...(c.result?.warning !== undefined ? { warning: c.result.warning } : {}),
       ...(c.prompt !== undefined ? { prompt: c.prompt } : {}),
+      turn: c.turn ?? 1,
     })),
   };
 }

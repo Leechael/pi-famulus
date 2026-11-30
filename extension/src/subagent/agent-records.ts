@@ -25,6 +25,8 @@ export interface AgentChildRecord {
   status: "pending" | "running" | "completed" | "failed" | "interrupted";
   /** Total generations run (1 + resumes + stall retries); omitted when 1. */
   attempts?: number;
+  /** User-turn index (1 = launch, +1 per resume). */
+  turn?: number;
   /** Stall detections in the final user turn. */
   stalls?: number;
   started_at: number;
@@ -110,9 +112,18 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord): v
   const dir = agentRecordsDir(home, record.session_id);
   mkdirSync(dir, { recursive: true });
   const path = agentRecordPath(home, record.session_id, record.child_id);
+  let next = record;
+  if (record.wake_due !== false) {
+    try {
+      const prev = parseRecord(readFileSync(path, "utf8"));
+      if (prev?.wake_due === true) next = { ...record, wake_due: true };
+    } catch {
+      /* no previous record */
+    }
+  }
   const tempPath = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    writeFileSync(tempPath, JSON.stringify(record), { flag: "wx" });
+    writeFileSync(tempPath, JSON.stringify(next), { flag: "wx" });
     renameSync(tempPath, path);
   } finally {
     try {
