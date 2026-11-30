@@ -825,10 +825,15 @@ impl Hosted {
                         agent.last_settle = None;
                     }
                     "agent_settled" => {
-                        let aborted = value.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let aborted = value.get("aborted").and_then(|v| v.as_bool());
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
-                            agent.last_settle = Some(if aborted { "aborted".into() } else { "completed".into() });
+                            // Older pi omits `aborted`; do not treat that as completed.
+                            agent.last_settle = Some(match aborted {
+                                Some(true) => "aborted".into(),
+                                Some(false) => "completed".into(),
+                                None => "unknown".into(),
+                            });
                         } else {
                             agent.last_settle = Some("failed".into());
                         }

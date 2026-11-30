@@ -179,6 +179,7 @@ describe("reconnect adoption", () => {
       name: "worker",
       agent: "worker",
       status: "running",
+      attempts: 2,
       started_at: Date.now() - 2000,
       prompt_head: "turn two",
     });
@@ -198,6 +199,42 @@ describe("reconnect adoption", () => {
       await settleAsync(10);
       const done = wakeDetails(ext.pi.sent, "subagent-done");
       expect(done.some((wake) => JSON.stringify(wake).includes("second turn"))).toBe(true);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("does not replay when this generation's subagent-done is already in the session file", async () => {
+    const sessionId = "sess-adopt-dedup";
+    const childId = "ch_dedup001";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_dedup01",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
+      status: "running",
+      started_at: Date.now() - 2000,
+      prompt_head: "work",
+    });
+    hostedFakeState().lookups.set(childId, {
+      activity: "idle",
+      residency: "warm",
+      last_settle: "completed",
+      last_text: "already delivered",
+    });
+    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "done", true, {
+      kind: "subagent-done",
+      runId: "run_dedup01",
+      children: [{ childId, turn: 1 }],
+    });
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      expect(wakeDetails(ext.pi.sent, "subagent-done")).toHaveLength(0);
     } finally {
       await ext.shutdown();
     }

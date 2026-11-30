@@ -794,6 +794,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const manager = client;
     const center = notifyCenter;
     if (!registry || !manager?.isAvailable() || manager.protocolLevel() < 6) return;
+    const noticed = collectNoticedWakeIds(sessionFile ?? noticeSessionFile);
     // Running/pending on disk only: a completed sync result is not a wake to replay.
     const records = loadAgentChildRecords(home, { sessionId, includeTerminal: false });
     for (const rec of records) {
@@ -843,14 +844,20 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           continue;
         }
         const finishedWhileGone = rec.status === "running" || rec.status === "pending";
-        if (!finishedWhileGone || replayedChildWakes.has(rec.child_id) || replayedChildWakes.has(`${rec.run_id}:${rec.child_id}`)) continue;
+        if (!finishedWhileGone) continue;
         if (!found) continue; // settleDeadHostedChildren reports a true loss
+        const turn = rec.attempts && rec.attempts > 1 ? rec.attempts : 1;
+        const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
+        const runChildKey = `${rec.run_id}:${rec.child_id}`;
+        if (replayedChildWakes.has(genKey) || noticed.has(genKey)) continue;
+        // Generation 1: a wake without `turn` still counts. Later turns must match genKey.
+        if (turn === 1 && (replayedChildWakes.has(runChildKey) || noticed.has(runChildKey) || noticed.has(rec.child_id))) continue;
         const lastSettle = typeof found.last_settle === "string" ? found.last_settle : "";
         let text = typeof found.last_text === "string" ? found.last_text : rec.result_tail ?? "";
         if (!text) {
           try {
-            const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string; last_settle?: string };
-            if (!text && typeof disk.last_text === "string") text = disk.last_text;
+            const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string };
+            if (typeof disk.last_text === "string") text = disk.last_text;
           } catch { /* no daemon persist */ }
         }
         const childStatus =
@@ -858,19 +865,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           : lastSettle === "failed" || activity === "failed" ? "failed"
           : lastSettle === "completed" ? "completed"
           : "interrupted";
-        replayedChildWakes.add(rec.child_id);
-        replayedChildWakes.add(`${rec.run_id}:${rec.child_id}`);
+        replayedChildWakes.add(genKey);
+        replayedChildWakes.add(runChildKey);
         const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
         const endedAt = rec.ended_at ?? clock.now();
-        writeAgentChildRecord(home, {
-          ...rec,
-          status: childStatus,
-          ended_at: endedAt,
-          ...(text ? { result_tail: tailOf(text) } : {}),
-          ...(childStatus === "interrupted" ? { error: rec.error ?? "parent session ended", end_reason: "interrupted" } : {}),
-          ...(childStatus === "failed" ? { error: rec.error ?? "hosted child process failed", end_reason: "failed" } : {}),
-          ...(childStatus === "completed" ? { end_reason: "completed" } : {}),
-        });
         center?.notify(formatSubagentNotification({
           runId: rec.run_id,
           status: runStatus,
@@ -880,6 +878,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             name: rec.name,
             status: childStatus,
             text,
+            turn,
             ...(childStatus !== "completed" ? { error: rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended") } : {}),
             ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
           }],

@@ -44,6 +44,8 @@ export interface SubagentDoneChild {
   statusAsOf?: WakeChildStatus;
   prompt: string;
   result: string;
+  /** User-turn index (1 = launch, +1 per resume). */
+  turn?: number;
   error?: string;
   /** Non-fatal caveat from the child run (e.g. an adapted model spec). */
   warning?: string;

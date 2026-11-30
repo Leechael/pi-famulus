@@ -305,6 +305,8 @@ export interface SubagentChildInfo {
   warning?: string;
   /** Task prompt that was sent to this child. */
   prompt?: string;
+  /** User-turn index (1 = launch, +1 per resume). */
+  turn?: number;
 }
 
 export interface SubagentNotificationInfo {
@@ -359,6 +361,7 @@ export function formatSubagentNotification(info: SubagentNotificationInfo): Form
       status: child.status,
       prompt: capPrompt(child.prompt ?? ""),
       result: capTail(child.text),
+      ...(child.turn !== undefined ? { turn: child.turn } : {}),
       ...(child.error ? { error: child.error } : {}),
       ...(child.endReason ? { endReason: child.endReason } : {}),
       ...(child.retryAfter !== undefined ? { retryAfter: child.retryAfter } : {}),

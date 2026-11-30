@@ -37,10 +37,13 @@ export function collectNoticedWakeIds(file: string | undefined): Set<string> {
       for (const id of wakeIds(details)) ids.add(id);
       if (details.kind === "subagent-done") {
         const runId = (details as { runId?: string }).runId;
-        const children = (details as { children?: { childId?: string }[] }).children ?? [];
+        const children = (details as { children?: { childId?: string; turn?: number }[] }).children ?? [];
         if (typeof runId === "string") {
           for (const child of children) {
-            if (typeof child.childId === "string") ids.add(`${runId}:${child.childId}`);
+            if (typeof child.childId !== "string") continue;
+            ids.add(`${runId}:${child.childId}`);
+            const turn = child.turn;
+            if (typeof turn === "number" && turn >= 1) ids.add(`${runId}:${child.childId}:${turn}`);
           }
         }
       }
