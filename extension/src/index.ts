@@ -500,7 +500,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const noticed = collectNoticedWakeIds(noticeSessionFile);
     monitorRegistry?.reconcile(tasks);
     adoptParentShells(tasks, noticed);
-    void adoptParentMonitors(tasks, noticed);
     for (const task of workIndex.staleLive(tasks)) {
       const event = exitEventFromRecord(task);
       // Route through the gate: if the real task_exited is processed after
@@ -1472,6 +1471,13 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           void (async () => {
             await adoptHostedChildren(sid, file);
             void recoverCrashedSession(sid, file);
+            try {
+              const tasks = await c.list(true);
+              if (client !== c) return;
+              await adoptParentMonitors(tasks, collectNoticedWakeIds(file ?? noticeSessionFile));
+            } catch {
+              /* list/adopt is best-effort; shells still sync below */
+            }
             void syncWithManager();
           })().catch(() => {});
           return;
