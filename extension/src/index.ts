@@ -27,9 +27,9 @@ import { registerReplyCommand } from "./comms/reply-command";
 import { installIdleTurnGuard } from "./idle-turn-guard";
 import { installWaitGuard } from "./wait-guard";
 import { installPollGuard } from "./poll-guard";
-import { describeManagerSearch, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, taskOutputPath } from "./config";
+import { describeManagerSearch, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
 import { ensureNativeManagerInstalled } from "./native-manager.js";
-import { formatDuration, type TaskExitInfo } from "./format";
+import { formatDuration, formatMonitorEvent, formatSubagentNotification, type TaskExitInfo } from "./format";
 import { EXTENSION_VERSION, ManagerClient, type ManagerEvent, type TaskRecord } from "./manager-client";
 import { registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
@@ -65,7 +65,8 @@ import { registerFamulusCommand } from "./tui/famulus-command";
 import { registerFamulusMessageRenderers } from "./tui/message-renderers";
 import { registerTasksCommand } from "./tui/tasks-command";
 import { stderrPathFor } from "./tui/task-output-paths";
-import { FAMULUS_WAKE_CUSTOM_TYPE, formatFamulusWake, shellWakeTitle, stampWakeAsOf, wakeIds } from "./wake";
+import { FAMULUS_WAKE_CUSTOM_TYPE, formatFamulusWake, shellWakeTitle, stampWakeAsOf } from "./wake";
+import { collectNoticedWakeIds } from "./noticed-wakes";
 
 async function promptIfHostedSession(
   c: ManagerClient,
@@ -234,6 +235,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let recoverPreviousProcess = true;
   /** Sessions that already received the crash-recovery notice. */
   const recoveredSessions = new Set<string>();
+  const replayedChildWakes = new Set<string>();
   const exitGate = new ExitNotifyGate<ManagerEvent>({ clock });
   const workIndex = new WorkIndex({ clock });
   const patchExited = (taskId: string, event: ManagerEvent): void => {
@@ -309,7 +311,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
    * exit wake; recent finished ones are delivered the same way.
    * manager-shutdown / manager-crash leftovers stay for the crash notice.
    */
-  const adoptParentShells = (tasks: TaskRecord[]): void => {
+  const adoptParentShells = (tasks: TaskRecord[], noticed: Set<string>): void => {
     const sid = ctx?.sessionManager.getSessionId() ?? "";
     const now = clock.now();
     for (const task of tasks) {
@@ -333,8 +335,30 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       if (task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash") continue;
       if (task.ended_at != null && now - task.ended_at > WORK_RETAIN_MS) continue;
       if (task.status !== "completed" && task.status !== "failed" && task.status !== "killed") continue;
+      if (noticed.has(task.task_id)) continue;
       upsertBackgroundTask(task.task_id, startedAt);
       deliverExit(task.task_id, exitEventFromRecord(task));
+    }
+  };
+  const adoptParentMonitors = async (tasks: TaskRecord[], noticed: Set<string>): Promise<void> => {
+    const sid = ctx?.sessionManager.getSessionId() ?? "";
+    const registry = monitorRegistry;
+    const center = notifyCenter;
+    if (!registry) return;
+    for (const task of tasks) {
+      if (task.kind !== "monitor") continue;
+      if (sid && task.session_id && task.session_id !== sid) continue;
+      if (task.status === "running") {
+        await registry.adoptRunning(task);
+        continue;
+      }
+      if (!recoverPreviousProcess) continue;
+      if (task.end_reason === "session-end" || task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash") continue;
+      if (task.status !== "completed" && task.status !== "failed" && task.status !== "killed") continue;
+      if (noticed.has(task.task_id) || registry.has(task.task_id)) continue;
+      const labeled = (task as { label?: string }).label;
+      const description = (typeof labeled === "string" && labeled.trim()) || task.command || task.task_id;
+      center?.notify(formatMonitorEvent(description, task.task_id, task.end_reason ?? task.status, "exited"));
     }
   };
   /**
@@ -387,34 +411,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
    * daemon already ended as manager-shutdown / manager-crash.
    * A hosted child that is still warm is left for resume.
    */
-  const collectNoticedMonitorIds = (file: string | undefined): Set<string> => {
-    const ids = new Set<string>();
-    if (!file) return ids;
-    try {
-      for (const entry of SessionManager.open(file).getEntries()) {
-        if (entry.type !== "custom_message") continue;
-        const custom = entry as { customType?: string; details?: unknown };
-        if (custom.customType !== FAMULUS_WAKE_CUSTOM_TYPE) continue;
-        const details = custom.details as
-          | { kind?: string; ids?: unknown; monitors?: unknown; tasks?: unknown }
-          | undefined;
-        if (!details || typeof details !== "object") continue;
-        if (details.kind === "monitor-session-end") {
-          for (const id of wakeIds(details)) ids.add(id);
-        } else if (details.kind === "session-recovery") {
-          if (Array.isArray(details.monitors)) {
-            for (const id of details.monitors) if (typeof id === "string") ids.add(id);
-          }
-          if (Array.isArray(details.tasks)) {
-            for (const id of details.tasks) if (typeof id === "string") ids.add(id);
-          }
-        }
-      }
-    } catch {
-      return ids;
-    }
-    return ids;
-  };
+  const collectNoticedMonitorIds = collectNoticedWakeIds;
   const recoverCrashedSession = async (sessionId: string, sessionFile?: string): Promise<void> => {
     if (!recoverPreviousProcess || !sessionId || recoveredSessions.has(sessionId)) return;
     const manager = client;
@@ -499,8 +496,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       tasks = disk;
     }
     if (client !== c || notifyCenter !== center) return;
+    const noticed = collectNoticedWakeIds(noticeSessionFile);
     monitorRegistry?.reconcile(tasks);
-    adoptParentShells(tasks);
+    adoptParentShells(tasks, noticed);
+    void adoptParentMonitors(tasks, noticed);
     for (const task of workIndex.staleLive(tasks)) {
       const event = exitEventFromRecord(task);
       // Route through the gate: if the real task_exited is processed after
@@ -787,6 +786,72 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   // M4: parent-side agent_message tool (child-side variant is injected into
   // each child session via customTools, see below).
   pi.registerTool(createAgentMessageTool(comms, { kind: "parent" }, commsHost, clock));
+
+  const adoptHostedChildren = async (sessionId: string, sessionFile?: string): Promise<void> => {
+    if (!recoverPreviousProcess || !sessionId) return;
+    const registry = subagentRegistry;
+    const manager = client;
+    const center = notifyCenter;
+    if (!registry || !manager?.isAvailable() || manager.protocolLevel() < 6) return;
+    const noticed = collectNoticedWakeIds(sessionFile ?? noticeSessionFile);
+    const records = loadAgentChildRecords(home, { sessionId, includeTerminal: true });
+    for (const rec of records) {
+      if (registry.handle(rec.child_id)) continue;
+      const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
+      if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
+      const activity = typeof found?.activity === "string" ? found.activity : "";
+      const running = Boolean(found && (activity === "running" || activity === "starting"));
+      const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
+        ? rec.work_kind as AgentWorkKind
+        : undefined;
+      const loader = agentLoader;
+      const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
+      if (running) {
+        registry.adoptExisting({
+          runId: rec.run_id,
+          childId: rec.child_id,
+          name: rec.name,
+          agent: rec.agent,
+          workKind,
+          startedAt: rec.started_at,
+          prompt: rec.prompt_head,
+          live: true,
+        });
+        await registry.attachLiveChild({
+          childId: rec.child_id,
+          runId: rec.run_id,
+          name: rec.name,
+          prompt: rec.prompt_head ?? "",
+          agent,
+          timeoutMs: subagentConfig.timeoutMs,
+          depth: 1,
+          ...(workKind ? { workKind } : {}),
+        }).catch(() => {});
+        if (client !== manager || subagentRegistry !== registry) return;
+        watchResume(rec.child_id);
+        continue;
+      }
+      const terminal = rec.status === "completed" || rec.status === "failed" || rec.status === "interrupted";
+      const finishedWhileGone = rec.status === "running" && Boolean(found) && activity === "idle";
+      if (!(terminal || finishedWhileGone) || noticed.has(rec.child_id) || replayedChildWakes.has(rec.child_id)) continue;
+      replayedChildWakes.add(rec.child_id);
+      const childStatus = rec.status === "running" ? "completed" : rec.status;
+      const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
+      center?.notify(formatSubagentNotification({
+        runId: rec.run_id,
+        status: runStatus,
+        durationMs: Math.max(0, (rec.ended_at ?? clock.now()) - rec.started_at),
+        children: [{
+          childId: rec.child_id,
+          name: rec.name,
+          status: childStatus,
+          text: rec.result_tail ?? "",
+          ...(rec.error ? { error: rec.error } : {}),
+          ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
+        }],
+      }));
+    }
+  };
 
   /** Session whose runtime a /reload parked; the reloaded instance's session_start resumes it. */
   let parkedSessionId: string | null = null;
@@ -1324,7 +1389,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     });
     startFleetWidget(startCtx);
     if (client?.isAvailable()) {
-      await recoverCrashedSession(startCtx.sessionManager.getSessionId(), startCtx.sessionManager.getSessionFile?.());
+      const sid = startCtx.sessionManager.getSessionId();
+      const file = startCtx.sessionManager.getSessionFile?.();
+      await adoptHostedChildren(sid, file);
+      await recoverCrashedSession(sid, file);
     }
 
     // Connect in the background: a cold manager spawn must not stall the
@@ -1346,8 +1414,11 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           const file = startCtx.sessionManager.getSessionFile?.();
           const sid = startCtx.sessionManager.getSessionId();
           void promptIfHostedSession(c, () => ctx, { sessionFile: file, sessionId: sid }, "start").catch(() => {});
-          void syncWithManager();
-          void recoverCrashedSession(sid, file);
+          void (async () => {
+            await adoptHostedChildren(sid, file);
+            void recoverCrashedSession(sid, file);
+            void syncWithManager();
+          })();
           return;
         }
         // A /reload may have replaced startCtx by now; report to the live one.
@@ -1381,6 +1452,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     monitorRegistry?.disposeAll();
     notifyCenter?.dispose();
     recoveredSessions.clear();
+    replayedChildWakes.clear();
     cleanupSessionSpillFiles();
     const current = client;
     client = null;
@@ -1430,6 +1502,21 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         runtime,
         dispose: () => teardown({ reason: "handoff-ended", dest: "file" }),
       });
+      return;
+    }
+    if (shouldDetachOnShutdown(loadConfig(home))) {
+      // Hosted supervisor: release this process's socket without aborting
+      // children or stopping shells/monitors. The daemon applies disconnect
+      // grace; a later process rebinds the same session_id.
+      fleetWidget?.dispose();
+      fleetWidget = null;
+      compactRecovery.dispose();
+      exitWatchdog.dispose();
+      binding.detach();
+      ctx = null;
+      const current = client;
+      client = null;
+      if (current) await current.close().catch(() => {});
       return;
     }
     if (String((ctx as { mode?: string } | null)?.mode) === "print") {

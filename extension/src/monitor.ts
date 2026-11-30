@@ -303,6 +303,66 @@ export class MonitorRegistry {
     return { taskId: task_id, timeoutMs };
   }
 
+  /** Re-watch a monitor this process did not start (parent reconnect). */
+  async adoptRunning(task: TaskRecord): Promise<void> {
+    if (task.status !== "running" || this.entries.has(task.task_id)) return;
+    const client = this.deps.getClient();
+    if (!client || !client.isAvailable()) return;
+    const labeled = (task as { label?: string }).label;
+    const description = (typeof labeled === "string" && labeled.trim()) || task.command || task.task_id;
+    const now = this.clock.now();
+    const entry: MonitorEntry = {
+      taskId: task.task_id,
+      description,
+      startedAt: task.started_at ?? now,
+      batcher: null as unknown as LineBatcher,
+      output: null as unknown as MonitorOutputBuffer,
+      legacyOutput: {},
+      recordCursor: -1,
+      limiter: new RateLimiter({ clock: this.clock }),
+      overload: null as unknown as OverloadController,
+      legacyLines: new LegacyLineAssembler(),
+      droppedLinesPending: 0,
+      timeoutTimer: null,
+      timeoutDeadlineAt: null,
+      stopped: false,
+      cursor: 0,
+      recovering: false,
+      queuedOutput: [],
+      wakeOn: null,
+      stallAfterMs: null,
+      stallTimer: null,
+      lastActivityAt: now,
+      stallNotified: false,
+    };
+    entry.overload = new OverloadController({
+      clock: this.clock,
+      ...this.deps.overload,
+      onSummary: (text, output) => this.emitOverloadNotice(entry, text, output),
+      onEnter: (reason) => this.emitOverloadNotice(entry, this.enterNotice(reason)),
+      onExit: () => this.emitOverloadNotice(entry, "[Monitor overload: leaving summary mode. Individual lines resume.]"),
+    });
+    entry.batcher = new LineBatcher({
+      onFlush: (text, info) => {
+        const output = mergeOutputInfo(entry.legacyOutput, info);
+        entry.legacyOutput = {};
+        this.onBatch(entry, text, output);
+      },
+      clock: this.clock,
+    });
+    entry.output = new MonitorOutputBuffer({
+      clock: this.clock,
+      windowMs: DEFAULT_DEDUP_WINDOW_MS,
+      mode: "exact",
+      onFlush: ({ text, output }) => this.onBatch(entry, text, output, entry.output.onDelivered),
+      onSuppressed: () => this.deps.logEvent?.("monitor.dedupe", { id: entry.taskId }),
+    });
+    this.deps.trackTask(task.task_id, { kind: "monitor", command: task.command ?? "", cwd: task.cwd });
+    this.entries.set(task.task_id, entry);
+    this.emitChange();
+    await client.watch(task.task_id).catch(() => {});
+  }
+
   /** Handle a watched output event from the manager. */
   handleOutput(taskId: string, chunk: string, nextCursor?: number, records?: MonitorOutputRecord[]): void {
     const entry = this.entries.get(taskId);

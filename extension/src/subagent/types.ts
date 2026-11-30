@@ -175,6 +175,8 @@ export interface ChildSessionAdapter {
   /** Current queued steering drain mode, when supported by the runtime. */
   getSteeringMode?(): "all" | "one-at-a-time";
   subscribe(listener: (event: ChildSessionEvent) => void): () => void;
+  /** Wait until a hosted run already in flight settles. No-op if idle. */
+  joinLiveRun?(): Promise<void>;
   /** Await extension cleanup before releasing the underlying session. */
   dispose(): void | Promise<void>;
 }
@@ -185,6 +187,8 @@ export interface ChildRunner {
   start(req: ChildRunRequest, onHandle?: (handle: ChildHandle) => void): Promise<ChildHandle>;
   /** Reattach a child the daemon still hosts, without sending its first prompt. */
   attach?(req: ChildRunRequest, onHandle?: (handle: ChildHandle) => void): Promise<ChildHandle>;
+  /** Reattach a child whose turn is still running and wait for it to settle. */
+  attachLive?(req: ChildRunRequest, onHandle?: (handle: ChildHandle) => void): Promise<ChildHandle>;
 }
 
 /**

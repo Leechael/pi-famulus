@@ -152,6 +152,13 @@ export class InProcessRunner implements ChildRunner {
     await handle.attachIdle();
     return handle;
   }
+
+  async attachLive(req: ChildRunRequest, onHandle?: (handle: ChildHandle) => void): Promise<DisposableChildHandle> {
+    const handle = new InProcessChildHandle(req, this.opts);
+    onHandle?.(handle);
+    await handle.attachLive();
+    return handle;
+  }
 }
 
 class InProcessChildHandle implements DisposableChildHandle {
@@ -377,6 +384,46 @@ class InProcessChildHandle implements DisposableChildHandle {
       error: "parent session ended",
       durationMs: 0,
     });
+  }
+
+  /** Bind a hosted child whose turn is still running and wait for it to settle. */
+  async attachLive(): Promise<void> {
+    this.sessionCreation = this.createSession(this.req);
+    const created = await this.sessionCreation;
+    this.sessionCreation = null;
+    if (this.disposed) return;
+    this.session = created;
+    this.resolvedModel_ = created.resolvedModel;
+    this.unsubscribe = this.session.subscribe((event) => this.handleSessionEvent(event));
+    this.generation = 1;
+    this.status_ = "running";
+    this.startedAt = this.clock.now();
+    this.lastEvent = this.startedAt;
+    this.admittedAt = this.startedAt;
+    this.turnBudgetStart = this.startedAt;
+    this.softDeadlineAt = this.turnBudgetMs > 0 ? this.turnBudgetStart + this.turnBudgetMs : null;
+    this.nextReminderAt = this.softDeadlineAt;
+    this.timerScope = new TimerScope(this.clock);
+    this.armHardCeiling(1);
+    if (this.isSettled(1)) return;
+    this.armSoftDeadline(1);
+    this.armStall(1);
+    const join = this.session.joinLiveRun?.bind(this.session);
+    if (!join) return;
+    join().then(
+      () => {
+        void this.finishGeneration(1);
+      },
+      (err) => {
+        if (!this.isCurrent(1)) return;
+        this.settle(1, {
+          status: "failed",
+          text: this.partialText(),
+          error: errorMessage(err),
+          durationMs: this.now() - this.startedAt,
+        });
+      },
+    );
   }
 
   async steer(message: string): Promise<void> {

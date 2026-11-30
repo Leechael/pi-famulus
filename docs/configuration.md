@@ -19,6 +19,7 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
 | Key | Default | Meaning |
 |---|---|---|
 | `foregroundBudgetMs` | 20000 (20s) | How long `bash` waits in the foreground before moving the command to the background. |
+| `session.detachOnShutdown` | `false` | Close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`. |
 | `managerPath` | null | Daemon executable to use; first in the [lookup order](#manager-binary-discovery). |
 | `budgetMs` | 45000 (45s) | How long a `subagent` call waits before returning a `run_id` and continuing in the background. |
 | `concurrency` | 4 | Default number of a call's subagents that run at once (the call's `concurrency` overrides it, 1–8). |
@@ -53,6 +54,9 @@ The daemon reads these keys from the same file:
 |---|---|---|
 | `goneSessionRetention` | `"24h"` | How long a disconnected session's files stay on disk. See [CLI: retention](cli.md#retention-of-gone-sessions). |
 | `finishedTaskRetention` | `"24h"` | How long a finished task's record and output stay on disk, even in a connected session. |
+| `hosted.parentDisconnectGraceMs` | `0` | How long a crashed parent may stay gone before running hosted children are aborted (ms). `0` aborts immediately. A same-session Hello cancels the abort. |
+| `logMaxBytes` | `16777216` (16 MiB) | Rotate `manager.log` and daemon `events.jsonl` when a file reaches this many bytes. `0` disables rotation. |
+| `logMaxFiles` | `4` | How many log files to keep, including the current one (`manager.log`, `manager.log.1`, …). |
 | `maxAgents`, `max<Kind>` | 8 (except `maxTestSuite` and `maxTest`: 2) | Machine-wide subagent limits. Change them with `pi-famulus config set`; see [global capacity](global-capacity.md). |
 
 The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to 24h and is reported by `pi-famulus doctor`.
@@ -87,6 +91,7 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `PI_FAMULUS_PAGER` | Pager for CLI listings; see [CLI: global options](cli.md#global-options). |
 | `PI_FAMULUS_SHELL` | Windows only: the shell the daemon uses for `bash` commands. |
 | `PI_FAMULUS_NO_NATIVE_FETCH` | Set to `1` to skip installing a missing platform package into the user cache. The session stays degraded until a binary is found by the lookup below. |
+| `PI_FAMULUS_DETACH_ON_SHUTDOWN` | Set to `1` to close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `session.detachOnShutdown` in config.json. |
 
 ## Manager binary discovery
 

@@ -169,7 +169,11 @@ export class FakeHostedManager {
     return { chunk: "", next_cursor: 0, status: "running", exit_code: null, total_size: 0 };
   }
 
-  async watch(): Promise<void> {}
+  readonly watches: string[] = [];
+
+  async watch(taskId?: string): Promise<void> {
+    if (taskId) this.watches.push(taskId);
+  }
 
   async stop(taskId: string, reason?: string): Promise<void> {
     this.stops.push({ taskId, reason });
@@ -207,7 +211,10 @@ export class FakeHostedManager {
   async agentSpawn(input: SpawnCall): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     this.spawns.push(input);
-    return { child_id: input.childId, residency: "warm", activity: "idle", session_id: input.childId };
+    const found = hostedFakeState().lookups.get(input.childId);
+    const activity = typeof found?.activity === "string" ? found.activity : "idle";
+    const residency = typeof found?.residency === "string" ? found.residency : "warm";
+    return { child_id: input.childId, residency, activity, session_id: input.childId };
   }
 
   async agentInput(childId: string, op: string, text: string, source = "parent"): Promise<Record<string, unknown>> {

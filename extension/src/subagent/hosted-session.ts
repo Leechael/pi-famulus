@@ -115,6 +115,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       effectiveThinkingLevel: typeof thinking === "string" ? thinking : undefined,
       sessionFile: typeof spawned.session_file === "string" ? spawned.session_file : undefined,
       sessionId: typeof spawned.session_id === "string" ? spawned.session_id : req.childId,
+      activity: typeof spawned.activity === "string" ? spawned.activity : undefined,
     });
     return session;
   };
@@ -139,18 +140,20 @@ class HostedRpcSession implements ChildSessionAdapter {
   constructor(
     private readonly client: ManagerClient,
     private readonly childId: string,
-    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string },
+    init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string },
   ) {
     this.warning = init.warning;
     this.resolvedModel = init.resolvedModel;
     this.effectiveThinkingLevel = init.effectiveThinkingLevel;
+    const activity = init.activity ?? "starting";
     this.hostingView = {
       residency: "warm",
-      activity: "starting",
+      activity,
       driver: "parent",
       sessionFile: init.sessionFile,
       sessionId: init.sessionId,
     };
+    if (activity === "running") this.streaming = true;
     this.unsubscribe = this.client.onEvent((event) => this.onManagerEvent(event as ManagerEvent & Record<string, unknown>));
   }
 
@@ -211,6 +214,18 @@ class HostedRpcSession implements ChildSessionAdapter {
   async waitForIdle(): Promise<void> {
     const turn = this.activeTurn;
     if (!turn || !this.streaming) return;
+    await turn.done;
+  }
+
+  async joinLiveRun(): Promise<void> {
+    const live =
+      this.streaming || this.hostingView.activity === "running" || this.hostingView.activity === "starting";
+    if (!live) return;
+    this.streaming = true;
+    const turn = this.beginTurn(true);
+    turn.accepted = true;
+    turn.disposition = "queued";
+    this.maybeFinishTurn(turn);
     await turn.done;
   }
 
