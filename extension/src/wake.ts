@@ -253,6 +253,21 @@ export function wakeIds(details: { kind?: string }): string[] {
     if (ids && ids.length > 0) return ids;
     return ((d as { monitors?: { id: string }[] }).monitors ?? []).map((monitor) => monitor.id);
   }
+  if (d.kind === "session-recovery") {
+    const rec = details as { monitors?: unknown; tasks?: unknown; children?: unknown };
+    const ids: string[] = [];
+    for (const list of [rec.monitors, rec.tasks, rec.children]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string") ids.push(item);
+        else if (item && typeof item === "object") {
+          const id = (item as { id?: string; childId?: string }).id ?? (item as { childId?: string }).childId;
+          if (typeof id === "string") ids.push(id);
+        }
+      }
+    }
+    return ids;
+  }
   return [d.id ?? d.taskId ?? d.childId ?? d.from].filter((id): id is string => Boolean(id));
 }
 

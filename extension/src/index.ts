@@ -29,7 +29,7 @@ import { installWaitGuard } from "./wait-guard";
 import { installPollGuard } from "./poll-guard";
 import { describeManagerSearch, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
 import { ensureNativeManagerInstalled } from "./native-manager.js";
-import { formatDuration, formatMonitorTerminal, formatSubagentNotification, type TaskExitInfo } from "./format";
+import { formatDuration, formatExitFacts, formatMonitorTerminal, formatSubagentNotification, type TaskExitInfo } from "./format";
 import { EXTENSION_VERSION, ManagerClient, type ManagerEvent, type TaskRecord } from "./manager-client";
 import { registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
@@ -223,7 +223,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let fleetWidget: FleetWidget | null = null;
   let agentLoader: AgentLoader | null = null;
   /** task_id -> metadata, for notifications and the original manager task start time. */
-  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number }>();
+  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string }>();
   /**
    * task_ids whose task_exited should wake the parent via <pi-famulus-wake kind="task">.
    * Parent bash only adds ids when it actually backgrounded the command.
@@ -440,6 +440,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           command: task.command ?? "",
           cwd: task.cwd,
           startedAt,
+          title: monitorDescription(task),
         });
         if (!workIndex.get(task.task_id)) {
           workIndex.upsert({
@@ -504,6 +505,22 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         children: interrupted.map((rec) => rec.child_id),
         tasks: shells.map((task) => task.task_id),
         monitors: promptMonitors.map((task) => task.task_id),
+        monitorFacts: promptMonitors.map((task) => {
+          const cursor = cursors.get(task.task_id) ?? 0;
+          const unread = typeof task.output_size === "number" && task.output_size > cursor
+            ? task.output_size - cursor
+            : 0;
+          return {
+            id: task.task_id,
+            description: monitorDescription(task),
+            status: task.status,
+            ...(task.end_reason ? { endReason: task.end_reason } : {}),
+            ...(task.exit_code != null ? { exitCode: task.exit_code } : {}),
+            outputPath: task.output_path || taskOutputPath(home, sessionId, task.task_id),
+            deliveredCursor: cursor,
+            unreadBytes: unread,
+          };
+        }),
       },
     });
   };
@@ -1209,16 +1226,30 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         if (orphanedRunningMonitors.has(event.task_id)) {
           orphanedRunningMonitors.delete(event.task_id);
           patchExited(event.task_id, event);
-          const description = taskMeta.get(event.task_id)?.command || event.command || event.task_id;
+          const meta = taskMeta.get(event.task_id);
+          const description = meta?.title || meta?.command || event.command || event.task_id;
           const status = event.end_reason === "timeout"
             ? "timeout"
             : event.end_reason === "stopped" || event.end_reason === "tui" || event.end_reason === "cli" || event.end_reason === "tool"
               ? "stopped"
               : "exited";
+          const facts = {
+            ...(event.end_reason ? { endReason: event.end_reason } : {}),
+            ...(event.signal ? { signal: event.signal } : {}),
+            exitCode: event.exit_code ?? null,
+          };
+          const duration = typeof event.duration_ms === "number"
+            ? `${(event.duration_ms / 1000).toFixed(1)}s`
+            : meta?.startedAt !== undefined
+              ? formatDuration(clock.now() - meta.startedAt)
+              : "unknown duration";
+          const detail = `${formatExitFacts(facts)} After ${duration}. No further events will be delivered.`;
           notifyCenter?.notify(formatMonitorTerminal([{
             id: event.task_id,
             description,
             status,
+            event: detail,
+            exitFacts: facts,
           }]));
           return;
         }

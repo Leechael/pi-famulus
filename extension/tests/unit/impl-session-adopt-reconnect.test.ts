@@ -400,7 +400,9 @@ describe("reconnect adoption", () => {
         end_reason: "exited",
       });
       await settleAsync(20);
-      expect(wakeDetails(ext.pi.sent, "monitor-terminal")).toHaveLength(1);
+      const terminals = wakeDetails(ext.pi.sent, "monitor-terminal");
+      expect(terminals).toHaveLength(1);
+      expect(JSON.stringify(terminals[0])).toContain("exit code 0");
     } finally {
       await ext.shutdown();
     }
