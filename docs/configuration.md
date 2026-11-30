@@ -19,7 +19,7 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
 | Key | Default | Meaning |
 |---|---|---|
 | `foregroundBudgetMs` | 20000 (20s) | How long `bash` waits in the foreground before moving the command to the background. |
-| `session.detachOnShutdown` | `false` | Close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`. The daemon also reads this key: if it is true and `hosted.parentDisconnectGraceMs` is unset, abort is delayed 15s so a same-session reconnect can reattach. In this mode the supervisor must end a session's work (shells, monitors, hosted children); `pi-famulus kill-session` stops tasks only. Pending wakes are flushed to the session file on detach. Chain steps not yet started and queued children do not survive the parent process. |
+| `session.detachOnShutdown` | `false` | Close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`. The daemon also reads this key: if it is true and `hosted.parentDisconnectGraceMs` is unset, abort is delayed 15s so a same-session reconnect can reattach. In this mode the supervisor must end a session's work (shells, monitors, hosted children); `pi-famulus kill-session` stops tasks only. Pending wakes are discarded on detach so reconnect can notify and start a turn. Chain steps not yet started and queued children do not survive the parent process. |
 | `managerPath` | null | Daemon executable to use; first in the [lookup order](#manager-binary-discovery). |
 | `budgetMs` | 45000 (45s) | How long a `subagent` call waits before returning a `run_id` and continuing in the background. |
 | `concurrency` | 4 | Default number of a call's subagents that run at once (the call's `concurrency` overrides it, 1–8). |
@@ -61,7 +61,7 @@ The daemon reads these keys from the same file:
 
 The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to 24h and is reported by `pi-famulus doctor`.
 
-**Monitor reattach after a parent restart:** a new pi process rewatches still-running monitors from the last `<pi-famulus-wake kind="monitor">` cursor recorded in the session file, so lines after that wake are replayed. `wake_on`, `timeout_ms` / `persistent`, and `stall_after_ms` are not persisted on the task record; after a parent restart those filters and timers are not restored (every subsequent line may wake, and the extension-side timeout no longer fires). Stop and start the monitor again to restore them.
+**Monitors after a parent restart:** a new pi process does not re-watch previous-process monitors and does not restore `wake_on`, `timeout_ms` / `persistent`, or `stall_after_ms`. It sends one `<pi-famulus-wake kind="session-recovery">` listing each of this session's monitors (still running, or ended while the parent was gone) with status, unread output if any, and the log path. The model decides whether to `task_output`, `task_stop`, or start a new monitor. A second restart does not repeat ids already in that wake. Unwatched running monitors are not timed out by this process; when one later exits, a `monitor-terminal` wake is still sent. Same-process `/reload` keeps watching as before.
 
 ## Messaging bridge keys
 

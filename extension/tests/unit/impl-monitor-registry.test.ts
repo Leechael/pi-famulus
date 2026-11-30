@@ -410,63 +410,6 @@ describe("MonitorRegistry reconnect output recovery", () => {
   });
 });
 
-describe("MonitorRegistry adoptRunning record cursor", () => {
-  it("does not re-deliver lines at or before the session-file cursor, and keeps later lines", async () => {
-    const clock = new ManualClock();
-    const delivered: string[] = [];
-    const manager = {
-      ensureAvailable: async () => true,
-      isAvailable: () => true,
-      watch: async () => {},
-      stop: async () => {},
-    } as unknown as ManagerClient;
-    const center = {
-      notifyMonitorEvent: (_description: string, _taskId: string, text: string) => delivered.push(text),
-      notify: () => {},
-    } as unknown as NotifyCenter;
-    const registry = new MonitorRegistry({
-      getClient: () => manager,
-      sessionEnv: () => ({}),
-      getNotifyCenter: () => center,
-      trackTask: () => {},
-      clock,
-    });
-    await registry.adoptRunning({
-      task_id: "mon_dbf6e849",
-      session_id: "sess",
-      kind: "monitor",
-      command: "ticker",
-      cwd: "/tmp",
-      pid: 9,
-      status: "running",
-      exit_code: null,
-      signal: null,
-      started_at: 1,
-      ended_at: null,
-      output_path: "",
-      output_size: 21,
-    }, 14);
-    const rec = (preview: string, start: number, end: number): MonitorOutputRecord => ({
-      version: 1,
-      kind: "line",
-      observed_at: 1,
-      cursor_start: start,
-      cursor_end: end,
-      preview,
-      truncated: false,
-      fingerprint: `blake3:v1:${preview}`,
-    });
-    registry.handleOutput("mon_dbf6e849", "tick-1\ntick-2\ntick-3\n", 21, [
-      rec("tick-1", 0, 7),
-      rec("tick-2", 7, 14),
-      rec("tick-3", 14, 21),
-    ]);
-    clock.advanceBy(200);
-    expect(delivered.join("\n").split("\n").filter(Boolean)).toEqual(["tick-3"]);
-    registry.disposeAll();
-  });
-});
-
 describe("MonitorRegistry early exit (manual testing, 2026-09-24)", () => {
   function setup(opts: { list?: () => unknown[] } = {}) {
     const clock = new ManualClock();

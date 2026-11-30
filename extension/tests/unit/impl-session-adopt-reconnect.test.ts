@@ -349,14 +349,9 @@ describe("reconnect adoption", () => {
     }
   });
 
-  it("does not re-deliver adopted monitor lines already in the session file", async () => {
-    const sessionId = "sess-adopt-mon-cursor";
+  it("prompts once about a previous-process monitor and does not rewatch it", async () => {
+    const sessionId = "sess-adopt-mon-prompt";
     const file = persistSession(sessionId);
-    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "m1", true, {
-      kind: "monitor",
-      id: "mon_live01",
-      output: { cursorStart: 0, cursorEnd: 14 },
-    });
     hostedFakeState().tasks = [
       {
         task_id: "mon_live01",
@@ -365,38 +360,53 @@ describe("reconnect adoption", () => {
         command: "ticker",
         status: "running",
         started_at: Date.now() - 500,
+        output_size: 21,
+        output_path: "/tmp/mon_live01.output",
       },
     ];
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
-      await until(() => ext.manager.watches.includes("mon_live01"), "adopted monitor watch");
-      const rec = (preview: string, start: number, end: number) => ({
-        version: 1,
-        kind: "line",
-        observed_at: 1,
-        cursor_start: start,
-        cursor_end: end,
-        preview,
-        truncated: false,
-      });
+      await until(
+        () => wakeDetails(ext.pi.sent, "session-recovery").some((wake) => JSON.stringify(wake).includes("mon_live01")),
+        "monitor recovery prompt",
+      );
+      expect(ext.manager.watches).not.toContain("mon_live01");
+      const text = String(wakeDetails(ext.pi.sent, "session-recovery")[0].content ?? ext.pi.sent.find((e) => (e.message.details as { kind?: string })?.kind === "session-recovery")?.message.content ?? "");
+      expect(text).toContain("not being watched");
+      expect(text).toContain("task_output");
       ext.manager.emit({
         event: "output",
         task_id: "mon_live01",
-        chunk: "tick-1\ntick-2\ntick-3\n",
+        chunk: "tick-3\n",
         next_cursor: 21,
-        monitor_records: [rec("tick-1", 0, 7), rec("tick-2", 7, 14), rec("tick-3", 14, 21)],
+        monitor_records: [{
+          version: 1,
+          kind: "line",
+          observed_at: 1,
+          cursor_start: 14,
+          cursor_end: 21,
+          preview: "tick-3",
+          truncated: false,
+        }],
       });
       await new Promise((resolve) => setTimeout(resolve, 250));
-      const lines = wakeDetails(ext.pi.sent, "monitor")
-        .flatMap((wake) => String(wake.event ?? "").split("\n"))
-        .filter(Boolean);
-      expect(lines).toEqual(["tick-3"]);
+      expect(wakeDetails(ext.pi.sent, "monitor")).toHaveLength(0);
+      ext.manager.emit({
+        event: "task_exited",
+        task_id: "mon_live01",
+        kind: "monitor",
+        command: "ticker",
+        exit_code: 0,
+        end_reason: "exited",
+      });
+      await settleAsync(20);
+      expect(wakeDetails(ext.pi.sent, "monitor-terminal")).toHaveLength(1);
     } finally {
       await ext.shutdown();
     }
   });
 
-  it("rewatches a running monitor and delivers a finished shell once", async () => {
+  it("delivers a finished shell once and does not rewatch a running monitor", async () => {
     const sessionId = "sess-adopt-tasks";
     const file = persistSession(sessionId);
     hostedFakeState().tasks = [
@@ -421,11 +431,12 @@ describe("reconnect adoption", () => {
     ];
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
-      await until(() => ext.manager.watches.includes("mon_live01"), "adopted monitor watch");
       await until(
         () => JSON.stringify(wakeDetails(ext.pi.sent, "task")).includes("sh_done01"),
         "finished shell wake",
       );
+      expect(ext.manager.watches).not.toContain("mon_live01");
+      expect(JSON.stringify(wakeDetails(ext.pi.sent, "session-recovery"))).toContain("mon_live01");
     } finally {
       await ext.shutdown();
     }

@@ -29,7 +29,7 @@ import { installWaitGuard } from "./wait-guard";
 import { installPollGuard } from "./poll-guard";
 import { describeManagerSearch, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
 import { ensureNativeManagerInstalled } from "./native-manager.js";
-import { formatDuration, formatMonitorEvent, formatSubagentNotification, type TaskExitInfo } from "./format";
+import { formatDuration, formatMonitorTerminal, formatSubagentNotification, type TaskExitInfo } from "./format";
 import { EXTENSION_VERSION, ManagerClient, type ManagerEvent, type TaskRecord } from "./manager-client";
 import { registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
@@ -235,6 +235,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let recoverPreviousProcess = true;
   /** Sessions that already received the crash-recovery notice. */
   const recoveredSessions = new Set<string>();
+  /** Running monitors left unwatched after a parent restart; later exits still get a terminal wake. */
+  const orphanedRunningMonitors = new Set<string>();
   const replayedChildWakes = new Set<string>();
   const exitGate = new ExitNotifyGate<ManagerEvent>({ clock });
   const workIndex = new WorkIndex({ clock });
@@ -340,27 +342,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       deliverExit(task.task_id, exitEventFromRecord(task));
     }
   };
-  const adoptParentMonitors = async (tasks: TaskRecord[], noticed: Set<string>): Promise<void> => {
-    const sid = ctx?.sessionManager.getSessionId() ?? "";
-    const registry = monitorRegistry;
-    const center = notifyCenter;
-    if (!registry) return;
-    const cursors = recoverPreviousProcess ? collectMonitorCursors(noticeSessionFile) : new Map<string, number>();
-    for (const task of tasks) {
-      if (task.kind !== "monitor") continue;
-      if (sid && task.session_id && task.session_id !== sid) continue;
-      if (task.status === "running") {
-        if (recoverPreviousProcess) await registry.adoptRunning(task, cursors.get(task.task_id));
-        continue;
-      }
-      if (!recoverPreviousProcess) continue;
-      if (task.end_reason === "session-end" || task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash") continue;
-      if (task.status !== "completed" && task.status !== "failed" && task.status !== "killed") continue;
-      if (noticed.has(task.task_id) || registry.has(task.task_id)) continue;
-      const labeled = (task as { label?: string }).label;
-      const description = (typeof labeled === "string" && labeled.trim()) || task.command || task.task_id;
-      center?.notify(formatMonitorEvent(description, task.task_id, task.end_reason ?? task.status, "exited"));
-    }
+  const monitorDescription = (task: TaskRecord): string => {
+    const labeled = (task as { label?: string }).label;
+    return (typeof labeled === "string" && labeled.trim()) || task.command || task.task_id;
   };
   /**
    * A running disk record whose hosted process is gone: interrupt the live
@@ -421,28 +405,60 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const interrupted =
       await settleDeadHostedChildren(sessionId);
     if (!recoverPreviousProcess || client !== manager || notifyCenter !== center) return;
-    let killed: TaskRecord[] = [];
+    let listed: TaskRecord[] = [];
     if (manager?.isAvailable()) {
       try {
-        const tasks = await manager.list(true);
+        listed = await manager.list(true);
         if (!recoverPreviousProcess || client !== manager || notifyCenter !== center) return;
-        killed = tasks.filter((task) => {
-          if (task.session_id && task.session_id !== sessionId) return false;
-          if (task.kind === "shell") {
-            return task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash";
-          }
-          if (task.kind === "monitor") return task.end_reason === "session-end";
-          return false;
-        });
       } catch {
-        killed = [];
+        listed = [];
       }
     }
     const noticed = collectNoticedMonitorIds(sessionFile ?? noticeSessionFile);
-    const monitors = killed.filter((task) => task.kind === "monitor" && !noticed.has(task.task_id));
-    const shells = killed.filter((task) => task.kind === "shell");
-    if (interrupted.length === 0 && shells.length === 0 && monitors.length === 0) {
-      recoveredSessions.delete(sessionId);
+    const cursors = collectMonitorCursors(sessionFile ?? noticeSessionFile);
+    const shells = listed.filter((task) => {
+      if (task.kind !== "shell") return false;
+      if (task.session_id && task.session_id !== sessionId) return false;
+      return task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash";
+    });
+    const monitorTasks = listed.filter((task) => {
+      if (task.kind !== "monitor") return false;
+      if (task.session_id && task.session_id !== sessionId) return false;
+      if (monitorRegistry?.has(task.task_id)) return false;
+      return task.status === "running"
+        || task.status === "completed"
+        || task.status === "failed"
+        || task.status === "killed";
+    });
+    const promptMonitors: TaskRecord[] = [];
+    for (const task of monitorTasks) {
+      if (task.status === "running") {
+        orphanedRunningMonitors.add(task.task_id);
+        const startedAt = task.started_at ?? clock.now();
+        taskMeta.set(task.task_id, {
+          kind: "monitor",
+          command: task.command ?? "",
+          cwd: task.cwd,
+          startedAt,
+        });
+        if (!workIndex.get(task.task_id)) {
+          workIndex.upsert({
+            id: task.task_id,
+            kind: "monitor",
+            status: "running",
+            title: monitorDescription(task),
+            command: task.command,
+            cwd: task.cwd,
+            startedAt,
+            countsAsWorker: false,
+            outputPath: task.output_path || taskOutputPath(home, sessionId, task.task_id),
+          });
+        }
+      }
+      if (!noticed.has(task.task_id)) promptMonitors.push(task);
+    }
+    if (interrupted.length === 0 && shells.length === 0 && promptMonitors.length === 0) {
+      if (orphanedRunningMonitors.size === 0) recoveredSessions.delete(sessionId);
       return;
     }
     const lines = [
@@ -456,8 +472,29 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     for (const task of shells) {
       lines.push(`Command ${task.task_id} ended while the session was gone (${task.end_reason ?? task.status}).`);
     }
-    for (const task of monitors) {
-      lines.push(`Monitor ${task.task_id} ended when the session ended (${task.end_reason ?? task.status}).`);
+    for (const task of promptMonitors) {
+      const description = monitorDescription(task);
+      const logPath = task.output_path || taskOutputPath(home, sessionId, task.task_id);
+      const cursor = cursors.get(task.task_id) ?? 0;
+      const unread = typeof task.output_size === "number" && task.output_size > cursor
+        ? task.output_size - cursor
+        : 0;
+      if (task.status === "running") {
+        lines.push(`Monitor ${task.task_id} (${description}) is still running and is not being watched.`);
+        lines.push("Line events, wake_on, timeout, and stall from the previous process do not apply. This process will not time it out.");
+        if (unread > 0) {
+          lines.push(`About ${unread} bytes were written after the last delivered wake (cursor ${cursor}).`);
+        }
+        lines.push(`Log: ${logPath}. Use task_output to inspect, task_stop to stop, or start a new monitor to keep watching.`);
+        lines.push("A terminal wake will be sent if it later exits.");
+      } else {
+        const exit = task.exit_code != null ? `, exit ${task.exit_code}` : "";
+        lines.push(`Monitor ${task.task_id} (${description}) ended while the session was gone (${task.end_reason ?? task.status}${exit}).`);
+        if (unread > 0) {
+          lines.push(`About ${unread} bytes were not delivered as line events.`);
+        }
+        lines.push(`Log: ${logPath}. Use task_output to inspect.`);
+      }
     }
     center?.notify({
       customType: FAMULUS_WAKE_CUSTOM_TYPE,
@@ -466,7 +503,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         kind: "session-recovery",
         children: interrupted.map((rec) => rec.child_id),
         tasks: shells.map((task) => task.task_id),
-        monitors: monitors.map((task) => task.task_id),
+        monitors: promptMonitors.map((task) => task.task_id),
       },
     });
   };
@@ -1003,6 +1040,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
 
   pi.on("session_start", async (event, startCtx) => {
     recoverPreviousProcess = event.reason !== "reload";
+    if (event.reason !== "reload") orphanedRunningMonitors.clear();
     const startFile = startCtx.sessionManager.getSessionFile?.();
     if (parkedSessionId !== null) {
       const resumed = event.reason === "reload" && startCtx.sessionManager.getSessionId() === parkedSessionId;
@@ -1168,6 +1206,22 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       }
       if (event.event === "task_exited" && event.task_id) {
         childShells.endByTask(event.task_id);
+        if (orphanedRunningMonitors.has(event.task_id)) {
+          orphanedRunningMonitors.delete(event.task_id);
+          patchExited(event.task_id, event);
+          const description = taskMeta.get(event.task_id)?.command || event.command || event.task_id;
+          const status = event.end_reason === "timeout"
+            ? "timeout"
+            : event.end_reason === "stopped" || event.end_reason === "tui" || event.end_reason === "cli" || event.end_reason === "tool"
+              ? "stopped"
+              : "exited";
+          notifyCenter?.notify(formatMonitorTerminal([{
+            id: event.task_id,
+            description,
+            status,
+          }]));
+          return;
+        }
         // A known monitor closes (and patches the index via onExited); an
         // unknown id is buffered in case a monitor start is about to claim it.
         if (monitorRegistry?.handleExit(event.task_id, event)) return;
@@ -1448,14 +1502,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         await adoptHostedChildren(sid, file).catch(() => {});
         void recoverCrashedSession(sid, file);
         void syncWithManager();
-        if (!client?.isAvailable()) return;
-        try {
-          const tasks = await client.list(true);
-          if (client !== sessionClient) return;
-          await adoptParentMonitors(tasks, collectNoticedWakeIds(file ?? noticeSessionFile));
-        } catch {
-          /* list/adopt is best-effort */
-        }
       })();
       return sessionRecovery;
     };
