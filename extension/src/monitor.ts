@@ -304,7 +304,7 @@ export class MonitorRegistry {
   }
 
   /** Re-watch a monitor this process did not start (parent reconnect). */
-  async adoptRunning(task: TaskRecord): Promise<void> {
+  async adoptRunning(task: TaskRecord, deliveredCursor?: number): Promise<void> {
     if (task.status !== "running" || this.entries.has(task.task_id)) return;
     const client = this.deps.getClient();
     if (!client || !client.isAvailable()) return;
@@ -326,8 +326,8 @@ export class MonitorRegistry {
       timeoutTimer: null,
       timeoutDeadlineAt: null,
       stopped: false,
-      // Skip catch-up: a first watch on a new connection replays from 0.
-      cursor: typeof task.output_size === "number" && task.output_size > 0 ? task.output_size : 0,
+      // Resume after the last wake's cursor so the gap since that wake is replayed.
+      cursor: typeof deliveredCursor === "number" && deliveredCursor > 0 ? deliveredCursor : 0,
       recovering: false,
       queuedOutput: [],
       wakeOn: null,

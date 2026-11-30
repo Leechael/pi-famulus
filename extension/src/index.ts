@@ -66,7 +66,7 @@ import { registerFamulusMessageRenderers } from "./tui/message-renderers";
 import { registerTasksCommand } from "./tui/tasks-command";
 import { stderrPathFor } from "./tui/task-output-paths";
 import { FAMULUS_WAKE_CUSTOM_TYPE, formatFamulusWake, shellWakeTitle, stampWakeAsOf } from "./wake";
-import { collectNoticedWakeIds } from "./noticed-wakes";
+import { collectMonitorCursors, collectNoticedWakeIds } from "./noticed-wakes";
 
 async function promptIfHostedSession(
   c: ManagerClient,
@@ -345,11 +345,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const registry = monitorRegistry;
     const center = notifyCenter;
     if (!registry) return;
+    const cursors = recoverPreviousProcess ? collectMonitorCursors(noticeSessionFile) : new Map<string, number>();
     for (const task of tasks) {
       if (task.kind !== "monitor") continue;
       if (sid && task.session_id && task.session_id !== sid) continue;
       if (task.status === "running") {
-        if (recoverPreviousProcess) await registry.adoptRunning(task);
+        if (recoverPreviousProcess) await registry.adoptRunning(task, cursors.get(task.task_id));
         continue;
       }
       if (!recoverPreviousProcess) continue;
@@ -793,7 +794,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const manager = client;
     const center = notifyCenter;
     if (!registry || !manager?.isAvailable() || manager.protocolLevel() < 6) return;
-    const noticed = collectNoticedWakeIds(sessionFile ?? noticeSessionFile);
     // Running/pending on disk only: a completed sync result is not a wake to replay.
     const records = loadAgentChildRecords(home, { sessionId, includeTerminal: false });
     for (const rec of records) {
@@ -843,30 +843,44 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           continue;
         }
         const finishedWhileGone = rec.status === "running" || rec.status === "pending";
-        if (!finishedWhileGone || noticed.has(rec.child_id) || replayedChildWakes.has(rec.child_id)) continue;
+        if (!finishedWhileGone || replayedChildWakes.has(rec.child_id) || replayedChildWakes.has(`${rec.run_id}:${rec.child_id}`)) continue;
         if (!found) continue; // settleDeadHostedChildren reports a true loss
-        let text = rec.result_tail ?? "";
+        const lastSettle = typeof found.last_settle === "string" ? found.last_settle : "";
+        let text = typeof found.last_text === "string" ? found.last_text : rec.result_tail ?? "";
         if (!text) {
           try {
-            const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string };
-            if (typeof disk.last_text === "string") text = disk.last_text;
+            const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string; last_settle?: string };
+            if (!text && typeof disk.last_text === "string") text = disk.last_text;
           } catch { /* no daemon persist */ }
         }
-        const failed = activity === "failed";
-        const childStatus = failed ? "failed" : text ? "completed" : "interrupted";
-        if (childStatus === "interrupted" && !text) continue;
+        const childStatus =
+          lastSettle === "aborted" ? "interrupted"
+          : lastSettle === "failed" || activity === "failed" ? "failed"
+          : lastSettle === "completed" ? "completed"
+          : "interrupted";
         replayedChildWakes.add(rec.child_id);
+        replayedChildWakes.add(`${rec.run_id}:${rec.child_id}`);
         const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
+        const endedAt = rec.ended_at ?? clock.now();
+        writeAgentChildRecord(home, {
+          ...rec,
+          status: childStatus,
+          ended_at: endedAt,
+          ...(text ? { result_tail: tailOf(text) } : {}),
+          ...(childStatus === "interrupted" ? { error: rec.error ?? "parent session ended", end_reason: "interrupted" } : {}),
+          ...(childStatus === "failed" ? { error: rec.error ?? "hosted child process failed", end_reason: "failed" } : {}),
+          ...(childStatus === "completed" ? { end_reason: "completed" } : {}),
+        });
         center?.notify(formatSubagentNotification({
           runId: rec.run_id,
           status: runStatus,
-          durationMs: Math.max(0, (rec.ended_at ?? clock.now()) - rec.started_at),
+          durationMs: Math.max(0, endedAt - rec.started_at),
           children: [{
             childId: rec.child_id,
             name: rec.name,
             status: childStatus,
             text,
-            ...(rec.error || failed ? { error: rec.error ?? "hosted child process failed" } : {}),
+            ...(childStatus !== "completed" ? { error: rec.error ?? (childStatus === "failed" ? "hosted child process failed" : "parent session ended") } : {}),
             ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
           }],
         }));

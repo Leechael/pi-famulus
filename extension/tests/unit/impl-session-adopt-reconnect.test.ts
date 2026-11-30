@@ -91,27 +91,28 @@ describe("reconnect adoption", () => {
     });
     mkdirSync(join(home, "agents"), { recursive: true });
     writeFileSync(join(home, "agents", `${childId}.json`), JSON.stringify({ last_text: "finished offline" }));
-    hostedFakeState().lookups.set(childId, { activity: "idle", residency: "warm" });
+    hostedFakeState().lookups.set(childId, { activity: "idle", residency: "warm", last_settle: "completed", last_text: "finished offline" });
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
       await settleAsync(10);
       const done = wakeDetails(ext.pi.sent, "subagent-done");
       expect(done).toHaveLength(1);
       expect(JSON.stringify(done[0])).toContain("finished offline");
+      expect(JSON.stringify(done[0])).toContain("completed");
     } finally {
       await ext.shutdown();
     }
   });
 
-  it("does not replay a subagent-done already in the session file", async () => {
-    const sessionId = "sess-adopt-dedup";
-    const childId = "ch_dedup001";
+  it("reports a child aborted while the parent was gone as interrupted", async () => {
+    const sessionId = "sess-adopt-abort";
+    const childId = "ch_abort001";
     const file = persistSession(sessionId);
     writeAgentChildRecord(home, {
       v: 1,
       kind: "agent",
       child_id: childId,
-      run_id: "run_dedup01",
+      run_id: "run_abort01",
       session_id: sessionId,
       name: "worker",
       agent: "worker",
@@ -119,17 +120,84 @@ describe("reconnect adoption", () => {
       started_at: Date.now() - 2000,
       prompt_head: "work",
     });
-    mkdirSync(join(home, "agents"), { recursive: true });
-    writeFileSync(join(home, "agents", `${childId}.json`), JSON.stringify({ last_text: "already delivered" }));
-    hostedFakeState().lookups.set(childId, { activity: "idle", residency: "warm" });
-    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "done", true, {
-      kind: "subagent-done",
-      children: [{ childId }],
+    hostedFakeState().lookups.set(childId, {
+      activity: "idle",
+      residency: "warm",
+      last_settle: "aborted",
+      last_text: "partial",
     });
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
       await settleAsync(10);
-      expect(wakeDetails(ext.pi.sent, "subagent-done")).toHaveLength(0);
+      const done = wakeDetails(ext.pi.sent, "subagent-done");
+      expect(done).toHaveLength(1);
+      expect(JSON.stringify(done[0])).toContain("interrupted");
+      expect(JSON.stringify(done[0])).not.toContain("\"completed\"");
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("reports an idle child with no text as interrupted so the model is not left waiting", async () => {
+    const sessionId = "sess-adopt-silent";
+    const childId = "ch_silent01";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_silent01",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
+      status: "running",
+      started_at: Date.now() - 2000,
+      prompt_head: "work",
+    });
+    hostedFakeState().lookups.set(childId, { activity: "idle", residency: "warm" });
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      const done = wakeDetails(ext.pi.sent, "subagent-done");
+      expect(done).toHaveLength(1);
+      expect(JSON.stringify(done[0])).toContain("interrupted");
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("still replays a later generation when an earlier subagent-done is already in the file", async () => {
+    const sessionId = "sess-adopt-resume";
+    const childId = "ch_resume01";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_resume01",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
+      status: "running",
+      started_at: Date.now() - 2000,
+      prompt_head: "turn two",
+    });
+    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "done", true, {
+      kind: "subagent-done",
+      runId: "run_resume01",
+      children: [{ childId }],
+    });
+    hostedFakeState().lookups.set(childId, {
+      activity: "idle",
+      residency: "warm",
+      last_settle: "completed",
+      last_text: "second turn",
+    });
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      const done = wakeDetails(ext.pi.sent, "subagent-done");
+      expect(done.some((wake) => JSON.stringify(wake).includes("second turn"))).toBe(true);
     } finally {
       await ext.shutdown();
     }

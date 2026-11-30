@@ -61,6 +61,8 @@ The daemon reads these keys from the same file:
 
 The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to 24h and is reported by `pi-famulus doctor`.
 
+**Monitor reattach after a parent restart:** a new pi process rewatches still-running monitors from the last `<pi-famulus-wake kind="monitor">` cursor recorded in the session file, so lines after that wake are replayed. `wake_on`, `timeout_ms` / `persistent`, and `stall_after_ms` are not persisted on the task record; after a parent restart those filters and timers are not restored (every subsequent line may wake, and the extension-side timeout no longer fires). Stop and start the monitor again to restore them.
+
 ## Messaging bridge keys
 
 The messaging bridge reads only the `messaging` object in this same file. It is disabled by default, including the plugin's messaging tools and hooks. Set `messaging.enabled` to `true` to opt in; a server or token alone does not enable it. `PI_FAMULUS_NO_INTERCOM` also disables it. See [hosted server enrollment](config.md#hosted-server-enrollment) for device registration and error reporting.

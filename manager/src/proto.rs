@@ -588,6 +588,11 @@ pub struct HostedNotice {
     pub cache_lifetime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_text: Option<String>,
+    /// How the last turn ended: completed, aborted, or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_settle: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -412,14 +412,10 @@ class InProcessChildHandle implements DisposableChildHandle {
           return;
         }
         this.releaseSlot = release;
-      } catch (err) {
-        this.settle(1, {
-          status: "interrupted",
-          text: this.partialText(),
-          error: errorMessage(err),
-          durationMs: 0,
-        });
-        return;
+      } catch {
+        // Keep the hosted child running. Settling interrupted here would tell
+        // the model it stopped while the daemon process is still in flight.
+        this.admissionAbort = null;
       } finally {
         if (this.admissionAbort === admissionAbort) this.admissionAbort = null;
       }

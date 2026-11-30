@@ -64,6 +64,8 @@ struct Agent {
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
+    /// completed / aborted / failed; None while a turn is in flight.
+    last_settle: Option<String>,
     child_conn: Option<u64>,
     watchers: HashSet<u64>,
     stdin: Option<mpsc::UnboundedSender<String>>,
@@ -104,6 +106,8 @@ struct DiskAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_version: Option<String>,
     last_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_settle: Option<String>,
 }
 
 impl Hosted {
@@ -719,6 +723,7 @@ impl Hosted {
         if let Some(agent) = g.agents.get_mut(child_id) {
             agent.activity = "failed".into();
             agent.residency = "none".into();
+            agent.last_settle = Some("failed".into());
             agent.stderr = error.to_string();
             agent.stdin.take();
         }
@@ -797,6 +802,7 @@ impl Hosted {
         let mut forward = false;
         let mut ui_cancel: Option<String> = None;
         let mut capped = Vec::new();
+        let mut persist_settle = false;
         {
             let mut g = self.inner.lock().unwrap();
             let Some(agent) = g.agents.get_mut(child_id) else { return };
@@ -815,12 +821,19 @@ impl Hosted {
                     "agent_start" => {
                         agent.activity = "running".into();
                         agent.idle_since = None;
+                        agent.last_text.clear();
+                        agent.last_settle = None;
                     }
                     "agent_settled" => {
+                        let aborted = value.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false);
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
+                            agent.last_settle = Some(if aborted { "aborted".into() } else { "completed".into() });
+                        } else {
+                            agent.last_settle = Some("failed".into());
                         }
                         agent.idle_since = Some(now_ms());
+                        persist_settle = true;
                         capped = over_cap_ids(&g);
                     }
                     "message_end" => {
@@ -838,6 +851,13 @@ impl Hosted {
                     }
                     _ => {}
                 }
+            }
+        }
+        if persist_settle {
+            let g = self.inner.lock().unwrap();
+            let home = g.home.clone();
+            if let Some(agent) = g.agents.get(child_id) {
+                agent.persist(&home);
             }
         }
         if let Some(tx) = completed {
@@ -939,6 +959,7 @@ impl Hosted {
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;
             agent.pi_version = disk.pi_version;
             agent.last_text = disk.last_text;
+            agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
             agent.persist(&home);
             let mut g = self.inner.lock().unwrap();
@@ -1018,6 +1039,7 @@ impl Agent {
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
+            last_settle: None,
             child_conn: None,
             watchers: HashSet::new(),
             stdin: None,
@@ -1044,6 +1066,8 @@ impl Agent {
             cache_expires_at: self.cache_expires_at,
             cache_lifetime_ms: self.cache_lifetime_ms,
             pi_version: self.pi_version.clone(),
+            last_text: (!self.last_text.is_empty()).then(|| self.last_text.clone()),
+            last_settle: self.last_settle.clone(),
         }
     }
 
@@ -1061,6 +1085,8 @@ impl Agent {
             "pi_version": self.pi_version,
             "run_id": self.run_id,
             "name": self.name,
+            "last_text": self.last_text,
+            "last_settle": self.last_settle,
         })
     }
 
@@ -1100,6 +1126,7 @@ impl Agent {
             cache_lifetime_ms: self.cache_lifetime_ms,
             pi_version: self.pi_version.clone(),
             last_text: self.last_text.clone(),
+            last_settle: self.last_settle.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));

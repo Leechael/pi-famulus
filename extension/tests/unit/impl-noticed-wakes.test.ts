@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { FAMULUS_WAKE_CUSTOM_TYPE } from "../../src/wake";
-import { collectNoticedWakeIds } from "../../src/noticed-wakes";
+import { collectMonitorCursors, collectNoticedWakeIds } from "../../src/noticed-wakes";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -71,5 +71,21 @@ describe("collectNoticedWakeIds", () => {
     const ids = collectNoticedWakeIds(file);
     expect(ids.has("mon_live")).toBe(false);
     expect(ids.has("ch_live")).toBe(false);
+  });
+
+  it("records the highest delivered monitor output cursor", () => {
+    const file = sessionFile();
+    const sm = SessionManager.open(file);
+    sm.appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "m1", true, {
+      kind: "monitor",
+      id: "mon_live",
+      output: { cursorEnd: 12 },
+    });
+    sm.appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "m2", true, {
+      kind: "monitor",
+      id: "mon_live",
+      output: { cursorEnd: 40 },
+    });
+    expect(collectMonitorCursors(file).get("mon_live")).toBe(40);
   });
 });
