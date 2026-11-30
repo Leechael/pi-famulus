@@ -311,6 +311,7 @@ export class MonitorRegistry {
     const labeled = (task as { label?: string }).label;
     const description = (typeof labeled === "string" && labeled.trim()) || task.command || task.task_id;
     const now = this.clock.now();
+    const delivered = typeof deliveredCursor === "number" && deliveredCursor > 0 ? deliveredCursor : 0;
     const entry: MonitorEntry = {
       taskId: task.task_id,
       description,
@@ -318,7 +319,9 @@ export class MonitorRegistry {
       batcher: null as unknown as LineBatcher,
       output: null as unknown as MonitorOutputBuffer,
       legacyOutput: {},
-      recordCursor: -1,
+      // Record path filters on recordCursor, not cursor. Match the last wake.
+      recordCursor: delivered > 0 ? delivered : -1,
+      ...(delivered > 0 ? { lastRecordKind: "line" as const } : {}),
       limiter: new RateLimiter({ clock: this.clock }),
       overload: null as unknown as OverloadController,
       legacyLines: new LegacyLineAssembler(),
@@ -327,7 +330,7 @@ export class MonitorRegistry {
       timeoutDeadlineAt: null,
       stopped: false,
       // Resume after the last wake's cursor so the gap since that wake is replayed.
-      cursor: typeof deliveredCursor === "number" && deliveredCursor > 0 ? deliveredCursor : 0,
+      cursor: delivered,
       recovering: false,
       queuedOutput: [],
       wakeOn: null,

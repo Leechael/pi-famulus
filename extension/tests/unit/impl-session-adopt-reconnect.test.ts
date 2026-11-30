@@ -349,6 +349,53 @@ describe("reconnect adoption", () => {
     }
   });
 
+  it("does not re-deliver adopted monitor lines already in the session file", async () => {
+    const sessionId = "sess-adopt-mon-cursor";
+    const file = persistSession(sessionId);
+    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "m1", true, {
+      kind: "monitor",
+      id: "mon_live01",
+      output: { cursorStart: 0, cursorEnd: 14 },
+    });
+    hostedFakeState().tasks = [
+      {
+        task_id: "mon_live01",
+        session_id: sessionId,
+        kind: "monitor",
+        command: "ticker",
+        status: "running",
+        started_at: Date.now() - 500,
+      },
+    ];
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await until(() => ext.manager.watches.includes("mon_live01"), "adopted monitor watch");
+      const rec = (preview: string, start: number, end: number) => ({
+        version: 1,
+        kind: "line",
+        observed_at: 1,
+        cursor_start: start,
+        cursor_end: end,
+        preview,
+        truncated: false,
+      });
+      ext.manager.emit({
+        event: "output",
+        task_id: "mon_live01",
+        chunk: "tick-1\ntick-2\ntick-3\n",
+        next_cursor: 21,
+        monitor_records: [rec("tick-1", 0, 7), rec("tick-2", 7, 14), rec("tick-3", 14, 21)],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const lines = wakeDetails(ext.pi.sent, "monitor")
+        .flatMap((wake) => String(wake.event ?? "").split("\n"))
+        .filter(Boolean);
+      expect(lines).toEqual(["tick-3"]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
   it("rewatches a running monitor and delivers a finished shell once", async () => {
     const sessionId = "sess-adopt-tasks";
     const file = persistSession(sessionId);
