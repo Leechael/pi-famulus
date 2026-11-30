@@ -589,7 +589,7 @@ describe("session-recovery wake ids", () => {
       monitors: ["mon_a"],
       tasks: ["sh_b"],
       children: ["ch_c"],
-    })).toEqual(["mon_a", "sh_b", "ch_c"]);
+    } as { kind?: string })).toEqual(["mon_a", "sh_b", "ch_c"]);
   });
 });
 
