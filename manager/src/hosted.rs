@@ -1214,10 +1214,13 @@ fn fresh_token() -> String {
 pub fn parent_disconnect_grace_ms(home: &Path) -> u64 {
     let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return 0 };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return 0 };
-    v.get("hosted")
-        .and_then(|h| h.get("parentDisconnectGraceMs"))
-        .and_then(|n| n.as_u64())
-        .unwrap_or(0)
+    if let Some(n) = v.get("hosted").and_then(|h| h.get("parentDisconnectGraceMs")).and_then(|n| n.as_u64()) {
+        return n;
+    }
+    // Detach-on-shutdown claims children survive a socket close; that is only
+    // true if abort is delayed. 15s matches the documented reconnect window.
+    let detach = v.get("session").and_then(|s| s.get("detachOnShutdown")).and_then(|n| n.as_bool()) == Some(true);
+    if detach { 15_000 } else { 0 }
 }
 
 fn limits_of(home: &Path) -> Limits {
@@ -1298,6 +1301,10 @@ mod tests {
         assert_eq!(parent_disconnect_grace_ms(&dir), 0);
         std::fs::write(dir.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
         assert_eq!(parent_disconnect_grace_ms(&dir), 15000);
+        std::fs::write(dir.join("config.json"), r#"{"session":{"detachOnShutdown":true}}"#).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 15_000);
+        std::fs::write(dir.join("config.json"), r#"{"session":{"detachOnShutdown":true},"hosted":{"parentDisconnectGraceMs":0}}"#).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

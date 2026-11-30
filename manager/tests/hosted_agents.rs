@@ -264,6 +264,11 @@ fn a_parent_reconnect_within_grace_does_not_abort_a_running_child() {
     conn.hello_ext("sess-grace");
     let (_spawned, abort_file, _) = spawn_busy(&home, &mut conn, "ch_grace01");
     drop(conn);
+    let disconnected = poll_until(Duration::from_secs(5), || {
+        let text = fs::read_to_string(home.path.join("sessions/sess-grace/events.jsonl")).ok()?;
+        text.contains("session.disconnect").then_some(())
+    });
+    assert!(disconnected.is_some(), "parent disconnect was never recorded");
     let mut again = home.connect();
     again.hello_ext("sess-grace");
     home.wait_timer("agent-retention", 250);

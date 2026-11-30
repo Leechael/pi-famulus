@@ -399,6 +399,31 @@ class InProcessChildHandle implements DisposableChildHandle {
     this.status_ = "running";
     this.startedAt = this.clock.now();
     this.lastEvent = this.startedAt;
+    if (this.acquire) {
+      const admissionAbort = new AbortController();
+      this.admissionAbort = admissionAbort;
+      try {
+        const release = await this.acquire(this.req, {
+          current: () => !this.disposed && !this.isSettled(1),
+          signal: admissionAbort.signal,
+        });
+        if (this.disposed || this.isSettled(1)) {
+          release(true);
+          return;
+        }
+        this.releaseSlot = release;
+      } catch (err) {
+        this.settle(1, {
+          status: "interrupted",
+          text: this.partialText(),
+          error: errorMessage(err),
+          durationMs: 0,
+        });
+        return;
+      } finally {
+        if (this.admissionAbort === admissionAbort) this.admissionAbort = null;
+      }
+    }
     this.admittedAt = this.startedAt;
     this.turnBudgetStart = this.startedAt;
     this.softDeadlineAt = this.turnBudgetMs > 0 ? this.turnBudgetStart + this.turnBudgetMs : null;

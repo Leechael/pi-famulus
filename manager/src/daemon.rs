@@ -1835,7 +1835,7 @@ fn start_agent_loops(state: &Shared) {
             if state.lock().unwrap().shutdown {
                 break;
             }
-            let home = {
+            let (home, wake) = {
                 let mut st = state.lock().unwrap();
                 let now = st.clock.now_ms();
                 for sid in st.hosted.tick(now) {
@@ -1843,8 +1843,10 @@ fn start_agent_loops(state: &Shared) {
                     st.agent_permits.retain(|(owner, _), _| owner != &sid);
                     st.undelivered_agent_grants.retain(|(owner, _), _| owner != &sid);
                 }
-                st.home.clone()
+                let wake = wake_pending(&mut st);
+                (st.home.clone(), wake)
             };
+            send_agent_grants(&state, wake);
             crate::lifecycle::rotate_home_logs(&home);
         }
     });

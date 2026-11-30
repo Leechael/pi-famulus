@@ -56,4 +56,20 @@ describe("collectNoticedWakeIds", () => {
     expect(ids.has("mon_crash")).toBe(true);
     expect(ids.has("ch_lost")).toBe(true);
   });
+
+  it("does not treat line events or overrun reminders as delivered results", () => {
+    const file = sessionFile();
+    const sm = SessionManager.open(file);
+    sm.appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "line", true, {
+      kind: "monitor",
+      id: "mon_live",
+    });
+    sm.appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "overrun", true, {
+      kind: "subagent-overrun",
+      childId: "ch_live",
+    });
+    const ids = collectNoticedWakeIds(file);
+    expect(ids.has("mon_live")).toBe(false);
+    expect(ids.has("ch_live")).toBe(false);
+  });
 });

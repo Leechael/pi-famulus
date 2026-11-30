@@ -3,7 +3,7 @@
  * are reattached, and finished work that never made it into the session file
  * is delivered once.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -85,12 +85,13 @@ describe("reconnect adoption", () => {
       session_id: sessionId,
       name: "worker",
       agent: "worker",
-      status: "completed",
+      status: "running",
       started_at: Date.now() - 2000,
-      ended_at: Date.now() - 100,
       prompt_head: "work",
-      result_tail: "finished offline",
     });
+    mkdirSync(join(home, "agents"), { recursive: true });
+    writeFileSync(join(home, "agents", `${childId}.json`), JSON.stringify({ last_text: "finished offline" }));
+    hostedFakeState().lookups.set(childId, { activity: "idle", residency: "warm" });
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {
       await settleAsync(10);
@@ -114,15 +115,43 @@ describe("reconnect adoption", () => {
       session_id: sessionId,
       name: "worker",
       agent: "worker",
+      status: "running",
+      started_at: Date.now() - 2000,
+      prompt_head: "work",
+    });
+    mkdirSync(join(home, "agents"), { recursive: true });
+    writeFileSync(join(home, "agents", `${childId}.json`), JSON.stringify({ last_text: "already delivered" }));
+    hostedFakeState().lookups.set(childId, { activity: "idle", residency: "warm" });
+    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "done", true, {
+      kind: "subagent-done",
+      children: [{ childId }],
+    });
+    const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      expect(wakeDetails(ext.pi.sent, "subagent-done")).toHaveLength(0);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("does not replay a child that already completed in the previous process", async () => {
+    const sessionId = "sess-adopt-sync";
+    const childId = "ch_sync001";
+    const file = persistSession(sessionId);
+    writeAgentChildRecord(home, {
+      v: 1,
+      kind: "agent",
+      child_id: childId,
+      run_id: "run_sync01",
+      session_id: sessionId,
+      name: "worker",
+      agent: "worker",
       status: "completed",
       started_at: Date.now() - 2000,
       ended_at: Date.now() - 100,
       prompt_head: "work",
-      result_tail: "already delivered",
-    });
-    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "done", true, {
-      kind: "subagent-done",
-      children: [{ childId }],
+      result_tail: "sync result",
     });
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {

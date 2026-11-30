@@ -169,11 +169,10 @@ pub fn rotate_home_logs(home: &Path) {
 }
 
 /// Append one line to manager.log (best effort; never fails the caller).
+/// Rotation of this file is [`rotate_home_logs`]: rotating here would leave
+/// redirected stdio writing into the renamed inode.
 pub fn log_line(home: &Path, msg: &str) {
-    let path = log_path(home);
-    let (max_bytes, max_files) = log_limits(home);
-    rotate_if_needed(&path, max_bytes, max_files);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path(home)) {
         let _ = writeln!(f, "[{}] {msg}", now_ms());
     }
 }

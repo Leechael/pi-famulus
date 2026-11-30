@@ -349,7 +349,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       if (task.kind !== "monitor") continue;
       if (sid && task.session_id && task.session_id !== sid) continue;
       if (task.status === "running") {
-        await registry.adoptRunning(task);
+        if (recoverPreviousProcess) await registry.adoptRunning(task);
         continue;
       }
       if (!recoverPreviousProcess) continue;
@@ -794,62 +794,85 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const center = notifyCenter;
     if (!registry || !manager?.isAvailable() || manager.protocolLevel() < 6) return;
     const noticed = collectNoticedWakeIds(sessionFile ?? noticeSessionFile);
-    const records = loadAgentChildRecords(home, { sessionId, includeTerminal: true });
+    // Running/pending on disk only: a completed sync result is not a wake to replay.
+    const records = loadAgentChildRecords(home, { sessionId, includeTerminal: false });
     for (const rec of records) {
       if (registry.handle(rec.child_id)) continue;
-      const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
-      if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
-      const activity = typeof found?.activity === "string" ? found.activity : "";
-      const running = Boolean(found && (activity === "running" || activity === "starting"));
-      const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
-        ? rec.work_kind as AgentWorkKind
-        : undefined;
-      const loader = agentLoader;
-      const agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
-      if (running) {
-        registry.adoptExisting({
+      try {
+        const found = await manager.hostedLookup({ sessionId: rec.child_id }).catch(() => null);
+        if (client !== manager || subagentRegistry !== registry || notifyCenter !== center) return;
+        const activity = typeof found?.activity === "string" ? found.activity : "";
+        const running = Boolean(found && (activity === "running" || activity === "starting"));
+        const workKind = AGENT_WORK_KINDS.includes(rec.work_kind as AgentWorkKind)
+          ? rec.work_kind as AgentWorkKind
+          : undefined;
+        if (running) {
+          let agent;
+          try {
+            const loader = agentLoader;
+            agent = resolveAgentDef(loader ? loader.reload().definitions : [], rec.agent);
+          } catch {
+            continue;
+          }
+          registry.adoptExisting({
+            runId: rec.run_id,
+            childId: rec.child_id,
+            name: rec.name,
+            agent: rec.agent,
+            workKind,
+            startedAt: rec.started_at,
+            prompt: rec.prompt_head,
+            live: true,
+          });
+          try {
+            await registry.attachLiveChild({
+              childId: rec.child_id,
+              runId: rec.run_id,
+              name: rec.name,
+              prompt: rec.prompt_head ?? "",
+              agent,
+              timeoutMs: subagentConfig.timeoutMs,
+              depth: 1,
+              ...(workKind ? { workKind } : {}),
+            });
+          } catch {
+            continue;
+          }
+          if (client !== manager || subagentRegistry !== registry) return;
+          watchResume(rec.child_id);
+          continue;
+        }
+        const finishedWhileGone = rec.status === "running" || rec.status === "pending";
+        if (!finishedWhileGone || noticed.has(rec.child_id) || replayedChildWakes.has(rec.child_id)) continue;
+        if (!found) continue; // settleDeadHostedChildren reports a true loss
+        let text = rec.result_tail ?? "";
+        if (!text) {
+          try {
+            const disk = JSON.parse(await readFile(join(home, "agents", `${rec.child_id}.json`), "utf8")) as { last_text?: string };
+            if (typeof disk.last_text === "string") text = disk.last_text;
+          } catch { /* no daemon persist */ }
+        }
+        const failed = activity === "failed";
+        const childStatus = failed ? "failed" : text ? "completed" : "interrupted";
+        if (childStatus === "interrupted" && !text) continue;
+        replayedChildWakes.add(rec.child_id);
+        const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
+        center?.notify(formatSubagentNotification({
           runId: rec.run_id,
-          childId: rec.child_id,
-          name: rec.name,
-          agent: rec.agent,
-          workKind,
-          startedAt: rec.started_at,
-          prompt: rec.prompt_head,
-          live: true,
-        });
-        await registry.attachLiveChild({
-          childId: rec.child_id,
-          runId: rec.run_id,
-          name: rec.name,
-          prompt: rec.prompt_head ?? "",
-          agent,
-          timeoutMs: subagentConfig.timeoutMs,
-          depth: 1,
-          ...(workKind ? { workKind } : {}),
-        }).catch(() => {});
-        if (client !== manager || subagentRegistry !== registry) return;
-        watchResume(rec.child_id);
-        continue;
+          status: runStatus,
+          durationMs: Math.max(0, (rec.ended_at ?? clock.now()) - rec.started_at),
+          children: [{
+            childId: rec.child_id,
+            name: rec.name,
+            status: childStatus,
+            text,
+            ...(rec.error || failed ? { error: rec.error ?? "hosted child process failed" } : {}),
+            ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
+          }],
+        }));
+      } catch {
+        // One bad record must not skip shell/monitor recovery.
       }
-      const terminal = rec.status === "completed" || rec.status === "failed" || rec.status === "interrupted";
-      const finishedWhileGone = rec.status === "running" && Boolean(found) && activity === "idle";
-      if (!(terminal || finishedWhileGone) || noticed.has(rec.child_id) || replayedChildWakes.has(rec.child_id)) continue;
-      replayedChildWakes.add(rec.child_id);
-      const childStatus = rec.status === "running" ? "completed" : rec.status;
-      const runStatus = childStatus === "completed" ? "completed" : childStatus === "failed" ? "failed" : "interrupted";
-      center?.notify(formatSubagentNotification({
-        runId: rec.run_id,
-        status: runStatus,
-        durationMs: Math.max(0, (rec.ended_at ?? clock.now()) - rec.started_at),
-        children: [{
-          childId: rec.child_id,
-          name: rec.name,
-          status: childStatus,
-          text: rec.result_tail ?? "",
-          ...(rec.error ? { error: rec.error } : {}),
-          ...(rec.prompt_head ? { prompt: rec.prompt_head } : {}),
-        }],
-      }));
     }
   };
 
@@ -1391,7 +1414,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     if (client?.isAvailable()) {
       const sid = startCtx.sessionManager.getSessionId();
       const file = startCtx.sessionManager.getSessionFile?.();
-      await adoptHostedChildren(sid, file);
+      await adoptHostedChildren(sid, file).catch(() => {});
       await recoverCrashedSession(sid, file);
     }
 
@@ -1418,7 +1441,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             await adoptHostedChildren(sid, file);
             void recoverCrashedSession(sid, file);
             void syncWithManager();
-          })();
+          })().catch(() => {});
           return;
         }
         // A /reload may have replaced startCtx by now; report to the live one.

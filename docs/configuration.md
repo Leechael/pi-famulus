@@ -19,7 +19,7 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
 | Key | Default | Meaning |
 |---|---|---|
 | `foregroundBudgetMs` | 20000 (20s) | How long `bash` waits in the foreground before moving the command to the background. |
-| `session.detachOnShutdown` | `false` | Close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`. |
+| `session.detachOnShutdown` | `false` | Close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`. The daemon also reads this key: if it is true and `hosted.parentDisconnectGraceMs` is unset, abort is delayed 15s so a same-session reconnect can reattach. |
 | `managerPath` | null | Daemon executable to use; first in the [lookup order](#manager-binary-discovery). |
 | `budgetMs` | 45000 (45s) | How long a `subagent` call waits before returning a `run_id` and continuing in the background. |
 | `concurrency` | 4 | Default number of a call's subagents that run at once (the call's `concurrency` overrides it, 1–8). |
@@ -91,7 +91,7 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `PI_FAMULUS_PAGER` | Pager for CLI listings; see [CLI: global options](cli.md#global-options). |
 | `PI_FAMULUS_SHELL` | Windows only: the shell the daemon uses for `bash` commands. |
 | `PI_FAMULUS_NO_NATIVE_FETCH` | Set to `1` to skip installing a missing platform package into the user cache. The session stays degraded until a binary is found by the lookup below. |
-| `PI_FAMULUS_DETACH_ON_SHUTDOWN` | Set to `1` to close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `session.detachOnShutdown` in config.json. |
+| `PI_FAMULUS_DETACH_ON_SHUTDOWN` | Set to `1` to close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. The daemon does not read this env: also set `session.detachOnShutdown` (implies a 15s abort grace) or `hosted.parentDisconnectGraceMs`. |
 
 ## Manager binary discovery
 

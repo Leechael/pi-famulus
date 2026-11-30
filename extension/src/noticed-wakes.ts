@@ -1,12 +1,21 @@
 /**
- * Cross-process idempotency for wakes: which task/child ids already landed
- * in the session file as a <pi-famulus-wake>. A new pi process uses this so
- * reconnect does not inject the same result twice.
+ * Cross-process idempotency for terminal result wakes. Line events, overrun
+ * reminders, and supervisor prompts mention the same ids and must not count
+ * as "the result was already delivered".
  */
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { FAMULUS_WAKE_CUSTOM_TYPE, wakeIds } from "./wake";
 
-/** Task ids (shell/monitor) and child ids (subagent) already delivered. */
+const TERMINAL_WAKE_KINDS = new Set([
+  "task",
+  "monitor-terminal",
+  "monitor-session-end",
+  "subagent-done",
+  "subagent-handover",
+  "session-recovery",
+]);
+
+/** Task/child ids whose terminal result already landed in the session file. */
 export function collectNoticedWakeIds(file: string | undefined): Set<string> {
   const ids = new Set<string>();
   if (!file) return ids;
@@ -25,6 +34,7 @@ export function collectNoticedWakeIds(file: string | undefined): Set<string> {
           }
         | undefined;
       if (!details || typeof details !== "object") continue;
+      if (!details.kind || !TERMINAL_WAKE_KINDS.has(details.kind)) continue;
       for (const id of wakeIds(details)) ids.add(id);
       if (details.kind === "session-recovery") {
         if (Array.isArray(details.monitors)) {

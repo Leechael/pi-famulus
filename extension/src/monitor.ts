@@ -326,7 +326,8 @@ export class MonitorRegistry {
       timeoutTimer: null,
       timeoutDeadlineAt: null,
       stopped: false,
-      cursor: 0,
+      // Skip catch-up: a first watch on a new connection replays from 0.
+      cursor: typeof task.output_size === "number" && task.output_size > 0 ? task.output_size : 0,
       recovering: false,
       queuedOutput: [],
       wakeOn: null,
