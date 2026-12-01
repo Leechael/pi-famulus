@@ -344,7 +344,11 @@ pub(super) async fn send_on(
             if let Some(delivery) = state.messages.get_mut(assigned) {
                 delivery.consider(status, true, rt.clock.now_ms());
             }
-            Ok(json!({"message_id":assigned,"status":status}))
+            let mut out = json!({"message_id":assigned,"status":status});
+            if str_field(&value, "last_hop") == "unencrypted" {
+                out["last_hop"] = json!("unencrypted");
+            }
+            Ok(out)
         }
         Err(error) => {
             let id = active
