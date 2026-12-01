@@ -597,15 +597,7 @@ fn native_remote_alias_maps_transport_receipts_to_original_uuid_and_pinned_sourc
 
 #[test]
 fn native_remote_alias_policy_refuses_before_body_and_directory_withdrawal_retires_alias() {
-    let visible = Arc::new(AtomicBool::new(true));
-    let directory = visible.clone();
-    let relay = WireRelay::new(move |request| {
-        if request["type"] == "list" && !directory.load(Ordering::Relaxed) {
-            vec![json!({"type":"list","id":request["id"],"sessions":[]})]
-        } else {
-            relay_basics(request)
-        }
-    });
+    let relay = WireRelay::new(relay_basics);
     let mut fixture = stable_fixture();
     let native = super::super::native::ClaudePeer::new(&fixture);
     start_relay(&mut fixture, &relay, "remote_messages='refuse'\n");
@@ -627,12 +619,11 @@ fn native_remote_alias_policy_refuses_before_body_and_directory_withdrawal_retir
             .any(|request| request["type"] == "send"),
         "refused native source still sent relay body"
     );
-    visible.store(false, Ordering::Relaxed);
-    relay
-        .outgoing
-        .send(json!({"type":"list","id":"directory","sessions":[]}))
-        .unwrap();
+    relay.outgoing.send(json!({"type":"snapshot","sessions":[]})).unwrap();
     fixture.wait_absent("pi/remote");
+    let report = fixture.run(&["status", "--json"]);
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["mesh"]["liveSockets"], 1, "withdrawal must keep the TLS link live: {report}");
     let registry = fixture
         .root
         .join(".claude/sessions")
