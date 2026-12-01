@@ -924,8 +924,8 @@ Observe an agent becoming idle without confusing availability with task completi
 `notify-idle` creates a one-shot watch and returns immediately. It requires the
 local daemon, not Herdr. `idle-status` looks up one result; it is not a wait loop.
 Targets may be local or remote if their owning daemon advertises support. Remote
-watches require upgraded daemons and relay; Pi targets need a plugin advertising
-`idle_state_v1`.
+watches require upgraded daemons and an admitted mesh link; Pi targets need a
+plugin advertising `idle_state_v1`.
 
 ## Commands
 
@@ -935,7 +935,7 @@ watches require upgraded daemons and relay; Pi targets need a plugin advertising
 `<to>` is an exact intercom session ID or a unique name. `--from` is a local
 watcher session ID, not a webhook endpoint shortcut; in a Codex shell it defaults
 to `codex/$CODEX_THREAD_ID`. Each command prints the subscription UUID, current
-state and delivery mode. There is no direct-relay subscription fallback when the
+state and delivery mode. There is no direct peer subscription fallback when the
 local daemon is absent.
 
 Delivery modes:

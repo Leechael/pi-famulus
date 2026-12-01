@@ -147,7 +147,7 @@ pi-famulus intercom mesh status --json
 pi-famulus status --json | jq '.messaging'
 ```
 
-The live status becomes `active`; `connected_peers` becomes at least `1` after the link is admitted. In M2, peers must already be directly reachable on the same LAN. There is no cross-network path, discovery service, NAT traversal, or hosted endpoint.
+The live status becomes `active`; `connected_peers` becomes at least `1` after the link is admitted. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
 
 ## Messaging status
 
