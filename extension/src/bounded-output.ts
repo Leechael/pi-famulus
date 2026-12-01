@@ -73,6 +73,9 @@ export class BoundedOutput {
       if (!stream) continue;
       this.sources.push(stream);
       stream.on("data", (d: Buffer) => this.append(d));
+      // Node 24 no longer clears a paused state when resume() is called after
+      // `end`; release it during the event, before finish() observes the source.
+      stream.once("end", () => stream.resume());
     }
   }
 
