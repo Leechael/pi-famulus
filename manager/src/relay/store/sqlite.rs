@@ -104,10 +104,7 @@ impl SqliteStore {
     }
 }
 
-fn run_with_busy_retry<T, F>(
-    connection: &mut Connection,
-    operation: F,
-) -> Result<T, StoreError>
+fn run_with_busy_retry<T, F>(connection: &mut Connection, operation: F) -> Result<T, StoreError>
 where
     F: Fn(&mut Connection) -> Result<T, StoreError>,
 {

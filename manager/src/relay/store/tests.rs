@@ -648,9 +648,9 @@ async fn sqlite_store_retries_busy_startup_migration() {
         .unwrap();
     let opening = {
         let path = path.0.clone();
-        tokio::spawn(async move {
-            SqliteStore::open(path, clock_at(1_000), Policy::default()).await
-        })
+        tokio::spawn(
+            async move { SqliteStore::open(path, clock_at(1_000), Policy::default()).await },
+        )
     };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     competitor.execute_batch("COMMIT").unwrap();
@@ -682,7 +682,11 @@ async fn sqlite_store_retries_busy_startup_recovery() {
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
     assert!(matches!(
-        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .as_slice(),
         [Outbound::Delivery(_)]
     ));
     drop(store);
@@ -693,22 +697,26 @@ async fn sqlite_store_retries_busy_startup_recovery() {
         .unwrap();
     let opening = {
         let path = path.0.clone();
-        tokio::spawn(async move {
-            SqliteStore::open(path, clock_at(1_000), Policy::default()).await
-        })
+        tokio::spawn(
+            async move { SqliteStore::open(path, clock_at(1_000), Policy::default()).await },
+        )
     };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     competitor.execute_batch("COMMIT").unwrap();
     let reopened = opening.await.unwrap().unwrap();
     let online_devices: i64 = competitor
-        .query_row("SELECT COUNT(*) FROM devices WHERE online != 0", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM devices WHERE online != 0",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let online_sessions: i64 = competitor
-        .query_row("SELECT COUNT(*) FROM sessions WHERE online != 0", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE online != 0",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let delivery_claims: i64 = competitor
         .query_row(
@@ -717,7 +725,10 @@ async fn sqlite_store_retries_busy_startup_recovery() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((online_devices, online_sessions, delivery_claims), (0, 0, 0));
+    assert_eq!(
+        (online_devices, online_sessions, delivery_claims),
+        (0, 0, 0)
+    );
     drop(reopened);
 }
 
@@ -1071,10 +1082,7 @@ async fn sqlite_store_unswept_due_rows_do_not_affect_reads_or_dedup() {
     assert_eq!(store.maintain().await.unwrap().expired, 64);
 
     let replacement = store
-        .submit(
-            &sender,
-            message("replacement", "pi/target", b"replacement"),
-        )
+        .submit(&sender, message("replacement", "pi/target", b"replacement"))
         .await
         .unwrap();
     assert_eq!(replacement.status, MessageStatus::Accepted);
@@ -1093,7 +1101,10 @@ async fn sqlite_store_unswept_due_rows_do_not_affect_reads_or_dedup() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(old_status, "accepted", "targeted due row was swept too early");
+    assert_eq!(
+        old_status, "accepted",
+        "targeted due row was swept too early"
+    );
     drop(connection);
 
     let due = store
