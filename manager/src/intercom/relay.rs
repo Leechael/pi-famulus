@@ -365,11 +365,22 @@ pub async fn call(rt: &Runtime, req: Value) -> Result<Value, String> {
 pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Result<Value, String> {
     let link_id = {
         let state = rt.state.lock().unwrap();
-        state
+        if let Ok(Some(id)) = state.links.mesh_for_label(machine) {
+            id
+        } else if let Some((id, _, _)) = state
             .links
-            .link_for_machine(machine)
-            .or_else(|| state.links.sole_link())
-            .ok_or("remote machine link is ambiguous or unavailable")?
+            .mesh_identity_rows()
+            .into_iter()
+            .find(|(_, _, fp)| fp == machine)
+        {
+            id
+        } else {
+            state
+                .links
+                .link_for_machine(machine)
+                .or_else(|| state.links.sole_link())
+                .ok_or("remote machine link is ambiguous or unavailable")?
+        }
     };
     call_on_link(rt, link_id, req).await
 }
