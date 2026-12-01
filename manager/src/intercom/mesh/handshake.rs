@@ -250,6 +250,32 @@ pub struct Established {
 
 #[cfg(feature = "test-clock")]
 impl Established {
+    pub async fn send_ping(&mut self) -> Result<(), String> {
+        use futures_util::{SinkExt, StreamExt};
+        self.stream
+            .send(Message::Ping(Vec::new().into()))
+            .await
+            .map_err(|error| error.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err("pong timeout".into());
+            }
+            match tokio::time::timeout(left, self.stream.next()).await {
+                Ok(Some(Ok(Message::Pong(_)))) => return Ok(()),
+                Ok(Some(Ok(Message::Ping(payload)))) => {
+                    let _ = self.stream.send(Message::Pong(payload)).await;
+                }
+                Ok(Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Frame(_)))) => {}
+                Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                    return Err("stream closed".into());
+                }
+                Err(_) => return Err("pong timeout".into()),
+            }
+        }
+    }
+
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
         use futures_util::SinkExt;
         self.stream

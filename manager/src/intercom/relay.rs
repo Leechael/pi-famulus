@@ -90,10 +90,10 @@ impl Drop for PendingCall<'_> {
         }
     }
 }
-fn is_control(frame: &Value) -> bool {
+pub(super) fn is_control(frame: &Value) -> bool {
     matches!(str_field(frame, "type"), "idle_cancel" | "idle_notice")
 }
-fn park_controls(link: &mut LinkState, mut frames: std::collections::VecDeque<Value>) {
+pub(super) fn park_controls(link: &mut LinkState, mut frames: std::collections::VecDeque<Value>) {
     frames.append(&mut link.control_outbox);
     link.control_outbox = frames;
     while link.control_outbox.len() > 256 {
@@ -101,7 +101,7 @@ fn park_controls(link: &mut LinkState, mut frames: std::collections::VecDeque<Va
         eprintln!("intercom relay: outbox full; dropped oldest idle control");
     }
 }
-fn take_parked_controls(
+pub(super) fn take_parked_controls(
     state: &mut super::State,
     link_id: LinkId,
 ) -> std::collections::VecDeque<Value> {
@@ -379,11 +379,22 @@ pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Res
         {
             id
         } else {
+            let mesh = state.links.mesh_count() > 0;
             state
                 .links
                 .link_for_machine(machine)
-                .or_else(|| state.links.sole_link())
-                .ok_or("remote machine link is ambiguous or unavailable")?
+                .or_else(|| {
+                    if mesh {
+                        None
+                    } else {
+                        state.links.sole_link()
+                    }
+                })
+                .ok_or(if mesh {
+                    "unknown machine"
+                } else {
+                    "remote machine link is ambiguous or unavailable"
+                })?
         }
     };
     call_on_link(rt, link_id, req).await
@@ -1143,7 +1154,7 @@ const DELIVERY_WORKERS: usize = 32;
 const REMOTE_OP_TASKS: usize = 64;
 /// Spawns session-owned operation work, returning false when the pool is at
 /// capacity so the caller can reject before any task exists.
-fn spawn_remote_op(
+pub(super) fn spawn_remote_op(
     tasks: &mut tokio::task::JoinSet<()>,
     work: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> bool {
@@ -1161,6 +1172,21 @@ pub(super) fn snapshot_rows(rows: Vec<Value>) -> Vec<Value> {
         })
         .map(super::public_row)
         .collect()
+}
+
+pub(super) fn snapshot_rows_with_webhooks(rt: &Runtime, sessions: Vec<Value>) -> Vec<Value> {
+    let mut rows = snapshot_rows(sessions);
+    for endpoint in &rt.cfg.endpoints {
+        rows.push(json!({
+            "id": format!("webhook/{}", endpoint.name),
+            "name": endpoint.name,
+            "harness": "webhook",
+            "status": "idle",
+            "cwd": "",
+            "plaintext": true
+        }));
+    }
+    rows
 }
 /// Sent rows the relay directory does not list under one of `ours`. A hosted
 /// relay keeps each session id with the device that published it first, so a

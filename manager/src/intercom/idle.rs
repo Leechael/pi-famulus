@@ -432,17 +432,7 @@ impl Runtime {
                 // watcher; the authenticated relay validates this snapshot.
                 // Rows cross to the relay, so internal fields (`_`-prefixed
                 // routing state and the host-only pid) must be stripped first.
-                let sessions: Vec<_> = self
-                    .directory()
-                    .await
-                    .into_iter()
-                    .filter(|row| {
-                        (str_field(row, "machine_id").is_empty()
-                            || str_field(row, "machine_id") == self.machine)
-                            && !str_field(row, "id").starts_with("webhook/")
-                    })
-                    .map(super::public_row)
-                    .collect();
+                let sessions = super::relay::snapshot_rows_with_webhooks(self, self.directory().await);
                 let link_id = remote_link.ok_or("remote target has no link provenance")?;
                 let writer = self
                     .state

@@ -1586,16 +1586,15 @@ async fn session(
         if connection.generation != generation {
             return;
         }
-        connection.writer = Some(tx.clone());
         connection.message_ids = true;
         state.mesh.mesh_links = state.links.mesh_count();
     }
-    let deliveries = relay::delivery_lanes(&rt, id);
+    let deliveries = std::sync::Arc::new(relay::delivery_lanes(&rt, id));
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     if *stop.borrow() {
         close_replaced(&mut stream).await;
-        teardown(&rt, id, peer_id, &fp, generation);
+        teardown(&rt, id, peer_id, &fp, generation, &mut rx);
         return;
     }
     let (sink, mut incoming) = stream.split();
@@ -1609,6 +1608,37 @@ async fn session(
             }
         }
     });
+    loop {
+        let parked = {
+            let mut state = rt.state.lock().unwrap();
+            if !state.links.contains(id) {
+                drop(state);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            }
+            let parked = relay::take_parked_controls(&mut state, id);
+            if parked.is_empty() {
+                if state.links.get(id).connection.generation != generation {
+                    drop(state);
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                    return;
+                }
+                state.links.get_mut(id).connection.writer = Some(tx.clone());
+                break;
+            }
+            parked
+        };
+        for frame in parked {
+            if enqueue_write(&out_tx, Message::Text(frame.to_string().into()))
+                .await
+                .is_err()
+            {
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            }
+        }
+    }
+    let mut op_tasks = tokio::task::JoinSet::new();
     let mut last_snapshot = String::new();
     let mut last_publish_ms = 0;
     let mut snapshot_oversize_logged = false;
@@ -1621,7 +1651,7 @@ async fn session(
     )
     .await
     {
-        teardown(&rt, id, peer_id, &fp, generation);
+        teardown(&rt, id, peer_id, &fp, generation, &mut rx);
         return;
     }
     if admitted.kind == CredentialKind::First {
@@ -1656,7 +1686,7 @@ async fn session(
     loop {
         if stale_generation(&rt, peer_id, generation) {
             let _ = enqueue_write(&out_tx, Message::Close(None)).await;
-            end_session(&rt, id, peer_id, &fp, generation);
+            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
         let now = rt.clock.now_ms();
@@ -1670,7 +1700,7 @@ async fn session(
             )
             .await
             {
-                teardown(&rt, id, peer_id, &fp, generation);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
             snap_deadline = now.saturating_add(SNAPSHOT_DEBOUNCE_MS);
@@ -1691,7 +1721,7 @@ async fn session(
         };
         if now >= expiry {
             let _ = enqueue_write(&out_tx, Message::Close(None)).await;
-            teardown(&rt, id, peer_id, &fp, generation);
+            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
         let until_ping = Duration::from_millis(ping_deadline.saturating_sub(now).max(1));
@@ -1706,12 +1736,12 @@ async fn session(
             }
             _ = stop.changed() => {
                 let _ = enqueue_write(&out_tx, Message::Close(None)).await;
-                teardown(&rt, id, peer_id, &fp, generation);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-expiry", until_expiry) => {
                 let _ = enqueue_write(&out_tx, Message::Close(None)).await;
-                teardown(&rt, id, peer_id, &fp, generation);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-snapshot", until_snap) => {
@@ -1719,19 +1749,19 @@ async fn session(
                 continue;
             }
             _ = rt.clock.sleep("intercom-mesh-pong", until_pong.unwrap_or(Duration::from_secs(365 * 86400))), if pong_deadline.is_some() => {
-                teardown(&rt, id, peer_id, &fp, generation);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() => {
                 if enqueue_write(&out_tx, Message::Ping(Vec::new().into())).await.is_err() {
-                    teardown(&rt, id, peer_id, &fp, generation);
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
                 pong_deadline = Some(rt.clock.now_ms().saturating_add(PONG_WAIT.as_millis() as u64));
             }
             packet = rx.recv() => {
                 let Some(packet) = packet else {
-                    teardown(&rt, id, peer_id, &fp, generation);
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 };
                 let rpc_id = str_field(&packet.value, "id").to_string();
@@ -1739,7 +1769,7 @@ async fn session(
                 let sent = enqueue_write(&out_tx, Message::Text(text.into())).await;
                 drop(packet.fence);
                 if sent.is_err() {
-                    teardown(&rt, id, peer_id, &fp, generation);
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
                 if !rpc_id.is_empty() {
@@ -1753,7 +1783,7 @@ async fn session(
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
                         if enqueue_write(&out_tx, Message::Pong(payload)).await.is_err() {
-                            teardown(&rt, id, peer_id, &fp, generation);
+                            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         }
                     }
@@ -1771,10 +1801,71 @@ async fn session(
                                 })),
                             )
                             .await;
-                            teardown(&rt, id, peer_id, &fp, generation);
+                            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         };
-                        if !dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
+                        let kind = str_field(&v, "type");
+                        let slow = matches!(
+                            kind,
+                            "send"
+                                | "idle_subscribe"
+                                | "idle_cancel"
+                                | "idle_notice"
+                                | "status"
+                                | "workspace_list"
+                                | "workspace_create"
+                                | "workspace_close"
+                                | "session_create"
+                                | "session_close"
+                                | "agent_prompt"
+                                | "agent_keys"
+                                | "agent_read"
+                                | "agent_wait"
+                        );
+                        if slow {
+                            let rpc_id = v["id"].clone();
+                            let spawned = relay::spawn_remote_op(&mut op_tasks, {
+                                let rt = rt.clone();
+                                let out_tx = out_tx.clone();
+                                let deliveries = deliveries.clone();
+                                async move {
+                                    let _ = dispatch_frame(
+                                        &rt,
+                                        &out_tx,
+                                        id,
+                                        generation,
+                                        deliveries.as_ref(),
+                                        v,
+                                    )
+                                    .await;
+                                }
+                            });
+                            if !spawned && !rpc_id.is_null() && rpc_id.as_str() != Some("") {
+                                let reply = json!({
+                                    "type": "error",
+                                    "id": rpc_id,
+                                    "rpc_reply": true,
+                                    "code": "unavailable",
+                                    "message": "mesh operation capacity reached; retry later"
+                                });
+                                if enqueue_write(&out_tx, Message::Text(reply.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                                    return;
+                                }
+                            }
+                        } else if !dispatch_frame(
+                            &rt,
+                            &out_tx,
+                            id,
+                            generation,
+                            deliveries.as_ref(),
+                            v,
+                        )
+                        .await
+                        {
                             let _ = enqueue_write(
                                 &out_tx,
                                 Message::Close(Some(CloseFrame {
@@ -1783,7 +1874,7 @@ async fn session(
                                 })),
                             )
                             .await;
-                            teardown(&rt, id, peer_id, &fp, generation);
+                            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         }
                     }
@@ -1796,11 +1887,11 @@ async fn session(
                             })),
                         )
                         .await;
-                        teardown(&rt, id, peer_id, &fp, generation);
+                        teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                         return;
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                        teardown(&rt, id, peer_id, &fp, generation);
+                        teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                         return;
                     }
                     Some(Ok(Message::Frame(_))) => {}
@@ -1835,17 +1926,7 @@ async fn publish_snapshot(
             .collect()
     };
     sessions.extend(rt.native.list().await);
-    let mut rows = relay::snapshot_rows(sessions);
-    for endpoint in &rt.cfg.endpoints {
-        rows.push(json!({
-            "id": format!("webhook/{}", endpoint.name),
-            "name": endpoint.name,
-            "harness": "webhook",
-            "status": "idle",
-            "cwd": "",
-            "plaintext": true
-        }));
-    }
+    let rows = relay::snapshot_rows_with_webhooks(rt, sessions);
     let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
@@ -2135,6 +2216,21 @@ async fn handle_mesh_send(
         }
         Err(message) => return error("unknown_session", &message),
     };
+    {
+        let mut state = rt.state.lock().unwrap();
+        if state.incoming.already_has(mid) {
+            return json!({
+                "type": "send",
+                "id": req_id,
+                "rpc_reply": true,
+                "message_id": mid,
+                "status": if webhook { "delivered" } else { "accepted" }
+            });
+        }
+        if webhook {
+            state.remember_injection(mid, &session_id, None);
+        }
+    }
     if webhook {
         let from = {
             let state = rt.state.lock().unwrap();
@@ -2172,19 +2268,6 @@ async fn handle_mesh_send(
     }
     if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
         return error("protocol", &message);
-    }
-    {
-        let state = rt.state.lock().unwrap();
-        if state.incoming.already_has(mid)
-        {
-            return json!({
-                "type": "send",
-                "id": req_id,
-                "rpc_reply": true,
-                "message_id": mid,
-                "status": "accepted"
-            });
-        }
     }
     let deliver = json!({
         "type": "deliver",
@@ -2257,7 +2340,55 @@ fn stale_generation(rt: &Shared, peer_id: [u8; 32], generation: u64) -> bool {
         .is_none_or(|row| row.generation != generation)
 }
 
-fn teardown(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
+fn teardown(
+    rt: &Shared,
+    id: LinkId,
+    peer_id: [u8; 32],
+    fp: &str,
+    generation: u64,
+    rx: &mut mpsc::Receiver<crate::intercom::Push>,
+) {
+    rx.close();
+    let mut unsent = std::collections::VecDeque::new();
+    while let Ok(frame) = rx.try_recv() {
+        if relay::is_control(&frame.value) {
+            unsent.push_back(frame.value);
+        }
+    }
+    let writer = {
+        let mut state = rt.state.lock().unwrap();
+        let Some(link) = state.links.try_get_mut(id) else {
+            end_session(rt, id, peer_id, fp, generation);
+            return;
+        };
+        if link.connection.generation == generation {
+            link.connection.writer = None;
+            relay::park_controls(link, unsent);
+            None
+        } else {
+            relay::park_controls(link, unsent);
+            let writer = link.connection.writer.clone();
+            let parked = relay::take_parked_controls(&mut state, id);
+            Some((writer, parked))
+        }
+    };
+    if let Some((writer, parked)) = writer {
+        let mut stranded = std::collections::VecDeque::new();
+        if let Some(writer) = writer {
+            for frame in parked {
+                if writer.try_send(frame.clone().into()).is_err() {
+                    stranded.push_back(frame);
+                }
+            }
+        } else {
+            stranded = parked;
+        }
+        if !stranded.is_empty() {
+            if let Some(link) = rt.state.lock().unwrap().links.try_get_mut(id) {
+                relay::park_controls(link, stranded);
+            }
+        }
+    }
     end_session(rt, id, peer_id, fp, generation);
 }
 

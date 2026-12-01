@@ -1537,10 +1537,10 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
         root.let_pass(250);
     }
     let mut cli = leaf.connect();
-    let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"]}));
+    let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"],"machine":"rooty"}));
     assert_ne!(shell["ok"], true, "typed into a shell pane: {shell}");
     herdr.drain();
-    let keys = cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
+    let keys = cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
     assert!(keys.get("error").is_none(), "{keys}");
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
 }
@@ -1569,11 +1569,13 @@ fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
         root.let_pass(250);
     }
     let mut cli = leaf.connect();
-    cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
+    cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
     herdr.set_panes(vec![json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/shell"})]);
     herdr.drain();
-    let shell = cli.call(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["c"]}));
+    root.let_pass(250);
+    leaf.let_pass(250);
+    let shell = cli.call(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["c"],"machine":"rooty"}));
     assert_ne!(shell["ok"], true, "typed into a reassigned shell pane: {shell}");
     let deadline = Instant::now() + Duration::from_millis(400);
     while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -1596,7 +1598,7 @@ fn mesh_herdr_started_agents_have_no_permission_bypass() {
         json!(["--permission-mode", "bypassPermissions"]),
     ] {
         let reply = cli.call(json!({
-            "op":"session_create","name":"Created Pi","cwd":cwd,"agent":"claude","args":args
+            "op":"session_create","name":"Created Pi","cwd":cwd,"agent":"claude","args":args,"machine":"rooty"
         }));
         assert_ne!(reply["ok"], true, "bypass args accepted: {args} {reply}");
     }
@@ -1644,13 +1646,13 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     let created = leaf_cli.ok(json!({"op":"workspace_create","name":"Project","cwd":cwd,"machine":"rooty"}));
     assert!(created.get("error").is_none(), "{created}");
     assert_eq!(herdr.request("workspace.create")["params"]["cwd"], json!(cwd));
-    let mut other_cli = other.connect();
-    let foreign = other_cli.call(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
-    assert_ne!(foreign["ok"], true, "other closed leaf workspace: {foreign}");
     herdr.set_panes(vec![json!({
         "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
         "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
     })]);
+    let mut other_cli = other.connect();
+    let foreign = other_cli.call(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
+    assert_ne!(foreign["ok"], true, "other closed leaf workspace: {foreign}");
     let own = leaf_cli.ok(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
     assert!(own.get("error").is_none(), "{own}");
     assert_eq!(herdr.request("workspace.close")["params"]["workspace_id"], "ws-new");
