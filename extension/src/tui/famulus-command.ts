@@ -3,7 +3,6 @@
  * whether messaging reaches its relay, and the settings pages.
  */
 import { execFile } from "node:child_process";
-import { dirname } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { ManagerError, type ManagerClient, type MessagingStatus } from "../manager-client";
@@ -21,8 +20,6 @@ export interface FamulusCommandDeps {
   messagingEnabled?: boolean;
   /** `<binary> --version`; null when it cannot be run. */
   binaryVersion?: (path: string) => Promise<string | null>;
-  /** Exchange an enrollment token using the current messaging configuration. */
-  enrollMessagingToken?: (token: string) => Promise<void>;
 }
 
 export interface FamulusInfo {
@@ -102,17 +99,6 @@ export function readBinaryVersion(path: string): Promise<string | null> {
   });
 }
 
-export function exchangeMessagingToken(managerPath: string | null, configPath: string, token: string): Promise<void> {
-  if (!managerPath) return Promise.reject(new Error("pi-famulus binary is unavailable."));
-  return new Promise((resolve, reject) => {
-    execFile(managerPath, ["--home", dirname(configPath), "intercom", "enroll", "--token", token],
-      { timeout: 25_000, windowsHide: true }, (error, _stdout, stderr) => {
-        if (error) reject(new Error(stderr.trim() || `Device enrollment failed (${error.code ?? "command failed"}).`));
-        else resolve();
-      });
-  });
-}
-
 const STATUS_TIMEOUT_MS = 2000;
 
 async function readMessaging(client: ManagerClient): Promise<MessagingStatus | null> {
@@ -171,7 +157,6 @@ function showOverview(
   ctx: ExtensionCommandContext,
   info: FamulusInfo,
   configPath: string,
-  enrollMessagingToken: (token: string) => Promise<void>,
 ): Promise<OverviewChoice> {
   const piTui = loadPiTui();
   if (!piTui) {
@@ -184,8 +169,6 @@ function showOverview(
       tui: piTui,
       theme,
       configPath,
-      messaging: info.messaging,
-      enrollMessagingToken,
       requestRender: () => tui.requestRender(),
       notice: (text: string, error = false) => {
         notice = theme.fg(error ? "error" : "success", text);
@@ -254,8 +237,7 @@ export function registerFamulusCommand(pi: ExtensionAPI, deps: FamulusCommandDep
         return;
       }
       while (true) {
-        const action = await showOverview(ctx, await collectFamulusInfo(deps), deps.configPath,
-          deps.enrollMessagingToken ?? ((token) => exchangeMessagingToken(deps.managerPath, deps.configPath, token)));
+        const action = await showOverview(ctx, await collectFamulusInfo(deps), deps.configPath);
         if (action === "reconnect") {
           const outcome = await requestMessagingReconnect(deps.getClient());
           ctx.ui.notify(outcome.text, outcome.error ? "error" : "info");

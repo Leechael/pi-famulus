@@ -5,7 +5,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
-import type { MessagingStatus } from "../manager-client";
 import type { PiTuiInteractive, PiTuiModule, PiTuiSettingItem, PiTuiSettingsListTheme } from "./pi-tui-load";
 
 type Kind = "int" | "text" | "secret" | "bool" | "enum" | "duration";
@@ -104,7 +103,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       { path: ["messaging", "enabled"], kind: "bool", default: "false", description: "Opt in to cross-session messaging tools, commands, and connections.", applies: "reload the extension and restart the manager daemon to apply" },
       { path: ["messaging", "name"], kind: "text", default: hostname(), description: "Device name shown to peers; the hostname when unset." },
       { path: ["messaging", "server"], kind: "text", default: "https://127.0.0.1:8443", description: "Relay server URL." },
-      { path: ["messaging", "token"], kind: "secret", default: "not set", description: "Enrollment token; Enter exchanges it for a saved device credential. The token is not stored.", applies: "exchanges immediately" },
+      { path: ["messaging", "token"], kind: "secret", default: "not set", description: "Existing device credential used by the legacy relay session." },
       { path: ["messaging", "localOnly"], kind: "bool", default: "false", description: "Only local sessions, no relay. Enable explicitly for local-only messaging." },
       { path: ["messaging", "remoteMessages"], kind: "enum", values: ["allow", "refuse"], default: "allow", description: "Whether messages from other machines are accepted." },
       { path: ["messaging", "tlsInsecure"], kind: "bool", default: "false", description: "Skip relay TLS certificate verification." },
@@ -217,9 +216,6 @@ export interface SettingsPageDeps {
   tui: PiTuiModule;
   theme: { fg(color: string, text: string): string };
   configPath: string;
-  /** What the manager reported; null when it is unreachable or silent. */
-  messaging?: MessagingStatus | null;
-  enrollMessagingToken(token: string): Promise<void>;
   requestRender(): void;
   /** Report a save or its failure under the list. */
   notice(text: string, error?: boolean): void;
@@ -237,12 +233,6 @@ export function listTheme(theme: SettingsPageDeps["theme"]): PiTuiSettingsListTh
 
 const keyOf = (spec: SettingSpec) => spec.path.join(".");
 
-/** The token is removed after enrollment, so the row shows enrollment instead. */
-function enrollmentValue(messaging: SettingsPageDeps["messaging"]): string {
-  if (!messaging) return "unknown";
-  return messaging.device_id ? `enrolled · device ${messaging.device_id.slice(0, 8)}` : "not enrolled";
-}
-
 function describe(spec: SettingSpec & { applies?: string }, section: SettingsSection, raw: unknown): string {
   const state = raw === undefined ? `not set (default ${spec.default})` : `default ${spec.default}`;
   return `${spec.description} · ${state} · ${spec.applies ?? section.applies}`;
@@ -253,7 +243,7 @@ function valueEditor(
   deps: SettingsPageDeps,
   spec: SettingSpec,
   raw: unknown,
-  save: (value: unknown) => boolean | Promise<boolean>,
+  save: (value: unknown) => boolean,
   done: (shown?: string) => void,
 ): PiTuiInteractive {
   const input = new deps.tui.Input();
@@ -267,7 +257,6 @@ function valueEditor(
       ? "enter save · empty keeps the current value · esc cancel"
       : `enter save · empty resets to ${spec.default} · esc cancel`;
   let error = "";
-  let pending = false;
   input.onSubmit = (text) => {
     if (spec.kind === "secret" && text.trim() === "") return done();
     const parsed = parseInput(spec, text);
@@ -277,18 +266,7 @@ function valueEditor(
       return;
     }
     error = "";
-    const saved = save(parsed.value);
-    if (typeof saved === "boolean") {
-      if (saved) done(displayValue(spec, parsed.value));
-    } else {
-      pending = true;
-      deps.requestRender();
-      void saved.then((success) => {
-        pending = false;
-        if (success) done("enrolled");
-        deps.requestRender();
-      });
-    }
+    if (save(parsed.value)) done(displayValue(spec, parsed.value));
   };
   input.onEscape = () => done();
   return {
@@ -296,12 +274,12 @@ function valueEditor(
       deps.theme.fg("accent", keyOf(spec)),
       deps.theme.fg("dim", spec.description),
       "",
-      ...(pending ? [deps.theme.fg("dim", "Exchanging token...")] : input.render(width)),
+      ...input.render(width),
       "",
-      error ? deps.theme.fg("error", error) : deps.theme.fg("dim", pending ? "Waiting for enrollment response" : hint),
+      error ? deps.theme.fg("error", error) : deps.theme.fg("dim", hint),
     ],
     invalidate: () => input.invalidate(),
-    handleInput: (data) => { if (!pending) input.handleInput(data); },
+    handleInput: (data) => input.handleInput(data),
   };
 }
 
@@ -315,19 +293,7 @@ export function sectionPage(deps: SettingsPageDeps, section: SettingsSection, cl
     config = {};
   }
   const specs = new Map(section.specs.map((spec) => [keyOf(spec), spec]));
-  const enroll = async (token: string): Promise<boolean> => {
-    try {
-      await deps.enrollMessagingToken(token);
-      setConfigValue(deps.configPath, ["messaging", "token"], undefined);
-      deps.notice("Device enrolled; device credential saved.");
-      return true;
-    } catch (error) {
-      deps.notice(`Device enrollment failed: ${(error as Error).message.replaceAll(token, "[redacted]")}`, true);
-      return false;
-    }
-  };
-  const save = (spec: SettingSpec & { applies?: string }, value: unknown): boolean | Promise<boolean> => {
-    if (keyOf(spec) === "messaging.token") return enroll(value as string);
+  const save = (spec: SettingSpec & { applies?: string }, value: unknown): boolean => {
     try {
       setConfigValue(deps.configPath, spec.path, value);
     } catch (error) {
@@ -339,14 +305,11 @@ export function sectionPage(deps: SettingsPageDeps, section: SettingsSection, cl
   };
   const items: PiTuiSettingItem[] = section.specs.map((spec) => {
     const raw = lookup(config, spec.path);
-    const isToken = keyOf(spec) === "messaging.token";
     const item: PiTuiSettingItem = {
       id: keyOf(spec),
       label: spec.path[spec.path.length - 1],
-      description: isToken
-        ? `Entering a token ${deps.messaging?.device_id ? "re-enrolls" : "enrolls"} this device. ${spec.description} · ${spec.applies}`
-        : describe(spec, section, raw),
-      currentValue: isToken ? enrollmentValue(deps.messaging) : displayValue(spec, raw),
+      description: describe(spec, section, raw),
+      currentValue: displayValue(spec, raw),
     };
     if (spec.kind === "bool") item.values = ["true", "false"];
     else if (spec.kind === "enum") item.values = spec.values;
