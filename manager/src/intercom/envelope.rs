@@ -75,7 +75,8 @@ impl std::error::Error for EnvelopeError {}
 pub(crate) struct VerifiedDevice {
     spki: Vec<u8>,
     device_id: [u8; ID_LEN],
-    not_after_ms: u64,
+    credential_not_before_ms: u64,
+    credential_not_after_ms: u64,
 }
 
 impl VerifiedDevice {
@@ -84,12 +85,14 @@ impl VerifiedDevice {
         credential: &[u8],
         now_ms: u64,
     ) -> Result<Self, EnvelopeError> {
-        let verified = identity::verify_anywhere(trusted_root_spki, credential, now_ms)
-            .map_err(|_| EnvelopeError::InvalidCredential)?;
+        let verified =
+            identity::verify_anywhere_with_validity(trusted_root_spki, credential, now_ms)
+                .map_err(|_| EnvelopeError::InvalidCredential)?;
         Ok(Self {
-            device_id: device_id(&verified.spki),
-            spki: verified.spki,
-            not_after_ms: verified.not_after,
+            device_id: device_id(verified.spki()),
+            spki: verified.spki().to_vec(),
+            credential_not_before_ms: verified.not_before(),
+            credential_not_after_ms: verified.not_after(),
         })
     }
 
@@ -98,11 +101,14 @@ impl VerifiedDevice {
     }
 
     pub(crate) fn not_after_ms(&self) -> u64 {
-        self.not_after_ms
+        self.credential_not_after_ms
     }
 
     fn validate_at(&self, now_ms: u64) -> Result<(), EnvelopeError> {
-        if now_ms >= self.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
+        if now_ms < self.credential_not_before_ms.saturating_sub(CLOCK_SKEW_MS) {
+            return Err(EnvelopeError::InvalidCredential);
+        }
+        if now_ms >= self.credential_not_after_ms.saturating_add(CLOCK_SKEW_MS) {
             return Err(EnvelopeError::InvalidCredential);
         }
         Ok(())
@@ -232,7 +238,7 @@ pub(crate) fn seal(
     }
     recipient.validate_at(now_ms).map_err(map_prekey_error)?;
     sender.validate_at(now_ms)?;
-    routing.validate_for_seal(sender.not_after_ms)?;
+    routing.validate_for_seal(sender.credential_not_after_ms)?;
     if routing.created_at_ms > now_ms.saturating_add(CLOCK_SKEW_MS) {
         return Err(EnvelopeError::CreatedInFuture);
     }
@@ -298,7 +304,9 @@ pub(crate) fn open(
         parsed.signature,
     )
     .map_err(|_| EnvelopeError::InvalidSignature)?;
-    parsed.routing.validate_for_open(sender.not_after_ms)?;
+    parsed
+        .routing
+        .validate_for_open(sender.credential_not_after_ms)?;
     sender.validate_at(effective_now)?;
     if parsed.routing.created_at_ms > effective_now.saturating_add(CLOCK_SKEW_MS) {
         return Err(EnvelopeError::CreatedInFuture);
@@ -309,7 +317,7 @@ pub(crate) fn open(
     let private_key = prekeys
         .key_for_open(parsed.suite, &parsed.prekey_id, effective_now)
         .map_err(map_prekey_error)?;
-    open_ciphertext(parsed, &private_key)
+    open_ciphertext(parsed, private_key)
 }
 
 fn open_ciphertext(
@@ -738,7 +746,7 @@ mod tests {
                 .key_for_open(parsed.suite, &parsed.prekey_id, fixture.now)
                 .unwrap();
             assert_eq!(
-                open_ciphertext(parsed, &private_key),
+                open_ciphertext(parsed, private_key),
                 Err(EnvelopeError::OpenFailed),
                 "routing case {case} was not bound as HPKE AAD"
             );
@@ -751,14 +759,27 @@ mod tests {
         let envelope = fixture.seal(fixture.routing_at(fixture.now));
         let positions = offsets(envelope.as_bytes());
         let signature = &envelope.as_bytes()[positions.signature..];
-        let covered_offsets = [0, 1, 3, 3 + ID_LEN, 3 + 2 * ID_LEN];
+        let canonical_wire = &envelope.as_bytes()[..positions.signature];
+        let mut literal_transcript = b"pi-famulus envelope v1".to_vec();
+        literal_transcript.push(0);
+        literal_transcript.extend_from_slice(canonical_wire);
+        identity::verify_device_signature(
+            &fixture.sender_device.spki,
+            &literal_transcript,
+            signature,
+        )
+        .unwrap();
 
+        let covered_offsets = [0, 1, 3, 3 + ID_LEN, 3 + 2 * ID_LEN];
         for offset in covered_offsets {
-            let mut unsigned = envelope.as_bytes()[..positions.signature].to_vec();
-            unsigned[offset] ^= 1;
+            let mut mutated_wire = canonical_wire.to_vec();
+            mutated_wire[offset] ^= 1;
+            let mut mutated_transcript = b"pi-famulus envelope v1".to_vec();
+            mutated_transcript.push(0);
+            mutated_transcript.extend_from_slice(&mutated_wire);
             assert!(identity::verify_device_signature(
                 &fixture.sender_device.spki,
-                &signed_message(&unsigned),
+                &mutated_transcript,
                 signature,
             )
             .is_err());
@@ -863,6 +884,95 @@ mod tests {
                 Err(expected)
             );
         }
+    }
+
+    #[test]
+    fn seal_and_open_reject_before_sender_credential_lower_skew_boundary() {
+        let now = 1_000_000;
+        let sender_not_before = now + 2 * CLOCK_SKEW_MS;
+        let rejected_now = sender_not_before - CLOCK_SKEW_MS - 1;
+        let recipient_dir = temp_dir("sender-lower-recipient");
+        let sender_dir = temp_dir("sender-lower-sender");
+        let mut recipient =
+            RootAuthority::init(&recipient_dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let invite = recipient
+            .authority
+            .create_invite(now, 14 * PREKEY_LIFETIME_MS, Vec::new())
+            .unwrap();
+        let sender = join_local(
+            &sender_dir,
+            invite.expose_secret(),
+            "sender",
+            sender_not_before,
+        )
+        .unwrap();
+        let sender_device = VerifiedDevice::verify(
+            recipient.authority.root_spki(),
+            sender.credential.as_bytes(),
+            sender_not_before,
+        )
+        .unwrap();
+        let mut ring = PrekeyRing::default();
+        let announcement = ring
+            .current_or_rotate(
+                &recipient.device,
+                recipient.credential.as_bytes(),
+                recipient.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let prekey = verify_announcement(
+            recipient.authority.root_spki(),
+            &announcement,
+            sender_not_before,
+        )
+        .unwrap();
+        let routing = Routing::new(
+            "pi/target",
+            "pi/sender",
+            "pi/reply",
+            "delegate",
+            "message-lower-bound",
+            sender_not_before,
+            sender_device.not_after_ms(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            seal(
+                &sender.device,
+                &sender_device,
+                prekey.device_id(),
+                &prekey,
+                rejected_now,
+                routing.clone(),
+                b"secret payload",
+            ),
+            Err(EnvelopeError::InvalidCredential)
+        ));
+        let envelope = seal(
+            &sender.device,
+            &sender_device,
+            prekey.device_id(),
+            &prekey,
+            sender_not_before,
+            routing,
+            b"secret payload",
+        )
+        .unwrap();
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                prekey.device_id(),
+                &sender_device,
+                &mut ring,
+                rejected_now,
+            ),
+            Err(EnvelopeError::InvalidCredential)
+        );
+
+        std::fs::remove_dir_all(recipient_dir).unwrap();
+        std::fs::remove_dir_all(sender_dir).unwrap();
     }
 
     #[test]
