@@ -34,11 +34,11 @@ export interface FamulusInfo {
   messaging: MessagingStatus | null;
 }
 
-const RELAY_STATES: Record<string, string> = {
-  disabled: "disabled",
-  connected: "connected",
-  disconnected: "disconnected",
-  local_only: "local-only",
+const MESH_STATES: Record<string, string> = {
+  inactive: "inactive",
+  localOnly: "local-only",
+  active: "active",
+  unavailable: "unavailable",
 };
 
 function singleLine(text: string): string {
@@ -48,29 +48,11 @@ function singleLine(text: string): string {
 export function formatMessaging(info: FamulusInfo): string {
   const m = info.messaging;
   if (!m) return info.daemon ? "not reported by this manager" : "unknown (manager not connected)";
-  const state = RELAY_STATES[m.state] ?? "unavailable";
-  let label = m.name && RELAY_STATES[m.state] ? `${state} · ${singleLine(m.name)}` : state;
-  if (m.state === "disconnected" && typeof m.retry_at_ms === "number") {
-    const seconds = Math.ceil((m.retry_at_ms - Date.now()) / 1000);
-    label += seconds > 0 ? ` · retry in ${seconds}s` : " · retrying";
-  }
+  const state = MESH_STATES[m.state] ?? "unavailable";
+  const peers = m.state === "active" ? ` · ${m.connected_peers ?? 0} peer${m.connected_peers === 1 ? "" : "s"}` : "";
+  const name = m.name && MESH_STATES[m.state] ? ` · ${singleLine(m.name)}` : "";
   const error = singleLine(m.error ?? "");
-  const count = m.conflicts?.length ?? 0;
-  const conflicts = count ? ` · ${count} session${count === 1 ? "" : "s"} unpublished` : "";
-  return `${label}${conflicts}${error ? ` (${error})` : ""}`;
-}
-
-/** Why some local sessions are invisible to peers, one entry per session. */
-export function formatConflicts(m: MessagingStatus | null): string {
-  if (!m?.conflicts?.length) return "";
-  const rows = m.conflicts.map((c) => {
-    const id = singleLine(c.id);
-    const name = singleLine(c.name);
-    const who = name && name !== id ? `${name} (${id})` : id;
-    const owner = singleLine(c.owner);
-    return owner ? `${who} owned by ${owner}` : `${who} not listed`;
-  });
-  return `Unpublished: ${rows.join("; ")}`;
+  return `${state}${peers}${name}${error ? ` (${error})` : ""}`;
 }
 
 export function formatFamulusInfo(info: FamulusInfo): string {
@@ -126,7 +108,7 @@ export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<Famu
     daemon: connected ? client?.managerInfo() ?? null : null,
     daemonError: connected ? "" : client?.lastError() ?? "",
     messaging: deps.messagingEnabled === false
-      ? { state: "disabled", name: "" }
+      ? { state: "inactive", name: "", connected_peers: 0 }
       : connected && client ? await readMessaging(client) : null,
   };
 }
@@ -134,7 +116,7 @@ export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<Famu
 type OverviewChoice = "reload" | "reconnect" | undefined;
 
 /** Whether "Reconnect messaging now" makes sense for what the manager reported. */
-const canReconnect = (m: MessagingStatus | null) => m?.state === "disconnected" || m?.state === "unavailable" || m?.state === "inactive";
+const canReconnect = (m: MessagingStatus | null) => m?.state === "active";
 
 /** Ask the manager to wake mesh dialers now; the notice text says how that went. */
 export async function requestMessagingReconnect(client: ManagerClient | null): Promise<{ text: string; error: boolean }> {
@@ -212,8 +194,6 @@ function showOverview(
         })];
         const error = singleLine(info.messaging?.error ?? "");
         if (error) lines.push(...wrapTextWithAnsi(theme.fg("error", `Messaging error: ${error}`), width));
-        const conflicts = formatConflicts(info.messaging);
-        if (conflicts) lines.push(...wrapTextWithAnsi(theme.fg("warning", conflicts), width));
         lines.push("", ...list.render(width));
         if (notice) lines.push("", ...wrapTextWithAnsi(notice, width));
         return lines.map((line) => truncateToWidth(line, width));

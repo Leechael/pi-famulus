@@ -108,7 +108,7 @@ fn mesh_without_identity_does_not_enable_mesh_status() {
 }
 
 #[test]
-fn mesh_identity_disables_legacy_relay_even_with_server_configured() {
+fn mesh_identity_ignores_leftover_server_without_legacy_status() {
     let mut fixture = Fixture::new();
     provision_root(&fixture, "rooty");
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -125,10 +125,7 @@ fn mesh_identity_disables_legacy_relay_even_with_server_configured() {
     fixture.start();
     wait_listening(&fixture);
     let status = daemon_status(&fixture);
-    assert_eq!(
-        status["mesh"]["legacyRelay"], "disabled (mesh configured)",
-        "{status}"
-    );
+    assert!(status["mesh"].get("legacyRelay").is_none(), "{status}");
     fixture.let_pass(5_000);
     thread::sleep(Duration::from_secs(3));
     probe.set_nonblocking(true).unwrap();
@@ -136,10 +133,7 @@ fn mesh_identity_disables_legacy_relay_even_with_server_configured() {
         probe.accept().is_err(),
         "legacy relay connected to the configured server"
     );
-    assert_eq!(
-        daemon_status(&fixture)["mesh"]["legacyRelay"],
-        "disabled (mesh configured)"
-    );
+    assert!(daemon_status(&fixture)["mesh"].get("legacyRelay").is_none());
 }
 
 #[test]
@@ -290,6 +284,18 @@ fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
         loaded.not_after
     );
     assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+    let mut manager = manager_status_connection(&leaf);
+    let status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(
+        status["messaging"],
+        json!({"state":"active","name":"fixture-host","connected_peers":1}),
+        "{status}"
+    );
+    let bridge = daemon_status(&leaf);
+    for removed in ["relay", "relay_error", "relay_retry_at", "relay_conflicts", "server"] {
+        assert!(bridge.get(removed).is_none(), "legacy status field {removed}: {bridge}");
+    }
+    assert!(bridge["mesh"].get("legacyRelay").is_none(), "{bridge}");
     assert!(
         daemon_status(&leaf)["mesh"]["renewalDueAt"].is_number(),
         "renewalDueAt missing after member install: {}",
@@ -2084,7 +2090,9 @@ fn mesh_reconnect_skips_dial_backoff() {
     let retry_before = before["mesh"]["peers"][0]["retryAt"].clone();
     let mut conn = manager_conn(&leaf);
     conn.request_ok(json!({"type":"messaging_reconnect"}));
-    let deadline = leaf.deadline(TIMEOUT);
+    // Do not advance daemon time: the reconnect request itself must wake the
+    // dialer instead of waiting for the frozen backoff timer.
+    let deadline = Instant::now() + TIMEOUT;
     loop {
         let after = daemon_status(&leaf);
         let retry = &after["mesh"]["peers"][0]["retryAt"];
@@ -2092,8 +2100,11 @@ fn mesh_reconnect_skips_dial_backoff() {
         if connecting || retry != &retry_before {
             return;
         }
-        assert!(deadline.alive(), "reconnect did not skip backoff: {after}");
-        leaf.tick_within(&deadline);
+        assert!(
+            Instant::now() < deadline,
+            "reconnect did not skip backoff without a clock advance: {after}"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -2107,6 +2118,20 @@ fn mesh_reconnect_refused_when_local_only_or_inactive() {
     let reply = conn.request(json!({"type":"messaging_reconnect"}));
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(!reply["error"]["message"].as_str().unwrap_or("").is_empty(), "{reply}");
+
+    let mut inactive = Fixture::new();
+    configure_mesh(&inactive, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    inactive.start();
+    let mut conn = manager_conn(&inactive);
+    let reply = conn.request(json!({"type":"messaging_reconnect"}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("inactive"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -2115,28 +2140,67 @@ fn mesh_dial_failure_is_logged_when_spawner_pipes_are_gone() {
     let root = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
+    let address = "127.0.0.1:1";
     configure_mesh(
         &leaf,
-        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:1'\n",
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n"),
     );
-    leaf.start();
-    let deadline = leaf.deadline(TIMEOUT);
-    loop {
-        let log = [
-            leaf.root.join("serve.log"),
-            leaf.root.join("manager/manager.log"),
-            leaf.root.join("manager/daemon.stderr"),
-        ]
-        .iter()
-        .map(|path| fs::read_to_string(path).unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-        if log.contains("intercom mesh:") {
-            return;
+    let mut child = leaf
+        .base_command()
+        .arg("daemon")
+        .env("PI_FAMULUS_TEST_CLOCK", "manual")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    leaf.note_clock(Fixture::clock_env());
+    let pid = child.id();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut conn = loop {
+        if let Ok(stream) = super::common::Transport::connect(&leaf.root.join("manager")) {
+            let mut conn = super::common::Conn::new(stream);
+            conn.hello_cli();
+            break conn;
         }
-        assert!(deadline.alive(), "mesh failure not logged: {log}");
-        leaf.tick_within(&deadline);
+        assert!(Instant::now() < deadline, "manager never listened");
+        thread::sleep(Duration::from_millis(10));
+    };
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    leaf.child = Some(child);
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = daemon_status(&leaf);
+        if status["mesh"]["peers"][0]["state"] == "backoff" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dialer never entered backoff: {status}"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
+    let before = leaf.manager_log().matches(address).count();
+    conn.request_ok(json!({"type":"messaging_reconnect"}));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = leaf.manager_log();
+        if log.matches(address).count() > before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "forced mesh failure not logged: {log}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(leaf.daemon_pid(), pid);
+    assert!(
+        unsafe { libc::kill(pid as i32, 0) } == 0,
+        "daemon died after logging"
+    );
+    assert_eq!(conn.request_ok(json!({"type":"status"}))["pid"], pid);
 }
 
 #[test]
@@ -3865,9 +3929,13 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     let status = daemon_status(&fixture);
     assert_eq!(status["mesh"]["state"], "inactive", "{status}");
     assert_eq!(status["mesh"]["reason"], "absent", "{status}");
+    assert!(status["mesh"].get("legacyRelay").is_none(), "{status}");
+    let mut manager = manager_status_connection(&fixture);
+    let manager_status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(
-        status["mesh"]["legacyRelay"], "disabled (mesh configured)",
-        "{status}"
+        manager_status["messaging"],
+        json!({"state":"inactive","name":"fixture-host","connected_peers":0}),
+        "{manager_status}"
     );
     assert!(
         std::net::TcpListener::bind(&addr).is_ok(),

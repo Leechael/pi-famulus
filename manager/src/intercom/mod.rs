@@ -343,47 +343,22 @@ impl Running {
     }
 }
 impl Runtime {
-    /// Relay link state: `connected`, `disconnected` or `local_only`.
-    pub fn relay_status(&self) -> (&'static str, String) {
-        let state = self.state.lock().unwrap();
-        let link = state.links.legacy();
+    /// User-facing messaging state and number of connected mesh peers.
+    pub fn messaging_status(&self) -> (&'static str, usize) {
         if self.cfg.local_only {
-            ("local_only", String::new())
-        } else if link.connection.writer.is_some() {
-            ("connected", String::new())
-        } else {
-            ("disconnected", link.error.clone())
+            return ("localOnly", 0);
         }
-    }
-    /// Epoch ms of the next scheduled reconnect attempt; only while the
-    /// relay is disconnected and one is scheduled.
-    pub fn relay_retry_at(&self) -> Option<u64> {
         let state = self.state.lock().unwrap();
-        let link = state.links.legacy();
-        if self.cfg.local_only || link.connection.writer.is_some() {
-            None
+        if state.mesh.state == "active" {
+            ("active", state.mesh.mesh_links)
         } else {
-            link.retry_at_ms
-        }
-    }
-    /// The loaded identity's device id when it holds a credential for the
-    /// configured server (the same test `adopt_identity_credential` uses),
-    /// else empty.
-    pub fn enrolled_device_id(&self) -> String {
-        let identity = &self.identity;
-        if !self.cfg.local_only
-            && !identity.credential.is_empty()
-            && identity.server.trim_end_matches('/') == self.cfg.server.trim_end_matches('/')
-        {
-            identity.device_id.clone()
-        } else {
-            String::new()
+            ("inactive", 0)
         }
     }
     /// Skip the current reconnect backoff: the relay supervisor attempts at
     /// once (restarting the relay task first if it died).
     pub fn mesh_is_inactive(&self) -> bool {
-        self.state.lock().unwrap().mesh.state == "inactive"
+        self.state.lock().unwrap().mesh.state != "active"
     }
 
     pub fn relay_reconnect_now(&self) {
@@ -397,17 +372,6 @@ impl Runtime {
         };
         legacy.notify_one();
         mesh.notify_waiters();
-    }
-    /// Local sessions the connected relay assigns to another device.
-    pub fn relay_conflicts(&self) -> Vec<Value> {
-        self.state
-            .lock()
-            .unwrap()
-            .links
-            .legacy()
-            .connection
-            .conflicts
-            .clone()
     }
     /// Stop admitting work and settle idle watches as `unavailable` while
     /// the native bridges and the watching processes are still alive; only
@@ -547,7 +511,6 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
         state.mesh.stamp = mesh_snapshot.stamp.clone();
         state.mesh.local_not_after = mesh_snapshot.not_after;
         if mesh_cfg {
-            state.mesh.legacy_disabled = true;
             if runtime.cfg.local_only {
                 state.mesh.state = "inactive".into();
                 state.mesh.reason = "local_only".into();
@@ -1086,11 +1049,6 @@ impl Runtime {
                 panes += 1;
             }
         }
-        let (relay, relay_error) = self.relay_status();
-        let relay = match relay {
-            "local_only" => "disabled (local_only)",
-            state => state,
-        };
         let (mcp, native, mut legacy) = {
             let state = self.state.lock().unwrap();
             (
@@ -1105,7 +1063,7 @@ impl Runtime {
             )
         };
         legacy.sort();
-        report.as_object_mut().unwrap().extend(json!({"machine":self.machine,"name":self.cfg.display_name(),"daemon":"running","pid":std::process::id(),"daemon_version":crate::VERSION,"cwd":std::env::current_dir().map(|path|path.to_string_lossy().into_owned()).unwrap_or_default(),"socket":self.cfg.sock,"relay":relay,"relay_error":relay_error,"relay_retry_at":self.relay_retry_at(),"relay_conflicts":relay::describe_conflicts(&self.relay_conflicts()),"server":self.cfg.server,"mcp_listen":self.cfg.mcp_listen,"mcp_status":mcp,"mcp_url":if mcp=="running"{self.mcp_url.lock().unwrap().clone()}else{String::new()},"mcp_token_file":if mcp=="running"{self.generated_mcp_token_file()}else{String::new()},"native_status":native,"supervised":self.state.lock().unwrap().supervised}).as_object().unwrap().clone());
+        report.as_object_mut().unwrap().extend(json!({"machine":self.machine,"name":self.cfg.display_name(),"daemon":"running","pid":std::process::id(),"daemon_version":crate::VERSION,"cwd":std::env::current_dir().map(|path|path.to_string_lossy().into_owned()).unwrap_or_default(),"socket":self.cfg.sock,"mcp_listen":self.cfg.mcp_listen,"mcp_status":mcp,"mcp_url":if mcp=="running"{self.mcp_url.lock().unwrap().clone()}else{String::new()},"mcp_token_file":if mcp=="running"{self.generated_mcp_token_file()}else{String::new()},"native_status":native,"supervised":self.state.lock().unwrap().supervised}).as_object().unwrap().clone());
         for (key, count) in [
             ("claude_n", claude),
             ("pi_n", pi),

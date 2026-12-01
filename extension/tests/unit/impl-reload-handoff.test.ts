@@ -165,7 +165,7 @@ describe("extension across /reload", () => {
     const messagingOps = vi.fn(async () => ({ session_id: "pi/sess-1" }));
     Object.assign(manager, {
       intercom: messagingOps,
-      status: async () => ({ sessions: [], messaging: { state: "local_only", name: "test" } }),
+      status: async () => ({ sessions: [], messaging: { state: "localOnly", name: "test", connected_peers: 0 } }),
     });
     const eventListeners = new Set<Function>();
     const reconnectListeners = new Set<Function>();

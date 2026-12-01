@@ -1771,7 +1771,8 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
         );
         let mut manager = manager_status_connection(&fixture);
         let status = manager.request_ok(json!({"type":"status"}));
-        assert_eq!(status["messaging"]["state"], "disabled", "{status}");
+        assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+        assert_eq!(status["messaging"]["connected_peers"], 0, "{status}");
         assert!(
             status["messaging"]["error"]
                 .as_str()
@@ -1795,7 +1796,7 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
 }
 
 #[test]
-fn manager_status_reports_the_relay_link_and_device_name() {
+fn manager_status_reports_local_only_mesh_and_device_name() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut manager = common::Conn::new(
@@ -1805,7 +1806,7 @@ fn manager_status_reports_the_relay_link_and_device_name() {
     let status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(
         status["messaging"],
-        json!({"state":"local_only","name":"fixture-host"}),
+        json!({"state":"localOnly","name":"fixture-host","connected_peers":0}),
         "{status}"
     );
 }
