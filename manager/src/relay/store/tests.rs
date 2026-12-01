@@ -633,6 +633,95 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
 }
 
 #[tokio::test]
+async fn sqlite_store_retries_busy_startup_migration() {
+    let path = TestPath::new("busy-migration");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let competitor = rusqlite::Connection::open(&path.0).unwrap();
+    competitor
+        .execute("DELETE FROM schema_migrations WHERE version = 2", [])
+        .unwrap();
+    competitor
+        .execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
+        .unwrap();
+    let opening = {
+        let path = path.0.clone();
+        tokio::spawn(async move {
+            SqliteStore::open(path, clock_at(1_000), Policy::default()).await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    competitor.execute_batch("COMMIT").unwrap();
+    let reopened = opening.await.unwrap().unwrap();
+    drop(reopened);
+    let version: i64 = competitor
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[tokio::test]
+async fn sqlite_store_retries_busy_startup_recovery() {
+    let path = TestPath::new("busy-recovery");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("claimed", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    assert!(matches!(
+        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        [Outbound::Delivery(_)]
+    ));
+    drop(store);
+
+    let competitor = rusqlite::Connection::open(&path.0).unwrap();
+    competitor
+        .execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
+        .unwrap();
+    let opening = {
+        let path = path.0.clone();
+        tokio::spawn(async move {
+            SqliteStore::open(path, clock_at(1_000), Policy::default()).await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    competitor.execute_batch("COMMIT").unwrap();
+    let reopened = opening.await.unwrap().unwrap();
+    let online_devices: i64 = competitor
+        .query_row("SELECT COUNT(*) FROM devices WHERE online != 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let online_sessions: i64 = competitor
+        .query_row("SELECT COUNT(*) FROM sessions WHERE online != 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let delivery_claims: i64 = competitor
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE delivery_claim_generation IS NOT NULL OR delivery_claim_nonce IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!((online_devices, online_sessions, delivery_claims), (0, 0, 0));
+    drop(reopened);
+}
+
+#[tokio::test]
 async fn sqlite_store_global_maintenance_queries_use_global_indexes() {
     let path = TestPath::new("maintenance-indexes");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
@@ -886,8 +975,63 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
 }
 
 #[tokio::test]
-async fn sqlite_store_bounds_expiry_batches_without_dispatch_or_capacity_leaks() {
-    let path = TestPath::new("bounded-expiry");
+async fn sqlite_store_transitions_expiry_in_exact_bounded_batches() {
+    let path = TestPath::new("bounded-expiry-transitions");
+    let clock = clock_at(1_000);
+    let policy = Policy {
+        queue_ttl: std::time::Duration::from_millis(500),
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock.clone(), policy)
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let sessions = (0..130)
+        .map(|index| session(&format!("pi/recipient-{index:03}")))
+        .collect();
+    store.replace_sessions(&recipient, sessions).await.unwrap();
+    for index in 0..130 {
+        let outcome = store
+            .submit(
+                &sender,
+                message(
+                    &format!("message-{index:03}"),
+                    &format!("pi/recipient-{index:03}"),
+                    b"opaque",
+                ),
+            )
+            .await
+            .unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    clock.manual().unwrap().advance(500);
+
+    for (expected_batch, expected_total) in [(64, 64), (64, 128), (2, 130), (0, 130)] {
+        assert_eq!(store.maintain().await.unwrap().expired, expected_batch);
+        let connection = rusqlite::Connection::open(&path.0).unwrap();
+        let expired_messages: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE status = 'expired'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let expired_events: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM message_events WHERE status = 'expired'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired_messages, expected_total);
+        assert_eq!(expired_events, expected_total);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_store_unswept_due_rows_do_not_affect_reads_or_dedup() {
+    let path = TestPath::new("unswept-expiry");
     let clock = clock_at(1_000);
     let policy = Policy {
         queue_ttl: std::time::Duration::from_millis(500),
@@ -899,17 +1043,18 @@ async fn sqlite_store_bounds_expiry_batches_without_dispatch_or_capacity_leaks()
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    let sessions = (0..70)
-        .map(|index| session(&format!("pi/recipient-{index:02}")))
+    let mut sessions: Vec<_> = (0..330)
+        .map(|index| session(&format!("pi/filler-{index:03}")))
         .collect();
+    sessions.push(session("pi/target"));
     store.replace_sessions(&recipient, sessions).await.unwrap();
-    for index in 0..70 {
+    for index in 0..330 {
         let outcome = store
             .submit(
                 &sender,
                 message(
-                    &format!("message-{index:02}"),
-                    &format!("pi/recipient-{index:02}"),
+                    &format!("a-{index:03}"),
+                    &format!("pi/filler-{index:03}"),
                     b"opaque",
                 ),
             )
@@ -917,27 +1062,55 @@ async fn sqlite_store_bounds_expiry_batches_without_dispatch_or_capacity_leaks()
             .unwrap();
         confirm_submit(&store, &sender, &outcome).await;
     }
+    let old = store
+        .submit(&sender, message("zz-old", "pi/target", b"old"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &old).await;
     clock.manual().unwrap().advance(500);
     assert_eq!(store.maintain().await.unwrap().expired, 64);
-    assert!(store
-        .claim_outbound(&recipient, 100)
+
+    let replacement = store
+        .submit(
+            &sender,
+            message("replacement", "pi/target", b"replacement"),
+        )
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(replacement.status, MessageStatus::Accepted);
+    confirm_submit(&store, &sender, &replacement).await;
+    let claimed = store.claim_outbound(&recipient, 10).await.unwrap();
+    assert!(matches!(
+        claimed.as_slice(),
+        [Outbound::Delivery(DeliveryAttempt { message_id, .. })] if message_id == "replacement"
+    ));
+
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let old_status: String = connection
+        .query_row(
+            "SELECT status FROM messages WHERE tenant_id = 'tenant' AND message_id = 'zz-old'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_status, "accepted", "targeted due row was swept too early");
+    drop(connection);
 
     let due = store
-        .submit(&sender, message("message-69", "pi/recipient-69", b"opaque"))
+        .submit(&sender, message("zz-old", "pi/target", b"old"))
         .await
         .unwrap();
     assert!(due.deduplicated);
     assert_eq!(due.status, MessageStatus::Expired);
-    assert!(store
-        .submit(
-            &sender,
-            message("replacement", "pi/recipient-69", b"replacement"),
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let expired_events: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM message_events WHERE tenant_id = 'tenant' AND message_id = 'zz-old' AND status = 'expired'",
+            [],
+            |row| row.get(0),
         )
-        .await
-        .is_ok());
+        .unwrap();
+    assert_eq!(expired_events, 1);
 }
 
 #[tokio::test]
