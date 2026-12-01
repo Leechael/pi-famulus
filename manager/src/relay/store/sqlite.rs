@@ -112,24 +112,35 @@ fn lock_path(path: &Path) -> PathBuf {
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
-    connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (\n                version INTEGER PRIMARY KEY,\n                applied_at_ms INTEGER NOT NULL\n            );",
-        )
-        .map_err(|_| StoreError::Migration)?;
-    let current: i64 = connection
+    let has_migration_table: bool = connection
         .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
             [],
             |row| row.get(0),
         )
         .map_err(map_sql_error)?;
+    let current = if has_migration_table {
+        connection
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError::Migration)?
+    } else {
+        0
+    };
     if current > SCHEMA_VERSION {
         return Err(StoreError::SchemaTooNew);
     }
     if current == 0 {
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| StoreError::Migration)?;
+        transaction
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (\n                    version INTEGER PRIMARY KEY,\n                    applied_at_ms INTEGER NOT NULL\n                );",
+            )
             .map_err(|_| StoreError::Migration)?;
         transaction
             .execute_batch(INITIAL_MIGRATION)
