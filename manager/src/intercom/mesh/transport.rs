@@ -63,6 +63,7 @@ pub(in crate::intercom) struct MeshLive {
     last_refusal: HashMap<String, u64>,
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
+    next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
     pub(in crate::intercom) reconnect_epoch: u64,
     pub local_not_after: Option<u64>,
@@ -89,6 +90,7 @@ impl Default for MeshLive {
             last_refusal: HashMap::new(),
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
+            next_generation: 0,
             wake: Arc::new(Notify::new()),
             reconnect_epoch: 0,
             local_not_after: None,
@@ -118,6 +120,11 @@ pub(in crate::intercom) struct PeerLive {
 impl MeshLive {
     pub fn peer_up(&self, peer_id: &[u8; 32]) -> bool {
         self.arbitration.contains_key(peer_id)
+    }
+
+    fn allocate_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.checked_add(1).expect("mesh generation exhausted");
+        self.next_generation
     }
 
     #[cfg(test)]
@@ -1146,12 +1153,7 @@ async fn admit(
             );
             0
         } else {
-            let generation = state
-                .mesh
-                .arbitration
-                .get(&peer_id)
-                .map(|row| row.generation.wrapping_add(1))
-                .unwrap_or(1);
+            let generation = state.mesh.allocate_generation();
             {
                 let link = state.links.insert(id);
                 link.connection.generation = generation;
@@ -1892,6 +1894,11 @@ async fn session(
                 }
             }
             incoming = incoming.next() => {
+                if stale_generation(&rt, peer_id, generation) {
+                    let _ = out_tx.try_send(Message::Close(None));
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                    return;
+                }
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
                         if enqueue_write(&out_tx, Message::Pong(payload)).await.is_err() {
@@ -2090,13 +2097,13 @@ async fn dispatch_frame(
     rt: &Shared,
     out: &mpsc::Sender<Message>,
     id: LinkId,
-    _generation: u64,
+    generation: u64,
     deliveries: &engine::Lanes<Value>,
     v: Value,
 ) -> bool {
     match str_field(&v, "type") {
         "snapshot" => {
-            apply_snapshot(rt, id, v);
+            apply_snapshot(rt, id, generation, v);
             true
         }
         "send" => {
@@ -2233,9 +2240,12 @@ async fn handle_mesh_remote_op(
         .is_ok()
 }
 
-fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
+fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
     let mut state = rt.state.lock().unwrap();
     let Some(link) = state.links.try_get(id) else { return };
+    if link.connection.generation != generation || link.connection.writer.is_none() {
+        return;
+    }
     let label = link.mesh_label.clone();
     let local = state.sessions.keys().cloned().collect::<Vec<_>>();
     let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
@@ -2682,6 +2692,29 @@ mod tests {
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
         assert_ne!(mesh_dir_stamp(&dir), previous);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn reconnect_never_reuses_a_generation_and_ignores_its_late_snapshot() {
+        let rt = runtime();
+        let peer_id = [2; 32];
+        let id = LinkId::Mesh(peer_id);
+        let old = rt.state.lock().unwrap().mesh.allocate_generation();
+        super::end_session(&rt, id, peer_id, "fingerprint", old);
+        super::reset_aborted_links(&rt);
+        let winner = {
+            let mut state = rt.state.lock().unwrap();
+            let winner = state.mesh.allocate_generation();
+            let link = state.links.insert(id);
+            link.connection.generation = winner;
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            winner
+        };
+        assert!(winner > old);
+        super::apply_snapshot(&rt, id, winner, super::json!({"sessions":[{"id":"pi/current"}]}));
+        super::apply_snapshot(&rt, id, old, super::json!({"sessions":[]}));
+        let state = rt.state.lock().unwrap();
+        assert_eq!(state.links.get(id).connection.directory[0]["id"], "pi/current");
     }
 
     #[test]
