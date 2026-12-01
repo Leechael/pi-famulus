@@ -286,7 +286,6 @@ impl Config {
             c.state_dir = home.join("messaging");
         }
         for (v, target) in [
-            (&opts.token, &mut c.token),
             (&opts.name, &mut c.name),
             (&opts.mcp_listen, &mut c.mcp_listen),
             (&opts.mcp_token, &mut c.mcp_token),

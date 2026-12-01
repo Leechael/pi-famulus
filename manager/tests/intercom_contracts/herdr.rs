@@ -861,7 +861,7 @@ fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr_path)]);
     let mut addr = String::new();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = root.deadline(TIMEOUT);
     while addr.is_empty() {
         let output = root.run(&["status", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -869,15 +869,15 @@ fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str
             addr = rest.to_string();
             break;
         }
-        assert!(Instant::now() < deadline, "mesh listener never bound");
-        root.let_pass(250);
+        assert!(deadline.alive(), "mesh listener never bound");
+        root.tick_within(&deadline);
     }
     leaf.config(&format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
     let path = leaf.root.join("client.toml");
     let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     leaf.start();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = leaf.deadline(TIMEOUT);
     loop {
         let output = leaf.run(&["status", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -885,9 +885,9 @@ fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str
         if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
             return;
         }
-        assert!(Instant::now() < deadline, "leaf never connected: {status}");
-        leaf.let_pass(250);
-        root.let_pass(250);
+        assert!(deadline.alive(), "leaf never connected: {status}");
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
     }
 }
 
@@ -905,14 +905,14 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
     let _pane = pane_plugin(&root, "pi-pane", "pane-one");
     root.let_pass(500);
     leaf.let_pass(500);
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = leaf.deadline(TIMEOUT);
     loop {
         if leaf.sessions().iter().any(|row| row["id"] == "pi/pi-pane") {
             break;
         }
-        assert!(Instant::now() < deadline, "pi/pi-pane never listed on leaf");
-        leaf.let_pass(250);
-        root.let_pass(250);
+        assert!(deadline.alive(), "pi/pi-pane never listed on leaf");
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
     }
     let mut cli = leaf.connect();
     let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"],"machine":"rooty"}));
@@ -1006,7 +1006,7 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     other.start();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = other.deadline(TIMEOUT);
     loop {
         let output = other.run(&["status", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1014,10 +1014,10 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
         if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
             break;
         }
-        assert!(Instant::now() < deadline, "other never connected: {status}");
-        other.let_pass(250);
-        root.let_pass(250);
-        leaf.let_pass(250);
+        assert!(deadline.alive(), "other never connected: {status}");
+        other.tick_within(&deadline);
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
     }
     let cwd = root.root.to_str().unwrap().to_string();
     let mut leaf_cli = leaf.connect();

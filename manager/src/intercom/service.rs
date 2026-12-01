@@ -33,8 +33,6 @@ struct Detected {
     config_path: PathBuf,
     log_path: PathBuf,
     path: String,
-    token_source: &'static str,
-    token_value: String,
     would_save: Vec<&'static str>,
     /// CLI-only MCP settings persisted into the shared config during install.
     mcp_listen_save: Option<String>,
@@ -46,7 +44,7 @@ struct Detected {
 pub async fn run(
     home: &Path,
     cfg: &Config,
-    opts: &Options,
+    _opts: &Options,
     action: ServiceCommand,
 ) -> Result<(), String> {
     // Keep the implementation compiled on Linux too; only execution needs launchd.
@@ -58,13 +56,13 @@ pub async fn run(
     }
     match action {
         ServiceCommand::Print => {
-            let detected = prepare(home, cfg, opts).await?;
-            let content = render_with_token_check(&detected, &cfg.token)?;
+            let detected = prepare(home, cfg).await?;
+            let content = render_plist(&detected);
             warn_config_permissions(&detected.config_path);
             crate::out::bytes(content.as_bytes());
         }
         ServiceCommand::Install => {
-            install(home, cfg, opts).await?;
+            install(home, cfg).await?;
             crate::out::line("service installed and daemon is ready");
         }
         ServiceCommand::Uninstall => {
@@ -96,8 +94,8 @@ pub async fn run(
             // render it afresh so launchd reloads the current ones. If the
             // current configuration cannot render (install would refuse it),
             // keep the installed agent: `intercom serve` still runs `serve`.
-            let rendered = match prepare(home, cfg, opts).await {
-                Ok(detected) => render_with_token_check(&detected, &cfg.token),
+            let rendered = match prepare(home, cfg).await {
+                Ok(detected) => Ok(render_plist(&detected)),
                 Err(error) => Err(error),
             };
             match rendered {
@@ -217,6 +215,7 @@ fn read_config(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
 fn file_section(values: &serde_json::Map<String, Value>) -> Option<&serde_json::Map<String, Value>> {
     values.get("messaging").and_then(Value::as_object)
 }
+#[cfg(test)]
 fn file_token(values: &serde_json::Map<String, Value>) -> &str {
     file_section(values)
         .and_then(|section| section.get("token"))
@@ -230,18 +229,14 @@ fn file_local_only(values: &serde_json::Map<String, Value>) -> bool {
         .unwrap_or(false)
 }
 /// What installing the service would persist for MCP: the listen address
-/// and token to save (each `None` when unchanged), plus the config field
-/// names a `--save-token` run would write.
-type McpPersistPlan = Result<(Option<String>, Option<String>, Vec<&'static str>), String>;
+/// and token to save (each `None` when unchanged), plus their config fields.
+type McpPersistPlan = (Option<String>, Option<String>, Vec<&'static str>);
 /// MCP CLI overrides must be persisted before installing the launch agent,
 /// or the installed manager would launch with different settings. Detect that
-/// case: persist through the shared JSON file when `--save-token` opts in,
-/// otherwise refuse with an actionable error.
+/// case: an explicit CLI override is itself consent to persist that MCP setting.
 fn mcp_persist_plan(
     values: &serde_json::Map<String, Value>,
     cfg: &Config,
-    save_token: bool,
-    config_path: &Path,
 ) -> McpPersistPlan {
     let section = file_section(values);
     let saved_listen = section
@@ -258,7 +253,7 @@ fn mcp_persist_plan(
     let token_save =
         (!cfg.mcp_listen.is_empty() && saved_token != cfg.mcp_token).then(|| cfg.mcp_token.clone());
     if listen_save.is_none() && token_save.is_none() {
-        return Ok((None, None, Vec::new()));
+        return (None, None, Vec::new());
     }
     let mut fields = Vec::new();
     if listen_save.is_some() {
@@ -267,23 +262,6 @@ fn mcp_persist_plan(
     if token_save.is_some() {
         fields.push("mcp_token");
     }
-    let saving_secret = token_save.as_ref().is_some_and(|token| !token.is_empty());
-    let enabling_listener = listen_save.is_some() && !cfg.mcp_listen.is_empty();
-    // Explicit negative overrides must also reach the file: otherwise
-    // launchd would resurrect a listener or token the caller just disabled.
-    // They save no secret and therefore do not require --save-token.
-    if !save_token && (saving_secret || enabling_listener) {
-        let verb = if fields.len() == 1 { "is" } else { "are" };
-        return Err(format!(
-            "MCP is enabled (messaging.mcpListen = {:?}) but {} {} only available from a \
-             command-line flag; put {} in {} or rerun with --save-token",
-            cfg.mcp_listen,
-            fields.join(" and "),
-            verb,
-            fields.join(" and "),
-            config_path.display()
-        ));
-    }
     let would_save: Vec<&'static str> = [
         listen_save.is_some().then_some("mcp_listen to config"),
         token_save.is_some().then_some("mcp_token to config"),
@@ -291,56 +269,17 @@ fn mcp_persist_plan(
     .into_iter()
     .flatten()
     .collect();
-    Ok((listen_save, token_save, would_save))
+    (listen_save, token_save, would_save)
 }
 
-fn token_plan(
-    values: &serde_json::Map<String, Value>,
-    token: &str,
-    local_only: bool,
-    save_token: bool,
-    config_path: &Path,
-) -> Result<(&'static str, String, Vec<&'static str>), String> {
-    let saved = file_token(values);
-    let mut would_save = Vec::new();
-    let (source, value) = if !token.is_empty() && save_token && saved != token {
-        would_save.push("token to config");
-        ("would save to config", token)
-    } else if !saved.is_empty() {
-        ("config", saved)
-    } else if !(local_only || file_local_only(values)) {
-        return Err(if token.is_empty() {
-            format!(
-                "token is required; put it in {} before installing the service",
-                config_path.display()
-            )
-        } else {
-            format!("the token is only available from the environment or a command-line flag; put it in {} or rerun with --save-token", config_path.display())
-        });
-    } else if !token.is_empty() {
-        ("ignored in local_only mode", token)
-    } else {
-        ("none", "")
-    };
-    if local_only && !file_local_only(values) {
-        would_save.push("local_only=true");
-    }
-    Ok((source, value.to_owned(), would_save))
-}
-
-async fn prepare(home: &Path, cfg: &Config, opts: &Options) -> Result<Detected, String> {
+async fn prepare(home: &Path, cfg: &Config) -> Result<Detected, String> {
     let config_path = super::config::unified_path(home);
     let values = read_config(&config_path)?;
-    let (token_source, token_value, mut would_save) = token_plan(
-        &values,
-        &cfg.token,
-        cfg.local_only,
-        opts.save_token,
-        &config_path,
-    )?;
-    let (mcp_listen_save, mcp_token_save, mcp_would_save) =
-        mcp_persist_plan(&values, cfg, opts.save_token, &config_path)?;
-    would_save.extend(mcp_would_save);
+    let (mcp_listen_save, mcp_token_save, mut would_save) =
+        mcp_persist_plan(&values, cfg);
+    if cfg.local_only && !file_local_only(&values) {
+        would_save.push("local_only=true");
+    }
     let executable = executable()?;
     let (path, tools) = daemon_path(
         &std::env::var("PATH").unwrap_or_default(),
@@ -353,8 +292,6 @@ async fn prepare(home: &Path, cfg: &Config, opts: &Options) -> Result<Detected, 
         config_path,
         log_path: log_path(),
         path,
-        token_source,
-        token_value,
         would_save,
         mcp_listen_save,
         mcp_token_save,
@@ -400,23 +337,21 @@ fn clean_path(path: &Path) -> PathBuf {
     }
 }
 
-async fn install(home: &Path, cfg: &Config, opts: &Options) -> Result<(), String> {
-    let detected = prepare(home, cfg, opts).await?;
-    render_with_token_check(&detected, &cfg.token)?;
+async fn install(home: &Path, cfg: &Config) -> Result<(), String> {
+    let detected = prepare(home, cfg).await?;
+    let _ = render_plist(&detected);
     let service_sock = launchd_socket(&read_config(&detected.config_path)?);
     validate_socket(&service_sock, &cfg.sock, &detected.config_path)?;
     reject_external_daemon(home, cfg).await?;
     persist_install_config(
         &detected.config_path,
-        &cfg.token,
         cfg.local_only,
-        opts.save_token,
         detected.mcp_listen_save.as_deref(),
         detected.mcp_token_save.as_deref(),
     )?;
-    let detected = prepare(home, cfg, opts).await?;
+    let detected = prepare(home, cfg).await?;
     warn_config_permissions(&detected.config_path);
-    let content = render_with_token_check(&detected, &cfg.token)?;
+    let content = render_plist(&detected);
     let plist = plist_path();
     std::fs::create_dir_all(plist.parent().ok_or("plist parent required")?)
         .map_err(|e| e.to_string())?;
@@ -482,9 +417,7 @@ async fn restore_launch_agent(plist: &Path, previous: &[u8]) -> Result<(), Strin
 
 fn persist_install_config(
     path: &Path,
-    token: &str,
     local_only: bool,
-    save_token: bool,
     mcp_listen: Option<&str>,
     mcp_token: Option<&str>,
 ) -> Result<(), String> {
@@ -497,13 +430,6 @@ fn persist_install_config(
         .get_mut("messaging")
         .and_then(Value::as_object_mut)
         .ok_or("config messaging must be an object")?;
-    if !token.is_empty()
-        && save_token
-        && section.get("token").and_then(Value::as_str).unwrap_or("") != token
-    {
-        section.insert("token".into(), Value::String(token.into()));
-        changed = true;
-    }
     if let Some(listen) = mcp_listen {
         let key = "mcpListen";
         if section.get(key).and_then(Value::as_str).unwrap_or("") != listen {
@@ -615,22 +541,11 @@ fn comment_value(s: &str) -> String {
     }
     xml_escape(&text)
 }
-fn render_with_token_check(d: &Detected, token: &str) -> Result<String, String> {
-    let text = render_plist(d);
-    for candidate in [token, d.token_value.as_str()] {
-        if !candidate.is_empty()
-            && (text.contains(candidate) || text.contains(&xml_escape(candidate)))
-        {
-            return Err("the rendered launch agent would contain the relay token; remove the token from paths and carried environment values".into());
-        }
-    }
-    Ok(text)
-}
 fn render_plist(d: &Detected) -> String {
     let string = |s: &str| format!("<string>{}</string>", xml_escape(s));
     let tool =
         |name: &str| comment_value(d.tools.get(name).map(String::as_str).unwrap_or("not found"));
-    let mut text = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<!-- Generated by pi-famulus intercom service print. -->\n<!-- Detected: executable={}; config={}; token={}; claude={}; codex={}; pi={}; herdr={}; PATH-source=current+login; PATH={} -->\n", comment_value(&d.executable.to_string_lossy()), comment_value(&d.config_path.to_string_lossy()), d.token_source, tool("claude"), tool("codex"), tool("pi"), tool("herdr"), comment_value(&d.path));
+    let mut text = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<!-- Generated by pi-famulus intercom service print. -->\n<!-- Detected: executable={}; config={}; claude={}; codex={}; pi={}; herdr={}; PATH-source=current+login; PATH={} -->\n", comment_value(&d.executable.to_string_lossy()), comment_value(&d.config_path.to_string_lossy()), tool("claude"), tool("codex"), tool("pi"), tool("herdr"), comment_value(&d.path));
     if !d.would_save.is_empty() {
         text.push_str(&format!(
             "<!-- Install preview: would save {} -->\n",
@@ -1108,8 +1023,6 @@ mod tests {
             config_path: "/Users/test/manager & home/config.json".into(),
             log_path: "/Users/test/Library/Logs/pi-famulus/client.log".into(),
             path: "/opt/homebrew/bin:/usr/bin".into(),
-            token_source: "config",
-            token_value: "secret-relay-token".into(),
             would_save: Vec::new(),
             mcp_listen_save: None,
             mcp_token_save: None,
@@ -1288,67 +1201,32 @@ mod tests {
     }
 
     #[test]
-    fn mcp_cli_only_configuration_requires_save_token_or_a_config_value() {
-        let path = Path::new("/tmp/config.json");
+    fn mcp_cli_only_configuration_is_persisted_for_the_service() {
         let empty = serde_json::Map::new();
         let object = |value: Value| value.as_object().unwrap().clone();
         let mut cfg = Config {
             mcp_listen: "127.0.0.1:7".into(),
-            ..Config::default()
-        };
-        let disabled = Config {
-            mcp_token: "cli".into(),
+            mcp_token: "cli-token".into(),
             ..Config::default()
         };
         assert_eq!(
-            mcp_persist_plan(&empty, &disabled, false, path).unwrap(),
-            (None, None, Vec::new())
-        );
-        let values = object(json!({"messaging":{"mcpListen":cfg.mcp_listen}}));
-        assert_eq!(
-            mcp_persist_plan(&values, &cfg, false, path).unwrap(),
-            (None, None, Vec::new())
-        );
-        cfg.mcp_token = "cli-token".into();
-        let error = mcp_persist_plan(&empty, &cfg, false, path).unwrap_err();
-        assert!(error.contains("--save-token"), "not actionable: {error}");
-        assert_eq!(
-            mcp_persist_plan(&empty, &cfg, true, path).unwrap(),
+            mcp_persist_plan(&empty, &cfg),
             (
                 Some("127.0.0.1:7".into()),
                 Some("cli-token".into()),
                 vec!["mcp_listen to config", "mcp_token to config"]
             )
         );
-        let mut no_token = cfg.clone();
-        no_token.mcp_token.clear();
+        let values = object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"cli-token"}}));
         assert_eq!(
-            mcp_persist_plan(&empty, &no_token, true, path).unwrap().0,
-            Some("127.0.0.1:7".into())
-        );
-        let saved = object(json!({"messaging":{"mcpListen":"0.0.0.0:7","mcpToken":"file-token"}}));
-        assert_eq!(
-            mcp_persist_plan(&saved, &Config::default(), false, path).unwrap(),
-            (Some(String::new()), None, vec!["mcp_listen to config"])
-        );
-        let generated = Config {
-            mcp_listen: "0.0.0.0:7".into(),
-            ..Config::default()
-        };
-        assert_eq!(
-            mcp_persist_plan(&saved, &generated, false, path).unwrap(),
-            (None, Some(String::new()), vec!["mcp_token to config"])
-        );
-        let mut values = object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"cli-token"}}));
-        assert_eq!(
-            mcp_persist_plan(&values, &cfg, false, path).unwrap(),
+            mcp_persist_plan(&values, &cfg),
             (None, None, Vec::new())
         );
-        values = object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"file-token"}}));
-        assert!(mcp_persist_plan(&values, &cfg, false, path).is_err());
+        cfg.mcp_token.clear();
+        let saved = object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"file-token"}}));
         assert_eq!(
-            mcp_persist_plan(&values, &cfg, true, path).unwrap().1,
-            Some("cli-token".into())
+            mcp_persist_plan(&saved, &cfg),
+            (None, Some(String::new()), vec!["mcp_token to config"])
         );
     }
 
@@ -1359,9 +1237,7 @@ mod tests {
         std::fs::write(&path, "{\"messaging\":{\"localOnly\":true}}\n").unwrap();
         persist_install_config(
             &path,
-            "",
             false,
-            true,
             Some("127.0.0.1:7"),
             Some("mcp-secret"),
         )
@@ -1370,7 +1246,7 @@ mod tests {
         assert_eq!(values["messaging"]["mcpListen"].as_str(), Some("127.0.0.1:7"));
         assert_eq!(values["messaging"]["mcpToken"].as_str(), Some("mcp-secret"));
         assert_eq!(values["messaging"]["localOnly"].as_bool(), Some(true));
-        persist_install_config(&path, "", false, false, Some(""), Some("")).unwrap();
+        persist_install_config(&path, false, Some(""), Some("")).unwrap();
         let values = read_config(&path).unwrap();
         assert_eq!(values["messaging"]["mcpListen"].as_str(), Some(""));
         assert_eq!(values["messaging"]["mcpToken"].as_str(), Some(""));
@@ -1491,12 +1367,12 @@ mod tests {
     #[test]
     fn plist_preserves_launchd_contract_and_manager_arguments() {
         let mut d = detected();
-        d.would_save = vec!["token to config", "localOnly=true"];
+        d.would_save = vec!["mcp_token to config", "localOnly=true"];
         d.environment
             .push(("HTTP_PROXY".into(), "http://u:p&ss@proxy".into()));
         d.environment
             .push(("UNRELATED_TOKEN".into(), "mcp-secret".into()));
-        let text = render_with_token_check(&d, "secret-relay-token").unwrap();
+        let text = render_plist(&d);
         for expected in [
             "<string>--home</string>",
             "<string>/Users/test/manager &amp; home</string>",
@@ -1506,67 +1382,12 @@ mod tests {
             "<key>StandardOutPath</key>",
             "<key>StandardErrorPath</key>",
             "http://u:p&amp;ss@proxy",
-            "would save token to config; would save localOnly=true",
+            "would save mcp_token to config; would save localOnly=true",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
-        assert!(!text.contains("secret-relay-token"));
         assert!(!text.contains("mcp-secret"));
         assert!(!text.contains("<string>--sock</string>"));
-    }
-
-    #[test]
-    fn token_leak_detection_covers_saved_and_xml_escaped_values() {
-        let mut d = detected();
-        d.token_value = "tok&en<secret>".into();
-        d.environment
-            .push(("CODEX_HOME".into(), d.token_value.clone()));
-        assert!(render_with_token_check(&d, "")
-            .unwrap_err()
-            .contains("would contain the relay token"));
-        d.environment.pop();
-        d.path = "flag-token".into();
-        assert!(render_with_token_check(&d, "flag-token").is_err());
-    }
-
-    #[test]
-    fn token_plans_match_config_and_save_token_precedence() {
-        let mut values = serde_json::Map::new();
-        let path = Path::new("/tmp/config.json");
-        assert!(token_plan(&values, "", false, false, path)
-            .unwrap_err()
-            .contains("token is required"));
-        assert!(token_plan(&values, "env", false, false, path)
-            .unwrap_err()
-            .contains("--save-token"));
-        assert_eq!(
-            token_plan(&values, "env", false, true, path).unwrap(),
-            (
-                "would save to config",
-                "env".into(),
-                vec!["token to config"]
-            )
-        );
-        assert_eq!(
-            token_plan(&values, "env", true, false, path).unwrap(),
-            (
-                "ignored in local_only mode",
-                "env".into(),
-                vec!["local_only=true"]
-            )
-        );
-        values.insert("token".into(), Value::String("file".into()));
-        assert!(token_plan(&values, "env", false, false, path).is_err());
-        values.insert("messaging".into(), json!({"token":"file"}));
-        assert_eq!(
-            token_plan(&values, "new", false, true, path).unwrap().1,
-            "new"
-        );
-        values["messaging"].as_object_mut().unwrap().insert("localOnly".into(), Value::Bool(true));
-        assert!(token_plan(&values, "file", true, true, path)
-            .unwrap()
-            .2
-            .is_empty());
     }
 
     #[test]
@@ -1618,11 +1439,11 @@ mod tests {
         let path = dir.join("config.json");
         let initial = "{\n  \"messaging\": {\"server\":\"https://relay\",\"token\":\"old\"},\n  \"future\": {\"enabled\":true}\n}\n";
         std::fs::write(&path, initial).unwrap();
-        persist_install_config(&path, "ignored", false, false, None, None).unwrap();
+        persist_install_config(&path, false, None, None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
-        persist_install_config(&path, "new", true, true, None, None).unwrap();
+        persist_install_config(&path, true, None, None).unwrap();
         let values = read_config(&path).unwrap();
-        assert_eq!(file_token(&values), "new");
+        assert_eq!(file_token(&values), "old");
         assert!(file_local_only(&values));
         assert_eq!(values["future"]["enabled"].as_bool(), Some(true));
         #[cfg(unix)]
@@ -1646,12 +1467,14 @@ mod tests {
         let link = dir.join("config.json");
         std::fs::write(&target, "{\"messaging\":{\"token\":\"old\"}}\n").unwrap();
         symlink(&target, &link).unwrap();
-        persist_install_config(&link, "new", false, true, None, None).unwrap();
+        persist_install_config(&link, true, None, None).unwrap();
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(file_token(&read_config(&target).unwrap()), "new");
+        let values = read_config(&target).unwrap();
+        assert_eq!(file_token(&values), "old");
+        assert!(file_local_only(&values));
         assert_eq!(
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600

@@ -45,6 +45,11 @@ pub(super) fn take_parked_controls(
         .map(|link| std::mem::take(&mut link.control_outbox))
         .unwrap_or_default()
 }
+pub(super) fn missing_link(id: LinkId, action: &str) -> &'static str {
+    eprintln!("intercom: cannot {action}: link {id:?} was removed");
+    "not connected to relay"
+}
+
 pub(super) async fn enqueue_control_on(
     rt: &Runtime,
     link_id: LinkId,
@@ -57,7 +62,7 @@ pub(super) async fn enqueue_control_on(
         let mut generation = {
             let state = rt.state.lock().unwrap();
             let Some(link) = state.links.try_get(link_id) else {
-                return Err("not connected to relay".into());
+                return Err(missing_link(link_id, "queue idle control").into());
             };
             link.connection.generation
         };
@@ -67,7 +72,8 @@ pub(super) async fn enqueue_control_on(
                 .lock()
                 .unwrap()
                 .links
-                .get(link_id)
+                .try_get(link_id)
+                .ok_or_else(|| missing_link(link_id, "queue idle control"))?
                 .connection
                 .writer
                 .clone();
@@ -76,15 +82,7 @@ pub(super) async fn enqueue_control_on(
                 // A torn-down session may have parked controls after the current
                 // session drained the outbox at setup; flush them through the
                 // healthy writer instead of waiting for the next reconnect.
-                let parked = std::mem::take(
-                    &mut rt
-                        .state
-                        .lock()
-                        .unwrap()
-                        .links
-                        .get_mut(link_id)
-                        .control_outbox,
-                );
+                let parked = take_parked_controls(&mut rt.state.lock().unwrap(), link_id);
                 let mut stranded: std::collections::VecDeque<Value> = Default::default();
                 for old in parked {
                     if let Err(error) = writer.send(old.into()).await {
@@ -92,24 +90,32 @@ pub(super) async fn enqueue_control_on(
                     }
                 }
                 if !stranded.is_empty() {
-                    park_controls(rt.state.lock().unwrap().links.get_mut(link_id), stranded);
+                    let mut state = rt.state.lock().unwrap();
+                    if let Some(link) = state.links.try_get_mut(link_id) {
+                        park_controls(link, stranded);
+                    } else {
+                        missing_link(link_id, "requeue stranded idle controls");
+                    }
                 }
                 return Ok(());
             }
             // The send failed on a stale writer: retry once against the writer of
             // a newer connection before parking the frame for a future session.
             let state = rt.state.lock().unwrap();
-            if state.links.get(link_id).connection.generation == generation {
+            let link = state.links.try_get(link_id)
+                .ok_or_else(|| missing_link(link_id, "retry idle control"))?;
+            if link.connection.generation == generation {
                 break;
             }
-            generation = state.links.get(link_id).connection.generation;
+            generation = link.connection.generation;
         }
         let mut state = rt.state.lock().unwrap();
         // A healthy session may have installed its writer and drained an empty
         // outbox while this task was descheduled. Never park behind that final
         // drain: retry against the new generation while holding the state lock
         // long enough to make the park-vs-retry decision atomic with setup.
-        let link = state.links.get_mut(link_id);
+        let link = state.links.try_get_mut(link_id)
+            .ok_or_else(|| missing_link(link_id, "park idle control"))?;
         if link.connection.writer.is_some() && link.connection.generation != generation {
             drop(state);
             continue;
@@ -150,10 +156,10 @@ pub(super) async fn send_on(
     let (capability, generation, connected, legacy_gate) = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(link_id) else {
+            drop(state);
+            let error = missing_link(link_id, "send message");
             rt.record_status(mid, "unavailable", false);
-            return Ok(
-                json!({"message_id":mid,"status":"unavailable","error":"not connected to relay"}),
-            );
+            return Ok(json!({"message_id":mid,"status":"unavailable","error":error}));
         };
         (
             link.connection.message_ids,
@@ -208,7 +214,8 @@ pub(super) async fn send_on(
             json!({"type":"snapshot","machine_id":rt.machine,"sessions":snapshot_rows(rows)});
         let writer = {
             let mut state = rt.state.lock().unwrap();
-            let link = state.links.get_mut(link_id);
+            let link = state.links.try_get_mut(link_id)
+                .ok_or_else(|| missing_link(link_id, "send snapshot"))?;
             if link.connection.generation != generation {
                 return Err("relay connection changed before send".into());
             }
@@ -226,19 +233,16 @@ pub(super) async fn send_on(
                 .ok_or("not connected to relay")?
         };
         if writer.send(snapshot.into()).await.is_err() {
-            rt.state
-                .lock()
-                .unwrap()
-                .links
-                .get_mut(link_id)
-                .legacy_active = None;
+            if let Some(link) = rt.state.lock().unwrap().links.try_get_mut(link_id) {
+                link.legacy_active = None;
+            }
             return Err("relay connection changed before send".into());
         }
     }
     let response = call_on(rt, link_id, request, generation, fence).await;
     let mut state = rt.state.lock().unwrap();
     let active = if !capability {
-        state.links.get_mut(link_id).legacy_active.take()
+        state.links.try_get_mut(link_id).and_then(|link| link.legacy_active.take())
     } else {
         None
     };
@@ -355,7 +359,8 @@ pub(super) async fn call_on_link(
         .lock()
         .unwrap()
         .links
-        .get(link_id)
+        .try_get(link_id)
+        .ok_or_else(|| missing_link(link_id, "call peer"))?
         .connection
         .generation;
     call_on(rt, link_id, req, generation, None).await
@@ -372,9 +377,9 @@ pub(super) async fn call_on(
     let (tx, rx) = oneshot::channel();
     let writer = {
         let mut state = rt.state.lock().unwrap();
-        let Some(connection) = state.links.try_get_mut(link_id).map(|link| &mut link.connection) else {
-            return Err("not connected to relay".into());
-        };
+        let connection = &mut state.links.try_get_mut(link_id)
+            .ok_or_else(|| missing_link(link_id, "call peer"))?
+            .connection;
         if connection.generation != generation {
             return Err("relay connection changed before send".into());
         }

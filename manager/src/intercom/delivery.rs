@@ -249,11 +249,11 @@ pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
                 if let LinkId::Mesh(_) = link_id {
                     let label = {
                         let state = rt.state.lock().unwrap();
-                        if state.links.contains(link_id) {
-                            state.links.get(link_id).mesh_label.clone()
-                        } else {
-                            String::new()
-                        }
+                        let Some(link) = state.links.try_get(link_id) else {
+                            eprintln!("intercom: dropped delivery for {mid}: originating link was removed");
+                            return;
+                        };
+                        link.mesh_label.clone()
                     };
                     if from.is_empty() {
                         from = label.clone();

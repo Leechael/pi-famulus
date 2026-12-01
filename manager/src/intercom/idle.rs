@@ -434,16 +434,14 @@ impl Runtime {
                 // routing state and the host-only pid) must be stripped first.
                 let sessions = super::relay::snapshot_rows_with_webhooks(self, self.directory().await);
                 let link_id = remote_link.ok_or("remote target has no link provenance")?;
-                let writer = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .links
-                    .get(link_id)
-                    .connection
-                    .writer
-                    .clone()
-                    .ok_or("not connected to relay")?;
+                let (writer, generation) = {
+                    let state = self.state.lock().unwrap();
+                    let link = state.links.try_get(link_id)
+                        .ok_or_else(|| relay::missing_link(link_id, "subscribe to idle"))?;
+                    let connection = &link.connection;
+                    let writer = connection.writer.clone().ok_or("not connected to relay")?;
+                    (writer, connection.generation)
+                };
                 writer
                     .send(
                         json!({"type":"snapshot","machine_id":self.machine,"sessions":sessions})
@@ -451,14 +449,6 @@ impl Runtime {
                     )
                     .await
                     .map_err(|_| "relay connection closed".to_string())?;
-                let generation = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .links
-                    .get(link_id)
-                    .connection
-                    .generation;
                 let reply = relay::call_on(self, link_id, json!({"type":"idle_subscribe","machine_id":machine,"session_id":target,"watcher":watcher,"subscription_id":id}), generation, None).await?;
                 remote_ack(&reply, id)
             } else {

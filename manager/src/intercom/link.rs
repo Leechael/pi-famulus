@@ -32,16 +32,18 @@ impl Links {
         self.0.get_mut(&id)
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self, id: LinkId) -> &LinkState {
         self.try_get(id).expect("link must be registered")
     }
 
+    #[cfg(test)]
     pub(super) fn get_mut(&mut self, id: LinkId) -> &mut LinkState {
         self.try_get_mut(id).expect("link must be registered")
     }
 
-    pub(super) fn insert(&mut self, id: LinkId) {
-        self.0.entry(id).or_default();
+    pub(super) fn insert(&mut self, id: LinkId) -> &mut LinkState {
+        self.0.entry(id).or_default()
     }
 
     pub(super) fn contains(&self, id: LinkId) -> bool {
@@ -104,7 +106,7 @@ impl Links {
     }
 
     pub(super) fn legacy(&self) -> &LinkState {
-        self.get(LinkId::LegacyRelay)
+        &self.0[&LinkId::LegacyRelay] // Permanent compatibility slot.
     }
 
     #[cfg(test)]
@@ -113,7 +115,9 @@ impl Links {
     }
 
     pub(super) fn clear_connection(&mut self, id: LinkId) {
-        self.get_mut(id).connection.clear();
+        if let Some(link) = self.try_get_mut(id) {
+            link.connection.clear();
+        }
     }
 
     pub(super) fn sole_link(&self) -> Option<LinkId> {
