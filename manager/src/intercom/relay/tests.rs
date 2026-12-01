@@ -63,7 +63,6 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
         closing: tokio::sync::watch::channel(false).0,
         rpc_tasks: Mutex::new(Vec::new()),
         native: super::super::native::Native::new(),
-        legacy_gate: tokio::sync::Mutex::new(()),
         tool_status: tokio::sync::OnceCell::new(),
         mcp_url: Mutex::new(String::new()),
         state: Mutex::new(super::super::State {
@@ -84,18 +83,8 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
             next_conn: 0,
             events: VecDeque::new(),
             seq: 0,
-            remote: Vec::new(),
-            relay_tx: None,
-            relay_error: String::new(),
-            relay_link: Default::default(),
-            relay_sent: VecDeque::new(),
-            relay_conflicts: Vec::new(),
-            control_outbox: VecDeque::new(),
+            links: Default::default(),
             port_conns: std::collections::HashSet::new(),
-            relay_message_ids: false,
-            relay_generation: 0,
-            legacy_active: None,
-            pending: HashMap::new(),
             aliases: HashMap::new(),
             mcp_status: String::new(),
             native_status: String::new(),
@@ -150,16 +139,17 @@ async fn stalled_real_relay_writer_fails_after_original_ten_second_write_deadlin
     let mut task = tokio::spawn(async move {
         session(
             active.clone(),
+            LinkId::LegacyRelay,
             &mut tokio::task::JoinSet::new(),
             &mut tokio::task::JoinSet::new(),
-            &delivery_lanes(&active),
+            &delivery_lanes(&active, LinkId::LegacyRelay),
             &mut None,
         )
         .await
     });
     let writer = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(writer) = rt.state.lock().unwrap().relay_tx.clone() {
+            if let Some(writer) = rt.state.lock().unwrap().links.legacy().connection.writer.clone() {
                 break writer;
             }
             tokio::task::yield_now().await;
@@ -168,7 +158,7 @@ async fn stalled_real_relay_writer_fails_after_original_ten_second_write_deadlin
     .await
     .unwrap();
     assert!(
-        rt.state.lock().unwrap().relay_message_ids,
+        rt.state.lock().unwrap().links.legacy().connection.message_ids,
         "the fixture welcome must negotiate send_message_id_v1 like the real relay"
     );
     let first = std::sync::Arc::new(tokio::sync::Mutex::new(()));
@@ -228,8 +218,8 @@ async fn relay_send_rejects_a_body_whose_encoded_frame_exceeds_the_relay_frame_l
     let (writer, mut wire) = mpsc::channel(8);
     {
         let mut state = rt.state.lock().unwrap();
-        state.relay_tx = Some(writer);
-        state.relay_message_ids = true;
+        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(writer);
+        state.links.get_mut(LinkId::LegacyRelay).connection.message_ids = true;
     }
     // Each quote doubles when JSON-escaped, so the raw body fits but the frame does not.
     let body = "\"".repeat(MAX_FRAME / 2 + 1);
@@ -429,9 +419,10 @@ async fn remote_messages_refuse_rejects_every_relay_initiated_operation_and_deli
     let task = tokio::spawn(async move {
         session(
             active.clone(),
+            LinkId::LegacyRelay,
             &mut tokio::task::JoinSet::new(),
             &mut tokio::task::JoinSet::new(),
-            &delivery_lanes(&active),
+            &delivery_lanes(&active, LinkId::LegacyRelay),
             &mut None,
         )
         .await
@@ -734,14 +725,14 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
     drop(dead_rx);
     {
         let mut state = rt.state.lock().unwrap();
-        state.relay_generation = 1;
-        state.relay_tx = Some(dead_tx);
+        state.links.get_mut(LinkId::LegacyRelay).connection.generation = 1;
+        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(dead_tx);
     }
     enqueue_control(&rt, json!({"type":"idle_notice","id":"parked"}))
         .await
         .unwrap();
     assert_eq!(
-        rt.state.lock().unwrap().control_outbox.len(),
+        rt.state.lock().unwrap().links.legacy().control_outbox.len(),
         1,
         "failed send must park the control frame"
     );
@@ -750,8 +741,8 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
     let (live_tx, mut live_rx) = mpsc::channel::<super::super::Push>(8);
     {
         let mut state = rt.state.lock().unwrap();
-        state.relay_generation = 2;
-        state.relay_tx = Some(live_tx);
+        state.links.get_mut(LinkId::LegacyRelay).connection.generation = 2;
+        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(live_tx);
     }
     enqueue_control(&rt, json!({"type":"idle_cancel","id":"fresh"}))
         .await
@@ -764,7 +755,7 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         "parked",
         "the outbox frame stranded after the healthy connection took over"
     );
-    assert!(rt.state.lock().unwrap().control_outbox.is_empty());
+    assert!(rt.state.lock().unwrap().links.legacy().control_outbox.is_empty());
 }
 
 #[tokio::test]
@@ -822,12 +813,13 @@ async fn session_observes_stop_signaled_before_it_subscribed() {
     let active = rt.clone();
     let mut idle_tasks = tokio::task::JoinSet::new();
     let mut op_tasks = tokio::task::JoinSet::new();
-    let lanes = delivery_lanes(&active);
+    let lanes = delivery_lanes(&active, LinkId::LegacyRelay);
     let mut welcomed = None;
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         let (result, _peer) = tokio::join!(
             session(
                 active.clone(),
+                LinkId::LegacyRelay,
                 &mut idle_tasks,
                 &mut op_tasks,
                 &lanes,
@@ -879,7 +871,7 @@ async fn relay_that_welcomes_then_drops_keeps_backing_off_until_a_session_stays_
         },
         clock.clone(),
     );
-    let task = tokio::spawn(run(rt.clone()));
+    let task = tokio::spawn(run(rt.clone(), LinkId::LegacyRelay));
     let mut waits = Vec::new();
     for _ in 0..3 {
         let mut peer = welcomed_peer(&listener).await;
@@ -894,7 +886,7 @@ async fn relay_that_welcomes_then_drops_keeps_backing_off_until_a_session_stays_
     );
     let mut peer = welcomed_peer(&listener).await;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while rt.state.lock().unwrap().relay_tx.is_none() {
+        while rt.state.lock().unwrap().links.legacy().connection.writer.is_none() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -940,15 +932,15 @@ async fn supervisor_restarts_a_relay_task_that_panicked() {
     let rt = transport_runtime(fixture_config(listener.local_addr().unwrap()));
     let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = starts.clone();
-    let task = tokio::spawn(supervise_with(rt.clone(), move |rt| {
+    let task = tokio::spawn(supervise_with(rt.clone(), LinkId::LegacyRelay, move |rt| {
         if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::spawn(async { panic!("relay iteration blew up") })
         } else {
-            tokio::spawn(run(rt))
+            tokio::spawn(run(rt, LinkId::LegacyRelay))
         }
     }));
     until("the panic to be recorded", || {
-        rt.state.lock().unwrap().relay_error.contains("relay iteration blew up")
+        rt.state.lock().unwrap().links.legacy().error.contains("relay iteration blew up")
     })
     .await;
     let (state, error) = rt.relay_status();
@@ -957,7 +949,7 @@ async fn supervisor_restarts_a_relay_task_that_panicked() {
     assert!(rt.relay_retry_at().is_some(), "a restart is scheduled");
     // The restarted relay task dials and registers like a first start.
     let _peer = welcomed_peer(&listener).await;
-    until("the restarted relay to connect", || rt.state.lock().unwrap().relay_tx.is_some()).await;
+    until("the restarted relay to connect", || rt.state.lock().unwrap().links.legacy().connection.writer.is_some()).await;
     assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
     rt.stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
@@ -969,15 +961,15 @@ async fn supervisor_restarts_a_relay_task_that_returned_early() {
     let rt = transport_runtime(fixture_config(listener.local_addr().unwrap()));
     let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = starts.clone();
-    let task = tokio::spawn(supervise_with(rt.clone(), move |rt| {
+    let task = tokio::spawn(supervise_with(rt.clone(), LinkId::LegacyRelay, move |rt| {
         if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::spawn(async {})
         } else {
-            tokio::spawn(run(rt))
+            tokio::spawn(run(rt, LinkId::LegacyRelay))
         }
     }));
     until("the early return to be recorded", || {
-        rt.state.lock().unwrap().relay_error.contains("exited unexpectedly")
+        rt.state.lock().unwrap().links.legacy().error.contains("exited unexpectedly")
     })
     .await;
     let _peer = welcomed_peer(&listener).await;
@@ -1035,7 +1027,7 @@ async fn no_retry_time_is_reported_while_connected() {
     let rt = transport_runtime(fixture_config(listener.local_addr().unwrap()));
     let task = tokio::spawn(supervise(rt.clone()));
     let _peer = welcomed_peer(&listener).await;
-    until("the relay to connect", || rt.state.lock().unwrap().relay_tx.is_some()).await;
+    until("the relay to connect", || rt.state.lock().unwrap().links.legacy().connection.writer.is_some()).await;
     assert_eq!(rt.relay_retry_at(), None);
     rt.stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
@@ -1092,9 +1084,10 @@ async fn session_reports_local_sessions_the_relay_assigns_to_another_device() {
     let task = tokio::spawn(async move {
         session(
             active.clone(),
+            LinkId::LegacyRelay,
             &mut tokio::task::JoinSet::new(),
             &mut tokio::task::JoinSet::new(),
-            &delivery_lanes(&active),
+            &delivery_lanes(&active, LinkId::LegacyRelay),
             &mut None,
         )
         .await
@@ -1128,15 +1121,15 @@ fn a_late_directory_reply_is_matched_to_the_snapshot_it_answers() {
     let rt = transport_runtime(Config::default());
     // Two snapshots went out before the first reply: the second carries a
     // session the first did not, so the first reply cannot list it yet.
-    rt.state.lock().unwrap().relay_sent.extend([
+    rt.state.lock().unwrap().links.get_mut(LinkId::LegacyRelay).connection.sent.extend([
         vec![json!({"id":"pi/old","name":"old"})],
         vec![json!({"id":"pi/old","name":"old"}), json!({"id":"pi/new","name":"new"})],
     ]);
-    note_relay_conflicts(&rt, &[json!({"id":"pi/old","machine_id":"transport-fixture"})], "");
+    note_relay_conflicts(&rt, LinkId::LegacyRelay, &[json!({"id":"pi/old","machine_id":"transport-fixture"})], "");
     assert!(rt.relay_conflicts().is_empty(), "{:?}", rt.relay_conflicts());
-    note_relay_conflicts(&rt, &[json!({"id":"pi/old","machine_id":"transport-fixture"})], "");
+    note_relay_conflicts(&rt, LinkId::LegacyRelay, &[json!({"id":"pi/old","machine_id":"transport-fixture"})], "");
     assert_eq!(rt.relay_conflicts().len(), 1, "the reply to the second snapshot omits pi/new");
     // With nothing outstanding, a stray reply leaves the last view alone.
-    note_relay_conflicts(&rt, &[], "");
+    note_relay_conflicts(&rt, LinkId::LegacyRelay, &[], "");
     assert_eq!(rt.relay_conflicts().len(), 1);
 }
