@@ -323,8 +323,7 @@ impl super::Runtime {
                 .and_then(|source| match source {
                     InjectionSource::Link(link_id) => Some(*link_id),
                     InjectionSource::Unknown | InjectionSource::Local => None,
-                })
-                .or_else(|| state.links.sole_link());
+                });
             (route, reply_link)
         };
         if route {
@@ -390,8 +389,7 @@ impl super::Runtime {
                 .and_then(|source| match source {
                     InjectionSource::Link(link_id) => Some(*link_id),
                     InjectionSource::Unknown | InjectionSource::Local => None,
-                })
-                .or_else(|| state.links.sole_link());
+                });
             (route, reply_link)
         };
         if route {
