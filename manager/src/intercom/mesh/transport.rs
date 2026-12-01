@@ -2231,6 +2231,7 @@ async fn handle_mesh_send(
     {
         let mut state = rt.state.lock().unwrap();
         if state.incoming.already_has(mid) {
+            state.remember_injection(mid, &session_id, None);
             return json!({
                 "type": "send",
                 "id": req_id,

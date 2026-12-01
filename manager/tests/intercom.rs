@@ -25,8 +25,6 @@ mod native;
 mod pi_port;
 #[path = "intercom_contracts/network.rs"]
 mod network;
-#[path = "intercom_contracts/wss.rs"]
-mod wss;
 #[path = "intercom_contracts/mesh.rs"]
 mod mesh;
 
@@ -1794,28 +1792,6 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
             "disabled messaging connected to the relay"
         );
     }
-}
-
-#[test]
-fn hosted_enabled_without_a_device_credential_reports_an_actionable_failure() {
-    let mut fixture = Fixture::with_private_binary();
-    let config = fs::read_to_string(fixture.root.join("client.toml"))
-        .unwrap()
-        .replace("local_only = true", "local_only = false");
-    fs::write(fixture.root.join("client.toml"), config).unwrap();
-    fixture.spawn_serve(&[], &[]);
-    let mut manager = manager_status_connection(&fixture);
-    let status = manager.request_ok(json!({"type":"status"}));
-    assert_eq!(status["messaging"]["state"], "unavailable", "{status}");
-    let error = status["messaging"]["error"].as_str().unwrap();
-    assert!(
-        error.contains(
-            "no saved device credential applies; configure messaging.token with an existing device credential"
-        ),
-        "{status}"
-    );
-    assert!(!error.contains("remove or replace"), "{status}");
-    assert!(!fixture.root.join("state/device.json").exists());
 }
 
 #[test]

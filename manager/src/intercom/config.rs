@@ -259,6 +259,20 @@ pub fn write_json(
 }
 
 impl Config {
+    pub fn leftover_relay_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if !self.server.is_empty() && self.server != Self::default().server {
+            keys.push("server");
+        }
+        if !self.token.is_empty() {
+            keys.push("token");
+        }
+        if self.tls_insecure {
+            keys.push("tlsInsecure");
+        }
+        keys
+    }
+
     pub fn load(home: &Path, opts: &super::cli::Options) -> Result<Self, String> {
         let path = unified_path(home);
         let values = read_json(&path)?;

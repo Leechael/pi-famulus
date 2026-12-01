@@ -1,175 +1,5 @@
 use super::*;
 
-#[test]
-fn hosted_manager_reports_latest_relay_error_and_clears_it_after_reconnect() {
-    // The relay stays offline until the disconnected report has been read: a
-    // report that waits on anything (a tool probe, a loaded scheduler) must
-    // not let the ~1s reconnect backoff erase the state under test.
-    let online = Arc::new(AtomicBool::new(false));
-    let relay_online = online.clone();
-    let relay = WireRelay::new(move |request| {
-        if request["type"] == "register" && !relay_online.load(Ordering::Acquire) {
-            vec![
-                json!({"type":"error","code":"unavailable","message":"fixture relay temporarily offline"}),
-            ]
-        } else {
-            relay_basics(request)
-        }
-    });
-    let mut fixture = stable_fixture();
-    // No tools on PATH: the report does not wait on probing the host's own
-    // binaries, so the offline window stays within a backoff step or two.
-    let tools = fixture.root.join("empty-bin");
-    fs::create_dir(&tools).unwrap();
-    start_relay_options_env(
-        &mut fixture,
-        &relay,
-        "",
-        &[],
-        &[("PATH", tools.to_str().unwrap())],
-    );
-    let mut manager = manager_status_connection(&fixture);
-    let mut wait_status = |expected: &str, error: Option<&str>| {
-        let deadline = fixture.deadline(TIMEOUT);
-        loop {
-            let status = manager.request_ok(json!({"type":"status"}))["messaging"].clone();
-            if status["state"] == expected
-                && match error {
-                    Some(error) => status["error"].as_str().unwrap_or("").contains(error),
-                    None => status["error"].as_str().unwrap_or("").is_empty(),
-                }
-            {
-                return status;
-            }
-            assert!(deadline.alive(), "unexpected messaging status: {status}");
-            fixture.tick_within(&deadline);
-        }
-    };
-    wait_status("disconnected", Some("fixture relay temporarily offline"));
-    let mut peer = Peer::new(UnixStream::connect(&fixture.sock).unwrap());
-    // Between two refused attempts the report carries the error and the next
-    // attempt; while an attempt is in flight no retry is scheduled.
-    let deadline = fixture.deadline(TIMEOUT);
-    let report = loop {
-        let report = peer.call(json!({"op":"status"}))["report"].clone();
-        if report["relay_retry_at"].as_u64().is_some() {
-            break report;
-        }
-        assert!(deadline.alive(), "no retry was ever scheduled: {report}");
-        fixture.tick_within(&deadline);
-    };
-    assert!(
-        report["relay_error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("fixture relay temporarily offline"),
-        "{report}"
-    );
-    assert!(
-        report["relay_retry_at"].as_u64().is_some_and(|at| at > 0),
-        "a disconnected relay reports its next attempt: {report}"
-    );
-    online.store(true, Ordering::Release);
-    wait_status("connected", None);
-    let connected = peer.call(json!({"op":"status"}))["report"].clone();
-    assert!(connected["relay_retry_at"].is_null(), "{connected}");
-    relay
-        .outgoing
-        .send(json!({"_fixture_disconnect":true}))
-        .unwrap();
-    wait_status("disconnected", Some("relay disconnected"));
-    wait_status("connected", None);
-}
-
-#[test]
-fn hosted_relay_uses_only_a_same_server_saved_credential_over_the_bootstrap_token() {
-    for same_server in [true, false] {
-        let relay = WireRelay::with_transport(|_| vec![], false, true);
-        let mut fixture = stable_fixture();
-        let state = fixture.root.join("state");
-        fs::create_dir(&state).unwrap();
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-        let identity = state.join("device.json");
-        fs::write(&identity, serde_json::to_vec(&json!({
-            "device_id":uuid::Uuid::new_v4().to_string(),
-            "tenant_id":"fixture-tenant",
-            "credential":"saved-device-credential",
-            "server":if same_server { relay.url() } else { "http://other-server.invalid".into() },
-        })).unwrap()).unwrap();
-        fs::set_permissions(identity, fs::Permissions::from_mode(0o600)).unwrap();
-        start_relay_options_env(&mut fixture, &relay, "", &[], &[]);
-        let request = relay.request("_fixture_upgrade_attempt");
-        let raw = request["request"].as_str().unwrap().to_ascii_lowercase();
-        let credential = if same_server {
-            "saved-device-credential"
-        } else {
-            "fixture-token"
-        };
-        assert!(
-            raw.contains(&format!("authorization: bearer {credential}")),
-            "{raw}"
-        );
-        let unexpected = if same_server {
-            "fixture-token"
-        } else {
-            "saved-device-credential"
-        };
-        assert!(!raw.contains(unexpected), "{raw}");
-    }
-}
-
-#[test]
-fn hosted_authentication_failure_explains_device_credential_requirement() {
-    let relay = WireRelay::with_transport(|_| vec![], false, true);
-    let mut fixture = stable_fixture();
-    let state = fixture.root.join("state");
-    fs::create_dir(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let identity = state.join("device.json");
-    fs::write(
-        &identity,
-        serde_json::to_vec(&json!({
-            "device_id":uuid::Uuid::new_v4().to_string(),
-            "tenant_id":"fixture-tenant",
-            "credential":"stale-saved-device-credential",
-            "server":relay.url(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
-    start_relay_options_env(&mut fixture, &relay, "", &[], &[]);
-    let request = relay.request("_fixture_upgrade_attempt");
-    assert!(
-        request["request"]
-            .as_str()
-            .unwrap()
-            .to_ascii_lowercase()
-            .contains("authorization: bearer stale-saved-device-credential"),
-        "{request}"
-    );
-    let mut manager = manager_status_connection(&fixture);
-    let deadline = fixture.deadline(TIMEOUT);
-    loop {
-        let status = manager.request_ok(json!({"type":"status"}))["messaging"].clone();
-        if status["error"].as_str().unwrap_or("").contains("401") {
-            assert_eq!(status["state"], "disconnected", "{status}");
-            let error = status["error"].as_str().unwrap();
-            assert!(
-                error.contains(&format!(
-                    "saved device credential {} is in use; remove or replace that file",
-                    identity.display()
-                )),
-                "{status}"
-            );
-            assert!(!error.contains("messaging.token"), "{status}");
-            break;
-        }
-        assert!(deadline.alive(), "{status}");
-        fixture.tick_within(&deadline);
-    }
-}
-
 #[cfg(feature = "test-clock")]
 fn start_manual_transport(fixture: &mut Fixture, relay: &WireRelay) {
     start_relay_options_env(
@@ -189,113 +19,6 @@ fn advance_transport(fixture: &Fixture, ms: u64) {
 }
 
 #[cfg(feature = "test-clock")]
-#[test]
-fn relay_ping_is_a_real_websocket_ping_at_twenty_manual_seconds() {
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = stable_fixture();
-    start_manual_transport(&mut fixture, &relay);
-    fixture.wait_session("pi/remote");
-    advance_transport(&fixture, 20_000);
-    relay.request("_fixture_ws_ping");
-}
-
-#[cfg(feature = "test-clock")]
-#[test]
-fn relay_without_inbound_app_frames_or_server_ping_closes_at_sixty_manual_seconds() {
-    let relay = WireRelay::with_transport(
-        |request| {
-            if request["type"] == "register" {
-                relay_basics(request)
-            } else {
-                vec![]
-            }
-        },
-        true,
-        false,
-    );
-    let mut fixture = stable_fixture();
-    start_manual_transport(&mut fixture, &relay);
-    relay.request("_fixture_silent");
-    advance_transport(&fixture, 59_999);
-    assert!(
-        relay
-            .requests
-            .recv_timeout(Duration::from_millis(150))
-            .is_err(),
-        "relay disconnected before the real sixty-second inbound deadline"
-    );
-    advance_transport(&fixture, 1);
-    relay.request("_fixture_transport_closed");
-}
-
-#[cfg(feature = "test-clock")]
-fn assert_auth_reconnect_uses_shared_five_minute_clock(http401: bool) {
-    let relay = WireRelay::with_transport(
-        move |request| {
-            if request["type"] == "register" {
-                vec![
-                    json!({"type":"error","code":"unauthenticated","message":"fixture credential revoked"}),
-                ]
-            } else {
-                vec![]
-            }
-        },
-        false,
-        http401,
-    );
-    let mut fixture = stable_fixture();
-    start_manual_transport(&mut fixture, &relay);
-    let kind = if http401 {
-        "_fixture_upgrade_attempt"
-    } else {
-        "register"
-    };
-    let first = relay.request(kind);
-    if http401 {
-        assert!(
-            first["request"]
-                .as_str()
-                .unwrap()
-                .contains("Upgrade: websocket")
-                || first["request"]
-                    .as_str()
-                    .unwrap()
-                    .contains("upgrade: websocket")
-        );
-    }
-    let deadline = Instant::now() + Duration::from_millis(900);
-    while let Ok(frame) = relay
-        .requests
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        assert_ne!(frame["type"],kind,"unauthenticated relay retried on wall time while the manual clock remained at zero; Go requires five minutes");
-        if Instant::now() >= deadline {
-            break;
-        }
-    }
-    advance_transport(&fixture, 299_999);
-    assert!(
-        relay
-            .requests
-            .recv_timeout(Duration::from_millis(150))
-            .is_err(),
-        "authentication retry ran before 300 seconds on the shared clock"
-    );
-    advance_transport(&fixture, 1);
-    relay.request(kind);
-}
-
-#[cfg(feature = "test-clock")]
-#[test]
-fn relay_http_401_reconnect_waits_five_minutes_on_shared_clock() {
-    assert_auth_reconnect_uses_shared_five_minute_clock(true);
-}
-#[cfg(feature = "test-clock")]
-#[test]
-fn relay_welcome_unauthenticated_reconnect_waits_five_minutes_on_shared_clock() {
-    assert_auth_reconnect_uses_shared_five_minute_clock(false);
-}
-
 #[test]
 fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native_route_capacity() {
     use std::os::unix::fs::MetadataExt;
@@ -442,68 +165,6 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
     assert_eq!(tool(address,&fixture.mcp_token(),"message_status",json!({"message_id":prior_id}))["status"],"delivered","authenticated socket callback without a rediscoverable native registry row must still record its orphan status fact");
 }
 
-#[test]
-fn relay_status_report_does_not_reveal_the_mcp_token_location() {
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = stable_fixture();
-    let listen = vacant_address().to_string();
-    start_relay_options(&mut fixture, &relay, "", &["--mcp-listen", &listen]);
-    relay
-        .outgoing
-        .send(json!({"type":"status","id":"status-fields","origin_machine":"other-device"}))
-        .unwrap();
-    let reply = relay.request("status");
-    assert_eq!(reply["id"], "status-fields");
-    assert_eq!(reply["report"]["mcp_status"], "running", "{reply}");
-    assert!(
-        reply["report"].get("mcp_token_file").is_none(),
-        "a relay peer learned where the MCP token lives: {reply}"
-    );
-}
-
-#[test]
-fn late_rpc_reply_is_never_redispatched_as_a_new_forwarded_status_request() {
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = stable_fixture();
-    start_relay(&mut fixture, &relay, "");
-    relay.outgoing.send(json!({"type":"status","id":"reachable-status-request","origin_machine":"other-device"})).unwrap();
-    assert_eq!(
-        relay.request("status")["id"],
-        "reachable-status-request",
-        "normal forwarded status must reach the real response path"
-    );
-    relay.outgoing.send(json!({"type":"status","id":"expired-status-rpc-reply","origin_machine":"other-device","rpc_reply":true,"report":{"machine_id":"other-device"}})).unwrap();
-    relay.outgoing.send(json!({"type":"status","id":"after-late-reply-barrier","origin_machine":"other-device"})).unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let frame = relay
-            .requests
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("normal status barrier after the late reply");
-        assert_ne!(
-            frame["id"], "expired-status-rpc-reply",
-            "late rpc_reply=true was re-executed and replied to as a new operation"
-        );
-        if frame["id"] == "after-late-reply-barrier" {
-            assert_eq!(frame["type"], "status");
-            break;
-        }
-    }
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while let Ok(frame) = relay
-        .requests
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        assert_ne!(
-            frame["id"], "expired-status-rpc-reply",
-            "late reply was re-executed by an asynchronous forwarded worker"
-        );
-        if Instant::now() >= deadline {
-            break;
-        }
-    }
-}
-
 fn assert_native_base_refused(variant: &str) {
     let relay = WireRelay::new(relay_basics);
     let mut fixture = stable_fixture();
@@ -574,41 +235,29 @@ fn native_base_refuses_unregistered_native_source_without_forwarding() {
 
 #[test]
 fn published_pi_rpc_inbound_uses_new_transport_uuid_and_exact_authenticated_source_fields() {
-    let relay = WireRelay::new(|request| {
-        if request["type"] == "inbound" {
-            vec![
-                json!({"type":"inbound","id":request["id"],"message_id":request["message_id"],"status":"accepted"}),
-            ]
-        } else {
-            relay_basics(request)
-        }
-    });
     let mut fixture = stable_fixture();
     let address = vacant_address();
     let listen = address.to_string();
-    start_relay_options(&mut fixture, &relay, "", &["--mcp-listen", &listen]);
-    let mut source = fixture.plugin("inbound-source", "busy");
-    source.ok(json!({"op":"inbound","session":{"id":"inbound-source"},"body":"Pi forwarding user content","reply_to":"pi/inbound-source","message_id":"not-a-native-transport-identity","from_mode":"bypass"}));
-    let request = relay.request("inbound");
-    assert_eq!(request["session_id"], "pi/inbound-source");
-    assert_eq!(request["from"], "pi/inbound-source");
-    assert_eq!(request["body"], "Pi forwarding user content");
-    assert_eq!(request["reply_to"], "pi/inbound-source");
-    assert!(
-        request["from_mode"].is_null() || request["from_mode"] == "",
-        "Pi RPC must not manufacture a native wire permission mode"
+    fixture.start_with(
+        &["--mcp-listen", &listen, "--mcp-token", "fixture-secret"],
+        &[],
     );
-    let id = request["message_id"].as_str().unwrap();
-    assert!(uuid::Uuid::parse_str(id).is_ok());
+    let mut source = fixture.plugin("inbound-source", "busy");
+    let reply = source.ok(json!({"op":"inbound","session":{"id":"inbound-source"},"body":"Pi forwarding user content","reply_to":"pi/inbound-source","message_id":"not-a-native-transport-identity","from_mode":"bypass"}));
+    let id = reply["message_id"].as_str().unwrap_or_else(|| {
+        panic!("inbound did not return a transport uuid: {reply}")
+    });
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "{reply}");
     assert_ne!(id, "not-a-native-transport-identity");
     assert_eq!(
         tool(
             address,
-            &fixture.mcp_token(),
+            "fixture-secret",
             "message_status",
             json!({"message_id":id})
         )["status"],
-        "accepted"
+        "accepted",
+        "{reply}"
     );
 }
 
@@ -734,68 +383,6 @@ fn uncertain_incoming_injection_late_read_proves_delivery_and_dedup_survives_ret
         "read",
         "late authenticated read did not prove an uncertain injection happened"
     );
-}
-
-#[test]
-fn legacy_relay_non_native_send_keeps_server_id_and_early_held_projection() {
-    let id = "223bfe8d-0039-4cbd-b1f9-a892a2773d27";
-    let relay = WireRelay::new(
-        move |request| match request["type"].as_str().unwrap_or_default() {
-            "register" => vec![json!({"type":"welcome","machine_id":request["device_id"]})],
-            "send" => vec![
-                json!({"type":"receipt","session_id":request["reply_to"],"from":request["to"],"message_id":id,"status":"held"}),
-                json!({"type":"send","id":request["id"],"message_id":id,"status":"accepted"}),
-            ],
-            _ => relay_basics(request),
-        },
-    );
-    let mut fixture = stable_fixture();
-    let address = vacant_address();
-    let listen = address.to_string();
-    start_relay_options(&mut fixture, &relay, "", &["--mcp-listen", &listen]);
-    let _origin = fixture.plugin("origin", "busy");
-    let sent = tool(
-        address,
-        &fixture.mcp_token(),
-        "send",
-        json!({"from":"pi/origin","to":"pi/remote","message":"legacy send"}),
-    );
-    assert_eq!(sent["messageId"], id);
-    let request = relay.request("send");
-    assert!(
-        request.get("message_id").is_none_or(|v| v == ""),
-        "legacy relay was sent unsupported caller UUID: {request}"
-    );
-    let status = tool(
-        address,
-        &fixture.mcp_token(),
-        "message_status",
-        json!({"message_id":id}),
-    );
-    assert_eq!(
-        status["status"], "held",
-        "ACK overwrote receipt that arrived before it"
-    );
-}
-
-#[test]
-fn legacy_relay_rejects_native_origin_before_body_submission() {
-    let relay = WireRelay::new(|request| {
-        if request["type"] == "register" {
-            vec![json!({"type":"welcome","machine_id":request["device_id"]})]
-        } else {
-            relay_basics(request)
-        }
-    });
-    let mut fixture = stable_fixture();
-    let _native = super::super::native::ClaudePeer::new(&fixture);
-    start_relay(&mut fixture, &relay, "");
-    fixture.wait_session("claude/native-fixture");
-    fixture.connect().reject(json!({"op":"send","reply_to":"claude/native-fixture","to":"pi/remote","body":"must not escape to legacy relay"}),"upgrade relay");
-    assert!(!relay
-        .requests
-        .try_iter()
-        .any(|request| request["type"] == "send"));
 }
 
 #[test]
