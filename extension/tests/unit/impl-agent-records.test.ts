@@ -48,6 +48,39 @@ describe("agent child records", () => {
     );
   });
 
+  it("keeps wake_due and reconcile_error when a later persist omits them", () => {
+    home = mkdtempSync(join(tmpdir(), "pi-famulus-agent-rec-"));
+    const base: AgentChildRecord = {
+      v: 1,
+      kind: "agent",
+      child_id: "ch_duewarn1",
+      run_id: "run_duewarn1",
+      session_id: "sess-1",
+      name: "worker",
+      agent: "worker",
+      status: "completed",
+      started_at: 1,
+      ended_at: 2,
+      wake_due: true,
+      reconcile_error: "inject failed",
+      reconcile_code: "WAKE_UNDELIVERED",
+    };
+    writeAgentChildRecord(home, base);
+    writeAgentChildRecord(home, {
+      ...base,
+      result_tail: "saved",
+      wake_due: undefined,
+      reconcile_error: undefined,
+      reconcile_code: undefined,
+    });
+    expect(loadAgentChildRecords(home, { includeTerminal: true })[0]).toMatchObject({
+      result_tail: "saved",
+      wake_due: true,
+      reconcile_error: "inject failed",
+      reconcile_code: "WAKE_UNDELIVERED",
+    });
+  });
+
   it("refreshes cumulative tokens on a running record without a status transition", () => {
     home = mkdtempSync(join(tmpdir(), "pi-famulus-agent-rec-"));
     writeAgentChildRecord(home, {

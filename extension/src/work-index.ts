@@ -49,6 +49,9 @@ export interface WorkItem {
   text?: string;
   /** Failure reason for failed agents (shown in /tasks and task_list). */
   error?: string;
+  /** Last coded reconcile/delivery warning (shown in task_list). */
+  reconcileError?: string;
+  reconcileCode?: string;
 }
 
 export interface WorkCounts {

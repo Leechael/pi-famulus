@@ -330,6 +330,22 @@ describe("InProcessRunner", () => {
     await expect(Promise.resolve(first)).resolves.toMatchObject({ text: "first" });
   });
 
+  it("a detached resume rejection settles the turn as failed", async () => {
+    const factory = new SessionFactory();
+    factory.autoComplete = "first";
+    const runner = new InProcessRunner({ createSession: factory.fn });
+    const handle = await runner.start(makeReq());
+    await handle.result;
+    factory.sessions[0].prompt = (() => {
+      throw new Error("prompt exploded");
+    }) as FakeChildSession["prompt"];
+    await handle.resume("keep going");
+    const second = await handle.result;
+    expect(second.status).toBe("failed");
+    expect(second.error).toContain("prompt exploded");
+    expect(handle.status()).toBe("failed");
+  });
+
   it("resume on a running child throws", async () => {
     const factory = new SessionFactory();
     factory.autoComplete = null;

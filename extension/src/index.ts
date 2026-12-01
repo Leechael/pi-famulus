@@ -49,6 +49,7 @@ import {
 } from "./subagent/agent-records";
 import { TranscriptWriter } from "./subagent/transcript";
 import { FleetWidget } from "./subagent/fleet-widget";
+import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operator-warn";
 import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "./work-index";
 import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
@@ -206,7 +207,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       undefined,
       pendingAgentLeases,
       pendingAgentReregistrations,
-    ).finally(() => {
+    ).catch((err) => {
+      recordSessionWarn(WARN_CODE.RECONCILE_LEASES, err);
+    }).finally(() => {
       leaseReconciliation = null;
     });
     return leaseReconciliation;
@@ -540,7 +543,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     if (c && c.isAvailable()) {
       try {
         tasks = await c.list(true);
-      } catch {
+      } catch (err) {
+        recordSessionWarn(WARN_CODE.RECONCILE_TASKS, err);
         return;
       }
     } else {
@@ -579,6 +583,43 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   });
   const eventLog = createExtensionEventLog(home, () => ctx?.sessionManager.getSessionId() ?? "", clock);
   const logEvent = (type: string, fields?: Record<string, unknown>) => eventLog.write(type, fields);
+  const recordSessionWarn = (
+    code: WarnCode,
+    error: unknown,
+    extra: Record<string, unknown> = {},
+  ) => {
+    const sid =
+      (typeof extra.session_id === "string" && extra.session_id) ||
+      ctx?.sessionManager.getSessionId() ||
+      noticeSessionId ||
+      "";
+    const rec = emitWarn(
+      { logEvent, now: () => clock.now() },
+      code,
+      error,
+      { ...extra, ...(sid ? { session_id: sid } : {}) },
+    );
+    if (sid) {
+      writeSessionHealth(home, sid, {
+        reconcile_code: rec.code,
+        reconcile_error: rec.message,
+        reconcile_at: rec.at,
+      });
+    }
+    const childId = typeof extra.child_id === "string" ? extra.child_id : undefined;
+    if (childId) {
+      workIndex.patch(childId, { reconcileError: rec.message, reconcileCode: rec.code });
+      const existing = findAgentChildRecord(home, childId);
+      if (existing) {
+        writeAgentChildRecord(home, {
+          ...existing,
+          reconcile_error: rec.message,
+          reconcile_code: rec.code,
+        });
+      }
+    }
+    return rec;
+  };
 
   const trackTask = (taskId: string, meta: { kind: string; command: string; cwd?: string }) => {
     taskMeta.set(taskId, { ...meta, startedAt: taskMeta.get(taskId)?.startedAt });
@@ -786,6 +827,25 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           writeAgentChildRecord(home, { ...rec, wake_due: true });
         }
       },
+      onWakeUndelivered: (info) => {
+        const rec = recordSessionWarn(WARN_CODE.WAKE_UNDELIVERED, info.error, {
+          run_id: info.runId,
+          attempts: info.attempts,
+        });
+        const run = subagentRegistry?.get(info.runId);
+        for (const child of run?.children ?? []) {
+          workIndex.patch(child.childId, { reconcileError: rec.message, reconcileCode: rec.code });
+          const existing = findAgentChildRecord(home, child.childId);
+          if (existing) {
+            writeAgentChildRecord(home, {
+              ...existing,
+              wake_due: true,
+              reconcile_error: rec.message,
+              reconcile_code: rec.code,
+            });
+          }
+        }
+      },
       getIndex: () => workIndex,
       budgetMs: () => subagentConfig.budgetMs,
       defaultTimeoutMs: subagentConfig.timeoutMs,
@@ -953,8 +1013,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           : lastSettle === "completed" ? "completed"
           : "interrupted";
         replayFromRecord(childStatus, text);
-      } catch {
+      } catch (err) {
         // One bad record must not skip shell/monitor recovery.
+        recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { child_id: rec.child_id, run_id: rec.run_id });
       }
     }
   };
@@ -1297,7 +1358,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
             details: { kind: "session-recovery", children: lost.map((rec) => rec.child_id) },
           });
         }
-      })().catch(() => {});
+      })().catch((err) => {
+        recordSessionWarn(WARN_CODE.RECOVER_SESSION, err);
+      });
     });
 
     // M3: subagent registry + in-process runner + fleet widget. The runner's
@@ -1530,7 +1593,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     let sessionRecovery: Promise<void> | null = null;
     const recoverSessionWork = (sid: string, file: string | undefined): Promise<void> => {
       sessionRecovery ??= (async () => {
-        await adoptHostedChildren(sid, file).catch(() => {});
+        await adoptHostedChildren(sid, file).catch((err) => {
+          recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { session_id: sid });
+        });
         void recoverCrashedSession(sid, file);
         void syncWithManager();
       })();
@@ -1559,7 +1624,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           const file = startCtx.sessionManager.getSessionFile?.();
           const sid = startCtx.sessionManager.getSessionId();
           void promptIfHostedSession(c, () => ctx, { sessionFile: file, sessionId: sid }, "start").catch(() => {});
-          void recoverSessionWork(sid, file).catch(() => {});
+          void recoverSessionWork(sid, file).catch((err) => {
+            recordSessionWarn(WARN_CODE.RECOVER_SESSION, err, { session_id: sid });
+          });
           return;
         }
         // A /reload may have replaced startCtx by now; report to the live one.
@@ -1600,8 +1667,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     if (current) {
       try {
         if (current.isAvailable()) await current.shutdownSession();
-      } catch {
+      } catch (err) {
         // Child teardown is best-effort; still release the manager connection.
+        recordSessionWarn(WARN_CODE.SHUTDOWN_SESSION, err);
       } finally {
         await current.close().catch(() => {});
       }

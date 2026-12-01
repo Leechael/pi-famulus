@@ -148,6 +148,9 @@ export function createTaskListTool(
           const live = monitorLive.get(item.id);
           if (live) line += formatMonitorLive(live, now);
         }
+        if (item.reconcileError) {
+          line += ` — warn: ${item.reconcileCode ?? "WARN"} ${item.reconcileError}`;
+        }
         lines.push(line);
       };
 
@@ -183,7 +186,8 @@ export function createTaskListTool(
           running ||= isAgentStatusActive(rec.status);
           agentLines.push(
             `${rec.child_id} [agent] ${rec.status} (run=${rec.run_id}) "${formatAgentCommand(rec).replace(/^agent:/, "")}"` +
-              (rec.error ? ` — error: ${rec.error}` : ""),
+              (rec.error ? ` — error: ${rec.error}` : "") +
+              (rec.reconcile_error ? ` — warn: ${rec.reconcile_code ?? "WARN"} ${rec.reconcile_error}` : ""),
           );
         }
       }
