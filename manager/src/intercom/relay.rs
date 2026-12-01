@@ -207,13 +207,14 @@ pub(super) async fn send_on(
             link.legacy_gate.clone(),
         )
     };
+    let mesh = matches!(link_id, LinkId::Mesh(_));
     if !connected {
         rt.record_status(mid, "unavailable", false);
         return Ok(
             json!({"message_id":mid,"status":"unavailable","error":"not connected to relay"}),
         );
     }
-    if origin.starts_with("claude/") && !capability {
+    if !mesh && origin.starts_with("claude/") && !capability {
         rt.state.lock().unwrap().forget_delivery(mid);
         return Err(
             "upgrade relay: native Claude sends require send_message_id_v1 correlation support"
@@ -222,7 +223,7 @@ pub(super) async fn send_on(
     }
     let mut request =
         json!({"type":"send","to":target,"body":body,"reply_to":origin,"from_mode":mode});
-    if capability {
+    if mesh || capability {
         request["message_id"] = json!(mid);
     }
     // Leave headroom for the request id call_on adds.
@@ -241,36 +242,38 @@ pub(super) async fn send_on(
                 .map_err(|_| "legacy relay admission timed out".to_string())?,
         )
     };
-    let rows = rt.directory().await;
-    let snapshot =
-        json!({"type":"snapshot","machine_id":rt.machine,"sessions":snapshot_rows(rows)});
-    let writer = {
-        let mut state = rt.state.lock().unwrap();
-        let link = state.links.get_mut(link_id);
-        if link.connection.generation != generation {
+    if !mesh {
+        let rows = rt.directory().await;
+        let snapshot =
+            json!({"type":"snapshot","machine_id":rt.machine,"sessions":snapshot_rows(rows)});
+        let writer = {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.get_mut(link_id);
+            if link.connection.generation != generation {
+                return Err("relay connection changed before send".into());
+            }
+            if !capability {
+                link.legacy_active = Some(LegacyActive {
+                    private_id: mid.into(),
+                    current_id: mid.into(),
+                    origin: origin.into(),
+                    target: target.into(),
+                });
+            }
+            link.connection
+                .writer
+                .clone()
+                .ok_or("not connected to relay")?
+        };
+        if writer.send(snapshot.into()).await.is_err() {
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get_mut(link_id)
+                .legacy_active = None;
             return Err("relay connection changed before send".into());
         }
-        if !capability {
-            link.legacy_active = Some(LegacyActive {
-                private_id: mid.into(),
-                current_id: mid.into(),
-                origin: origin.into(),
-                target: target.into(),
-            });
-        }
-        link.connection
-            .writer
-            .clone()
-            .ok_or("not connected to relay")?
-    };
-    if writer.send(snapshot.into()).await.is_err() {
-        rt.state
-            .lock()
-            .unwrap()
-            .links
-            .get_mut(link_id)
-            .legacy_active = None;
-        return Err("relay connection changed before send".into());
     }
     let response = call_on(rt, link_id, request, generation, fence).await;
     let mut state = rt.state.lock().unwrap();
@@ -288,9 +291,10 @@ pub(super) async fn send_on(
                 str_field(&value, "status")
             };
             if assigned.is_empty()
-                || capability && assigned != mid
+                || (capability || mesh) && assigned != mid
                 || super::deliveries::rank(status) == 0
                 || str_field(&value, "type") != "send"
+                || (mesh && status == "queued")
             {
                 state.forget_delivery(mid);
                 return Ok(
@@ -947,7 +951,7 @@ type Runner<T> =
 /// Per-key FIFO lanes: one worker per busy key keeps that key's items in
 /// arrival order, a shared semaphore caps how many keys run at once, and a
 /// byte budget caps what all lanes hold. Dropping the lanes aborts workers.
-struct Lanes<T> {
+pub(super) struct Lanes<T> {
     inner: std::sync::Arc<LanesInner<T>>,
     workers: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -1027,7 +1031,7 @@ impl<T: Send + 'static> Lanes<T> {
     }
     /// Returns the item back when its lane, the lane table, the byte budget
     /// or the global item cap is full.
-    fn push(&self, key: &str, item: T) -> Result<(), T> {
+    pub(super) fn push(&self, key: &str, item: T) -> Result<(), T> {
         let size = (self.inner.size)(&item);
         let mut queues = self.inner.queues.lock().unwrap();
         if queues.bytes.saturating_add(size) > self.inner.budget {
@@ -1111,7 +1115,7 @@ fn spawn_remote_op(
     tasks.spawn(work);
     true
 }
-fn snapshot_rows(rows: Vec<Value>) -> Vec<Value> {
+pub(super) fn snapshot_rows(rows: Vec<Value>) -> Vec<Value> {
     rows.into_iter()
         .filter(|v| {
             str_field(v, "machine_id").is_empty() && !str_field(v, "id").starts_with("webhook/")
@@ -1193,7 +1197,7 @@ const DELIVERY_PER_TARGET: usize = 256;
 const DELIVERY_TARGETS: usize = 1024;
 const DELIVERY_ITEMS: usize = 4096;
 const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
-fn delivery_lanes(rt: &Shared, link_id: LinkId) -> Lanes<Value> {
+pub(super) fn delivery_lanes(rt: &Shared, link_id: LinkId) -> Lanes<Value> {
     let rt = rt.clone();
     Lanes::new(
         LaneCaps {
@@ -1256,7 +1260,7 @@ async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, target: &str, st
 // Every relay-initiated operation is refused, reads included: status and
 // agent_read/agent_wait expose local session state and terminal contents.
 const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
-async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
+pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
     let reply_to = str_field(&v, "reply_to");
