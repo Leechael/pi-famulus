@@ -263,8 +263,14 @@ mod manual {
             assert!(!t.is_finished(), "woke before its deadline");
             assert_eq!(m.status().pending[0].due_in_ms, 1);
             m.advance(1);
-            tokio::time::timeout(Duration::from_secs(1), t).await.unwrap().unwrap();
-            assert!(m.status().pending.is_empty(), "finished sleepers are removed");
+            tokio::time::timeout(Duration::from_secs(1), t)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                m.status().pending.is_empty(),
+                "finished sleepers are removed"
+            );
         }
 
         #[tokio::test]

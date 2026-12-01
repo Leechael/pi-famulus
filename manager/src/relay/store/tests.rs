@@ -502,7 +502,10 @@ async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     competitor.execute_batch("COMMIT").unwrap();
-    assert!(probe.await.unwrap().is_ok(), "domain transaction did not wait at BEGIN IMMEDIATE");
+    assert!(
+        probe.await.unwrap().is_ok(),
+        "domain transaction did not wait at BEGIN IMMEDIATE"
+    );
 
     let outcomes = futures_util::future::join_all((0..40).map(|index| {
         let store = if index % 2 == 0 {
@@ -786,7 +789,11 @@ async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
     ));
     store.replace_sessions(&recipient, vec![]).await.unwrap();
     assert!(
-        store.claim_outbound(&recipient, 1).await.unwrap().is_empty(),
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .is_empty(),
         "an omitted target session remained dispatchable"
     );
     store
@@ -912,13 +919,14 @@ async fn sqlite_store_bounds_expiry_batches_without_dispatch_or_capacity_leaks()
     }
     clock.manual().unwrap().advance(500);
     assert_eq!(store.maintain().await.unwrap().expired, 64);
-    assert!(store.claim_outbound(&recipient, 100).await.unwrap().is_empty());
+    assert!(store
+        .claim_outbound(&recipient, 100)
+        .await
+        .unwrap()
+        .is_empty());
 
     let due = store
-        .submit(
-            &sender,
-            message("message-69", "pi/recipient-69", b"opaque"),
-        )
+        .submit(&sender, message("message-69", "pi/recipient-69", b"opaque"))
         .await
         .unwrap();
     assert!(due.deduplicated);
@@ -1218,7 +1226,10 @@ async fn sqlite_store_repeated_open_drop_releases_lock_resources() {
     #[cfg(unix)]
     {
         let after = std::fs::read_dir("/dev/fd").unwrap().count();
-        assert!(after <= before + 2, "lock opens leaked {before} -> {after} fds");
+        assert!(
+            after <= before + 2,
+            "lock opens leaked {before} -> {after} fds"
+        );
     }
 }
 

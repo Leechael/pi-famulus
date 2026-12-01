@@ -9,7 +9,8 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 2;
 const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
-const GLOBAL_MAINTENANCE_INDEXES: &str = include_str!("migrations/002_global_maintenance_indexes.sql");
+const GLOBAL_MAINTENANCE_INDEXES: &str =
+    include_str!("migrations/002_global_maintenance_indexes.sql");
 const BUSY_BACKOFFS_MS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
 const MAINTENANCE_BATCH_SIZE: usize = 64;
 
@@ -95,15 +96,15 @@ impl SqliteStore {
             if !retry_busy {
                 return operation(&mut connection);
             }
-            for attempt in 0..=BUSY_BACKOFFS_MS.len() {
+            for delay_ms in BUSY_BACKOFFS_MS {
                 match operation(&mut connection) {
-                    Err(StoreError::Busy) if attempt < BUSY_BACKOFFS_MS.len() => {
-                        std::thread::sleep(Duration::from_millis(BUSY_BACKOFFS_MS[attempt]));
+                    Err(StoreError::Busy) => {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
                     }
                     result => return result,
                 }
             }
-            unreachable!("bounded retry loop always returns")
+            operation(&mut connection)
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
@@ -115,7 +116,9 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
         return std::fs::canonicalize(path).map_err(|_| StoreError::Unavailable);
     }
     let file_name = path.file_name().ok_or(StoreError::InvalidInput)?;
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     let parent = match parent {
         Some(parent) => parent.to_path_buf(),
         None => std::env::current_dir().map_err(|_| StoreError::Unavailable)?,
@@ -152,7 +155,9 @@ fn open_unlocked_database_for_test(path: &Path) -> Result<Inner, StoreError> {
         .busy_timeout(Duration::from_secs(2))
         .map_err(map_sql_error)?;
     connection
-        .execute_batch("PRAGMA foreign_keys = ON;\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;")
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;",
+        )
         .map_err(map_sql_error)?;
     Ok(Inner {
         connection: Mutex::new(connection),
