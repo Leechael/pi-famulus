@@ -94,11 +94,11 @@ pi-famulus intercom mesh leave --yes [--forget-root] [--force]
 
 Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory.
 
-## Messaging relay status
+## Messaging status
 
-Messaging is disabled by default. The legacy relay session can continue using an existing device credential from `messaging.token` or a matching saved `device.json`, but the standalone `enroll` and `device` commands have been removed. Set `localOnly: true` when only same-machine messaging is required.
+Messaging is disabled by default. Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are ignored. Set `localOnly: true` when only same-machine messaging is required.
 
-`pi-famulus status --json` exposes `messaging.state` and the latest connection failure in `messaging.error`. `/famulus` shows that error in the plugin; disabled messaging is not reported as a connection failure.
+`pi-famulus status --json` exposes `messaging.state` and `legacyRelayIgnored` when leftover hosted keys were set. `/famulus` shows connection failures; disabled messaging is not reported as a connection failure.
 
 ## Quick reference
 
@@ -241,8 +241,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 - Session rows lead with the working-directory name. Session-owned monitors hang directly under the session (the synthetic `main` bucket is omitted in Active); subagent work shows `Session → Run → Agent → Task`. Live branches expand to the running leaf.
 - Other views: `2` agents leaderboard, `3` flat task table, `4` merged events.
 - Work-kind slot and CPU pressure stay in the header and, in Active scope, count only running work.
-- The header shows the messaging relay link and device name: `connected`, `disconnected`, or `local-only`. Deliberately disabled messaging shows `msg off`; a bridge startup failure shows `msg unavailable`. `/famulus` and `status --json` include the failure reason.
-- `N unpublished` after the device name counts local sessions the relay assigns to another device, typically sessions an earlier client or enrollment on this host published first. Peers cannot reach them or accept them as idle watchers until they restart with a new id. `/famulus`, `status --json` (`messaging.conflicts`), `intercom status` (`relay_conflicts`) and `manager.log` name them.
+- The header shows messaging state and device name: `connected`, `disconnected`, or `local-only`. Deliberately disabled messaging shows `msg off`; a bridge startup failure shows `msg unavailable`. `/famulus` and `status --json` include the failure reason.
 - Monitors show their stored `description`, or a short guess from the command (incident folder, ssh host and what it tails). Subagent rows show token I/O on the node and in the TOK I/O column.
 
 **Keys and mouse.** `?` lists every key by screen.
