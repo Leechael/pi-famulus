@@ -18,6 +18,7 @@ const ENVELOPE_DOMAIN: &[u8] = b"pi-famulus envelope v1";
 const ID_LEN: usize = 32;
 const SIGNATURE_LEN: usize = 64;
 const ENC_LEN: usize = 32;
+const AEAD_TAG_LEN: usize = 16;
 
 type Kem = X25519HkdfSha256;
 type Aead = ChaCha20Poly1305;
@@ -32,6 +33,8 @@ pub(crate) enum EnvelopeError {
     SenderKeyMismatch,
     InvalidSignature,
     WrongRecipient,
+    PrekeyNotYetValid,
+    PrekeyExpired,
     PrekeyUnavailable,
     RetentionExpired,
     InvalidTimes,
@@ -52,6 +55,8 @@ impl std::fmt::Display for EnvelopeError {
             Self::SenderKeyMismatch => "sender key does not match credential",
             Self::InvalidSignature => "envelope signature is invalid",
             Self::WrongRecipient => "envelope is for another recipient",
+            Self::PrekeyNotYetValid => "recipient prekey is not yet valid",
+            Self::PrekeyExpired => "recipient prekey has expired",
             Self::PrekeyUnavailable => "recipient prekey is unavailable",
             Self::RetentionExpired => "recipient prekey retention has expired",
             Self::InvalidTimes => "envelope validity interval is invalid",
@@ -68,9 +73,9 @@ impl std::error::Error for EnvelopeError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedDevice {
-    pub(crate) spki: Vec<u8>,
-    pub(crate) device_id: [u8; ID_LEN],
-    pub(crate) not_after_ms: u64,
+    spki: Vec<u8>,
+    device_id: [u8; ID_LEN],
+    not_after_ms: u64,
 }
 
 impl VerifiedDevice {
@@ -86,6 +91,21 @@ impl VerifiedDevice {
             spki: verified.spki,
             not_after_ms: verified.not_after,
         })
+    }
+
+    pub(crate) fn device_id(&self) -> [u8; ID_LEN] {
+        self.device_id
+    }
+
+    pub(crate) fn not_after_ms(&self) -> u64 {
+        self.not_after_ms
+    }
+
+    fn validate_at(&self, now_ms: u64) -> Result<(), EnvelopeError> {
+        if now_ms >= self.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
+            return Err(EnvelopeError::InvalidCredential);
+        }
+        Ok(())
     }
 }
 
@@ -133,13 +153,27 @@ impl Routing {
         Ok(routing)
     }
 
-    fn validate_for_sender(&self, sender_not_after_ms: u64) -> Result<(), EnvelopeError> {
+    fn validate_for_seal(&self, sender_not_after_ms: u64) -> Result<(), EnvelopeError> {
         let expected = self
             .created_at_ms
             .checked_add(QUEUE_TTL_MS)
             .ok_or(EnvelopeError::InvalidTimes)?
             .min(sender_not_after_ms);
-        if self.expires_at_ms != expected || self.expires_at_ms < self.created_at_ms {
+        if self.expires_at_ms != expected {
+            return Err(EnvelopeError::InvalidTimes);
+        }
+        self.validate_for_open(sender_not_after_ms)
+    }
+
+    fn validate_for_open(&self, sender_not_after_ms: u64) -> Result<(), EnvelopeError> {
+        let ttl_limit = self
+            .created_at_ms
+            .checked_add(QUEUE_TTL_MS)
+            .ok_or(EnvelopeError::InvalidTimes)?;
+        if self.expires_at_ms < self.created_at_ms
+            || self.expires_at_ms > ttl_limit
+            || self.expires_at_ms > sender_not_after_ms
+        {
             return Err(EnvelopeError::InvalidTimes);
         }
         if self.to.is_empty() || self.message_id.is_empty() {
@@ -181,24 +215,47 @@ impl std::fmt::Debug for OpenedEnvelope {
 pub(crate) fn seal(
     sender_identity: &DeviceIdentity,
     sender: &VerifiedDevice,
+    expected_recipient_device_id: [u8; ID_LEN],
     recipient: &VerifiedPrekey,
+    now_ms: u64,
     routing: Routing,
     plaintext: &[u8],
 ) -> Result<EnvelopeBytes, EnvelopeError> {
     if sender.device_id != device_id(sender_identity.spki()) {
         return Err(EnvelopeError::SenderKeyMismatch);
     }
-    if recipient.suite != SUITE_ID {
+    if recipient.device_id() != expected_recipient_device_id {
+        return Err(EnvelopeError::WrongRecipient);
+    }
+    if recipient.suite() != SUITE_ID {
         return Err(EnvelopeError::UnsupportedSuite);
     }
-    routing.validate_for_sender(sender.not_after_ms)?;
+    recipient.validate_at(now_ms).map_err(map_prekey_error)?;
+    sender.validate_at(now_ms)?;
+    routing.validate_for_seal(sender.not_after_ms)?;
+    if routing.created_at_ms > now_ms.saturating_add(CLOCK_SKEW_MS) {
+        return Err(EnvelopeError::CreatedInFuture);
+    }
+    if now_ms > routing.expires_at_ms.saturating_add(CLOCK_SKEW_MS) {
+        return Err(EnvelopeError::Expired);
+    }
     let aad = encode_routing(
         &sender.device_id,
-        &recipient.device_id,
-        &recipient.prekey_id,
+        &recipient.device_id(),
+        &recipient.prekey_id(),
         &routing,
     )?;
-    let public_key = <Kem as KemTrait>::PublicKey::from_bytes(&recipient.public_key)
+    let predicted_len = aad
+        .len()
+        .checked_add(2 + ENC_LEN)
+        .and_then(|len| len.checked_add(4))
+        .and_then(|len| len.checked_add(plaintext.len()))
+        .and_then(|len| len.checked_add(AEAD_TAG_LEN + SIGNATURE_LEN))
+        .ok_or(EnvelopeError::TooLarge)?;
+    if predicted_len > MAX_FRAME {
+        return Err(EnvelopeError::TooLarge);
+    }
+    let public_key = <Kem as KemTrait>::PublicKey::from_bytes(recipient.public_key())
         .map_err(|_| EnvelopeError::Malformed)?;
     let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, Kem>(
         &OpModeS::Base,
@@ -216,9 +273,7 @@ pub(crate) fn seal(
         .sign(&signed_message(&unsigned))
         .map_err(|_| EnvelopeError::SealFailed)?;
     unsigned.extend_from_slice(&signature);
-    if unsigned.len() > MAX_FRAME {
-        return Err(EnvelopeError::TooLarge);
-    }
+    debug_assert_eq!(unsigned.len(), predicted_len);
     Ok(EnvelopeBytes(unsigned))
 }
 
@@ -229,6 +284,7 @@ pub(crate) fn open(
     prekeys: &mut PrekeyRing,
     now_ms: u64,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
+    let effective_now = prekeys.observe_and_prune(now_ms);
     let parsed = parse_envelope(envelope)?;
     if parsed.recipient_device_id != expected_recipient {
         return Err(EnvelopeError::WrongRecipient);
@@ -242,15 +298,16 @@ pub(crate) fn open(
         parsed.signature,
     )
     .map_err(|_| EnvelopeError::InvalidSignature)?;
-    parsed.routing.validate_for_sender(sender.not_after_ms)?;
-    if parsed.routing.created_at_ms > now_ms.saturating_add(CLOCK_SKEW_MS) {
+    parsed.routing.validate_for_open(sender.not_after_ms)?;
+    sender.validate_at(effective_now)?;
+    if parsed.routing.created_at_ms > effective_now.saturating_add(CLOCK_SKEW_MS) {
         return Err(EnvelopeError::CreatedInFuture);
     }
-    if now_ms > parsed.routing.expires_at_ms.saturating_add(CLOCK_SKEW_MS) {
+    if effective_now > parsed.routing.expires_at_ms.saturating_add(CLOCK_SKEW_MS) {
         return Err(EnvelopeError::Expired);
     }
     let private_key = prekeys
-        .key_for_open(parsed.suite, &parsed.prekey_id, now_ms)
+        .key_for_open(parsed.suite, &parsed.prekey_id, effective_now)
         .map_err(map_prekey_error)?;
     open_ciphertext(parsed, &private_key)
 }
@@ -286,6 +343,9 @@ fn map_prekey_error(error: PrekeyError) -> EnvelopeError {
     match error {
         PrekeyError::RetentionExpired => EnvelopeError::RetentionExpired,
         PrekeyError::UnsupportedSuite => EnvelopeError::UnsupportedSuite,
+        PrekeyError::PrekeyNotYetValid => EnvelopeError::PrekeyNotYetValid,
+        PrekeyError::PrekeyExpired => EnvelopeError::PrekeyExpired,
+        PrekeyError::InvalidCredential => EnvelopeError::InvalidCredential,
         _ => EnvelopeError::PrekeyUnavailable,
     }
 }
@@ -506,7 +566,7 @@ mod tests {
             .unwrap();
             let mut ring = PrekeyRing::default();
             let announcement = ring
-                .rotate(
+                .current_or_rotate(
                     &recipient.device,
                     recipient.credential.as_bytes(),
                     recipient.authority.root_spki(),
@@ -535,16 +595,22 @@ mod tests {
                 "delegate",
                 "message-1",
                 created_at_ms,
-                self.sender_device.not_after_ms,
+                self.sender_device.not_after_ms(),
             )
             .unwrap()
         }
 
         fn seal(&self, routing: Routing) -> EnvelopeBytes {
+            self.seal_at(routing, self.now)
+        }
+
+        fn seal_at(&self, routing: Routing, now_ms: u64) -> EnvelopeBytes {
             seal(
                 &self.sender.device,
                 &self.sender_device,
+                self.prekey.device_id(),
                 &self.prekey,
+                now_ms,
                 routing,
                 b"secret payload",
             )
@@ -609,7 +675,7 @@ mod tests {
         let envelope = fixture.seal(routing.clone());
         let opened = open(
             envelope.as_bytes(),
-            fixture.prekey.device_id,
+            fixture.prekey.device_id(),
             &fixture.sender_device,
             &mut fixture.ring,
             fixture.now,
@@ -621,7 +687,7 @@ mod tests {
         assert_eq!(opened.routing.created_at_ms, fixture.now);
         assert_eq!(
             opened.routing.expires_at_ms,
-            fixture.sender_device.not_after_ms
+            fixture.sender_device.not_after_ms()
         );
     }
 
@@ -640,7 +706,7 @@ mod tests {
             assert_eq!(
                 open(
                     &mutated,
-                    fixture.prekey.device_id,
+                    fixture.prekey.device_id(),
                     &fixture.sender_device,
                     &mut fixture.ring,
                     fixture.now,
@@ -680,6 +746,73 @@ mod tests {
     }
 
     #[test]
+    fn signature_transcript_independently_covers_version_suite_and_all_ids() {
+        let fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        let positions = offsets(envelope.as_bytes());
+        let signature = &envelope.as_bytes()[positions.signature..];
+        let covered_offsets = [0, 1, 3, 3 + ID_LEN, 3 + 2 * ID_LEN];
+
+        for offset in covered_offsets {
+            let mut unsigned = envelope.as_bytes()[..positions.signature].to_vec();
+            unsigned[offset] ^= 1;
+            assert!(identity::verify_device_signature(
+                &fixture.sender_device.spki,
+                &signed_message(&unsigned),
+                signature,
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_lengths_utf8_and_trailing_bytes_are_rejected() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        let positions = offsets(envelope.as_bytes());
+
+        let mut malformed_length = envelope.as_bytes().to_vec();
+        malformed_length[positions.strings[0] - 4..positions.strings[0]]
+            .copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            open(
+                &malformed_length,
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::Malformed)
+        );
+
+        let mut invalid_utf8 = envelope.as_bytes().to_vec();
+        invalid_utf8[positions.strings[0]] = 0xff;
+        assert_eq!(
+            open(
+                &invalid_utf8,
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::Malformed)
+        );
+
+        let mut trailing = envelope.as_bytes().to_vec();
+        trailing.push(0);
+        assert_eq!(
+            open(
+                &trailing,
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::Malformed)
+        );
+    }
+
+    #[test]
     fn envelope_rejects_mutated_prekey_enc_ciphertext_and_signature() {
         let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
         let envelope = fixture.seal(fixture.routing_at(fixture.now));
@@ -695,7 +828,7 @@ mod tests {
             assert_eq!(
                 open(
                     &mutated,
-                    fixture.prekey.device_id,
+                    fixture.prekey.device_id(),
                     &fixture.sender_device,
                     &mut fixture.ring,
                     fixture.now,
@@ -722,7 +855,7 @@ mod tests {
             assert_eq!(
                 open(
                     &mutated,
-                    fixture.prekey.device_id,
+                    fixture.prekey.device_id(),
                     &fixture.sender_device,
                     &mut fixture.ring,
                     fixture.now,
@@ -733,10 +866,125 @@ mod tests {
     }
 
     #[test]
+    fn open_rechecks_sender_credential_at_monotonic_effective_time() {
+        let mut fixture = Fixture::new(2 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = fixture.seal(routing.clone());
+
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.sender_device.not_after_ms() + CLOCK_SKEW_MS,
+            ),
+            Err(EnvelopeError::InvalidCredential)
+        );
+    }
+
+    #[test]
+    fn sender_credential_renewal_accepts_an_earlier_shorter_signed_expiry() {
+        let mut fixture = Fixture::new(2 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = fixture.seal(routing.clone());
+        let renewed = fixture
+            .recipient
+            .authority
+            .admit_first(
+                fixture.sender.credential.as_bytes(),
+                fixture.sender.device.spki(),
+                fixture.now,
+                14 * PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+        let renewed_sender = VerifiedDevice::verify(
+            fixture.recipient.authority.root_spki(),
+            renewed.as_bytes(),
+            fixture.now,
+        )
+        .unwrap();
+
+        assert!(renewed_sender.not_after_ms() > routing.expires_at_ms);
+        let opened = open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id(),
+            &renewed_sender,
+            &mut fixture.ring,
+            fixture.now,
+        )
+        .unwrap();
+        assert_eq!(opened.routing.expires_at_ms, routing.expires_at_ms);
+    }
+
+    #[test]
+    fn seal_rejects_a_stale_verified_prekey() {
+        let fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let stale_at = fixture.prekey.not_after_ms() + CLOCK_SKEW_MS;
+        let routing = fixture.routing_at(stale_at);
+
+        assert!(matches!(
+            seal(
+                &fixture.sender.device,
+                &fixture.sender_device,
+                fixture.prekey.device_id(),
+                &fixture.prekey,
+                stale_at,
+                routing,
+                b"secret payload",
+            ),
+            Err(EnvelopeError::PrekeyExpired)
+        ));
+    }
+
+    #[test]
+    fn seal_accepts_exact_maximum_wire_size_and_rejects_one_byte_more() {
+        let fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        let empty = seal(
+            &fixture.sender.device,
+            &fixture.sender_device,
+            fixture.prekey.device_id(),
+            &fixture.prekey,
+            fixture.now,
+            routing.clone(),
+            b"",
+        )
+        .unwrap();
+        let maximum_plaintext_len = MAX_FRAME - empty.as_bytes().len();
+        let maximum = vec![0x42; maximum_plaintext_len];
+        let exact = seal(
+            &fixture.sender.device,
+            &fixture.sender_device,
+            fixture.prekey.device_id(),
+            &fixture.prekey,
+            fixture.now,
+            routing.clone(),
+            &maximum,
+        )
+        .unwrap();
+        assert_eq!(exact.as_bytes().len(), MAX_FRAME);
+
+        let oversized = vec![0x42; maximum_plaintext_len + 1];
+        assert!(matches!(
+            seal(
+                &fixture.sender.device,
+                &fixture.sender_device,
+                fixture.prekey.device_id(),
+                &fixture.prekey,
+                fixture.now,
+                routing,
+                &oversized,
+            ),
+            Err(EnvelopeError::TooLarge)
+        ));
+    }
+
+    #[test]
     fn envelope_replay_to_different_recipient_is_wrong_recipient() {
         let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
         let envelope = fixture.seal(fixture.routing_at(fixture.now));
-        let mut other_recipient = fixture.prekey.device_id;
+        let mut other_recipient = fixture.prekey.device_id();
         other_recipient[0] ^= 1;
         assert_eq!(
             open(
@@ -752,14 +1000,14 @@ mod tests {
 
     #[test]
     fn envelope_signed_times_cap_replay_and_reject_future_creation() {
-        let mut fixture = Fixture::new(2 * PREKEY_LIFETIME_MS);
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
         let routing = fixture.routing_at(fixture.now);
-        assert_eq!(routing.expires_at_ms, fixture.sender_device.not_after_ms);
+        assert_eq!(routing.expires_at_ms, fixture.now + QUEUE_TTL_MS);
         let envelope = fixture.seal(routing.clone());
 
         open(
             envelope.as_bytes(),
-            fixture.prekey.device_id,
+            fixture.prekey.device_id(),
             &fixture.sender_device,
             &mut fixture.ring,
             routing.expires_at_ms + CLOCK_SKEW_MS,
@@ -768,7 +1016,7 @@ mod tests {
         assert_eq!(
             open(
                 envelope.as_bytes(),
-                fixture.prekey.device_id,
+                fixture.prekey.device_id(),
                 &fixture.sender_device,
                 &mut fixture.ring,
                 routing.expires_at_ms + CLOCK_SKEW_MS + 1,
@@ -776,18 +1024,106 @@ mod tests {
             Err(EnvelopeError::Expired)
         );
 
-        let future = fixture.routing_at(fixture.now + CLOCK_SKEW_MS + 1);
-        let future_envelope = fixture.seal(future);
+        let mut future_fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let future_created_at = future_fixture.now + CLOCK_SKEW_MS + 1;
+        let future = future_fixture.routing_at(future_created_at);
+        let future_envelope = future_fixture.seal_at(future, future_created_at);
         assert_eq!(
             open(
                 future_envelope.as_bytes(),
-                fixture.prekey.device_id,
+                future_fixture.prekey.device_id(),
+                &future_fixture.sender_device,
+                &mut future_fixture.ring,
+                future_fixture.now,
+            ),
+            Err(EnvelopeError::CreatedInFuture)
+        );
+    }
+
+    #[test]
+    fn future_creation_at_the_positive_skew_edge_is_accepted() {
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let created_at = fixture.now + CLOCK_SKEW_MS;
+        let envelope = fixture.seal_at(fixture.routing_at(created_at), fixture.now);
+
+        open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id(),
+            &fixture.sender_device,
+            &mut fixture.ring,
+            fixture.now,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ttl_limits_expiry_before_a_long_sender_credential() {
+        let fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+
+        assert_eq!(routing.expires_at_ms, fixture.now + QUEUE_TTL_MS);
+        assert!(routing.expires_at_ms < fixture.sender_device.not_after_ms());
+    }
+
+    #[test]
+    fn monotonic_ring_time_refuses_expired_replay_after_raw_clock_rollback() {
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = fixture.seal(routing.clone());
+        let after_expiry = routing.expires_at_ms + CLOCK_SKEW_MS + 1;
+        fixture
+            .ring
+            .key_for_open(
+                fixture.prekey.suite(),
+                &fixture.prekey.prekey_id(),
+                after_expiry,
+            )
+            .unwrap();
+
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                fixture.prekey.device_id(),
                 &fixture.sender_device,
                 &mut fixture.ring,
                 fixture.now,
             ),
-            Err(EnvelopeError::CreatedInFuture)
+            Err(EnvelopeError::Expired)
         );
+    }
+
+    #[test]
+    fn every_open_attempt_prunes_all_keys_past_retention() {
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        fixture
+            .ring
+            .current_or_rotate(
+                &fixture.recipient.device,
+                fixture.recipient.credential.as_bytes(),
+                fixture.recipient.authority.root_spki(),
+                fixture.now + PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+        let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+
+        assert_eq!(
+            open(
+                b"malformed",
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                retain_until,
+            ),
+            Err(EnvelopeError::Malformed)
+        );
+        assert!(matches!(
+            fixture.ring.key_for_open(
+                fixture.prekey.suite(),
+                &fixture.prekey.prekey_id(),
+                fixture.now,
+            ),
+            Err(PrekeyError::PrekeyUnavailable)
+        ));
     }
 
     #[test]
@@ -796,7 +1132,7 @@ mod tests {
         let envelope = fixture.seal(fixture.routing_at(fixture.now));
         fixture
             .ring
-            .rotate(
+            .current_or_rotate(
                 &fixture.recipient.device,
                 fixture.recipient.credential.as_bytes(),
                 fixture.recipient.authority.root_spki(),
@@ -806,7 +1142,7 @@ mod tests {
 
         let opened = open(
             envelope.as_bytes(),
-            fixture.prekey.device_id,
+            fixture.prekey.device_id(),
             &fixture.sender_device,
             &mut fixture.ring,
             fixture.now + PREKEY_LIFETIME_MS,
@@ -895,14 +1231,14 @@ mod tests {
     }
 
     #[test]
-    fn relay_swapped_valid_prekey_replays_to_wrong_recipient() {
-        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+    fn relay_swapped_valid_prekey_is_refused_before_encryption() {
+        let fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
         let other_dir = temp_dir("swapped-recipient");
         let other =
             RootAuthority::init(&other_dir, "other", fixture.now, 14 * PREKEY_LIFETIME_MS).unwrap();
         let mut other_ring = PrekeyRing::default();
         let announcement = other_ring
-            .rotate(
+            .current_or_rotate(
                 &other.device,
                 other.credential.as_bytes(),
                 other.authority.root_spki(),
@@ -911,25 +1247,18 @@ mod tests {
             .unwrap();
         let other_prekey =
             verify_announcement(other.authority.root_spki(), &announcement, fixture.now).unwrap();
-        let envelope = seal(
-            &fixture.sender.device,
-            &fixture.sender_device,
-            &other_prekey,
-            fixture.routing_at(fixture.now),
-            b"secret payload",
-        )
-        .unwrap();
-
-        assert_eq!(
-            open(
-                envelope.as_bytes(),
-                fixture.prekey.device_id,
+        assert!(matches!(
+            seal(
+                &fixture.sender.device,
                 &fixture.sender_device,
-                &mut fixture.ring,
+                fixture.prekey.device_id(),
+                &other_prekey,
                 fixture.now,
+                fixture.routing_at(fixture.now),
+                b"secret payload",
             ),
             Err(EnvelopeError::WrongRecipient)
-        );
+        ));
         std::fs::remove_dir_all(other_dir).unwrap();
     }
 }
