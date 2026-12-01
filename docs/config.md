@@ -85,7 +85,7 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 |---|---|---|
 | `enabled` | `false` | Opt in to the plugin messaging features and daemon bridge. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. Status lists them in `legacyRelayIgnored`. |
+| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus status --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
@@ -114,7 +114,9 @@ A non-loopback `mcpListen` requires `mcpAllowNonLoopback: true` and a non-empty 
 
 Hosted enrollment is gone. Leftover `server` / `token` / `tlsInsecure` parse and are ignored. Mesh identity lives under `stateDir/mesh/`. Keep `device.json` `device_id`. Set `localOnly: true` for same-machine messaging only.
 
-`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes mesh dialers. Until mesh can reach other networks, messaging is same-LAN / local only.
+For the complete create → invite → join → `mesh.listen` / `mesh.peers.address` / `mesh.peers.key` → status setup, see the [two-machine walkthrough](cli.md#two-machine-walkthrough).
+
+`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes mesh dialers. M2 is limited to directly reachable same-LAN peers: it does not cross networks and provides no hosted endpoints, discovery service, or NAT traversal.
 
 ## Environment variables
 

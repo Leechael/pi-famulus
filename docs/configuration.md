@@ -71,7 +71,7 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 |---|---|---|
 | `enabled` | `false` | Enable the plugin messaging features and daemon bridge. Reload the extension and restart the daemon after changing it. |
 | `name` | `""` | Device name shown by messaging status surfaces; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Parsed and ignored. Never dialed. |
+| `server` / `token` / `tlsInsecure` | leftover | Parsed and ignored. Never dialed. Names that were set appear in the top-level `legacyRelayIgnored` array from `pi-famulus status --json`. |
 | `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket. |
 | `stateDir` | `"~/.pi/agent/pi-famulus/messaging"` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
@@ -81,6 +81,10 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `localOnly` | `false` | Local sessions only; no mesh. Requires `enabled: true`. |
 | `eventLogSize` | `4096` | Maximum retained bridge events. |
 | `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), and `auth` (default `"hmac"`). Secret-bearing webhooks require HTTPS or a loopback URL. |
+| `mesh.listen` | `""` | Reachable `host:port` on which this machine accepts mesh connections; empty means dial only. |
+| `mesh.peers` | `[]` | Peers with `address` and optional `key`. Pin `key` to the remote machine's device fingerprint or SPKI hex. |
+
+See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for create, invite, join, configuration, and status verification. M2 supports directly reachable same-LAN peers only; it has no cross-network path or hosted endpoints.
 
 ## Environment variables
 
