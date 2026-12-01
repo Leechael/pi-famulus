@@ -67,9 +67,6 @@ impl InjectionDedup {
     pub(super) fn injecting(&self) -> bool {
         !self.inflight.is_empty()
     }
-    pub(super) fn already_has(&self, id: &str) -> bool {
-        !id.is_empty() && (self.seen.contains_key(id) || self.inflight.contains_key(id))
-    }
     pub(super) fn carried(&self) -> Vec<CarriedInjection> {
         self.order
             .iter()
@@ -278,6 +275,16 @@ impl super::Runtime {
                         fence,
                     )
                     .await
+            }
+            "webhook" if matches!(source, InjectionSource::Link(LinkId::Mesh(_))) => {
+                super::webhook::webhook(
+                    &self.cfg,
+                    id,
+                    super::str_field(&frame, "from"),
+                    super::str_field(&frame, "body"),
+                    mid,
+                )
+                .await
             }
             _ => Err("unsupported session harness".into()),
         };
