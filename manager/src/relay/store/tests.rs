@@ -969,6 +969,47 @@ async fn sqlite_store_partial_snapshot_preserves_foreign_owner() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_store_process_lock_covers_symlink_alias() {
+    use std::os::unix::fs::symlink;
+
+    let path = TestPath::new("lock-alias");
+    let alias = path.0.with_file_name(format!(
+        "{}-alias.sqlite3",
+        path.0.file_stem().unwrap().to_string_lossy()
+    ));
+    let first = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    symlink(&path.0, &alias).unwrap();
+    assert!(matches!(
+        SqliteStore::open(&alias, clock_at(1_000), Policy::default()).await,
+        Err(StoreError::Busy)
+    ));
+    drop(first);
+    std::fs::remove_file(alias).unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_store_repeated_open_drop_releases_lock_resources() {
+    let path = TestPath::new("lock-resources");
+    #[cfg(unix)]
+    let before = std::fs::read_dir("/dev/fd").unwrap().count();
+    for _ in 0..32 {
+        let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+            .await
+            .unwrap();
+        drop(store);
+        std::fs::remove_file(format!("{}.lock", path.0.display())).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let after = std::fs::read_dir("/dev/fd").unwrap().count();
+        assert!(after <= before + 2, "lock opens leaked {before} -> {after} fds");
+    }
+}
+
 #[tokio::test]
 async fn sqlite_store_process_lock_is_exclusive() {
     let path = TestPath::new("lock");
