@@ -853,15 +853,6 @@ fn herdr_session_rm_leaves_the_pane_at_once_when_a_command_takes_the_foreground(
     assert_no_herdr_method(&herdr, &["agent.send_keys", "pane.close"]);
 }
 
-fn mesh_home(fixture: &Fixture) -> pi_famulus::intercom::config::Config {
-    pi_famulus::intercom::config::Config {
-        state_dir: fixture.root.join("state"),
-        name: "node".into(),
-        local_only: true,
-        ..pi_famulus::intercom::config::Config::default()
-    }
-}
-
 #[test]
 fn mesh_answers_ping_while_idle_subscribe_waits_for_local_ipc() {
     let mut root = Fixture::new();
@@ -893,12 +884,19 @@ fn mesh_answers_ping_while_idle_subscribe_waits_for_local_ipc() {
 }
 
 fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str) {
-    use pi_famulus::intercom::mesh::commands::{create, invite, join};
-    fs::create_dir_all(root.root.join("state")).unwrap();
-    create(&mesh_home(root), Some("rooty"), 0).unwrap();
-    fs::create_dir_all(leaf.root.join("state")).unwrap();
-    let token = invite(&mesh_home(root), Some("1h"), false, 0).unwrap().stdout;
-    join(&mesh_home(leaf), &token, Some("leaf"), 0).unwrap();
+    start_mesh_root_leaf_with_other(root, leaf, None, herdr_path);
+}
+
+fn start_mesh_root_leaf_with_other(
+    root: &mut Fixture, leaf: &mut Fixture, other: Option<&Fixture>, herdr_path: &str,
+) {
+    mesh::provision_root(root, "rooty");
+    mesh::join_from(root, leaf, "leaf");
+    if let Some(other) = other {
+        // Issuing an invite writes the registry and reloads a running
+        // listener. Provision all peers before binding an ephemeral port.
+        mesh::join_from(root, other, "other");
+    }
     root.config("[mesh]\nlisten = '127.0.0.1:0'\n");
     let path = root.root.join("client.toml");
     let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
@@ -1032,16 +1030,12 @@ fn mesh_herdr_started_agents_have_no_permission_bypass() {
 
 #[test]
 fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
-    use pi_famulus::intercom::mesh::commands::{invite, join};
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     let mut other = Fixture::new();
     let herdr = Herdr::new(&root);
     let herdr_path = herdr.path.to_str().unwrap().to_string();
-    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
-    fs::create_dir_all(other.root.join("state")).unwrap();
-    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
-    join(&mesh_home(&other), &token, Some("other"), 0).unwrap();
+    start_mesh_root_leaf_with_other(&mut root, &mut leaf, Some(&other), &herdr_path);
     let output = root.run(&["status", "--json"]);
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
     let addr = status["mesh"]["listener"].as_str().unwrap().strip_prefix("listening ").unwrap();
