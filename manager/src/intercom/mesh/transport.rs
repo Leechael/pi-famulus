@@ -56,7 +56,6 @@ pub(in crate::intercom) struct MeshLive {
     pub reason: String,
     pub listener: String,
     pub listener_retry_at_ms: Option<u64>,
-    pub legacy_disabled: bool,
     pub peers: Vec<PeerLive>,
     pub handshakes: u64,
     pub live_sockets: u64,
@@ -82,7 +81,6 @@ impl Default for MeshLive {
             reason: String::new(),
             listener: String::new(),
             listener_retry_at_ms: None,
-            legacy_disabled: false,
             peers: Vec::new(),
             handshakes: 0,
             live_sockets: 0,
@@ -139,7 +137,6 @@ impl MeshLive {
             "reason": self.reason,
             "listener": self.listener,
             "listenerRetryAt": self.listener_retry_at_ms,
-            "legacyRelay": if self.legacy_disabled { "disabled (mesh configured)" } else { "unchanged" },
             "handshakes": self.handshakes,
             "liveSockets": self.live_sockets,
             "liveGenerations": self.arbitration.len(),
@@ -253,7 +250,6 @@ pub async fn supervise(rt: Shared) {
                 CredentialKind::First => "first".into(),
                 CredentialKind::Member => "member".into(),
             });
-            state.mesh.legacy_disabled = true;
         }
         if rt.cfg.local_only {
             set_inactive(&rt, "local_only");
@@ -316,7 +312,6 @@ pub async fn run(rt: Shared, local: Arc<LocalIdentity>) {
                 );
             }
         }
-        state.mesh.legacy_disabled = true;
         state.mesh.listener = if mesh.listen.is_empty() {
             "unbound".into()
         } else {

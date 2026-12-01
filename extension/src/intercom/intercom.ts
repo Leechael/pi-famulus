@@ -14,8 +14,8 @@
  *
  * Messaging is opt-in: disabled configuration or PI_FAMULUS_NO_INTERCOM
  * registers nothing. Enabled sessions report local bridge failures once per
- * error and probe for recovery every 3s; relay outages flap with the
- * network, so they update the status footer only, never a notification.
+ * error and probe for recovery every 3s; mesh startup errors update the
+ * status footer only, never a notification.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -257,8 +257,8 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     notify(message, level);
   }
 
-  /** Footer-only update for transient relay states: an unstable network
-   * flaps disconnected/connected and a notification per flap is noise. */
+  /** Footer-only update for a mesh startup failure; repeated status checks
+   * update one place instead of notifying on every poll. */
   function setMessagingFooter(footer?: string) {
     if (footer !== lastMessagingFooter) {
       lastMessagingFooter = footer;
@@ -271,12 +271,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
   function messagingFooter(m: MessagingStatus): string {
     let error = stripVTControlCharacters(m.error || "").replace(/\s+/g, " ").trim();
     if (error.length > FOOTER_ERROR_MAX) error = `${error.slice(0, FOOTER_ERROR_MAX - 1)}…`;
-    const retry = m.state === "disconnected" && typeof m.retry_at_ms === "number"
-      ? Math.ceil((m.retry_at_ms - Date.now()) / 1000)
-      : undefined;
-    const label = retry === undefined ? m.state : "reconnecting";
-    const when = retry === undefined ? "" : retry > 0 ? ` · retry in ${retry}s` : " · retrying";
-    return `msg: ${label}${when}${error ? ` · ${error}` : ""}`;
+    return `msg: ${m.state}${error ? ` · ${error}` : ""}`;
   }
 
   async function checkMessagingStatus() {
@@ -287,11 +282,9 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     try {
       const { messaging } = await client.status();
       if (stopped || epoch !== expectedEpoch || !lastCtx || !useContext(lastCtx)) return;
-      if (!messaging || messaging.state === "disabled") {
+      if (!messaging || messaging.state === "inactive") {
         updateMessagingError();
-      } else if (messaging.error || messaging.state === "disconnected" || messaging.state === "unavailable") {
-        // The relay is remote: its outages follow the network, so they get
-        // the live footer, not a notification per flap.
+      } else if (messaging.error || messaging.state === "unavailable") {
         setMessagingFooter(messagingFooter(messaging));
       } else {
         updateMessagingError();

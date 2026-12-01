@@ -324,16 +324,20 @@ pub fn live_pill(state: &TopState) -> Vec<Span<'static>> {
     }
 }
 
-/// Mesh / messaging bridge: `● msg connected · name`.
+/// Mesh / messaging bridge: `● msg active · 1 peer · name`.
 pub fn messaging_spans(m: &crate::proto::MessagingStatus) -> Vec<Span<'static>> {
     let (dot, color, label) = match m.state.as_str() {
-        "connected" | "active" => ("● ", OK, "connected"),
-        "disconnected" => ("○ ", ERR, "disconnected"),
-        "local_only" | "inactive" => ("◌ ", MUTED, "local-only"),
+        "active" => ("● ", OK, "active"),
+        "localOnly" => ("◌ ", MUTED, "local-only"),
+        "inactive" => ("○ ", DIM, "inactive"),
         "unavailable" => ("○ ", ERR, "unavailable"),
         _ => ("○ ", DIM, "off"),
     };
     let mut spans = vec![sp(fg(color), dot), sp(fg(DIM), "msg "), sp(fg(color), label)];
+    if m.state == "active" {
+        spans.push(sp(fg(DIM), " · "));
+        spans.push(sp(fg(TEXT), format!("{} peer{}", m.connected_peers, if m.connected_peers == 1 { "" } else { "s" })));
+    }
     if !m.name.is_empty() {
         spans.push(sp(fg(DIM), " · "));
         spans.push(sp(fg(TEXT), m.name.clone()));
@@ -3405,59 +3409,35 @@ mod tests {
     }
 
     #[test]
-    fn the_header_shows_the_messaging_relay_state_and_device_name() {
+    fn the_header_shows_the_messaging_mesh_state_peer_count_and_device_name() {
         let mut snap = snap();
         snap.daemon = Some(
             serde_json::from_value(serde_json::json!({
                 "version": "0.1.7", "pid": 42, "uptime_ms": 1, "sessions": [],
                 "task_counts": {"running": 0, "terminal": 0},
-                "messaging": {"state": "disconnected", "name": "castle"}
+                "messaging": {"state": "active", "name": "castle", "connected_peers": 1}
             }))
             .unwrap(),
         );
         let cases = [
-            ("connected", "msg connected · castle"),
-            ("disconnected", "msg disconnected · castle"),
-            ("local_only", "msg local-only · castle"),
-            ("disabled", "msg off · castle"),
+            ("active", "msg active · 1 peer · castle"),
+            ("localOnly", "msg local-only · castle"),
+            ("inactive", "msg inactive · castle"),
             ("unavailable", "msg unavailable · castle"),
         ];
-        for (relay, shown) in cases {
-            snap.daemon.as_mut().unwrap().messaging.as_mut().unwrap().state = relay.into();
+        for (mesh, shown) in cases {
+            snap.daemon.as_mut().unwrap().messaging.as_mut().unwrap().state = mesh.into();
             for (cols, rows) in [(120, 30), (120, 12)] {
                 let mut state = TopState::new(1_000, None, None);
                 state.apply(&snap, &[], &HashMap::new());
                 let text = render(cols, rows, &mut state);
-                assert!(text.contains(shown), "{relay} {cols}x{rows}: {text}");
+                assert!(text.contains(shown), "{mesh} {cols}x{rows}: {text}");
             }
         }
         snap.daemon.as_mut().unwrap().messaging = None;
         let mut state = TopState::new(1_000, None, None);
         state.apply(&snap, &[], &HashMap::new());
         assert!(!render(120, 30, &mut state).contains("msg "), "an older daemon shows no messaging state");
-    }
-
-    #[test]
-    fn the_header_counts_local_sessions_the_relay_assigns_to_another_device() {
-        let mut snap = snap();
-        snap.daemon = Some(
-            serde_json::from_value(serde_json::json!({
-                "version": "0.1.7", "pid": 42, "uptime_ms": 1, "sessions": [],
-                "task_counts": {"running": 0, "terminal": 0},
-                "messaging": {"state": "connected", "name": "castle", "conflicts": [
-                    {"id": "claude/a", "name": "a", "owner": "Cube"},
-                    {"id": "claude/b", "name": "b", "owner": "Cube"}
-                ]}
-            }))
-            .unwrap(),
-        );
-        for (cols, rows) in [(120, 30), (120, 12)] {
-            let mut state = TopState::new(1_000, None, None);
-            state.apply(&snap, &[], &HashMap::new());
-            let text = render(cols, rows, &mut state);
-            assert!(text.contains("msg connected · castle"), "{cols}x{rows}: {text}");
-            assert!(!text.contains("unpublished"), "{cols}x{rows}: {text}");
-        }
     }
 
     #[test]

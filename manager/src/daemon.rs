@@ -3801,7 +3801,7 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
     })
 }
 
-/// The bridge's relay link. Takes the state lock only to clone the bridge
+/// The bridge's mesh state. Takes the state lock only to clone the bridge
 /// slots, never while a slot lock is held.
 fn messaging_status(state: &Shared) -> MessagingStatus {
     let (rt_slot, error_slot) = {
@@ -3811,42 +3811,29 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
     let runtime = rt_slot.lock().unwrap().clone();
     match runtime {
         Some(rt) => {
-            let (state, error) = rt.relay_status();
-            let field = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+            let (mesh_state, connected_peers) = rt.messaging_status();
             MessagingStatus {
-                state: state.into(),
+                state: mesh_state.into(),
                 name: rt.cfg.display_name(),
-                error,
-                retry_at_ms: rt.relay_retry_at(),
-                device_id: rt.enrolled_device_id(),
-                conflicts: rt
-                    .relay_conflicts()
-                    .iter()
-                    .map(|v| crate::proto::RelayConflict {
-                        id: field(v, "id"),
-                        name: field(v, "name"),
-                        owner: field(v, "owner"),
-                    })
-                    .collect(),
+                connected_peers,
+                error: String::new(),
             }
         }
         None => {
             let error = error_slot.lock().unwrap().clone().unwrap_or_default();
             let disabled = error.starts_with("disabled by");
             MessagingStatus {
-                state: if disabled { "disabled" } else { "unavailable" }.into(),
+                state: if disabled { "inactive" } else { "unavailable" }.into(),
                 name: String::new(),
+                connected_peers: 0,
                 error: if disabled { String::new() } else { error },
-                retry_at_ms: None,
-                device_id: String::new(),
-                conflicts: Vec::new(),
             }
         }
     }
 }
 
-/// Wake the relay out of its backoff. Refuses when there is no relay to
-/// wake: messaging off, failed to start, or local-only.
+/// Wake mesh dialers out of backoff. Refuses when mesh is inactive,
+/// messaging failed to start, or messaging is local-only.
 fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
     let (rt_slot, error_slot) = {
         let st = state.lock().unwrap();
