@@ -221,6 +221,66 @@ fn verify_lease(transaction: &Transaction<'_>, lease: &ConnectionLease) -> Resul
     }
 }
 
+fn expire_due(transaction: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
+    let mut due = Vec::new();
+    {
+        let mut statement = transaction
+            .prepare(
+                "SELECT tenant_id, message_id FROM messages\n                 WHERE status IN ('queued','accepted','held','unknown') AND expires_at_ms <= ?1\n                 ORDER BY expires_at_ms, created_at_ms, message_id",
+            )
+            .map_err(map_sql_error)?;
+        let rows = statement
+            .query_map(params![now], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(map_sql_error)?;
+        for row in rows {
+            due.push(row.map_err(map_sql_error)?);
+        }
+    }
+    for (tenant_id, message_id) in &due {
+        transaction
+            .execute(
+                "UPDATE messages SET status = 'expired', updated_at_ms = ?3,\n                   delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                 WHERE tenant_id = ?1 AND message_id = ?2\n                   AND status IN ('queued','accepted','held','unknown')",
+                params![tenant_id, message_id, now],
+            )
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n                 VALUES (?1, ?2, 'expired', NULL, '{}', ?3)",
+                params![tenant_id, message_id, now],
+            )
+            .map_err(map_sql_error)?;
+    }
+    Ok(due.len())
+}
+
+fn receipt_token(
+    lease: &ConnectionLease,
+    message_id: String,
+    event_id: i64,
+) -> OutboundToken {
+    OutboundToken {
+        kind: TokenKind::Receipt,
+        tenant_id: lease.tenant_id.clone(),
+        message_id,
+        event_id: Some(event_id),
+        generation: lease.generation,
+        nonce: lease.nonce,
+    }
+}
+
+fn delivery_token(lease: &ConnectionLease, message_id: String) -> OutboundToken {
+    OutboundToken {
+        kind: TokenKind::Delivery,
+        tenant_id: lease.tenant_id.clone(),
+        message_id,
+        event_id: None,
+        generation: lease.generation,
+        nonce: lease.nonce,
+    }
+}
+
 #[allow(async_fn_in_trait)]
 impl Store for SqliteStore {
     async fn connect(
@@ -467,23 +527,458 @@ impl Store for SqliteStore {
         .await
     }
 
-    async fn submit(&self, _: &ConnectionLease, _: NewMessage) -> Result<SubmitOutcome, StoreError> {
-        Err(StoreError::Unavailable)
+    async fn submit(
+        &self,
+        connection: &ConnectionLease,
+        message: NewMessage,
+    ) -> Result<SubmitOutcome, StoreError> {
+        validate_text(&message.id)?;
+        validate_text(&message.to_session)?;
+        validate_text(&message.from_mode)?;
+        if let Some(value) = &message.from_session {
+            validate_text(value)?;
+        }
+        if let Some(value) = &message.reply_to {
+            validate_text(value)?;
+        }
+        if message.payload.len() > self.policy.max_payload_bytes {
+            return Err(StoreError::InvalidInput);
+        }
+        let lease = connection.clone();
+        let now = checked_i64(self.clock.now_ms())?;
+        let ttl_ms = checked_i64(self.policy.queue_ttl.as_millis() as u64)?;
+        let cap = i64::try_from(self.policy.per_session_cap).map_err(|_| StoreError::InvalidInput)?;
+        self.run(move |database| {
+            let transaction = database
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_error)?;
+            verify_lease(&transaction, &lease)?;
+            expire_due(&transaction, now)?;
+
+            type Existing = (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                Vec<u8>,
+                String,
+            );
+            let existing: Option<Existing> = transaction
+                .query_row(
+                    "SELECT origin_device_id, to_session_id, from_session, reply_to, from_mode, payload, status\n                     FROM messages WHERE tenant_id = ?1 AND message_id = ?2",
+                    params![lease.tenant_id, message.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                )
+                .optional()
+                .map_err(map_sql_error)?;
+            if let Some((origin, to_session, from_session, reply_to, from_mode, payload, status)) = existing {
+                if origin != lease.device_id
+                    || to_session != message.to_session
+                    || from_session != message.from_session
+                    || reply_to != message.reply_to
+                    || from_mode != message.from_mode
+                    || payload != message.payload
+                {
+                    return Err(StoreError::MessageConflict);
+                }
+                let status = MessageStatus::parse(&status)?;
+                let cursor: i64 = transaction
+                    .query_row(
+                        "SELECT receipt_cursor_event_id FROM messages WHERE tenant_id = ?1 AND message_id = ?2",
+                        params![lease.tenant_id, message.id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_error)?;
+                let next: Option<(i64, Option<i64>, Option<Vec<u8>>)> = transaction
+                    .query_row(
+                        "SELECT id, receipt_claim_generation, receipt_claim_nonce FROM message_events\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND id > ?3 ORDER BY id LIMIT 1",
+                        params![lease.tenant_id, message.id, cursor],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(map_sql_error)?;
+                let initial_receipt_token = if let Some((event_id, generation, nonce)) = next {
+                    let own_claim = generation == Some(checked_i64(lease.generation)?)
+                        && nonce.as_deref() == Some(lease.nonce.as_slice());
+                    if generation.is_none() {
+                        transaction
+                            .execute(
+                                "UPDATE message_events SET receipt_claim_generation = ?4, receipt_claim_nonce = ?5\n                                 WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3 AND receipt_claim_generation IS NULL",
+                                params![lease.tenant_id, message.id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                            )
+                            .map_err(map_sql_error)?;
+                    }
+                    if generation.is_none() || own_claim {
+                        Some(receipt_token(&lease, message.id.clone(), event_id))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                transaction.commit().map_err(map_sql_error)?;
+                return Ok(SubmitOutcome {
+                    message_id: message.id,
+                    status,
+                    deduplicated: true,
+                    initial_receipt_token,
+                });
+            }
+
+            if let Some(from_session) = &message.from_session {
+                let owner: Option<String> = transaction
+                    .query_row(
+                        "SELECT owner_device_id FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
+                        params![lease.tenant_id, from_session],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_error)?;
+                if owner.as_deref() != Some(lease.device_id.as_str()) {
+                    return Err(StoreError::NotFound);
+                }
+            }
+            let target: Option<(String, i64)> = transaction
+                .query_row(
+                    "SELECT owner_device_id, online FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
+                    params![lease.tenant_id, message.to_session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_error)?;
+            let (to_device_id, target_online) = target.ok_or(StoreError::NotFound)?;
+            let count: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown')",
+                    params![lease.tenant_id, message.to_session],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql_error)?;
+            if count >= cap {
+                return Err(StoreError::Capacity);
+            }
+            let sender_not_after: i64 = transaction
+                .query_row(
+                    "SELECT credential_not_after_ms FROM devices WHERE tenant_id = ?1 AND device_id = ?2",
+                    params![lease.tenant_id, lease.device_id],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql_error)?;
+            let expires_at = now.checked_add(ttl_ms).ok_or(StoreError::InvalidInput)?.min(sender_not_after);
+            if now >= expires_at {
+                return Err(StoreError::CredentialExpired);
+            }
+            let backlog: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown')",
+                    params![lease.tenant_id, message.to_session],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql_error)?;
+            let status = if target_online != 0 && backlog == 0 {
+                MessageStatus::Accepted
+            } else {
+                MessageStatus::Queued
+            };
+            transaction
+                .execute(
+                    "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
+                    params![lease.tenant_id, message.id, lease.device_id, message.to_session, to_device_id,
+                        message.from_session, message.reply_to, message.from_mode, message.payload,
+                        status.as_str(), sender_not_after, now, expires_at],
+                )
+                .map_err(map_sql_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms,\n                       receipt_claim_generation, receipt_claim_nonce) VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?6, ?7)",
+                    params![lease.tenant_id, message.id, status.as_str(), lease.device_id, now,
+                        checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                )
+                .map_err(map_sql_error)?;
+            let event_id = transaction.last_insert_rowid();
+            transaction.commit().map_err(map_sql_error)?;
+            Ok(SubmitOutcome {
+                message_id: message.id.clone(),
+                status,
+                deduplicated: false,
+                initial_receipt_token: Some(receipt_token(&lease, message.id, event_id)),
+            })
+        })
+        .await
     }
 
-    async fn claim_outbound(&self, _: &ConnectionLease, _: usize) -> Result<Vec<Outbound>, StoreError> {
-        Err(StoreError::Unavailable)
+    async fn claim_outbound(
+        &self,
+        connection: &ConnectionLease,
+        limit: usize,
+    ) -> Result<Vec<Outbound>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lease = connection.clone();
+        let now = checked_i64(self.clock.now_ms())?;
+        self.run(move |database| {
+            let transaction = database
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_error)?;
+            verify_lease(&transaction, &lease)?;
+            expire_due(&transaction, now)?;
+            type Candidate = (String, String, Option<String>, Option<String>, String, Vec<u8>, String);
+            let mut candidates: Vec<Candidate> = Vec::new();
+            {
+                let mut statement = transaction
+                    .prepare(
+                        "SELECT message_id, to_session_id, from_session, reply_to, from_mode, payload, status\n                         FROM messages WHERE tenant_id = ?1 AND to_device_id = ?2\n                           AND status IN ('queued','accepted','held','unknown') AND expires_at_ms > ?3\n                           AND delivery_claim_generation IS NULL\n                         ORDER BY created_at_ms, message_id LIMIT ?4",
+                    )
+                    .map_err(map_sql_error)?;
+                let rows = statement
+                    .query_map(params![lease.tenant_id, lease.device_id, now, limit as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+                    })
+                    .map_err(map_sql_error)?;
+                for row in rows {
+                    candidates.push(row.map_err(map_sql_error)?);
+                }
+            }
+            let mut outbound = Vec::new();
+            for (message_id, to_session, from_session, reply_to, from_mode, payload, status_text) in candidates {
+                if outbound.len() >= limit {
+                    break;
+                }
+                let blocked: i64 = transaction
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ('queued','accepted','held','unknown')\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND NOT (earlier.delivery_claim_generation = ?3 AND earlier.delivery_claim_nonce = ?4)",
+                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_error)?;
+                if blocked != 0 {
+                    continue;
+                }
+                let status = MessageStatus::parse(&status_text)?;
+                if status == MessageStatus::Queued {
+                    transaction
+                        .execute(
+                            "UPDATE messages SET status = 'accepted', updated_at_ms = ?3 WHERE tenant_id = ?1 AND message_id = ?2",
+                            params![lease.tenant_id, message_id, now],
+                        )
+                        .map_err(map_sql_error)?;
+                    transaction
+                        .execute(
+                            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n                             VALUES (?1, ?2, 'accepted', NULL, '{}', ?3)",
+                            params![lease.tenant_id, message_id, now],
+                        )
+                        .map_err(map_sql_error)?;
+                }
+                let changed = transaction
+                    .execute(
+                        "UPDATE messages SET delivery_claim_generation = ?3, delivery_claim_nonce = ?4, attempts = attempts + 1\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND delivery_claim_generation IS NULL",
+                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                    )
+                    .map_err(map_sql_error)?;
+                if changed == 1 {
+                    let token = delivery_token(&lease, message_id.clone());
+                    outbound.push(Outbound::Delivery(DeliveryAttempt {
+                        message_id,
+                        to_session,
+                        from_session,
+                        reply_to,
+                        from_mode,
+                        payload,
+                        token,
+                    }));
+                }
+            }
+            if outbound.len() < limit {
+                let remaining = limit - outbound.len();
+                let mut receipts = Vec::new();
+                {
+                    let mut statement = transaction
+                        .prepare(
+                            "SELECT events.id, events.message_id, events.status\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id\n                                   AND next.id > messages.receipt_cursor_event_id)\n                             ORDER BY events.id LIMIT ?3",
+                        )
+                        .map_err(map_sql_error)?;
+                    let rows = statement
+                        .query_map(params![lease.tenant_id, lease.device_id, remaining as i64], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                        })
+                        .map_err(map_sql_error)?;
+                    for row in rows {
+                        receipts.push(row.map_err(map_sql_error)?);
+                    }
+                }
+                for (event_id, message_id, status) in receipts {
+                    let changed = transaction
+                        .execute(
+                            "UPDATE message_events SET receipt_claim_generation = ?4, receipt_claim_nonce = ?5\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3 AND receipt_claim_generation IS NULL",
+                            params![lease.tenant_id, message_id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                        )
+                        .map_err(map_sql_error)?;
+                    if changed == 1 {
+                        outbound.push(Outbound::Receipt(ReceiptAttempt {
+                            message_id: message_id.clone(),
+                            status: MessageStatus::parse(&status)?,
+                            token: receipt_token(&lease, message_id, event_id),
+                        }));
+                    }
+                }
+            }
+            transaction.commit().map_err(map_sql_error)?;
+            Ok(outbound)
+        })
+        .await
     }
 
-    async fn confirm_outbound(&self, _: &ConnectionLease, _: OutboundToken) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
+    async fn confirm_outbound(
+        &self,
+        connection: &ConnectionLease,
+        token: OutboundToken,
+    ) -> Result<(), StoreError> {
+        let lease = connection.clone();
+        if token.tenant_id != lease.tenant_id
+            || token.generation != lease.generation
+            || token.nonce != lease.nonce
+        {
+            return Err(StoreError::StaleConnection);
+        }
+        let now = checked_i64(self.clock.now_ms())?;
+        self.run(move |database| {
+            let transaction = database
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_error)?;
+            verify_lease(&transaction, &lease)?;
+            match token.kind {
+                TokenKind::Delivery => {
+                    transaction
+                        .execute(
+                            "UPDATE messages SET delivery_written_at_ms = ?3\n                             WHERE tenant_id = ?1 AND message_id = ?2\n                               AND delivery_claim_generation = ?4 AND delivery_claim_nonce = ?5",
+                            params![lease.tenant_id, token.message_id, now, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                        )
+                        .map_err(map_sql_error)?;
+                }
+                TokenKind::Receipt => {
+                    let event_id = token.event_id.ok_or(StoreError::InvalidInput)?;
+                    let cursor: Option<i64> = transaction
+                        .query_row(
+                            "SELECT receipt_cursor_event_id FROM messages\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3",
+                            params![lease.tenant_id, token.message_id, lease.device_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sql_error)?;
+                    let cursor = cursor.ok_or(StoreError::NotFound)?;
+                    if cursor < event_id {
+                        let next: i64 = transaction
+                            .query_row(
+                                "SELECT id FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id > ?3 ORDER BY id LIMIT 1",
+                                params![lease.tenant_id, token.message_id, cursor],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_sql_error)?;
+                        if next != event_id {
+                            return Err(StoreError::InvalidTransition);
+                        }
+                        let claimed: Option<i64> = transaction
+                            .query_row(
+                                "SELECT 1 FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3\n                                   AND receipt_claim_generation = ?4 AND receipt_claim_nonce = ?5",
+                                params![lease.tenant_id, token.message_id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(map_sql_error)?;
+                        if claimed.is_none() {
+                            return Err(StoreError::InvalidTransition);
+                        }
+                        transaction
+                            .execute(
+                                "UPDATE messages SET receipt_cursor_event_id = ?3 WHERE tenant_id = ?1 AND message_id = ?2",
+                                params![lease.tenant_id, token.message_id, event_id],
+                            )
+                            .map_err(map_sql_error)?;
+                        transaction
+                            .execute(
+                                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                                 WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3",
+                                params![lease.tenant_id, token.message_id, event_id],
+                            )
+                            .map_err(map_sql_error)?;
+                    }
+                }
+            }
+            transaction.commit().map_err(map_sql_error)
+        })
+        .await
     }
 
-    async fn acknowledge(&self, _: &ConnectionLease, _: DeliveryReceipt) -> Result<(), StoreError> {
-        Err(StoreError::Unavailable)
+    async fn acknowledge(
+        &self,
+        connection: &ConnectionLease,
+        receipt: DeliveryReceipt,
+    ) -> Result<(), StoreError> {
+        validate_text(&receipt.message_id)?;
+        let lease = connection.clone();
+        let now = checked_i64(self.clock.now_ms())?;
+        self.run(move |database| {
+            let transaction = database
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_error)?;
+            verify_lease(&transaction, &lease)?;
+            expire_due(&transaction, now)?;
+            let current: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT to_device_id, status FROM messages WHERE tenant_id = ?1 AND message_id = ?2",
+                    params![lease.tenant_id, receipt.message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_error)?;
+            let (target_device, current) = current.ok_or(StoreError::NotFound)?;
+            if target_device != lease.device_id {
+                return Err(StoreError::NotFound);
+            }
+            let current = MessageStatus::parse(&current)?;
+            if current == receipt.status {
+                transaction.commit().map_err(map_sql_error)?;
+                return Ok(());
+            }
+            if !current.permits(receipt.status) {
+                return Err(StoreError::InvalidTransition);
+            }
+            transaction
+                .execute(
+                    "UPDATE messages SET status = ?3, updated_at_ms = ?4,\n                       delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND message_id = ?2",
+                    params![lease.tenant_id, receipt.message_id, receipt.status.as_str(), now],
+                )
+                .map_err(map_sql_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n                     VALUES (?1, ?2, ?3, ?4, '{}', ?5)",
+                    params![lease.tenant_id, receipt.message_id, receipt.status.as_str(), lease.device_id, now],
+                )
+                .map_err(map_sql_error)?;
+            transaction.commit().map_err(map_sql_error)
+        })
+        .await
     }
 
     async fn maintain(&self) -> Result<MaintenanceResult, StoreError> {
-        Err(StoreError::Unavailable)
+        let now = checked_i64(self.clock.now_ms())?;
+        let retention = checked_i64(self.policy.terminal_retention.as_millis() as u64)?;
+        self.run(move |database| {
+            let transaction = database
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_error)?;
+            let expired = expire_due(&transaction, now)?;
+            let cutoff = now.saturating_sub(retention);
+            let collected = transaction
+                .execute(
+                    "DELETE FROM messages WHERE status IN ('delivered','read','refused','denied','dropped','expired')\n                     AND updated_at_ms <= ?1",
+                    params![cutoff],
+                )
+                .map_err(map_sql_error)?;
+            transaction.commit().map_err(map_sql_error)?;
+            Ok(MaintenanceResult { expired, collected })
+        })
+        .await
     }
 }
