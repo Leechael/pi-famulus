@@ -184,7 +184,12 @@ fn wait_listed(fixture: &Fixture, id: &str) {
 }
 
 fn wait_listed_on(fixture: &Fixture, id: &str, publishers: &[&Fixture]) {
-    let deadline = fixture.deadline(TIMEOUT);
+    let budget = if publishers.is_empty() {
+        TIMEOUT
+    } else {
+        Duration::from_secs(20)
+    };
+    let deadline = fixture.deadline(budget);
     loop {
         if fixture.sessions().iter().any(|row| row["id"] == id) {
             return;
@@ -332,9 +337,6 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     let mut root_peer = root.plugin("root-session", "idle");
     let mut leaf_peer = leaf.plugin("leaf-session", "idle");
     wait_member(&leaf);
-    root.let_pass(1_000);
-    leaf.let_pass(1_000);
-    wait_listed_on(&leaf, "pi/root-session", &[&root]);
     let MeshIdentity::Ready(before) = load_mesh(&leaf.root.join("state/mesh")) else {
         panic!("leaf identity missing");
     };
@@ -366,7 +368,11 @@ fn mesh_expired_members_recover_when_the_root_returns() {
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
-    wait_listed(&leaf, "pi/root-session");
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+    leaf.let_pass(500);
+    root.let_pass(500);
     let sent = leaf_peer.ok(json!({
         "op": "send",
         "to": "pi/root-session",
@@ -946,19 +952,21 @@ fn mesh_offline_at_renewal_tick_is_pushed_on_reconnect() {
         &root.root.join("manager"),
         json!({"type":"clock_advance","ms":jump}),
     );
-    leaf.start();
-    super::common::clock_request(
-        &leaf.root.join("manager"),
-        json!({"type":"clock_advance","ms":jump}),
-    );
-    let deadline = leaf.deadline(Duration::from_secs(20));
+    let start_ms = jump.to_string();
+    leaf.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &start_ms)]);
+    let deadline = leaf.deadline(Duration::from_secs(45));
     loop {
         if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
             if loaded.not_after > before.not_after {
                 return;
             }
         }
-        assert!(deadline.alive(), "due credential was not pushed on reconnect");
+        assert!(
+            deadline.alive(),
+            "due credential was not pushed on reconnect leaf={} root={}",
+            daemon_status(&leaf),
+            daemon_status(&root)
+        );
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }

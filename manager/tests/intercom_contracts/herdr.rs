@@ -1527,6 +1527,15 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
     let _pane = pane_plugin(&root, "pi-pane", "pane-one");
     root.let_pass(500);
     leaf.let_pass(500);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if leaf.sessions().iter().any(|row| row["id"] == "pi/pi-pane") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pi/pi-pane never listed on leaf");
+        leaf.let_pass(250);
+        root.let_pass(250);
+    }
     let mut cli = leaf.connect();
     let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"]}));
     assert_ne!(shell["ok"], true, "typed into a shell pane: {shell}");
@@ -1550,6 +1559,15 @@ fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
     let _pane = pane_plugin(&root, "pi-pane", "pane-one");
     root.let_pass(500);
     leaf.let_pass(500);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if leaf.sessions().iter().any(|row| row["id"] == "pi/pi-pane") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pi/pi-pane never listed on leaf: {:?}", leaf.sessions());
+        leaf.let_pass(250);
+        root.let_pass(250);
+    }
     let mut cli = leaf.connect();
     cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
