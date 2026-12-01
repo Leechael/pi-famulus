@@ -1832,9 +1832,44 @@ async fn dispatch_frame(
             handle_bundle(rt, &v).await;
             true
         }
+        "idle_subscribe" | "idle_cancel" | "idle_notice" => {
+            handle_mesh_idle(rt, out, id, v).await
+        }
         "error" => true,
         _ => false,
     }
+}
+
+fn mesh_peer_fingerprint(rt: &Shared, id: LinkId) -> String {
+    let state = rt.state.lock().unwrap();
+    state
+        .links
+        .try_get(id)
+        .map(|link| fingerprint(&link.mesh_peer_spki))
+        .unwrap_or_default()
+}
+
+async fn handle_mesh_idle(
+    rt: &Shared,
+    out: &mpsc::Sender<Message>,
+    id: LinkId,
+    mut v: Value,
+) -> bool {
+    let fp = mesh_peer_fingerprint(rt, id);
+    if fp.is_empty() {
+        return true;
+    }
+    v["origin_machine"] = json!(fp);
+    let Some(mut reply) = rt.idle_wire_on(id, v).await else {
+        return true;
+    };
+    if str_field(&reply, "id").is_empty() {
+        return true;
+    }
+    reply["rpc_reply"] = json!(true);
+    enqueue_write(out, Message::Text(reply.to_string().into()))
+        .await
+        .is_ok()
 }
 
 fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {

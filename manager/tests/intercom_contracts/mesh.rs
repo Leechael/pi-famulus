@@ -751,6 +751,29 @@ fn mesh_peer_sessions_appear_when_the_link_is_up() {
 }
 
 #[test]
+fn mesh_idle_subscribe_notifies_when_the_peer_session_is_idle() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    wait_member(&leaf);
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    leaf.let_pass(IDLE_SETTLED_MS);
+    let notice = watcher.event_stepping(&leaf, "idle_notice", 5_000);
+    assert_eq!(notice["subscription_id"], id, "{notice}");
+    assert_eq!(notice["status"], "idle", "{notice}");
+    assert_eq!(notice["from"], "pi/root-session", "{notice}");
+}
+
+#[test]
 fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
@@ -2061,7 +2084,7 @@ fn mesh_unknown_application_frame_closes_with_1002() {
     root.start();
     let addr = wait_listening(&root);
     let rt = mesh_rt();
-    for unknown in ["nope", "deliver", "list", "idle_subscribe", "herdr"] {
+    for unknown in ["nope", "deliver", "list", "herdr"] {
         let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
         wait_peer_state(&root, "connected");
         let code = rt.block_on(async {
