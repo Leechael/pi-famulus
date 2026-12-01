@@ -16,6 +16,9 @@ use std::sync::{Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Daemon-clock cadence for native discovery and alias reconciliation.
+pub const NATIVE_SCAN_INTERVAL_MS: u64 = 3_000;
+
 /// The start-time identity of `pid` that native rows record as
 /// `_proc_start`, for the session liveness probe; empty when unreadable.
 #[cfg(unix)]
@@ -685,7 +688,7 @@ pub async fn start(rt: &Shared) -> Result<(), String> {
             let mut first = true;
             loop {
                 if !first {
-                    tokio::select! {_=stop.changed()=>break,_=rt2.clock.sleep("intercom_native_scan",Duration::from_secs(3))=>{}}
+                    tokio::select! {_=stop.changed()=>break,_=rt2.clock.sleep("intercom_native_scan",Duration::from_millis(NATIVE_SCAN_INTERVAL_MS))=>{}}
                 } else if *stop.borrow() {
                     break;
                 }
