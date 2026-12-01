@@ -1095,7 +1095,9 @@ struct HelloIn {
     frame_type: String,
     v: u8,
     presentation: String,
-    name: String,
+    // Kept on the wire for compatibility, never used to identify a peer.
+    #[serde(rename = "name")]
+    _name: String,
 }
 
 #[derive(Serialize)]
@@ -1136,7 +1138,7 @@ async fn send_hello(
 async fn receive_hello(
     stream: &mut PreWebSocket,
     deadline: Instant,
-) -> Result<(Vec<u8>, String), HandshakeError> {
+) -> Result<Vec<u8>, HandshakeError> {
     let message = timeout_at(deadline, stream.next())
         .await
         .map_err(|_| HandshakeError::Timeout)??;
@@ -1147,8 +1149,7 @@ async fn receive_hello(
     if hello.frame_type != "mesh_hello" || hello.v != 1 {
         return Err(HandshakeError::Protocol);
     }
-    let presentation = base64_decode(&hello.presentation).ok_or(HandshakeError::Protocol)?;
-    Ok((presentation, hello.name))
+    base64_decode(&hello.presentation).ok_or(HandshakeError::Protocol)
 }
 
 async fn send_ready(stream: &mut PreWebSocket, deadline: Instant) -> Result<(), HandshakeError> {
@@ -1276,11 +1277,10 @@ async fn verify_peer(
     local: Arc<LocalIdentity>,
     peer_tls_spki: Vec<u8>,
     presentation: Vec<u8>,
-    peer_name: String,
     now_ms: u64,
     direction: Direction,
     deadline: Instant,
-) -> Result<Admitted, HandshakeError> {
+) -> Result<(Admitted, identity::VerifiedMember), HandshakeError> {
     let (verified, renewal_only) = match identity::verify(
         &local.root_spki,
         Some(&presentation),
@@ -1307,23 +1307,9 @@ async fn verify_peer(
     let storage_local = local.clone();
     let storage_verified = verified.clone();
     let storage = tokio::task::spawn_blocking(move || -> Result<(), HandshakeError> {
-        if let Ok(root) = RootAuthority::load(&storage_local.identity_dir) {
-            if root
-                .is_revoked(&storage_verified.spki)
-                .map_err(|_| HandshakeError::Io)?
-            {
-                return Err(HandshakeError::Revoked);
-            }
-            if renewal_only {
-                let known = root
-                    .list()
-                    .iter()
-                    .any(|member| member.spki == storage_verified.spki);
-                if !known {
-                    return Err(HandshakeError::NotAMember(VerifyError::Expired));
-                }
-                return Ok(());
-            }
+        check_root_admission(&storage_local, &storage_verified, renewal_only)?;
+        if renewal_only {
+            return Ok(());
         }
         check_first_seen(&storage_local.identity_dir, &storage_verified, now_ms)
     });
@@ -1332,38 +1318,53 @@ async fn verify_peer(
         .map_err(|_| HandshakeError::Timeout)?
         .map_err(|_| HandshakeError::Io)??;
 
-    Ok(Admitted {
-        peer_spki: verified.spki,
-        peer_name,
+    let admitted = Admitted {
+        peer_spki: verified.spki.clone(),
+        peer_name: verified.name.clone(),
         kind: verified.kind,
         credential_not_after: verified.not_after,
         direction,
         renewal_only,
         presented: presentation,
-    })
+    };
+    Ok((admitted, verified))
 }
 
-async fn check_revoked(
+fn check_root_admission(
+    local: &LocalIdentity,
+    peer: &identity::VerifiedMember,
+    renewal_only: bool,
+) -> Result<(), HandshakeError> {
+    if local.root_authority.is_none() {
+        return Ok(());
+    }
+    RootAuthority::check_peer(&local.identity_dir, &local.root_spki, peer, renewal_only).map_err(
+        |error| match error {
+            identity::IdentityError::Revoked => HandshakeError::Revoked,
+            identity::IdentityError::InviteUsed => HandshakeError::InviteReused,
+            identity::IdentityError::UnknownMember => {
+                HandshakeError::NotAMember(VerifyError::Expired)
+            }
+            _ => HandshakeError::Io,
+        },
+    )
+}
+
+async fn recheck_root_admission(
     local: Arc<LocalIdentity>,
-    peer_spki: Vec<u8>,
+    peer: identity::VerifiedMember,
+    renewal_only: bool,
     deadline: Instant,
 ) -> Result<(), HandshakeError> {
-    let check = tokio::task::spawn_blocking(move || -> Result<(), HandshakeError> {
-        if let Ok(root) = RootAuthority::load(&local.identity_dir) {
-            if root
-                .is_revoked(&peer_spki)
-                .map_err(|_| HandshakeError::Io)?
-            {
-                return Err(HandshakeError::Revoked);
-            }
-        }
-        Ok(())
-    });
+    if local.root_authority.is_none() {
+        return Ok(());
+    }
+    let check =
+        tokio::task::spawn_blocking(move || check_root_admission(&local, &peer, renewal_only));
     timeout_at(deadline, check)
         .await
         .map_err(|_| HandshakeError::Timeout)?
-        .map_err(|_| HandshakeError::Io)??;
-    Ok(())
+        .map_err(|_| HandshakeError::Io)?
 }
 
 async fn close_for(stream: &mut PreWebSocket, error: HandshakeError, deadline: Instant) {
@@ -1424,18 +1425,17 @@ pub async fn dial(
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
-    let (presentation, peer_name) = match receive_hello(&mut stream, deadline).await {
+    let presentation = match receive_hello(&mut stream, deadline).await {
         Ok(hello) => hello,
         Err(error) => {
             close_for(&mut stream, error, deadline).await;
             return Err(error);
         }
     };
-    let admitted = match verify_peer(
+    let (admitted, verified) = match verify_peer(
         local.clone(),
-        tls.peer_spki.clone(),
+        tls.peer_spki,
         presentation,
-        peer_name,
         now_ms,
         Direction::Outbound,
         deadline,
@@ -1451,7 +1451,9 @@ pub async fn dial(
     if tickets_received.load(Ordering::Relaxed) != 0 {
         return Err(HandshakeError::Tls);
     }
-    if let Err(error) = check_revoked(local, admitted.peer_spki.clone(), deadline).await {
+    if let Err(error) =
+        recheck_root_admission(local, verified, admitted.renewal_only, deadline).await
+    {
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
@@ -1489,18 +1491,17 @@ async fn accept_timed(
         close_for(&mut stream, HandshakeError::SelfConnection, deadline).await;
         return Err(HandshakeError::SelfConnection);
     }
-    let (presentation, peer_name) = match receive_hello(&mut stream, deadline).await {
+    let presentation = match receive_hello(&mut stream, deadline).await {
         Ok(hello) => hello,
         Err(error) => {
             close_for(&mut stream, error, deadline).await;
             return Err(error);
         }
     };
-    let admitted = match verify_peer(
+    let (admitted, verified) = match verify_peer(
         local.clone(),
-        tls.peer_spki.clone(),
+        tls.peer_spki,
         presentation,
-        peer_name,
         now_ms,
         Direction::Inbound,
         deadline,
@@ -1521,7 +1522,9 @@ async fn accept_timed(
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
-    if let Err(error) = check_revoked(local, admitted.peer_spki.clone(), deadline).await {
+    if let Err(error) =
+        recheck_root_admission(local, verified, admitted.renewal_only, deadline).await
+    {
         close_for(&mut stream, error, deadline).await;
         return Err(error);
     }
@@ -2088,7 +2091,6 @@ mod tests {
             root,
             first_spki,
             first_presentation,
-            "first".into(),
             now_ms,
             Direction::Inbound,
             deadline,
@@ -2557,6 +2559,114 @@ mod tests {
         .expect("self-connection refusal test stalled");
         assert_eq!(listener.err(), Some(HandshakeError::SelfConnection));
         assert_admission_close(close);
+    }
+
+    #[tokio::test]
+    async fn admission_uses_the_credential_names_in_both_roles() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let mut root = (*pair.root).clone();
+        let mut member = (*pair.member).clone();
+        root.name = "impostor".into();
+        member.name.clear();
+        let (listener, dialer) = handshake_results(Arc::new(root), Arc::new(member), now_ms).await;
+        assert_eq!(
+            (
+                listener.ok().unwrap().admitted.peer_name,
+                dialer.ok().unwrap().admitted.peer_name
+            ),
+            ("member".into(), "root".into()),
+        );
+    }
+
+    #[tokio::test]
+    async fn root_refuses_a_revoked_first_invite() {
+        assert_root_refuses_first_invite(false).await;
+    }
+
+    #[tokio::test]
+    async fn root_refuses_a_used_first_invite_without_a_local_first_seen_entry() {
+        assert_root_refuses_first_invite(true).await;
+    }
+
+    async fn assert_root_refuses_first_invite(used: bool) {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let mut authority = RootAuthority::load(pair.root.identity_dir()).unwrap();
+        let invite = authority.create_invite(now_ms, 60_000, Vec::new()).unwrap();
+        let first_dir = TempDir::new("refused-first");
+        let first = join_local(first_dir.path(), invite.expose_secret(), "first", now_ms).unwrap();
+        let error = if used {
+            authority
+                .admit_first(
+                    first.credential.as_bytes(),
+                    first.device.spki(),
+                    now_ms,
+                    86_400_000,
+                )
+                .unwrap();
+            HandshakeError::InviteReused
+        } else {
+            let id = authority.last_invite_id().unwrap();
+            authority.revoke_invite(&id).unwrap();
+            HandshakeError::Revoked
+        };
+        let peer = Arc::new(LocalIdentity::new(
+            Arc::new(first.device),
+            pair.root.root_spki().to_vec(),
+            first.credential.as_bytes().to_vec(),
+            "first".into(),
+            first_dir.path().to_path_buf(),
+            None,
+        ));
+
+        let (listener, _) = handshake_results(pair.root.clone(), peer.clone(), now_ms).await;
+        assert_eq!(listener.err(), Some(error));
+        let (_, dialer) = handshake_results(peer, pair.root, now_ms).await;
+        assert_eq!(dialer.err(), Some(error));
+    }
+
+    #[tokio::test]
+    async fn root_refuses_admission_if_its_registry_is_unavailable() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        std::fs::remove_file(pair.root.identity_dir().join("mesh-registry.json")).unwrap();
+        let (listener, _) = handshake_results(pair.root.clone(), pair.member.clone(), now_ms).await;
+        assert_eq!(listener.err(), Some(HandshakeError::Io));
+        let (_, dialer) = handshake_results(pair.member, pair.root, now_ms).await;
+        assert_eq!(dialer.err(), Some(HandshakeError::Io));
+    }
+
+    #[tokio::test]
+    async fn listener_rechecks_root_registry_after_ready_and_fails_closed() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_side = async {
+            let tcp = timed_accept(&listener).await;
+            accept(tcp, pair.root.clone(), now_ms).await
+        };
+        let peer_side = async {
+            let mut stream = raw_websocket(address, &pair.member).await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            send_hello(&mut stream, &pair.member, deadline)
+                .await
+                .unwrap();
+            receive_hello(&mut stream, deadline).await.unwrap();
+            std::fs::write(
+                pair.root.identity_dir().join("mesh-registry.json"),
+                b"corrupt",
+            )
+            .unwrap();
+            send_ready(&mut stream, deadline).await.unwrap();
+            // Keep the socket alive long enough for accept to read ready, even on Windows.
+            let _ = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+        };
+        let (result, ()) = bounded(async { tokio::join!(listener_side, peer_side) }).await;
+        assert_eq!(result.err(), Some(HandshakeError::Io));
     }
 
     #[tokio::test]
@@ -3715,7 +3825,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(received.0, pair.member.presentation);
+        assert_eq!(received, pair.member.presentation);
 
         tokio::time::timeout(
             Duration::from_secs(2),
