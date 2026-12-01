@@ -345,7 +345,8 @@ impl PrekeyRing {
         Ok(announcement)
     }
 
-    pub(crate) fn current_announcement(&mut self, now_ms: u64) -> Option<&[u8]> {
+    #[cfg(test)]
+    fn current_announcement(&mut self, now_ms: u64) -> Option<&[u8]> {
         let effective_now = self.observe_and_prune(now_ms);
         self.entries
             .iter()
