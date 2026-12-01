@@ -71,7 +71,7 @@ pi install npm:pi-famulus
 - **一个守护进程管所有 shell 和 monitor**：守护进程是你所有 pi 会话里每个 shell 和 monitor 任务的父进程。它崩溃或被 `kill -9` 杀掉时，每个任务的进程组都会被停止。用 `setsid` 进入新会话的命令不受这个约束。
 - **共享并发上限**：默认情况下，整台机器上所有 pi 会话加起来最多同时运行 8 个子代理（用 `pi-famulus config set max-agents <n>` 修改），其余的排队等待。标为 `work_kind: "test-suite"` 或 `"test"` 的子代理同时最多 2 个；没有标注的子代理算作 `other`。
 - **父子对话**：子代理用 `contact_supervisor` 向父代理提问并等待回答，你也可以用 `/reply` 自己回答。`agent_message` 在父代理和子代理之间传消息。
-- **跨会话消息**：默认关闭。设置 `messaging.enabled: true` 即可启用。Mesh 身份在本机；遗留的 hosted `server`/`token` 会被忽略。关闭时不注册消息工具、命令或 hooks；启用后如果连接失败，插件和 `/famulus` 会显示具体错误，重新连上后清除错误。
+- **跨会话消息**：默认关闭。设置 `messaging.enabled: true` 即可启用。点对点 Mesh 身份保存在本机；遗留的 hosted `server`/`token` 会被忽略且绝不会拨号。关闭时不注册消息工具、命令或 hooks；启用后如果连接失败，插件和 `/famulus` 会显示具体错误，重新连上后清除错误。
 - **可查**：在终端里，`pi-famulus top` 是会话、子代理、shell 和 monitor 的实时面板。打开子代理能看它的对话，打开任务能看它的输出，也能在面板里停掉正在跑的 shell 或 monitor。`ls`、`show`、`agent`、`events` 能看到跑了什么、为什么结束、通知为什么到了或没到。
 - **用真实模型测过**：工具描述按真实模型的运行结果打分。最近一轮矩阵（2026-10-08；12 种 xAI 和 OpenAI 配置，10 个场景，k=10）记录了 1198 次通过、2 次失败，另有 6 个无效或出错的 episode 不计入（[eval/RESULTS.md](https://github.com/Leechael/pi-famulus/blob/main/eval/RESULTS.md)）。这轮矩阵早于之后对 `subagent` 和唤醒提示词的一次措辞修改（[PR #62](https://github.com/Leechael/pi-famulus/pull/62)），那次修改还没跑过完整矩阵。
 
@@ -138,7 +138,7 @@ pi-famulus 替你启动和停止进程。这一节写明它保证什么，以及
 - **子代理能再启动子代理吗？** 不能，嵌套只有一层。
 - **pi 退出后后台任务会怎样？** 最后一个 pi 会话关闭、并且没有仍处于 warm 的托管子代理时，5 秒后守护进程停止仍在运行的任务并退出。之后可以用 `pi-famulus show <id>` 查看记录。
 - **`/reload` 会中断正在运行的任务吗？** 不会。shell、monitor 和子代理继续运行，结果照常送达。如果这次 reload 加载的是另一个版本的 pi-famulus，旧版本的任务会先被停止。
-- **怎么知道用的是哪个二进制、哪个版本？** 输入 `/famulus`，它显示 `pi-famulus` 二进制路径及其版本、正在运行的 manager 的版本和 pid、messaging 是否连上 relay（或 local-only）以及设备名、扩展版本和配置路径。下面是设置页（Extension、Subagents、Manager daemon、Messaging），逐个键修改，并标明每项何时生效；另有整文件编辑和扩展重载。
+- **怎么知道用的是哪个二进制、哪个版本？** 输入 `/famulus`，它显示 `pi-famulus` 二进制路径及其版本、正在运行的 manager 的版本和 pid、Mesh messaging 状态和已连接 peer 数（或 local-only）、设备名、扩展版本和配置路径。下面是设置页（Extension、Subagents、Manager daemon、Messaging），逐个键修改，并标明每项何时生效；另有整文件编辑和扩展重载。
 - **为什么 pi 的 bash 命令在长时间构建时卡住？** 装了 pi-famulus 后，`bash` 等 20 秒就不再等，把命令转到后台，这一回合继续。要改这个时限，在 `~/.pi/agent/pi-famulus/config.json` 里设置 `foregroundBudgetMs`（[配置说明](https://github.com/Leechael/pi-famulus/blob/main/docs/configuration.md)）。
 - **怎么查看或停止运行中的任务？** 在 pi TUI 里输入 `/tasks`，选中一项后按 `ctrl+x`。在终端里，`pi-famulus ls` 列出正在运行的任务。
 - **支持 Windows 吗？** 支持 x64 和 arm64。守护进程原地重新执行自己的升级方式只在 Linux 和 macOS 上可用。在 Windows 上，需要替换二进制并手动重启守护进程。除非 `PI_FAMULUS_SHELL` 指定了别的 shell，装了 Git for Windows 时 `bash` 命令在 Git Bash 里运行，否则用 `PATH` 上的 `bash.exe`（WSL 的除外），再没有就用 `cmd.exe`（见[配置](https://github.com/Leechael/pi-famulus/blob/main/docs/configuration.md)）。Git Bash 的运行时在多个副本同时启动时可能崩溃或卡住（[git-for-windows/git#6368](https://github.com/git-for-windows/git/issues/6368)）。用 posix shell（`cmd.exe` 以外的 shell）时，pi-famulus 会错开 shell 的启动来避开这个问题。疑似启动崩溃的任务以 `shell-start-failed` 结束。任务 20 秒内没有输出、job 里除了 shell 之外没有别的进程时，会以 `shell-start-hung` 被停止，所以只跑 shell 内置命令、20 秒不出声的命令也会被停掉。两种情况下 agent 都会被告知先检查有没有副作用再重试。
