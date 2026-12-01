@@ -2,6 +2,7 @@
 
 use super::mesh::identity::{self, DeviceIdentity};
 use hpke::{kem::X25519HkdfSha256, Deserializable, Kem as KemTrait, Serializable};
+use zeroize::Zeroizing;
 
 pub(crate) const SUITE_ID: u16 = 0x0001;
 pub(crate) const PREKEY_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
@@ -64,6 +65,46 @@ pub(crate) struct VerifiedPrekey {
     pub(crate) public_key: [u8; ID_LEN],
     pub(crate) not_before_ms: u64,
     pub(crate) not_after_ms: u64,
+    pub(crate) credential_not_after_ms: u64,
+}
+
+impl VerifiedPrekey {
+    pub(crate) fn suite(&self) -> u16 {
+        self.suite
+    }
+
+    pub(crate) fn device_id(&self) -> [u8; ID_LEN] {
+        self.device_id
+    }
+
+    pub(crate) fn prekey_id(&self) -> [u8; ID_LEN] {
+        self.prekey_id
+    }
+
+    pub(crate) fn public_key(&self) -> &[u8; ID_LEN] {
+        &self.public_key
+    }
+
+    pub(crate) fn not_before_ms(&self) -> u64 {
+        self.not_before_ms
+    }
+
+    pub(crate) fn not_after_ms(&self) -> u64 {
+        self.not_after_ms
+    }
+
+    pub(crate) fn validate_at(&self, now_ms: u64) -> Result<(), PrekeyError> {
+        if now_ms < self.not_before_ms.saturating_sub(CLOCK_SKEW_MS) {
+            return Err(PrekeyError::PrekeyNotYetValid);
+        }
+        if now_ms >= self.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
+            return Err(PrekeyError::PrekeyExpired);
+        }
+        if now_ms >= self.credential_not_after_ms.saturating_add(CLOCK_SKEW_MS) {
+            return Err(PrekeyError::InvalidCredential);
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for VerifiedPrekey {
@@ -75,14 +116,18 @@ impl std::fmt::Debug for VerifiedPrekey {
             .field("public_key", &"<redacted>")
             .field("not_before_ms", &self.not_before_ms)
             .field("not_after_ms", &self.not_after_ms)
+            .field("credential_not_after_ms", &self.credential_not_after_ms)
             .finish()
     }
 }
 
+// Canonical retained secret bytes are zeroized. Short-lived HPKE key objects
+// use the hpke crate's own zeroizing types; CPU registers and compiler-created
+// temporaries remain outside Rust's reliable erasure guarantees.
 struct PrivatePrekey {
     suite: u16,
     prekey_id: [u8; ID_LEN],
-    private_key: [u8; ID_LEN],
+    private_key: Zeroizing<[u8; ID_LEN]>,
     public_key: [u8; ID_LEN],
     not_before_ms: u64,
     not_after_ms: u64,
@@ -91,9 +136,24 @@ struct PrivatePrekey {
     announcement: Vec<u8>,
 }
 
-impl Drop for PrivatePrekey {
-    fn drop(&mut self) {
-        self.private_key.fill(0);
+/// Serialized retained-key state. Debug is deliberately redacted and the owned
+/// bytes are zeroized on drop, including decode errors. This cannot erase
+/// copies made by filesystems, allocators, crash dumps, or caller I/O buffers.
+pub(crate) struct SecretStateBytes(Zeroizing<Vec<u8>>);
+
+impl SecretStateBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl std::fmt::Debug for SecretStateBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretStateBytes(<redacted>)")
     }
 }
 
@@ -120,26 +180,77 @@ impl PrekeyRing {
         trusted_root_spki: &[u8],
         now_ms: u64,
     ) -> Result<Vec<u8>, PrekeyError> {
-        let effective_now = self.observe(now_ms);
-        let verified = identity::verify_anywhere(trusted_root_spki, credential, effective_now)
-            .map_err(|_| PrekeyError::InvalidCredential)?;
-        if verified.spki != device.spki() {
-            return Err(PrekeyError::PrekeyMismatch);
+        self.current_or_rotate(device, credential, trusted_root_spki, now_ms)
+    }
+
+    pub(crate) fn current_or_rotate(
+        &mut self,
+        device: &DeviceIdentity,
+        credential: &[u8],
+        trusted_root_spki: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, PrekeyError> {
+        let effective_now = self.observe_and_prune(now_ms);
+        let credential_not_after_ms =
+            verify_local_credential(device, credential, trusted_root_spki, effective_now)?;
+        if let Some(current) = self
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.current && effective_now < entry.not_after_ms)
+        {
+            return Ok(current.announcement.clone());
         }
+        self.rotate_new(device, credential, effective_now, credential_not_after_ms)
+    }
+
+    pub(crate) fn rotate_for_credential_renewal(
+        &mut self,
+        device: &DeviceIdentity,
+        credential: &[u8],
+        trusted_root_spki: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, PrekeyError> {
+        let effective_now = self.observe_and_prune(now_ms);
+        let credential_not_after_ms =
+            verify_local_credential(device, credential, trusted_root_spki, effective_now)?;
+        let desired_not_after = effective_now
+            .checked_add(PREKEY_LIFETIME_MS)
+            .ok_or(PrekeyError::InvalidValidity)?
+            .min(credential_not_after_ms);
+        if let Some(current) = self.entries.iter().rev().find(|entry| {
+            entry.current
+                && effective_now < entry.not_after_ms
+                && current_covers(entry, desired_not_after)
+        }) {
+            return Ok(current.announcement.clone());
+        }
+        self.rotate_new(device, credential, effective_now, credential_not_after_ms)
+    }
+
+    fn rotate_new(
+        &mut self,
+        device: &DeviceIdentity,
+        credential: &[u8],
+        effective_now: u64,
+        credential_not_after_ms: u64,
+    ) -> Result<Vec<u8>, PrekeyError> {
         let not_after_ms = effective_now
             .checked_add(PREKEY_LIFETIME_MS)
             .ok_or(PrekeyError::InvalidValidity)?
-            .min(verified.not_after);
+            .min(credential_not_after_ms);
         if not_after_ms <= effective_now {
             return Err(PrekeyError::InvalidValidity);
         }
 
         let (private_key, public_key) = Kem::gen_keypair();
-        let private_key: [u8; ID_LEN] = private_key
-            .to_bytes()
-            .as_slice()
-            .try_into()
-            .map_err(|_| PrekeyError::Crypto)?;
+        let private_key = Zeroizing::new(
+            private_key
+                .to_bytes()
+                .as_slice()
+                .try_into()
+                .map_err(|_| PrekeyError::Crypto)?,
+        );
         let public_key: [u8; ID_LEN] = public_key
             .to_bytes()
             .as_slice()
@@ -169,8 +280,6 @@ impl PrekeyRing {
         declaration.extend_from_slice(&signature);
         let announcement = encode_announcement(credential, &declaration)?;
 
-        self.entries
-            .retain(|entry| effective_now < entry.retain_until_ms);
         for entry in &mut self.entries {
             entry.current = false;
         }
@@ -190,11 +299,12 @@ impl PrekeyRing {
         Ok(announcement)
     }
 
-    pub(crate) fn current_announcement(&self) -> Option<&[u8]> {
+    pub(crate) fn current_announcement(&mut self, now_ms: u64) -> Option<&[u8]> {
+        let effective_now = self.observe_and_prune(now_ms);
         self.entries
             .iter()
             .rev()
-            .find(|entry| entry.current)
+            .find(|entry| entry.current && effective_now < entry.not_after_ms)
             .map(|entry| entry.announcement.as_slice())
     }
 
@@ -204,24 +314,35 @@ impl PrekeyRing {
         prekey_id: &[u8; ID_LEN],
         now_ms: u64,
     ) -> Result<KemPrivateKey, PrekeyError> {
-        let effective_now = self.observe(now_ms);
-        let Some(index) = self
+        let effective_now = self.advance_time(now_ms);
+        let selected_expired = self.entries.iter().any(|entry| {
+            entry.suite == suite
+                && &entry.prekey_id == prekey_id
+                && effective_now >= entry.retain_until_ms
+        });
+        self.prune(effective_now);
+        if selected_expired {
+            return Err(PrekeyError::RetentionExpired);
+        }
+        let Some(entry) = self
             .entries
             .iter()
-            .position(|entry| entry.suite == suite && &entry.prekey_id == prekey_id)
+            .find(|entry| entry.suite == suite && &entry.prekey_id == prekey_id)
         else {
             return Err(PrekeyError::PrekeyUnavailable);
         };
-        if effective_now >= self.entries[index].retain_until_ms {
-            self.entries.remove(index);
-            return Err(PrekeyError::RetentionExpired);
-        }
-        KemPrivateKey::from_bytes(&self.entries[index].private_key).map_err(|_| PrekeyError::Crypto)
+        KemPrivateKey::from_bytes(entry.private_key.as_ref()).map_err(|_| PrekeyError::Crypto)
     }
 
-    pub(crate) fn encode_secret_state(&self) -> Result<Vec<u8>, PrekeyError> {
+    pub(crate) fn observe_and_prune(&mut self, now_ms: u64) -> u64 {
+        let effective_now = self.advance_time(now_ms);
+        self.prune(effective_now);
+        effective_now
+    }
+
+    pub(crate) fn encode_secret_state(&self) -> Result<SecretStateBytes, PrekeyError> {
         let count = u16::try_from(self.entries.len()).map_err(|_| PrekeyError::Malformed)?;
-        let mut out = Vec::new();
+        let mut out = Zeroizing::new(Vec::new());
         out.extend_from_slice(SECRET_MAGIC);
         out.push(SECRET_STATE_VERSION);
         out.extend_from_slice(&self.greatest_observed_ms.to_be_bytes());
@@ -230,18 +351,18 @@ impl PrekeyRing {
             out.push(u8::from(entry.current));
             out.extend_from_slice(&entry.suite.to_be_bytes());
             out.extend_from_slice(&entry.prekey_id);
-            out.extend_from_slice(&entry.private_key);
+            out.extend_from_slice(entry.private_key.as_ref());
             out.extend_from_slice(&entry.public_key);
             out.extend_from_slice(&entry.not_before_ms.to_be_bytes());
             out.extend_from_slice(&entry.not_after_ms.to_be_bytes());
             out.extend_from_slice(&entry.retain_until_ms.to_be_bytes());
             put_u32_bytes(&mut out, &entry.announcement)?;
         }
-        Ok(out)
+        Ok(SecretStateBytes(out))
     }
 
-    pub(crate) fn decode_secret_state(bytes: &[u8]) -> Result<Self, PrekeyError> {
-        let mut input = bytes;
+    pub(crate) fn decode_secret_state(bytes: SecretStateBytes) -> Result<Self, PrekeyError> {
+        let mut input = bytes.as_bytes();
         if take_exact(&mut input, SECRET_MAGIC.len())? != SECRET_MAGIC {
             return Err(PrekeyError::Malformed);
         }
@@ -264,7 +385,7 @@ impl PrekeyRing {
                 return Err(PrekeyError::UnsupportedSuite);
             }
             let prekey_id = take_array(&mut input)?;
-            let private_key = take_array(&mut input)?;
+            let private_key = Zeroizing::new(take_array(&mut input)?);
             let public_key = take_array(&mut input)?;
             let not_before_ms = take_u64(&mut input)?;
             let not_after_ms = take_u64(&mut input)?;
@@ -292,8 +413,8 @@ impl PrekeyRing {
             {
                 return Err(PrekeyError::PrekeyMismatch);
             }
-            let private =
-                KemPrivateKey::from_bytes(&private_key).map_err(|_| PrekeyError::Malformed)?;
+            let private = KemPrivateKey::from_bytes(private_key.as_ref())
+                .map_err(|_| PrekeyError::Malformed)?;
             let derived_public: [u8; ID_LEN] = Kem::sk_to_pk(&private)
                 .to_bytes()
                 .as_slice()
@@ -330,10 +451,33 @@ impl PrekeyRing {
         })
     }
 
-    fn observe(&mut self, now_ms: u64) -> u64 {
+    fn advance_time(&mut self, now_ms: u64) -> u64 {
         self.greatest_observed_ms = self.greatest_observed_ms.max(now_ms);
         self.greatest_observed_ms
     }
+
+    fn prune(&mut self, effective_now: u64) {
+        self.entries
+            .retain(|entry| effective_now < entry.retain_until_ms);
+    }
+}
+
+fn current_covers(entry: &PrivatePrekey, desired_not_after: u64) -> bool {
+    entry.not_after_ms >= desired_not_after
+}
+
+fn verify_local_credential(
+    device: &DeviceIdentity,
+    credential: &[u8],
+    trusted_root_spki: &[u8],
+    now_ms: u64,
+) -> Result<u64, PrekeyError> {
+    let verified = identity::verify_anywhere(trusted_root_spki, credential, now_ms)
+        .map_err(|_| PrekeyError::InvalidCredential)?;
+    if verified.spki != device.spki() {
+        return Err(PrekeyError::PrekeyMismatch);
+    }
+    Ok(verified.not_after)
 }
 
 pub(crate) fn verify_announcement(
@@ -384,7 +528,10 @@ pub(crate) fn verify_announcement(
     }
     <Kem as KemTrait>::PublicKey::from_bytes(&parsed.public_key)
         .map_err(|_| PrekeyError::Malformed)?;
-    Ok(parsed)
+    Ok(VerifiedPrekey {
+        credential_not_after_ms: verified.not_after,
+        ..parsed
+    })
 }
 
 pub(crate) fn device_id(spki: &[u8]) -> [u8; ID_LEN] {
@@ -465,6 +612,7 @@ fn parse_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyError> {
         public_key,
         not_before_ms,
         not_after_ms,
+        credential_not_after_ms: u64::MAX,
     })
 }
 
@@ -572,7 +720,7 @@ mod tests {
         let mut ring = PrekeyRing::default();
 
         let announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -604,7 +752,7 @@ mod tests {
         let other = join_local(&other_dir, invite.expose_secret(), "other", now).unwrap();
         let mut ring = PrekeyRing::default();
         let announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &root.device,
                 root.credential.as_bytes(),
                 root.authority.root_spki(),
@@ -649,7 +797,7 @@ mod tests {
         let mut ring = PrekeyRing::default();
         let issued_at = now + 2 * CLOCK_SKEW_MS;
         let announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -697,7 +845,7 @@ mod tests {
             RootAuthority::init(&dir, "recipient", now, 2 * PREKEY_LIFETIME_MS).unwrap();
         let mut ring = PrekeyRing::default();
         let announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -731,7 +879,7 @@ mod tests {
         let member = join_local(&member_dir, invite.expose_secret(), "member", now).unwrap();
         let mut ring = PrekeyRing::default();
         let announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &member.device,
                 member.credential.as_bytes(),
                 root.authority.root_spki(),
@@ -754,7 +902,7 @@ mod tests {
             RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
         let mut ring = PrekeyRing::default();
         let first_announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -764,7 +912,7 @@ mod tests {
         let first =
             verify_announcement(initialized.authority.root_spki(), &first_announcement, now)
                 .unwrap();
-        ring.rotate(
+        ring.current_or_rotate(
             &initialized.device,
             initialized.credential.as_bytes(),
             initialized.authority.root_spki(),
@@ -788,13 +936,145 @@ mod tests {
     }
 
     #[test]
+    fn current_or_rotate_reuses_until_expiry_then_rotates() {
+        let now = 1_000_000;
+        let dir = temp_dir("rotation-policy");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let first = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let reused = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now + PREKEY_LIFETIME_MS - 1,
+            )
+            .unwrap();
+        let rotated = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now + PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+
+        assert_eq!(reused, first);
+        assert_ne!(rotated, first);
+        let current = verify_announcement(
+            initialized.authority.root_spki(),
+            &rotated,
+            now + PREKEY_LIFETIME_MS,
+        )
+        .unwrap();
+        assert_eq!(current.not_before_ms, now + PREKEY_LIFETIME_MS);
+        assert!(current.not_after_ms > current.not_before_ms);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn credential_renewal_rotates_early_for_a_full_declaration() {
+        let now = 1_000_000;
+        let dir = temp_dir("renewal-rotation");
+        let mut initialized =
+            RootAuthority::init(&dir, "recipient", now, PREKEY_LIFETIME_MS / 2).unwrap();
+        let mut ring = PrekeyRing::default();
+        let first = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let renewal_at = now + PREKEY_LIFETIME_MS / 4;
+        let renewed = initialized
+            .authority
+            .issue_for(
+                initialized.device.spki(),
+                renewal_at,
+                14 * PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+        let rotated = ring
+            .rotate_for_credential_renewal(
+                &initialized.device,
+                renewed.as_bytes(),
+                initialized.authority.root_spki(),
+                renewal_at,
+            )
+            .unwrap();
+        let verified =
+            verify_announcement(initialized.authority.root_spki(), &rotated, renewal_at).unwrap();
+
+        assert_ne!(rotated, first);
+        assert_eq!(verified.not_before_ms, renewal_at);
+        assert_eq!(verified.not_after_ms, renewal_at + PREKEY_LIFETIME_MS);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn observing_one_key_prunes_every_key_past_retention() {
+        let now = 1_000_000;
+        let dir = temp_dir("prune-all");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let first_announcement = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let first =
+            verify_announcement(initialized.authority.root_spki(), &first_announcement, now)
+                .unwrap();
+        let second_announcement = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now + PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+        let second = verify_announcement(
+            initialized.authority.root_spki(),
+            &second_announcement,
+            now + PREKEY_LIFETIME_MS,
+        )
+        .unwrap();
+        let first_retain_until = first.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+
+        ring.key_for_open(SUITE_ID, &second.prekey_id, first_retain_until)
+            .unwrap();
+        assert!(matches!(
+            ring.key_for_open(SUITE_ID, &first.prekey_id, first_retain_until),
+            Err(PrekeyError::PrekeyUnavailable)
+        ));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn clock_rollback_does_not_backdate_a_new_declaration() {
         let now = 1_000_000;
         let dir = temp_dir("rollback-rotation");
         let initialized =
             RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
         let mut ring = PrekeyRing::default();
-        ring.rotate(
+        ring.current_or_rotate(
             &initialized.device,
             initialized.credential.as_bytes(),
             initialized.authority.root_spki(),
@@ -802,7 +1082,7 @@ mod tests {
         )
         .unwrap();
         let announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -821,6 +1101,16 @@ mod tests {
     }
 
     #[test]
+    fn secret_state_bytes_redact_debug_and_support_explicit_zeroization() {
+        use zeroize::Zeroize;
+
+        let mut bytes = SecretStateBytes::new(vec![0x42; 32]);
+        assert_eq!(format!("{bytes:?}"), "SecretStateBytes(<redacted>)");
+        bytes.0.zeroize();
+        assert!(bytes.as_bytes().iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
     fn secret_ring_round_trip_preserves_current_and_retained_keys() {
         let now = 1_000_000;
         let dir = temp_dir("secret-state");
@@ -828,7 +1118,7 @@ mod tests {
             RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
         let mut ring = PrekeyRing::default();
         let first_announcement = ring
-            .rotate(
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -838,8 +1128,8 @@ mod tests {
         let first =
             verify_announcement(initialized.authority.root_spki(), &first_announcement, now)
                 .unwrap();
-        let current = ring
-            .rotate(
+        let _current = ring
+            .current_or_rotate(
                 &initialized.device,
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
@@ -847,12 +1137,34 @@ mod tests {
             )
             .unwrap();
 
-        let encoded = ring.encode_secret_state().unwrap();
-        let mut restored = PrekeyRing::decode_secret_state(&encoded).unwrap();
-        assert_eq!(restored.current_announcement(), Some(current.as_slice()));
-        restored
-            .key_for_open(SUITE_ID, &first.prekey_id, now + PREKEY_LIFETIME_MS)
+        let persisted_floor = now + 2 * PREKEY_LIFETIME_MS;
+        ring.key_for_open(SUITE_ID, &first.prekey_id, persisted_floor)
             .unwrap();
+        let encoded = ring.encode_secret_state().unwrap();
+        let mut restored = PrekeyRing::decode_secret_state(encoded).unwrap();
+        assert_eq!(restored.current_announcement(now), None);
+
+        let rotated = restored
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let verified =
+            verify_announcement(initialized.authority.root_spki(), &rotated, persisted_floor)
+                .unwrap();
+        assert_eq!(verified.not_before_ms, persisted_floor);
+
+        let retain_until = first.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+        restored
+            .key_for_open(SUITE_ID, &first.prekey_id, retain_until - 1)
+            .unwrap();
+        assert!(matches!(
+            restored.key_for_open(SUITE_ID, &first.prekey_id, retain_until),
+            Err(PrekeyError::RetentionExpired)
+        ));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

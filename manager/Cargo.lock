@@ -958,6 +958,7 @@ dependencies = [
  "usage-rs",
  "uuid",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
