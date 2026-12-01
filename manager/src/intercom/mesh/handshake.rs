@@ -155,7 +155,10 @@ impl LocalIdentity {
         self.device.spki()
     }
 
-    #[cfg(feature = "test-clock")]
+    pub fn root_spki(&self) -> &[u8] {
+        &self.root_spki
+    }
+
     pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
         let mut next = self.clone();
         next.presentation = presentation;
@@ -183,6 +186,7 @@ pub struct Admitted {
     pub credential_not_after: u64,
     pub direction: Direction,
     pub renewal_only: bool,
+    pub presented: Vec<u8>,
 }
 
 impl std::fmt::Debug for Admitted {
@@ -194,6 +198,7 @@ impl std::fmt::Debug for Admitted {
             .field("credential_not_after", &self.credential_not_after)
             .field("direction", &self.direction)
             .field("renewal_only", &self.renewal_only)
+            .field("presented", &"<redacted>")
             .finish()
     }
 }
@@ -1276,6 +1281,7 @@ async fn verify_peer(
         credential_not_after: verified.not_after,
         direction,
         renewal_only,
+        presented: presentation,
     })
 }
 
@@ -1465,7 +1471,7 @@ async fn accept_timed(
     Ok(Established { stream, admitted })
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(super) fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -1488,7 +1494,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     output
 }
 
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if !input.len().is_multiple_of(4) {
         return None;
     }
@@ -3235,6 +3241,7 @@ mod tests {
             credential_not_after: 123,
             direction: Direction::Inbound,
             renewal_only: false,
+            presented: Vec::new(),
         };
         let debug = format!("{admitted:?}");
         let display = format!("{admitted}");

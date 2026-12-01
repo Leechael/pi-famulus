@@ -46,6 +46,20 @@ impl Links {
         }
     }
 
+    pub(super) fn try_send_all_mesh(&self, value: Value) {
+        for (id, link) in &self.0 {
+            if matches!(id, LinkId::Mesh(_)) {
+                if let Some(writer) = &link.connection.writer {
+                    let _ = writer.try_send(Push {
+                        value: value.clone(),
+                        written: None,
+                        fence: None,
+                    });
+                }
+            }
+        }
+    }
+
     pub(super) fn mesh_count(&self) -> usize {
         self.0
             .iter()
@@ -153,6 +167,7 @@ pub(super) struct LinkState {
     pub(super) mesh_label: String,
     pub(super) mesh_raw_name: String,
     pub(super) mesh_fingerprint: String,
+    pub(super) mesh_peer_spki: Vec<u8>,
     pub(super) mesh_configured: bool,
 }
 
@@ -170,6 +185,7 @@ pub(super) struct ConnectionState {
     pub(super) message_ids: bool,
     pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
     pub(super) written: HashSet<(u64, String)>,
+    pub(super) peer_not_after: u64,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
