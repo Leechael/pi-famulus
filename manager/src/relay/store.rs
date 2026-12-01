@@ -21,12 +21,23 @@ pub struct AuthenticatedDevice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionId(pub String);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionLease {
     tenant_id: TenantId,
     device_id: DeviceId,
     generation: u64,
     nonce: [u8; 16],
+}
+
+impl fmt::Debug for ConnectionLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionLease")
+            .field("tenant_id", &self.tenant_id)
+            .field("device_id", &self.device_id)
+            .field("generation", &self.generation)
+            .field("nonce", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ConnectionLease {
@@ -62,7 +73,7 @@ pub struct SnapshotResult {
     pub conflicts: Vec<SessionId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewMessage {
     pub id: MessageId,
     pub to_session: SessionId,
@@ -70,6 +81,19 @@ pub struct NewMessage {
     pub reply_to: Option<String>,
     pub from_mode: String,
     pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for NewMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewMessage")
+            .field("id", &self.id)
+            .field("to_session", &self.to_session)
+            .field("from_session", &self.from_session)
+            .field("reply_to", &self.reply_to)
+            .field("from_mode", &self.from_mode)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +171,7 @@ pub struct SubmitOutcome {
     pub initial_receipt_token: Option<OutboundToken>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeliveryAttempt {
     pub message_id: MessageId,
     pub to_session: SessionId,
@@ -156,6 +180,20 @@ pub struct DeliveryAttempt {
     pub from_mode: String,
     pub payload: Vec<u8>,
     pub token: OutboundToken,
+}
+
+impl fmt::Debug for DeliveryAttempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryAttempt")
+            .field("message_id", &self.message_id)
+            .field("to_session", &self.to_session)
+            .field("from_session", &self.from_session)
+            .field("reply_to", &self.reply_to)
+            .field("from_mode", &self.from_mode)
+            .field("payload_len", &self.payload.len())
+            .field("token", &self.token)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,7 +215,7 @@ pub struct DeliveryReceipt {
     pub status: MessageStatus,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutboundToken {
     pub(crate) kind: TokenKind,
     pub(crate) tenant_id: TenantId,
@@ -185,6 +223,19 @@ pub struct OutboundToken {
     pub(crate) event_id: Option<i64>,
     pub(crate) generation: u64,
     pub(crate) nonce: [u8; 16],
+}
+
+impl fmt::Debug for OutboundToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboundToken")
+            .field("kind", &self.kind)
+            .field("tenant_id", &self.tenant_id)
+            .field("message_id", &self.message_id)
+            .field("event_id", &self.event_id)
+            .field("generation", &self.generation)
+            .field("nonce", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -80,6 +80,54 @@ async fn confirm_submit(store: &SqliteStore, lease: &ConnectionLease, outcome: &
     }
 }
 
+#[test]
+fn store_debug_output_redacts_payloads_and_nonces() {
+    let payload = vec![222, 173, 190, 239, 17, 34];
+    let nonce = [71, 83, 101, 99, 114, 101, 116, 78, 111, 110, 99, 101, 33, 33, 33, 33];
+    let token = OutboundToken {
+        kind: TokenKind::Delivery,
+        tenant_id: "tenant".into(),
+        message_id: "message".into(),
+        event_id: None,
+        generation: 7,
+        nonce,
+    };
+    let lease = ConnectionLease {
+        tenant_id: "tenant".into(),
+        device_id: "device".into(),
+        generation: 7,
+        nonce,
+    };
+    let new_message = NewMessage {
+        id: "message".into(),
+        to_session: "pi/target".into(),
+        from_session: None,
+        reply_to: None,
+        from_mode: "session".into(),
+        payload: payload.clone(),
+    };
+    let delivery = DeliveryAttempt {
+        message_id: "message".into(),
+        to_session: "pi/target".into(),
+        from_session: None,
+        reply_to: None,
+        from_mode: "session".into(),
+        payload: payload.clone(),
+        token: token.clone(),
+    };
+    let payload_debug = format!("{payload:?}");
+    let nonce_debug = format!("{nonce:?}");
+    for debug in [
+        format!("{new_message:?}"),
+        format!("{delivery:?}"),
+        format!("{lease:?}"),
+        format!("{token:?}"),
+    ] {
+        assert!(!debug.contains(&payload_debug), "payload leaked: {debug}");
+        assert!(!debug.contains(&nonce_debug), "nonce leaked: {debug}");
+    }
+}
+
 #[tokio::test]
 async fn sqlite_store_queues_offline_and_replays_on_reconnect() {
     let path = TestPath::new("queue");
