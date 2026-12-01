@@ -3,6 +3,7 @@ mod tests;
 mod tls;
 use super::{
     config::{Config, Identity},
+    link::{LegacyActive, LinkId, LinkState},
     str_field, Runtime, Shared,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -69,38 +70,51 @@ impl OrderedReceiver {
 }
 struct PendingCall<'a> {
     runtime: &'a Runtime,
+    link_id: LinkId,
+    generation: u64,
     id: String,
 }
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
-        self.runtime.state.lock().unwrap().pending.remove(&self.id);
+        self.runtime
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .get_mut(self.link_id)
+            .connection
+            .take_pending(self.generation, &self.id);
     }
 }
 fn is_control(frame: &Value) -> bool {
     matches!(str_field(frame, "type"), "idle_cancel" | "idle_notice")
 }
-fn park_controls(state: &mut super::State, mut frames: std::collections::VecDeque<Value>) {
-    frames.append(&mut state.control_outbox);
-    state.control_outbox = frames;
-    while state.control_outbox.len() > 256 {
-        state.control_outbox.pop_front();
+fn park_controls(link: &mut LinkState, mut frames: std::collections::VecDeque<Value>) {
+    frames.append(&mut link.control_outbox);
+    link.control_outbox = frames;
+    while link.control_outbox.len() > 256 {
+        link.control_outbox.pop_front();
         eprintln!("intercom relay: outbox full; dropped oldest idle control");
     }
 }
 pub async fn enqueue_control(rt: &Runtime, frame: Value) -> Result<(), String> {
+    enqueue_control_on(rt, LinkId::LegacyRelay, frame).await
+}
+
+async fn enqueue_control_on(rt: &Runtime, link_id: LinkId, frame: Value) -> Result<(), String> {
     if !is_control(&frame) {
         return Err("only idle_cancel and idle_notice may be queued".into());
     }
     loop {
-        let mut generation = rt.state.lock().unwrap().relay_generation;
+        let mut generation = rt.state.lock().unwrap().links.get(link_id).connection.generation;
         loop {
-            let writer = rt.state.lock().unwrap().relay_tx.clone();
+            let writer = rt.state.lock().unwrap().links.get(link_id).connection.writer.clone();
             let Some(writer) = writer else { break };
             if writer.send(frame.clone().into()).await.is_ok() {
                 // A torn-down session may have parked controls after the current
                 // session drained the outbox at setup; flush them through the
                 // healthy writer instead of waiting for the next reconnect.
-                let parked = std::mem::take(&mut rt.state.lock().unwrap().control_outbox);
+                let parked = std::mem::take(&mut rt.state.lock().unwrap().links.get_mut(link_id).control_outbox);
                 let mut stranded: std::collections::VecDeque<Value> = Default::default();
                 for old in parked {
                     if let Err(error) = writer.send(old.into()).await {
@@ -108,40 +122,35 @@ pub async fn enqueue_control(rt: &Runtime, frame: Value) -> Result<(), String> {
                     }
                 }
                 if !stranded.is_empty() {
-                    park_controls(&mut rt.state.lock().unwrap(), stranded);
+                    park_controls(rt.state.lock().unwrap().links.get_mut(link_id), stranded);
                 }
                 return Ok(());
             }
             // The send failed on a stale writer: retry once against the writer of
             // a newer connection before parking the frame for a future session.
             let state = rt.state.lock().unwrap();
-            if state.relay_generation == generation {
+            if state.links.get(link_id).connection.generation == generation {
                 break;
             }
-            generation = state.relay_generation;
+            generation = state.links.get(link_id).connection.generation;
         }
         let mut state = rt.state.lock().unwrap();
         // A healthy session may have installed its writer and drained an empty
         // outbox while this task was descheduled. Never park behind that final
         // drain: retry against the new generation while holding the state lock
         // long enough to make the park-vs-retry decision atomic with setup.
-        if state.relay_tx.is_some() && state.relay_generation != generation {
+        let link = state.links.get_mut(link_id);
+        if link.connection.writer.is_some() && link.connection.generation != generation {
             drop(state);
             continue;
         }
-        if state.control_outbox.len() >= 256 {
-            state.control_outbox.pop_front();
+        if link.control_outbox.len() >= 256 {
+            link.control_outbox.pop_front();
             eprintln!("intercom relay: outbox full; dropped oldest idle control");
         }
-        state.control_outbox.push_back(frame);
+        link.control_outbox.push_back(frame);
         return Ok(());
     }
-}
-pub struct LegacyActive {
-    pub private_id: String,
-    pub current_id: String,
-    pub origin: String,
-    pub target: String,
 }
 pub async fn send(
     rt: &Runtime,
@@ -152,12 +161,15 @@ pub async fn send(
     mid: &str,
     fence: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Value, String> {
-    let (capability, generation, connected) = {
+    let link_id = LinkId::LegacyRelay;
+    let (capability, generation, connected, legacy_gate) = {
         let state = rt.state.lock().unwrap();
+        let link = state.links.get(link_id);
         (
-            state.relay_message_ids,
-            state.relay_generation,
-            state.relay_tx.is_some(),
+            link.connection.message_ids,
+            link.connection.generation,
+            link.connection.writer.is_some(),
+            link.legacy_gate.clone(),
         )
     };
     if !connected {
@@ -189,7 +201,7 @@ pub async fn send(
         None
     } else {
         Some(
-            tokio::time::timeout(Duration::from_secs(15), rt.legacy_gate.lock())
+            tokio::time::timeout(Duration::from_secs(15), legacy_gate.lock())
                 .await
                 .map_err(|_| "legacy relay admission timed out".to_string())?,
         )
@@ -199,27 +211,28 @@ pub async fn send(
         json!({"type":"snapshot","machine_id":rt.machine,"sessions":snapshot_rows(rows)});
     let writer = {
         let mut state = rt.state.lock().unwrap();
-        if state.relay_generation != generation {
+        let link = state.links.get_mut(link_id);
+        if link.connection.generation != generation {
             return Err("relay connection changed before send".into());
         }
         if !capability {
-            state.legacy_active = Some(LegacyActive {
+            link.legacy_active = Some(LegacyActive {
                 private_id: mid.into(),
                 current_id: mid.into(),
                 origin: origin.into(),
                 target: target.into(),
             });
         }
-        state.relay_tx.clone().ok_or("not connected to relay")?
+        link.connection.writer.clone().ok_or("not connected to relay")?
     };
     if writer.send(snapshot.into()).await.is_err() {
-        rt.state.lock().unwrap().legacy_active = None;
+        rt.state.lock().unwrap().links.get_mut(link_id).legacy_active = None;
         return Err("relay connection changed before send".into());
     }
-    let response = call_on(rt, request, generation, fence).await;
+    let response = call_on(rt, link_id, request, generation, fence).await;
     let mut state = rt.state.lock().unwrap();
     let active = if !capability {
-        state.legacy_active.take()
+        state.links.get_mut(link_id).legacy_active.take()
     } else {
         None
     };
@@ -278,11 +291,13 @@ pub async fn send(
     }
 }
 pub async fn call(rt: &Runtime, req: Value) -> Result<Value, String> {
-    let generation = rt.state.lock().unwrap().relay_generation;
-    call_on(rt, req, generation, None).await
+    let link_id = LinkId::LegacyRelay;
+    let generation = rt.state.lock().unwrap().links.get(link_id).connection.generation;
+    call_on(rt, link_id, req, generation, None).await
 }
 async fn call_on(
     rt: &Runtime,
+    link_id: LinkId,
     mut req: Value,
     generation: u64,
     fence: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -291,16 +306,19 @@ async fn call_on(
     req["id"] = json!(id);
     let (tx, rx) = oneshot::channel();
     let writer = {
-        let mut s = rt.state.lock().unwrap();
-        if s.relay_generation != generation {
+        let mut state = rt.state.lock().unwrap();
+        let connection = &mut state.links.get_mut(link_id).connection;
+        if connection.generation != generation {
             return Err("relay connection changed before send".into());
         }
-        let writer = s.relay_tx.clone().ok_or("not connected to relay")?;
-        s.pending.insert(id.clone(), tx);
+        let writer = connection.writer.clone().ok_or("not connected to relay")?;
+        connection.pending.insert(id.clone(), tx);
         writer
     };
     let _pending = PendingCall {
         runtime: rt,
+        link_id,
+        generation,
         id: id.clone(),
     };
     let sent = writer
@@ -698,14 +716,6 @@ async fn dial_attempt(c: &Config) -> Result<Socket, TransportError> {
     .map_err(|_| TransportError::Io("relay dial timed out".into()))?;
     result
 }
-/// The relay supervisor's reconnect schedule, kept in [`super::State`].
-#[derive(Default)]
-pub struct Link {
-    /// Epoch ms of the next scheduled attempt while waiting out a backoff.
-    pub retry_at_ms: Option<u64>,
-    /// Wakes the backoff wait so the next attempt happens at once.
-    pub wake: std::sync::Arc<tokio::sync::Notify>,
-}
 /// Aborts the wrapped task when dropped, so aborting the supervisor never
 /// leaves its relay task running on its own.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -733,9 +743,14 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// the relay error and the task is restarted after a backoff that
 /// `Runtime::relay_reconnect_now` can cut short.
 pub async fn supervise(rt: Shared) {
-    supervise_with(rt, |rt| tokio::spawn(run(rt))).await
+    let link_id = LinkId::LegacyRelay;
+    supervise_with(rt, link_id, |rt| tokio::spawn(run(rt, link_id))).await
 }
-async fn supervise_with(rt: Shared, start: impl Fn(Shared) -> tokio::task::JoinHandle<()>) {
+async fn supervise_with(
+    rt: Shared,
+    link_id: LinkId,
+    start: impl Fn(Shared) -> tokio::task::JoinHandle<()>,
+) {
     let mut stop = rt.stop.subscribe();
     let mut delay = BACKOFF_MIN;
     loop {
@@ -759,10 +774,11 @@ async fn supervise_with(rt: Shared, start: impl Fn(Shared) -> tokio::task::JoinH
             // A panic may have poisoned the lock; the state is still usable.
             let mut state = rt.state.lock().unwrap_or_else(|e| e.into_inner());
             // The dead session's sender no longer reaches a writer.
-            state.relay_tx = None;
-            state.relay_error = reason.clone();
-            state.relay_link.retry_at_ms = Some(rt.clock.now_ms().saturating_add(wait.as_millis() as u64));
-            state.relay_link.wake.clone()
+            let link = state.links.get_mut(link_id);
+            link.connection.writer = None;
+            link.error = reason.clone();
+            link.retry_at_ms = Some(rt.clock.now_ms().saturating_add(wait.as_millis() as u64));
+            link.wake.clone()
         };
         log_line(&reason);
         tokio::select! {
@@ -770,20 +786,25 @@ async fn supervise_with(rt: Shared, start: impl Fn(Shared) -> tokio::task::JoinH
             _ = wake.notified() => {}
             _ = rt.clock.sleep("intercom-relay-restart", wait) => {}
         }
-        rt.state.lock().unwrap_or_else(|e| e.into_inner()).relay_link.retry_at_ms = None;
+        rt.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .links
+            .get_mut(link_id)
+            .retry_at_ms = None;
         delay = next;
     }
 }
-pub async fn run(rt: Shared) {
+async fn run(rt: Shared, link_id: LinkId) {
     let mut stop = rt.stop.subscribe();
-    let wake = rt.state.lock().unwrap().relay_link.wake.clone();
+    let wake = rt.state.lock().unwrap().links.get(link_id).wake.clone();
     let mut delay = BACKOFF_MIN;
     let mut idle_tasks = tokio::task::JoinSet::new();
     // Keep one bounded operation pool across reconnects. Side-effecting
     // Herdr calls must finish their ownership bookkeeping even if the reply
     // path disappears; responses are separately gated by session generation.
     let mut op_tasks = tokio::task::JoinSet::new();
-    let deliveries = delivery_lanes(&rt);
+    let deliveries = delivery_lanes(&rt, link_id);
     loop {
         while idle_tasks.try_join_next().is_some() {}
         while op_tasks.try_join_next().is_some() {}
@@ -792,11 +813,12 @@ pub async fn run(rt: Shared) {
         }
         // An attempt starts now: no retry is pending, and a reconnect request
         // that arrived before this point is already satisfied.
-        rt.state.lock().unwrap().relay_link.retry_at_ms = None;
+        rt.state.lock().unwrap().links.get_mut(link_id).retry_at_ms = None;
         let _ = futures_util::FutureExt::now_or_never(wake.notified());
         let mut welcomed = None;
         let result = session(
             rt.clone(),
+            link_id,
             &mut idle_tasks,
             &mut op_tasks,
             &deliveries,
@@ -823,10 +845,11 @@ pub async fn run(rt: Shared) {
         {
             // Error and schedule are published together.
             let mut state = rt.state.lock().unwrap();
+            let link = state.links.get_mut(link_id);
             if let Some(error) = &failure {
-                state.relay_error = error.clone();
+                link.error = error.clone();
             }
-            state.relay_link.retry_at_ms = Some(rt.clock.now_ms().saturating_add(wait.as_millis() as u64));
+            link.retry_at_ms = Some(rt.clock.now_ms().saturating_add(wait.as_millis() as u64));
         }
         if let Some(error) = failure {
             log_line(&error);
@@ -1040,9 +1063,10 @@ fn relay_conflicts(sent: &[Value], directory: &[Value], ours: &[&str]) -> Vec<Va
 const RELAY_SENT_PENDING: usize = 8;
 /// Records the relay's view of our snapshot, logging only when the set of
 /// conflicting ids changes so a persistent conflict is not repeated per tick.
-fn note_relay_conflicts(rt: &Shared, directory: &[Value], welcomed_as: &str) {
+fn note_relay_conflicts(rt: &Shared, link_id: LinkId, directory: &[Value], welcomed_as: &str) {
     let mut state = rt.state.lock().unwrap();
-    let Some(sent) = state.relay_sent.pop_front() else {
+    let connection = &mut state.links.get_mut(link_id).connection;
+    let Some(sent) = connection.sent.pop_front() else {
         return;
     };
     let conflicts = relay_conflicts(
@@ -1051,7 +1075,7 @@ fn note_relay_conflicts(rt: &Shared, directory: &[Value], welcomed_as: &str) {
         &[welcomed_as, rt.machine.as_str(), rt.identity.device_id.as_str()],
     );
     let ids = |rows: &[Value]| rows.iter().map(|v| str_field(v, "id").to_string()).collect::<Vec<_>>();
-    if ids(&conflicts) != ids(&state.relay_conflicts) {
+    if ids(&conflicts) != ids(&connection.conflicts) {
         if conflicts.is_empty() {
             eprintln!("intercom relay: every local session is published");
         } else {
@@ -1062,7 +1086,7 @@ fn note_relay_conflicts(rt: &Shared, directory: &[Value], welcomed_as: &str) {
             );
         }
     }
-    state.relay_conflicts = conflicts;
+    connection.conflicts = conflicts;
 }
 pub(super) fn describe_conflicts(conflicts: &[Value]) -> String {
     conflicts
@@ -1078,7 +1102,7 @@ const DELIVERY_PER_TARGET: usize = 256;
 const DELIVERY_TARGETS: usize = 1024;
 const DELIVERY_ITEMS: usize = 4096;
 const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
-fn delivery_lanes(rt: &Shared) -> Lanes<Value> {
+fn delivery_lanes(rt: &Shared, link_id: LinkId) -> Lanes<Value> {
     let rt = rt.clone();
     Lanes::new(
         LaneCaps {
@@ -1094,14 +1118,14 @@ fn delivery_lanes(rt: &Shared) -> Lanes<Value> {
         |frame| frame.to_string().len() + 256,
         {
             let rt = rt.clone();
-            std::sync::Arc::new(move |frame| Box::pin(deliver(rt.clone(), frame)))
+            std::sync::Arc::new(move |frame| Box::pin(deliver(rt.clone(), link_id, frame)))
         },
-        std::sync::Arc::new(move |frames| abandon_deliveries(&rt, frames)),
+        std::sync::Arc::new(move |frames| abandon_deliveries(&rt, link_id, frames)),
     )
 }
 /// Nacks deliveries stranded behind a lane worker that died, so senders get
 /// a terminal receipt instead of waiting out their timeout.
-fn abandon_deliveries(rt: &Shared, frames: Vec<Value>) {
+fn abandon_deliveries(rt: &Shared, link_id: LinkId, frames: Vec<Value>) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -1110,7 +1134,7 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<Value>) {
         for frame in frames {
             let mid = str_field(&frame, "message_id");
             if !mid.is_empty() {
-                send_receipt(&rt, mid, deliver_target(&frame), "dropped").await;
+                send_receipt(&rt, link_id, mid, deliver_target(&frame), "dropped").await;
             }
         }
     });
@@ -1122,8 +1146,8 @@ fn deliver_target(v: &Value) -> &str {
         str_field(v, "session_id")
     }
 }
-async fn send_receipt(rt: &Runtime, mid: &str, target: &str, status: &str) {
-    let writer = rt.state.lock().unwrap().relay_tx.clone();
+async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, target: &str, status: &str) {
+    let writer = rt.state.lock().unwrap().links.get(link_id).connection.writer.clone();
     if let Some(writer) = writer {
         let _ = writer
             .send(json!({"type":"receipt","message_id":mid,"from":target,"status":status}).into())
@@ -1133,7 +1157,7 @@ async fn send_receipt(rt: &Runtime, mid: &str, target: &str, status: &str) {
 // Every relay-initiated operation is refused, reads included: status and
 // agent_read/agent_wait expose local session state and terminal contents.
 const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
-async fn deliver(rt: Shared, v: Value) {
+async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
     let reply_to = str_field(&v, "reply_to");
@@ -1195,10 +1219,11 @@ async fn deliver(rt: Shared, v: Value) {
             }
         }
     };
-    send_receipt(&rt, mid, target, &status).await;
+    send_receipt(&rt, link_id, mid, target, &status).await;
 }
 async fn session(
     rt: Shared,
+    link_id: LinkId,
     idle_tasks: &mut tokio::task::JoinSet<()>,
     op_tasks: &mut tokio::task::JoinSet<()>,
     deliveries: &Lanes<Value>,
@@ -1209,28 +1234,28 @@ async fn session(
     *welcomed = Some(rt.clock.now_ms());
     ws.start_ping();
     let (tx, mut rx) = mpsc::channel::<super::Push>(128);
-    loop {
-        let batch = {
+    let generation = loop {
+        let mut batch = {
             let mut state = rt.state.lock().unwrap();
-            if state.control_outbox.is_empty() {
-                state.relay_generation = state.relay_generation.wrapping_add(1);
-                state.relay_message_ids = welcome["send_message_id_v1"].as_bool() == Some(true);
-                state.relay_tx = Some(tx.clone());
-                state.relay_error.clear();
-                None
-            } else {
-                Some(std::mem::take(&mut state.control_outbox))
+            let link = state.links.get_mut(link_id);
+            if link.control_outbox.is_empty() {
+                let connection = &mut link.connection;
+                connection.generation = connection.generation.wrapping_add(1);
+                connection.message_ids = welcome["send_message_id_v1"].as_bool() == Some(true);
+                connection.writer = Some(tx.clone());
+                link.error.clear();
+                break connection.generation;
             }
+            std::mem::take(&mut link.control_outbox)
         };
-        let Some(mut batch) = batch else { break };
         while let Some(frame) = batch.pop_front() {
             if let Err(error) = ws.send(Message::Text(frame.to_string().into())).await {
                 batch.push_front(frame);
-                park_controls(&mut rt.state.lock().unwrap(), batch);
+                park_controls(rt.state.lock().unwrap().links.get_mut(link_id), batch);
                 return Err(error);
             }
         }
-    }
+    };
     let (idle_tx, mut idle_rx) = ordered_queue();
     let idle_runtime = rt.clone();
     let idle_writer = tx.clone();
@@ -1267,22 +1292,22 @@ async fn session(
         );
         tokio::select! {
             _=stop.changed()=>break Ok(()),
-            _=rt.clock.sleep("intercom-relay-snapshot", snapshot_in)=>{snapshot_at=rt.clock.now_ms().saturating_add(RELAY_SNAPSHOT_MS);let local=snapshot_rows(rt.directory().await);{let mut state=rt.state.lock().unwrap();if state.relay_sent.len()>=RELAY_SENT_PENDING{state.relay_sent.pop_front();}state.relay_sent.push_back(local.iter().map(|v|json!({"id":v["id"],"name":v["name"]})).collect());}let frame=json!({"type":"snapshot","machine_id":rt.machine,"sessions":local});if let Err(e)=ws.send(Message::Text(frame.to_string().into())).await{break Err(e);}
+            _=rt.clock.sleep("intercom-relay-snapshot", snapshot_in)=>{snapshot_at=rt.clock.now_ms().saturating_add(RELAY_SNAPSHOT_MS);let local=snapshot_rows(rt.directory().await);{let mut state=rt.state.lock().unwrap();let sent=&mut state.links.get_mut(link_id).connection.sent;if sent.len()>=RELAY_SENT_PENDING{sent.pop_front();}sent.push_back(local.iter().map(|v|json!({"id":v["id"],"name":v["name"]})).collect());}let frame=json!({"type":"snapshot","machine_id":rt.machine,"sessions":local});if let Err(e)=ws.send(Message::Text(frame.to_string().into())).await{break Err(e);}
             if let Err(e)=ws.send(Message::Text(json!({"type":"list","id":"directory"}).to_string().into())).await{break Err(e);}}
             req=rx.recv()=>{if let Some(packet)=req{let v=packet.value;let result=ws.send(Message::Text(v.to_string().into())).await;drop(packet.fence);if let Err(e)=result{if is_control(&v){failed_control=Some(v);}break Err(e);}}}
             msg=ws.next()=>match msg{
                 Some(Ok(Message::Text(t)))=>{
                     let v:Value=match serde_json::from_str(&t){Ok(v)=>v,Err(e)=>break Err(TransportError::Io(e.to_string()))};
-                    let pending={rt.state.lock().unwrap().pending.remove(str_field(&v,"id"))};if let Some(p)=pending{idle_tx.reply(v,p);continue;}
+                    let pending={rt.state.lock().unwrap().links.get_mut(link_id).connection.take_pending(generation,str_field(&v,"id"))};if let Some(p)=pending{idle_tx.reply(v,p);continue;}
                     if v["rpc_reply"]==true{continue;}
-                    if str_field(&v,"id")=="directory"{let listed=v["sessions"].as_array().cloned().unwrap_or_default();note_relay_conflicts(&rt,&listed,str_field(&welcome,"machine_id"));rt.state.lock().unwrap().remote=listed.into_iter().filter(|s|str_field(s,"machine_id")!=rt.machine).collect();continue;}
+                    if str_field(&v,"id")=="directory"{let listed=v["sessions"].as_array().cloned().unwrap_or_default();note_relay_conflicts(&rt,link_id,&listed,str_field(&welcome,"machine_id"));rt.state.lock().unwrap().links.get_mut(link_id).connection.directory=listed.into_iter().filter(|s|str_field(s,"machine_id")!=rt.machine).collect();continue;}
                     match str_field(&v,"type"){
                         "idle_subscribe"|"idle_cancel"|"idle_notice"=>{if v["rpc_reply"]!=true&&idle_tx.control(v).is_err(){break Err("idle relay control queue capacity reached".into());}}
                         "receipt"=>{
                             let mid=str_field(&v,"message_id");let reporter=str_field(&v,"from");let status=str_field(&v,"status");
                             let origin={let mut state=rt.state.lock().unwrap();
-                                let rekey=state.legacy_active.as_ref().filter(|a|a.origin==str_field(&v,"session_id")&&a.target==reporter&&a.current_id==a.private_id&&!state.messages.contains_key(mid)&&super::deliveries::rank(status)>0).map(|a|a.current_id.clone());
-                                if let Some(private)=rekey{if state.rekey_delivery(&private,mid).is_ok(){if let Some(active)=state.legacy_active.as_mut(){active.current_id=mid.into();}}}
+                                let rekey=state.links.get(link_id).legacy_active.as_ref().filter(|a|a.origin==str_field(&v,"session_id")&&a.target==reporter&&a.current_id==a.private_id&&!state.messages.contains_key(mid)&&super::deliveries::rank(status)>0).map(|a|a.current_id.clone());
+                                if let Some(private)=rekey{if state.rekey_delivery(&private,mid).is_ok(){if let Some(active)=state.links.get_mut(link_id).legacy_active.as_mut(){active.current_id=mid.into();}}}
                                 state.messages.get(mid).filter(|d|d.target==reporter&&d.origin==str_field(&v,"session_id")).map(|d|d.origin.clone())};
                             if let Some(origin)=origin {
                                 if origin.starts_with("claude/"){rt.receipt_with_reason(mid,reporter,status,str_field(&v,"drop_reason")).await;}else{
@@ -1299,7 +1324,7 @@ async fn session(
                                     let rt=rt.clone();
                                     let mid=str_field(&v,"message_id").to_string();
                                     let nack_mid=mid.clone();
-                                    if !spawn_remote_op(op_tasks,async move{send_receipt(&rt,&nack_mid,&target,"dropped").await;}){
+                                    if !spawn_remote_op(op_tasks,async move{send_receipt(&rt,link_id,&nack_mid,&target,"dropped").await;}){
                                         eprintln!("intercom relay: operation pool full; delivery nack for {mid} abandoned");
                                     }
                                 }
@@ -1307,7 +1332,6 @@ async fn session(
                         }
                         "status"|"workspace_list"|"workspace_create"|"workspace_close"|"session_create"|"session_close"|"agent_prompt"|"agent_keys"|"agent_read"|"agent_wait"=>{
                             let request_id=v["id"].clone();
-                            let generation=rt.state.lock().unwrap().relay_generation;
                             let spawned = spawn_remote_op(op_tasks,{
                                 let rt=rt.clone();
                                 async move{
@@ -1317,13 +1341,13 @@ async fn session(
                                     match result{Ok(v)=>v,Err(e)=>json!({"type":"error","code":"unavailable","message":e})}
                                 };
                                 response["id"]=v["id"].clone();if response.get("type").is_none(){response["type"]=v["type"].clone();}
-                                let tx={let state=rt.state.lock().unwrap();(state.relay_generation==generation).then(||state.relay_tx.clone()).flatten()};if let Some(tx)=tx{let _=tx.send(response.into()).await;}
+                                let tx={let state=rt.state.lock().unwrap();let connection=&state.links.get(link_id).connection;(connection.generation==generation).then(||connection.writer.clone()).flatten()};if let Some(tx)=tx{let _=tx.send(response.into()).await;}
                                 }
                             });
                             if !spawned {
                                 let mut response=json!({"type":"error","code":"unavailable","message":"relay operation capacity reached; retry later"});
                                 response["id"]=request_id;
-                                if let Some(tx)=rt.state.lock().unwrap().relay_tx.clone(){
+                                if let Some(tx)=rt.state.lock().unwrap().links.get(link_id).connection.writer.clone(){
                                     let _=tx.try_send(response.into());
                                 }
                             }
@@ -1337,27 +1361,36 @@ async fn session(
             }
         }
     };
-    {
-        let mut s = rt.state.lock().unwrap();
-        s.relay_tx = None;
-        rx.close();
-        let mut unsent = std::collections::VecDeque::new();
-        if let Some(frame) = failed_control {
-            unsent.push_back(frame);
-        }
-        while let Ok(frame) = rx.try_recv() {
-            if is_control(&frame.value) {
-                unsent.push_back(frame.value);
-            }
-        }
-        park_controls(&mut s, unsent);
-        s.relay_message_ids = false;
-        s.pending.clear();
-        s.remote.clear();
-        s.relay_sent.clear();
-        s.relay_conflicts.clear();
-    }
+    finish_session(&rt, link_id, &mut rx, failed_control);
     result
+}
+
+fn finish_session(
+    rt: &Runtime,
+    link_id: LinkId,
+    rx: &mut mpsc::Receiver<super::Push>,
+    failed_control: Option<Value>,
+) {
+    let mut state = rt.state.lock().unwrap();
+    let link = state.links.get_mut(link_id);
+    link.connection.writer = None;
+    rx.close();
+    let mut unsent = std::collections::VecDeque::new();
+    if let Some(frame) = failed_control {
+        unsent.push_back(frame);
+    }
+    while let Ok(frame) = rx.try_recv() {
+        if is_control(&frame.value) {
+            unsent.push_back(frame.value);
+        }
+    }
+    park_controls(link, unsent);
+    let connection = &mut link.connection;
+    connection.message_ids = false;
+    connection.pending.clear();
+    connection.directory.clear();
+    connection.sent.clear();
+    connection.conflicts.clear();
 }
 pub async fn enroll(c: &Config, new_identity: bool) -> Result<(), String> {
     if c.token.is_empty() {

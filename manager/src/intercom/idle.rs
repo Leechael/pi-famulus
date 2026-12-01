@@ -417,7 +417,10 @@ impl Runtime {
                     .state
                     .lock()
                     .unwrap()
-                    .relay_tx
+                    .links
+                    .legacy()
+                    .connection
+                    .writer
                     .clone()
                     .ok_or("not connected to relay")?;
                 writer
@@ -902,7 +905,6 @@ mod tests {
             closing,
             rpc_tasks: Mutex::new(Vec::new()),
             native: native::Native::new(),
-            legacy_gate: tokio::sync::Mutex::new(()),
             tool_status: tokio::sync::OnceCell::new(),
             mcp_url: Mutex::new(String::new()),
             state: Mutex::new(State {
@@ -923,18 +925,8 @@ mod tests {
                 next_conn: 0,
                 events: VecDeque::new(),
                 seq: 0,
-                remote: Vec::new(),
-                relay_tx: None,
-            relay_error: String::new(),
-            relay_link: Default::default(),
-            relay_sent: VecDeque::new(),
-            relay_conflicts: Vec::new(),
-                control_outbox: VecDeque::new(),
+                links: Default::default(),
                 port_conns: HashSet::new(),
-                relay_message_ids: false,
-                relay_generation: 0,
-                legacy_active: None,
-                pending: HashMap::new(),
                 aliases: HashMap::new(),
                 mcp_status: String::new(),
                 native_status: String::new(),

@@ -268,7 +268,10 @@ pub(super) fn validate_alias(native: &Native, endpoint: &Value) -> Result<(), St
                 rt.state
                     .lock()
                     .unwrap()
-                    .remote
+                    .links
+                    .legacy()
+                    .connection
+                    .directory
                     .iter()
                     .find(|row| {
                         row["id"] == target["id"] && row["machine_id"] == target["machine_id"]

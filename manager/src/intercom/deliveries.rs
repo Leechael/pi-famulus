@@ -322,7 +322,7 @@ impl super::Runtime {
     /// Forwards a receipt frame to the relay, logging instead of silently
     /// dropping when the relay disappeared and never waiting past shutdown.
     async fn forward_relay_receipt(&self, receipt: serde_json::Value) {
-        let writer = self.state.lock().unwrap().relay_tx.clone();
+        let writer = self.state.lock().unwrap().links.legacy().connection.writer.clone();
         let Some(writer) = writer else {
             return;
         };
@@ -687,7 +687,6 @@ mod tests {
             closing: watch::channel(false).0,
             rpc_tasks: Mutex::new(Vec::new()),
             native: Native::new(),
-            legacy_gate: tokio::sync::Mutex::new(()),
             tool_status: tokio::sync::OnceCell::new(),
             mcp_url: Mutex::new(String::new()),
             state: Mutex::new(State {
@@ -708,18 +707,8 @@ mod tests {
                 next_conn: 0,
                 events: VecDeque::new(),
                 seq: 0,
-                remote: Vec::new(),
-                relay_tx: None,
-            relay_error: String::new(),
-            relay_link: Default::default(),
-            relay_sent: VecDeque::new(),
-            relay_conflicts: Vec::new(),
-                control_outbox: VecDeque::new(),
+                links: Default::default(),
                 port_conns: HashSet::new(),
-                relay_message_ids: false,
-                relay_generation: 0,
-                legacy_active: None,
-                pending: HashMap::new(),
                 aliases: HashMap::new(),
                 mcp_status: String::new(),
                 native_status: String::new(),
@@ -1696,7 +1685,7 @@ mod tests {
         let rt = runtime();
         let (tx, _rx) = mpsc::channel(1);
         tx.send(json!({"type":"fill"}).into()).await.unwrap();
-        rt.state.lock().unwrap().relay_tx = Some(tx);
+        rt.state.lock().unwrap().links.get_mut(super::super::link::LinkId::LegacyRelay).connection.writer = Some(tx);
         rt.stop.send_replace(true);
         tokio::time::timeout(
             Duration::from_millis(100),

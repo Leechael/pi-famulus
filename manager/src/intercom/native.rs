@@ -309,7 +309,10 @@ impl Native {
                     })
                     .or_else(|| {
                         state
-                            .remote
+                            .links
+                            .legacy()
+                            .connection
+                            .directory
                             .iter()
                             .find(|row| str_field(row, "id") == origin)
                             .map(|row| str_field(row, "name").to_string())

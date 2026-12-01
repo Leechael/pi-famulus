@@ -10,6 +10,7 @@ mod deliveries;
 mod herdr;
 mod http;
 mod idle;
+mod link;
 mod liveness;
 mod localrpc;
 pub mod native;
@@ -131,26 +132,11 @@ pub struct State {
     pub next_conn: u64,
     pub events: VecDeque<Value>,
     pub seq: u64,
-    pub remote: Vec<Value>,
-    pub relay_tx: Option<mpsc::Sender<Push>>,
-    pub relay_error: String,
-    /// Reconnect schedule and wake-up for the relay supervisor.
-    pub relay_link: relay::Link,
-    /// Local session ids (with names) of each snapshot whose directory
-    /// reply is still outstanding, oldest first; the relay answers in order.
-    pub relay_sent: VecDeque<Vec<Value>>,
-    /// Sent sessions the relay directory does not list under this device;
-    /// peers cannot reach or authenticate them. Cleared with the link.
-    pub relay_conflicts: Vec<Value>,
-    pub control_outbox: VecDeque<Value>,
+    links: link::Links,
     /// Bridge-runtime connection ids owned by famulus manager-connection
     /// ports (protocol 7 `intercom`): a legacy client socket refuses to
     /// claim their sessions, and closing the port drops the mark.
     pub port_conns: HashSet<u64>,
-    pub relay_message_ids: bool,
-    pub relay_generation: u64,
-    pub legacy_active: Option<relay::LegacyActive>,
-    pub pending: HashMap<String, oneshot::Sender<Value>>,
     pub aliases: HashMap<String, String>,
     pub mcp_status: String,
     pub native_status: String,
@@ -182,7 +168,6 @@ pub struct Runtime {
     pub closing: watch::Sender<bool>,
     pub rpc_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub native: native::Native,
-    pub legacy_gate: tokio::sync::Mutex<()>,
     pub tool_status: tokio::sync::OnceCell<Value>,
     pub mcp_url: Mutex<String>,
 }
@@ -333,22 +318,24 @@ impl Runtime {
     /// Relay link state: `connected`, `disconnected` or `local_only`.
     pub fn relay_status(&self) -> (&'static str, String) {
         let state = self.state.lock().unwrap();
+        let link = state.links.legacy();
         if self.cfg.local_only {
             ("local_only", String::new())
-        } else if state.relay_tx.is_some() {
+        } else if link.connection.writer.is_some() {
             ("connected", String::new())
         } else {
-            ("disconnected", state.relay_error.clone())
+            ("disconnected", link.error.clone())
         }
     }
     /// Epoch ms of the next scheduled reconnect attempt; only while the
     /// relay is disconnected and one is scheduled.
     pub fn relay_retry_at(&self) -> Option<u64> {
         let state = self.state.lock().unwrap();
-        if self.cfg.local_only || state.relay_tx.is_some() {
+        let link = state.links.legacy();
+        if self.cfg.local_only || link.connection.writer.is_some() {
             None
         } else {
-            state.relay_link.retry_at_ms
+            link.retry_at_ms
         }
     }
     /// The loaded identity's device id when it holds a credential for the
@@ -368,12 +355,12 @@ impl Runtime {
     /// Skip the current reconnect backoff: the relay supervisor attempts at
     /// once (restarting the relay task first if it died).
     pub fn relay_reconnect_now(&self) {
-        let wake = self.state.lock().unwrap().relay_link.wake.clone();
+        let wake = self.state.lock().unwrap().links.legacy().wake.clone();
         wake.notify_one();
     }
     /// Local sessions the connected relay assigns to another device.
     pub fn relay_conflicts(&self) -> Vec<Value> {
-        self.state.lock().unwrap().relay_conflicts.clone()
+        self.state.lock().unwrap().links.legacy().connection.conflicts.clone()
     }
     /// Stop admitting work and settle idle watches as `unavailable` while
     /// the native bridges and the watching processes are still alive; only
@@ -451,7 +438,6 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
         closing,
         rpc_tasks: Mutex::new(Vec::new()),
         native: native::Native::new(),
-        legacy_gate: tokio::sync::Mutex::new(()),
         tool_status: tokio::sync::OnceCell::new(),
         mcp_url: Mutex::new(String::new()),
         state: Mutex::new(State {
@@ -474,18 +460,8 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
             next_conn: 0,
             events: VecDeque::new(),
             seq: 0,
-            remote: Vec::new(),
-            relay_tx: None,
-            relay_error: String::new(),
-            relay_link: Default::default(),
-            relay_sent: VecDeque::new(),
-            relay_conflicts: Vec::new(),
-            control_outbox: VecDeque::new(),
+            links: Default::default(),
             port_conns: HashSet::new(),
-            relay_message_ids: false,
-            relay_generation: 0,
-            legacy_active: None,
-            pending: HashMap::new(),
             aliases: HashMap::new(),
             mcp_status,
             native_status: "starting".into(),
@@ -556,7 +532,7 @@ impl Runtime {
             let s = self.state.lock().unwrap();
             (
                 s.sessions.values().map(|s| s.value.clone()).collect(),
-                s.remote.clone(),
+                s.links.directory_rows(),
             )
         };
         rows.extend(self.native.list().await);
@@ -1019,7 +995,7 @@ impl Runtime {
     }
     async fn forward_receipt(&self, mid: &str, delivery: Delivery, reason: &str) -> bool {
         let result = if delivery.reply_relay {
-            let tx = self.state.lock().unwrap().relay_tx.clone();
+            let tx = self.state.lock().unwrap().links.legacy().connection.writer.clone();
             match tx {Some(tx)=>tx.send(json!({"type":"receipt","message_id":mid,"session_id":delivery.target,"from":delivery.target,"status":delivery.status}).into()).await.map_err(|_|"relay disconnected".to_string()),None=>Err("relay disconnected".into())}
         } else if delivery.origin.starts_with("claude/") {
             self.native
