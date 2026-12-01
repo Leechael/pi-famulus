@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 mod deliveries;
 mod delivery;
+pub(crate) mod envelope;
 mod frame;
 mod herdr;
 mod http;

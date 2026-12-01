@@ -169,6 +169,8 @@ impl PrekeyRing {
         declaration.extend_from_slice(&signature);
         let announcement = encode_announcement(credential, &declaration)?;
 
+        self.entries
+            .retain(|entry| effective_now < entry.retain_until_ms);
         for entry in &mut self.entries {
             entry.current = false;
         }
@@ -276,6 +278,20 @@ impl PrekeyRing {
             {
                 return Err(PrekeyError::Malformed);
             }
+            let (_, declaration) = parse_announcement(&announcement)?;
+            if declaration.len() < SIGNATURE_LEN {
+                return Err(PrekeyError::Malformed);
+            }
+            let declaration =
+                parse_declaration_core(&declaration[..declaration.len() - SIGNATURE_LEN])?;
+            if declaration.suite != suite
+                || declaration.prekey_id != prekey_id
+                || declaration.public_key != public_key
+                || declaration.not_before_ms != not_before_ms
+                || declaration.not_after_ms != not_after_ms
+            {
+                return Err(PrekeyError::PrekeyMismatch);
+            }
             let private =
                 KemPrivateKey::from_bytes(&private_key).map_err(|_| PrekeyError::Malformed)?;
             let derived_public: [u8; ID_LEN] = Kem::sk_to_pk(&private)
@@ -299,6 +315,13 @@ impl PrekeyRing {
             });
         }
         if !input.is_empty() || current_count > 1 {
+            return Err(PrekeyError::Malformed);
+        }
+        let mut ids = std::collections::HashSet::new();
+        if entries
+            .iter()
+            .any(|entry| !ids.insert((entry.suite, entry.prekey_id)))
+        {
             return Err(PrekeyError::Malformed);
         }
         Ok(Self {
@@ -531,7 +554,7 @@ fn take_exact<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], PrekeyEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intercom::mesh::identity::RootAuthority;
+    use crate::intercom::mesh::identity::{join_local, RootAuthority};
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -544,7 +567,8 @@ mod tests {
     fn signed_prekey_announcement_is_bound_to_mesh_credential() {
         let now = 1_000_000;
         let dir = temp_dir("announcement");
-        let initialized = RootAuthority::init(&dir, "recipient", now, 7 * 86_400_000).unwrap();
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
         let mut ring = PrekeyRing::default();
 
         let announcement = ring
@@ -562,6 +586,245 @@ mod tests {
         assert_eq!(verified.suite, SUITE_ID);
         assert_eq!(verified.not_before_ms, now);
         assert_eq!(verified.not_after_ms, now + PREKEY_LIFETIME_MS);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prekey_unsigned_swapped_or_wrong_credential_is_refused() {
+        let now = 1_000_000;
+        let root_dir = temp_dir("prekey-tamper-root");
+        let other_dir = temp_dir("prekey-tamper-other");
+        let mut root =
+            RootAuthority::init(&root_dir, "root", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let invite = root
+            .authority
+            .create_invite(now, 7 * PREKEY_LIFETIME_MS, Vec::new())
+            .unwrap();
+        let other = join_local(&other_dir, invite.expose_secret(), "other", now).unwrap();
+        let mut ring = PrekeyRing::default();
+        let announcement = ring
+            .rotate(
+                &root.device,
+                root.credential.as_bytes(),
+                root.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+
+        let mut unsigned = announcement.clone();
+        *unsigned.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            verify_announcement(root.authority.root_spki(), &unsigned, now),
+            Err(PrekeyError::InvalidSignature)
+        );
+
+        let (credential, declaration) = parse_announcement(&announcement).unwrap();
+        let mut swapped_declaration = declaration.to_vec();
+        let public_key_offset = 1 + 2 + ID_LEN + ID_LEN + 2;
+        swapped_declaration[public_key_offset] ^= 1;
+        let swapped = encode_announcement(credential, &swapped_declaration).unwrap();
+        assert_eq!(
+            verify_announcement(root.authority.root_spki(), &swapped, now),
+            Err(PrekeyError::InvalidSignature)
+        );
+
+        let wrong_credential =
+            encode_announcement(other.credential.as_bytes(), declaration).unwrap();
+        assert_eq!(
+            verify_announcement(root.authority.root_spki(), &wrong_credential, now),
+            Err(PrekeyError::PrekeyMismatch)
+        );
+
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(other_dir).unwrap();
+    }
+
+    #[test]
+    fn prekey_expiry_and_not_before_use_exact_skew_boundaries() {
+        let now = 1_000_000;
+        let dir = temp_dir("prekey-time");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let issued_at = now + 2 * CLOCK_SKEW_MS;
+        let announcement = ring
+            .rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                issued_at,
+            )
+            .unwrap();
+
+        verify_announcement(
+            initialized.authority.root_spki(),
+            &announcement,
+            issued_at - CLOCK_SKEW_MS,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_announcement(
+                initialized.authority.root_spki(),
+                &announcement,
+                issued_at - CLOCK_SKEW_MS - 1,
+            ),
+            Err(PrekeyError::PrekeyNotYetValid)
+        );
+        verify_announcement(
+            initialized.authority.root_spki(),
+            &announcement,
+            issued_at + PREKEY_LIFETIME_MS + CLOCK_SKEW_MS - 1,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_announcement(
+                initialized.authority.root_spki(),
+                &announcement,
+                issued_at + PREKEY_LIFETIME_MS + CLOCK_SKEW_MS,
+            ),
+            Err(PrekeyError::PrekeyExpired)
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_credential_can_publish_a_bound_prekey() {
+        let now = 1_000_000;
+        let root_dir = temp_dir("first-root");
+        let member_dir = temp_dir("first-member");
+        let mut root =
+            RootAuthority::init(&root_dir, "root", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let invite = root
+            .authority
+            .create_invite(now, 2 * PREKEY_LIFETIME_MS, Vec::new())
+            .unwrap();
+        let member = join_local(&member_dir, invite.expose_secret(), "member", now).unwrap();
+        let mut ring = PrekeyRing::default();
+        let announcement = ring
+            .rotate(
+                &member.device,
+                member.credential.as_bytes(),
+                root.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let verified = verify_announcement(root.authority.root_spki(), &announcement, now).unwrap();
+        assert_eq!(verified.device_id, device_id(member.device.spki()));
+        assert_eq!(verified.not_after_ms, now + PREKEY_LIFETIME_MS);
+
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(member_dir).unwrap();
+    }
+
+    #[test]
+    fn retained_key_expires_once_and_clock_rollback_does_not_revive_it() {
+        let now = 1_000_000;
+        let dir = temp_dir("retention");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let first_announcement = ring
+            .rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let first =
+            verify_announcement(initialized.authority.root_spki(), &first_announcement, now)
+                .unwrap();
+        ring.rotate(
+            &initialized.device,
+            initialized.credential.as_bytes(),
+            initialized.authority.root_spki(),
+            now + PREKEY_LIFETIME_MS,
+        )
+        .unwrap();
+        let retain_until = first.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+
+        ring.key_for_open(SUITE_ID, &first.prekey_id, retain_until - 1)
+            .unwrap();
+        assert!(matches!(
+            ring.key_for_open(SUITE_ID, &first.prekey_id, retain_until),
+            Err(PrekeyError::RetentionExpired)
+        ));
+        assert!(matches!(
+            ring.key_for_open(SUITE_ID, &first.prekey_id, now),
+            Err(PrekeyError::PrekeyUnavailable)
+        ));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clock_rollback_does_not_backdate_a_new_declaration() {
+        let now = 1_000_000;
+        let dir = temp_dir("rollback-rotation");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        ring.rotate(
+            &initialized.device,
+            initialized.credential.as_bytes(),
+            initialized.authority.root_spki(),
+            now + PREKEY_LIFETIME_MS,
+        )
+        .unwrap();
+        let announcement = ring
+            .rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let verified = verify_announcement(
+            initialized.authority.root_spki(),
+            &announcement,
+            now + PREKEY_LIFETIME_MS,
+        )
+        .unwrap();
+        assert_eq!(verified.not_before_ms, now + PREKEY_LIFETIME_MS);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn secret_ring_round_trip_preserves_current_and_retained_keys() {
+        let now = 1_000_000;
+        let dir = temp_dir("secret-state");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let first_announcement = ring
+            .rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let first =
+            verify_announcement(initialized.authority.root_spki(), &first_announcement, now)
+                .unwrap();
+        let current = ring
+            .rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now + PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+
+        let encoded = ring.encode_secret_state().unwrap();
+        let mut restored = PrekeyRing::decode_secret_state(&encoded).unwrap();
+        assert_eq!(restored.current_announcement(), Some(current.as_slice()));
+        restored
+            .key_for_open(SUITE_ID, &first.prekey_id, now + PREKEY_LIFETIME_MS)
+            .unwrap();
 
         std::fs::remove_dir_all(dir).unwrap();
     }
