@@ -239,7 +239,7 @@ pub(crate) fn seal(
     recipient.validate_at(now_ms).map_err(map_prekey_error)?;
     sender.validate_at(now_ms)?;
     routing.validate_for_seal(sender.credential_not_after_ms)?;
-    if routing.created_at_ms > now_ms.saturating_add(CLOCK_SKEW_MS) {
+    if routing.created_at_ms > now_ms {
         return Err(EnvelopeError::CreatedInFuture);
     }
     if now_ms > routing.expires_at_ms.saturating_add(CLOCK_SKEW_MS) {
@@ -1109,6 +1109,27 @@ mod tests {
     }
 
     #[test]
+    fn seal_rejects_sender_chosen_future_creation_times() {
+        let fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+
+        fixture.seal_at(fixture.routing_at(fixture.now), fixture.now);
+        for delta in [1, CLOCK_SKEW_MS] {
+            assert!(matches!(
+                seal(
+                    &fixture.sender.device,
+                    &fixture.sender_device,
+                    fixture.prekey.device_id(),
+                    &fixture.prekey,
+                    fixture.now,
+                    fixture.routing_at(fixture.now + delta),
+                    b"secret payload",
+                ),
+                Err(EnvelopeError::CreatedInFuture)
+            ));
+        }
+    }
+
+    #[test]
     fn envelope_signed_times_cap_replay_and_reject_future_creation() {
         let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
         let routing = fixture.routing_at(fixture.now);
@@ -1151,10 +1172,10 @@ mod tests {
     }
 
     #[test]
-    fn future_creation_at_the_positive_skew_edge_is_accepted() {
+    fn open_accepts_a_legitimate_sender_clock_at_the_positive_skew_edge() {
         let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
         let created_at = fixture.now + CLOCK_SKEW_MS;
-        let envelope = fixture.seal_at(fixture.routing_at(created_at), fixture.now);
+        let envelope = fixture.seal_at(fixture.routing_at(created_at), created_at);
 
         open(
             envelope.as_bytes(),
@@ -1200,6 +1221,27 @@ mod tests {
             ),
             Err(EnvelopeError::Expired)
         );
+    }
+
+    #[test]
+    fn worst_case_accepted_open_is_strictly_inside_prekey_retention() {
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let last_seal_time = fixture.prekey.not_after_ms() + CLOCK_SKEW_MS - 1;
+        let routing = fixture.routing_at(last_seal_time);
+        let envelope = fixture.seal_at(routing.clone(), last_seal_time);
+        let last_open_time = routing.expires_at_ms + CLOCK_SKEW_MS;
+        let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
+
+        assert_eq!(last_open_time + 1, retain_until);
+        assert!(last_open_time < retain_until);
+        open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id(),
+            &fixture.sender_device,
+            &mut fixture.ring,
+            last_open_time,
+        )
+        .unwrap();
     }
 
     #[test]
