@@ -731,6 +731,29 @@ fn mesh_forged_bundle_is_ignored_and_the_link_stays_up() {
 }
 
 #[test]
+fn established_peers_do_not_consume_pending_source_slots() {
+    let mut root = Fixture::new();
+    let peers = [Fixture::new(), Fixture::new(), Fixture::new()];
+    provision_root(&root, "rooty");
+    for (n, peer) in peers.iter().enumerate() {
+        join_from(&root, peer, &format!("peer-{n}"));
+    }
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut links = Vec::new();
+    for peer in &peers {
+        let mut link = dial_on(&rt, local_identity(peer), &addr, 0).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), link.read_text()).await.unwrap().unwrap();
+        });
+        links.push(link);
+    }
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 3);
+}
+
+#[test]
 fn mesh_revoked_invite_never_opens_a_routable_root_session() {
     let mut root = Fixture::new();
     let member = Fixture::new();
