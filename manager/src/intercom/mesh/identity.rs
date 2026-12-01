@@ -849,7 +849,7 @@ impl RootAuthority {
         .map_err(|_| IdentityError::Malformed)?;
         for member in &registry.members {
             let spki = hex_decode(&member.spki).ok_or(IdentityError::Malformed)?;
-            if fingerprint(&spki) == wanted {
+            if fingerprint(&spki).eq_ignore_ascii_case(wanted) {
                 return Ok(spki);
             }
         }
@@ -867,12 +867,12 @@ impl RootAuthority {
         }
         let _lock = RegistryLock::acquire(&self.dir)?;
         self.reload_registry()?;
-        if !self.registry.revoked.iter().any(|entry| entry == wanted) {
-            self.registry.revoked.push(wanted.to_ascii_lowercase());
+        let wanted = wanted.to_ascii_lowercase();
+        if !self.registry.fingerprint_revoked(&wanted) {
+            self.registry.revoked.push(wanted.clone());
             self.persist_registry()?;
         }
-        let _ = remove_issued(&self.dir, wanted);
-        Ok(())
+        remove_issued_under_lock(&self.dir, &wanted, &_lock)
     }
 
     pub fn revoke_invite(&mut self, invite_id: &str) -> Result<(), IdentityError> {
@@ -1262,6 +1262,16 @@ pub fn load_issued(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 }
 
 pub fn store_issued(dir: &Path, fingerprint: &str, presented: &[u8]) -> Result<(), IdentityError> {
+    // Do not acquire a lock on behalf of an already removed root.
+    if !root_key_present(dir) {
+        return Err(IdentityError::NotInitialized);
+    }
+    let _lock = RegistryLock::acquire(dir)?;
+    // Check again under the lock in case leave or revocation won the race.
+    let root = RootAuthority::load(dir)?;
+    if root.registry.fingerprint_revoked(fingerprint) {
+        return Err(IdentityError::Revoked);
+    }
     let mut file = match std::fs::read(dir.join(ISSUED_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => IssuedFile {
@@ -1271,20 +1281,28 @@ pub fn store_issued(dir: &Path, fingerprint: &str, presented: &[u8]) -> Result<(
     };
     file.version = 1;
     file.credentials
-        .insert(fingerprint.to_string(), hex_encode(presented));
+        .insert(fingerprint.to_ascii_lowercase(), hex_encode(presented));
     private_write(
         &dir.join(ISSUED_FILE),
         &serde_json::to_vec(&file).map_err(|_| IdentityError::Malformed)?,
     )
 }
 
-pub fn remove_issued(dir: &Path, fingerprint: &str) -> Result<(), IdentityError> {
+fn remove_issued_under_lock(
+    dir: &Path,
+    fingerprint: &str,
+    _lock: &RegistryLock,
+) -> Result<(), IdentityError> {
     let path = dir.join(ISSUED_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Ok(());
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(IdentityError::Io),
     };
     let mut file: IssuedFile = serde_json::from_slice(&bytes).unwrap_or_default();
-    file.credentials.remove(fingerprint);
+    file.version = 1;
+    file.credentials
+        .retain(|key, _| !key.eq_ignore_ascii_case(fingerprint));
     private_write(
         &path,
         &serde_json::to_vec(&file).map_err(|_| IdentityError::Malformed)?,
@@ -2847,6 +2865,103 @@ mod tests {
         std::fs::remove_dir_all(first_dir).unwrap();
         std::fs::remove_dir_all(second_dir).unwrap();
         std::fs::remove_dir_all(expiring_dir).unwrap();
+    }
+
+    #[test]
+    fn uppercase_fingerprints_revoke_once_and_remove_the_cached_credential() {
+        let dir = temp_dir("uppercase-revoke");
+        let now_ms = 1_000_000;
+        let mut mesh = RootAuthority::init(&dir, "root", now_ms, 86_400_000).unwrap();
+        let spki = mesh.device.spki();
+        let fp = fingerprint(spki);
+        store_issued(&dir, &fp, mesh.credential.as_bytes()).unwrap();
+        mesh.authority
+            .revoke_fingerprint(&fp.to_ascii_uppercase())
+            .unwrap();
+        assert!(
+            !load_issued(&dir).contains_key(&fp),
+            "revoked credential was retained"
+        );
+        assert_eq!(
+            store_issued(&dir, &fp, mesh.credential.as_bytes()),
+            Err(IdentityError::Revoked)
+        );
+        assert_eq!(
+            mesh.authority
+                .find_spki_for_fingerprint(&fp.to_ascii_uppercase())
+                .unwrap(),
+            spki
+        );
+        mesh.authority
+            .revoke_fingerprint(&fp.to_ascii_uppercase())
+            .unwrap();
+        assert_eq!(RootAuthority::load(&dir).unwrap().registry.revoked, [fp]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removing_from_a_corrupt_issued_cache_leaves_a_valid_version() {
+        let dir = temp_dir("corrupt-issued");
+        let mut mesh = RootAuthority::init(&dir, "root", 1_000_000, 86_400_000).unwrap();
+        let path = dir.join(ISSUED_FILE);
+        std::fs::write(&path, b"corrupt").unwrap();
+        mesh.authority
+            .revoke_fingerprint(&fingerprint(mesh.device.spki()))
+            .unwrap();
+        let parsed: IssuedFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert!(parsed.credentials.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn issued_cache_mutations_wait_for_the_registry_lock() {
+        let home = temp_dir("issued-lock");
+        std::fs::create_dir_all(&home).unwrap();
+        let dir = home.join("mesh");
+        let mesh = RootAuthority::init(&dir, "root", 1_000_000, 86_400_000).unwrap();
+        let fp = fingerprint(mesh.device.spki());
+        for remove in [false, true] {
+            let holder = RegistryLock::acquire(&dir).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (dir, fp, credential) =
+                (dir.clone(), fp.clone(), mesh.credential.as_bytes().to_vec());
+            let mut root = RootAuthority::load(&dir).unwrap();
+            let worker = std::thread::spawn(move || {
+                let result = if remove {
+                    root.revoke_fingerprint(&fp)
+                } else {
+                    store_issued(&dir, &fp, &credential)
+                };
+                tx.send(result).unwrap();
+            });
+            let early = rx.recv_timeout(std::time::Duration::from_millis(400));
+            drop(holder);
+            assert!(
+                matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                "cache mutation bypassed the registry lock: {early:?}"
+            );
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            worker.join().unwrap();
+        }
+        assert!(load_issued(&dir).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn issued_cache_cannot_recreate_a_forgotten_mesh() {
+        let dir = temp_dir("forget-issued");
+        let mesh = RootAuthority::init(&dir, "root", 1_000_000, 86_400_000).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(store_issued(
+            &dir,
+            &fingerprint(mesh.device.spki()),
+            mesh.credential.as_bytes()
+        )
+        .is_err());
+        assert!(!dir.exists());
     }
 
     #[test]
