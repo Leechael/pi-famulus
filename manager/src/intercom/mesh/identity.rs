@@ -1623,6 +1623,25 @@ pub(crate) fn verify_device_signature(
         .map_err(|_| VerifyError::BadSignature)
 }
 
+pub(crate) struct VerifiedCredentialValidity {
+    member: VerifiedMember,
+    not_before: u64,
+}
+
+impl VerifiedCredentialValidity {
+    pub(crate) fn spki(&self) -> &[u8] {
+        &self.member.spki
+    }
+
+    pub(crate) fn not_before(&self) -> u64 {
+        self.not_before
+    }
+
+    pub(crate) fn not_after(&self) -> u64 {
+        self.member.not_after
+    }
+}
+
 /// Verify any supported mesh presentation without a TLS channel binding.
 /// The embedded SPKI is used only to call the normal verifier, which then
 /// checks the complete root/delegation signature and validity chain.
@@ -1643,6 +1662,26 @@ pub(crate) fn verify_anywhere(
         _ => return Err(VerifyError::Malformed),
     };
     verify(trusted_root_spki, Some(presented), &device_spki, now_ms)
+}
+
+pub(crate) fn verify_anywhere_with_validity(
+    trusted_root_spki: &[u8],
+    presented: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedCredentialValidity, VerifyError> {
+    let not_before = match presented.first().copied() {
+        Some(MEMBER_BUNDLE_KIND) => {
+            let (_, statement) = parse_member_bundle(presented)?;
+            parse_member(&statement.payload)?.not_before
+        }
+        Some(FIRST_BUNDLE_KIND) => {
+            let (_, _, statement) = parse_first_bundle(presented)?;
+            parse_first(&statement.payload)?.not_before
+        }
+        _ => return Err(VerifyError::Malformed),
+    };
+    let member = verify_anywhere(trusted_root_spki, presented, now_ms)?;
+    Ok(VerifiedCredentialValidity { member, not_before })
 }
 
 /// Verify a member presentation without a TLS SPKI (bundle forwarding).
@@ -2611,6 +2650,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verified.spki, initialized.device.spki());
+        let validity = verify_anywhere_with_validity(
+            initialized.authority.root_spki(),
+            initialized.credential.as_bytes(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(validity.not_before(), now);
+        assert_eq!(validity.not_after(), now + 7_000);
 
         let message = b"pi-famulus identity signing seam";
         let signature = initialized.device.sign(message).unwrap();
