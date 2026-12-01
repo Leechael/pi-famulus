@@ -1,19 +1,24 @@
 use super::Push;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum LinkId {
     LegacyRelay,
+    #[cfg(test)]
+    Synthetic,
 }
 
-pub(super) struct Links(HashMap<LinkId, LinkState>);
+pub(super) struct Links(BTreeMap<LinkId, LinkState>);
 
 impl Default for Links {
     fn default() -> Self {
-        Self(HashMap::from([(LinkId::LegacyRelay, LinkState::default())]))
+        Self(BTreeMap::from([(
+            LinkId::LegacyRelay,
+            LinkState::default(),
+        )]))
     }
 }
 
@@ -30,13 +35,55 @@ impl Links {
         self.get(LinkId::LegacyRelay)
     }
 
-    pub(super) fn directory_rows(&self) -> Vec<Value> {
+    #[cfg(test)]
+    pub(super) fn insert_synthetic(&mut self) {
+        self.0.insert(LinkId::Synthetic, LinkState::default());
+    }
+
+    pub(super) fn clear_connection(&mut self, id: LinkId) {
+        self.get_mut(id).connection.clear();
+    }
+
+    pub(super) fn sole_link(&self) -> Option<LinkId> {
+        if self.0.len() == 1 {
+            self.0.keys().next().copied()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn link_for_machine(&self, machine: &str) -> Option<LinkId> {
+        let mut matches = self.0.iter().filter_map(|(id, link)| {
+            link.connection
+                .directory
+                .iter()
+                .any(|row| row["machine_id"] == machine)
+                .then_some(*id)
+        });
+        let link_id = matches.next()?;
+        matches.next().is_none().then_some(link_id)
+    }
+
+    pub(super) fn routed_directory_rows(&self) -> Vec<(LinkId, Value)> {
         // A directory row reachable through multiple links would need a route
         // policy. Production registers only the legacy link, so that case
         // cannot arise across links (within-link row ordering is unchanged).
         self.0
-            .values()
-            .flat_map(|link| link.connection.directory.iter().cloned())
+            .iter()
+            .flat_map(|(id, link)| {
+                link.connection
+                    .directory
+                    .iter()
+                    .cloned()
+                    .map(|row| (*id, row))
+            })
+            .collect()
+    }
+
+    pub(super) fn directory_rows(&self) -> Vec<Value> {
+        self.routed_directory_rows()
+            .into_iter()
+            .map(|(_, row)| row)
             .collect()
     }
 }
@@ -67,7 +114,7 @@ pub(super) struct ConnectionState {
     pub(super) writer: Option<mpsc::Sender<Push>>,
     pub(super) generation: u64,
     pub(super) message_ids: bool,
-    pub(super) pending: HashMap<String, oneshot::Sender<Value>>,
+    pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
@@ -76,14 +123,165 @@ pub(super) struct ConnectionState {
 }
 
 impl ConnectionState {
+    pub(super) fn clear(&mut self) {
+        self.writer = None;
+        self.message_ids = false;
+        self.pending.clear();
+        self.directory.clear();
+        self.sent.clear();
+        self.conflicts.clear();
+    }
+
     pub(super) fn take_pending(
         &mut self,
         generation: u64,
         id: &str,
     ) -> Option<oneshot::Sender<Value>> {
-        if self.generation != generation {
-            return None;
+        self.pending.remove(&(generation, id.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disconnect_removes_only_its_directory_and_order_is_stable() {
+        let mut links = Links::default();
+        links.insert_synthetic();
+        links.get_mut(LinkId::LegacyRelay).connection.directory =
+            vec![json!({"id":"pi/legacy","machine_id":"legacy-host"})];
+        links.get_mut(LinkId::Synthetic).connection.directory =
+            vec![json!({"id":"pi/synthetic","machine_id":"synthetic-host"})];
+
+        assert_eq!(
+            links
+                .directory_rows()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["pi/legacy", "pi/synthetic"]
+        );
+        links.clear_connection(LinkId::Synthetic);
+        let mut rows = vec![json!({"id":"pi/local","machine_id":"local-host"})];
+        super::super::merge_remote(&mut rows, links.directory_rows(), "local-host");
+        rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["pi/legacy", "pi/local"]
+        );
+    }
+
+    #[test]
+    fn machine_routes_require_a_unique_matching_link() {
+        let mut links = Links::default();
+        links.insert_synthetic();
+        links.get_mut(LinkId::LegacyRelay).connection.directory =
+            vec![json!({"id":"pi/legacy","machine_id":"shared-host"})];
+        links.get_mut(LinkId::Synthetic).connection.directory =
+            vec![json!({"id":"pi/synthetic","machine_id":"shared-host"})];
+        assert_eq!(links.link_for_machine("shared-host"), None);
+        assert_eq!(links.sole_link(), None);
+
+        links.get_mut(LinkId::Synthetic).connection.directory[0]["machine_id"] =
+            json!("synthetic-host");
+        assert_eq!(
+            links.link_for_machine("shared-host"),
+            Some(LinkId::LegacyRelay)
+        );
+        assert_eq!(
+            links.link_for_machine("synthetic-host"),
+            Some(LinkId::Synthetic)
+        );
+    }
+
+    #[test]
+    fn generation_change_does_not_strand_an_old_waiter_or_match_a_new_one() {
+        let mut connection = ConnectionState {
+            generation: 7,
+            ..ConnectionState::default()
+        };
+        let (old_tx, mut old_rx) = oneshot::channel();
+        let (new_tx, mut new_rx) = oneshot::channel();
+        connection
+            .pending
+            .insert((7, "same-wire-id".into()), old_tx);
+        connection
+            .pending
+            .insert((8, "same-wire-id".into()), new_tx);
+        connection.generation = 8;
+
+        connection
+            .take_pending(7, "same-wire-id")
+            .unwrap()
+            .send(json!({"generation":7}))
+            .unwrap();
+        assert_eq!(
+            old_rx
+                .try_recv()
+                .expect("generation-scoped old waiter did not receive its reply")["generation"],
+            7
+        );
+        assert!(new_rx.try_recv().is_err());
+        assert!(connection.take_pending(7, "same-wire-id").is_none());
+        assert!(connection.take_pending(8, "same-wire-id").is_some());
+    }
+
+    #[test]
+    fn disconnect_cancels_only_its_waiters_and_late_reply_stays_scoped() {
+        let mut links = Links::default();
+        links.insert_synthetic();
+        for id in [LinkId::LegacyRelay, LinkId::Synthetic] {
+            links.get_mut(id).connection.generation = 7;
         }
-        self.pending.remove(id)
+        let (legacy_tx, mut legacy_rx) = oneshot::channel();
+        let (synthetic_tx, mut synthetic_rx) = oneshot::channel();
+        links
+            .get_mut(LinkId::LegacyRelay)
+            .connection
+            .pending
+            .insert((7, "same-wire-id".into()), legacy_tx);
+        links
+            .get_mut(LinkId::Synthetic)
+            .connection
+            .pending
+            .insert((7, "same-wire-id".into()), synthetic_tx);
+
+        links.clear_connection(LinkId::LegacyRelay);
+        assert_eq!(
+            legacy_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
+            "disconnect left its waiter open"
+        );
+        assert!(links
+            .get_mut(LinkId::LegacyRelay)
+            .connection
+            .take_pending(7, "same-wire-id")
+            .is_none());
+        assert!(
+            links
+                .get_mut(LinkId::Synthetic)
+                .connection
+                .take_pending(8, "same-wire-id")
+                .is_none(),
+            "a late reply from another generation consumed the synthetic waiter"
+        );
+        let reply = links
+            .get_mut(LinkId::Synthetic)
+            .connection
+            .take_pending(7, "same-wire-id")
+            .unwrap();
+        reply
+            .send(json!({"id":"same-wire-id","link":"synthetic"}))
+            .unwrap();
+        assert_eq!(
+            synthetic_rx
+                .try_recv()
+                .expect("synthetic waiter did not receive its scoped reply")["link"],
+            "synthetic"
+        );
     }
 }

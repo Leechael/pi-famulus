@@ -516,7 +516,12 @@ impl Port {
             "status" => {
                 let machine = str_field(req, "machine");
                 if !machine.is_empty() && machine != self.rt.machine {
-                    super::relay::call(&self.rt, json!({"type":"status","machine_id":machine})).await
+                    super::relay::call_machine(
+                        &self.rt,
+                        machine,
+                        json!({"type":"status","machine_id":machine}),
+                    )
+                    .await
                 } else {
                     Ok(json!({"report":self.rt.status_report().await}))
                 }

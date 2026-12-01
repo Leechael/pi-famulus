@@ -745,7 +745,7 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
     let machine = str_field(req, "machine");
     let target = str_field(req, "to");
     let resolved = if !target.is_empty() && !["workspace_close"].contains(&op) {
-        rt.resolve(target).await.ok()
+        rt.resolve_with_link(target).await.ok()
     } else {
         None
     };
@@ -754,7 +754,7 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
     } else {
         resolved
             .as_ref()
-            .map(|r| str_field(r, "machine_id"))
+            .map(|(row, _)| str_field(row, "machine_id"))
             .unwrap_or("")
     };
     // An identity-checked request (the MCP stop) is judged against this
@@ -786,7 +786,15 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
         } else {
             req["workspace"].clone()
         };
-        return super::relay::call(rt, forwarded).await;
+        return if machine.is_empty() {
+            let link_id = resolved
+                .as_ref()
+                .and_then(|(_, link_id)| *link_id)
+                .ok_or("remote target has no link provenance")?;
+            super::relay::call_on_link(rt, link_id, forwarded).await
+        } else {
+            super::relay::call_machine(rt, remote, forwarded).await
+        };
     }
     require(rt).await?;
     // The origin of a relay operation. `origin_machine` is asserted by the
