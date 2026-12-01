@@ -13,6 +13,7 @@ mod idle;
 mod link;
 mod liveness;
 mod localrpc;
+pub mod mesh;
 pub mod native;
 pub mod port;
 mod relay;
