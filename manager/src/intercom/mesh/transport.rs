@@ -1835,6 +1835,16 @@ async fn dispatch_frame(
         "idle_subscribe" | "idle_cancel" | "idle_notice" => {
             handle_mesh_idle(rt, out, id, v).await
         }
+        "status"
+        | "workspace_list"
+        | "workspace_create"
+        | "workspace_close"
+        | "session_create"
+        | "session_close"
+        | "agent_prompt"
+        | "agent_keys"
+        | "agent_read"
+        | "agent_wait" => handle_mesh_remote_op(rt, out, id, v).await,
         "error" => true,
         _ => false,
     }
@@ -1868,6 +1878,71 @@ async fn handle_mesh_idle(
     }
     reply["rpc_reply"] = json!(true);
     enqueue_write(out, Message::Text(reply.to_string().into()))
+        .await
+        .is_ok()
+}
+
+fn redact_status_report(mut report: Value) -> Value {
+    if let Some(fields) = report.as_object_mut() {
+        fields.remove("mcp_token_file");
+        let leak: Vec<String> = fields
+            .keys()
+            .filter(|key| {
+                let key = key.to_ascii_lowercase();
+                key.contains("token")
+                    || key.contains("presentation")
+                    || key.contains("pk8")
+                    || key.contains("credential")
+                    || key.contains("secret")
+            })
+            .cloned()
+            .collect();
+        for key in leak {
+            fields.remove(&key);
+        }
+    }
+    report
+}
+
+async fn handle_mesh_remote_op(
+    rt: &Shared,
+    out: &mpsc::Sender<Message>,
+    id: LinkId,
+    mut v: Value,
+) -> bool {
+    let fp = mesh_peer_fingerprint(rt, id);
+    if fp.is_empty() {
+        return true;
+    }
+    v["origin_machine"] = json!(fp);
+    let rpc_id = v["id"].clone();
+    let kind = str_field(&v, "type").to_string();
+    let mut response = if rt.cfg.remote_messages == "refuse" {
+        json!({"type":"error","code":"refused","message":"cross-machine operation refused: remote_messages=refuse"})
+    } else if kind == "status" {
+        let report = redact_status_report(rt.status_report().await);
+        json!({"type":"status","report":report})
+    } else {
+        let mut req = v.clone();
+        req["op"] = json!(kind);
+        req["machine"] = json!(rt.machine);
+        req["to"] = if kind == "workspace_close" {
+            v["workspace_id"].clone()
+        } else {
+            v["session_id"].clone()
+        };
+        req["workspace"] = v["workspace_id"].clone();
+        match super::super::herdr::dispatch_relay(rt, &req).await {
+            Ok(value) => value,
+            Err(error) => json!({"type":"error","code":"unavailable","message":error}),
+        }
+    };
+    response["id"] = rpc_id;
+    response["rpc_reply"] = json!(true);
+    if response.get("type").is_none() {
+        response["type"] = json!(kind);
+    }
+    enqueue_write(out, Message::Text(response.to_string().into()))
         .await
         .is_ok()
 }

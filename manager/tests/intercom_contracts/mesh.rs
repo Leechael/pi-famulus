@@ -774,6 +774,31 @@ fn mesh_idle_subscribe_notifies_when_the_peer_session_is_idle() {
 }
 
 #[test]
+fn mesh_remote_status_redacts_token_and_key_material() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut watcher = leaf.plugin("watcher", "idle");
+    wait_member(&leaf);
+    let reply = watcher.ok(json!({"op":"status","machine":"rooty"}));
+    let report = &reply["report"];
+    assert!(report.is_object(), "{reply}");
+    assert!(
+        report.get("mcp_token_file").is_none_or(|v| v.as_str() == Some("")),
+        "mcp token path leaked: {report}"
+    );
+    if let Some(fields) = report.as_object() {
+        for (key, value) in fields {
+            let lower = key.to_ascii_lowercase();
+            assert!(
+                !(lower.contains("presentation") || lower.contains("pk8") || lower.contains("credential")),
+                "key material leaked as {key}: {value}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
