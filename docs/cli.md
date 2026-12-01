@@ -155,6 +155,8 @@ Messaging is disabled by default. Mesh identity is under `stateDir/mesh/`. Lefto
 
 `pi-famulus status --json` exposes `messaging.state` and `messaging.connected_peers`. When leftover hosted keys were set, the top-level `legacyRelayIgnored` array lists their names. `/famulus` shows connection failures; disabled messaging is not reported as a connection failure.
 
+`pi-famulus intercom send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. `webhook/<name>` rows remain receive-only targets for configured webhook endpoints.
+
 ## Quick reference
 
 ```bash
