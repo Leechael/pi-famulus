@@ -182,6 +182,7 @@ pub struct Admitted {
     pub kind: CredentialKind,
     pub credential_not_after: u64,
     pub direction: Direction,
+    pub renewal_only: bool,
 }
 
 impl std::fmt::Debug for Admitted {
@@ -192,6 +193,7 @@ impl std::fmt::Debug for Admitted {
             .field("kind", &self.kind)
             .field("credential_not_after", &self.credential_not_after)
             .field("direction", &self.direction)
+            .field("renewal_only", &self.renewal_only)
             .finish()
     }
 }
@@ -1216,13 +1218,25 @@ async fn verify_peer(
     direction: Direction,
     deadline: Instant,
 ) -> Result<Admitted, HandshakeError> {
-    let verified = identity::verify(
+    let (verified, renewal_only) = match identity::verify(
         &local.root_spki,
         Some(&presentation),
         &peer_tls_spki,
         now_ms,
-    )
-    .map_err(HandshakeError::NotAMember)?;
+    ) {
+        Ok(verified) => (verified, false),
+        Err(VerifyError::Expired) if local.root_authority.is_some() => {
+            match identity::verify_member_ignore_expiry(
+                &local.root_spki,
+                &presentation,
+                &peer_tls_spki,
+            ) {
+                Ok(verified) => (verified, true),
+                Err(_) => return Err(HandshakeError::NotAMember(VerifyError::Expired)),
+            }
+        }
+        Err(error) => return Err(HandshakeError::NotAMember(error)),
+    };
     if verified.spki == local.device.spki() {
         return Err(HandshakeError::SelfConnection);
     }
@@ -1236,6 +1250,16 @@ async fn verify_peer(
                 .map_err(|_| HandshakeError::Io)?
             {
                 return Err(HandshakeError::Revoked);
+            }
+            if renewal_only {
+                let known = root
+                    .list()
+                    .iter()
+                    .any(|member| member.spki == storage_verified.spki);
+                if !known {
+                    return Err(HandshakeError::NotAMember(VerifyError::Expired));
+                }
+                return Ok(());
             }
         }
         check_first_seen(&storage_local.identity_dir, &storage_verified, now_ms)
@@ -1251,6 +1275,7 @@ async fn verify_peer(
         kind: verified.kind,
         credential_not_after: verified.not_after,
         direction,
+        renewal_only,
     })
 }
 
@@ -2861,7 +2886,14 @@ mod tests {
             (
                 "expired",
                 short.member.clone(),
-                short.root.clone(),
+                Arc::new(LocalIdentity::new(
+                    short.root.device.clone(),
+                    short.root.root_spki.clone(),
+                    short.root.presentation.clone(),
+                    "root".into(),
+                    short.root.identity_dir.clone(),
+                    None,
+                )),
                 issued_at + 1_000 + SKEW_MS,
                 VerifyError::Expired,
             ),
@@ -2935,6 +2967,83 @@ mod tests {
             );
             assert_admission_close(close);
         }
+    }
+
+    #[tokio::test]
+    async fn expired_member_is_renewal_only_at_the_root_and_refused_elsewhere() {
+        const SKEW_MS: u64 = 5 * 60 * 1000;
+        let issued_at = 1_000_000;
+        let short = MemberPair::new_with_member_validity(issued_at, 1_000);
+        let expired_at = issued_at + 1_000 + SKEW_MS;
+
+        let (listener, dialer) =
+            handshake_results(short.root.clone(), short.member.clone(), expired_at).await;
+        let listener = listener.expect("root admits an expired member for renewal");
+        assert!(
+            listener.admitted.renewal_only,
+            "expired member at the root must be renewal-only"
+        );
+        assert_eq!(listener.admitted.kind, CredentialKind::Member);
+        let dialer = dialer.expect("expired member finishes the handshake at the root");
+        assert!(
+            !dialer.admitted.renewal_only,
+            "the root's own credential is still valid"
+        );
+
+        let non_root = Arc::new(LocalIdentity::new(
+            short.root.device.clone(),
+            short.root.root_spki.clone(),
+            short.root.presentation.clone(),
+            "root".into(),
+            short.root.identity_dir.clone(),
+            None,
+        ));
+        let (listener, _) =
+            handshake_results(non_root, short.member.clone(), expired_at).await;
+        assert_eq!(
+            listener.err(),
+            Some(HandshakeError::NotAMember(VerifyError::Expired)),
+            "non-root must still refuse an expired member"
+        );
+
+        let first_dir = TempDir::new("expired-first");
+        let root_dir = TempDir::new("expired-first-root");
+        let mut initialized =
+            RootAuthority::init(root_dir.path(), "root", issued_at, 86_400_000).unwrap();
+        let invite = initialized
+            .authority
+            .create_invite(issued_at, 60_000, Vec::new())
+            .unwrap();
+        let first = join_local(
+            first_dir.path(),
+            invite.expose_secret(),
+            "first",
+            issued_at,
+        )
+        .unwrap();
+        let root = Arc::new(LocalIdentity::new(
+            Arc::new(initialized.device),
+            initialized.authority.root_spki().to_vec(),
+            initialized.credential.as_bytes().to_vec(),
+            "root".into(),
+            root_dir.path().to_path_buf(),
+            Some(Arc::new(initialized.authority)),
+        ));
+        let first = Arc::new(LocalIdentity::new(
+            Arc::new(first.device),
+            root.root_spki.clone(),
+            first.credential.as_bytes().to_vec(),
+            "first".into(),
+            first_dir.path().to_path_buf(),
+            None,
+        ));
+        let (listener, _) =
+            handshake_results(root, first, issued_at + 60_000 + SKEW_MS).await;
+        assert_eq!(
+            listener.err(),
+            Some(HandshakeError::NotAMember(VerifyError::DelegationExpired)),
+            "expired First is refused even at the root"
+        );
     }
 
     #[tokio::test]
@@ -3125,6 +3234,7 @@ mod tests {
             kind: CredentialKind::First,
             credential_not_after: 123,
             direction: Direction::Inbound,
+            renewal_only: false,
         };
         let debug = format!("{admitted:?}");
         let display = format!("{admitted}");
