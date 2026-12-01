@@ -1706,6 +1706,21 @@ async fn session(
         broadcast_bundle(&rt);
     }
     let mut op_tasks = tokio::task::JoinSet::new();
+    let (idle_tx, mut idle_rx) = mpsc::channel(64);
+    let mut idle_worker = JoinSet::new();
+    idle_worker.spawn({
+        let rt = rt.clone();
+        let out_tx = out_tx.clone();
+        async move {
+            while let Some(frame) = idle_rx.recv().await {
+                if stale_generation(&rt, peer_id, generation)
+                    || !handle_mesh_idle(&rt, &out_tx, id, frame).await
+                {
+                    break;
+                }
+            }
+        }
+    });
     let mut last_snapshot = String::new();
     let mut last_publish_ms = 0;
     let mut snapshot_oversize_logged = false;
@@ -1781,6 +1796,10 @@ async fn session(
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
+            _ = idle_worker.join_next() => {
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            }
             _ = wake.notified() => {
                 snap_deadline = rt.clock.now_ms();
                 continue;
@@ -1855,10 +1874,23 @@ async fn session(
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         };
+                        if v["rpc_reply"] == true {
+                            handle_rpc_reply(&rt, id, generation, v);
+                            continue;
+                        }
                         let kind = str_field(&v, "type");
+                        if matches!(kind, "idle_subscribe" | "idle_cancel" | "idle_notice") {
+                            if idle_tx.try_send(v).is_err() {
+                                let _ = out_tx.try_send(Message::Close(None));
+                                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                                return;
+                            }
+                            continue;
+                        }
                         let slow = matches!(
                             kind,
                             "send"
+                                | "receipt"
                                 | "status"
                                 | "workspace_list"
                                 | "workspace_create"
@@ -1999,31 +2031,27 @@ async fn publish_snapshot(
     true
 }
 
+fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
+    let rpc_id = str_field(&reply, "id");
+    if rpc_id.is_empty() {
+        return;
+    }
+    let pending = rt.state.lock().unwrap().links.try_get_mut(id).and_then(|link| {
+        link.connection.take_pending(generation, rpc_id)
+    });
+    if let Some(tx) = pending {
+        let _ = tx.send(reply);
+    }
+}
+
 async fn dispatch_frame(
     rt: &Shared,
     out: &mpsc::Sender<Message>,
     id: LinkId,
-    generation: u64,
+    _generation: u64,
     deliveries: &engine::Lanes<Value>,
     v: Value,
 ) -> bool {
-    let rpc_id = str_field(&v, "id").to_string();
-    if !rpc_id.is_empty() {
-        let pending = {
-            let mut state = rt.state.lock().unwrap();
-            state
-                .links
-                .try_get_mut(id)
-                .and_then(|link| link.connection.take_pending(generation, &rpc_id))
-        };
-        if let Some(tx) = pending {
-            let _ = tx.send(v);
-            return true;
-        }
-    }
-    if v["rpc_reply"] == true {
-        return true;
-    }
     match str_field(&v, "type") {
         "snapshot" => {
             apply_snapshot(rt, id, v);
@@ -2050,9 +2078,6 @@ async fn dispatch_frame(
         "credential_bundle" => {
             handle_bundle(rt, &v).await;
             true
-        }
-        "idle_subscribe" | "idle_cancel" | "idle_notice" => {
-            handle_mesh_idle(rt, out, id, v).await
         }
         "status"
         | "workspace_list"
