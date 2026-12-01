@@ -1279,10 +1279,14 @@ pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
     let reply_to = str_field(&v, "reply_to");
-    let origin = match reply_to {
-        "" if super::valid_intercom_id(str_field(&v, "from")) => str_field(&v, "from"),
-        "" => "",
-        reply_to => reply_to,
+    let origin = if matches!(link_id, LinkId::Mesh(_)) {
+        reply_to
+    } else {
+        match reply_to {
+            "" if super::valid_intercom_id(str_field(&v, "from")) => str_field(&v, "from"),
+            "" => "",
+            reply_to => reply_to,
+        }
     };
     let refused = rt.cfg.remote_messages == "refuse";
     let result = if refused {

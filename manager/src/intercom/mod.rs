@@ -1288,7 +1288,7 @@ pub fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 const FROM_MODES: [&str; 3] = ["", "prompting", "bypass"];
-fn check_from_mode(mode: &str) -> Result<(), String> {
+pub(in crate::intercom) fn check_from_mode(mode: &str) -> Result<(), String> {
     if FROM_MODES.contains(&mode) {
         Ok(())
     } else {

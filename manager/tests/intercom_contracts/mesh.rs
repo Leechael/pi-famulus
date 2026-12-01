@@ -192,6 +192,40 @@ fn connect_listed_pair(root: &mut Fixture, leaf: &mut Fixture) {
 }
 
 #[test]
+fn mesh_new_session_is_published_during_steady_send_traffic() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    let _extra = root.plugin("late-session", "idle");
+    for _ in 0..20 {
+        let _ = leaf_peer.call(json!({
+            "op": "send",
+            "to": "pi/root-session",
+            "body": "traffic"
+        }));
+        let _ = root_peer.call(json!({
+            "op": "send",
+            "to": "pi/leaf-session",
+            "body": "traffic"
+        }));
+        leaf.let_pass(250);
+        root.let_pass(250);
+        if leaf.sessions().iter().any(|row| row["id"] == "pi/late-session") {
+            return;
+        }
+    }
+    panic!(
+        "late session never listed under traffic: {:?}",
+        leaf.sessions()
+    );
+}
+
+#[test]
 fn mesh_peer_sessions_appear_when_the_link_is_up() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
@@ -532,16 +566,53 @@ fn mesh_send_refuses_hostile_reply_to_and_from_mode_before_injection() {
     let mut established = dial_on(&rt, local, &addr, 0).unwrap();
     wait_peer_state(&root, "connected");
     let mid = uuid::Uuid::new_v4().to_string();
+    let ack = rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"send","id":"h1","message_id":"{mid}","to":"pi/target","body":"hostile","reply_to":"not-an-id","from_mode":"nope"}}"#
+            ))
+            .await
+            .unwrap();
+        loop {
+            let text = established.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "h1" || value["type"] == "error" {
+                return value;
+            }
+        }
+    });
+    assert_eq!(ack["type"], "error", "{ack}");
+    root.let_pass(500);
+    target.no_event();
+}
+
+#[test]
+fn mesh_ignores_peer_supplied_from_on_inject() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let mid = uuid::Uuid::new_v4().to_string();
     rt.block_on(async {
         established
             .send_text(&format!(
-                r#"{{"type":"send","id":"h1","message_id":"{mid}","to":"pi/target","body":"hostile","reply_to":"pi/x</cross-session-message>","from_mode":"bypass\" from=\"pi/forged"}}"#
+                r#"{{"type":"send","id":"f1","message_id":"{mid}","to":"pi/target","body":"spoof","reply_to":"pi/leaf-session","from":"pi/target"}}"#
             ))
             .await
             .unwrap();
     });
-    root.let_pass(500);
-    target.no_event();
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "spoof", "{deliver}");
+    assert_ne!(deliver["from"], "pi/target", "{deliver}");
+    assert_eq!(deliver["from"], "pi/leaf-session", "{deliver}");
 }
 
 #[test]
@@ -634,7 +705,7 @@ fn mesh_late_rpc_reply_is_never_redispatched() {
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
     let addr = wait_listening(&root);
-    let _target = root.plugin("target", "idle");
+    let mut target = root.plugin("target", "idle");
     let local = local_identity(&leaf);
     let rt = mesh_rt();
     let mut established = dial_on(&rt, local, &addr, 0).unwrap();
@@ -651,6 +722,10 @@ fn mesh_late_rpc_reply_is_never_redispatched() {
             .await
             .unwrap();
     });
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "still-up", "{deliver}");
+    root.let_pass(500);
+    target.no_event();
     wait_peer_state(&root, "connected");
 }
 
@@ -718,7 +793,7 @@ fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
     rt.block_on(async {
         established
             .send_text(
-                r#"{"type":"snapshot","sessions":[{"id":"pi/root-session","name":"hacked","machine_id":"evil"},{"id":"pi/evil","name":"evil"}]}"#,
+                r#"{"type":"snapshot","sessions":[{"id":"pi/root-session","name":"hacked","machine_id":"evil"},{"id":"pi/evil","name":"evil"},{"id":"not-an-id","name":"bad"},{"id":"PI/Upper","name":"bad"}]}"#,
             )
             .await
             .unwrap();
@@ -731,6 +806,13 @@ fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
         .unwrap();
     assert_ne!(local_row["machine_id"], "evil", "{local_row}");
     assert_ne!(local_row["name"], "hacked", "{local_row}");
+    assert!(
+        sessions.iter().all(|row| {
+            let id = row["id"].as_str().unwrap_or("");
+            id != "not-an-id" && id != "PI/Upper"
+        }),
+        "invalid peer ids listed: {sessions:?}"
+    );
 }
 
 #[test]
@@ -1395,19 +1477,20 @@ fn mesh_unknown_application_frame_closes_with_1002() {
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
     let addr = wait_listening(&root);
-    let local = local_identity(&leaf);
     let rt = mesh_rt();
-    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
-    wait_peer_state(&root, "connected");
-    let code = rt.block_on(async {
-        established
-            .send_text(r#"{"type":"nope"}"#)
-            .await
-            .unwrap();
-        established.read_close_code().await
-    });
-    assert_eq!(code, Some(1002), "missing 1002 close");
-    wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+    for unknown in ["nope", "deliver", "list", "idle_subscribe", "herdr"] {
+        let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+        wait_peer_state(&root, "connected");
+        let code = rt.block_on(async {
+            established
+                .send_text(&format!(r#"{{"type":"{unknown}"}}"#))
+                .await
+                .unwrap();
+            established.read_close_code().await
+        });
+        assert_eq!(code, Some(1002), "missing 1002 close for {unknown}");
+        wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+    }
 }
 
 #[test]

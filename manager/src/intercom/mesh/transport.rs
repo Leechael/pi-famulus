@@ -32,7 +32,7 @@ pub const PING_INTERVAL_MS: u64 = 20_000;
 pub const PONG_WAIT_MS: u64 = 20_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -928,9 +928,29 @@ async fn session(
         teardown(&rt, id, peer_id, &fp, generation);
         return;
     }
+    let (sink, mut incoming) = stream.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+    let _writer = tokio::spawn(async move {
+        let mut sink = sink;
+        while let Some(message) = out_rx.recv().await {
+            match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
+                Ok(Ok(())) => {}
+                _ => break,
+            }
+        }
+    });
     let mut last_snapshot = String::new();
     let mut last_publish_ms = 0;
-    if !publish_snapshot(&rt, &mut stream, &mut last_snapshot, &mut last_publish_ms).await {
+    let mut snapshot_oversize_logged = false;
+    if !publish_snapshot(
+        &rt,
+        &out_tx,
+        &mut last_snapshot,
+        &mut last_publish_ms,
+        &mut snapshot_oversize_logged,
+    )
+    .await
+    {
         teardown(&rt, id, peer_id, &fp, generation);
         return;
     }
@@ -940,15 +960,19 @@ async fn session(
         .now_ms()
         .saturating_add(PING_INTERVAL.as_millis() as u64);
     let mut pong_deadline: Option<u64> = None;
+    let mut snap_deadline = rt
+        .clock
+        .now_ms()
+        .saturating_add(SNAPSHOT_DEBOUNCE_MS);
     loop {
         if stale_generation(&rt, peer_id, generation) {
-            close_replaced(&mut stream).await;
+            let _ = enqueue_write(&out_tx, Message::Close(None)).await;
             end_session(&rt, id, peer_id, &fp, generation);
             return;
         }
         let now = rt.clock.now_ms();
         if now >= expiry {
-            close_protocol(&mut stream).await;
+            let _ = enqueue_write(&out_tx, Message::Close(None)).await;
             teardown(&rt, id, peer_id, &fp, generation);
             return;
         }
@@ -956,34 +980,40 @@ async fn session(
         let until_expiry = Duration::from_millis(expiry.saturating_sub(now).max(1));
         let until_pong =
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
-        let until_snap = Duration::from_millis(SNAPSHOT_DEBOUNCE_MS);
+        let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
             _ = wake.notified() => continue,
             _ = stop.changed() => {
-                let _ = timed_send(&rt, &mut stream, Message::Close(None)).await;
+                let _ = enqueue_write(&out_tx, Message::Close(None)).await;
                 teardown(&rt, id, peer_id, &fp, generation);
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-expiry", until_expiry) => {
-                close_protocol(&mut stream).await;
+                let _ = enqueue_write(&out_tx, Message::Close(None)).await;
                 teardown(&rt, id, peer_id, &fp, generation);
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-snapshot", until_snap) => {
-                let due = rt.clock.now_ms().saturating_sub(last_publish_ms);
-                if due >= SNAPSHOT_REFRESH_MS || due >= SNAPSHOT_DEBOUNCE_MS {
-                    if !publish_snapshot(&rt, &mut stream, &mut last_snapshot, &mut last_publish_ms).await {
-                        teardown(&rt, id, peer_id, &fp, generation);
-                        return;
-                    }
+                if !publish_snapshot(
+                    &rt,
+                    &out_tx,
+                    &mut last_snapshot,
+                    &mut last_publish_ms,
+                    &mut snapshot_oversize_logged,
+                )
+                .await
+                {
+                    teardown(&rt, id, peer_id, &fp, generation);
+                    return;
                 }
+                snap_deadline = rt.clock.now_ms().saturating_add(SNAPSHOT_DEBOUNCE_MS);
             }
             _ = rt.clock.sleep("intercom-mesh-pong", until_pong.unwrap_or(Duration::from_secs(365 * 86400))), if pong_deadline.is_some() => {
                 teardown(&rt, id, peer_id, &fp, generation);
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() => {
-                if timed_send(&rt, &mut stream, Message::Ping(Vec::new().into())).await.is_err() {
+                if enqueue_write(&out_tx, Message::Ping(Vec::new().into())).await.is_err() {
                     teardown(&rt, id, peer_id, &fp, generation);
                     return;
                 }
@@ -995,24 +1025,24 @@ async fn session(
                     return;
                 };
                 let rpc_id = str_field(&packet.value, "id").to_string();
+                let text = packet.value.to_string();
+                let sent = enqueue_write(&out_tx, Message::Text(text.into())).await;
+                drop(packet.fence);
+                if sent.is_err() {
+                    teardown(&rt, id, peer_id, &fp, generation);
+                    return;
+                }
                 if !rpc_id.is_empty() {
                     let mut state = rt.state.lock().unwrap();
                     if state.links.contains(id) {
                         state.links.get_mut(id).connection.written.insert((generation, rpc_id));
                     }
                 }
-                let text = packet.value.to_string();
-                let sent = timed_send(&rt, &mut stream, Message::Text(text.into())).await;
-                drop(packet.fence);
-                if sent.is_err() {
-                    teardown(&rt, id, peer_id, &fp, generation);
-                    return;
-                }
             }
-            incoming = stream.next() => {
+            incoming = incoming.next() => {
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
-                        if timed_send(&rt, &mut stream, Message::Pong(payload)).await.is_err() {
+                        if enqueue_write(&out_tx, Message::Pong(payload)).await.is_err() {
                             teardown(&rt, id, peer_id, &fp, generation);
                             return;
                         }
@@ -1023,18 +1053,39 @@ async fn session(
                     }
                     Some(Ok(Message::Text(text))) => {
                         let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                            close_protocol(&mut stream).await;
+                            let _ = enqueue_write(
+                                &out_tx,
+                                Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Protocol,
+                                    reason: "protocol error".into(),
+                                })),
+                            )
+                            .await;
                             teardown(&rt, id, peer_id, &fp, generation);
                             return;
                         };
-                        if !dispatch_frame(&rt, &mut stream, id, generation, &deliveries, v).await {
-                            close_protocol(&mut stream).await;
+                        if !dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
+                            let _ = enqueue_write(
+                                &out_tx,
+                                Message::Close(Some(CloseFrame {
+                                    code: CloseCode::Protocol,
+                                    reason: "protocol error".into(),
+                                })),
+                            )
+                            .await;
                             teardown(&rt, id, peer_id, &fp, generation);
                             return;
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {
-                        close_protocol(&mut stream).await;
+                        let _ = enqueue_write(
+                            &out_tx,
+                            Message::Close(Some(CloseFrame {
+                                code: CloseCode::Protocol,
+                                reason: "protocol error".into(),
+                            })),
+                        )
+                        .await;
                         teardown(&rt, id, peer_id, &fp, generation);
                         return;
                     }
@@ -1049,11 +1100,16 @@ async fn session(
     }
 }
 
+async fn enqueue_write(out: &mpsc::Sender<Message>, message: Message) -> Result<(), ()> {
+    out.send(message).await.map_err(|_| ())
+}
+
 async fn publish_snapshot(
     rt: &Shared,
-    stream: &mut MeshStream,
+    out: &mpsc::Sender<Message>,
     last: &mut String,
     last_ms: &mut u64,
+    oversize_logged: &mut bool,
 ) -> bool {
     let mut sessions: Vec<Value> = {
         rt.state
@@ -1069,14 +1125,17 @@ async fn publish_snapshot(
     let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
-        mesh_log("snapshot exceeds 1 MiB; keeping previous");
+        if !*oversize_logged {
+            mesh_log("snapshot exceeds 1 MiB; keeping previous");
+            *oversize_logged = true;
+        }
         return true;
     }
     let now = rt.clock.now_ms();
     if encoded == *last && now.saturating_sub(*last_ms) < SNAPSHOT_REFRESH_MS {
         return true;
     }
-    if timed_send(rt, stream, Message::Text(encoded.clone().into()))
+    if enqueue_write(out, Message::Text(encoded.clone().into()))
         .await
         .is_err()
     {
@@ -1089,7 +1148,7 @@ async fn publish_snapshot(
 
 async fn dispatch_frame(
     rt: &Shared,
-    stream: &mut MeshStream,
+    out: &mpsc::Sender<Message>,
     id: LinkId,
     generation: u64,
     deliveries: &relay::Lanes<Value>,
@@ -1126,7 +1185,7 @@ async fn dispatch_frame(
         }
         "send" => {
             let ack = handle_mesh_send(rt, id, &v, deliveries).await;
-            timed_send(rt, stream, Message::Text(ack.to_string().into()))
+            enqueue_write(out, Message::Text(ack.to_string().into()))
                 .await
                 .is_ok()
         }
@@ -1154,7 +1213,10 @@ fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
                 fields.retain(|key, _| !key.starts_with('_') && key != "pid");
             }
             let sid = str_field(&row, "id");
-            if sid.is_empty() || local.iter().any(|id| id == sid) {
+            if sid.is_empty()
+                || !crate::intercom::valid_intercom_id(sid)
+                || local.iter().any(|id| id == sid)
+            {
                 return None;
             }
             if sid.starts_with("webhook/") {
@@ -1219,16 +1281,19 @@ async fn handle_mesh_send(
         }
         Err(message) => return error("unknown_session", &message),
     };
-    let from = match str_field(v, "from") {
-        "" => str_field(v, "reply_to"),
-        other => other,
-    };
+    let reply_to = str_field(v, "reply_to");
+    if !reply_to.is_empty() && !crate::intercom::valid_intercom_id(reply_to) {
+        return error("protocol", &format!("deliver with invalid reply_to {reply_to:?}"));
+    }
+    if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
+        return error("protocol", &message);
+    }
     let deliver = json!({
         "type": "deliver",
         "session_id": session_id,
-        "from": from,
+        "from": reply_to,
         "body": v["body"],
-        "reply_to": str_field(v, "reply_to"),
+        "reply_to": reply_to,
         "from_mode": str_field(v, "from_mode"),
         "message_id": mid
     });
@@ -1284,14 +1349,6 @@ fn sanitise_label(name: &str) -> String {
         .collect()
 }
 
-async fn timed_send(rt: &Shared, stream: &mut MeshStream, message: Message) -> Result<(), ()> {
-    let _ = rt;
-    match tokio::time::timeout(WRITE_TIMEOUT, stream.send(message)).await {
-        Ok(Ok(())) => Ok(()),
-        _ => Err(()),
-    }
-}
-
 fn stale_generation(rt: &Shared, peer_id: [u8; 32], generation: u64) -> bool {
     rt.state
         .lock()
@@ -1340,15 +1397,6 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
         }
     }
     state.mesh.wake.notify_waiters();
-}
-
-async fn close_protocol(stream: &mut MeshStream) {
-    let _ = stream
-        .close(Some(CloseFrame {
-            code: CloseCode::Protocol,
-            reason: "protocol error".into(),
-        }))
-        .await;
 }
 
 async fn close_replaced(stream: &mut MeshStream) {
