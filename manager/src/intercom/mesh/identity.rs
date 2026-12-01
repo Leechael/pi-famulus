@@ -26,7 +26,7 @@ const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 const SIGNATURE_LEN: usize = 64;
-pub(super) const SKEW_MS: u64 = 5 * 60 * 1000;
+pub(crate) const SKEW_MS: u64 = 5 * 60 * 1000;
 const ROOT_KEY_FILE: &str = "mesh-root.pk8";
 const DEVICE_KEY_FILE: &str = "mesh-device.pk8";
 const REGISTRY_FILE: &str = "mesh-registry.json";
@@ -247,6 +247,14 @@ impl DeviceIdentity {
             .load_private_key(
                 rustls::pki_types::PrivatePkcs8KeyDer::from(self.pkcs8.clone()).into(),
             )
+            .map_err(|_| IdentityError::Crypto)
+    }
+
+    pub(crate) fn sign(&self, message: &[u8]) -> Result<[u8; SIGNATURE_LEN], IdentityError> {
+        let key = Ed25519KeyPair::from_pkcs8(&self.pkcs8).map_err(|_| IdentityError::Crypto)?;
+        key.sign(message)
+            .as_ref()
+            .try_into()
             .map_err(|_| IdentityError::Crypto)
     }
 }
@@ -1604,6 +1612,39 @@ pub fn verify_member_ignore_expiry(
     })
 }
 
+pub(crate) fn verify_device_signature(
+    device_spki: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), VerifyError> {
+    let raw = raw_from_spki(device_spki).ok_or(VerifyError::Malformed)?;
+    UnparsedPublicKey::new(&ED25519, raw)
+        .verify(message, signature)
+        .map_err(|_| VerifyError::BadSignature)
+}
+
+/// Verify any supported mesh presentation without a TLS channel binding.
+/// The embedded SPKI is used only to call the normal verifier, which then
+/// checks the complete root/delegation signature and validity chain.
+pub(crate) fn verify_anywhere(
+    trusted_root_spki: &[u8],
+    presented: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedMember, VerifyError> {
+    let device_spki = match presented.first().copied() {
+        Some(MEMBER_BUNDLE_KIND) => {
+            let (_, statement) = parse_member_bundle(presented)?;
+            parse_member(&statement.payload)?.device_spki
+        }
+        Some(FIRST_BUNDLE_KIND) => {
+            let (_, _, statement) = parse_first_bundle(presented)?;
+            parse_first(&statement.payload)?.device_spki
+        }
+        _ => return Err(VerifyError::Malformed),
+    };
+    verify(trusted_root_spki, Some(presented), &device_spki, now_ms)
+}
+
 /// Verify a member presentation without a TLS SPKI (bundle forwarding).
 pub fn verify_member_anywhere(
     trusted_root_spki: &[u8],
@@ -2555,6 +2596,34 @@ mod tests {
             nonce,
             ciphertext,
         })
+    }
+
+    #[test]
+    fn device_signatures_and_forwarded_credentials_reuse_mesh_identity() {
+        let now = 1_000_000;
+        let root_dir = temp_dir("forwarded-credential");
+        let initialized = RootAuthority::init(&root_dir, "founder", now, 7_000).unwrap();
+
+        let verified = verify_anywhere(
+            initialized.authority.root_spki(),
+            initialized.credential.as_bytes(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified.spki, initialized.device.spki());
+
+        let message = b"pi-famulus identity signing seam";
+        let signature = initialized.device.sign(message).unwrap();
+        verify_device_signature(initialized.device.spki(), message, &signature).unwrap();
+
+        let mut tampered = signature;
+        tampered[0] ^= 1;
+        assert_eq!(
+            verify_device_signature(initialized.device.spki(), message, &tampered),
+            Err(VerifyError::BadSignature)
+        );
+
+        std::fs::remove_dir_all(root_dir).unwrap();
     }
 
     #[test]
