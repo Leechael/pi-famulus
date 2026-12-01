@@ -8,7 +8,7 @@ use pi_famulus::intercom::mesh::{
     FIRST_BYTE_MS, PING_INTERVAL_MS, PONG_WAIT_MS, PRE_ADMISSION_LIMIT,
 };
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 fn configure_mesh(fixture: &Fixture, extra: &str) {
@@ -771,6 +771,128 @@ fn mesh_idle_subscribe_notifies_when_the_peer_session_is_idle() {
     assert_eq!(notice["subscription_id"], id, "{notice}");
     assert_eq!(notice["status"], "idle", "{notice}");
     assert_eq!(notice["from"], "pi/root-session", "{notice}");
+}
+
+#[test]
+fn mesh_local_webhook_row_is_listed_with_plaintext_marker() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "[[endpoint]]\nname = 'hook'\nurl = 'http://127.0.0.1:9'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "webhook/hook");
+    let row = leaf
+        .sessions()
+        .into_iter()
+        .find(|row| row["id"] == "webhook/hook")
+        .unwrap();
+    assert_eq!(row["plaintext"], true, "{row}");
+    assert_eq!(row["machine_id"], "rooty", "{row}");
+    assert_eq!(row["harness"], "webhook", "{row}");
+}
+
+fn serve_one_http() -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[test]
+fn mesh_send_to_peer_webhook_posts_on_the_host_and_marks_last_hop() {
+    let (url, rx) = serve_one_http();
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\nsecret = 'host-secret'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "webhook/hook");
+    let mut sender = leaf.plugin("sender", "idle");
+    let sent = sender.ok(json!({
+        "op": "send",
+        "to": "webhook/hook",
+        "body": "from-leaf",
+        "url": "http://127.0.0.1:1/evil",
+        "secret": "attacker"
+    }));
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    assert_eq!(sent["last_hop"], "unencrypted", "{sent}");
+    let posted = rx.recv_timeout(Duration::from_secs(5)).expect("host never POSTed");
+    assert!(posted.contains("from-leaf"), "{posted}");
+    assert!(!posted.contains("attacker"), "{posted}");
+    assert!(!posted.contains("127.0.0.1:1/evil"), "{posted}");
+}
+
+#[test]
+fn mesh_bare_webhook_name_stays_local_and_label_reaches_the_peer() {
+    let (root_url, root_rx) = serve_one_http();
+    let (leaf_url, leaf_rx) = serve_one_http();
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{root_url}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{leaf_url}'\n[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "webhook/hook");
+    let mut sender = leaf.plugin("sender", "idle");
+    let local = sender.ok(json!({"op":"send","to":"webhook/hook","body":"local-hop"}));
+    assert_eq!(local["status"], "delivered", "{local}");
+    let local_post = leaf_rx.recv_timeout(Duration::from_secs(5)).expect("local POST");
+    assert!(local_post.contains("local-hop"), "{local_post}");
+    let remote = sender.ok(json!({"op":"send","to":"webhook/hook@rooty","body":"peer-hop"}));
+    assert_eq!(remote["status"], "delivered", "{remote}");
+    assert_eq!(remote["last_hop"], "unencrypted", "{remote}");
+    let remote_post = root_rx.recv_timeout(Duration::from_secs(5)).expect("peer POST");
+    assert!(remote_post.contains("peer-hop"), "{remote_post}");
 }
 
 #[test]

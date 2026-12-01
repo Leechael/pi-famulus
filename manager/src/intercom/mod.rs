@@ -645,11 +645,20 @@ impl Runtime {
         let row = match matches.len() {
             1 => matches[0].clone(),
             n if n > 1 => {
-                let labels: Vec<_> = matches
+                let local_hits: Vec<_> = matches
                     .iter()
-                    .map(|v| str_field(v, "machine_id").to_string())
+                    .filter(|row| !remote_target(row, &self.machine))
+                    .cloned()
                     .collect();
-                return Err(format!("ambiguous session {to:?}: {labels:?}"));
+                if local_hits.len() == 1 {
+                    local_hits[0].clone()
+                } else {
+                    let labels: Vec<_> = matches
+                        .iter()
+                        .map(|v| str_field(v, "machine_id").to_string())
+                        .collect();
+                    return Err(format!("ambiguous session {to:?}: {labels:?}"));
+                }
             }
             _ => {
                 let matches: Vec<_> = rows
@@ -928,7 +937,11 @@ impl Runtime {
                 if status == "read" {
                     self.local_receipt(mid, to, "read").await;
                 }
-                Ok(json!({"message_id":mid,"status":if status=="read"{"delivered"}else{&status}}))
+                let mut out = json!({"message_id":mid,"status":if status=="read"{"delivered"}else{&status}});
+                if str_field(&target, "harness") == "webhook" {
+                    out["last_hop"] = json!("unencrypted");
+                }
+                Ok(out)
             }
             Err(error) => {
                 let status = if str_field(&target, "harness") == "codex"
@@ -1279,7 +1292,10 @@ fn merge_remote(rows: &mut Vec<Value>, remote: Vec<Value>, machine: &str) {
             && id.starts_with("webhook/")
             && valid_intercom_id(id)
             && str_field(&row, "harness") == "webhook";
-        if local.contains(id) || (!hosted && (owner.is_empty() || owner == machine)) {
+        let peer_webhook = id.starts_with("webhook/") && !owner.is_empty() && owner != machine;
+        if (local.contains(id) && !peer_webhook)
+            || (!hosted && !peer_webhook && (owner.is_empty() || owner == machine))
+        {
             return None;
         }
         let fields = row.as_object_mut()?;

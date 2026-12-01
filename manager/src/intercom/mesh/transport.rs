@@ -1748,7 +1748,17 @@ async fn publish_snapshot(
             .collect()
     };
     sessions.extend(rt.native.list().await);
-    let rows = relay::snapshot_rows(sessions);
+    let mut rows = relay::snapshot_rows(sessions);
+    for endpoint in &rt.cfg.endpoints {
+        rows.push(json!({
+            "id": format!("webhook/{}", endpoint.name),
+            "name": endpoint.name,
+            "harness": "webhook",
+            "status": "idle",
+            "cwd": "",
+            "plaintext": true
+        }));
+    }
     let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
@@ -1962,13 +1972,15 @@ fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
                 fields.retain(|key, _| !key.starts_with('_') && key != "pid");
             }
             let sid = str_field(&row, "id");
-            if sid.is_empty()
-                || !crate::intercom::valid_intercom_id(sid)
-                || local.iter().any(|id| id == sid)
-            {
+            if sid.is_empty() || !crate::intercom::valid_intercom_id(sid) {
                 return None;
             }
-            if sid.starts_with("webhook/") {
+            let webhook = sid.starts_with("webhook/");
+            if webhook {
+                if str_field(&row, "harness") != "webhook" || row["plaintext"] != true {
+                    return None;
+                }
+            } else if local.iter().any(|id| id == sid) {
                 return None;
             }
             row["machine_id"] = json!(label.clone());
@@ -2022,8 +2034,12 @@ async fn handle_mesh_send(
     if mid.is_empty() || to.is_empty() {
         return error("protocol", "send requires message_id and to");
     }
-    let session_id = match rt.resolve_with_link(to).await {
-        Ok((row, None)) => str_field(&row, "id").to_string(),
+    let (session_id, webhook) = match rt.resolve_with_link(to).await {
+        Ok((row, None)) => {
+            let id = str_field(&row, "id").to_string();
+            let webhook = str_field(&row, "harness") == "webhook";
+            (id, webhook)
+        }
         Ok((_, Some(_))) => {
             return error("unknown_session", &format!("unknown session {to}"));
         }
@@ -2032,6 +2048,37 @@ async fn handle_mesh_send(
         }
         Err(message) => return error("unknown_session", &message),
     };
+    if webhook {
+        let from = {
+            let state = rt.state.lock().unwrap();
+            state
+                .links
+                .try_get(_id)
+                .map(|link| {
+                    if link.mesh_label.is_empty() {
+                        fingerprint(&link.mesh_peer_spki)
+                    } else {
+                        link.mesh_label.clone()
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let body = str_field(v, "body");
+        let status = match super::super::webhook::webhook(&rt.cfg, &session_id, &from, body, mid)
+            .await
+        {
+            Ok(status) => status,
+            Err(_) => "dropped".into(),
+        };
+        return json!({
+            "type": "send",
+            "id": req_id,
+            "rpc_reply": true,
+            "message_id": mid,
+            "status": if status == "read" { "delivered" } else { status.as_str() },
+            "last_hop": "unencrypted"
+        });
+    }
     let reply_to = str_field(v, "reply_to");
     if !reply_to.is_empty() && !crate::intercom::valid_intercom_id(reply_to) {
         return error("protocol", &format!("deliver with invalid reply_to {reply_to:?}"));
