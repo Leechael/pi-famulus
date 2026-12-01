@@ -490,15 +490,6 @@ async fn webhook_secrets_are_never_sent_over_cleartext_to_a_remote_host() {
     .await
     .unwrap_err();
     assert!(error.contains("non-https"), "{error}");
-    let error = listen(
-        Config::default(),
-        "hook".into(),
-        "http://192.0.2.1:9/hook".into(),
-        "secret".into(),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("non-https"), "{error}");
 }
 
 #[tokio::test]

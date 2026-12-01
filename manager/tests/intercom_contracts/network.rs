@@ -344,7 +344,6 @@ fn mcp_legacy_initialize_and_modern_stateless_tools_share_contract() {
 #[derive(Clone, Debug)]
 struct HttpRequest {
     method: String,
-    path: String,
     headers: BTreeMap<String, String>,
     body: Value,
     raw_body: Vec<u8>,
@@ -417,7 +416,6 @@ impl HttpFixture {
                 }
                 let request = HttpRequest {
                     method: parts[0].to_string(),
-                    path: parts[1].to_string(),
                     headers,
                     body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                     raw_body: body,

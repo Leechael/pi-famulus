@@ -191,7 +191,6 @@ impl Config {
             c.state_dir = home.join("messaging");
         }
         for (v, target) in [
-            (&opts.server, &mut c.server),
             (&opts.token, &mut c.token),
             (&opts.name, &mut c.name),
             (&opts.mcp_listen, &mut c.mcp_listen),
@@ -209,7 +208,6 @@ impl Config {
             c.state_dir = v.clone();
         }
         c.local_only |= opts.local_only;
-        c.tls_insecure |= opts.insecure;
         if c.sock.is_relative() || c.state_dir.is_relative() {
             let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
             if c.sock.is_relative() {
@@ -256,15 +254,6 @@ impl Config {
                 .map_err(|error| format!("endpoint {}: {error}", endpoint.name))?;
         }
         Ok(())
-    }
-    pub fn http(&self) -> Result<reqwest::Client, String> {
-        http_client()
-            .danger_accept_invalid_certs(self.tls_insecure)
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| e.to_string())
     }
 }
 
