@@ -61,10 +61,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        os: [ubuntu-24.04, macos-15, macos-15-intel, windows-latest]
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"}]' || '[{"os":"macos-15-intel"}]') }}
     runs-on: ${{ matrix.os }}
-    # Hosted macOS ARM is capacity-constrained: unacquired jobs cancel at ~15m.
-    # Share one slot per run with other macos-15 jobs; linux/windows stay parallel.
+    # Share one hosted macOS slot per run; Linux and Windows stay parallel.
     concurrency:
       group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha) || format('clippy-{0}-{1}', github.run_id, matrix.os) }}
       queue: max
@@ -225,9 +225,8 @@ jobs:
     name: e2e (${{ matrix.os }})
     strategy:
       fail-fast: false
-      # PR #145 twice went unassigned on macOS ARM64 even after its native
-      # package job finished. Keep macOS E2E required on Intel for PRs; the
-      # native package still tests ARM64, and non-PR E2E stays on ARM64.
+      # PRs use Intel for every macOS check so no required job depends on
+      # the ARM64 runner pool. Non-PR E2E stays on ARM64.
       matrix:
         os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
         exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"},{"os":"ubuntu-24.04-arm"}]' || '[{"os":"macos-15-intel"}]') }}

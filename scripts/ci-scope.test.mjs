@@ -373,20 +373,25 @@ test('required extension check gates every CI family and does not prolong cancel
   }
 });
 
-test('PRs keep ARM64 native builds and run macOS E2E on Intel; non-PR coverage is unchanged', async () => {
+test('PR checks use Intel macOS throughout; main, dispatches and releases keep ARM64', async () => {
   const { matrix } = await import('./native-matrix.mjs');
   const ci = read('.github/workflows/ci.yml');
   const native = read('.github/workflows/native-packages.yml');
   const all = expression(job(ci, 'native-packages'), 'all-architectures');
-  const e2eExclude = expression(job(ci, 'e2e'), 'exclude');
   const selector = expression(job(native, 'platforms'), 'ALL');
   assert.match(job(native, 'platforms'), /run: node scripts\/native-matrix\.mjs "\$ALL" >> "\$GITHUB_OUTPUT"/);
   const fromJSON = text => JSON.parse(text);
   const format = (template, ...args) => template.replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
   const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win32-x64', 'win32-arm64'];
-  const oses = job(ci, 'e2e').match(/^        os: (\[[^\n]+\])$/m)?.[1]
-    .slice(1, -1).split(',').map(os => os.trim());
-  assert.ok(oses, 'missing E2E runner matrix');
+  function runners(name, event) {
+    const block = job(ci, name);
+    const oses = block.match(/^        os: (\[[^\n]+\])$/m)?.[1];
+    assert.ok(oses, `missing ${name} runner matrix`);
+    const exclude = /^        exclude: /m.test(block)
+      ? evaluate(expression(block, 'exclude'), { fromJSON, github: { event_name: event } })
+      : [];
+    return oses.slice(1, -1).split(',').map(os => os.trim()).filter(os => !exclude.some(e => e.os === os));
+  }
   for (const event of ['pull_request', 'push', 'workflow_dispatch', 'workflow_call', 'schedule']) {
     const pr = event === 'pull_request';
     const allArchitectures = evaluate(all, { github: { event_name: event } });
@@ -395,13 +400,11 @@ test('PRs keep ARM64 native builds and run macOS E2E on Intel; non-PR coverage i
     for (const delivered of [allArchitectures === 'true', allArchitectures]) {
       const text = String(evaluate(selector, { format, inputs: { 'all-architectures': delivered } }));
       const ran = matrix(text).include.map(row => row.platform);
-      assert.deepEqual(ran, pr ? ['linux-x64', 'darwin-arm64', 'win32-x64'] : platforms, `${event} (${typeof delivered})`);
+      assert.deepEqual(ran, pr ? ['linux-x64', 'darwin-x64', 'win32-x64'] : platforms, `${event} (${typeof delivered})`);
     }
-    const e2eRan = oses.filter(os => !evaluate(e2eExclude, { fromJSON, github: { event_name: event } }).some(e => e.os === os));
-    const expected = pr
-      ? ['macos-15-intel', 'ubuntu-latest', 'windows-latest']
-      : ['macos-15', 'ubuntu-latest', 'ubuntu-24.04-arm', 'windows-latest'];
-    assert.deepEqual(e2eRan, expected, `e2e ${event}`);
+    const mac = pr ? 'macos-15-intel' : 'macos-15';
+    assert.deepEqual(runners('clippy', event), ['ubuntu-24.04', mac, 'windows-latest'], `clippy ${event}`);
+    assert.deepEqual(runners('e2e', event), [mac, 'ubuntu-latest', ...(pr ? [] : ['ubuntu-24.04-arm']), 'windows-latest'], `e2e ${event}`);
   }
   assert.doesNotMatch(job(native, 'root-package'), /needs:|matrix/);
 });
