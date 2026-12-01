@@ -208,6 +208,11 @@ pub(super) async fn send_on(
         )
     };
     let mesh = matches!(link_id, LinkId::Mesh(_));
+    let connected = connected
+        && match link_id {
+            LinkId::Mesh(peer_id) => rt.state.lock().unwrap().mesh.peer_up(&peer_id),
+            _ => true,
+        };
     if !connected {
         rt.record_status(mid, "unavailable", false);
         return Ok(

@@ -32,7 +32,7 @@ pub const PING_INTERVAL_MS: u64 = 20_000;
 pub const PONG_WAIT_MS: u64 = 20_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -102,6 +102,10 @@ pub(in crate::intercom) struct PeerLive {
 }
 
 impl MeshLive {
+    pub fn peer_up(&self, peer_id: &[u8; 32]) -> bool {
+        self.arbitration.contains_key(peer_id)
+    }
+
     pub fn report(&self) -> Value {
         json!({
             "state": self.state,
@@ -789,6 +793,7 @@ fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
 
 fn settle_superseded(state: &mut State, id: LinkId) {
     if state.links.contains(id) {
+        state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
         let generation = state.links.get(id).connection.generation;
         settle_generation(state, id, generation);
         state.links.clear_connection(id);
@@ -797,34 +802,9 @@ fn settle_superseded(state: &mut State, id: LinkId) {
 }
 
 fn settle_generation(state: &mut State, id: LinkId, generation: u64) {
-    if !state.links.contains(id) {
-        return;
+    if state.links.contains(id) {
+        state.links.get_mut(id).connection.settle_generation(generation);
     }
-    let link = state.links.get_mut(id);
-    let pending = std::mem::take(&mut link.connection.pending);
-    let written = std::mem::take(&mut link.connection.written);
-    let mut keep = std::collections::HashMap::new();
-    for ((gen, pid), tx) in pending {
-        if gen != generation {
-            keep.insert((gen, pid), tx);
-            continue;
-        }
-        let code = if written.contains(&(gen, pid.clone())) {
-            "unknown"
-        } else {
-            "unavailable"
-        };
-        let _ = tx.send(json!({
-            "type": "error",
-            "id": pid,
-            "rpc_reply": true,
-            "code": code,
-            "message": "link closed"
-        }));
-    }
-    let link = state.links.get_mut(id);
-    link.connection.pending = keep;
-    link.connection.written.extend(written.into_iter().filter(|(gen, _)| *gen != generation));
 }
 
 fn attach_status(
@@ -927,6 +907,7 @@ async fn session(
         connection.message_ids = true;
         state.mesh.mesh_links = state.links.mesh_count();
     }
+    let deliveries = relay::delivery_lanes(&rt, id);
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     if *stop.borrow() {
@@ -1033,7 +1014,7 @@ async fn session(
                             teardown(&rt, id, peer_id, &fp, generation);
                             return;
                         };
-                        if !dispatch_frame(&rt, &mut stream, id, generation, v).await {
+                        if !dispatch_frame(&rt, &mut stream, id, generation, &deliveries, v).await {
                             close_protocol(&mut stream).await;
                             teardown(&rt, id, peer_id, &fp, generation);
                             return;
@@ -1061,17 +1042,17 @@ async fn publish_snapshot(
     last: &mut String,
     last_ms: &mut u64,
 ) -> bool {
-    let rows = {
-        let sessions = rt
-            .state
+    let mut sessions: Vec<Value> = {
+        rt.state
             .lock()
             .unwrap()
             .sessions
             .values()
             .map(|session| session.value.clone())
-            .collect();
-        relay::snapshot_rows(sessions)
+            .collect()
     };
+    sessions.extend(rt.native.list().await);
+    let rows = relay::snapshot_rows(sessions);
     let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
@@ -1098,6 +1079,7 @@ async fn dispatch_frame(
     stream: &mut MeshStream,
     id: LinkId,
     generation: u64,
+    deliveries: &relay::Lanes<Value>,
     v: Value,
 ) -> bool {
     let rpc_id = str_field(&v, "id").to_string();
@@ -1130,7 +1112,7 @@ async fn dispatch_frame(
             true
         }
         "send" => {
-            let ack = handle_mesh_send(rt, id, &v).await;
+            let ack = handle_mesh_send(rt, id, &v, deliveries).await;
             timed_send(rt, stream, Message::Text(ack.to_string().into()))
                 .await
                 .is_ok()
@@ -1190,7 +1172,12 @@ fn restamp_mesh_labels(state: &mut State) {
     }
 }
 
-async fn handle_mesh_send(rt: &Shared, id: LinkId, v: &Value) -> Value {
+async fn handle_mesh_send(
+    rt: &Shared,
+    _id: LinkId,
+    v: &Value,
+    deliveries: &relay::Lanes<Value>,
+) -> Value {
     let req_id = v["id"].clone();
     let mid = str_field(v, "message_id");
     let to = str_field(v, "to");
@@ -1226,12 +1213,9 @@ async fn handle_mesh_send(rt: &Shared, id: LinkId, v: &Value) -> Value {
         "from_mode": str_field(v, "from_mode"),
         "message_id": mid
     });
-    let rt = rt.clone();
-    let to = to.to_string();
-    tokio::spawn(async move {
-        relay::deliver(rt, id, deliver).await;
-        let _ = to;
-    });
+    if deliveries.push(to, deliver).is_err() {
+        return error("unavailable", "delivery queue full");
+    }
     json!({
         "type": "send",
         "id": req_id,
@@ -1282,9 +1266,10 @@ fn sanitise_label(name: &str) -> String {
 }
 
 async fn timed_send(rt: &Shared, stream: &mut MeshStream, message: Message) -> Result<(), ()> {
-    tokio::select! {
-        result = stream.send(message) => result.map_err(|_| ()),
-        _ = rt.clock.sleep("intercom-mesh-write", WRITE_TIMEOUT) => Err(()),
+    let _ = rt;
+    match tokio::time::timeout(WRITE_TIMEOUT, stream.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
     }
 }
 
@@ -1304,7 +1289,6 @@ fn teardown(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u6
 
 fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
     let mut state = rt.state.lock().unwrap();
-    state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
     settle_generation(&mut state, id, generation);
     let current = state
         .mesh
@@ -1315,6 +1299,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
         state.mesh.wake.notify_waiters();
         return;
     }
+    state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
     state.mesh.arbitration.remove(&peer_id);
     let keep = state.links.contains(id) && state.links.get(id).mesh_configured;
     if state.links.contains(id) {

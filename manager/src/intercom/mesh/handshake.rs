@@ -251,6 +251,20 @@ impl Established {
             .map_err(|error| error.to_string())
     }
 
+    pub async fn read_text(&mut self) -> Result<String, String> {
+        use futures_util::StreamExt;
+        loop {
+            match self.stream.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Binary(_))) => {}
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    return Err("stream closed".into());
+                }
+            }
+        }
+    }
+
     pub async fn send_binary(&mut self, bytes: &[u8]) -> Result<(), String> {
         use futures_util::SinkExt;
         self.stream
