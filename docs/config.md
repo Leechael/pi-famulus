@@ -84,8 +84,8 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 |---|---|---|
 | `enabled` | `false` | Opt in to the plugin messaging features and daemon bridge. |
 | `server` | `"https://127.0.0.1:8443"` | Relay server URL. |
-| `token` | `""` | Enrollment token for `intercom enroll`, or an explicit device credential. A saved device credential for the same server takes precedence during normal bridge connections. Old shared tokens are not accepted by hosted servers. |
-| `name` | `""` | Device name used during enrollment and shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
+| `token` | `""` | Existing device credential for the legacy relay session. A saved device credential for the same server takes precedence. `/famulus` stores this as a redacted secret value; it no longer performs enrollment. |
+| `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
 | `tlsInsecure` | `false` | Disable normal relay TLS certificate verification. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
@@ -93,7 +93,7 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 | `mcpToken` | `""` | MCP bearer token. When empty, the daemon generates and privately stores a stable token. |
 | `mcpAllowNonLoopback` | `false` | Explicitly permit a non-loopback MCP listener. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
-| `localOnly` | `false` | Use only local sessions without a relay. Requires `enabled: true`; without this flag, missing enrollment is reported as an error. |
+| `localOnly` | `false` | Use only local sessions without a relay. Requires `enabled: true`; without this flag, a missing existing device credential is reported as an error. |
 | `eventLogSize` | `4096` | Maximum retained bridge event-log entries. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
 
@@ -110,22 +110,7 @@ The default socket is `$XDG_RUNTIME_DIR/pi-famulus/client.sock` when `XDG_RUNTIM
 
 A non-loopback `mcpListen` requires `mcpAllowNonLoopback: true` and a non-empty `mcpToken`. A webhook with a secret must use HTTPS or a loopback URL.
 
-### Hosted server enrollment
-
-Hosted servers exchange an operator-issued enrollment token for a per-device credential. A legacy shared token such as the old `dev-token` example is not a device credential.
-
-In `/famulus`, open **Messaging**, set **server**, then open **token** and enter the enrollment token. Pressing Enter immediately exchanges it for a device credential; the menu reports success or the server's error. The submitted token is not stored in `config.json`, and a successful exchange removes any old `messaging.token` value. Enrollment works while messaging is disabled and does not enable it. Because the token is not kept, the **token** row shows `enrolled · device <first 8 characters of the device id>` once the device is enrolled and `not enrolled` otherwise; entering a token on an enrolled device re-enrolls it.
-
-The CLI remains available for non-interactive registration:
-
-```bash
-pi-famulus intercom enroll --server https://relay.example.com --token <enrollment-token>
-pi-famulus intercom device
-```
-
-Both paths use the same enrollment implementation. It sends `device_id`, `name` (the hostname when unset), `token` and `client_version` to `POST /v1/enroll`, using the current messaging configuration, including `stateDir` and `tlsInsecure`. The returned device credential is saved privately in `messaging/device.json` (or the configured state directory), bound to that server, and is not printed. Failed exchanges leave existing configuration and credentials unchanged.
-
-For normal use, set `messaging.enabled` to `true` and `messaging.server` to the same server. Leave `messaging.token` empty; the bridge authenticates `/v1/relay` with the saved device credential. A credential saved for a different server is never used. Set `localOnly: true` explicitly if only same-machine messaging is wanted.
+The standalone hosted-server enrollment flow has been removed. During the temporary period before the legacy relay session itself is removed, an already-issued device credential may be supplied through `messaging.token` or loaded from a matching saved `device.json`. No command or `/famulus` action exchanges an enrollment token. Set `localOnly: true` explicitly if only same-machine messaging is wanted.
 
 `/famulus` distinguishes disabled messaging from connection failures and shows the latest relay error, including HTTP authentication failures. The plugin also reports failures without disabling shell, task or subagent features. Successful reconnection clears the previous connection error. While the relay is `disconnected` or `unavailable`, `/famulus` offers **Reconnect messaging now** (needs a current manager daemon), and the summary line shows a retry countdown. The pi footer shows one short line such as `msg: reconnecting · retry in 12s · <error>`, and a failure produces one notice per outage plus one when it is over, however the error text changes.
 
