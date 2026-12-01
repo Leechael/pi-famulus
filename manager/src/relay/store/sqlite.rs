@@ -904,11 +904,11 @@ impl Store for SqliteStore {
                 {
                     let mut statement = transaction
                         .prepare(
-                            "SELECT events.id, events.message_id, events.status\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id\n                                   AND next.id > messages.receipt_cursor_event_id)\n                             ORDER BY events.id LIMIT ?3",
+                            "SELECT events.id, events.message_id, events.status\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ('queued','accepted','held','unknown') AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id\n                                   AND next.id > messages.receipt_cursor_event_id)\n                             ORDER BY events.id LIMIT ?3",
                         )
                         .map_err(map_sql_error)?;
                     let rows = statement
-                        .query_map(params![lease.tenant_id, lease.device_id, remaining as i64], |row| {
+                        .query_map(params![lease.tenant_id, lease.device_id, remaining as i64, now], |row| {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
                         })
                         .map_err(map_sql_error)?;
