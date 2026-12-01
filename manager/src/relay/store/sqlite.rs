@@ -737,7 +737,7 @@ impl Store for SqliteStore {
             {
                 let mut statement = transaction
                     .prepare(
-                        "SELECT message_id, to_session_id, from_session, reply_to, from_mode, payload, status\n                         FROM messages WHERE tenant_id = ?1 AND to_device_id = ?2\n                           AND status IN ('queued','accepted','held','unknown') AND expires_at_ms > ?3\n                           AND delivery_claim_generation IS NULL\n                         ORDER BY created_at_ms, message_id LIMIT ?4",
+                        "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ('queued','accepted','held','unknown') AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id LIMIT ?4",
                     )
                     .map_err(map_sql_error)?;
                 let rows = statement
@@ -781,8 +781,8 @@ impl Store for SqliteStore {
                 }
                 let changed = transaction
                     .execute(
-                        "UPDATE messages SET delivery_claim_generation = ?3, delivery_claim_nonce = ?4, attempts = attempts + 1\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND delivery_claim_generation IS NULL",
-                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                        "UPDATE messages SET delivery_claim_generation = ?3, delivery_claim_nonce = ?4, attempts = attempts + 1\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND delivery_claim_generation IS NULL\n                           AND EXISTS (SELECT 1 FROM sessions WHERE sessions.tenant_id = messages.tenant_id\n                             AND sessions.session_id = messages.to_session_id\n                             AND sessions.owner_device_id = ?5 AND sessions.online = 1)",
+                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), lease.device_id],
                     )
                     .map_err(map_sql_error)?;
                 if changed == 1 {
