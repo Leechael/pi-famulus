@@ -1628,7 +1628,7 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     other.start();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let output = other.run(&["status", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1636,9 +1636,10 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
         if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
             break;
         }
-        assert!(Instant::now() < deadline, "other never connected");
+        assert!(Instant::now() < deadline, "other never connected: {status}");
         other.let_pass(250);
         root.let_pass(250);
+        leaf.let_pass(250);
     }
     let cwd = root.root.to_str().unwrap().to_string();
     let mut leaf_cli = leaf.connect();

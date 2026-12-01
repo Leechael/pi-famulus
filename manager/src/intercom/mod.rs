@@ -165,6 +165,20 @@ pub struct Idle {
     pub admitting: bool,
     pub superseded: bool,
 }
+impl State {
+    pub(in crate::intercom) fn retains_mesh_link(&self, id: link::LinkId) -> bool {
+        let Some(link) = self.links.try_get(id) else {
+            return false;
+        };
+        if link.mesh_configured || !link.control_outbox.is_empty() {
+            return true;
+        }
+        self.subscriptions.values().any(|record| {
+            record.remote_link == Some(id)
+                && (record.status == "subscribed" || record.admitting)
+        })
+    }
+}
 pub struct Runtime {
     pub cfg: Config,
     pub clock: crate::clock::Clock,

@@ -1511,16 +1511,30 @@ fn mesh_idle_notice_while_link_is_down_is_delivered_after_reconnect() {
     let addr = wait_listening(&root);
     let rt = mesh_rt();
     let established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let leaf_pid = daemon_status(&leaf)["pid"].as_i64().unwrap() as i32;
+    unsafe { libc::kill(leaf_pid, libc::SIGSTOP) };
     drop(established);
     drop(rt);
-    let dropped = Instant::now() + Duration::from_millis(200);
+    let dropped = Instant::now() + Duration::from_millis(500);
     while Instant::now() < dropped {
         if daemon_status(&root)["mesh"]["liveSockets"] == 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(
+        daemon_status(&root)["mesh"]["liveSockets"], 0,
+        "target still had a writer: {}",
+        daemon_status(&root)
+    );
     target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    assert_eq!(
+        daemon_status(&root)["mesh"]["liveSockets"], 0,
+        "watcher resumed before complete_idle: {}",
+        daemon_status(&root)
+    );
+    unsafe { libc::kill(leaf_pid, libc::SIGCONT) };
     wait_peer_state(&leaf, "connected");
     root.let_pass(IDLE_SETTLED_MS);
     leaf.let_pass(IDLE_SETTLED_MS);
@@ -1583,8 +1597,128 @@ fn mesh_idle_notice_mismatch(from: &str, watcher_id: &str, sub: Option<&str>) {
 }
 
 #[test]
-fn mesh_idle_notice_from_another_link_never_consumes_the_watch() {
-    mesh_idle_notice_mismatch("pi/root-session", "pi/watcher", None);
+fn mesh_idle_notice_from_a_third_member_never_consumes_the_ab_watch() {
+    mesh_third_member_idle_frame("idle_notice");
+}
+
+#[test]
+fn mesh_idle_cancel_from_a_third_member_never_consumes_the_ab_watch() {
+    mesh_third_member_idle_frame("idle_cancel");
+}
+
+fn mesh_third_member_idle_frame(kind: &str) {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let spoof = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    join_from(&root, &spoof, "spoof");
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&spoof), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"{kind}","id":"c1","subscription_id":"{id}","watcher":"pi/watcher","from":"pi/root-session","session_id":"pi/root-session","status":"idle"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    leaf.let_pass(500);
+    watcher.no_event();
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        "subscribed",
+        "{kind} from a third member completed the A-B watch"
+    );
+}
+
+#[test]
+fn mesh_idle_notice_on_the_watch_link_with_wrong_target_never_consumes() {
+    mesh_idle_notice_on_watch_link("pi/wrong", "pi/watcher");
+}
+
+#[test]
+fn mesh_idle_notice_on_the_watch_link_with_wrong_watcher_never_consumes() {
+    mesh_idle_notice_on_watch_link("pi/root-session", "pi/other");
+}
+
+fn mesh_idle_notice_on_watch_link(from: &str, watcher_id: &str) {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let _target = root.plugin("root-session", "busy");
+    root.let_pass(500);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi","status":"busy","notify_idle":true}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let watcher = root.plugin("watcher", "busy");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send_thread = std::thread::spawn({
+        let mut watcher = watcher;
+        move || {
+            let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+            let _ = tx.send((reply, watcher));
+        }
+    });
+    let subscribe = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("idle_subscribe never arrived")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "idle_subscribe" {
+                return value;
+            }
+        }
+    });
+    let sub_id = subscribe["subscription_id"].as_str().unwrap().to_string();
+    let rpc_id = subscribe["id"].as_str().unwrap().to_string();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_subscribe","id":"{rpc_id}","rpc_reply":true,"subscription_id":"{sub_id}","status":"subscribed"}}"#
+            ))
+            .await
+            .unwrap();
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_notice","subscription_id":"{sub_id}","watcher":"{watcher_id}","from":"{from}","status":"idle"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    let (subscribed, mut watcher) = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    send_thread.join().unwrap();
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    watcher.no_event();
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":sub_id}))["status"],
+        "subscribed"
+    );
 }
 
 #[test]
@@ -1713,6 +1847,98 @@ fn mesh_herdr_remote_messages_refuse_reaches_no_host_bytes() {
     let deadline = Instant::now() + Duration::from_millis(400);
     while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         panic!("refused herdr op reached the host: {request}");
+    }
+}
+
+#[test]
+fn mesh_host_refuses_herdr_when_its_remote_messages_is_refuse() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = super::herdr::Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "remote_messages = 'refuse'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    herdr.drain();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"session_create","id":"c1","name":"Created Pi","cwd":"{}","agent":"pi","args":["--offline"]}}"#,
+                root.root.to_str().unwrap()
+            ))
+            .await
+            .unwrap();
+        let reply = loop {
+            let text = established.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "c1" {
+                break value;
+            }
+        };
+        assert_eq!(reply["code"], "refused", "{reply}");
+    });
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        panic!("host refuse still reached Herdr: {request}");
+    }
+}
+
+#[test]
+fn mesh_host_refuses_non_agent_sessions_as_not_a_local_agent() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = super::herdr::Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "[[endpoint]]\nname = 'hook'\nurl = 'http://127.0.0.1:9'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    herdr.drain();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"agent_keys","id":"k1","session_id":"webhook/hook","keys":["c"]}"#,
+            )
+            .await
+            .unwrap();
+        let reply = loop {
+            let text = established.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "k1" {
+                break value;
+            }
+        };
+        let message = reply["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("not a local agent session"),
+            "wanted local-agent refusal, got {reply}"
+        );
+    });
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        assert_ne!(
+            request["method"], "agent.send_keys",
+            "non-agent op reached Herdr: {request}"
+        );
     }
 }
 
