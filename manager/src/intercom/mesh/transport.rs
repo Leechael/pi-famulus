@@ -1,7 +1,9 @@
+use super::commands::DEFAULT_MEMBER_VALIDITY_MS;
 use super::handshake::{
-    accept, dial, keep, Direction, HandshakeError, Keep, LocalIdentity, MeshStream,
+    accept, base64_decode, base64_encode, dial, keep, Direction, HandshakeError, Keep,
+    LocalIdentity, MeshStream,
 };
-use super::identity::{self, fingerprint, load_mesh, mesh_id, MeshIdentity, MeshStamp, SKEW_MS};
+use super::identity::{self, fingerprint, install_own_member, load_mesh, mesh_id, CredentialKind, MeshIdentity, MeshStamp, RootAuthority, SKEW_MS};
 use crate::intercom::config::MeshPeer;
 use crate::intercom::frame::MAX_FRAME;
 use crate::intercom::link::LinkId;
@@ -65,6 +67,7 @@ pub(in crate::intercom) struct MeshLive {
     wake: Arc<Notify>,
     pub local_not_after: Option<u64>,
     pub stamp: MeshStamp,
+    live_identity: Option<Arc<std::sync::RwLock<Arc<LocalIdentity>>>>,
 }
 
 impl Default for MeshLive {
@@ -85,6 +88,7 @@ impl Default for MeshLive {
             wake: Arc::new(Notify::new()),
             local_not_after: None,
             stamp: MeshStamp::default(),
+            live_identity: None,
         }
     }
 }
@@ -296,6 +300,7 @@ pub async fn run(rt: Shared, local: Arc<LocalIdentity>) {
                 ..PeerLive::default()
             })
             .collect();
+        state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
     }
     let inbound = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
     let mut stop = rt.stop.subscribe();
@@ -316,12 +321,12 @@ pub async fn run(rt: Shared, local: Arc<LocalIdentity>) {
             dialer_loop(rt, local, peer).await;
         }));
     }
-    let stamp = rt.state.lock().unwrap().mesh.stamp.clone();
     loop {
         if *stop.borrow() {
             break;
         }
-        if identity::mesh_stamp(&rt.cfg.state_dir) != stamp {
+        let expected = rt.state.lock().unwrap().mesh.stamp.clone();
+        if identity::mesh_stamp(&rt.cfg.state_dir) != expected {
             break;
         }
         tokio::select! {
@@ -448,6 +453,24 @@ fn release_source(rt: &Shared, ip: IpAddr) {
     }
 }
 
+fn current_local(rt: &Shared, fallback: &Arc<LocalIdentity>) -> Arc<LocalIdentity> {
+    rt.state
+        .lock()
+        .unwrap()
+        .mesh
+        .live_identity
+        .as_ref()
+        .and_then(|slot| slot.read().ok().map(|guard| guard.clone()))
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn adopt_stamp_if_current(rt: &Shared, expected: MeshStamp) {
+    let mut state = rt.state.lock().unwrap();
+    if identity::mesh_stamp(&rt.cfg.state_dir) == expected {
+        state.mesh.stamp = expected;
+    }
+}
+
 async fn inbound_handshake(
     rt: Shared,
     local: Arc<LocalIdentity>,
@@ -455,6 +478,7 @@ async fn inbound_handshake(
     ip: IpAddr,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let local = current_local(&rt, &local);
     if !wait_client_hello(&rt, &tcp).await {
         log_refusal(&rt, &ip.to_string(), "first-byte deadline");
         drop(permit);
@@ -500,14 +524,8 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer) {
         }
         if local_expired(&rt) {
             set_peer(&rt, &peer.address, |row| {
-                row.state = "backoff".into();
-                row.reason = "local credential expired".into();
+                row.reason = "credential expired, waiting for the root machine".into();
             });
-            tokio::select! {
-                _ = stop.changed() => return,
-                _ = rt.clock.sleep("intercom-mesh-dial", BACKOFF_MIN) => {}
-            }
-            continue;
         }
         set_peer(&rt, &peer.address, |row| {
             if row.state.starts_with("connected") {
@@ -517,7 +535,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer) {
             row.reason.clear();
             row.retry_at_ms = None;
         });
-        let outcome = dial_once(&rt, local.clone(), &peer).await;
+        let outcome = dial_once(&rt, current_local(&rt, &local), &peer).await;
         match outcome {
             DialOutcome::Up { lived_ms, peer_id } => {
                 if lived_ms >= HEALTHY_SESSION_MS {
@@ -625,6 +643,10 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer) -> D
     match dial(tcp, local.clone(), expected, now).await {
         Ok(established) => {
             let peer_id = mesh_id(&established.admitted.peer_spki);
+            if local_expired(rt) {
+                receive_renewal_credential(rt, established).await;
+                return DialOutcome::Lost { peer_id };
+            }
             match admit(rt, &local, established, Some(peer.address.clone()), false).await {
                 AdmitEnd::Kept { lived_ms } => DialOutcome::Up { lived_ms, peer_id },
                 AdmitEnd::Lost => DialOutcome::Lost { peer_id },
@@ -678,6 +700,10 @@ async fn admit(
     let mut stream = established.stream;
     if *rt.stop.subscribe().borrow() {
         close_replaced(&mut stream).await;
+        return AdmitEnd::Lost;
+    }
+    if admitted.renewal_only {
+        send_renewal_credential(rt, local, &admitted, &mut stream).await;
         return AdmitEnd::Lost;
     }
     let peer_spki = admitted.peer_spki.clone();
@@ -757,8 +783,10 @@ async fn admit(
                 let link = state.links.get_mut(id);
                 link.connection.generation = generation;
                 link.connection.message_ids = true;
+                link.connection.peer_not_after = not_after;
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
+                link.mesh_peer_spki = peer_spki.clone();
                 if configured_address.is_some() {
                     link.mesh_configured = true;
                 }
@@ -795,7 +823,18 @@ async fn admit(
         return AdmitEnd::Lost;
     }
     let started = rt.clock.now_ms();
-    session(rt.clone(), id, stream, peer_id, fp, not_after, generation).await;
+    session(
+        rt.clone(),
+        id,
+        stream,
+        peer_id,
+        fp,
+        not_after,
+        generation,
+        local.clone(),
+        admitted,
+    )
+    .await;
     let lived_ms = rt.clock.now_ms().saturating_sub(started);
     AdmitEnd::Kept { lived_ms }
 }
@@ -897,14 +936,197 @@ fn set_peer(rt: &Shared, address: &str, update: impl FnOnce(&mut PeerLive)) {
     }
 }
 
+async fn send_renewal_credential(
+    rt: &Shared,
+    local: &Arc<LocalIdentity>,
+    admitted: &super::handshake::Admitted,
+    stream: &mut MeshStream,
+) {
+    let now = rt.clock.now_ms();
+    let issued = tokio::task::spawn_blocking({
+        let dir = local.identity_dir().to_path_buf();
+        let presented = admitted.presented.clone();
+        let spki = admitted.peer_spki.clone();
+        move || {
+            let mut root = RootAuthority::load(&dir)?;
+            root.renew(&presented, &spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+        }
+    })
+    .await;
+    let Ok(Ok(credential)) = issued else {
+        close_replaced(stream).await;
+        return;
+    };
+    let expected = identity::mesh_stamp(&rt.cfg.state_dir);
+    adopt_stamp_if_current(rt, expected);
+    let frame = json!({
+        "type": "credential",
+        "v": 1,
+        "credential": base64_encode(credential.as_bytes())
+    });
+    let _ = tokio::time::timeout(
+        WRITE_TIMEOUT,
+        futures_util::SinkExt::send(stream, Message::Text(frame.to_string().into())),
+    )
+    .await;
+    close_replaced(stream).await;
+}
+
+async fn receive_renewal_credential(
+    rt: &Shared,
+    established: super::handshake::Established,
+) {
+    let mut stream = established.stream;
+    let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, stream.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    break;
+                };
+                if str_field(&value, "type") == "credential" {
+                    handle_own_credential(rt, &value).await;
+                    break;
+                }
+                if !matches!(str_field(&value, "type"), "" | "credential") {
+                    break;
+                }
+            }
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {}
+            _ => break,
+        }
+    }
+    close_replaced(&mut stream).await;
+}
+
+async fn issue_first_member(
+    rt: &Shared,
+    local: &Arc<LocalIdentity>,
+    admitted: &super::handshake::Admitted,
+    out: &mpsc::Sender<Message>,
+) {
+    let now = rt.clock.now_ms();
+    let issued = tokio::task::spawn_blocking({
+        let dir = local.identity_dir().to_path_buf();
+        let presented = admitted.presented.clone();
+        let spki = admitted.peer_spki.clone();
+        move || {
+            let mut root = RootAuthority::load(&dir)?;
+            root.admit_first(&presented, &spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+        }
+    })
+    .await;
+    let Ok(Ok(credential)) = issued else {
+        return;
+    };
+    let expected = identity::mesh_stamp(&rt.cfg.state_dir);
+    adopt_stamp_if_current(rt, expected);
+    let frame = json!({
+        "type": "credential",
+        "v": 1,
+        "credential": base64_encode(credential.as_bytes())
+    });
+    let _ = enqueue_write(out, Message::Text(frame.to_string().into())).await;
+}
+
+async fn handle_own_credential(rt: &Shared, v: &Value) {
+    if v["v"] != 1 {
+        return;
+    }
+    let Some(bytes) = v["credential"].as_str().and_then(base64_decode) else {
+        return;
+    };
+    let live = {
+        let state = rt.state.lock().unwrap();
+        state.mesh.live_identity.clone()
+    };
+    let Some(live) = live else {
+        return;
+    };
+    let local = live.read().unwrap().clone();
+    let current = rt.state.lock().unwrap().mesh.local_not_after.unwrap_or(0);
+    let now = rt.clock.now_ms();
+    let installed = tokio::task::spawn_blocking({
+        let dir = local.identity_dir().to_path_buf();
+        let root = local.root_spki().to_vec();
+        let device = local.device_spki().to_vec();
+        move || install_own_member(&dir, &root, &device, &bytes, now, current)
+    })
+    .await;
+    let Ok(Ok((presentation, not_after))) = installed else {
+        return;
+    };
+    {
+        let mut slot = live.write().unwrap();
+        *slot = slot.with_replaced_presentation(presentation.clone());
+    }
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.local_not_after = Some(not_after);
+    }
+    let expected = identity::mesh_stamp(&rt.cfg.state_dir);
+    adopt_stamp_if_current(rt, expected);
+    broadcast_presentation(rt, &presentation);
+}
+
+fn handle_presentation(rt: &Shared, id: LinkId, v: &Value) {
+    if v["v"] != 1 {
+        return;
+    }
+    let Some(bytes) = v["presentation"].as_str().and_then(base64_decode) else {
+        return;
+    };
+    let now = rt.clock.now_ms();
+    let (root, spki) = {
+        let state = rt.state.lock().unwrap();
+        let root = state
+            .mesh
+            .live_identity
+            .as_ref()
+            .and_then(|slot| slot.read().ok().map(|local| local.root_spki().to_vec()))
+            .unwrap_or_default();
+        if !state.links.contains(id) {
+            return;
+        }
+        (root, state.links.get(id).mesh_peer_spki.clone())
+    };
+    let Ok(verified) = identity::verify(&root, Some(&bytes), &spki, now) else {
+        return;
+    };
+    let mut state = rt.state.lock().unwrap();
+    if !state.links.contains(id) {
+        return;
+    }
+    let connection = &mut state.links.get_mut(id).connection;
+    if verified.not_after > connection.peer_not_after {
+        connection.peer_not_after = verified.not_after;
+        state.mesh.wake.notify_waiters();
+    }
+}
+
+fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
+    let frame = json!({
+        "type": "presentation",
+        "v": 1,
+        "presentation": base64_encode(presentation)
+    });
+    rt.state.lock().unwrap().links.try_send_all_mesh(frame);
+}
+
 async fn session(
     rt: Shared,
     id: LinkId,
     mut stream: MeshStream,
     peer_id: [u8; 32],
     fp: String,
-    not_after: u64,
+    _not_after: u64,
     generation: u64,
+    local: Arc<LocalIdentity>,
+    admitted: super::handshake::Admitted,
 ) {
     let (tx, mut rx) = mpsc::channel::<crate::intercom::Push>(128);
     {
@@ -954,7 +1176,9 @@ async fn session(
         teardown(&rt, id, peer_id, &fp, generation);
         return;
     }
-    let expiry = not_after.saturating_add(SKEW_MS);
+    if admitted.kind == CredentialKind::First {
+        issue_first_member(&rt, &local, &admitted, &out_tx).await;
+    }
     let mut ping_deadline = rt
         .clock
         .now_ms()
@@ -971,6 +1195,19 @@ async fn session(
             return;
         }
         let now = rt.clock.now_ms();
+        let expiry = {
+            let state = rt.state.lock().unwrap();
+            if !state.links.contains(id) {
+                0
+            } else {
+                state
+                    .links
+                    .get(id)
+                    .connection
+                    .peer_not_after
+                    .saturating_add(SKEW_MS)
+            }
+        };
         if now >= expiry {
             let _ = enqueue_write(&out_tx, Message::Close(None)).await;
             teardown(&rt, id, peer_id, &fp, generation);
@@ -1191,6 +1428,14 @@ async fn dispatch_frame(
         }
         "receipt" => {
             handle_mesh_receipt(rt, id, &v).await;
+            true
+        }
+        "credential" => {
+            handle_own_credential(rt, &v).await;
+            true
+        }
+        "presentation" => {
+            handle_presentation(rt, id, &v);
             true
         }
         "error" => true,

@@ -3,7 +3,7 @@ use serde_json::json;
 use pi_famulus::intercom::config::Config;
 use pi_famulus::intercom::mesh::commands::{create, invite, join, revoke};
 use pi_famulus::intercom::mesh::handshake::{dial, LocalIdentity};
-use pi_famulus::intercom::mesh::identity::{fingerprint, load_mesh, MeshIdentity};
+use pi_famulus::intercom::mesh::identity::{fingerprint, load_mesh, CredentialKind, MeshIdentity};
 use pi_famulus::intercom::mesh::{
     FIRST_BYTE_MS, PING_INTERVAL_MS, PONG_WAIT_MS, PRE_ADMISSION_LIMIT,
 };
@@ -223,6 +223,37 @@ fn mesh_new_session_is_published_during_steady_send_traffic() {
         "late session never listed under traffic: {:?}",
         leaf.sessions()
     );
+}
+
+#[test]
+fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(1_000);
+    leaf.let_pass(1_000);
+    wait_listed(&leaf, "pi/root-session");
+    let mesh_dir = leaf.root.join("state/mesh");
+    let MeshIdentity::Ready(loaded) = load_mesh(&mesh_dir) else {
+        panic!("leaf mesh identity missing after connect");
+    };
+    assert_eq!(loaded.kind, CredentialKind::Member, "leaf still on First");
+    assert!(
+        loaded.not_after >= 6 * 86_400_000,
+        "member lifetime too short: {}",
+        loaded.not_after
+    );
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "after-upgrade"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "after-upgrade", "{deliver}");
 }
 
 #[test]

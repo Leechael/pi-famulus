@@ -1118,6 +1118,24 @@ pub fn root_key_present(dir: &Path) -> bool {
     dir.join(ROOT_KEY_FILE).exists()
 }
 
+/// Replace `mesh-membership.bin` with a newer root-issued Member credential.
+pub fn install_own_member(
+    dir: &Path,
+    trusted_root: &[u8],
+    device_spki: &[u8],
+    presented: &[u8],
+    now_ms: u64,
+    current_not_after: u64,
+) -> Result<(Vec<u8>, u64), IdentityError> {
+    let verified = verify(trusted_root, Some(presented), device_spki, now_ms)
+        .map_err(|_| IdentityError::Malformed)?;
+    if verified.kind != CredentialKind::Member || verified.not_after <= current_not_after {
+        return Err(IdentityError::Malformed);
+    }
+    private_write(&dir.join(MEMBERSHIP_FILE), presented)?;
+    Ok((presented.to_vec(), verified.not_after))
+}
+
 /// Remove the mesh identity directory atomically: rename, then delete.
 pub fn forget_mesh(dir: &Path) -> Result<(), IdentityError> {
     if let Some(parent) = dir.parent() {
