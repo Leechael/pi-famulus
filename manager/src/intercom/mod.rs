@@ -431,11 +431,6 @@ pub(crate) fn adopt_identity_credential(
         && identity.server.trim_end_matches('/') == cfg.server.trim_end_matches('/')
     {
         cfg.token = identity.credential.clone();
-    } else if cfg.token.is_empty() {
-        return Err(
-            "no saved device credential applies; configure messaging.token with an existing device credential for the selected server"
-                .into(),
-        );
     }
     Ok(())
 }
@@ -444,16 +439,6 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
     let config = c.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&c);
     let mesh_cfg = mesh::transport::mesh_configured(&c);
-    if !c.local_only && !mesh_cfg && c.server.is_empty() {
-        return Err("server URL is required".into());
-    }
-    if !c.local_only && !mesh_cfg && c.token.is_empty() && !c.state_dir.join("device.json").exists()
-    {
-        return Err(
-            "no saved device credential applies; configure messaging.token with an existing device credential, or use --local-only for local messages"
-                .into(),
-        );
-    }
     let identity = Identity::load(&c.state_dir)?;
     let mut cfg = c;
     adopt_identity_credential(&mut cfg, &identity)?;
@@ -468,10 +453,11 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
         Some(error) => format!("error: {error}"),
         None => "disabled".into(),
     };
-    if !cfg.local_only && !mesh_cfg && cfg.token.is_empty() {
-        return Err(
-            "no saved device credential applies; configure messaging.token with an existing device credential, or use --local-only for local messages"
-                .into(),
+    let leftover = cfg.leftover_relay_keys();
+    if !leftover.is_empty() {
+        eprintln!(
+            "intercom: leftover relay settings ignored: {}",
+            leftover.join(", ")
         );
     }
     let host = config::hostname();
@@ -575,11 +561,6 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
         let rt = runtime.clone();
         running.tasks.push(tokio::spawn(async move {
             mesh::transport::supervise(rt).await;
-        }));
-    } else if !mesh_cfg && !runtime.cfg.local_only {
-        let rt = runtime.clone();
-        running.tasks.push(tokio::spawn(async move {
-            relay::supervise(rt).await;
         }));
     }
     Ok(running)
@@ -1140,6 +1121,10 @@ impl Runtime {
         }
         if mesh::transport::mesh_configured(&self.cfg) {
             report["mesh"] = self.state.lock().unwrap().mesh.report();
+        }
+        let leftover = self.cfg.leftover_relay_keys();
+        if !leftover.is_empty() {
+            report["legacyRelayIgnored"] = json!(leftover);
         }
         report
     }

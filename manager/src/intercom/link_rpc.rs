@@ -297,8 +297,35 @@ pub(super) async fn send_on(
         }
     }
 }
-pub async fn call(rt: &Runtime, req: Value) -> Result<Value, String> {
-    call_on_link(rt, LinkId::LegacyRelay, req).await
+pub async fn call(rt: &Runtime, mut req: Value) -> Result<Value, String> {
+    let to = {
+        let to = str_field(&req, "to");
+        if to.is_empty() {
+            str_field(&req, "session_id").to_string()
+        } else {
+            to.to_string()
+        }
+    };
+    if to.is_empty() {
+        return Err("not connected to relay".into());
+    }
+    let link_id = match rt.resolve_with_link(&to).await {
+        Ok((_, Some(link_id))) => link_id,
+        Ok((_, None)) => return Err("not connected to relay".into()),
+        Err(error) => return Err(error),
+    };
+    let inbound = req["type"] == "inbound";
+    if inbound && matches!(link_id, LinkId::Mesh(_)) {
+        req["type"] = json!("send");
+        if str_field(&req, "to").is_empty() {
+            req["to"] = json!(to);
+        }
+    }
+    let mut out = call_on_link(rt, link_id, req).await?;
+    if inbound {
+        out["type"] = json!("inbound");
+    }
+    Ok(out)
 }
 pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Result<Value, String> {
     let link_id = {
@@ -313,22 +340,7 @@ pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Res
         {
             id
         } else {
-            let mesh = state.links.mesh_count() > 0;
-            state
-                .links
-                .link_for_machine(machine)
-                .or_else(|| {
-                    if mesh {
-                        None
-                    } else {
-                        state.links.sole_link()
-                    }
-                })
-                .ok_or(if mesh {
-                    "unknown machine"
-                } else {
-                    "remote machine link is ambiguous or unavailable"
-                })?
+            return Err("unknown machine".into());
         }
     };
     call_on_link(rt, link_id, req).await

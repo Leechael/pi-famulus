@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-fn configure_mesh(fixture: &Fixture, extra: &str) {
+pub(crate) fn configure_mesh(fixture: &Fixture, extra: &str) {
     fixture.config(extra);
     let path = fixture.root.join("client.toml");
     let text = fs::read_to_string(&path)
@@ -29,12 +29,12 @@ fn mesh_home(fixture: &Fixture) -> Config {
     }
 }
 
-fn provision_root(fixture: &Fixture, name: &str) {
+pub(crate) fn provision_root(fixture: &Fixture, name: &str) {
     fs::create_dir_all(fixture.root.join("state")).unwrap();
     create(&mesh_home(fixture), Some(name), 0).unwrap();
 }
 
-fn join_from(root: &Fixture, member: &Fixture, name: &str) {
+pub(crate) fn join_from(root: &Fixture, member: &Fixture, name: &str) {
     fs::create_dir_all(member.root.join("state")).unwrap();
     let token = invite(&mesh_home(root), Some("1h"), false, 0)
         .unwrap()
@@ -48,7 +48,7 @@ fn daemon_status(fixture: &Fixture) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn wait_listening(fixture: &Fixture) -> String {
+pub(crate) fn wait_listening(fixture: &Fixture) -> String {
     let deadline = fixture.deadline(TIMEOUT);
     loop {
         let status = daemon_status(fixture);
@@ -66,7 +66,7 @@ fn wait_listening(fixture: &Fixture) -> String {
     }
 }
 
-fn wait_peer_state(fixture: &Fixture, needle: &str) {
+pub(crate) fn wait_peer_state(fixture: &Fixture, needle: &str) {
     let deadline = fixture.deadline(TIMEOUT);
     loop {
         let status = daemon_status(fixture);
@@ -3292,7 +3292,7 @@ fn test_b64(data: &[u8]) -> String {
     out
 }
 
-fn local_identity(fixture: &Fixture) -> std::sync::Arc<LocalIdentity> {
+pub(crate) fn local_identity(fixture: &Fixture) -> std::sync::Arc<LocalIdentity> {
     LocalIdentity::from_loaded(ready_mesh(fixture))
 }
 
@@ -3333,14 +3333,14 @@ fn wait_peer_state_for(fixture: &Fixture, needle: &str, budget: Duration) {
     }
 }
 
-fn mesh_rt() -> tokio::runtime::Runtime {
+pub(crate) fn mesh_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
 }
 
-fn dial_on(
+pub(crate) fn dial_on(
     rt: &tokio::runtime::Runtime,
     local: std::sync::Arc<LocalIdentity>,
     addr: &str,
@@ -4008,33 +4008,57 @@ fn redial_after_link_ends_follows_backoff() {
     );
 }
 
-fn probe_legacy(probe: &std::net::TcpListener, fixture: &Fixture) -> bool {
-    fixture.let_pass(5_000);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    probe.set_nonblocking(true).unwrap();
-    while Instant::now() < deadline {
-        if probe.accept().is_ok() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    false
-}
+
 
 #[test]
-fn legacy_connects_without_mesh_within_three_seconds() {
+fn leftover_relay_settings_are_ignored_and_do_not_dial() {
     let mut fixture = Fixture::new();
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.set_nonblocking(true).unwrap();
     let server = format!("http://{}", probe.local_addr().unwrap());
-    fixture.config(&format!("server = '{server}'\ntoken = 'legacy-token'\n"));
+    fixture.config(&format!("server = '{server}'\ntoken = 'leftover-token'\n"));
     let path = fixture.root.join("client.toml");
     let text = fs::read_to_string(&path)
         .unwrap()
         .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     fixture.start();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        assert!(
+            probe.accept().is_err(),
+            "leftover server accepted a connection"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut sender = fixture.plugin("sender", "idle");
+    let mut target = fixture.plugin("target", "idle");
+    sender.ok(json!({"op":"send","to":"pi/target","body":"local-leftover"}));
+    assert_eq!(target.event("deliver")["body"], "local-leftover");
+    let status = daemon_status(&fixture);
+    let ignored = status["legacyRelayIgnored"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert!(
-        probe_legacy(&probe, &fixture),
-        "legacy control did not connect within 3s real time after 5s daemon time"
+        ignored.iter().any(|k| k == "server"),
+        "server not reported ignored: {status}"
+    );
+    assert!(
+        ignored.iter().any(|k| k == "token"),
+        "token not reported ignored: {status}"
+    );
+    let logs = [
+        fixture.root.join("serve.log"),
+        fixture.root.join("manager/manager.log"),
+        fixture.root.join("manager/daemon.stderr"),
+    ]
+    .iter()
+    .map(|path| fs::read_to_string(path).unwrap_or_default())
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(
+        logs.contains("leftover relay settings ignored"),
+        "{logs}"
     );
 }

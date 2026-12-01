@@ -95,38 +95,6 @@ fn relay_log_lines(home: &Home) -> usize {
 /// The extension spawns the daemon with pipes it reads; when that pi exits
 /// the peers vanish. The daemon must keep working and log to manager.log.
 #[test]
-fn daemon_whose_spawner_pipes_are_gone_keeps_relaying_and_logs_to_manager_log() {
-    let (server, attempts) = rejecting_relay();
-    let home = messaging_home("dead-spawner", json!({"server": server, "token": "bootstrap"}));
-    let (out_child, out_parent) = UnixStream::pair().unwrap();
-    let (err_child, err_parent) = UnixStream::pair().unwrap();
-    let mut spawn = command(&home);
-    spawn.stdout(Stdio::from(std::os::fd::OwnedFd::from(out_child)));
-    spawn.stderr(Stdio::from(std::os::fd::OwnedFd::from(err_child)));
-    let daemon = home.adopt(spawn.spawn().expect("spawn daemon"));
-    let mut conn = status_conn(&home);
-    assert!(
-        poll_true(S(5), || attempts.load(Ordering::SeqCst) == 1 && relay_log_lines(&home) == 1),
-        "first relay failure must be logged to manager.log, not the spawner's pipe: {}",
-        fs::read_to_string(home.path.join("manager.log")).unwrap_or_default()
-    );
-    // The spawning pi exits: both pipe peers disappear.
-    drop(out_parent);
-    drop(err_parent);
-    // A new failure after that point must still be logged and not kill relaying.
-    conn.request_ok(json!({"type":"messaging_reconnect"}));
-    assert!(
-        poll_true(S(5), || attempts.load(Ordering::SeqCst) == 2 && relay_log_lines(&home) == 2),
-        "a relay failure after the spawner left was lost: {}",
-        fs::read_to_string(home.path.join("manager.log")).unwrap_or_default()
-    );
-    assert!(pid_alive(daemon.id()), "daemon died after its spawner's pipes closed");
-    assert_eq!(messaging_status(&mut conn)["state"], "disconnected");
-}
-
-/// Output printed before the daemon commits to serving still reaches the
-/// spawner: the extension reads it until the socket is ready.
-#[test]
 fn contention_line_still_reaches_the_spawners_pipe() {
     // Nothing here is timed: under test-clock the first daemon's 5s idle
     // shutdown is on the manual clock and never fires.
@@ -181,30 +149,6 @@ fn proto_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
-}
-
-#[test]
-fn status_reports_the_enrolled_device_id_only_for_the_configured_server() {
-    let (server, _attempts) = rejecting_relay();
-    for (identity_server, expected) in [(server.clone(), "0b6c1a52-8f0e-4a4e-9a52-3f4c7f1d2e11"), ("http://other.invalid".to_string(), "")] {
-        let home = messaging_home("device-id", json!({"server": server, "token": "bootstrap"}));
-        let device = json!({"device_id":"0b6c1a52-8f0e-4a4e-9a52-3f4c7f1d2e11","credential":"enrolled","server":identity_server});
-        let path = home.path.join("state/device.json");
-        fs::write(&path, serde_json::to_vec(&device).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let _daemon = home.adopt(command(&home).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-        let mut conn = status_conn(&home);
-        let status = poll_until(S(5), || {
-            let status = messaging_status(&mut conn);
-            (status["state"] != "unavailable").then_some(status)
-        })
-        .unwrap_or_else(|| panic!("{}: {}", identity_server, messaging_status(&mut conn)));
-        assert_eq!(
-            status.get("device_id").and_then(Value::as_str).unwrap_or(""),
-            expected,
-            "{status}"
-        );
-    }
 }
 
 #[test]

@@ -1012,7 +1012,6 @@ fn duplicate_claude_session_ids_refuse_remote_policy_before_relay_body() {
     );
     let _marker = ClaudePeer::with_flags(&fixture, &[]);
     super::super::network::start_relay_options_env(&mut fixture, &relay, "", &[], &[]);
-    relay.request("register");
     fixture.wait_session("pi/remote");
     fixture.wait_session("claude/native-fixture");
     assert!(
@@ -1061,7 +1060,6 @@ fn claude_ai_oauth_source_fails_closed_before_relay_body() {
     .unwrap();
     let _native = ClaudePeer::new(&fixture);
     super::super::network::start_relay_options_env(&mut fixture, &relay, "", &[], &[]);
-    relay.request("register");
     fixture.wait_session("pi/remote");
     fixture.wait_session("claude/native-fixture");
     let refused = fixture.connect().call(

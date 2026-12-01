@@ -323,36 +323,59 @@ impl Port {
                     return Err("session is unpublished".into());
                 }
                 let mid = uuid::Uuid::new_v4().to_string();
-                let result=super::relay::call(&self.rt,json!({"type":"inbound","message_id":mid,"session_id":id,"from":id,"body":req["body"].as_str().unwrap_or(""),"reply_to":req["reply_to"].as_str().unwrap_or("")})).await;
-                match result {
+                let result = match self.rt.resolve_with_link(&id).await {
+                    Ok((_, None)) => Ok(json!({
+                        "type":"inbound",
+                        "message_id":mid,
+                        "status":"accepted"
+                    })),
+                    Ok((_, Some(_))) => {
+                        super::relay::call(
+                            &self.rt,
+                            json!({
+                                "type":"inbound",
+                                "message_id":mid,
+                                "session_id":id,
+                                "from":id,
+                                "body":req["body"].as_str().unwrap_or(""),
+                                "reply_to":req["reply_to"].as_str().unwrap_or("")
+                            }),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                let status = match result {
                     Ok(response)
                         if response["type"] == "inbound"
                             && response["message_id"] == mid
                             && matches!(str_field(&response, "status"), "accepted" | "queued") =>
                     {
-                        self.rt
-                            .record_status(&mid, str_field(&response, "status"), true);
+                        let status = str_field(&response, "status").to_string();
+                        self.rt.record_status(&mid, &status, true);
+                        status
                     }
-                    Ok(_) => self.rt.record(
-                        "error",
-                        &mid,
-                        &id,
-                        "protocol error: invalid inbound acknowledgement",
-                    ),
-                    Err(error) => {
-                        self.rt.record_status(
+                    Ok(_) => {
+                        self.rt.record(
+                            "error",
                             &mid,
-                            if error.contains("not connected") {
-                                "unavailable"
-                            } else {
-                                "unknown"
-                            },
-                            true,
+                            &id,
+                            "protocol error: invalid inbound acknowledgement",
                         );
-                        self.rt.record("error", &mid, &id, &error);
+                        "unknown".into()
                     }
-                }
-                Ok(json!({}))
+                    Err(error) => {
+                        let status = if error.contains("not connected") {
+                            "unavailable"
+                        } else {
+                            "unknown"
+                        };
+                        self.rt.record_status(&mid, status, true);
+                        self.rt.record("error", &mid, &id, &error);
+                        status.into()
+                    }
+                };
+                Ok(json!({"message_id":mid,"status":status}))
             }
             "receipt" => {
                 if self.bound.is_empty() {
