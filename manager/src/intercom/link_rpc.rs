@@ -129,7 +129,7 @@ pub(super) async fn enqueue_control_on(
     }
 }
 pub(super) fn status_from_call_error(error: &str) -> &'static str {
-    if error == "not connected to peer" {
+    if matches!(error, "not connected to peer" | "link connection changed before send") {
         return "unavailable";
     }
     let code = error.split_once(':').map(|(code, _)| code).unwrap_or(error);
@@ -259,17 +259,12 @@ pub async fn call(rt: &Runtime, mut req: Value) -> Result<Value, String> {
 pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Result<Value, String> {
     let link_id = {
         let state = rt.state.lock().unwrap();
-        if let Ok(Some(id)) = state.links.mesh_for_label(machine) {
-            id
-        } else if let Some((id, _, _)) = state
-            .links
-            .mesh_identity_rows()
-            .into_iter()
-            .find(|(_, _, fp)| fp == machine)
-        {
-            id
-        } else {
-            return Err("unknown machine".into());
+        match state.links.mesh_for_label(machine) {
+            Ok(Some(id)) => id,
+            Err(candidates) => return Err(format!("ambiguous machine {machine:?}: {candidates:?}")),
+            Ok(None) => state.links.mesh_identity_rows().into_iter()
+                .find_map(|(id, _, fp)| (fp == machine).then_some(id))
+                .ok_or("unknown machine")?,
         }
     };
     call_on_link(rt, link_id, req).await
