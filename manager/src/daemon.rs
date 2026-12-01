@@ -4379,8 +4379,7 @@ fn mesh_identity_changed(
     current: &crate::intercom::Running,
     state_dir: &std::path::Path,
 ) -> bool {
-    current.runtime.mesh_directory_stamp()
-        != crate::intercom::mesh::identity::mesh_stamp(state_dir)
+    current.runtime.mesh_identity_changed(state_dir)
 }
 fn identity_changed_since(
     current: &crate::intercom::config::Identity,

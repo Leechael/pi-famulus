@@ -24,12 +24,20 @@ impl Default for Links {
 }
 
 impl Links {
+    pub(super) fn try_get(&self, id: LinkId) -> Option<&LinkState> {
+        self.0.get(&id)
+    }
+
+    pub(super) fn try_get_mut(&mut self, id: LinkId) -> Option<&mut LinkState> {
+        self.0.get_mut(&id)
+    }
+
     pub(super) fn get(&self, id: LinkId) -> &LinkState {
-        &self.0[&id]
+        self.try_get(id).expect("link must be registered")
     }
 
     pub(super) fn get_mut(&mut self, id: LinkId) -> &mut LinkState {
-        self.0.get_mut(&id).expect("link must be registered")
+        self.try_get_mut(id).expect("link must be registered")
     }
 
     pub(super) fn insert(&mut self, id: LinkId) {

@@ -42,11 +42,26 @@ pub struct MeshStamp {
 }
 
 pub fn mesh_stamp(state_dir: &Path) -> MeshStamp {
-    let dir = state_dir.join("mesh");
+    mesh_dir_stamp(&state_dir.join("mesh"))
+}
+
+pub fn mesh_dir_stamp(dir: &Path) -> MeshStamp {
     MeshStamp {
         membership: file_stamp(&dir.join(MEMBERSHIP_FILE)),
         registry: file_stamp(&dir.join(REGISTRY_FILE)),
     }
+}
+
+/// True when `after` is this process's registry write: registry still present
+/// and membership was not replaced by someone else.
+pub fn own_registry_write(before: &MeshStamp, after: &MeshStamp) -> bool {
+    after.registry.is_some() && before.membership == after.membership
+}
+
+/// True when `after` is this process's membership write: membership still
+/// present and registry was not replaced by someone else.
+pub fn own_membership_write(before: &MeshStamp, after: &MeshStamp) -> bool {
+    after.membership.is_some() && before.registry == after.registry
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, u64)> {
@@ -1164,7 +1179,13 @@ pub fn install_own_member(
     if verified.kind != CredentialKind::Member || verified.not_after <= current_not_after {
         return Err(IdentityError::Malformed);
     }
+    if !dir.join(DEVICE_KEY_FILE).exists() {
+        return Err(IdentityError::Io);
+    }
     private_write(&dir.join(MEMBERSHIP_FILE), presented)?;
+    if !dir.join(DEVICE_KEY_FILE).exists() {
+        return Err(IdentityError::Io);
+    }
     Ok((presented.to_vec(), verified.not_after))
 }
 
@@ -1389,8 +1410,29 @@ pub fn renewal_due(presented: &[u8], now_ms: u64) -> Result<bool, VerifyError> {
         }
         _ => return Err(VerifyError::Malformed),
     };
-    let half_life = not_before + (not_after - not_before) / 2;
-    Ok(now_ms > half_life)
+    Ok(now_ms > renewal_half_life(not_before, not_after))
+}
+
+fn renewal_half_life(not_before: u64, not_after: u64) -> u64 {
+    not_before + (not_after - not_before) / 2
+}
+
+/// When this credential should be renewed (half-life).
+pub fn renewal_due_at(presented: &[u8]) -> Result<u64, VerifyError> {
+    let (not_before, not_after) = match presented.first().copied() {
+        Some(MEMBER_BUNDLE_KIND) => {
+            let (_, statement) = parse_member_bundle(presented)?;
+            let payload = parse_member(&statement.payload)?;
+            (payload.not_before, payload.not_after)
+        }
+        Some(FIRST_BUNDLE_KIND) => {
+            let (_, _, statement) = parse_first_bundle(presented)?;
+            let payload = parse_first(&statement.payload)?;
+            (payload.not_before, payload.not_after)
+        }
+        _ => return Err(VerifyError::Malformed),
+    };
+    Ok(renewal_half_life(not_before, not_after))
 }
 
 fn verify_first(

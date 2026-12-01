@@ -246,6 +246,7 @@ impl Port {
                         },
                     );
                 }
+                super::mesh::transport::note_local_sessions_changed(&self.rt);
                 self.bound = id.clone();
                 for (watcher, epoch) in cancelled {
                     self.rt.cancel_idle_watcher(&watcher, epoch).await;
@@ -272,6 +273,7 @@ impl Port {
                 };
                 self.bound.clear();
                 if let Some((watcher, epoch)) = removed {
+                    super::mesh::transport::note_local_sessions_changed(&self.rt);
                     self.rt.cancel_idle_watcher(&watcher, epoch).await;
                     self.rt.native.source_unpublished(&watcher, conn, epoch).await;
                 }

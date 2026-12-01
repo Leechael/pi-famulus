@@ -560,6 +560,12 @@ impl Runtime {
     pub fn mesh_directory_stamp(&self) -> mesh::identity::MeshStamp {
         self.state.lock().unwrap().mesh.stamp.clone()
     }
+    pub fn mesh_identity_changed(&self, state_dir: &std::path::Path) -> bool {
+        let gate = self.state.lock().unwrap().mesh.identity_gate.clone();
+        let _gate = gate.lock().unwrap();
+        self.state.lock().unwrap().mesh.stamp
+            != mesh::identity::mesh_stamp(state_dir)
+    }
     fn generated_mcp_token_file(&self) -> String {
         let path = self.cfg.state_dir.join(config::MCP_TOKEN_FILE);
         match std::fs::read_to_string(&path) {
