@@ -1834,6 +1834,22 @@ async fn session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 };
+                // A newly registered local sender may send before the next
+                // debounced snapshot. Publish its ownership before the send.
+                if str_field(&packet.value, "type") == "send"
+                    && !str_field(&packet.value, "reply_to").is_empty()
+                    && !publish_snapshot(
+                        &rt,
+                        &out_tx,
+                        &mut last_snapshot,
+                        &mut last_publish_ms,
+                        &mut snapshot_oversize_logged,
+                    )
+                    .await
+                {
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                    return;
+                }
                 let rpc_id = str_field(&packet.value, "id").to_string();
                 let text = packet.value.to_string();
                 let sent = enqueue_write(&out_tx, Message::Text(text.into())).await;
@@ -2215,7 +2231,8 @@ fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
             } else if local.iter().any(|id| id == sid) {
                 return None;
             }
-            row["machine_id"] = json!(label.clone());
+            row["machine_id"] = json!(label);
+            row["machine_name"] = json!(label);
             Some(row)
         })
         .collect();
@@ -2237,14 +2254,15 @@ fn restamp_mesh_labels(state: &mut State) {
         let Some(link) = state.links.try_get_mut(*id) else { continue };
         link.mesh_label = label.clone();
         for row in &mut link.connection.directory {
-            row["machine_id"] = json!(label.clone());
+            row["machine_id"] = json!(label);
+            row["machine_name"] = json!(label);
         }
     }
 }
 
 async fn handle_mesh_send(
     rt: &Shared,
-    _id: LinkId,
+    id: LinkId,
     v: &Value,
     deliveries: &engine::Lanes<Value>,
 ) -> Value {
@@ -2260,80 +2278,73 @@ async fn handle_mesh_send(
             "message": message
         })
     };
+    if v.get("as").is_some() {
+        return error("refused", "mesh send cannot override sender identity with as");
+    }
     if rt.cfg.remote_messages == "refuse" {
         return error("refused", "cross-machine operation refused: remote_messages=refuse");
     }
     if mid.is_empty() || to.is_empty() {
         return error("protocol", "send requires message_id and to");
     }
-    let (session_id, webhook) = match rt.resolve_with_link(to).await {
-        Ok((row, None)) => {
-            let id = str_field(&row, "id").to_string();
-            let webhook = str_field(&row, "harness") == "webhook";
-            (id, webhook)
+    let reply_to = str_field(v, "reply_to");
+    if v.get("reply_to").is_some_and(|value| !value.is_string()) {
+        return error("protocol", "reply_to must be a string");
+    }
+    if !reply_to.is_empty() {
+        if !crate::intercom::valid_intercom_id(reply_to)
+            || !["pi/", "claude/", "codex/"].iter().any(|kind| reply_to.starts_with(kind))
+        {
+            return error("protocol", "send has invalid reply_to");
         }
-        Ok((_, Some(_))) => {
-            return error("unknown_session", &format!("unknown session {to}"));
-        }
-        Err(message) if message.starts_with("ambiguous") => {
-            return error("ambiguous", &message);
-        }
-        Err(message) => return error("unknown_session", &message),
-    };
-    {
-        let mut state = rt.state.lock().unwrap();
-        if state.incoming.already_has(mid) {
-            state.remember_injection(mid, &session_id, None);
-            return json!({
-                "type": "send",
-                "id": req_id,
-                "rpc_reply": true,
-                "message_id": mid,
-                "status": if webhook { "delivered" } else { "accepted" }
-            });
-        }
-        if webhook {
-            state.remember_injection(mid, &session_id, None);
+        let native_collision = rt.native.list().await.iter().any(|row| str_field(row, "id") == reply_to);
+        let owned = {
+            let state = rt.state.lock().unwrap();
+            let mut claimed = false;
+            let mut collision = state.sessions.contains_key(reply_to) || native_collision;
+            for (link, row) in state.links.routed_directory_rows() {
+                if str_field(&row, "id") == reply_to {
+                    claimed |= link == id;
+                    collision |= link != id;
+                }
+            }
+            claimed && !collision
+        };
+        if !owned {
+            return error("refused", "reply_to is not owned by the authenticated peer");
         }
     }
-    if webhook {
+    if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
+        return error("protocol", &message);
+    }
+    // Only an exact local webhook ID may opt into a plaintext hop.
+    if to.strip_prefix("webhook/").is_some_and(|name| rt.cfg.endpoints.iter().any(|ep| ep.name == name)) {
         let from = {
             let state = rt.state.lock().unwrap();
-            state
-                .links
-                .try_get(_id)
-                .map(|link| {
-                    if link.mesh_label.is_empty() {
-                        fingerprint(&link.mesh_peer_spki)
-                    } else {
-                        link.mesh_label.clone()
-                    }
-                })
-                .unwrap_or_default()
+            let Some(link) = state.links.try_get(id) else {
+                return error("unavailable", "originating link is unavailable");
+            };
+            link.mesh_label.clone()
         };
-        let body = str_field(v, "body");
-        let status = match super::super::webhook::webhook(&rt.cfg, &session_id, &from, body, mid)
-            .await
-        {
-            Ok(status) => status,
-            Err(_) => "dropped".into(),
-        };
+        let target = json!({"id":to,"harness":"webhook"});
+        let frame = json!({"message_id":mid,"from":from,"body":v["body"]});
+        let status = rt.inject_from_link(id, &target, frame, "", false, None).await
+            .unwrap_or_else(|_| "dropped".into());
         return json!({
             "type": "send",
             "id": req_id,
             "rpc_reply": true,
             "message_id": mid,
-            "status": if status == "read" { "delivered" } else { status.as_str() },
+            "status": status,
             "last_hop": "unencrypted"
         });
     }
-    let reply_to = str_field(v, "reply_to");
-    if !reply_to.is_empty() && !crate::intercom::valid_intercom_id(reply_to) {
-        return error("protocol", &format!("deliver with invalid reply_to {reply_to:?}"));
-    }
-    if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
-        return error("protocol", &message);
-    }
+    let session_id = match rt.resolve_with_link(to).await {
+        Ok((row, None)) if !super::super::plaintext_target(&row) => str_field(&row, "id").to_string(),
+        Ok(_) => return error("unknown_session", &format!("unknown session {to}")),
+        Err(message) if message.starts_with("ambiguous") => return error("ambiguous", &message),
+        Err(message) => return error("unknown_session", &message),
+    };
     let deliver = json!({
         "type": "deliver",
         "session_id": session_id,
@@ -2608,6 +2619,20 @@ mod tests {
                 mesh: Default::default(),
             }),
         })
+    }
+
+    #[tokio::test]
+    async fn mesh_send_refuses_as_before_routing() {
+        let rt = runtime();
+        let id = LinkId::Mesh([1; 32]);
+        rt.state.lock().unwrap().links.insert(id);
+        let response = super::handle_mesh_send(
+            &rt,
+            id,
+            &super::json!({"type":"send","as":null,"to":"pi/no-target","message_id":"mid"}),
+            &super::engine::delivery_lanes(&rt, id),
+        ).await;
+        assert_eq!(response["code"], "refused", "{response}");
     }
 
     #[test]
