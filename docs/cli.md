@@ -83,6 +83,7 @@ Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowe
 pi-famulus intercom mesh create [--name NAME]
 pi-famulus intercom mesh invite [--ttl 24h] [--json]   # token on stdout; invite id on stderr
 pi-famulus intercom mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument is stored in shell history
+# First credential lasts at most 24h; connect to the root machine before it expires
 pi-famulus intercom mesh status [--json]
 pi-famulus intercom mesh export-root <path|'-'> [--passphrase-file FILE]
 pi-famulus intercom mesh import-root <path|'-'> [--passphrase-file FILE]

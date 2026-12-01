@@ -67,6 +67,9 @@ impl InjectionDedup {
     pub(super) fn injecting(&self) -> bool {
         !self.inflight.is_empty()
     }
+    pub(super) fn already_has(&self, id: &str) -> bool {
+        !id.is_empty() && (self.seen.contains_key(id) || self.inflight.contains_key(id))
+    }
     pub(super) fn carried(&self) -> Vec<CarriedInjection> {
         self.order
             .iter()

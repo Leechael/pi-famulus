@@ -417,19 +417,19 @@ pub(super) async fn call_on(
     let result = if sent.is_err() {
         Err("not connected to relay".into())
     } else {
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
-            Ok(Ok(v)) => {
-                if str_field(&v, "type") == "error" {
-                    Err(format!(
-                        "{}: {}",
-                        str_field(&v, "code"),
-                        str_field(&v, "message")
-                    ))
-                } else {
-                    Ok(v)
-                }
+        tokio::select! {
+            v = rx => match v {
+                Ok(v) if str_field(&v, "type") == "error" => Err(format!(
+                    "{}: {}",
+                    str_field(&v, "code"),
+                    str_field(&v, "message")
+                )),
+                Ok(v) => Ok(v),
+                Err(_) => Err("relay send outcome unknown".into()),
+            },
+            _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => {
+                Err("relay send outcome unknown".into())
             }
-            _ => Err("relay send outcome unknown".into()),
         }
     };
     result
