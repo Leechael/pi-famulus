@@ -611,10 +611,8 @@ fn handle_mouse(state: &mut TopState, ev: MouseEvent) {
         MouseEventKind::ScrollDown => wheel(state, true),
         MouseEventKind::ScrollUp => wheel(state, false),
         MouseEventKind::Down(MouseButton::Left) => handle_mouse_click(state, ev.column, ev.row),
-        MouseEventKind::Drag(MouseButton::Left) => {
-            if state.mouse.dragging_bar {
-                drag_scrollbar(state, ev.row);
-            }
+        MouseEventKind::Drag(MouseButton::Left) if state.mouse.dragging_bar => {
+            drag_scrollbar(state, ev.row);
         }
         MouseEventKind::Up(_) => state.mouse.dragging_bar = false,
         _ => {}
