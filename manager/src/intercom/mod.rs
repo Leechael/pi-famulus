@@ -7,11 +7,13 @@
 pub mod cli;
 pub mod config;
 mod deliveries;
+mod delivery;
 mod frame;
 mod herdr;
 mod http;
 mod idle;
 mod link;
+mod link_rpc;
 mod liveness;
 mod localrpc;
 pub mod mesh;
