@@ -173,10 +173,15 @@ fn settled(
 }
 fn notice_correlated(record: &Idle, frame: &Value) -> bool {
     record.backend == "remote"
-        && !record.remote_machine.is_empty()
-        && record.remote_machine == str_field(frame, "origin_machine")
         && record.target == str_field(frame, "from")
         && record.watcher == str_field(frame, "watcher")
+        && match record.remote_link {
+            Some(link::LinkId::Mesh(_)) => true,
+            _ => {
+                !record.remote_machine.is_empty()
+                    && record.remote_machine == str_field(frame, "origin_machine")
+            }
+        }
 }
 fn cancel_correlated(record: &Idle, frame: &Value) -> bool {
     !record.remote_origin.is_empty()
