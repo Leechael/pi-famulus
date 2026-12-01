@@ -2498,9 +2498,12 @@ mod tests {
         assert_eq!(row["status"], "busy");
         assert_eq!(row["_alias_target"], raw);
         assert_eq!(row["notify_idle"], true);
-        let named = project_alias(json!({"id":"other","harness":"webhook","name":"hook","machine_id":"u@remote","machine_name":"office@host","status":"idle","notify_idle":true}),"local").unwrap();
-        assert_eq!(named["name"], "hook.office-host");
-        assert_eq!(named["notify_idle"], false);
+    }
+
+    #[test]
+    fn remote_webhook_is_not_projected_as_an_alias() {
+        let row = json!({"id":"other","harness":"webhook","name":"hook","machine_id":"u@remote","machine_name":"office@host","status":"idle","notify_idle":true});
+        assert!(project_alias(row, "local").is_none());
     }
 
     #[test]

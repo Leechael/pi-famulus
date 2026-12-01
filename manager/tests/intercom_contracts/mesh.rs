@@ -2175,6 +2175,66 @@ fn mesh_webhook_replayed_message_id_does_not_post_twice() {
 }
 
 #[test]
+fn mesh_webhook_in_flight_survives_link_drop() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (posted, posted_rx) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The first POST waits until the TLS link is gone, not until the
+        // webhook timeout. A second POST would prove the first was lost.
+        for attempt in 1..=2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut body = [0; 4096];
+            let n = stream.read(&mut body).unwrap();
+            posted.send((attempt, n)).unwrap();
+            if attempt == 1 {
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = 'http://{addr}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let listen = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut first = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
+    let request = |id| json!({
+        "type":"send","id":id,"message_id":"in-flight","to":"webhook/hook","body":"one POST",
+    }).to_string();
+    rt.block_on(first.send_text(&request("first"))).unwrap();
+    let (attempt, n) = posted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(attempt, 1);
+    assert!(n > 0);
+    drop(first);
+    wait_peer_state_for(&root, "disconnected", Duration::from_secs(5));
+    release.send(()).unwrap();
+    let mut second = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
+    rt.block_on(async {
+        second.send_text(&request("second")).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame: Value = serde_json::from_str(&second.read_text().await.unwrap()).unwrap();
+                if frame["id"] == "second" {
+                    break frame;
+                }
+            }
+        }).await.expect("no retry ACK");
+        assert_eq!(ack["status"], "delivered", "{ack}");
+        assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
+    });
+    assert!(posted_rx.try_recv().is_err(), "accepted webhook posted again");
+}
+
+#[test]
 fn mesh_remote_status_omits_mcp_token_file_while_mcp_is_running() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
@@ -2715,11 +2775,14 @@ fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     connect_listed_pair(&mut root, &mut leaf);
-    let _root_peer = root.plugin("root-session", "idle");
+    let addr = wait_listening(&root);
+    wait_member(&leaf);
+    let root_peer = root.plugin("root-session", "idle");
     let mut leaf_peer = leaf.plugin("leaf-session", "idle");
     root.let_pass(500);
     leaf.let_pass(500);
     wait_listed(&leaf, "pi/root-session");
+    drop(root_peer);
     root.stop();
     wait_peer_state_for(&leaf, "disconnected", Duration::from_secs(15));
     leaf.let_pass(1_000);
@@ -2751,6 +2814,16 @@ fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect
         closed["status"], "unavailable",
         "closed-link send must be unavailable, not unknown: {closed}"
     );
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    let mut target = root.plugin("root-session", "idle");
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let live = leaf_peer.ok(json!({"op":"send","to":"pi/root-session","body":"new-send"}));
+    assert_eq!(live["status"], "accepted", "{live}");
+    let first = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(first["message_id"], live["message_id"], "offline send was replayed: {first}");
+    assert_eq!(first["body"], "new-send");
+    target.no_event();
 }
 
 #[test]
@@ -2805,15 +2878,18 @@ fn mesh_duplicate_device_names_get_fingerprint_suffix_and_bare_name_is_refused()
 }
 
 #[test]
-fn mesh_peer_sessions_leave_when_the_peer_stops() {
+fn mesh_peer_sessions_leave_and_reappear_on_reconnect() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     connect_listed_pair(&mut root, &mut leaf);
-    let _root_peer = root.plugin("root-session", "idle");
+    let addr = wait_listening(&root);
+    wait_member(&leaf);
+    let root_peer = root.plugin("root-session", "idle");
     let _leaf_peer = leaf.plugin("leaf-session", "idle");
     root.let_pass(500);
     leaf.let_pass(500);
     wait_listed(&leaf, "pi/root-session");
+    drop(root_peer);
     root.stop();
     wait_peer_state_for(&leaf, "disconnected", Duration::from_secs(15));
     leaf.let_pass(1_000);
@@ -2824,6 +2900,10 @@ fn mesh_peer_sessions_leave_when_the_peer_stops() {
         "gone peer session still listed: {:?}",
         leaf.sessions()
     );
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    let _root_peer = root.plugin("root-session", "idle");
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
 }
 
 #[test]
@@ -3524,6 +3604,16 @@ fn simultaneous_dial_ends_with_one_link_each() {
         assert_eq!(fps.len(), 1, "{peers:?}");
         assert_eq!(row["state"], want, "{status}");
     }
+    let mut sender = a.plugin("alpha-session", "idle");
+    let mut receiver = b.plugin("beta-session", "idle");
+    wait_listed_on(&a, "pi/beta-session", &[&b]);
+    wait_listed_on(&b, "pi/alpha-session", &[&a]);
+    let sent = sender.ok(json!({"op":"send","to":"pi/beta-session","body":"one winner"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let frame = receiver.event_stepping(&b, "deliver", 5_000);
+    assert_eq!(frame["message_id"], sent["message_id"]);
+    assert_eq!(frame["body"], "one winner");
+    receiver.no_event();
     let before = daemon_status(&a)["mesh"]["handshakes"].as_u64().unwrap();
     a.let_pass(60_000);
     let after = daemon_status(&a)["mesh"]["handshakes"].as_u64().unwrap();
@@ -4013,6 +4103,7 @@ fn mesh_unknown_application_frame_closes_with_1002() {
     root.start();
     let addr = wait_listening(&root);
     let rt = mesh_rt();
+    assert_eq!(ready_mesh(&leaf).kind, CredentialKind::Member);
     for unknown in ["nope", "deliver", "list", "herdr"] {
         let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
         wait_peer_state(&root, "connected");
@@ -4208,7 +4299,7 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     let manager_status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(
         manager_status["messaging"],
-        json!({"state":"inactive","name":"fixture-host","connected_peers":0}),
+        json!({"state":"inactive","name":"fixture-host","connected_peers":0,"error":"mesh identity is missing"}),
         "{manager_status}"
     );
     assert!(

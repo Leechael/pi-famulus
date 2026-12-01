@@ -1073,7 +1073,18 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
         "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
         "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
     })]);
+    let mut created_session = root.connect();
+    created_session.ok(json!({"op":"register","session":{"id":"pi-created","name":"Created Pi","cwd":cwd,"status":"idle","pid":std::process::id(),"herdr_pane_id":"pane-new","caps":["read_receipts","idle_state_v1"]}}));
     let mut other_cli = other.connect();
+    let extend = json!({"op":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","workspace":"ws-new","machine":"rooty"});
+    let foreign_extend = other_cli.call(extend.clone());
+    assert_ne!(foreign_extend["ok"], true, "foreign peer extended the workspace: {foreign_extend}");
+    assert_no_herdr_method(&herdr, &["tab.create", "agent.start"]);
+    let extended = leaf_cli.ok(extend);
+    assert_eq!(extended["pane_id"], "pane-new", "{extended}");
+    assert_eq!(extended["session_id"], "pi/pi-created", "{extended}");
+    assert_eq!(herdr.request("tab.create")["params"]["workspace_id"], "ws-new");
+    assert_eq!(herdr.request("agent.start")["params"]["kind"], "pi");
     let foreign = other_cli.call(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
     assert_ne!(foreign["ok"], true, "other closed leaf workspace: {foreign}");
     let own = leaf_cli.ok(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
