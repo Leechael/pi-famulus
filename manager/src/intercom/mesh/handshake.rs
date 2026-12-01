@@ -1249,7 +1249,7 @@ async fn verify_peer(
     let storage_local = local.clone();
     let storage_verified = verified.clone();
     let storage = tokio::task::spawn_blocking(move || -> Result<(), HandshakeError> {
-        if let Some(root) = &storage_local.root_authority {
+        if let Ok(root) = RootAuthority::load(&storage_local.identity_dir) {
             if root
                 .is_revoked(&storage_verified.spki)
                 .map_err(|_| HandshakeError::Io)?
@@ -1291,7 +1291,7 @@ async fn check_revoked(
     deadline: Instant,
 ) -> Result<(), HandshakeError> {
     let check = tokio::task::spawn_blocking(move || -> Result<(), HandshakeError> {
-        if let Some(root) = &local.root_authority {
+        if let Ok(root) = RootAuthority::load(&local.identity_dir) {
             if root
                 .is_revoked(&peer_spki)
                 .map_err(|_| HandshakeError::Io)?

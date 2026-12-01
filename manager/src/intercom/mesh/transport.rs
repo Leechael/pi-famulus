@@ -3,7 +3,7 @@ use super::handshake::{
     accept, base64_decode, base64_encode, dial, keep, Direction, HandshakeError, Keep,
     LocalIdentity, MeshStream,
 };
-use super::identity::{self, fingerprint, install_own_member, load_issued, load_mesh, mesh_id, renewal_due, root_key_present, store_issued, CredentialKind, MeshIdentity, MeshStamp, RootAuthority, SKEW_MS};
+use super::identity::{self, fingerprint, install_own_member, load_issued, load_mesh, mesh_dir_stamp, mesh_id, own_membership_write, own_registry_write, renewal_due, renewal_due_at, root_key_present, store_issued, CredentialKind, MeshIdentity, MeshStamp, RootAuthority, SKEW_MS};
 use crate::intercom::config::MeshPeer;
 use crate::intercom::frame::MAX_FRAME;
 use crate::intercom::link::LinkId;
@@ -67,9 +67,11 @@ pub(in crate::intercom) struct MeshLive {
     wake: Arc<Notify>,
     pub local_not_after: Option<u64>,
     pub local_kind: Option<String>,
+    pub renewal_due_at: Option<u64>,
     pub stamp: MeshStamp,
     live_identity: Option<Arc<std::sync::RwLock<Arc<LocalIdentity>>>>,
-    identity_gate: Arc<std::sync::Mutex<()>>,
+    pub identity_gate: Arc<std::sync::Mutex<()>>,
+    bundle: HashMap<String, Vec<u8>>,
 }
 
 impl Default for MeshLive {
@@ -90,9 +92,11 @@ impl Default for MeshLive {
             wake: Arc::new(Notify::new()),
             local_not_after: None,
             local_kind: None,
+            renewal_due_at: None,
             stamp: MeshStamp::default(),
             live_identity: None,
             identity_gate: Arc::new(std::sync::Mutex::new(())),
+            bundle: HashMap::new(),
         }
     }
 }
@@ -140,6 +144,7 @@ impl MeshLive {
             "meshLinks": self.mesh_links,
             "credentialKind": self.local_kind,
             "credentialNotAfter": self.local_not_after,
+            "renewalDueAt": self.renewal_due_at,
             "peers": self.peers.iter().map(|peer| json!({
                 "address": peer.address,
                 "pinned": peer.pinned,
@@ -159,6 +164,7 @@ pub(in crate::intercom) struct MeshSnapshot {
     pub reason: &'static str,
     pub not_after: Option<u64>,
     pub kind: Option<CredentialKind>,
+    pub renewal_due_at: Option<u64>,
     pub stamp: MeshStamp,
 }
 
@@ -168,6 +174,7 @@ pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) 
         MeshIdentity::Ready(loaded) => MeshSnapshot {
             not_after: Some(loaded.not_after),
             kind: Some(loaded.kind),
+            renewal_due_at: renewal_due_at(loaded.presentation.as_bytes()).ok(),
             local: Some(LocalIdentity::from_loaded(*loaded)),
             reason: "",
             stamp,
@@ -177,6 +184,7 @@ pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) 
             reason: "absent",
             not_after: None,
             kind: None,
+            renewal_due_at: None,
             stamp,
         },
         MeshIdentity::Corrupt(reason) => MeshSnapshot {
@@ -184,6 +192,7 @@ pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) 
             reason,
             not_after: None,
             kind: None,
+            renewal_due_at: None,
             stamp,
         },
     }
@@ -237,6 +246,7 @@ pub async fn supervise(rt: Shared) {
             let mut state = rt.state.lock().unwrap();
             state.mesh.stamp = snapshot.stamp.clone();
             state.mesh.local_not_after = snapshot.not_after;
+            state.mesh.renewal_due_at = snapshot.renewal_due_at;
             state.mesh.local_kind = snapshot.kind.map(|kind| match kind {
                 CredentialKind::First => "first".into(),
                 CredentialKind::Member => "member".into(),
@@ -504,11 +514,14 @@ async fn renew_self(rt: &Shared) {
     };
     let now = rt.clock.now_ms();
     let cred = tokio::task::spawn_blocking({
+        let rt = rt.clone();
         let dir = dir.clone();
         let spki = spki.clone();
         move || {
-            let mut root = RootAuthority::load(&dir)?;
-            root.issue_for(&spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            write_registry_under_gate(&rt, &dir, || {
+                let mut root = RootAuthority::load(&dir)?;
+                root.issue_for(&spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            })
         }
     })
     .await;
@@ -516,7 +529,7 @@ async fn renew_self(rt: &Shared) {
         return;
     };
     let _ = store_issued(&dir, &fingerprint(&spki), credential.as_bytes());
-    adopt_disk_stamp(rt);
+    remember_issued(rt, &fingerprint(&spki), credential.as_bytes());
     handle_own_credential(
         rt,
         &json!({
@@ -539,10 +552,36 @@ fn current_local(rt: &Shared, fallback: &Arc<LocalIdentity>) -> Arc<LocalIdentit
         .unwrap_or_else(|| fallback.clone())
 }
 
-fn adopt_disk_stamp(rt: &Shared) {
+fn write_registry_under_gate<T, E>(
+    rt: &Shared,
+    dir: &Path,
+    write: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
     let _gate = gate.lock().unwrap();
-    rt.state.lock().unwrap().mesh.stamp = identity::mesh_stamp(&rt.cfg.state_dir);
+    let before = mesh_dir_stamp(dir);
+    let value = write()?;
+    let after = mesh_dir_stamp(dir);
+    if own_registry_write(&before, &after) && identity::mesh_stamp(&rt.cfg.state_dir) == after {
+        rt.state.lock().unwrap().mesh.stamp = after;
+    }
+    Ok(value)
+}
+
+fn write_membership_under_gate<T, E>(
+    rt: &Shared,
+    dir: &Path,
+    write: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+    let _gate = gate.lock().unwrap();
+    let before = mesh_dir_stamp(dir);
+    let value = write()?;
+    let after = mesh_dir_stamp(dir);
+    if own_membership_write(&before, &after) && identity::mesh_stamp(&rt.cfg.state_dir) == after {
+        rt.state.lock().unwrap().mesh.stamp = after;
+    }
+    Ok(value)
 }
 
 async fn renew_loop(rt: Shared) {
@@ -586,11 +625,14 @@ async fn tick_renewal(rt: &Shared) {
             continue;
         }
         let cred = tokio::task::spawn_blocking({
+            let rt = rt.clone();
             let dir = dir.clone();
             let spki = member.spki.clone();
             move || {
-                let mut root = RootAuthority::load(&dir)?;
-                root.issue_for(&spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+                write_registry_under_gate(&rt, &dir, || {
+                    let mut root = RootAuthority::load(&dir)?;
+                    root.issue_for(&spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+                })
             }
         })
         .await;
@@ -598,7 +640,7 @@ async fn tick_renewal(rt: &Shared) {
             continue;
         };
         let _ = store_issued(&dir, &fp, credential.as_bytes());
-        adopt_disk_stamp(rt);
+        remember_issued(rt, &fp, credential.as_bytes());
         if local_device_spki(rt).as_deref() == Some(member.spki.as_slice()) {
             handle_own_credential(
                 rt,
@@ -638,16 +680,28 @@ fn push_credential_if_connected(rt: &Shared, spki: &[u8], presented: &[u8]) {
     }
 }
 
+fn remember_issued(rt: &Shared, fingerprint: &str, presented: &[u8]) {
+    rt.state
+        .lock()
+        .unwrap()
+        .mesh
+        .bundle
+        .insert(fingerprint.to_string(), presented.to_vec());
+}
+
 fn broadcast_bundle(rt: &Shared) {
-    let dir = rt.cfg.state_dir.join("mesh");
-    let issued = load_issued(&dir);
-    if issued.is_empty() {
-        return;
-    }
-    let credentials: Vec<String> = issued
-        .values()
-        .map(|bytes| base64_encode(bytes))
-        .collect();
+    let credentials: Vec<String> = {
+        let state = rt.state.lock().unwrap();
+        if state.mesh.bundle.is_empty() {
+            return;
+        }
+        state
+            .mesh
+            .bundle
+            .values()
+            .map(|bytes| base64_encode(bytes))
+            .collect()
+    };
     let frame = json!({
         "type": "credential_bundle",
         "v": 1,
@@ -1141,12 +1195,15 @@ async fn send_renewal_credential(
 ) {
     let now = rt.clock.now_ms();
     let issued = tokio::task::spawn_blocking({
+        let rt = rt.clone();
         let dir = local.identity_dir().to_path_buf();
         let presented = admitted.presented.clone();
         let spki = admitted.peer_spki.clone();
         move || {
-            let mut root = RootAuthority::load(&dir)?;
-            root.renew(&presented, &spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            write_registry_under_gate(&rt, &dir, || {
+                let mut root = RootAuthority::load(&dir)?;
+                root.renew(&presented, &spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            })
         }
     })
     .await;
@@ -1154,9 +1211,10 @@ async fn send_renewal_credential(
         close_replaced(stream).await;
         return;
     };
-    adopt_disk_stamp(rt);
     let dir = local.identity_dir().to_path_buf();
-    let _ = store_issued(&dir, &fingerprint(&admitted.peer_spki), credential.as_bytes());
+    let fp = fingerprint(&admitted.peer_spki);
+    let _ = store_issued(&dir, &fp, credential.as_bytes());
+    remember_issued(rt, &fp, credential.as_bytes());
     let frame = json!({
         "type": "credential",
         "v": 1,
@@ -1167,6 +1225,32 @@ async fn send_renewal_credential(
         futures_util::SinkExt::send(stream, Message::Text(frame.to_string().into())),
     )
     .await;
+    match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            if serde_json::from_str::<Value>(&text)
+                .ok()
+                .is_some_and(|value| str_field(&value, "type") != "credential")
+            {
+                let _ = stream
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Protocol,
+                        reason: "protocol error".into(),
+                    })))
+                    .await;
+                return;
+            }
+        }
+        Ok(Some(Ok(Message::Binary(_)))) => {
+            let _ = stream
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Protocol,
+                    reason: "protocol error".into(),
+                })))
+                .await;
+            return;
+        }
+        _ => {}
+    }
     close_replaced(stream).await;
 }
 
@@ -1209,19 +1293,21 @@ async fn issue_first_member(
 ) {
     let now = rt.clock.now_ms();
     let issued = tokio::task::spawn_blocking({
+        let rt = rt.clone();
         let dir = local.identity_dir().to_path_buf();
         let presented = admitted.presented.clone();
         let spki = admitted.peer_spki.clone();
         move || {
-            let mut root = RootAuthority::load(&dir)?;
-            root.admit_first(&presented, &spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            write_registry_under_gate(&rt, &dir, || {
+                let mut root = RootAuthority::load(&dir)?;
+                root.admit_first(&presented, &spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            })
         }
     })
     .await;
     let Ok(Ok(credential)) = issued else {
         return;
     };
-    adopt_disk_stamp(rt);
     let frame = json!({
         "type": "credential",
         "v": 1,
@@ -1229,14 +1315,27 @@ async fn issue_first_member(
     });
     let _ = enqueue_write(out, Message::Text(frame.to_string().into())).await;
     let dir = local.identity_dir().to_path_buf();
-    let _ = store_issued(&dir, &fingerprint(&admitted.peer_spki), credential.as_bytes());
+    let fp = fingerprint(&admitted.peer_spki);
+    let _ = store_issued(&dir, &fp, credential.as_bytes());
+    remember_issued(rt, &fp, credential.as_bytes());
     broadcast_bundle(rt);
+}
+
+async fn wait_install_gate() {
+    let Ok(path) = std::env::var("PI_FAMULUS_MESH_HOLD_INSTALL") else {
+        return;
+    };
+    let path = Path::new(&path);
+    while path.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn handle_own_credential(rt: &Shared, v: &Value) {
     if v["v"] != 1 {
         return;
     }
+    wait_install_gate().await;
     let Some(bytes) = v["credential"].as_str().and_then(base64_decode) else {
         return;
     };
@@ -1251,10 +1350,15 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
     let current = rt.state.lock().unwrap().mesh.local_not_after.unwrap_or(0);
     let now = rt.clock.now_ms();
     let installed = tokio::task::spawn_blocking({
+        let rt = rt.clone();
         let dir = local.identity_dir().to_path_buf();
         let root = local.root_spki().to_vec();
         let device = local.device_spki().to_vec();
-        move || install_own_member(&dir, &root, &device, &bytes, now, current)
+        move || {
+            write_membership_under_gate(&rt, &dir, || {
+                install_own_member(&dir, &root, &device, &bytes, now, current)
+            })
+        }
     })
     .await;
     let Ok(Ok((presentation, not_after))) = installed else {
@@ -1268,11 +1372,11 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
         let mut state = rt.state.lock().unwrap();
         state.mesh.local_not_after = Some(not_after);
         state.mesh.local_kind = Some("member".into());
+        state.mesh.renewal_due_at = renewal_due_at(&presentation).ok();
         if state.mesh.reason.starts_with("first credential:") {
             state.mesh.reason.clear();
         }
     }
-    adopt_disk_stamp(rt);
     broadcast_presentation(rt, &presentation);
 }
 
@@ -1328,6 +1432,7 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
     let local = live.read().unwrap().clone();
     let now = rt.clock.now_ms();
     let mut newer_self = None;
+    let mut changed = false;
     for entry in entries {
         let Some(bytes) = entry.as_str().and_then(base64_decode) else {
             continue;
@@ -1335,6 +1440,23 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
         let Ok(verified) = identity::verify_member_anywhere(local.root_spki(), &bytes, now) else {
             continue;
         };
+        let fp = fingerprint(&verified.spki);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let newer = state
+                .mesh
+                .bundle
+                .get(&fp)
+                .is_none_or(|old| {
+                    identity::verify_member_anywhere(local.root_spki(), old, now)
+                        .map(|prev| verified.not_after > prev.not_after)
+                        .unwrap_or(true)
+                });
+            if newer {
+                state.mesh.bundle.insert(fp, bytes.clone());
+                changed = true;
+            }
+        }
         if verified.spki == local.device_spki() {
             let current = rt.state.lock().unwrap().mesh.local_not_after.unwrap_or(0);
             if verified.not_after > current {
@@ -1352,6 +1474,9 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
             }),
         )
         .await;
+    }
+    if changed {
+        broadcast_bundle(rt);
     }
 }
 
@@ -1424,7 +1549,13 @@ async fn session(
         return;
     }
     if admitted.kind == CredentialKind::First {
-        issue_first_member(&rt, &local, &admitted, &out_tx).await;
+        let rt = rt.clone();
+        let local = local.clone();
+        let admitted = admitted.clone();
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            issue_first_member(&rt, &local, &admitted, &out_tx).await;
+        });
     }
     let mut ping_deadline = rt
         .clock
@@ -1442,6 +1573,22 @@ async fn session(
             return;
         }
         let now = rt.clock.now_ms();
+        if now >= snap_deadline {
+            if !publish_snapshot(
+                &rt,
+                &out_tx,
+                &mut last_snapshot,
+                &mut last_publish_ms,
+                &mut snapshot_oversize_logged,
+            )
+            .await
+            {
+                teardown(&rt, id, peer_id, &fp, generation);
+                return;
+            }
+            snap_deadline = now.saturating_add(SNAPSHOT_DEBOUNCE_MS);
+            continue;
+        }
         let expiry = {
             let state = rt.state.lock().unwrap();
             if !state.links.contains(id) {
@@ -1466,7 +1613,10 @@ async fn session(
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
-            _ = wake.notified() => continue,
+            _ = wake.notified() => {
+                snap_deadline = rt.clock.now_ms();
+                continue;
+            }
             _ = stop.changed() => {
                 let _ = enqueue_write(&out_tx, Message::Close(None)).await;
                 teardown(&rt, id, peer_id, &fp, generation);
@@ -1478,19 +1628,8 @@ async fn session(
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-snapshot", until_snap) => {
-                if !publish_snapshot(
-                    &rt,
-                    &out_tx,
-                    &mut last_snapshot,
-                    &mut last_publish_ms,
-                    &mut snapshot_oversize_logged,
-                )
-                .await
-                {
-                    teardown(&rt, id, peer_id, &fp, generation);
-                    return;
-                }
-                snap_deadline = rt.clock.now_ms().saturating_add(SNAPSHOT_DEBOUNCE_MS);
+                snap_deadline = rt.clock.now_ms();
+                continue;
             }
             _ = rt.clock.sleep("intercom-mesh-pong", until_pong.unwrap_or(Duration::from_secs(365 * 86400))), if pong_deadline.is_some() => {
                 teardown(&rt, id, peer_id, &fp, generation);
@@ -1582,6 +1721,10 @@ async fn session(
             }
         }
     }
+}
+
+pub(in crate::intercom) fn note_local_sessions_changed(rt: &Shared) {
+    rt.state.lock().unwrap().mesh.wake.notify_waiters();
 }
 
 async fn enqueue_write(out: &mpsc::Sender<Message>, message: Message) -> Result<(), ()> {
@@ -1722,7 +1865,9 @@ fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
             Some(row)
         })
         .collect();
-    state.links.get_mut(id).connection.directory = filtered;
+    if let Some(link) = state.links.try_get_mut(id) {
+        link.connection.directory = filtered;
+    }
     restamp_mesh_labels(&mut state);
 }
 

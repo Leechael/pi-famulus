@@ -81,14 +81,13 @@ struct PendingCall<'a> {
 }
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
-        self.runtime
-            .state
-            .lock()
-            .unwrap()
-            .links
-            .get_mut(self.link_id)
-            .connection
-            .take_pending(self.generation, &self.id);
+        let mut state = match self.runtime.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(link) = state.links.try_get_mut(self.link_id) {
+            link.connection.take_pending(self.generation, &self.id);
+        }
     }
 }
 fn is_control(frame: &Value) -> bool {
@@ -106,7 +105,11 @@ fn take_parked_controls(
     state: &mut super::State,
     link_id: LinkId,
 ) -> std::collections::VecDeque<Value> {
-    std::mem::take(&mut state.links.get_mut(link_id).control_outbox)
+    state
+        .links
+        .try_get_mut(link_id)
+        .map(|link| std::mem::take(&mut link.control_outbox))
+        .unwrap_or_default()
 }
 pub(super) async fn enqueue_control_on(
     rt: &Runtime,
@@ -117,14 +120,13 @@ pub(super) async fn enqueue_control_on(
         return Err("only idle_cancel and idle_notice may be queued".into());
     }
     loop {
-        let mut generation = rt
-            .state
-            .lock()
-            .unwrap()
-            .links
-            .get(link_id)
-            .connection
-            .generation;
+        let mut generation = {
+            let state = rt.state.lock().unwrap();
+            let Some(link) = state.links.try_get(link_id) else {
+                return Err("not connected to relay".into());
+            };
+            link.connection.generation
+        };
         loop {
             let writer = rt
                 .state
@@ -213,7 +215,12 @@ pub(super) async fn send_on(
 ) -> Result<Value, String> {
     let (capability, generation, connected, legacy_gate) = {
         let state = rt.state.lock().unwrap();
-        let link = state.links.get(link_id);
+        let Some(link) = state.links.try_get(link_id) else {
+            rt.record_status(mid, "unavailable", false);
+            return Ok(
+                json!({"message_id":mid,"status":"unavailable","error":"not connected to relay"}),
+            );
+        };
         (
             link.connection.message_ids,
             link.connection.generation,
@@ -393,7 +400,9 @@ pub(super) async fn call_on(
     let (tx, rx) = oneshot::channel();
     let writer = {
         let mut state = rt.state.lock().unwrap();
-        let connection = &mut state.links.get_mut(link_id).connection;
+        let Some(connection) = state.links.try_get_mut(link_id).map(|link| &mut link.connection) else {
+            return Err("not connected to relay".into());
+        };
         if connection.generation != generation {
             return Err("relay connection changed before send".into());
         }
@@ -1257,15 +1266,9 @@ fn deliver_target(v: &Value) -> &str {
     }
 }
 async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, target: &str, status: &str) {
-    let writer = rt
-        .state
-        .lock()
-        .unwrap()
-        .links
-        .get(link_id)
-        .connection
-        .writer
-        .clone();
+    let writer = rt.state.lock().unwrap().links.try_get(link_id).and_then(|link| {
+        link.connection.writer.clone()
+    });
     if let Some(writer) = writer {
         let _ = writer
             .send(json!({"type":"receipt","message_id":mid,"from":target,"status":status}).into())
