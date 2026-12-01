@@ -18,6 +18,25 @@ pub struct Config {
     pub local_only: bool,
     pub event_log_size: usize,
     pub endpoints: Vec<Endpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MeshConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<MeshPeer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MeshPeer {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -66,6 +85,7 @@ impl Default for Config {
             local_only: false,
             event_log_size: 4096,
             endpoints: Vec::new(),
+            mesh: None,
         }
     }
 }
@@ -101,6 +121,67 @@ pub fn webhook_url_allowed(url: &str, secret: &str) -> Result<(), String> {
         ))
     }
 }
+fn validate_mesh(mesh: &MeshConfig) -> Result<(), String> {
+    if !mesh.listen.is_empty()
+        && mesh.listen.parse::<std::net::SocketAddr>().is_err()
+        && !mesh
+            .listen
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+    {
+        return Err(format!("mesh.listen {:?} must be host:port", mesh.listen));
+    }
+    for (index, peer) in mesh.peers.iter().enumerate() {
+        if !valid_host_port(&peer.address) {
+            return Err(format!("mesh.peers[{index}].address must be host:port"));
+        }
+        if mesh
+            .peers
+            .iter()
+            .take(index)
+            .any(|other| other.address == peer.address)
+        {
+            return Err(format!("mesh.peers[{index}].address is duplicated"));
+        }
+        if !peer.key.is_empty() && !valid_peer_key(&peer.key) {
+            return Err(format!(
+                "mesh.peers[{index}].key must be a 64-character SHA-256 fingerprint or an Ed25519 SPKI hex string"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_host_port(value: &str) -> bool {
+    if value.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    value
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+}
+
+fn valid_peer_key(key: &str) -> bool {
+    let Ok(bytes) = hex_decode(key) else {
+        return false;
+    };
+    bytes.len() == 32 || crate::intercom::mesh::identity::raw_from_spki(&bytes).is_some()
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
+    if text.is_empty() || !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return Err(());
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    let text = text.to_ascii_lowercase();
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| ()))
+        .collect()
+}
+
 impl Config {
     /// The configured device name, or the hostname when none is set.
     pub fn display_name(&self) -> String {
@@ -242,6 +323,9 @@ impl Config {
                     self.mcp_listen
                 ));
             }
+        }
+        if let Some(mesh) = &self.mesh {
+            validate_mesh(mesh)?;
         }
         for endpoint in &self.endpoints {
             if !crate::daemon::valid_session_id(&endpoint.name) {
@@ -430,12 +514,18 @@ mod tests {
             "example.com:80",
         ] {
             let error = config(listen, "secret", false).validate().unwrap_err();
-            assert!(error.contains("mcp_allow_non_loopback"), "{listen}: {error}");
+            assert!(
+                error.contains("mcp_allow_non_loopback"),
+                "{listen}: {error}"
+            );
             assert!(error.contains("unencrypted"), "{listen}: {error}");
             let error = config(listen, "", true).validate().unwrap_err();
             assert!(error.contains("mcp_token"), "{listen}: {error}");
             assert!(config(listen, "  ", true).validate().is_err(), "{listen}");
-            assert!(config(listen, "secret", true).validate().is_ok(), "{listen}");
+            assert!(
+                config(listen, "secret", true).validate().is_ok(),
+                "{listen}"
+            );
         }
         for listen in [
             "",
@@ -461,7 +551,11 @@ mod tests {
             }],
             ..Config::default()
         };
-        for url in ["http://hooks.example.com/x", "http://192.0.2.1/x", "ftp://x/y"] {
+        for url in [
+            "http://hooks.example.com/x",
+            "http://192.0.2.1/x",
+            "ftp://x/y",
+        ] {
             let error = config(url, "s").validate().unwrap_err();
             assert!(error.contains("non-https"), "{url}: {error}");
             assert!(config(url, "").validate().is_ok(), "{url} without a secret");
@@ -544,8 +638,15 @@ mod tests {
             }
         }
         let mut hits = Vec::new();
-        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
-        assert!(hits.is_empty(), "build HTTP clients with intercom::config::http_client:\n{}", hits.join("\n"));
+        scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut hits,
+        );
+        assert!(
+            hits.is_empty(),
+            "build HTTP clients with intercom::config::http_client:\n{}",
+            hits.join("\n")
+        );
     }
 
     #[cfg(unix)]
@@ -563,7 +664,8 @@ mod tests {
                 let (mut stream, _) = direct.accept().await.unwrap();
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf).await;
-                let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\ndirect";
+                let reply =
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\ndirect";
                 stream.write_all(reply).await.unwrap();
             });
             let response = http_client().build().unwrap().get(&url).send().await;
@@ -574,21 +676,136 @@ mod tests {
         // Port 9 refuses connections: a client that took the proxy fails.
         let proxy = "http://127.0.0.1:9";
         let output = crate::sys::command_std(std::env::current_exe().unwrap())
-            .args(["--exact", "intercom::config::tests::test_http_clients_ignore_proxy_variables"])
+            .args([
+                "--exact",
+                "intercom::config::tests::test_http_clients_ignore_proxy_variables",
+            ])
             .env(CHILD, "1")
             .env(crate::hermetic::MARKER_ENV, "1")
-            .envs(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].map(|k| (k, proxy)))
+            .envs(
+                [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ]
+                .map(|k| (k, proxy)),
+            )
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("1 passed"), "the child ran no test:\n{stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no test:\n{stdout}"
+        );
         assert!(
             output.status.success(),
             "an HTTP client under test went through the environment's proxy:\n{}\n{}",
             stdout,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn mesh_unknown_keys_and_invalid_fields_are_named() {
+        let error = serde_json::from_value::<Config>(serde_json::json!({
+            "mesh": { "listen": "127.0.0.1:9", "unknown": true }
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown"), "{error}");
+
+        let mut config = Config {
+            mesh: Some(MeshConfig {
+                listen: "not-an-address".into(),
+                peers: Vec::new(),
+            }),
+            ..Config::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(error.contains("mesh.listen"), "{error}");
+
+        config.mesh = Some(MeshConfig {
+            listen: "127.0.0.1:7443".into(),
+            peers: vec![MeshPeer {
+                address: String::new(),
+                key: String::new(),
+            }],
+        });
+        let error = config.validate().unwrap_err();
+        assert!(error.contains("mesh.peers[0].address"), "{error}");
+
+        config.mesh = Some(MeshConfig {
+            listen: String::new(),
+            peers: vec![MeshPeer {
+                address: "192.0.2.1:9".into(),
+                key: "zz".into(),
+            }],
+        });
+        let error = config.validate().unwrap_err();
+        assert!(error.contains("mesh.peers[0].key"), "{error}");
+
+        config.mesh = Some(MeshConfig {
+            listen: "127.0.0.1:7443".into(),
+            peers: vec![MeshPeer {
+                address: "192.0.2.1:9".into(),
+                key: String::new(),
+            }],
+        });
+        assert!(config.validate().is_ok());
+        assert!(Config::default().mesh.is_none());
+    }
+
+    #[test]
+    fn mesh_peer_keys_are_strict_hex_and_addresses_are_unique_host_ports() {
+        let error = serde_json::from_value::<MeshPeer>(serde_json::json!({
+            "address": "192.0.2.1:9",
+            "extra": true
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("extra"), "{error}");
+        assert!(hex_decode("+0").is_err());
+        assert!(hex_decode("éé").is_err());
+        assert!(hex_decode("AB").is_ok());
+        let long_key = "aa".repeat(33);
+        let short_key = "a".repeat(63);
+        for key in [long_key.as_str(), short_key.as_str()] {
+            let config = Config {
+                mesh: Some(MeshConfig {
+                    listen: String::new(),
+                    peers: vec![MeshPeer {
+                        address: "host:9".into(),
+                        key: key.into(),
+                    }],
+                }),
+                ..Config::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.contains("mesh.peers[0].key"), "{key}: {error}");
+        }
+        let mut config = Config {
+            mesh: Some(MeshConfig {
+                listen: String::new(),
+                peers: vec![
+                    MeshPeer {
+                        address: "host:9".into(),
+                        key: String::new(),
+                    },
+                    MeshPeer {
+                        address: "host:9".into(),
+                        key: String::new(),
+                    },
+                ],
+            }),
+            ..Config::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(error.contains("duplicated"), "{error}");
+        config.mesh.as_mut().unwrap().peers[1].address = "host".into();
+        let error = config.validate().unwrap_err();
+        assert!(error.contains("host:port"), "{error}");
     }
 }

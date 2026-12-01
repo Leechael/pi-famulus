@@ -150,9 +150,7 @@ fn unknown_send_origin_never_opens_the_configured_server() {
 #[test]
 fn configured_local_origin_accepts_as_with_reply_to() {
     let mut fixture = Fixture::new();
-    fixture.config(
-        "[[endpoint]]\nname='source'\nurl='http://127.0.0.1:9/hook'\n",
-    );
+    fixture.config("[[endpoint]]\nname='source'\nurl='http://127.0.0.1:9/hook'\n");
     fixture.start();
     let mut target = fixture.plugin("target", "idle");
     let output = fixture.run(&[
@@ -948,4 +946,23 @@ fn online_status_prefers_connected_desktop_even_with_an_empty_catalog() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn mesh_import_root_from_stdin_requires_a_passphrase_file() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["mesh", "import-root", "-"]);
+    assert!(
+        !output.status.success(),
+        "import-root - without --passphrase-file succeeded"
+    );
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("cannot read backup and passphrase from stdin"),
+        "wrong import-root stdin refusal: {err}"
+    );
+    assert!(
+        !fixture.sock.exists(),
+        "mesh import-root unexpectedly started intercom"
+    );
 }

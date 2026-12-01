@@ -107,6 +107,7 @@ pub enum IdentityError {
     UnknownMember,
     Revoked,
     DelegationMisuse,
+    WrongMesh,
 }
 
 impl std::fmt::Display for IdentityError {
@@ -124,6 +125,7 @@ impl std::fmt::Display for IdentityError {
             Self::UnknownMember => "member is unknown",
             Self::Revoked => "member is revoked",
             Self::DelegationMisuse => "delegated credentials cannot perform this operation",
+            Self::WrongMesh => "backup belongs to a different mesh",
         };
         f.write_str(text)
     }
@@ -215,6 +217,16 @@ struct Registry {
     members: Vec<RegistryMember>,
     revoked: Vec<String>,
     used_invites: Vec<String>,
+    #[serde(default)]
+    issued_invites: Vec<IssuedInvite>,
+    #[serde(default)]
+    revoked_invites: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct IssuedInvite {
+    id: String,
+    not_after: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -296,6 +308,38 @@ pub struct InitializedMesh {
     pub credential: CredentialBytes,
 }
 
+/// Validated on-disk mesh identity. Callers must not reconstruct this from
+/// private file names; use [`load_mesh`].
+pub struct LoadedMesh {
+    pub device: DeviceIdentity,
+    pub presentation: CredentialBytes,
+    pub root_spki: Vec<u8>,
+    pub name: String,
+    pub not_after: u64,
+    pub kind: CredentialKind,
+    pub dir: PathBuf,
+    pub root: Option<RootAuthority>,
+}
+
+impl std::fmt::Debug for LoadedMesh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoadedMesh(<redacted identity>)")
+    }
+}
+
+impl std::fmt::Display for LoadedMesh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted mesh identity>")
+    }
+}
+
+#[derive(Debug)]
+pub enum MeshIdentity {
+    Absent,
+    Corrupt(&'static str),
+    Ready(Box<LoadedMesh>),
+}
+
 impl std::fmt::Debug for InitializedMesh {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InitializedMesh(<redacted identity>)")
@@ -365,6 +409,10 @@ impl RootBackup {
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
+
+    pub fn parse(text: &str) -> Self {
+        Self(text.to_string())
+    }
 }
 
 impl std::fmt::Debug for RootBackup {
@@ -404,6 +452,14 @@ struct TrustFile<'a> {
     version: u8,
     root_spki: String,
     peers: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct StoredTrust {
+    version: u8,
+    root_spki: String,
+    #[serde(default)]
+    peers: Vec<String>,
 }
 
 impl RootAuthority {
@@ -456,6 +512,8 @@ impl RootAuthority {
             }],
             revoked: Vec::new(),
             used_invites: Vec::new(),
+            issued_invites: Vec::new(),
+            revoked_invites: Vec::new(),
         };
         let registry_bytes = serde_json::to_vec(&registry).map_err(|_| IdentityError::Malformed)?;
         commit_identity_files(
@@ -525,60 +583,7 @@ impl RootAuthority {
         if dir.join(ROOT_KEY_FILE).exists() || dir.join(REGISTRY_FILE).exists() {
             return Err(IdentityError::AlreadyInitialized);
         }
-        let encoded = backup
-            .expose_secret()
-            .strip_prefix(ROOT_BACKUP_PREFIX)
-            .ok_or(IdentityError::Malformed)?;
-        let blob = hex_decode(encoded).ok_or(IdentityError::Malformed)?;
-        let mut input = blob.as_slice();
-        if take_exact(&mut input, ROOT_BACKUP_MAGIC.len()).map_err(|_| IdentityError::Malformed)?
-            != ROOT_BACKUP_MAGIC
-        {
-            return Err(IdentityError::Malformed);
-        }
-        let iterations = take_u32(&mut input).map_err(|_| IdentityError::Malformed)?;
-        if iterations != PBKDF2_ITERATIONS {
-            return Err(IdentityError::Malformed);
-        }
-        let salt = take_exact(&mut input, BACKUP_SALT_LEN).map_err(|_| IdentityError::Malformed)?;
-        let nonce: [u8; BACKUP_NONCE_LEN] = take_exact(&mut input, BACKUP_NONCE_LEN)
-            .map_err(|_| IdentityError::Malformed)?
-            .try_into()
-            .map_err(|_| IdentityError::Malformed)?;
-        let ciphertext_len = take_u32(&mut input).map_err(|_| IdentityError::Malformed)? as usize;
-        let mut ciphertext = take_exact(&mut input, ciphertext_len)
-            .map_err(|_| IdentityError::Malformed)?
-            .to_vec();
-        if !input.is_empty() {
-            return Err(IdentityError::Malformed);
-        }
-        let key = backup_key(passphrase, salt);
-        let key = UnboundKey::new(&AES_256_GCM, &key).map_err(|_| IdentityError::Crypto)?;
-        let plaintext = LessSafeKey::new(key)
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(ROOT_BACKUP_MAGIC.as_slice()),
-                &mut ciphertext,
-            )
-            .map_err(|_| IdentityError::InvalidPassphrase)?;
-        let mut plaintext: &[u8] = plaintext;
-        if take_exact(&mut plaintext, ROOT_PLAINTEXT_MAGIC.len())
-            .map_err(|_| IdentityError::Malformed)?
-            != ROOT_PLAINTEXT_MAGIC
-        {
-            return Err(IdentityError::Malformed);
-        }
-        let pkcs8 = take_bytes(&mut plaintext)
-            .map_err(|_| IdentityError::Malformed)?
-            .to_vec();
-        let registry_len = take_u32(&mut plaintext).map_err(|_| IdentityError::Malformed)? as usize;
-        let registry: Registry = serde_json::from_slice(
-            take_exact(&mut plaintext, registry_len).map_err(|_| IdentityError::Malformed)?,
-        )
-        .map_err(|_| IdentityError::Malformed)?;
-        if !plaintext.is_empty() {
-            return Err(IdentityError::Malformed);
-        }
+        let (pkcs8, registry) = decrypt_root_backup(backup, passphrase)?;
         let root = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| IdentityError::Malformed)?;
         let spki = spki_from_raw(root.public_key().as_ref());
         validate_registry(&registry, &spki)?;
@@ -622,7 +627,21 @@ impl RootAuthority {
         self.reload_registry()?;
         let invite_id = hex_encode(&first.invite_id);
         let spki = hex_encode(&verified.spki);
-        if self.registry.revoked.contains(&spki) {
+        let fp = fingerprint(&verified.spki);
+        if self
+            .registry
+            .revoked
+            .iter()
+            .any(|entry| entry == &spki || entry == &fp)
+        {
+            return Err(IdentityError::Revoked);
+        }
+        if self
+            .registry
+            .revoked_invites
+            .iter()
+            .any(|entry| entry == &invite_id)
+        {
             return Err(IdentityError::Revoked);
         }
         if self.registry.used_invites.contains(&invite_id) {
@@ -677,7 +696,13 @@ impl RootAuthority {
             .iter()
             .find(|candidate| candidate.spki == spki)
             .ok_or(IdentityError::UnknownMember)?;
-        if self.registry.revoked.contains(&spki) {
+        let fp = fingerprint(&member.device_spki);
+        if self
+            .registry
+            .revoked
+            .iter()
+            .any(|entry| entry == &spki || entry == &fp)
+        {
             return Err(IdentityError::Revoked);
         }
         let name = known.name.clone();
@@ -686,20 +711,53 @@ impl RootAuthority {
         Ok(credential)
     }
 
+    pub fn find_spki_for_fingerprint(&self, wanted: &str) -> Result<Vec<u8>, IdentityError> {
+        let _lock = RegistryLock::acquire(&self.dir)?;
+        let registry: Registry = serde_json::from_slice(
+            &std::fs::read(self.dir.join(REGISTRY_FILE)).map_err(|_| IdentityError::Io)?,
+        )
+        .map_err(|_| IdentityError::Malformed)?;
+        for member in &registry.members {
+            let spki = hex_decode(&member.spki).ok_or(IdentityError::Malformed)?;
+            if fingerprint(&spki) == wanted {
+                return Ok(spki);
+            }
+        }
+        Err(IdentityError::UnknownMember)
+    }
+
     pub fn revoke(&mut self, device_spki: &[u8]) -> Result<(), IdentityError> {
+        raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
+        self.revoke_fingerprint(&fingerprint(device_spki))
+    }
+
+    pub fn revoke_fingerprint(&mut self, wanted: &str) -> Result<(), IdentityError> {
+        if !is_fingerprint(wanted) {
+            return Err(IdentityError::Malformed);
+        }
         let _lock = RegistryLock::acquire(&self.dir)?;
         self.reload_registry()?;
-        let spki = hex_encode(device_spki);
+        if !self.registry.revoked.iter().any(|entry| entry == wanted) {
+            self.registry.revoked.push(wanted.to_ascii_lowercase());
+            self.persist_registry()?;
+        }
+        Ok(())
+    }
+
+    pub fn revoke_invite(&mut self, invite_id: &str) -> Result<(), IdentityError> {
+        let id = invite_id.to_ascii_lowercase();
+        if hex_decode(&id).filter(|bytes| bytes.len() == 16).is_none() {
+            return Err(IdentityError::Malformed);
+        }
+        let _lock = RegistryLock::acquire(&self.dir)?;
+        self.reload_registry()?;
         if !self
             .registry
-            .members
+            .revoked_invites
             .iter()
-            .any(|member| member.spki == spki)
+            .any(|entry| entry == &id)
         {
-            return Err(IdentityError::UnknownMember);
-        }
-        if !self.registry.revoked.contains(&spki) {
-            self.registry.revoked.push(spki);
+            self.registry.revoked_invites.push(id);
             self.persist_registry()?;
         }
         Ok(())
@@ -713,14 +771,25 @@ impl RootAuthority {
         )
         .map_err(|_| IdentityError::Malformed)?;
         validate_registry(&registry, &self.spki)?;
-        Ok(registry.revoked.contains(&hex_encode(device_spki)))
+        let spki = hex_encode(device_spki);
+        let fp = fingerprint(device_spki);
+        Ok(registry
+            .revoked
+            .iter()
+            .any(|entry| entry == &spki || entry == &fp))
     }
 
     pub fn list(&self) -> Vec<MemberInfo> {
         self.registry
             .members
             .iter()
-            .filter(|member| !self.registry.revoked.contains(&member.spki))
+            .filter(|member| {
+                let fp = hex_decode(&member.spki).map(|spki| fingerprint(&spki));
+                !self.registry.revoked.contains(&member.spki)
+                    && fp
+                        .map(|fp| !self.registry.revoked.contains(&fp))
+                        .unwrap_or(true)
+            })
             .filter_map(|member| {
                 Some(MemberInfo {
                     spki: hex_decode(&member.spki)?,
@@ -821,10 +890,24 @@ impl RootAuthority {
             delegate_pkcs8,
             peers,
         })?;
+        let _lock = RegistryLock::acquire(&self.dir)?;
+        self.reload_registry()?;
+        self.registry.issued_invites.push(IssuedInvite {
+            id: hex_encode(&invite_id),
+            not_after: payload.not_after,
+        });
+        self.persist_registry()?;
         Ok(InviteToken(format!(
             "{INVITE_PREFIX}{}",
             hex_encode(&bytes)
         )))
+    }
+
+    pub fn last_invite_id(&self) -> Option<String> {
+        self.registry
+            .issued_invites
+            .last()
+            .map(|invite| invite.id.clone())
     }
 }
 
@@ -891,6 +974,210 @@ pub fn join_local(
         root_spki: invite.root_spki,
         peers: invite.peers,
     })
+}
+
+fn identity_marker_present(dir: &Path) -> bool {
+    [
+        DEVICE_KEY_FILE,
+        MEMBERSHIP_FILE,
+        TRUST_FILE,
+        ROOT_KEY_FILE,
+        REGISTRY_FILE,
+    ]
+    .iter()
+    .any(|name| dir.join(name).exists())
+}
+
+fn membership_fields(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, String, u64, CredentialKind), IdentityError> {
+    match bytes.first().copied() {
+        Some(MEMBER_BUNDLE_KIND) => {
+            let (_, statement) =
+                parse_member_bundle(bytes).map_err(|_| IdentityError::Malformed)?;
+            let payload = parse_member(&statement.payload).map_err(|_| IdentityError::Malformed)?;
+            Ok((
+                payload.device_spki,
+                payload.device_name,
+                payload.not_after,
+                CredentialKind::Member,
+            ))
+        }
+        Some(FIRST_BUNDLE_KIND) => {
+            let (_, _, statement) =
+                parse_first_bundle(bytes).map_err(|_| IdentityError::Malformed)?;
+            let payload = parse_first(&statement.payload).map_err(|_| IdentityError::Malformed)?;
+            Ok((
+                payload.device_spki,
+                payload.device_name,
+                payload.not_after,
+                CredentialKind::First,
+            ))
+        }
+        _ => Err(IdentityError::Malformed),
+    }
+}
+
+fn sweep_leaving_dirs(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with(".mesh-leaving-") && entry.path().is_dir() {
+            eprintln!(
+                "removing leftover mesh directory {}",
+                entry.path().display()
+            );
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Load the local mesh identity as one snapshot. Missing files are [`MeshIdentity::Absent`];
+/// a partial or unreadable set is [`MeshIdentity::Corrupt`] and is never repaired.
+pub fn load_mesh(dir: &Path) -> MeshIdentity {
+    if let Some(parent) = dir.parent() {
+        sweep_leaving_dirs(parent);
+    }
+    if !identity_marker_present(dir) {
+        return MeshIdentity::Absent;
+    }
+    let load = (|| -> Result<LoadedMesh, IdentityError> {
+        let device = DeviceIdentity::load(dir)?;
+        let presentation = CredentialBytes(
+            std::fs::read(dir.join(MEMBERSHIP_FILE)).map_err(|_| IdentityError::Io)?,
+        );
+        let (device_spki, name, not_after, kind) = membership_fields(presentation.as_bytes())?;
+        if device_spki != device.spki {
+            return Err(IdentityError::Malformed);
+        }
+        let root = if dir.join(ROOT_KEY_FILE).exists() {
+            Some(RootAuthority::load(dir)?)
+        } else {
+            None
+        };
+        let root_spki = if let Some(root) = &root {
+            root.root_spki().to_vec()
+        } else {
+            let trust: StoredTrust = serde_json::from_slice(
+                &std::fs::read(dir.join(TRUST_FILE)).map_err(|_| IdentityError::Io)?,
+            )
+            .map_err(|_| IdentityError::Malformed)?;
+            if trust.version != 1 {
+                return Err(IdentityError::Malformed);
+            }
+            hex_decode(&trust.root_spki).ok_or(IdentityError::Malformed)?
+        };
+        Ok(LoadedMesh {
+            device,
+            presentation,
+            root_spki,
+            name,
+            not_after,
+            kind,
+            dir: dir.to_path_buf(),
+            root,
+        })
+    })();
+    match load {
+        Ok(loaded) => MeshIdentity::Ready(Box::new(loaded)),
+        Err(IdentityError::Io) => MeshIdentity::Corrupt("unreadable mesh identity"),
+        Err(_) => MeshIdentity::Corrupt("malformed mesh identity"),
+    }
+}
+
+pub fn root_key_present(dir: &Path) -> bool {
+    dir.join(ROOT_KEY_FILE).exists()
+}
+
+/// Remove the mesh identity directory atomically: rename, then delete.
+pub fn forget_mesh(dir: &Path) -> Result<(), IdentityError> {
+    if let Some(parent) = dir.parent() {
+        sweep_leaving_dirs(parent);
+    }
+    if !dir.exists() {
+        return Ok(());
+    }
+    let parent = dir.parent().ok_or(IdentityError::Io)?;
+    let _lock = RegistryLock::acquire(dir)?;
+    let staging = parent.join(format!(".mesh-leaving-{}", uuid::Uuid::new_v4()));
+    std::fs::rename(dir, &staging).map_err(|_| IdentityError::Io)?;
+    drop(_lock);
+    std::fs::remove_dir_all(&staging).map_err(|_| IdentityError::Io)?;
+    sweep_leaving_dirs(parent);
+    Ok(())
+}
+
+/// Restore a root backup. See the 3b1 review table: clean homes get a new
+/// device credential; same-mesh members keep theirs; anything else is refused.
+pub fn restore_root(
+    dir: &Path,
+    backup: &RootBackup,
+    passphrase: &str,
+    device_name: &str,
+    now_ms: u64,
+    validity_ms: u64,
+) -> Result<RootAuthority, IdentityError> {
+    if passphrase.is_empty() {
+        return Err(IdentityError::InvalidPassphrase);
+    }
+    let (pkcs8, registry) = decrypt_root_backup(backup, passphrase)?;
+    let root = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| IdentityError::Malformed)?;
+    let spki = spki_from_raw(root.public_key().as_ref());
+    validate_registry(&registry, &spki)?;
+    match load_mesh(dir) {
+        MeshIdentity::Ready(loaded) if loaded.root_spki != spki => Err(IdentityError::WrongMesh),
+        MeshIdentity::Ready(loaded) if loaded.root.is_some() => {
+            Err(IdentityError::AlreadyInitialized)
+        }
+        MeshIdentity::Ready(_) => {
+            private_dir(dir)?;
+            private_write(&dir.join(ROOT_KEY_FILE), &pkcs8)?;
+            private_write(
+                &dir.join(REGISTRY_FILE),
+                &serde_json::to_vec(&registry).map_err(|_| IdentityError::Malformed)?,
+            )?;
+            RootAuthority::load(dir)
+        }
+        MeshIdentity::Absent => {
+            let mut authority = RootAuthority {
+                dir: dir.to_path_buf(),
+                pkcs8: pkcs8.clone(),
+                spki: spki.clone(),
+                registry,
+            };
+            let device = DeviceIdentity::generate()?;
+            let credential =
+                authority.issue_member(&device.spki, device_name, now_ms, validity_ms)?;
+            let member_spki = hex_encode(&device.spki);
+            if !authority
+                .registry
+                .members
+                .iter()
+                .any(|member| member.spki == member_spki)
+            {
+                authority.registry.members.push(RegistryMember {
+                    spki: member_spki,
+                    name: device_name.to_string(),
+                });
+            }
+            let registry_bytes =
+                serde_json::to_vec(&authority.registry).map_err(|_| IdentityError::Malformed)?;
+            commit_identity_files(
+                dir,
+                &[
+                    (ROOT_KEY_FILE, pkcs8.as_slice()),
+                    (REGISTRY_FILE, registry_bytes.as_slice()),
+                    (DEVICE_KEY_FILE, device.pkcs8.as_slice()),
+                    (MEMBERSHIP_FILE, credential.as_bytes()),
+                ],
+            )?;
+            RootAuthority::load(dir)
+        }
+        MeshIdentity::Corrupt(_) => Err(IdentityError::Malformed),
+    }
 }
 
 pub fn verify(
@@ -1311,7 +1598,7 @@ fn spki_from_raw(raw: &[u8]) -> Vec<u8> {
     spki
 }
 
-pub(super) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
+pub(crate) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
     spki.strip_prefix(ED25519_SPKI_PREFIX)
         .filter(|raw| raw.len() == 32)
 }
@@ -1319,6 +1606,16 @@ pub(super) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
 fn mesh_id(root_spki: &[u8]) -> [u8; 32] {
     let digest = ring::digest::digest(&ring::digest::SHA256, root_spki);
     digest.as_ref().try_into().expect("sha256 length")
+}
+
+/// Lowercase hex SHA-256 of a DER SubjectPublicKeyInfo. Used as the mesh id
+/// (root SPKI) and as a device fingerprint.
+pub fn fingerprint(spki: &[u8]) -> String {
+    hex_encode(&mesh_id(spki))
+}
+
+pub fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.is_ascii() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), IdentityError> {
@@ -1422,8 +1719,10 @@ fn validate_registry(registry: &Registry, root_spki: &[u8]) -> Result<(), Identi
         raw_from_spki(&spki).ok_or(IdentityError::Malformed)?;
     }
     for revoked in &registry.revoked {
-        let spki = hex_decode(revoked).ok_or(IdentityError::Malformed)?;
-        raw_from_spki(&spki).ok_or(IdentityError::Malformed)?;
+        let bytes = hex_decode(revoked).ok_or(IdentityError::Malformed)?;
+        if bytes.len() != 32 && raw_from_spki(&bytes).is_none() {
+            return Err(IdentityError::Malformed);
+        }
     }
     for invite_id in &registry.used_invites {
         if hex_decode(invite_id)
@@ -1433,7 +1732,84 @@ fn validate_registry(registry: &Registry, root_spki: &[u8]) -> Result<(), Identi
             return Err(IdentityError::Malformed);
         }
     }
+    for issued in &registry.issued_invites {
+        if hex_decode(&issued.id)
+            .filter(|bytes| bytes.len() == 16)
+            .is_none()
+        {
+            return Err(IdentityError::Malformed);
+        }
+    }
+    for invite_id in &registry.revoked_invites {
+        if hex_decode(invite_id)
+            .filter(|bytes| bytes.len() == 16)
+            .is_none()
+        {
+            return Err(IdentityError::Malformed);
+        }
+    }
     Ok(())
+}
+
+fn decrypt_root_backup(
+    backup: &RootBackup,
+    passphrase: &str,
+) -> Result<(Vec<u8>, Registry), IdentityError> {
+    let encoded = backup
+        .expose_secret()
+        .strip_prefix(ROOT_BACKUP_PREFIX)
+        .ok_or(IdentityError::Malformed)?;
+    let blob = hex_decode(encoded).ok_or(IdentityError::Malformed)?;
+    let mut input = blob.as_slice();
+    if take_exact(&mut input, ROOT_BACKUP_MAGIC.len()).map_err(|_| IdentityError::Malformed)?
+        != ROOT_BACKUP_MAGIC
+    {
+        return Err(IdentityError::Malformed);
+    }
+    let iterations = take_u32(&mut input).map_err(|_| IdentityError::Malformed)?;
+    if iterations != PBKDF2_ITERATIONS {
+        return Err(IdentityError::Malformed);
+    }
+    let salt = take_exact(&mut input, BACKUP_SALT_LEN).map_err(|_| IdentityError::Malformed)?;
+    let nonce: [u8; BACKUP_NONCE_LEN] = take_exact(&mut input, BACKUP_NONCE_LEN)
+        .map_err(|_| IdentityError::Malformed)?
+        .try_into()
+        .map_err(|_| IdentityError::Malformed)?;
+    let ciphertext_len = take_u32(&mut input).map_err(|_| IdentityError::Malformed)? as usize;
+    let mut ciphertext = take_exact(&mut input, ciphertext_len)
+        .map_err(|_| IdentityError::Malformed)?
+        .to_vec();
+    if !input.is_empty() {
+        return Err(IdentityError::Malformed);
+    }
+    let key = backup_key(passphrase, salt);
+    let key = UnboundKey::new(&AES_256_GCM, &key).map_err(|_| IdentityError::Crypto)?;
+    let plaintext = LessSafeKey::new(key)
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(ROOT_BACKUP_MAGIC.as_slice()),
+            &mut ciphertext,
+        )
+        .map_err(|_| IdentityError::InvalidPassphrase)?;
+    let mut plaintext: &[u8] = plaintext;
+    if take_exact(&mut plaintext, ROOT_PLAINTEXT_MAGIC.len())
+        .map_err(|_| IdentityError::Malformed)?
+        != ROOT_PLAINTEXT_MAGIC
+    {
+        return Err(IdentityError::Malformed);
+    }
+    let pkcs8 = take_bytes(&mut plaintext)
+        .map_err(|_| IdentityError::Malformed)?
+        .to_vec();
+    let registry_len = take_u32(&mut plaintext).map_err(|_| IdentityError::Malformed)? as usize;
+    let registry: Registry = serde_json::from_slice(
+        take_exact(&mut plaintext, registry_len).map_err(|_| IdentityError::Malformed)?,
+    )
+    .map_err(|_| IdentityError::Malformed)?;
+    if !plaintext.is_empty() {
+        return Err(IdentityError::Malformed);
+    }
+    Ok((pkcs8, registry))
 }
 
 fn backup_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
@@ -1574,12 +1950,21 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
         sync_directory(parent)?;
     }
     if std::fs::rename(&stage, dir).is_err() {
+        let occupied = dir.try_exists().ok() == Some(true)
+            && std::fs::read_dir(dir)
+                .ok()
+                .and_then(|mut entries| entries.next())
+                .is_some();
         if target_exists {
             let _ = std::fs::rename(&backup, dir);
             let _ = sync_directory(parent);
         }
         let _ = std::fs::remove_dir_all(&stage);
-        return Err(IdentityError::Io);
+        return Err(if occupied {
+            IdentityError::AlreadyInitialized
+        } else {
+            IdentityError::Io
+        });
     }
     sync_directory(parent)?;
     if target_exists {
@@ -2602,5 +2987,70 @@ mod tests {
         assert!(!format!("{error:?} {error}").contains(truncated));
         assert!(!truncated_dir.exists());
         std::fs::remove_dir_all(root_dir).unwrap();
+    }
+
+    #[test]
+    fn spki_fingerprint_is_sha256_hex_of_the_der_spki() {
+        let mut spki = ED25519_SPKI_PREFIX.to_vec();
+        spki.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            fingerprint(&spki),
+            "722abd12e99a5367f375aeb9672a8e07712e03c2add16fa8d6914d1cfa2efe0c"
+        );
+    }
+
+    #[test]
+    fn load_mesh_distinguishes_absent_ready_and_corrupt_without_reinit() {
+        let now = 1_000_000;
+        let empty = temp_dir("load-absent");
+        assert!(matches!(load_mesh(&empty), MeshIdentity::Absent));
+
+        let root_dir = temp_dir("load-root");
+        let initialized = RootAuthority::init(&root_dir, "founder", now, 86_400_000).unwrap();
+        let MeshIdentity::Ready(loaded) = load_mesh(&root_dir) else {
+            panic!("root identity was not ready");
+        };
+        assert_eq!(loaded.name, "founder");
+        assert_eq!(loaded.kind, CredentialKind::Member);
+        assert_eq!(loaded.device.spki(), initialized.device.spki());
+        assert_eq!(loaded.root_spki, initialized.authority.root_spki());
+        assert!(loaded.root.is_some());
+        assert_eq!(
+            fingerprint(&loaded.root_spki),
+            fingerprint(initialized.authority.root_spki())
+        );
+
+        std::fs::remove_file(root_dir.join(MEMBERSHIP_FILE)).unwrap();
+        assert!(matches!(load_mesh(&root_dir), MeshIdentity::Corrupt(_)));
+        assert!(root_dir.join(DEVICE_KEY_FILE).exists());
+        assert!(matches!(load_mesh(&root_dir), MeshIdentity::Corrupt(_)));
+
+        let join_dir = temp_dir("load-join");
+        let mut authority = initialized.authority;
+        let token = authority.create_invite(now, 60_000, Vec::new()).unwrap();
+        let joined = join_local(&join_dir, token.expose_secret(), "joiner", now).unwrap();
+        let MeshIdentity::Ready(member) = load_mesh(&join_dir) else {
+            panic!("joined identity was not ready");
+        };
+        assert_eq!(member.name, "joiner");
+        assert_eq!(member.kind, CredentialKind::First);
+        assert!(member.root.is_none());
+        assert_eq!(member.root_spki, joined.root_spki);
+        std::fs::remove_dir_all(empty).ok();
+        std::fs::remove_dir_all(root_dir).ok();
+        std::fs::remove_dir_all(join_dir).ok();
+    }
+
+    #[test]
+    fn load_mesh_is_corrupt_when_membership_spki_does_not_match_device() {
+        let now = 1_000_000;
+        let a = temp_dir("mismatch-a");
+        let b = temp_dir("mismatch-b");
+        RootAuthority::init(&a, "a", now, 86_400_000).unwrap();
+        RootAuthority::init(&b, "b", now, 86_400_000).unwrap();
+        std::fs::copy(b.join(MEMBERSHIP_FILE), a.join(MEMBERSHIP_FILE)).unwrap();
+        assert!(matches!(load_mesh(&a), MeshIdentity::Corrupt(_)));
+        std::fs::remove_dir_all(a).ok();
+        std::fs::remove_dir_all(b).ok();
     }
 }

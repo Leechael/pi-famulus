@@ -75,6 +75,24 @@ sessions/<session_id>/tasks/<task_id>.{json,output,stderr}
 sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extension
 ```
 
+## Mesh identity (no network in this slice)
+
+Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowercase hex SHA-256 of the device or root DER SPKI (64 characters).
+
+```bash
+pi-famulus intercom mesh create [--name NAME]
+pi-famulus intercom mesh invite [--ttl 24h] [--json]   # token on stdout; invite id on stderr
+pi-famulus intercom mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument is stored in shell history
+pi-famulus intercom mesh status [--json]
+pi-famulus intercom mesh export-root <path|'-'> [--passphrase-file FILE]
+pi-famulus intercom mesh import-root <path|'-'> [--passphrase-file FILE]
+pi-famulus intercom mesh revoke <fingerprint>
+pi-famulus intercom mesh revoke --invite <id>
+pi-famulus intercom mesh leave --yes [--forget-root] [--force]
+```
+
+Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory.
+
 ## Messaging relay status
 
 Messaging is disabled by default. The legacy relay session can continue using an existing device credential from `messaging.token` or a matching saved `device.json`, but the standalone `enroll` and `device` commands have been removed. Set `localOnly: true` when only same-machine messaging is required.
