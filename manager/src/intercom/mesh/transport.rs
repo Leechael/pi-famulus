@@ -1808,7 +1808,7 @@ async fn drive_session(
     if redeemed_first {
         broadcast_bundle(&rt);
     }
-    let (control_tx, mut control_rx) = mpsc::channel(64);
+    let (control_tx, mut control_rx) = mpsc::channel::<Value>(64);
     let mut control_worker = JoinSet::new();
     control_worker.spawn({
         let rt = rt.clone();
@@ -1817,6 +1817,13 @@ async fn drive_session(
             while let Some(frame) = control_rx.recv().await {
                 if stale_generation(&rt, peer_id, generation) {
                     break;
+                }
+                if frame["rpc_reply"] == true {
+                    // Only idle subscription acknowledgements go through
+                    // this lane. An earlier notice must update the record
+                    // before the waiting subscriber interprets its ACK.
+                    handle_rpc_reply(&rt, id, generation, frame);
+                    continue;
                 }
                 match str_field(&frame, "type") {
                     "credential" => handle_own_credential(&rt, &frame).await,
@@ -1988,19 +1995,24 @@ async fn drive_session(
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         };
-                        if v["rpc_reply"] == true {
-                            handle_rpc_reply(&rt, id, generation, v);
-                            continue;
-                        }
                         let kind = str_field(&v, "type");
-                        if matches!(kind, "idle_subscribe" | "idle_cancel" | "idle_notice"
-                            | "credential" | "presentation" | "credential_bundle")
-                        {
+                        let is_reply = v["rpc_reply"] == true;
+                        let ordered = if is_reply {
+                            kind == "idle_subscribe"
+                        } else {
+                            matches!(kind, "idle_subscribe" | "idle_cancel" | "idle_notice"
+                                | "credential" | "presentation" | "credential_bundle")
+                        };
+                        if ordered {
                             if control_tx.try_send(v).is_err() {
                                 let _ = out_tx.try_send(Message::Close(None));
                                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                                 return;
                             }
+                            continue;
+                        }
+                        if is_reply {
+                            handle_rpc_reply(&rt, id, generation, v);
                             continue;
                         }
                         let slow = matches!(
