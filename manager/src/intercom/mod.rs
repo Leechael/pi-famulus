@@ -1292,7 +1292,10 @@ fn merge_remote(rows: &mut Vec<Value>, remote: Vec<Value>, machine: &str) {
             && id.starts_with("webhook/")
             && valid_intercom_id(id)
             && str_field(&row, "harness") == "webhook";
-        let peer_webhook = id.starts_with("webhook/") && !owner.is_empty() && owner != machine;
+        let peer_webhook = id.starts_with("webhook/")
+            && str_field(&row, "harness") == "webhook"
+            && !owner.is_empty()
+            && owner != machine;
         if (local.contains(id) && !peer_webhook)
             || (!hosted && !peer_webhook && (owner.is_empty() || owner == machine))
         {

@@ -689,16 +689,53 @@ fn remember_issued(rt: &Shared, fingerprint: &str, presented: &[u8]) {
         .insert(fingerprint.to_string(), presented.to_vec());
 }
 
+fn purge_revoked_bundle(rt: &Shared) {
+    let dir = rt.cfg.state_dir.join("mesh");
+    if !root_key_present(&dir) {
+        return;
+    }
+    let Ok(root) = RootAuthority::load(&dir) else {
+        return;
+    };
+    let now = rt.clock.now_ms();
+    let root_spki = root.root_spki().to_vec();
+    let bundle = rt.state.lock().unwrap().mesh.bundle.clone();
+    let drop: Vec<String> = bundle
+        .iter()
+        .filter_map(|(fp, bytes)| {
+            let Ok(verified) = identity::verify_member_anywhere(&root_spki, bytes, now) else {
+                return Some(fp.clone());
+            };
+            match root.is_revoked(&verified.spki) {
+                Ok(true) | Err(_) => Some(fp.clone()),
+                Ok(false) => None,
+            }
+        })
+        .collect();
+    if drop.is_empty() {
+        return;
+    }
+    let mut state = rt.state.lock().unwrap();
+    for fp in drop {
+        state.mesh.bundle.remove(&fp);
+    }
+}
+
 fn broadcast_bundle(rt: &Shared) {
+    purge_revoked_bundle(rt);
     let credentials: Vec<String> = {
         let state = rt.state.lock().unwrap();
         if state.mesh.bundle.is_empty() {
             return;
         }
+        if state.mesh.bundle.len() > 256 {
+            mesh_log("credential bundle exceeds 256 entries; dropping extras");
+        }
         state
             .mesh
             .bundle
             .values()
+            .take(256)
             .map(|bytes| base64_encode(bytes))
             .collect()
     };
@@ -1321,6 +1358,41 @@ async fn issue_first_member(
     broadcast_bundle(rt);
 }
 
+async fn issue_due_member(
+    rt: &Shared,
+    local: &Arc<LocalIdentity>,
+    admitted: &super::handshake::Admitted,
+    out: &mpsc::Sender<Message>,
+) {
+    let now = rt.clock.now_ms();
+    let issued = tokio::task::spawn_blocking({
+        let rt = rt.clone();
+        let dir = local.identity_dir().to_path_buf();
+        let spki = admitted.peer_spki.clone();
+        move || {
+            write_registry_under_gate(&rt, &dir, || {
+                let mut root = RootAuthority::load(&dir)?;
+                root.issue_for(&spki, now, DEFAULT_MEMBER_VALIDITY_MS)
+            })
+        }
+    })
+    .await;
+    let Ok(Ok(credential)) = issued else {
+        return;
+    };
+    let frame = json!({
+        "type": "credential",
+        "v": 1,
+        "credential": base64_encode(credential.as_bytes())
+    });
+    let _ = enqueue_write(out, Message::Text(frame.to_string().into())).await;
+    let dir = local.identity_dir().to_path_buf();
+    let fp = fingerprint(&admitted.peer_spki);
+    let _ = store_issued(&dir, &fp, credential.as_bytes());
+    remember_issued(rt, &fp, credential.as_bytes());
+    broadcast_bundle(rt);
+}
+
 async fn wait_install_gate() {
     let Ok(path) = std::env::var("PI_FAMULUS_MESH_HOLD_INSTALL") else {
         return;
@@ -1347,7 +1419,6 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
         return;
     };
     let local = live.read().unwrap().clone();
-    let current = rt.state.lock().unwrap().mesh.local_not_after.unwrap_or(0);
     let now = rt.clock.now_ms();
     let installed = tokio::task::spawn_blocking({
         let rt = rt.clone();
@@ -1356,6 +1427,7 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
         let device = local.device_spki().to_vec();
         move || {
             write_membership_under_gate(&rt, &dir, || {
+                let current = rt.state.lock().unwrap().mesh.local_not_after.unwrap_or(0);
                 install_own_member(&dir, &root, &device, &bytes, now, current)
             })
         }
@@ -1422,6 +1494,10 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
     let Some(entries) = v["credentials"].as_array() else {
         return;
     };
+    if entries.len() > 256 {
+        mesh_log("credential bundle exceeds 256 entries; dropping");
+        return;
+    }
     let live = {
         let state = rt.state.lock().unwrap();
         state.mesh.live_identity.clone()
@@ -1555,6 +1631,17 @@ async fn session(
         let out_tx = out_tx.clone();
         tokio::spawn(async move {
             issue_first_member(&rt, &local, &admitted, &out_tx).await;
+        });
+    } else if admitted.kind == CredentialKind::Member
+        && root_key_present(local.identity_dir())
+        && renewal_due(&admitted.presented, rt.clock.now_ms()).unwrap_or(true)
+    {
+        let rt = rt.clone();
+        let local = local.clone();
+        let admitted = admitted.clone();
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            issue_due_member(&rt, &local, &admitted, &out_tx).await;
         });
     }
     let mut ping_deadline = rt
