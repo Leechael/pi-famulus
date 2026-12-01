@@ -84,7 +84,7 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `mesh.listen` | `""` | Reachable `host:port` on which this machine accepts mesh connections; empty means dial only. |
 | `mesh.peers` | `[]` | Peers with `address` and optional `key`. Pin `key` to the remote machine's device fingerprint or SPKI hex. |
 
-See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for create, invite, join, configuration, and status verification. M2 supports directly reachable same-LAN peers only; it has no cross-network path or hosted endpoints.
+See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for create, invite, join, configuration, and status verification. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
 
 ## Environment variables
 

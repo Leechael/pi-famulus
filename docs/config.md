@@ -116,7 +116,7 @@ Hosted enrollment is gone. Leftover `server` / `token` / `tlsInsecure` parse and
 
 For the complete create → invite → join → `mesh.listen` / `mesh.peers.address` / `mesh.peers.key` → status setup, see the [two-machine walkthrough](cli.md#two-machine-walkthrough).
 
-`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes mesh dialers. M2 is limited to directly reachable same-LAN peers: it does not cross networks and provides no hosted endpoints, discovery service, or NAT traversal.
+`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes mesh dialers. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
 
 ## Environment variables
 
