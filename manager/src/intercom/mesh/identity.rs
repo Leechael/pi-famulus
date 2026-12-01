@@ -162,6 +162,7 @@ pub enum IdentityError {
     Revoked,
     DelegationMisuse,
     WrongMesh,
+    CorruptLocalIdentity,
 }
 
 impl std::fmt::Display for IdentityError {
@@ -180,6 +181,7 @@ impl std::fmt::Display for IdentityError {
             Self::Revoked => "member is revoked",
             Self::DelegationMisuse => "delegated credentials cannot perform this operation",
             Self::WrongMesh => "backup belongs to a different mesh",
+            Self::CorruptLocalIdentity => "local mesh identity is corrupt",
         };
         f.write_str(text)
     }
@@ -922,6 +924,32 @@ impl RootAuthority {
             .collect()
     }
 
+    fn register_restored_device(
+        &mut self,
+        device_spki: &[u8],
+        name: &str,
+        now_ms: u64,
+        validity_ms: u64,
+    ) -> Result<CredentialBytes, IdentityError> {
+        self.registry.check_device(device_spki)?;
+        let spki = hex_encode(device_spki);
+        let name = if let Some(member) = self
+            .registry
+            .members
+            .iter()
+            .find(|m| m.spki.eq_ignore_ascii_case(&spki))
+        {
+            member.name.clone()
+        } else {
+            self.registry.members.push(RegistryMember {
+                spki,
+                name: name.to_string(),
+            });
+            name.to_string()
+        };
+        self.issue_member(device_spki, &name, now_ms, validity_ms)
+    }
+
     fn issue_member(
         &mut self,
         device_spki: &[u8],
@@ -1327,8 +1355,8 @@ pub fn forget_mesh(dir: &Path) -> Result<(), IdentityError> {
     Ok(())
 }
 
-/// Restore a root backup. Clean homes get a new
-/// device credential; same-mesh members keep theirs; anything else is refused.
+/// Restore a root backup. Reuse a same-mesh device key and name, or provision
+/// a new device in a clean home; issue a fresh Member credential either way.
 pub fn restore_root(
     dir: &Path,
     backup: &RootBackup,
@@ -1350,13 +1378,50 @@ pub fn restore_root(
             Err(IdentityError::AlreadyInitialized)
         }
         MeshIdentity::Ready(_) => {
-            private_dir(dir)?;
-            private_write(&dir.join(ROOT_KEY_FILE), &pkcs8)?;
-            private_write(
-                &dir.join(REGISTRY_FILE),
-                &serde_json::to_vec(&registry).map_err(|_| IdentityError::Malformed)?,
+            let _lock = RegistryLock::acquire(dir)?;
+            let MeshIdentity::Ready(loaded) = load_mesh(dir) else {
+                return Err(IdentityError::CorruptLocalIdentity);
+            };
+            if loaded.root_spki != spki {
+                return Err(IdentityError::WrongMesh);
+            }
+            if loaded.root.is_some() {
+                return Err(IdentityError::AlreadyInitialized);
+            }
+            let root_path = dir.join(ROOT_KEY_FILE);
+            let registry_path = dir.join(REGISTRY_FILE);
+            let membership_path = dir.join(MEMBERSHIP_FILE);
+            if registry_path.try_exists().map_err(|_| IdentityError::Io)? {
+                return Err(IdentityError::CorruptLocalIdentity);
+            }
+            let mut authority = RootAuthority {
+                dir: dir.to_path_buf(),
+                pkcs8,
+                spki,
+                registry,
+            };
+            let credential = authority.register_restored_device(
+                loaded.device.spki(),
+                &loaded.name,
+                now_ms,
+                validity_ms,
             )?;
-            RootAuthority::load(dir)
+            let registry_bytes =
+                serde_json::to_vec(&authority.registry).map_err(|_| IdentityError::Malformed)?;
+            // Publish the root marker last. If any write fails, keep the
+            // previous non-root identity and remove any partial root state.
+            let result = (|| {
+                private_write(&registry_path, &registry_bytes)?;
+                private_write(&membership_path, credential.as_bytes())?;
+                private_write(&root_path, &authority.pkcs8)
+            })();
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&root_path);
+                let _ = std::fs::remove_file(&registry_path);
+                let _ = private_write(&membership_path, loaded.presentation.as_bytes());
+                return Err(error);
+            }
+            Ok(authority)
         }
         MeshIdentity::Absent => {
             let mut authority = RootAuthority {
@@ -1366,20 +1431,12 @@ pub fn restore_root(
                 registry,
             };
             let device = DeviceIdentity::generate()?;
-            let credential =
-                authority.issue_member(&device.spki, device_name, now_ms, validity_ms)?;
-            let member_spki = hex_encode(&device.spki);
-            if !authority
-                .registry
-                .members
-                .iter()
-                .any(|member| member.spki == member_spki)
-            {
-                authority.registry.members.push(RegistryMember {
-                    spki: member_spki,
-                    name: device_name.to_string(),
-                });
-            }
+            let credential = authority.register_restored_device(
+                device.spki(),
+                device_name,
+                now_ms,
+                validity_ms,
+            )?;
             let registry_bytes =
                 serde_json::to_vec(&authority.registry).map_err(|_| IdentityError::Malformed)?;
             commit_identity_files(
@@ -1391,9 +1448,9 @@ pub fn restore_root(
                     (MEMBERSHIP_FILE, credential.as_bytes()),
                 ],
             )?;
-            RootAuthority::load(dir)
+            Ok(authority)
         }
-        MeshIdentity::Corrupt(_) => Err(IdentityError::Malformed),
+        MeshIdentity::Corrupt(_) => Err(IdentityError::CorruptLocalIdentity),
     }
 }
 
@@ -3140,6 +3197,40 @@ mod tests {
         ] {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn root_restore_refuses_an_existing_device_revoked_in_the_backup() {
+        let now = 1_000_000;
+        let source = temp_dir("restore-revoked-source");
+        let target = temp_dir("restore-revoked-target");
+        let mut root = RootAuthority::init(&source, "root", now, 86_400_000)
+            .unwrap()
+            .authority;
+        let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
+        let device = join_local(&target, invite.expose_secret(), "leaf", now)
+            .unwrap()
+            .device;
+        root.revoke(device.spki()).unwrap();
+        let backup = root.export_root("backup passphrase").unwrap();
+        assert!(matches!(
+            restore_root(
+                &target,
+                &backup,
+                "backup passphrase",
+                "ignored",
+                now,
+                86_400_000
+            ),
+            Err(IdentityError::Revoked),
+        ));
+        let MeshIdentity::Ready(loaded) = load_mesh(&target) else {
+            panic!("refusal changed existing identity")
+        };
+        assert!(loaded.root.is_none());
+        assert_eq!(loaded.kind, CredentialKind::First);
+        std::fs::remove_dir_all(source).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 
     #[test]
