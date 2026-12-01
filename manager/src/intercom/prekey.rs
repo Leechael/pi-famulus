@@ -690,6 +690,34 @@ mod tests {
     }
 
     #[test]
+    fn expired_credential_cannot_validate_its_prekey_announcement() {
+        let now = 1_000_000;
+        let dir = temp_dir("expired-credential");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 2 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let announcement = ring
+            .rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+
+        assert_eq!(
+            verify_announcement(
+                initialized.authority.root_spki(),
+                &announcement,
+                now + 2 * PREKEY_LIFETIME_MS + CLOCK_SKEW_MS,
+            ),
+            Err(PrekeyError::InvalidCredential)
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn first_credential_can_publish_a_bound_prekey() {
         let now = 1_000_000;
         let root_dir = temp_dir("first-root");
