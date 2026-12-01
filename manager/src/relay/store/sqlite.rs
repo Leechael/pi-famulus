@@ -255,11 +255,7 @@ fn expire_due(transaction: &Transaction<'_>, now: i64) -> Result<usize, StoreErr
     Ok(due.len())
 }
 
-fn receipt_token(
-    lease: &ConnectionLease,
-    message_id: String,
-    event_id: i64,
-) -> OutboundToken {
+fn receipt_token(lease: &ConnectionLease, message_id: String, event_id: i64) -> OutboundToken {
     OutboundToken {
         kind: TokenKind::Receipt,
         tenant_id: lease.tenant_id.clone(),
@@ -547,7 +543,8 @@ impl Store for SqliteStore {
         let lease = connection.clone();
         let now = checked_i64(self.clock.now_ms())?;
         let ttl_ms = checked_i64(self.policy.queue_ttl.as_millis() as u64)?;
-        let cap = i64::try_from(self.policy.per_session_cap).map_err(|_| StoreError::InvalidInput)?;
+        let cap =
+            i64::try_from(self.policy.per_session_cap).map_err(|_| StoreError::InvalidInput)?;
         self.run(move |database| {
             let transaction = database
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -748,7 +745,7 @@ impl Store for SqliteStore {
                 }
                 let blocked: i64 = transaction
                     .query_row(
-                        "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ('queued','accepted','held','unknown')\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND NOT (earlier.delivery_claim_generation = ?3 AND earlier.delivery_claim_nonce = ?4)",
+                        "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ('queued','accepted','held','unknown')\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
                         params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
                         |row| row.get(0),
                     )
