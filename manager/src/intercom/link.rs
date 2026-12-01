@@ -193,7 +193,9 @@ impl ConnectionState {
         generation: u64,
         id: &str,
     ) -> Option<oneshot::Sender<Value>> {
-        self.pending.remove(&(generation, id.to_string()))
+        let key = (generation, id.to_string());
+        self.written.remove(&key);
+        self.pending.remove(&key)
     }
 
     /// Complete waiters for `generation`. Unwritten → unavailable; written → unknown.
@@ -245,6 +247,19 @@ mod tests {
         assert_eq!(w["code"], "unknown");
         assert!(rx_keep.try_recv().is_err());
         assert!(connection.pending.contains_key(&(2, "keep".into())));
+    }
+
+    #[test]
+    fn take_pending_forgets_the_written_bit() {
+        let mut connection = ConnectionState::default();
+        let (tx, _rx) = oneshot::channel();
+        connection.pending.insert((1, "a".into()), tx);
+        connection.written.insert((1, "a".into()));
+        connection.written.insert((1, "b".into()));
+        connection.take_pending(1, "a");
+        assert!(!connection.written.contains(&(1, "a".into())));
+        assert!(connection.written.contains(&(1, "b".into())));
+        assert!(connection.pending.is_empty());
     }
 
     #[test]
