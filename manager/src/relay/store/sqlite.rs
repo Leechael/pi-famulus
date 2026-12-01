@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const SCHEMA_VERSION: i64 = 1;
 const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
+const BUSY_BACKOFFS_MS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
 
 struct ProcessLock {
     _file: File,
@@ -33,7 +34,7 @@ impl ProcessLock {
 
 struct Inner {
     connection: Mutex<Connection>,
-    _lock: ProcessLock,
+    _lock: Option<ProcessLock>,
 }
 
 #[derive(Clone)]
@@ -41,6 +42,7 @@ pub struct SqliteStore {
     inner: Arc<Inner>,
     clock: Clock,
     policy: Policy,
+    retry_busy: bool,
 }
 
 impl SqliteStore {
@@ -57,18 +59,49 @@ impl SqliteStore {
             inner: Arc::new(opened),
             clock,
             policy,
+            retry_busy: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn open_unlocked_for_test(
+        path: impl AsRef<Path>,
+        clock: Clock,
+        policy: Policy,
+    ) -> Result<Self, StoreError> {
+        let path = canonical_database_path(path.as_ref())?;
+        let opened = tokio::task::spawn_blocking(move || open_unlocked_database_for_test(&path))
+            .await
+            .map_err(|_| StoreError::Unavailable)??;
+        Ok(Self {
+            inner: Arc::new(opened),
+            clock,
+            policy,
+            retry_busy: false,
         })
     }
 
     async fn run<T, F>(&self, operation: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
-        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        F: Fn(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
         let inner = self.inner.clone();
+        let retry_busy = self.retry_busy;
         tokio::task::spawn_blocking(move || {
             let mut connection = inner.connection.lock().map_err(|_| StoreError::Corrupt)?;
-            operation(&mut connection)
+            if !retry_busy {
+                return operation(&mut connection);
+            }
+            for attempt in 0..=BUSY_BACKOFFS_MS.len() {
+                match operation(&mut connection) {
+                    Err(StoreError::Busy) if attempt < BUSY_BACKOFFS_MS.len() => {
+                        std::thread::sleep(Duration::from_millis(BUSY_BACKOFFS_MS[attempt]));
+                    }
+                    result => return result,
+                }
+            }
+            unreachable!("bounded retry loop always returns")
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
@@ -95,7 +128,7 @@ fn open_database(path: &Path) -> Result<Inner, StoreError> {
     let process_lock = ProcessLock::acquire(&lock_path)?;
     let mut connection = Connection::open(path).map_err(map_sql_error)?;
     connection
-        .busy_timeout(Duration::from_secs(2))
+        .busy_timeout(Duration::ZERO)
         .map_err(map_sql_error)?;
     connection
         .execute_batch(
@@ -106,7 +139,22 @@ fn open_database(path: &Path) -> Result<Inner, StoreError> {
     recover(&mut connection)?;
     Ok(Inner {
         connection: Mutex::new(connection),
-        _lock: process_lock,
+        _lock: Some(process_lock),
+    })
+}
+
+#[cfg(test)]
+fn open_unlocked_database_for_test(path: &Path) -> Result<Inner, StoreError> {
+    let connection = Connection::open(path).map_err(map_sql_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(2))
+        .map_err(map_sql_error)?;
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;")
+        .map_err(map_sql_error)?;
+    Ok(Inner {
+        connection: Mutex::new(connection),
+        _lock: None,
     })
 }
 
@@ -367,8 +415,8 @@ impl Store for SqliteStore {
                 .map_err(map_sql_error)?;
             transaction.commit().map_err(map_sql_error)?;
             Ok(ConnectionLease {
-                tenant_id: device.tenant_id,
-                device_id: device.device_id,
+                tenant_id: device.tenant_id.clone(),
+                device_id: device.device_id.clone(),
                 generation: generation as u64,
                 nonce,
             })
@@ -471,7 +519,7 @@ impl Store for SqliteStore {
                 )
                 .map_err(map_sql_error)?;
             let mut result = SnapshotResult::default();
-            for session in sessions {
+            for session in &sessions {
                 let owner: Option<String> = transaction
                     .query_row(
                         "SELECT owner_device_id FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
@@ -481,7 +529,7 @@ impl Store for SqliteStore {
                     .optional()
                     .map_err(map_sql_error)?;
                 if owner.as_deref().is_some_and(|owner| owner != lease.device_id) {
-                    result.conflicts.push(session.id);
+                    result.conflicts.push(session.id.clone());
                     continue;
                 }
                 transaction
@@ -490,7 +538,7 @@ impl Store for SqliteStore {
                         params![lease.tenant_id, session.id, lease.device_id, session.name, session.harness, session.metadata_json, now],
                     )
                     .map_err(map_sql_error)?;
-                result.applied.push(session.id);
+                result.applied.push(session.id.clone());
             }
             result.applied.sort();
             result.conflicts.sort();
@@ -632,7 +680,7 @@ impl Store for SqliteStore {
                 };
                 transaction.commit().map_err(map_sql_error)?;
                 return Ok(SubmitOutcome {
-                    message_id: message.id,
+                    message_id: message.id.clone(),
                     status,
                     deduplicated: true,
                     initial_receipt_token,
@@ -715,7 +763,7 @@ impl Store for SqliteStore {
                 message_id: message.id.clone(),
                 status,
                 deduplicated: false,
-                initial_receipt_token: Some(receipt_token(&lease, message.id, event_id)),
+                initial_receipt_token: Some(receipt_token(&lease, message.id.clone(), event_id)),
             })
         })
         .await

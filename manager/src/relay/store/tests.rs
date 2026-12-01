@@ -425,13 +425,9 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
 }
 
 #[tokio::test]
-async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
-    let path = TestPath::new("concurrent-cap");
-    let policy = Policy {
-        per_session_cap: 20,
-        ..Policy::default()
-    };
-    let store = SqliteStore::open(&path.0, clock_at(1_000), policy)
+async fn sqlite_store_retries_whole_transaction_after_busy() {
+    let path = TestPath::new("busy-retry");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
         .await
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
@@ -441,8 +437,79 @@ async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
-    let outcomes = futures_util::future::join_all((0..40).map(|index| {
+
+    let competitor = rusqlite::Connection::open(&path.0).unwrap();
+    competitor
+        .execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
+        .unwrap();
+    let submitting = {
         let store = store.clone();
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            store
+                .submit(&sender, message("after-busy", "pi/recipient", b"opaque"))
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    competitor.execute_batch("COMMIT").unwrap();
+    let outcome = submitting.await.unwrap().unwrap();
+    assert_eq!(outcome.status, MessageStatus::Queued);
+}
+
+#[tokio::test]
+async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
+    let path = TestPath::new("concurrent-cap");
+    let clock = clock_at(1_000);
+    let policy = Policy {
+        per_session_cap: 20,
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock.clone(), policy.clone())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(
+            &recipient,
+            vec![session("pi/recipient"), session("pi/probe")],
+        )
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    drop(store);
+
+    let first = SqliteStore::open_unlocked_for_test(&path.0, clock.clone(), policy.clone())
+        .await
+        .unwrap();
+    let second = SqliteStore::open_unlocked_for_test(&path.0, clock, policy)
+        .await
+        .unwrap();
+
+    let competitor = rusqlite::Connection::open(&path.0).unwrap();
+    competitor
+        .execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
+        .unwrap();
+    let probe = {
+        let store = first.clone();
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            store
+                .submit(&sender, message("immediate-probe", "pi/probe", b"opaque"))
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    competitor.execute_batch("COMMIT").unwrap();
+    assert!(probe.await.unwrap().is_ok(), "domain transaction did not wait at BEGIN IMMEDIATE");
+
+    let outcomes = futures_util::future::join_all((0..40).map(|index| {
+        let store = if index % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
         let sender = sender.clone();
         async move {
             store
