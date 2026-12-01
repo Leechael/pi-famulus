@@ -1214,7 +1214,7 @@ mod tests {
                 fixture.now + PREKEY_LIFETIME_MS,
             )
             .unwrap();
-        let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+        let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
 
         assert_eq!(
             open(

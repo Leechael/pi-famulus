@@ -336,9 +336,7 @@ impl PrekeyRing {
             public_key,
             not_before_ms: effective_now,
             not_after_ms,
-            retain_until_ms: not_after_ms
-                .saturating_add(QUEUE_TTL_MS)
-                .saturating_add(CLOCK_SKEW_MS),
+            retain_until_ms: retention_deadline(not_after_ms),
             current: true,
             announcement: announcement.clone(),
         });
@@ -452,11 +450,7 @@ impl PrekeyRing {
             let not_after_ms = take_u64(&mut input)?;
             let retain_until_ms = take_u64(&mut input)?;
             let announcement = take_u32_bytes(&mut input)?.to_vec();
-            if not_before_ms >= not_after_ms
-                || retain_until_ms
-                    != not_after_ms
-                        .saturating_add(QUEUE_TTL_MS)
-                        .saturating_add(CLOCK_SKEW_MS)
+            if not_before_ms >= not_after_ms || retain_until_ms != retention_deadline(not_after_ms)
             {
                 return Err(PrekeyError::Malformed);
             }
@@ -519,6 +513,13 @@ impl PrekeyRing {
         self.entries
             .retain(|entry| effective_now < entry.retain_until_ms);
     }
+}
+
+fn retention_deadline(prekey_not_after_ms: u64) -> u64 {
+    prekey_not_after_ms
+        .saturating_add(QUEUE_TTL_MS)
+        .saturating_add(CLOCK_SKEW_MS)
+        .saturating_add(CLOCK_SKEW_MS)
 }
 
 fn current_covers(entry: &PrivatePrekey, desired_not_after: u64) -> bool {
@@ -785,11 +786,7 @@ mod tests {
         not_after_ms: u64,
     ) -> Vec<u8> {
         let (_, public_key) = Kem::gen_keypair();
-        let public_key: [u8; ID_LEN] = public_key
-            .to_bytes()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let public_key: [u8; ID_LEN] = public_key.to_bytes().as_slice().try_into().unwrap();
         let device_id = device_id(device.spki());
         let prekey_id = calculate_prekey_id(
             DECLARATION_VERSION,
@@ -841,8 +838,7 @@ mod tests {
         let now = 1_000_000;
         let credential_lifetime = PREKEY_LIFETIME_MS / 2;
         let dir = temp_dir("declaration-beyond-credential");
-        let initialized =
-            RootAuthority::init(&dir, "recipient", now, credential_lifetime).unwrap();
+        let initialized = RootAuthority::init(&dir, "recipient", now, credential_lifetime).unwrap();
         let announcement = hand_signed_announcement(
             &initialized.device,
             initialized.credential.as_bytes(),
@@ -1071,7 +1067,7 @@ mod tests {
             now + PREKEY_LIFETIME_MS,
         )
         .unwrap();
-        let retain_until = first.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+        let retain_until = first.not_after_ms + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
 
         ring.key_for_open(SUITE_ID, &first.prekey_id, retain_until - 1)
             .unwrap();
@@ -1243,7 +1239,7 @@ mod tests {
             now + PREKEY_LIFETIME_MS,
         )
         .unwrap();
-        let first_retain_until = first.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+        let first_retain_until = first.not_after_ms + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
 
         ring.key_for_open(SUITE_ID, &second.prekey_id, first_retain_until)
             .unwrap();
@@ -1284,6 +1280,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verified.not_before_ms, now + PREKEY_LIFETIME_MS);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn secret_state_rejects_a_retention_deadline_missing_the_second_skew() {
+        let now = 1_000_000;
+        let dir = temp_dir("secret-retention-deadline");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let announcement = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let verified =
+            verify_announcement(initialized.authority.root_spki(), &announcement, now).unwrap();
+        let mut encoded = ring.encode_secret_state().unwrap();
+        let retain_until_offset = SECRET_STATE_HEADER_LEN + 1 + 2 + 3 * ID_LEN + 2 * 8;
+        let stale_deadline = verified.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+        encoded.0[retain_until_offset..retain_until_offset + 8]
+            .copy_from_slice(&stale_deadline.to_be_bytes());
+
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(encoded),
+            Err(PrekeyError::Malformed)
+        ));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1347,7 +1374,7 @@ mod tests {
                 .unwrap();
         assert_eq!(verified.not_before_ms, persisted_floor);
 
-        let retain_until = first.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
+        let retain_until = first.not_after_ms + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
         restored
             .key_for_open(SUITE_ID, &first.prekey_id, retain_until - 1)
             .unwrap();
