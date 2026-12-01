@@ -26,7 +26,7 @@ const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 const SIGNATURE_LEN: usize = 64;
-const SKEW_MS: u64 = 5 * 60 * 1000;
+pub(super) const SKEW_MS: u64 = 5 * 60 * 1000;
 const ROOT_KEY_FILE: &str = "mesh-root.pk8";
 const DEVICE_KEY_FILE: &str = "mesh-device.pk8";
 const REGISTRY_FILE: &str = "mesh-registry.json";
@@ -40,12 +40,27 @@ pub enum CredentialKind {
     First,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedMember {
     pub spki: Vec<u8>,
     pub name: String,
     pub not_after: u64,
     pub kind: CredentialKind,
+    pub invite_id: Option<[u8; 16]>,
+    pub invite_not_after: Option<u64>,
+}
+
+impl std::fmt::Debug for VerifiedMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedMember")
+            .field("spki", &"<redacted>")
+            .field("name", &"<redacted>")
+            .field("not_after", &self.not_after)
+            .field("kind", &self.kind)
+            .field("invite_id", &self.invite_id.map(|_| "<redacted>"))
+            .field("invite_not_after", &self.invite_not_after)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,6 +705,17 @@ impl RootAuthority {
         Ok(())
     }
 
+    pub fn is_revoked(&self, device_spki: &[u8]) -> Result<bool, IdentityError> {
+        raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
+        let _lock = RegistryLock::acquire(&self.dir)?;
+        let registry: Registry = serde_json::from_slice(
+            &std::fs::read(self.dir.join(REGISTRY_FILE)).map_err(|_| IdentityError::Io)?,
+        )
+        .map_err(|_| IdentityError::Malformed)?;
+        validate_registry(&registry, &self.spki)?;
+        Ok(registry.revoked.contains(&hex_encode(device_spki)))
+    }
+
     pub fn list(&self) -> Vec<MemberInfo> {
         self.registry
             .members
@@ -895,6 +921,8 @@ pub fn verify(
                 name: payload.device_name,
                 not_after: payload.not_after,
                 kind: CredentialKind::Member,
+                invite_id: None,
+                invite_not_after: None,
             })
         }
         Some(FIRST_BUNDLE_KIND) => verify_first(trusted_root_spki, bytes, tls_spki, now_ms),
@@ -949,6 +977,8 @@ fn verify_first(
         name: first.device_name,
         not_after: first.not_after,
         kind: CredentialKind::First,
+        invite_id: Some(first.invite_id),
+        invite_not_after: Some(delegation.not_after),
     })
 }
 
@@ -1281,7 +1311,7 @@ fn spki_from_raw(raw: &[u8]) -> Vec<u8> {
     spki
 }
 
-fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
+pub(super) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
     spki.strip_prefix(ED25519_SPKI_PREFIX)
         .filter(|raw| raw.len() == 32)
 }
@@ -1418,7 +1448,7 @@ fn backup_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
-fn private_dir(path: &Path) -> Result<(), IdentityError> {
+pub(super) fn private_dir(path: &Path) -> Result<(), IdentityError> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -1559,7 +1589,7 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
     Ok(())
 }
 
-fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
     let dir = path.parent().ok_or(IdentityError::Io)?;
     private_dir(dir)?;
     let tmp = dir.join(format!(".mesh-{}.tmp", uuid::Uuid::new_v4()));
