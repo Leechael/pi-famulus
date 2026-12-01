@@ -92,7 +92,7 @@ pi-famulus intercom mesh revoke --invite <id>
 pi-famulus intercom mesh leave --yes [--forget-root] [--force]
 ```
 
-Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory.
+Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
 
 ### Two-machine walkthrough
 

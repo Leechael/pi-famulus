@@ -269,6 +269,7 @@ pub enum MeshCommand {
         passphrase_file: Option<PathBuf>,
     },
     /// Revoke a device fingerprint or an invite id (root only).
+    /// Other members may accept that device until its credential expires (7 days by default).
     Revoke {
         device: Option<String>,
         #[usage(long)]
