@@ -858,6 +858,12 @@ mod tests {
         };
         assert!(member.root.is_some());
         assert_eq!(member.name, "leaf");
+        assert_eq!(member.kind, super::super::identity::CredentialKind::Member);
+        member
+            .root
+            .unwrap()
+            .issue_for(member.device.spki(), now + 1, 86_400_000)
+            .expect("restored root can renew its own credential");
 
         let other = config_at(&temp("other"));
         create(&other, Some("omega"), now).unwrap();
