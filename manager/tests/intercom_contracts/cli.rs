@@ -27,6 +27,20 @@ fn non_ui_command_families_have_real_help_without_starting_daemon() {
             "help for {command} unexpectedly started intercom"
         );
     }
+    let send_help = fixture.run(&["send", "--help"]);
+    assert_cli_ok(&send_help);
+    assert!(
+        !String::from_utf8_lossy(&send_help.stdout).contains("--as"),
+        "removed --as flag still appeared in send help"
+    );
+    let removed_as = fixture.run(&["send", "pi/target", "body", "--as", "source"]);
+    assert!(!removed_as.status.success(), "removed --as flag was accepted");
+    assert!(
+        String::from_utf8_lossy(&removed_as.stderr).contains("--as"),
+        "removed flag error did not identify --as: {}",
+        String::from_utf8_lossy(&removed_as.stderr)
+    );
+    assert!(!fixture.sock.exists(), "removed --as flag started intercom");
     let root_help = fixture.run(&["--help"]);
     assert_cli_ok(&root_help);
     let root_help = String::from_utf8_lossy(&root_help.stdout);
@@ -122,68 +136,6 @@ fn list_and_send_without_a_daemon_never_open_a_network_connection() {
             "no-daemon command opened the configured server"
         );
     }
-}
-
-#[test]
-fn unknown_send_origin_never_opens_the_configured_server() {
-    let probe = ConnectionProbe::new();
-    let fixture = relay_fallback_fixture(&probe.url);
-    let output = fixture.run(&[
-        "send",
-        "pi/remote",
-        "must stay local",
-        "--as",
-        "unknown-origin",
-    ]);
-    assert!(!output.status.success(), "unknown origin unexpectedly sent");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("client daemon is not running"),
-        "wrong no-daemon failure: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !probe.finish(),
-        "unknown --as origin opened the configured server"
-    );
-}
-
-#[test]
-fn daemon_rejects_session_shaped_or_unconfigured_send_origins() {
-    let mut fixture = Fixture::new();
-    fixture.start();
-    let mut target = fixture.plugin("target", "idle");
-    let mut raw = fixture.connect();
-
-    raw.reject(
-        json!({"op":"send","to":"pi/target","body":"spoof","as":"pi/source"}),
-        "not a session",
-    );
-    raw.reject(
-        json!({"op":"send","to":"pi/target","body":"missing","as":"missing"}),
-        "not configured",
-    );
-    target.no_event();
-}
-
-#[test]
-fn configured_local_origin_accepts_as_with_reply_to() {
-    let mut fixture = Fixture::new();
-    fixture.config("[[endpoint]]\nname='source'\nurl='http://127.0.0.1:9/hook'\n");
-    fixture.start();
-    let mut target = fixture.plugin("target", "idle");
-    let output = fixture.run(&[
-        "send",
-        "pi/target",
-        "local source",
-        "--as",
-        "webhook/source",
-        "--reply-to",
-        "pi/reply",
-    ]);
-    assert_cli_ok(&output);
-    let delivered = target.event("deliver");
-    assert_eq!(delivered["body"], "local source");
-    assert_eq!(delivered["from"], "pi/reply");
 }
 
 #[test]

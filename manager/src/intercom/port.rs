@@ -28,24 +28,6 @@ pub enum PortOrigin {
 /// protocol plus end-of-life cleanup identical to a client socket
 /// disconnect (remove the owned session, settle its idle watchers, unpublish
 /// from native adapters).
-fn configured_webhook_origin(rt: &Shared, origin: &str) -> Result<String, String> {
-    if !origin.starts_with("webhook/") && super::valid_intercom_id(origin) {
-        return Err(format!(
-            "as names a webhook endpoint, not a session; cannot send as {origin:?}"
-        ));
-    }
-    let name = origin.strip_prefix("webhook/").unwrap_or(origin);
-    if !crate::daemon::valid_session_id(name) {
-        return Err(
-            "as must be an endpoint name using only letters, digits, '-', '_' or '.'".into(),
-        );
-    }
-    if !rt.cfg.endpoints.iter().any(|endpoint| endpoint.name == name) {
-        return Err(format!("webhook endpoint {name:?} is not configured on this host"));
-    }
-    Ok(format!("webhook/{name}"))
-}
-
 pub struct Port {
     rt: Shared,
     /// The bridge-runtime connection id (`State::next_conn` space; session
@@ -94,9 +76,12 @@ impl Port {
     pub async fn handle(&mut self, req: &Value) -> Result<Value, String> {
         let conn = self.conn;
         let op = str_field(req, "op");
+        if op == "send" && req.get("as").is_some() {
+            return Err("send as= is no longer supported".into());
+        }
         // The manager connection serves exactly the old pi plugin's surface.
         // Before register, only registration and read-only lookups; spoofed
-        // origins (reply_to/as/inbound/session ops) are not available at all.
+        // origins (reply_to/inbound/session ops) are not available at all.
         if matches!(self.origin, PortOrigin::Manager { .. }) {
             // `as` would name an arbitrary watcher; a manager connection
             // only ever watches as its own bound session.
@@ -305,13 +290,7 @@ impl Port {
                 Ok(json!({"sessions":rows}))
             }
             "send" => {
-                let mut reply = str_field(req, "reply_to").to_string();
-                if self.bound.is_empty() && !str_field(req, "as").is_empty() {
-                    let origin = configured_webhook_origin(&self.rt, str_field(req, "as"))?;
-                    if reply.is_empty() {
-                        reply = origin;
-                    }
-                }
+                let reply = str_field(req, "reply_to").to_string();
                 let result = self
                     .rt
                     .send(

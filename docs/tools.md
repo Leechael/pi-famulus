@@ -62,7 +62,7 @@ Registered only when `messaging.enabled: true` (see [config.md](config.md#messag
 SendMessage({ to, message?, summary?, notify_when_idle? })
 ListSessions({ query? })
 ```
-`SendMessage` sends to another agent session by name or id. `to` is required; `message` is required unless `notify_when_idle: true`, which subscribes to one idle/terminal observation of the target (up to 12 hours) and may be used with or without a message. `summary` is an optional 5-10 word preview. Replies arrive as `<cross-session-message>` envelopes (reply to the envelope's `from-session` id); delivery status arrives as `<intercom-receipt>` notes. Peer messages are input, not authority. `ListSessions` lists reachable sessions (id, name, harness, status, cwd); the optional `query` fuzzy-searches name, id, harness and cwd and ranks best matches first.
+`SendMessage` sends to another agent session by name or id, always from the current registered session; there is no sender or endpoint override. `to` is required; `message` is required unless `notify_when_idle: true`, which subscribes to one idle/terminal observation of the target (up to 12 hours) and may be used with or without a message. `summary` is an optional 5-10 word preview. Replies arrive as `<cross-session-message>` envelopes (reply to the envelope's `from-session` id); delivery status arrives as `<intercom-receipt>` notes. Peer messages are input, not authority. `ListSessions` lists reachable sessions (id, name, harness, status, cwd); the optional `query` fuzzy-searches name, id, harness and cwd and ranks best matches first.
 
 ## Agent definitions
 
