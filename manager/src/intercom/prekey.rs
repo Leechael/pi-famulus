@@ -59,13 +59,13 @@ impl std::error::Error for PrekeyError {}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedPrekey {
-    pub(crate) suite: u16,
-    pub(crate) device_id: [u8; ID_LEN],
-    pub(crate) prekey_id: [u8; ID_LEN],
-    pub(crate) public_key: [u8; ID_LEN],
-    pub(crate) not_before_ms: u64,
-    pub(crate) not_after_ms: u64,
-    pub(crate) credential_not_after_ms: u64,
+    suite: u16,
+    device_id: [u8; ID_LEN],
+    prekey_id: [u8; ID_LEN],
+    public_key: [u8; ID_LEN],
+    not_before_ms: u64,
+    not_after_ms: u64,
+    credential_not_after_ms: u64,
 }
 
 impl VerifiedPrekey {
@@ -173,16 +173,6 @@ impl std::fmt::Debug for PrekeyRing {
 }
 
 impl PrekeyRing {
-    pub(crate) fn rotate(
-        &mut self,
-        device: &DeviceIdentity,
-        credential: &[u8],
-        trusted_root_spki: &[u8],
-        now_ms: u64,
-    ) -> Result<Vec<u8>, PrekeyError> {
-        self.current_or_rotate(device, credential, trusted_root_spki, now_ms)
-    }
-
     pub(crate) fn current_or_rotate(
         &mut self,
         device: &DeviceIdentity,
