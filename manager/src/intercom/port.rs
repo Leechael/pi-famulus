@@ -28,6 +28,24 @@ pub enum PortOrigin {
 /// protocol plus end-of-life cleanup identical to a client socket
 /// disconnect (remove the owned session, settle its idle watchers, unpublish
 /// from native adapters).
+fn configured_webhook_origin(rt: &Shared, origin: &str) -> Result<String, String> {
+    if !origin.starts_with("webhook/") && super::valid_intercom_id(origin) {
+        return Err(format!(
+            "as names a webhook endpoint, not a session; cannot send as {origin:?}"
+        ));
+    }
+    let name = origin.strip_prefix("webhook/").unwrap_or(origin);
+    if !crate::daemon::valid_session_id(name) {
+        return Err(
+            "as must be an endpoint name using only letters, digits, '-', '_' or '.'".into(),
+        );
+    }
+    if !rt.cfg.endpoints.iter().any(|endpoint| endpoint.name == name) {
+        return Err(format!("webhook endpoint {name:?} is not configured on this host"));
+    }
+    Ok(format!("webhook/{name}"))
+}
+
 pub struct Port {
     rt: Shared,
     /// The bridge-runtime connection id (`State::next_conn` space; session
@@ -288,14 +306,11 @@ impl Port {
             }
             "send" => {
                 let mut reply = str_field(req, "reply_to").to_string();
-                if self.bound.is_empty() && reply.is_empty() && !str_field(req, "as").is_empty()
-                {
-                    let origin = str_field(req, "as");
-                    reply = if origin.starts_with("webhook/") {
-                        origin.into()
-                    } else {
-                        format!("webhook/{origin}")
-                    };
+                if self.bound.is_empty() && !str_field(req, "as").is_empty() {
+                    let origin = configured_webhook_origin(&self.rt, str_field(req, "as"))?;
+                    if reply.is_empty() {
+                        reply = origin;
+                    }
                 }
                 let result = self
                     .rt

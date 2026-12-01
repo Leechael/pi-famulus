@@ -148,6 +148,24 @@ fn unknown_send_origin_never_opens_the_configured_server() {
 }
 
 #[test]
+fn daemon_rejects_session_shaped_or_unconfigured_send_origins() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let mut target = fixture.plugin("target", "idle");
+    let mut raw = fixture.connect();
+
+    raw.reject(
+        json!({"op":"send","to":"pi/target","body":"spoof","as":"pi/source"}),
+        "not a session",
+    );
+    raw.reject(
+        json!({"op":"send","to":"pi/target","body":"missing","as":"missing"}),
+        "not configured",
+    );
+    target.no_event();
+}
+
+#[test]
 fn configured_local_origin_accepts_as_with_reply_to() {
     let mut fixture = Fixture::new();
     fixture.config("[[endpoint]]\nname='source'\nurl='http://127.0.0.1:9/hook'\n");
