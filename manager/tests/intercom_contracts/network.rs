@@ -456,6 +456,67 @@ impl Drop for HttpFixture {
 }
 
 #[test]
+fn webhook_consent_local_rpc_requires_an_exact_id_and_lists_plaintext() {
+    let endpoint = HttpFixture::new(|_| (200, json!({"status":"queued"})));
+    let mut fixture = stable_fixture();
+    fixture.config(&format!(
+        "[[endpoint]]\nname='alerts'\nurl='{}'\n",
+        endpoint.url()
+    ));
+    fixture.start();
+    let mut sender = fixture.plugin("sender", "busy");
+    for to in ["alerts", "LER", "webhook/aler"] {
+        sender.reject(json!({"op":"send","to":to,"body":"not explicit"}), "unknown session");
+    }
+    let row = fixture.sessions().into_iter().find(|row| row["id"] == "webhook/alerts").unwrap();
+    assert_eq!(row["plaintext"], true, "{row}");
+    let sent = sender.ok(json!({"op":"send","to":"webhook/alerts","body":"explicit"}));
+    assert_eq!(sent["last_hop"], "unencrypted", "{sent}");
+    assert_eq!(endpoint.request().body["message"]["body"], "explicit");
+    assert!(endpoint.requests.try_recv().is_err(), "unexpected second POST");
+}
+
+#[test]
+fn webhook_consent_cli_requires_an_exact_id_and_reports_last_hop() {
+    let endpoint = HttpFixture::new(|_| (200, json!({"status":"queued"})));
+    let mut fixture = stable_fixture();
+    fixture.config(&format!(
+        "[[endpoint]]\nname='alerts'\nurl='{}'\n",
+        endpoint.url()
+    ));
+    fixture.start();
+    let rejected = fixture.run(&["send", "alerts", "not explicit"]);
+    assert!(!rejected.status.success(), "CLI sent to a bare webhook name");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unknown session"));
+    let sent = fixture.run(&["send", "webhook/alerts", "explicit"]);
+    assert_cli_ok(&sent);
+    assert!(String::from_utf8_lossy(&sent.stdout).contains("last_hop=unencrypted"));
+    assert_eq!(endpoint.request().body["message"]["body"], "explicit");
+    assert!(endpoint.requests.try_recv().is_err(), "unexpected second POST");
+}
+
+#[test]
+fn webhook_consent_mcp_requires_an_exact_id_and_reports_last_hop() {
+    let endpoint = HttpFixture::new(|_| (200, json!({"status":"queued"})));
+    let mut fixture = stable_fixture();
+    fixture.config(&format!(
+        "[[endpoint]]\nname='alerts'\nurl='{}'\n",
+        endpoint.url()
+    ));
+    let address = vacant_address();
+    fixture.start_with(&["--mcp-listen", &address.to_string(), "--mcp-token", "fixture-secret"], &[]);
+    let _sender = fixture.plugin("sender", "busy");
+    let rejected = mcp(address, "fixture-secret", "tools/call", json!({"name":"send","arguments":{"from":"pi/sender","to":"alerts","message":"not explicit"}}));
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(rejected["content"][0]["text"].as_str().unwrap().contains("unknown session"));
+    let sent = tool(address, "fixture-secret", "send", json!({"from":"pi/sender","to":"webhook/alerts","message":"explicit"}));
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    assert_eq!(sent["last_hop"], "unencrypted", "{sent}");
+    assert_eq!(endpoint.request().body["message"]["body"], "explicit");
+    assert!(endpoint.requests.try_recv().is_err(), "unexpected second POST");
+}
+
+#[test]
 fn local_webhook_signed_handoff_accepts_queued_and_preserves_message_id() {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;

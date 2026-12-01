@@ -542,11 +542,12 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
     };
     if op == "send" {
         if !text(&r, "message_id").is_empty() || !text(&r, "status").is_empty() {
-            crate::out::line(&format!(
-                "{} {}",
-                text(&r, "message_id"),
-                text(&r, "status")
-            ));
+            let mut line = format!("{} {}", text(&r, "message_id"), text(&r, "status"));
+            let last_hop = text(&r, "last_hop");
+            if !last_hop.is_empty() {
+                line.push_str(&format!(" last_hop={last_hop}"));
+            }
+            crate::out::line(&line);
         } else {
             crate::out::line("ok");
         }
@@ -661,7 +662,7 @@ async fn resolve_target(cfg: &Config, target: &str) -> Result<String, String> {
     }
     let hits: Vec<&str> = rows
         .iter()
-        .filter(|row| text(row, "name") == target)
+        .filter(|row| !super::plaintext_target(row) && text(row, "name") == target)
         .map(|row| text(row, "id"))
         .collect();
     match hits.as_slice() {

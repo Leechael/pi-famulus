@@ -564,7 +564,7 @@ impl Runtime {
         rows.extend(self.native.list().await);
         herdr::overlay(self, &mut rows).await;
         for ep in &self.cfg.endpoints {
-            rows.push(json!({"id":format!("webhook/{}",ep.name),"name":ep.name,"harness":"webhook","status":"idle","cwd":""}));
+            rows.push(json!({"id":format!("webhook/{}",ep.name),"name":ep.name,"harness":"webhook","status":"idle","cwd":"","plaintext":true}));
         }
         merge_remote(&mut rows, remote, &self.machine);
         let s = self.state.lock().unwrap();
@@ -621,13 +621,12 @@ impl Runtime {
                 }
             }
             _ => {
+                let query = to.to_lowercase();
                 let matches: Vec<_> = rows
                     .into_iter()
-                    .filter(|v| {
-                        str_field(v, "name") == to
-                            || str_field(v, "name")
-                                .to_lowercase()
-                                .contains(&to.to_lowercase())
+                    .filter(|row| {
+                        !plaintext_target(row)
+                            && str_field(row, "name").to_lowercase().contains(&query)
                     })
                     .collect();
                 match matches.len() {
@@ -1269,6 +1268,13 @@ fn merge_remote(rows: &mut Vec<Value>, remote: Vec<Value>, machine: &str) {
 pub fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
+/// Plaintext endpoints require an explicit ID, not a human-readable name.
+fn plaintext_target(row: &Value) -> bool {
+    row["plaintext"] == true
+        || str_field(row, "harness") == "webhook"
+        || str_field(row, "id").starts_with("webhook/")
+}
+
 const FROM_MODES: [&str; 3] = ["", "prompting", "bypass"];
 pub(in crate::intercom) fn check_from_mode(mode: &str) -> Result<(), String> {
     if FROM_MODES.contains(&mode) {

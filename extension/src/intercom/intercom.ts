@@ -25,7 +25,7 @@ import os from "node:os";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { ManagerClient, type MessagingStatus } from "../manager-client";
-import type { IntercomFrame, SessionRow } from "./types";
+import { isPlaintextTarget, type IntercomFrame, type SessionRow } from "./types";
 import { createManagerTransport, IntercomError, type IntercomTransport } from "./transport";
 import { ChatCard, ChatText, formatTimestamp } from "./widgets";
 import { buildEnvelope, CROSS_SESSION_PROMPT, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA, xmlAttr } from "./surface.ts";
@@ -70,7 +70,7 @@ function sendMessageParams(): unknown {
   const Type = loadTypebox();
   if (Type) {
     return Type.Object({
-      to: Type.String({ description: "Target session name or id" }),
+      to: Type.String({ description: "Target session name or ID; webhooks require an exact webhook/<name> ID, optionally @<machine>" }),
       message: Type.Optional(Type.String({ description: "Message text; required unless notify_when_idle is true" })),
       summary: Type.Optional(Type.String({ description: "Optional 5–10 word preview of the message" })),
       notify_when_idle: Type.Optional(Type.Boolean({ description: "Subscribe to one idle/terminal observation for the target (up to 12 hours); may be used without a message" })),
@@ -127,6 +127,7 @@ function readSessionDisplayName(file: string): string | undefined {
 
 
 function formatSession(s: SessionRow): string {
+  if (isPlaintextTarget(s)) return displayText(`- ${sessionAddress(s)}  webhook (unencrypted last hop)`);
   return displayText(`- ${s.id ?? "?"}  ${sessionAddress(s)}  ${s.harness ?? ""}  ${s.status ?? ""}  ${s.cwd ?? ""}  ${updatedLabel(s, Date.now()) ?? ""}`.trim());
 }
 
@@ -780,15 +781,19 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const q = to.trim();
     if (!q) return { error: "'to' is required" };
     const byID = rows.filter((r) => r.id === q);
-    if (byID.length === 1) return { id: byID[0].id || q, name: byID[0].name || q };
-    let matches = rows.filter((r) => matchesSessionAddress(r, q));
+    if (byID.length === 1) return { id: q, name: byID[0].name || q };
+    // Let the bridge resolve exact webhook IDs, including @machine, without
+    // collapsing qualifiers or fuzzy-matching to an unrelated directory row.
+    if (q.startsWith("webhook/")) return { id: q, name: q };
+    const agents = rows.filter((r) => !isPlaintextTarget(r));
+    let matches = agents.filter((r) => matchesSessionAddress(r, q));
     if (matches.length === 1) return { id: matches[0].id || q, name: matches[0].name || q };
     if (matches.length > 1) {
       // Names are not unique across machines; only an id identifies one session.
       return { error: `ambiguous target ${q}, ${matches.length} sessions share it. Send to one of these ids instead: ${matches.map((r) => r.id).join(", ")}` };
     }
     if (q.includes("@")) return { error: `unknown machine-qualified session ${q}; list sessions again or use an exact id` };
-    matches = rows.filter((r) => (r.id && r.id.includes(q)) || (r.name && r.name.includes(q)));
+    matches = agents.filter((r) => (r.id && r.id.includes(q)) || (r.name && r.name.includes(q)));
     if (matches.length === 1) return { id: matches[0].id || q, name: matches[0].name || q };
     if (matches.length > 1) {
       return { error: `ambiguous target ${q}. Available: ${matches.map((r) => r.id).join(", ")}` };
@@ -812,13 +817,13 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     return undefined;
   }
 
-  async function sendToSession(to: string, body: string): Promise<{ messageId?: string }> {
+  async function sendToSession(to: string, body: string): Promise<string | undefined> {
     const sendEpoch = epoch;
     assertActive(sendEpoch);
     const resp = await rpc("send", { to, body, reply_to: sessionId });
     assertActive(sendEpoch);
     if (resp.error) throw new Error(resp.error);
-    return { messageId: resp.message_id };
+    return resp.last_hop;
   }
 
   /** Scan for the legacy plugin whose tools would conflict with Famulus. */
@@ -1110,14 +1115,16 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         if ("error" in res) return text(`Error: ${res.error}.`, true);
         let sent = "";
         if (message) {
+          let lastHop: string | undefined;
           try {
-            await sendToSession(res.id, message);
+            lastHop = await sendToSession(res.id, message);
           } catch (error) {
             return text(`Error delivering to "${res.name}": ${(error as Error).message}`, true);
           }
           noteSent(res.name, message);
           if (summary) notify(`pi-famulus intercom: sent to ${res.name} — ${summary}`, "info");
           sent = summary ? `Queued for "${res.name}" (${summary}).` : `Queued for "${res.name}".`;
+          if (lastHop === "unencrypted") sent += " (last hop: unencrypted)";
         }
         if (notifyWhenIdle) {
           try {
