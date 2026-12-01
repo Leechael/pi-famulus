@@ -24,7 +24,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStatus } = {}) {
+function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStatus; reply?: NonNullable<Parameters<typeof createFakeManager>[0]>["reply"] } = {}) {
   const { autoUp = true } = options;
   const { dir, cleanup } = makeTempDir("fam-ic-life-");
   cleanups.push(cleanup);
@@ -42,7 +42,7 @@ function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStat
 
   const pi = createFakePi();
   const { ctx, state } = createFakeCtx(dir, "primary");
-  const fake = createFakeManager({ sessionId: state.sessionId });
+  const fake = createFakeManager({ sessionId: state.sessionId, reply: options.reply });
   if (!autoUp) fake.setUp(false);
   const registrations = fake.registrations;
   let messaging: MessagingStatus = options.messaging ?? { state: "active", name: "primary", connected_peers: 1 };
@@ -142,6 +142,45 @@ it("keeps a mesh startup footer short, sanitized, and current", async () => {
   await tick();
   expect(footer()).toMatch(/^msg: unavailable · x{20,}…$/);
   expect(footer().length).toBeLessThan(100);
+  await h.emit("session_shutdown");
+});
+
+it("shows the inactive mesh error but not healthy inactive status", async () => {
+  const h = lifecycleHarness({ messaging: { state: "inactive", name: "primary", connected_peers: 0, error: "mesh identity is missing" } });
+  const setStatus = vi.fn();
+  h.ctx.ui.setStatus = setStatus;
+  await h.emit("session_start");
+  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", "msg: inactive · mesh identity is missing");
+  h.setMessaging({ state: "inactive", name: "primary", connected_peers: 0 });
+  [...h.intervals][0].callback();
+  await flush();
+  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", undefined);
+  await h.emit("session_shutdown");
+});
+
+it("never expands a webhook alias and displays an explicit send's unencrypted last hop", async () => {
+  const h = lifecycleHarness({
+    reply: (req) => {
+      if (req.op === "list") return { sessions: [
+        { id: "webhook/alerts", name: "alerts", machine_id: "remote", harness: "webhook", plaintext: true },
+        { id: "webhook/alerts", name: "alerts", machine_id: "another", harness: "webhook", plaintext: true },
+      ] };
+      if (req.op === "send") return req.to === "webhook/alerts@remote" || req.to === "webhook/alerts"
+        ? { last_hop: "unencrypted" }
+        : { error: "unknown session" };
+    },
+  });
+  await h.emit("session_start");
+  const send = (to: string) => h.pi.tools.get("SendMessage").execute("id", { to, message: "body" });
+  for (const target of ["alerts", "aler", "alerts@remote"]) {
+    expect((await send(target)).isError).toBe(true);
+  }
+  const listing = await h.pi.tools.get("ListSessions").execute("id", {});
+  expect(listing.content[0].text).toContain("webhook/alerts@remote");
+  expect(listing.content[0].text).toContain("unencrypted");
+  const explicit = await send("webhook/alerts@remote");
+  expect(explicit.isError).not.toBe(true);
+  expect(explicit.content[0].text).toContain("last hop: unencrypted");
   await h.emit("session_shutdown");
 });
 

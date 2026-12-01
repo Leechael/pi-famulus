@@ -74,7 +74,7 @@ impl Drop for PendingAlias<'_> {
         self.native
             .pending_aliases
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .remove(self.origin);
         self.native.base_changed.notify_waiters();
     }
@@ -692,14 +692,17 @@ pub(super) fn target_link(target: &Value) -> Option<super::super::link::LinkId> 
 #[cfg(unix)]
 fn project_alias(mut row: Value, machine: &str) -> Option<Value> {
     let id = str_field(&row, "id").to_string();
-    if id.is_empty() || row["all"] == true {
+    // Plaintext endpoints have no Claude alias: unlike SendMessage and MCP,
+    // this registry cannot show the unencrypted last hop or disambiguate
+    // multiple remote endpoints with the same ID.
+    if id.is_empty() || row["all"] == true || super::super::plaintext_target(&row) {
         return None;
     }
     let remote =
         !str_field(&row, "machine_id").is_empty() && str_field(&row, "machine_id") != machine;
     let harness = str_field(&row, "harness");
     if !remote
-        && (matches!(harness, "claude" | "webhook")
+        && (harness == "claude"
             || row["pid"].as_u64() == Some(std::process::id() as u64))
     {
         return None;
@@ -1932,6 +1935,22 @@ impl Drop for BusyGuard {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn duplicate_plaintext_webhooks_are_not_projected_as_claude_aliases() {
+        for owner in ["local", "peer-one", "peer-two"] {
+            let row = json!({
+                "id":"webhook/alerts", "harness":"webhook", "name":"alerts",
+                "machine_id":owner, "status":"idle", "plaintext":true
+            });
+            assert!(project_alias(row, "local").is_none(), "{owner} webhook became a Claude alias");
+        }
+        let peer = json!({
+            "id":"pi/alerts", "harness":"pi", "name":"alerts",
+            "machine_id":"peer-one", "status":"idle"
+        });
+        assert!(project_alias(peer, "local").is_some(), "mesh agents should still have aliases");
+    }
 
     struct Fixture {
         dir: PathBuf,
