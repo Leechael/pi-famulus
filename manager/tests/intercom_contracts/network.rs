@@ -519,17 +519,21 @@ fn local_webhook_client_error_does_not_retry_or_report_success() {
     );
 }
 
+#[allow(dead_code)] // Legacy inventory tests still share this transport fixture incrementally.
+type WireHandler = dyn Fn(&Value) -> Vec<Value> + Send + Sync;
+
 pub(super) struct WireRelay {
     address: SocketAddr,
     pub(super) requests: mpsc::Receiver<Value>,
     request_tx: mpsc::Sender<Value>,
     outgoing: mpsc::Sender<Value>,
     incoming: std::sync::Mutex<Option<mpsc::Receiver<Value>>>,
-    handler: Arc<dyn Fn(&Value) -> Vec<Value> + Send + Sync>,
+    handler: Arc<WireHandler>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
+#[allow(dead_code)] // Keep the fixture helpers together while remaining relay tests migrate.
 impl WireRelay {
     pub(super) fn new(handler: impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static) -> Self {
         let (request_tx, requests) = mpsc::channel();
@@ -831,6 +835,7 @@ fn start_relay(fixture: &mut Fixture, relay: &WireRelay, extra: &str) {
 }
 
 /// `start_relay` on the test clock (see `Fixture::start_clocked`).
+#[allow(dead_code)] // Retained for the remaining clocked relay inventory migrations.
 fn start_relay_clocked(fixture: &mut Fixture, relay: &WireRelay, extra: &str) {
     start_relay_options_env(fixture, relay, extra, &[], Fixture::clock_env());
     fixture.wait_session("pi/remote");

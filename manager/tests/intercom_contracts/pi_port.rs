@@ -875,7 +875,7 @@ fn reregistration_and_pre_upgrade_receipts_survive_an_in_place_upgrade() {
     drop(manager); // it dies with the exec
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !manager_status_generation(&fixture).is_some_and(|g| g > generation) {
+    while manager_status_generation(&fixture).is_none_or(|g| g <= generation) {
         assert!(
             Instant::now() < deadline,
             "the new image never appeared: {}",

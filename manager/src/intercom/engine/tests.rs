@@ -22,7 +22,6 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
         clock,
         identity: Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            ..Identity::default()
         },
         machine: "transport-fixture".into(),
         stop: tokio::sync::watch::channel(false).0,

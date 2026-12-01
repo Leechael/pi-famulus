@@ -1567,6 +1567,7 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
     rt.state.lock().unwrap().links.try_send_all_mesh(frame);
 }
 
+#[allow(clippy::too_many_arguments)] // Keep authenticated peer/session provenance explicit at this transport seam.
 async fn session(
     rt: Shared,
     id: LinkId,
@@ -2488,7 +2489,6 @@ mod tests {
             clock: crate::clock::Clock::default(),
             identity: Identity {
                 device_id: uuid::Uuid::new_v4().to_string(),
-                ..Identity::default()
             },
             machine: "deadlock-fixture".into(),
             stop: tokio::sync::watch::channel(false).0,

@@ -55,7 +55,7 @@ const IDLE_SETTLED_MS: u64 = 1000;
 /// Outlasts the daemon's 3s relay snapshot, Desktop reconnect and webhook
 /// retry cadence (daemon time on the manual clock).
 const RESEND_QUIET_MS: u64 = 3500;
-/// The daemon's relay directory snapshot period (`RELAY_SNAPSHOT_MS`).
+/// The legacy fixture's directory snapshot period.
 const RELAY_SNAPSHOT_MS: u64 = 3000;
 static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
 

@@ -1844,13 +1844,16 @@ fn mesh_herdr_remote_messages_refuse_reaches_no_host_bytes() {
     }));
     assert_ne!(reply["ok"], true, "{reply}");
     let deadline = Instant::now() + Duration::from_millis(400);
-    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    if let Ok(request) = herdr
+        .requests
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
         panic!("refused herdr op reached the host: {request}");
     }
 }
 
 #[test]
-fn mesh_host_refuses_herdr_when_its_remote_messages_is_refuse() {
+fn mesh_host_remote_messages_refuse_rejects_every_remote_operation() {
     let mut root = Fixture::new();
     let leaf = Fixture::new();
     let herdr = super::herdr::Herdr::new(&root);
@@ -1866,29 +1869,54 @@ fn mesh_host_refuses_herdr_when_its_remote_messages_is_refuse() {
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
     let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
     let rt = mesh_rt();
     let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
     herdr.drain();
+    let cwd = root.root.to_str().unwrap();
+    let frames = vec![
+        json!({"type":"status","id":"status"}),
+        json!({"type":"agent_read","id":"read","session_id":"pi/target"}),
+        json!({"type":"agent_wait","id":"wait","session_id":"pi/target"}),
+        json!({"type":"workspace_list","id":"workspace-list"}),
+        json!({"type":"workspace_create","id":"workspace-create","name":"Project","cwd":cwd}),
+        json!({"type":"workspace_close","id":"workspace-close","workspace_id":"ws"}),
+        json!({"type":"session_create","id":"session-create","name":"Created Pi","cwd":cwd,"agent":"pi"}),
+        json!({"type":"send","id":"deliver","message_id":uuid::Uuid::new_v4().to_string(),
+            "to":"pi/target","body":"blocked","reply_to":"pi/leaf"}),
+    ];
     rt.block_on(async {
-        established
-            .send_text(&format!(
-                r#"{{"type":"session_create","id":"c1","name":"Created Pi","cwd":"{}","agent":"pi","args":["--offline"]}}"#,
-                root.root.to_str().unwrap()
-            ))
-            .await
-            .unwrap();
-        let reply = loop {
-            let text = established.read_text().await.unwrap();
-            let value: Value = serde_json::from_str(&text).unwrap();
-            if value["id"] == "c1" {
-                break value;
-            }
-        };
-        assert_eq!(reply["code"], "refused", "{reply}");
+        for frame in frames {
+            let id = frame["id"].clone();
+            established.send_text(&frame.to_string()).await.unwrap();
+            let reply = loop {
+                let text = established.read_text().await.unwrap();
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == id {
+                    break value;
+                }
+            };
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert_eq!(reply["code"], "refused", "{reply}");
+        }
     });
+    root.let_pass(500);
+    target.no_event();
     let deadline = Instant::now() + Duration::from_millis(400);
     while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        panic!("host refuse still reached Herdr: {request}");
+        let method = request["method"].as_str().unwrap_or("");
+        assert!(
+            ![
+                "agent.read",
+                "agent.wait",
+                "agent.start",
+                "workspace.list",
+                "workspace.create",
+                "workspace.close",
+            ]
+            .contains(&method),
+            "host refuse still reached Herdr: {request}"
+        );
     }
 }
 
@@ -2205,22 +2233,33 @@ fn mesh_dial_failure_is_logged_when_spawner_pipes_are_gone() {
 
 #[test]
 fn mesh_isolate_peer_machines_blocks_remote_idle_before_subscribe_bytes() {
-    let mut root = Fixture::new();
     let mut leaf = Fixture::new();
-    connect_listed_pair(&mut root, &mut leaf);
+    let peer = Fixture::new();
+    provision_root(&leaf, "leaf");
+    join_from(&leaf, &peer, "peer");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
     fs::create_dir_all(leaf.root.join(".claude")).unwrap();
     fs::write(
         leaf.root.join(".claude/settings.json"),
         b"{\"isolatePeerMachines\":true}\n",
     )
     .unwrap();
+    leaf.start();
+    let addr = wait_listening(&leaf);
     let native = super::native::ClaudePeer::new(&leaf);
-    let _target = root.plugin("root-session", "busy");
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&peer), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/root-session","name":"root-session","harness":"pi","status":"busy","notify_idle":true}]}"#,
+            )
+            .await
+            .unwrap();
+    });
     wait_listed(&leaf, "claude/native-fixture");
-    wait_member(&leaf);
-    root.let_pass(500);
     leaf.let_pass(500);
-    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    wait_listed(&leaf, "pi/root-session");
     let alias = super::native::alias_record(&leaf, "pi/root-session");
     let socket = alias["messagingSocketPath"].as_str().unwrap().to_string();
     let id = "223bfe8d-0039-4cbd-b1f9-a892a2773d38";
@@ -2237,6 +2276,23 @@ fn mesh_isolate_peer_machines_blocks_remote_idle_before_subscribe_bytes() {
     assert_eq!(refused["action"], "peer_idle_notice", "{refused}");
     assert_eq!(refused["orig_msg_id"], id, "{refused}");
     assert_eq!(refused["state"], "unavailable", "{refused}");
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(left, established.read_text()).await {
+                Ok(Ok(text)) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    assert_ne!(frame["type"], "idle_subscribe", "{frame}");
+                }
+                Ok(Err(error)) => panic!("raw peer closed while checking for idle_subscribe: {error}"),
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 #[test]
@@ -2260,7 +2316,7 @@ fn mesh_idle_cancel_on_the_watch_link_is_acked() {
     });
     root.let_pass(500);
     wait_listed(&root, "pi/dest");
-    let mut watcher = root.plugin("watcher", "busy");
+    let watcher = root.plugin("watcher", "busy");
     let (tx, rx) = std::sync::mpsc::channel();
     let send_thread = std::thread::spawn({
         let mut watcher = watcher;
@@ -2426,6 +2482,75 @@ fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
         ["held", "delivered", "read"].contains(&receipt["status"].as_str().unwrap_or("")),
         "{receipt}"
     );
+}
+
+#[test]
+fn mesh_early_receipt_before_ack_keeps_exact_message_id() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let sender = root.plugin("root-session", "idle");
+    let send_thread = std::thread::spawn(move || {
+        let mut sender = sender;
+        let sent = sender.ok(json!({"op":"send","to":"pi/dest","body":"early"}));
+        (sent, sender)
+    });
+    let mid = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("raw peer never saw the send")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] != "send" {
+                continue;
+            }
+            let id = value["id"].clone();
+            let mid = value["message_id"].as_str().unwrap().to_string();
+            established
+                .send_text(
+                    &json!({"type":"receipt","message_id":&mid,"from":"pi/dest","status":"held"})
+                        .to_string(),
+                )
+                .await
+                .unwrap();
+            established
+                .send_text(
+                    &json!({"type":"send","id":id,"rpc_reply":true,
+                        "message_id":&mid,"status":"accepted"})
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            break mid;
+        }
+    });
+    let (sent, mut sender) = send_thread.join().expect("send RPC thread");
+    assert_eq!(sent["message_id"], mid, "{sent}");
+    let receipt = sender.event_stepping(&root, "receipt", 5_000);
+    assert_eq!(receipt["message_id"], mid, "{receipt}");
+    assert_eq!(receipt["status"], "held", "{receipt}");
+    let status = sender.ok(json!({"op":"message_status","message_id":mid}));
+    assert_eq!(status["status"], "held", "{status}");
 }
 
 #[test]
@@ -2907,14 +3032,13 @@ fn dropped_after_write_case(advance_ms: u64) -> Value {
         );
     }
     let reply = rx.recv_timeout(Duration::from_secs(8));
-    let out = match reply {
+    match reply {
         Ok(value) => {
             send_thread.join().unwrap();
             value
         }
         Err(_) => json!("HANG: no reply within 8s real time"),
-    };
-    out
+    }
 }
 
 #[test]
