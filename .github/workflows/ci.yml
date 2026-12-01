@@ -63,6 +63,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
+    # Hosted macOS ARM is capacity-constrained: unacquired jobs cancel at ~15m.
+    # Share one slot per run with other macos-15 jobs; linux/windows stay parallel.
+    concurrency:
+      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha) || format('clippy-{0}-{1}', github.run_id, matrix.os) }}
+      queue: max
     defaults:
       run:
         working-directory: manager
@@ -229,6 +234,9 @@ jobs:
         # One architecture per OS on PRs; main pushes and releases run all.
         exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha) || format('e2e-{0}-{1}', github.run_id, matrix.os) }}
+      queue: max
     defaults:
       run:
         shell: bash

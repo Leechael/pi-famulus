@@ -401,6 +401,18 @@ test('PRs run one architecture per OS; main pushes, dispatches and releases run 
   assert.doesNotMatch(job(native, 'root-package'), /needs:|matrix/);
 });
 
+test('hosted macOS jobs share one concurrency slot per run', () => {
+  const slot = "format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha)";
+  const ci = read('.github/workflows/ci.yml');
+  const native = read('.github/workflows/native-packages.yml');
+  for (const [workflow, name] of [[ci, 'clippy'], [ci, 'e2e'], [native, 'manager-tests'], [native, 'native']]) {
+    const block = job(workflow, name);
+    assert.match(block, /queue: max/, name);
+    assert.ok(block.includes(slot), name);
+    assert.doesNotMatch(block, /cancel-in-progress:/, name);
+  }
+});
+
 test('package and manager-suite switches honor false whether delivered as a boolean or a string', () => {
   const native = read('.github/workflows/native-packages.yml');
   const format = (template, ...args) => template.replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
