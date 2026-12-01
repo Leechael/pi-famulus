@@ -17,6 +17,7 @@ pub(super) struct Herdr {
     panes: Arc<std::sync::Mutex<Vec<Value>>>,
     foreground: Arc<std::sync::Mutex<Vec<Value>>>,
     failing: Arc<std::sync::Mutex<Vec<String>>>,
+    hold_pane_list: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     /// How long herdr keeps listing an agent after it exits.
     lag: std::sync::Mutex<Duration>,
     stop: Arc<AtomicBool>,
@@ -40,6 +41,8 @@ impl Herdr {
         let running = foreground.clone();
         let failing = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let refused = failing.clone();
+        let hold_pane_list = Arc::new(std::sync::Mutex::new(None::<mpsc::Receiver<()>>));
+        let held = hold_pane_list.clone();
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let mut stream = match listener.accept() {
@@ -81,6 +84,10 @@ impl Herdr {
                         json!({"type":"workspace_list","workspaces":[{"workspace_id":"ws-one","label":"Project"}]})
                     }
                     "pane.list" => {
+                        let release = held.lock().unwrap().take();
+                        if let Some(release) = release {
+                            let _ = release.recv_timeout(Duration::from_secs(3));
+                        }
                         json!({"type":"pane_list","panes":*listed_panes.lock().unwrap()})
                     }
                     "workspace.create" => {
@@ -137,10 +144,17 @@ impl Herdr {
             panes,
             foreground,
             failing,
+            hold_pane_list,
             lag: std::sync::Mutex::new(AGENT_REPORT_LAG),
             stop,
             worker: Some(worker),
         }
+    }
+
+    fn pause_next_pane_list(&self) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        *self.hold_pane_list.lock().unwrap() = Some(gate);
+        release
     }
 
     /// The processes in the foreground of a pane `process_info` is asked
@@ -846,6 +860,36 @@ fn mesh_home(fixture: &Fixture) -> pi_famulus::intercom::config::Config {
         local_only: true,
         ..pi_famulus::intercom::config::Config::default()
     }
+}
+
+#[test]
+fn mesh_answers_ping_while_idle_subscribe_waits_for_local_ipc() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    mesh::provision_root(&root, "rooty");
+    mesh::join_from(&root, &leaf, "leaf");
+    mesh::configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr.path.to_str().unwrap())]);
+    let addr = mesh::wait_listening(&root);
+    herdr.drain();
+    let rt = mesh::mesh_rt();
+    let mut established = mesh::dial_on(&rt, mesh::local_identity(&leaf), &addr, 0).unwrap();
+    let release = herdr.pause_next_pane_list();
+    rt.block_on(established.send_text(
+        r#"{"type":"idle_subscribe","id":"idle-rpc","session_id":"pi/target","watcher":"pi/watcher","subscription_id":"db7bf8bb-2098-496f-80c6-d64122748d95"}"#,
+    )).unwrap();
+    loop {
+        let call = herdr.requests.recv_timeout(Duration::from_secs(3)).unwrap();
+        if call["method"] == "pane.list" {
+            break;
+        }
+    }
+    let result = rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(750), established.send_ping()).await
+    });
+    drop(release);
+    assert!(matches!(result, Ok(Ok(()))), "idle backend blocked ping: {result:?}");
 }
 
 fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str) {
