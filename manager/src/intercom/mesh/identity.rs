@@ -277,6 +277,48 @@ struct Registry {
     revoked_invites: Vec<String>,
 }
 
+impl Registry {
+    fn fingerprint_revoked(&self, fingerprint: &str) -> bool {
+        self.revoked
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(fingerprint))
+    }
+
+    fn device_revoked(&self, device_spki: &[u8]) -> bool {
+        self.fingerprint_revoked(&fingerprint(device_spki))
+            || self
+                .revoked
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&hex_encode(device_spki)))
+    }
+
+    fn check_device(&self, device_spki: &[u8]) -> Result<(), IdentityError> {
+        if self.device_revoked(device_spki) {
+            return Err(IdentityError::Revoked);
+        }
+        Ok(())
+    }
+
+    fn check_invite(&self, invite_id: &[u8; 16]) -> Result<(), IdentityError> {
+        let id = hex_encode(invite_id);
+        if self
+            .revoked_invites
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(&id))
+        {
+            return Err(IdentityError::Revoked);
+        }
+        if self
+            .used_invites
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(&id))
+        {
+            return Err(IdentityError::InviteUsed);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct IssuedInvite {
     id: String,
@@ -619,6 +661,35 @@ impl RootAuthority {
         })
     }
 
+    /// Check a verified presentation against the current, validated root registry.
+    pub(super) fn check_peer(
+        dir: &Path,
+        trusted_root: &[u8],
+        peer: &VerifiedMember,
+        known_member_required: bool,
+    ) -> Result<(), IdentityError> {
+        let _lock = RegistryLock::acquire(dir)?;
+        let root = Self::load(dir)?;
+        if root.spki != trusted_root {
+            return Err(IdentityError::WrongMesh);
+        }
+        root.registry.check_device(&peer.spki)?;
+        if peer.kind == CredentialKind::First {
+            root.registry
+                .check_invite(&peer.invite_id.ok_or(IdentityError::Malformed)?)?;
+        }
+        if known_member_required
+            && !root
+                .registry
+                .members
+                .iter()
+                .any(|member| hex_decode(&member.spki).as_deref() == Some(&peer.spki))
+        {
+            return Err(IdentityError::UnknownMember);
+        }
+        Ok(())
+    }
+
     pub fn root_spki(&self) -> &[u8] {
         &self.spki
     }
@@ -685,34 +756,13 @@ impl RootAuthority {
         if verified.kind != CredentialKind::First {
             return Err(IdentityError::DelegationMisuse);
         }
-        let (_, _, first_statement) =
-            parse_first_bundle(presented).map_err(|_| IdentityError::Malformed)?;
-        let first = parse_first(&first_statement.payload).map_err(|_| IdentityError::Malformed)?;
+        let invite_id = verified.invite_id.ok_or(IdentityError::Malformed)?;
         let _lock = RegistryLock::acquire(&self.dir)?;
         self.reload_registry()?;
-        let invite_id = hex_encode(&first.invite_id);
+        self.registry.check_device(&verified.spki)?;
+        self.registry.check_invite(&invite_id)?;
         let spki = hex_encode(&verified.spki);
-        let fp = fingerprint(&verified.spki);
-        if self
-            .registry
-            .revoked
-            .iter()
-            .any(|entry| entry == &spki || entry == &fp)
-        {
-            return Err(IdentityError::Revoked);
-        }
-        if self
-            .registry
-            .revoked_invites
-            .iter()
-            .any(|entry| entry == &invite_id)
-        {
-            return Err(IdentityError::Revoked);
-        }
-        if self.registry.used_invites.contains(&invite_id) {
-            return Err(IdentityError::InviteUsed);
-        }
-        self.registry.used_invites.push(invite_id);
+        self.registry.used_invites.push(hex_encode(&invite_id));
         if let Some(member) = self
             .registry
             .members
@@ -761,15 +811,7 @@ impl RootAuthority {
             .iter()
             .find(|candidate| candidate.spki == spki)
             .ok_or(IdentityError::UnknownMember)?;
-        let fp = fingerprint(&member.device_spki);
-        if self
-            .registry
-            .revoked
-            .iter()
-            .any(|entry| entry == &spki || entry == &fp)
-        {
-            return Err(IdentityError::Revoked);
-        }
+        self.registry.check_device(&member.device_spki)?;
         let name = known.name.clone();
         let credential = self.issue_member(&member.device_spki, &name, now_ms, validity_ms)?;
         self.persist_registry()?;
@@ -785,15 +827,7 @@ impl RootAuthority {
         let spki = hex_encode(device_spki);
         let _lock = RegistryLock::acquire(&self.dir)?;
         self.reload_registry()?;
-        let fp = fingerprint(device_spki);
-        if self
-            .registry
-            .revoked
-            .iter()
-            .any(|entry| entry == &spki || entry == &fp)
-        {
-            return Err(IdentityError::Revoked);
-        }
+        self.registry.check_device(device_spki)?;
         let name = self
             .registry
             .members
@@ -868,28 +902,20 @@ impl RootAuthority {
         )
         .map_err(|_| IdentityError::Malformed)?;
         validate_registry(&registry, &self.spki)?;
-        let spki = hex_encode(device_spki);
-        let fp = fingerprint(device_spki);
-        Ok(registry
-            .revoked
-            .iter()
-            .any(|entry| entry == &spki || entry == &fp))
+        Ok(registry.device_revoked(device_spki))
     }
 
     pub fn list(&self) -> Vec<MemberInfo> {
         self.registry
             .members
             .iter()
-            .filter(|member| {
-                let fp = hex_decode(&member.spki).map(|spki| fingerprint(&spki));
-                !self.registry.revoked.contains(&member.spki)
-                    && fp
-                        .map(|fp| !self.registry.revoked.contains(&fp))
-                        .unwrap_or(true)
-            })
             .filter_map(|member| {
+                let spki = hex_decode(&member.spki)?;
+                if self.registry.device_revoked(&spki) {
+                    return None;
+                }
                 Some(MemberInfo {
-                    spki: hex_decode(&member.spki)?,
+                    spki,
                     name: member.name.clone(),
                 })
             })
