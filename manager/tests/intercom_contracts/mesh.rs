@@ -731,6 +731,38 @@ fn mesh_forged_bundle_is_ignored_and_the_link_stays_up() {
 }
 
 #[test]
+fn mesh_revoked_invite_never_opens_a_routable_root_session() {
+    let mut root = Fixture::new();
+    let member = Fixture::new();
+    provision_root(&root, "rooty");
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    fs::create_dir_all(member.root.join("state")).unwrap();
+    join(&mesh_home(&member), &token, Some("member"), 0).unwrap();
+    let first = ready_mesh(&member);
+    let verified = pi_famulus::intercom::mesh::identity::verify(
+        &first.root_spki,
+        Some(first.presentation.as_bytes()),
+        first.device.spki(),
+        0,
+    )
+    .unwrap();
+    let invite_id: String = verified.invite_id.unwrap().iter()
+        .map(|byte| format!("{byte:02x}")).collect();
+    revoke(&mesh_home(&root), None, Some(&invite_id)).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    if let Ok(mut established) = dial_on(&rt, local_identity(&member), &addr, 0) {
+        let first_frame = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), established.read_text()).await
+        });
+        assert!(matches!(first_frame, Ok(Err(_))), "revoked invite became live: {first_frame:?}");
+    }
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 0);
+}
+
+#[test]
 fn mesh_revoked_device_is_refused_at_the_root() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
