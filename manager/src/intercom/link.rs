@@ -1,27 +1,17 @@
 use super::Push;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum LinkId {
-    LegacyRelay,
     Mesh([u8; 32]),
     #[cfg(test)]
     Synthetic,
 }
 
+#[derive(Default)]
 pub(super) struct Links(BTreeMap<LinkId, LinkState>);
-
-impl Default for Links {
-    fn default() -> Self {
-        Self(BTreeMap::from([(
-            LinkId::LegacyRelay,
-            LinkState::default(),
-        )]))
-    }
-}
 
 impl Links {
     pub(super) fn try_get(&self, id: LinkId) -> Option<&LinkState> {
@@ -46,14 +36,8 @@ impl Links {
         self.0.entry(id).or_default()
     }
 
-    pub(super) fn contains(&self, id: LinkId) -> bool {
-        self.0.contains_key(&id)
-    }
-
     pub(super) fn remove(&mut self, id: LinkId) {
-        if !matches!(id, LinkId::LegacyRelay) {
-            self.0.remove(&id);
-        }
+        self.0.remove(&id);
     }
 
     pub(super) fn try_send_all_mesh(&self, value: Value) {
@@ -105,10 +89,6 @@ impl Links {
         Ok(hits.into_iter().next().map(|(id, _)| id))
     }
 
-    pub(super) fn legacy(&self) -> &LinkState {
-        &self.0[&LinkId::LegacyRelay] // Permanent compatibility slot.
-    }
-
     #[cfg(test)]
     pub(super) fn insert_synthetic(&mut self) {
         self.0.insert(LinkId::Synthetic, LinkState::default());
@@ -120,30 +100,8 @@ impl Links {
         }
     }
 
-    pub(super) fn sole_link(&self) -> Option<LinkId> {
-        if self.0.len() == 1 {
-            self.0.keys().next().copied()
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn link_for_machine(&self, machine: &str) -> Option<LinkId> {
-        let mut matches = self.0.iter().filter_map(|(id, link)| {
-            link.connection
-                .directory
-                .iter()
-                .any(|row| row["machine_id"] == machine)
-                .then_some(*id)
-        });
-        let link_id = matches.next()?;
-        matches.next().is_none().then_some(link_id)
-    }
-
     pub(super) fn routed_directory_rows(&self) -> Vec<(LinkId, Value)> {
-        // A directory row reachable through multiple links would need a route
-        // policy. Production registers only the legacy link, so that case
-        // cannot arise across links (within-link row ordering is unchanged).
+        // Keep link provenance on every row so route selection never guesses.
         self.0
             .iter()
             .flat_map(|(id, link)| {
@@ -167,14 +125,7 @@ impl Links {
 /// State that survives a normal disconnect and belongs to one logical link.
 #[derive(Default)]
 pub(super) struct LinkState {
-    pub(super) error: String,
-    /// Epoch ms of the next scheduled attempt while waiting out a backoff.
-    pub(super) retry_at_ms: Option<u64>,
-    /// Wakes the backoff wait so the next attempt happens at once.
-    pub(super) wake: Arc<Notify>,
     pub(super) control_outbox: VecDeque<Value>,
-    pub(super) legacy_gate: Arc<Mutex<()>>,
-    pub(super) legacy_active: Option<LegacyActive>,
     pub(super) connection: ConnectionState,
     pub(super) mesh_label: String,
     pub(super) mesh_raw_name: String,
@@ -183,37 +134,25 @@ pub(super) struct LinkState {
     pub(super) mesh_configured: bool,
 }
 
-pub(super) struct LegacyActive {
-    pub(super) private_id: String,
-    pub(super) current_id: String,
-    pub(super) origin: String,
-    pub(super) target: String,
-}
-
 #[derive(Default)]
 pub(super) struct ConnectionState {
     pub(super) writer: Option<mpsc::Sender<Push>>,
     pub(super) generation: u64,
-    pub(super) message_ids: bool,
     pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
     pub(super) written: HashSet<(u64, String)>,
     pub(super) peer_not_after: u64,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
-    /// Sent sessions the relay does not list under this device.
-    pub(super) conflicts: Vec<Value>,
 }
 
 impl ConnectionState {
     pub(super) fn clear(&mut self) {
         self.writer = None;
-        self.message_ids = false;
         self.pending.clear();
         self.written.clear();
         self.directory.clear();
         self.sent.clear();
-        self.conflicts.clear();
     }
 
     pub(super) fn take_pending(
@@ -293,9 +232,11 @@ mod tests {
     #[test]
     fn disconnect_removes_only_its_directory_and_order_is_stable() {
         let mut links = Links::default();
+        let mesh = LinkId::Mesh([1u8; 32]);
+        links.insert(mesh);
         links.insert_synthetic();
-        links.get_mut(LinkId::LegacyRelay).connection.directory =
-            vec![json!({"id":"pi/legacy","machine_id":"legacy-host"})];
+        links.get_mut(mesh).connection.directory =
+            vec![json!({"id":"pi/mesh","machine_id":"mesh-host"})];
         links.get_mut(LinkId::Synthetic).connection.directory =
             vec![json!({"id":"pi/synthetic","machine_id":"synthetic-host"})];
 
@@ -305,7 +246,7 @@ mod tests {
                 .iter()
                 .map(|row| row["id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["pi/legacy", "pi/synthetic"]
+            ["pi/mesh", "pi/synthetic"]
         );
         links.clear_connection(LinkId::Synthetic);
         let mut rows = vec![json!({"id":"pi/local","machine_id":"local-host"})];
@@ -315,30 +256,7 @@ mod tests {
             rows.iter()
                 .map(|row| row["id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["pi/legacy", "pi/local"]
-        );
-    }
-
-    #[test]
-    fn machine_routes_require_a_unique_matching_link() {
-        let mut links = Links::default();
-        links.insert_synthetic();
-        links.get_mut(LinkId::LegacyRelay).connection.directory =
-            vec![json!({"id":"pi/legacy","machine_id":"shared-host"})];
-        links.get_mut(LinkId::Synthetic).connection.directory =
-            vec![json!({"id":"pi/synthetic","machine_id":"shared-host"})];
-        assert_eq!(links.link_for_machine("shared-host"), None);
-        assert_eq!(links.sole_link(), None);
-
-        links.get_mut(LinkId::Synthetic).connection.directory[0]["machine_id"] =
-            json!("synthetic-host");
-        assert_eq!(
-            links.link_for_machine("shared-host"),
-            Some(LinkId::LegacyRelay)
-        );
-        assert_eq!(
-            links.link_for_machine("synthetic-host"),
-            Some(LinkId::Synthetic)
+            ["pi/local", "pi/mesh"]
         );
     }
 
@@ -363,7 +281,7 @@ mod tests {
         assert!(links.get_mut(id).connection.pending.is_empty());
         assert!(links.get_mut(id).connection.writer.is_none());
         links.remove(id);
-        assert!(!links.contains(id));
+        assert!(links.try_get(id).is_none());
     }
 
     #[test]
@@ -401,31 +319,33 @@ mod tests {
     #[test]
     fn disconnect_cancels_only_its_waiters_and_late_reply_stays_scoped() {
         let mut links = Links::default();
+        let mesh = LinkId::Mesh([1u8; 32]);
+        links.insert(mesh);
         links.insert_synthetic();
-        for id in [LinkId::LegacyRelay, LinkId::Synthetic] {
+        for id in [mesh, LinkId::Synthetic] {
             links.get_mut(id).connection.generation = 7;
         }
-        let (legacy_tx, mut legacy_rx) = oneshot::channel();
+        let (mesh_tx, mut mesh_rx) = oneshot::channel();
         let (synthetic_tx, mut synthetic_rx) = oneshot::channel();
         links
-            .get_mut(LinkId::LegacyRelay)
+            .get_mut(mesh)
             .connection
             .pending
-            .insert((7, "same-wire-id".into()), legacy_tx);
+            .insert((7, "same-wire-id".into()), mesh_tx);
         links
             .get_mut(LinkId::Synthetic)
             .connection
             .pending
             .insert((7, "same-wire-id".into()), synthetic_tx);
 
-        links.clear_connection(LinkId::LegacyRelay);
+        links.clear_connection(mesh);
         assert_eq!(
-            legacy_rx.try_recv(),
+            mesh_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed),
             "disconnect left its waiter open"
         );
         assert!(links
-            .get_mut(LinkId::LegacyRelay)
+            .get_mut(mesh)
             .connection
             .take_pending(7, "same-wire-id")
             .is_none());

@@ -3852,7 +3852,7 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
                     "mesh is inactive; there is nothing to reconnect",
                 ));
             }
-            rt.relay_reconnect_now();
+            rt.mesh_reconnect_now();
             Ok(UnitOk {})
         }
         None => {
@@ -4355,8 +4355,8 @@ fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
 
 /// The running bridge restarts when its configuration changed and also when
 /// the loaded identity changed: `device.json`-only updates (re-enrollment, a
-/// new identity) never touch the configuration file, but the bridge's relay
-/// credential and device id came from the identity loaded at start.
+/// new identity) never touch the configuration file, but the bridge's device
+/// id came from the identity loaded at start.
 fn bridge_stale(
     current: &crate::intercom::Running,
     fresh: &crate::intercom::config::Config,
@@ -4379,12 +4379,7 @@ fn identity_changed_since(
     state_dir: &std::path::Path,
 ) -> bool {
     match crate::intercom::config::Identity::load(state_dir) {
-        Ok(loaded) => {
-            loaded.device_id != current.device_id
-                || loaded.tenant_id != current.tenant_id
-                || loaded.credential != current.credential
-                || loaded.server != current.server
-        }
+        Ok(loaded) => loaded.device_id != current.device_id,
         Err(_) => false,
     }
 }
@@ -6130,22 +6125,16 @@ mod intercom_bridge_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let enrolled = crate::intercom::config::Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            credential: "credential-one".into(),
-            server: "https://relay.invalid".into(),
-            ..Default::default()
         };
         enrolled.save(&dir).unwrap();
         assert!(
             !identity_changed_since(&enrolled, &dir),
             "an unchanged device.json must not restart the bridge"
         );
-        // Re-enrollment rotates the credential and device id in device.json
-        // alone; the configuration file never changes.
+        // Re-enrollment rotates the device id in device.json alone; the
+        // configuration file never changes.
         let rotated = crate::intercom::config::Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            credential: "credential-two".into(),
-            server: "https://relay.invalid".into(),
-            ..Default::default()
         };
         rotated.save(&dir).unwrap();
         assert!(

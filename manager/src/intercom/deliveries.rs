@@ -104,7 +104,7 @@ impl State {
             let settled = incoming
                 .order
                 .iter()
-                .position(|id| !messages.get(id).is_some_and(|d| rank(&d.status) < 4))
+                .position(|id| messages.get(id).is_none_or(|d| rank(&d.status) >= 4))
                 .unwrap_or(0);
             if let Some(evicted) = incoming.order.remove(settled) {
                 incoming.seen.remove(&evicted);
@@ -346,7 +346,7 @@ impl super::Runtime {
             receipt["drop_reason"] = serde_json::json!(reason);
         }
         if let Some(reply_link) = reply_link {
-            self.forward_relay_receipt_on(reply_link, receipt).await;
+            self.forward_link_receipt_on(reply_link, receipt).await;
         }
     }
     /// Settle every unread (non-terminal) delivery targeted at `target` as
@@ -398,7 +398,7 @@ impl super::Runtime {
         }
         self.record_status(mid, status, false);
         if let Some(reply_link) = reply_link {
-            self.forward_relay_receipt_on(
+            self.forward_link_receipt_on(
                 reply_link,
                 serde_json::json!({"type":"receipt","from":reporter,"message_id":mid,"status":status}),
             )
@@ -407,7 +407,7 @@ impl super::Runtime {
     }
     /// Forwards a receipt frame to its originating link, logging instead of
     /// silently dropping when the link disappeared and never waiting past shutdown.
-    async fn forward_relay_receipt_on(&self, link_id: LinkId, receipt: serde_json::Value) {
+    async fn forward_link_receipt_on(&self, link_id: LinkId, receipt: serde_json::Value) {
         let mid = super::str_field(&receipt, "message_id").to_string();
         let writer = self
             .state
@@ -425,7 +425,7 @@ impl super::Runtime {
         // A fresh watch subscription treats the current value as already
         // seen, so changed() alone misses a shutdown signaled before here.
         if *stop.borrow() || *closing.borrow() {
-            eprintln!("intercom relay: dropped receipt for {mid}: intercom is shutting down");
+            eprintln!("intercom: dropped receipt for {mid}: intercom is shutting down");
             return;
         }
         let outcome = tokio::select! {
@@ -437,10 +437,10 @@ impl super::Runtime {
         match outcome {
             Some(Ok(())) => {}
             Some(Err(_)) => {
-                eprintln!("intercom relay: dropped receipt for {mid}: relay channel closed")
+                eprintln!("intercom: dropped receipt for {mid}: link channel closed")
             }
             None => {
-                eprintln!("intercom relay: dropped receipt for {mid}: intercom is shutting down")
+                eprintln!("intercom: dropped receipt for {mid}: intercom is shutting down")
             }
         }
     }
@@ -582,7 +582,7 @@ impl State {
         }
         self.prune_deliveries(now);
         if !self.messages.contains_key(id) {
-            self.admit(id, "", "", false, false, now)?;
+            self.admit(id, "", "", false, now)?;
         }
         if let Some(delivery) = self.messages.get_mut(id) {
             delivery.consider(status, relay, now);
@@ -613,10 +613,9 @@ impl State {
         origin: &str,
         target: &str,
         remote: bool,
-        reply_relay: bool,
         now: u64,
     ) -> Result<(), String> {
-        let reply_link = reply_relay.then_some(LinkId::LegacyRelay);
+        let reply_link = None;
         self.prune_deliveries(now);
         if let Some(existing) = self.messages.get(id) {
             if existing.origin != origin
@@ -717,22 +716,6 @@ impl State {
     pub fn active(&self, id: &str) -> bool {
         self.pending_local.contains(id) || self.pending_remote.contains(id)
     }
-    pub(super) fn relay_receipt_origin(
-        &self,
-        link_id: LinkId,
-        mid: &str,
-        reporter: &str,
-        origin: &str,
-    ) -> Option<String> {
-        self.messages
-            .get(mid)
-            .filter(|delivery| {
-                delivery.outbound_link == Some(link_id)
-                    && delivery.target == reporter
-                    && delivery.origin == origin
-            })
-            .map(|delivery| delivery.origin.clone())
-    }
     pub fn commit_delivery(&mut self, id: &str, token: &std::sync::Arc<()>) {
         if self.messages.get(id).is_some_and(|delivery| {
             std::sync::Arc::ptr_eq(&delivery.token, token) && delivery.route_terminal()
@@ -740,29 +723,6 @@ impl State {
             self.pending_local.remove(id);
             self.pending_remote.remove(id);
         }
-    }
-    pub fn rekey_delivery(&mut self, from: &str, to: &str) -> Result<(), String> {
-        if from == to {
-            return Ok(());
-        }
-        if to.is_empty() || self.messages.contains_key(to) {
-            return Err("legacy relay message identity conflict".into());
-        }
-        let delivery = self
-            .messages
-            .remove(from)
-            .ok_or("legacy receipt reservation disappeared")?;
-        self.messages.insert(to.into(), delivery);
-        if self.history.remove(from) {
-            self.history.insert(to.into());
-        }
-        if self.pending_local.remove(from) {
-            self.pending_local.insert(to.into());
-        }
-        if self.pending_remote.remove(from) {
-            self.pending_remote.insert(to.into());
-        }
-        Ok(())
     }
     pub fn forget_delivery(&mut self, id: &str) {
         self.messages.remove(id);
@@ -784,8 +744,10 @@ mod tests {
     use std::{sync::Mutex, time::Duration};
     use tokio::sync::{mpsc, watch};
 
+    const OTHER_LINK: LinkId = LinkId::Mesh([1u8; 32]);
+
     fn runtime() -> Runtime {
-        Runtime {
+        let rt = Runtime {
             cfg: Config {
                 local_only: true,
                 mcp_listen: String::new(),
@@ -825,7 +787,9 @@ mod tests {
                 native_status: String::new(),
                 mesh: Default::default(),
             }),
-        }
+        };
+        rt.state.lock().unwrap().links.insert(OTHER_LINK);
+        rt
     }
     fn session(tx: mpsc::Sender<Push>, owner: u64, epoch: u64) -> Session {
         Session {
@@ -894,19 +858,18 @@ mod tests {
     #[tokio::test]
     async fn receipt_with_reason_replies_only_on_the_deliverys_link() {
         let rt = runtime();
-        let (legacy_tx, mut legacy_rx) = mpsc::channel(1);
+        let (mesh_tx, mut mesh_rx) = mpsc::channel(1);
         let (synthetic_tx, mut synthetic_rx) = mpsc::channel(1);
         {
             let mut state = rt.state.lock().unwrap();
             state.links.insert_synthetic();
-            state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+            state.links.get_mut(OTHER_LINK).connection.writer = Some(mesh_tx);
             state.links.get_mut(LinkId::Synthetic).connection.writer = Some(synthetic_tx);
             state
                 .admit(
                     "linked-receipt",
                     "pi/origin",
                     "pi/target",
-                    false,
                     false,
                     rt.clock.now_ms(),
                 )
@@ -921,61 +884,37 @@ mod tests {
             .expect("receipt_with_reason did not use the delivery link")
             .expect("synthetic receipt writer closed");
         assert_eq!(receipt.value["message_id"], "linked-receipt");
-        assert!(legacy_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn inbound_receipt_cannot_settle_an_outbound_delivery_from_another_link() {
-        let rt = runtime();
-        let mut state = rt.state.lock().unwrap();
-        state
-            .admit(
-                "outbound",
-                "pi/origin",
-                "pi/target",
-                true,
-                false,
-                rt.clock.now_ms(),
-            )
-            .unwrap();
-        state.messages.get_mut("outbound").unwrap().outbound_link = Some(LinkId::Synthetic);
-        assert!(state
-            .relay_receipt_origin(LinkId::LegacyRelay, "outbound", "pi/target", "pi/origin",)
-            .is_none());
-        assert_eq!(
-            state.relay_receipt_origin(LinkId::Synthetic, "outbound", "pi/target", "pi/origin",),
-            Some("pi/origin".into())
-        );
+        assert!(mesh_rx.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn missing_receipt_provenance_is_not_guessed_when_multiple_links_exist() {
         let rt = runtime();
-        let (legacy_tx, mut legacy_rx) = mpsc::channel(1);
+        let (mesh_tx, mut mesh_rx) = mpsc::channel(1);
         let (synthetic_tx, mut synthetic_rx) = mpsc::channel(1);
         {
             let mut state = rt.state.lock().unwrap();
             state.links.insert_synthetic();
-            state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+            state.links.get_mut(OTHER_LINK).connection.writer = Some(mesh_tx);
             state.links.get_mut(LinkId::Synthetic).connection.writer = Some(synthetic_tx);
         }
 
         rt.local_receipt("evicted-source", "pi/target", "read")
             .await;
-        assert!(legacy_rx.try_recv().is_err());
+        assert!(mesh_rx.try_recv().is_err());
         assert!(synthetic_rx.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn inbound_receipt_returns_on_its_originating_link() {
         let rt = runtime();
-        let (legacy_tx, mut legacy_rx) = mpsc::channel(2);
+        let (mesh_tx, mut mesh_rx) = mpsc::channel(2);
         let (synthetic_tx, mut synthetic_rx) = mpsc::channel(2);
         let (target_tx, mut target_rx) = mpsc::channel(1);
         {
             let mut state = rt.state.lock().unwrap();
             state.links.insert_synthetic();
-            state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+            state.links.get_mut(OTHER_LINK).connection.writer = Some(mesh_tx);
             state.links.get_mut(LinkId::Synthetic).connection.writer = Some(synthetic_tx);
             state
                 .sessions
@@ -1008,7 +947,7 @@ mod tests {
             .expect("receipt did not arrive on its originating synthetic link")
             .expect("synthetic link writer closed before the receipt arrived");
         assert_eq!(receipt.value["message_id"], "from-synthetic");
-        assert!(legacy_rx.try_recv().is_err());
+        assert!(mesh_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1021,7 +960,7 @@ mod tests {
             rt.state
                 .lock()
                 .unwrap()
-                .admit(mid, "codex/thread", target, false, false, rt.clock.now_ms())
+                .admit(mid, "codex/thread", target, false, rt.clock.now_ms())
                 .unwrap();
             rt.receipt(mid, target, "held").await;
             assert!(rt.state.lock().unwrap().active(mid));
@@ -1110,7 +1049,7 @@ mod tests {
                 .sessions
                 .insert("pi/origin".into(), session(dead_tx, 1, 1));
             state
-                .admit(mid, "pi/origin", target, false, false, rt.clock.now_ms())
+                .admit(mid, "pi/origin", target, false, rt.clock.now_ms())
                 .unwrap();
         }
         rt.receipt(mid, target, "delivered").await;
@@ -1153,7 +1092,7 @@ mod tests {
             let mut state = rt.state.lock().unwrap();
             state.sessions.insert("pi/origin".into(), session(tx, 1, 1));
             state
-                .admit(mid, "pi/origin", target, false, false, rt.clock.now_ms())
+                .admit(mid, "pi/origin", target, false, rt.clock.now_ms())
                 .unwrap();
         }
         let held = rt.receipt(mid, target, "held");
@@ -1206,7 +1145,6 @@ mod tests {
                     "pi/origin",
                     "pi/old-target",
                     false,
-                    false,
                     rt.clock.now_ms(),
                 )
                 .unwrap();
@@ -1226,7 +1164,6 @@ mod tests {
                     mid,
                     "pi/origin",
                     "pi/new-target",
-                    false,
                     false,
                     rt.clock.now_ms(),
                 )
@@ -1260,7 +1197,7 @@ mod tests {
             let mut state = rt.state.lock().unwrap();
             state.sessions.insert("pi/origin".into(), session(tx, 1, 1));
             state
-                .admit(mid, "pi/origin", target, false, false, rt.clock.now_ms())
+                .admit(mid, "pi/origin", target, false, rt.clock.now_ms())
                 .unwrap();
         }
         let mut lease = rt.state.lock().unwrap().messages[mid].lease_at;
@@ -1316,7 +1253,7 @@ mod tests {
                 .sessions
                 .insert("pi/origin".into(), session(dead_tx, 1, 1));
             state
-                .admit(mid, "pi/origin", target, false, false, rt.clock.now_ms())
+                .admit(mid, "pi/origin", target, false, rt.clock.now_ms())
                 .unwrap();
         }
         rt.receipt(mid, target, "held").await;
@@ -1377,7 +1314,7 @@ mod tests {
         let mut state = rt.state.lock().unwrap();
         for id in ["abandoned", "answered"] {
             state
-                .admit(id, "pi/origin", "claude/target", false, false, 0)
+                .admit(id, "pi/origin", "claude/target", false, 0)
                 .unwrap();
             state
                 .messages
@@ -1425,7 +1362,6 @@ mod tests {
                         "pi/origin",
                         "claude/target",
                         false,
-                        false,
                         rt.clock.now_ms(),
                     )
                     .unwrap();
@@ -1472,7 +1408,6 @@ mod tests {
                     "pi/origin",
                     "claude/target",
                     false,
-                    false,
                     rt.clock.now_ms(),
                 )
                 .unwrap();
@@ -1513,7 +1448,7 @@ mod tests {
                 let mut state = rt.state.lock().unwrap();
                 state.sessions.insert("pi/origin".into(), session(tx, 1, 1));
                 state
-                    .admit(mid, "pi/origin", target, false, false, rt.clock.now_ms())
+                    .admit(mid, "pi/origin", target, false, rt.clock.now_ms())
                     .unwrap();
             }
             let first = tokio::spawn({
@@ -1572,7 +1507,6 @@ mod tests {
                     "refused-origin",
                     "pi/origin",
                     "claude/target",
-                    false,
                     false,
                     rt.clock.now_ms(),
                 )
@@ -2033,14 +1967,14 @@ mod tests {
             .lock()
             .unwrap()
             .links
-            .get_mut(super::super::link::LinkId::LegacyRelay)
+            .get_mut(OTHER_LINK)
             .connection
             .writer = Some(tx);
         rt.stop.send_replace(true);
         tokio::time::timeout(
             Duration::from_millis(100),
-            rt.forward_relay_receipt_on(
-                LinkId::LegacyRelay,
+            rt.forward_link_receipt_on(
+                OTHER_LINK,
                 json!({"message_id":"already-stopped"}),
             ),
         )

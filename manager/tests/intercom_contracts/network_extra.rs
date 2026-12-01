@@ -1,16 +1,6 @@
 use super::*;
 
 #[cfg(feature = "test-clock")]
-fn start_manual_transport(fixture: &mut Fixture, relay: &WireRelay) {
-    start_relay_options_env(
-        fixture,
-        relay,
-        "",
-        &[],
-        &[("PI_FAMULUS_TEST_CLOCK", "manual")],
-    );
-}
-#[cfg(feature = "test-clock")]
 fn advance_transport(fixture: &Fixture, ms: u64) {
     common::clock_request(
         &fixture.root.join("manager"),

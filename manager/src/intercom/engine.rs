@@ -1,13 +1,10 @@
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-use super::config::Identity;
-#[cfg(test)]
 use super::webhook::{post_webhook, post_webhook_message, webhook_timestamp, WebhookMessage};
-use super::{
-    config::Config,
-    str_field, Runtime, Shared,
-};
+#[cfg(test)]
+use super::{config::Config, str_field, Shared};
+#[cfg(test)]
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -23,17 +20,6 @@ pub(super) use super::link_rpc::{
 pub(crate) const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-pub(super) fn describe_conflicts(conflicts: &[Value]) -> String {
-    conflicts
-        .iter()
-        .map(|v| match str_field(v, "owner") {
-            "" => format!("{} (not listed)", str_field(v, "id")),
-            owner => format!("{} (owned by {owner})", str_field(v, "id")),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 pub(crate) fn next_backoff(cur: Duration) -> (Duration, Duration) {
     let cur = cur.clamp(BACKOFF_MIN, BACKOFF_MAX);
     let bytes = *uuid::Uuid::new_v4().as_bytes();
@@ -47,12 +33,11 @@ pub(crate) fn next_backoff(cur: Duration) -> (Duration, Duration) {
 #[cfg(test)]
 mod webhook_tests {
     use super::*;
-    use super::super::tls;
     use serde_json::Value;
     use tokio::sync::{mpsc, oneshot};
 
     #[tokio::test]
-    async fn webhook_tls_uses_native_roots_and_standard_verification_not_relay_insecure() {
+    async fn webhook_tls_uses_native_roots_and_standard_verification() {
         if let Ok(url) = std::env::var("PI_FAMULUS_WEBHOOK_TLS_URL") {
             let config = Config {
                 tls_insecure: true,
@@ -233,7 +218,7 @@ mod webhook_tests {
                 (accepted, requests)
             });
             let output = crate::sys::command_std(std::env::current_exe().unwrap())
-                .args(["--exact", "intercom::relay::webhook_tests::webhook_tls_uses_native_roots_and_standard_verification_not_relay_insecure", "--nocapture"])
+                .args(["--exact", "intercom::engine::webhook_tests::webhook_tls_uses_native_roots_and_standard_verification", "--nocapture"])
                 .env("PI_FAMULUS_WEBHOOK_TLS_URL", format!("https://{address}/hook"))
                 .env("PI_FAMULUS_WEBHOOK_TLS_CASE", if trusted { "trusted" } else { "untrusted" })
                 .env("SSL_CERT_FILE", directory.0.join(if trusted { "root.pem" } else { "absent.pem" }))

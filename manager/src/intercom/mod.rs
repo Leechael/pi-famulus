@@ -19,7 +19,7 @@ mod localrpc;
 pub mod mesh;
 pub mod native;
 pub mod port;
-mod relay;
+mod engine;
 mod service;
 mod tls;
 mod webhook;
@@ -355,22 +355,17 @@ impl Runtime {
             ("inactive", 0)
         }
     }
-    /// Skip the current reconnect backoff: the relay supervisor attempts at
-    /// once (restarting the relay task first if it died).
+    /// Skip the current mesh dial backoff and attempt configured peers now.
     pub fn mesh_is_inactive(&self) -> bool {
         self.state.lock().unwrap().mesh.state != "active"
     }
 
-    pub fn relay_reconnect_now(&self) {
-        let (legacy, mesh) = {
+    pub fn mesh_reconnect_now(&self) {
+        let mesh = {
             let mut state = self.state.lock().unwrap();
             state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
-            (
-                state.links.legacy().wake.clone(),
-                state.mesh.wake.clone(),
-            )
+            state.mesh.wake.clone()
         };
-        legacy.notify_one();
         mesh.notify_waiters();
     }
     /// Stop admitting work and settle idle watches as `unavailable` while
@@ -382,30 +377,12 @@ impl Runtime {
         self.native.stop_accepting();
     }
 }
-/// Prefer a saved device credential over a configured token, but only for the
-/// same server. Never send another server's saved credential.
-pub(crate) fn adopt_identity_credential(
-    cfg: &mut Config,
-    identity: &Identity,
-) -> Result<(), String> {
-    if cfg.local_only || cfg.mesh.is_some() {
-        return Ok(());
-    }
-    if !identity.credential.is_empty()
-        && identity.server.trim_end_matches('/') == cfg.server.trim_end_matches('/')
-    {
-        cfg.token = identity.credential.clone();
-    }
-    Ok(())
-}
-pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, String> {
-    c.validate()?;
-    let config = c.clone();
-    let mesh_snapshot = mesh::transport::load_snapshot(&c);
-    let mesh_cfg = mesh::transport::mesh_configured(&c);
-    let identity = Identity::load(&c.state_dir)?;
-    let mut cfg = c;
-    adopt_identity_credential(&mut cfg, &identity)?;
+pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Running, String> {
+    cfg.validate()?;
+    let config = cfg.clone();
+    let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
+    let mesh_cfg = mesh::transport::mesh_configured(&cfg);
+    let identity = Identity::load(&cfg.state_dir)?;
     let mut mcp_token_error = None;
     if !cfg.mcp_listen.is_empty() && cfg.mcp_token.trim().is_empty() {
         match config::generated_mcp_token(&cfg.state_dir) {
@@ -876,7 +853,7 @@ impl Runtime {
         {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
-            state.admit(mid, origin, to, remote, false, self.clock.now_ms())?;
+            state.admit(mid, origin, to, remote, self.clock.now_ms())?;
             if let Some(delivery) = state.messages.get_mut(mid) {
                 if delivery
                     .outbound_link
@@ -894,7 +871,7 @@ impl Runtime {
             }
         }
         if let Some(link_id) = outbound_link {
-            return relay::send_on(self, link_id, origin, to, body, mode, mid, fence).await;
+            return engine::send_on(self, link_id, origin, to, body, mode, mid, fence).await;
         }
         let frame = json!({"type":"deliver","session_id":to,"from":origin,"body":body,"reply_to":origin,"message_id":mid});
         let result = if str_field(&target, "harness") == "webhook" {
@@ -1149,7 +1126,7 @@ impl Runtime {
                 .links
                 .try_get(link_id)
                 .and_then(|link| link.connection.writer.clone());
-            match tx {Some(tx)=>tx.send(json!({"type":"receipt","message_id":mid,"session_id":delivery.target,"from":delivery.target,"status":delivery.status}).into()).await.map_err(|_|"relay disconnected".to_string()),None=>Err("relay disconnected".into())}
+            match tx {Some(tx)=>tx.send(json!({"type":"receipt","message_id":mid,"session_id":delivery.target,"from":delivery.target,"status":delivery.status}).into()).await.map_err(|_|"peer disconnected".to_string()),None=>Err("peer disconnected".into())}
         } else if delivery.origin.starts_with("claude/") {
             self.native
                 .receipt(
@@ -1520,15 +1497,6 @@ mod tests {
         );
     }
 
-    fn saved_identity(credential: &str, server: &str) -> Identity {
-        Identity {
-            device_id: uuid::Uuid::new_v4().to_string(),
-            credential: credential.into(),
-            server: server.into(),
-            ..Identity::default()
-        }
-    }
-
     /// The tool probe and the Herdr endpoint resolve inside the test
     /// environment (hermetic.rs): no host tool is found, so none runs, and
     /// Herdr is looked for under the test's own HOME.
@@ -1544,82 +1512,9 @@ mod tests {
     }
 
     #[test]
-    fn hosted_runtime_prefers_same_server_saved_credential_over_bootstrap_token() {
-        let mut cfg = Config {
-            server: "http://relay.invalid".into(),
-            token: "bootstrap-token".into(),
-            ..Config::default()
-        };
-        let saved = saved_identity("enrolled-credential", "http://relay.invalid/");
-        adopt_identity_credential(&mut cfg, &saved).unwrap();
-        assert_eq!(cfg.token, "enrolled-credential");
-    }
-
-    #[test]
     fn hosted_messaging_defaults_to_disabled() {
         let cfg = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(cfg["enabled"], false);
     }
 
-    #[test]
-    fn start_preserves_explicit_token_over_conflicting_saved_credentials() {
-        let mut cfg = Config {
-            server: "http://relay.invalid".into(),
-            token: "explicit-token".into(),
-            ..Config::default()
-        };
-        let saved = saved_identity("stored-wrong-token", "http://another-server.invalid");
-        adopt_identity_credential(&mut cfg, &saved).unwrap();
-        assert_eq!(
-            cfg.token, "explicit-token",
-            "an explicit token must win over a conflicting saved credential"
-        );
-    }
-
-    #[test]
-    fn start_rejects_cross_server_saved_credentials_without_a_token() {
-        let mut cfg = Config {
-            server: "http://relay.invalid".into(),
-            ..Config::default()
-        };
-        let saved = saved_identity("must-not-leak", "http://another-server.invalid");
-        adopt_identity_credential(&mut cfg, &saved).unwrap();
-        assert!(
-            cfg.token.is_empty(),
-            "a cross-server credential must not leak into the selected config"
-        );
-    }
-
-    #[test]
-    fn start_uses_saved_credentials_only_for_the_same_normalized_server() {
-        let mut cfg = Config {
-            server: "http://relay.invalid".into(),
-            ..Config::default()
-        };
-        let saved = saved_identity("bound-token", "http://relay.invalid///");
-        adopt_identity_credential(&mut cfg, &saved).unwrap();
-        assert_eq!(cfg.token, "bound-token");
-
-        let mut mismatched = Config {
-            server: "http://relay.invalid".into(),
-            ..Config::default()
-        };
-        let other = saved_identity("other-server-token", "http://another-server.invalid");
-        adopt_identity_credential(&mut mismatched, &other).unwrap();
-        assert!(
-            mismatched.token.is_empty(),
-            "a cross-server credential must not leak into leftover token"
-        );
-
-        let mut local = Config {
-            server: "http://relay.invalid".into(),
-            local_only: true,
-            ..Config::default()
-        };
-        adopt_identity_credential(&mut local, &saved).unwrap();
-        assert!(
-            local.token.is_empty(),
-            "a local-only bridge must not adopt a remote credential"
-        );
-    }
 }

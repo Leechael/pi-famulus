@@ -791,9 +791,9 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
                 .as_ref()
                 .and_then(|(_, link_id)| *link_id)
                 .ok_or("remote target has no link provenance")?;
-            super::relay::call_on_link(rt, link_id, forwarded).await
+            super::engine::call_on_link(rt, link_id, forwarded).await
         } else {
-            super::relay::call_machine(rt, remote, forwarded).await
+            super::engine::call_machine(rt, remote, forwarded).await
         };
     }
     require(rt).await?;

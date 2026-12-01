@@ -330,7 +330,7 @@ impl Port {
                         "status":"accepted"
                     })),
                     Ok((_, Some(_))) => {
-                        super::relay::call(
+                        super::engine::call(
                             &self.rt,
                             json!({
                                 "type":"inbound",
@@ -541,7 +541,7 @@ impl Port {
             "status" => {
                 let machine = str_field(req, "machine");
                 if !machine.is_empty() && machine != self.rt.machine {
-                    super::relay::call_machine(
+                    super::engine::call_machine(
                         &self.rt,
                         machine,
                         json!({"type":"status","machine_id":machine}),

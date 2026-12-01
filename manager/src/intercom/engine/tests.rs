@@ -3,12 +3,11 @@ use super::super::config::Identity;
 use super::super::frame::MAX_FRAME;
 use super::super::link::LinkId;
 use crate::intercom::Runtime;
-use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::WebSocketStream;
+
+const TEST_LINK: LinkId = LinkId::Mesh([9u8; 32]);
 
 fn transport_runtime(cfg: Config) -> Shared {
     transport_runtime_on(cfg, crate::clock::Clock::default())
@@ -18,7 +17,7 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
         collections::{HashMap, HashSet, VecDeque},
         sync::Mutex,
     };
-    Arc::new(Runtime {
+    let rt = Arc::new(Runtime {
         cfg,
         clock,
         identity: Identity {
@@ -57,17 +56,19 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
             native_status: String::new(),
             mesh: Default::default(),
         }),
-    })
+    });
+    rt.state.lock().unwrap().links.insert(TEST_LINK);
+    rt
 }
 
 #[tokio::test]
 async fn parked_control_is_never_sent_on_another_link_writer() {
     let rt = transport_runtime(Config::default());
-    let (legacy_tx, mut legacy_rx) = tokio::sync::mpsc::channel(4);
+    let (mesh_tx, mut mesh_rx) = tokio::sync::mpsc::channel(4);
     {
         let mut state = rt.state.lock().unwrap();
         state.links.insert_synthetic();
-        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+        state.links.get_mut(TEST_LINK).connection.writer = Some(mesh_tx);
     }
     enqueue_control_on(
         &rt,
@@ -78,21 +79,21 @@ async fn parked_control_is_never_sent_on_another_link_writer() {
     .unwrap();
     enqueue_control_on(
         &rt,
-        LinkId::LegacyRelay,
-        json!({"type":"idle_notice","id":"legacy-live"}),
+        TEST_LINK,
+        json!({"type":"idle_notice","id":"mesh-live"}),
     )
     .await
     .unwrap();
 
-    let sent = tokio::time::timeout(Duration::from_secs(1), legacy_rx.recv())
+    let sent = tokio::time::timeout(Duration::from_secs(1), mesh_rx.recv())
         .await
-        .expect("legacy control did not reach the legacy writer")
-        .expect("legacy writer closed before receiving its control");
+        .expect("mesh control did not reach the mesh writer")
+        .expect("mesh writer closed before receiving its control");
     assert_eq!(
-        sent.value["id"], "legacy-live",
-        "control from another link reached the legacy writer"
+        sent.value["id"], "mesh-live",
+        "control from another link reached the mesh writer"
     );
-    assert!(legacy_rx.try_recv().is_err());
+    assert!(mesh_rx.try_recv().is_err());
     assert_eq!(
         rt.state
             .lock()
@@ -112,9 +113,9 @@ fn setup_time_control_drain_takes_only_the_selected_links_outbox() {
         state.links.insert_synthetic();
         state
             .links
-            .get_mut(LinkId::LegacyRelay)
+            .get_mut(TEST_LINK)
             .control_outbox
-            .push_back(json!({"id":"legacy-parked"}));
+            .push_back(json!({"id":"mesh-parked"}));
         state
             .links
             .get_mut(LinkId::Synthetic)
@@ -132,21 +133,21 @@ fn setup_time_control_drain_takes_only_the_selected_links_outbox() {
             .lock()
             .unwrap()
             .links
-            .get(LinkId::LegacyRelay)
+            .get(TEST_LINK)
             .control_outbox[0]["id"],
-        "legacy-parked"
+        "mesh-parked"
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn relay_send_rejects_a_body_whose_encoded_frame_exceeds_the_relay_frame_limit() {
+async fn mesh_send_rejects_a_body_whose_encoded_frame_exceeds_the_peer_frame_limit() {
     let rt = transport_runtime(Config::default());
     let (writer, mut wire) = mpsc::channel(8);
     {
         let mut state = rt.state.lock().unwrap();
-        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(writer);
-        state.links.get_mut(LinkId::LegacyRelay).connection.message_ids = true;
+        state.links.get_mut(TEST_LINK).connection.writer = Some(writer);
+        state.mesh.force_up([9u8; 32], TEST_LINK);
     }
     // Each quote doubles when JSON-escaped, so the raw body fits but the frame does not.
     let body = "\"".repeat(MAX_FRAME / 2 + 1);
@@ -154,7 +155,7 @@ async fn relay_send_rejects_a_body_whose_encoded_frame_exceeds_the_relay_frame_l
         Duration::from_secs(2),
         send_on(
             &rt,
-            LinkId::LegacyRelay,
+            TEST_LINK,
             "pi/origin",
             "pi/remote",
             &body,
@@ -164,11 +165,11 @@ async fn relay_send_rejects_a_body_whose_encoded_frame_exceeds_the_relay_frame_l
         ),
     )
     .await
-    .expect("oversized relay send waited for a reply instead of failing");
+    .expect("oversized mesh send waited for a reply instead of failing");
     assert!(result.unwrap_err().contains("too large"));
     assert!(
         wire.try_recv().is_err(),
-        "oversized send reached the relay writer"
+        "oversized send reached the peer writer"
     );
 }
 
@@ -184,7 +185,6 @@ async fn closed_mesh_send_is_unavailable_when_unwritten_and_unknown_when_written
         let connection = &mut state.links.get_mut(id).connection;
         connection.writer = Some(writer);
         connection.generation = 1;
-        connection.message_ids = true;
         state.mesh.force_up(peer, id);
     }
 
@@ -285,7 +285,6 @@ async fn mesh_queued_ack_is_protocol_error_at_the_caller() {
         let connection = &mut state.links.get_mut(id).connection;
         connection.writer = Some(writer);
         connection.generation = 1;
-        connection.message_ids = true;
         state.mesh.force_up(peer, id);
     }
     let send = {
@@ -429,7 +428,7 @@ async fn webhook_secrets_are_never_sent_over_cleartext_to_a_remote_host() {
 }
 
 #[tokio::test]
-async fn mcp_rejects_bodies_larger_than_one_relay_frame_at_ingress() {
+async fn mcp_rejects_bodies_larger_than_one_message_frame_at_ingress() {
     let rt = transport_runtime(Config {
         mcp_listen: "127.0.0.1:0".into(),
         mcp_token: "secret".into(),
@@ -450,45 +449,6 @@ async fn mcp_rejects_bodies_larger_than_one_relay_frame_at_ingress() {
         .unwrap();
     server.abort();
     assert_eq!(response.status(), 413);
-}
-
-type Peer = WebSocketStream<tokio::net::TcpStream>;
-async fn welcomed_peer(listener: &tokio::net::TcpListener) -> Peer {
-    let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-    assert_eq!(peer_frame(&mut socket, |_| true).await["type"], "register");
-    socket
-        .send(Message::Text(
-            json!({"type":"welcome","machine_id":"transport-fixture","send_message_id_v1":true})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    socket
-}
-async fn peer_frame(socket: &mut Peer, wanted: impl Fn(&Value) -> bool) -> Value {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
-                let frame: Value = serde_json::from_str(&text).unwrap();
-                if wanted(&frame) {
-                    return frame;
-                }
-            }
-        }
-    })
-    .await
-    .expect("relay peer never received the expected frame")
-}
-async fn peer_send(socket: &mut Peer, frame: Value) {
-    socket
-        .send(Message::Text(frame.to_string().into()))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -733,18 +693,18 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
     drop(dead_rx);
     {
         let mut state = rt.state.lock().unwrap();
-        state.links.get_mut(LinkId::LegacyRelay).connection.generation = 1;
-        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(dead_tx);
+        state.links.get_mut(TEST_LINK).connection.generation = 1;
+        state.links.get_mut(TEST_LINK).connection.writer = Some(dead_tx);
     }
     enqueue_control_on(
         &rt,
-        LinkId::LegacyRelay,
+        TEST_LINK,
         json!({"type":"idle_notice","id":"parked"}),
     )
         .await
         .unwrap();
     assert_eq!(
-        rt.state.lock().unwrap().links.legacy().control_outbox.len(),
+        rt.state.lock().unwrap().links.get(TEST_LINK).control_outbox.len(),
         1,
         "failed send must park the control frame"
     );
@@ -753,12 +713,12 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
     let (live_tx, mut live_rx) = mpsc::channel::<super::super::Push>(8);
     {
         let mut state = rt.state.lock().unwrap();
-        state.links.get_mut(LinkId::LegacyRelay).connection.generation = 2;
-        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(live_tx);
+        state.links.get_mut(TEST_LINK).connection.generation = 2;
+        state.links.get_mut(TEST_LINK).connection.writer = Some(live_tx);
     }
     enqueue_control_on(
         &rt,
-        LinkId::LegacyRelay,
+        TEST_LINK,
         json!({"type":"idle_cancel","id":"fresh"}),
     )
         .await
@@ -771,7 +731,7 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         "parked",
         "the outbox frame stranded after the healthy connection took over"
     );
-    assert!(rt.state.lock().unwrap().links.legacy().control_outbox.is_empty());
+    assert!(rt.state.lock().unwrap().links.get(TEST_LINK).control_outbox.is_empty());
 }
 
 #[tokio::test]
