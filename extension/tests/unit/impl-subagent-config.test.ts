@@ -7,6 +7,7 @@ import {
   loadConfig,
   MAX_TIMER_DELAY_MS,
   resolveSubagentConfig,
+  shouldDetachOnShutdown,
 } from "../../src/config";
 import type { FamulusConfig } from "../../src/config";
 
@@ -113,5 +114,22 @@ describe("resolveSubagentConfig soft deadline", () => {
     const huge = resolveSubagentConfig(makeConfig({ overrunRepeatMs: 1e308, hardTimeoutMs: 1e308 }));
     expect(huge.overrunRepeatMs).toBe(MAX_TIMER_DELAY_MS);
     expect(huge.hardTimeoutMs).toBe(MAX_TIMER_DELAY_MS);
+  });
+});
+
+describe("session.detachOnShutdown", () => {
+  it("is off unless the config boolean or env flag is set", () => {
+    const home = mkdtempSync(join(tmpdir(), "famulus-detach-cfg-"));
+    const env: NodeJS.ProcessEnv = {};
+    try {
+      expect(shouldDetachOnShutdown(loadConfig(home), env)).toBe(false);
+      writeFileSync(join(home, "config.json"), JSON.stringify({ session: { detachOnShutdown: true } }));
+      expect(loadConfig(home).session?.detachOnShutdown).toBe(true);
+      expect(shouldDetachOnShutdown(loadConfig(home), env)).toBe(true);
+      expect(shouldDetachOnShutdown(loadConfig(home), { PI_FAMULUS_DETACH_ON_SHUTDOWN: "0" })).toBe(false);
+      expect(shouldDetachOnShutdown(loadConfig(home), { PI_FAMULUS_DETACH_ON_SHUTDOWN: "1" })).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

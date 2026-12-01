@@ -354,6 +354,7 @@ export class SubagentRegistry implements RunRegistry {
     workKind?: string;
     startedAt?: number;
     prompt?: string;
+    live?: boolean;
   }): void {
     if (this.children.has(info.childId)) return;
     let run = this.runs.get(info.runId);
@@ -361,7 +362,7 @@ export class SubagentRegistry implements RunRegistry {
       run = {
         runId: info.runId,
         kind: "tasks",
-        status: "interrupted",
+        status: info.live ? "running" : "interrupted",
         createdAt: info.startedAt ?? this.now(),
         children: [],
       };
@@ -373,9 +374,9 @@ export class SubagentRegistry implements RunRegistry {
       name: info.name,
       agent: info.agent,
       workKind: info.workKind ?? "other",
-      status: "interrupted",
+      status: info.live ? "running" : "interrupted",
       startedAt: info.startedAt ?? this.now(),
-      endedAt: this.now(),
+      endedAt: info.live ? undefined : this.now(),
       turn: 1,
       queueMs: 0,
       prompt: info.prompt,
@@ -417,6 +418,46 @@ export class SubagentRegistry implements RunRegistry {
     }
     const run = this.runs.get(child.runId);
     if (run) this.emit(run);
+    return handle;
+  }
+
+  /** Bind a live hosted turn so its settle becomes this child's result. */
+  async attachLiveChild(req: ChildRunRequest): Promise<ChildHandle> {
+    const child = this.children.get(req.childId);
+    if (!child) throw new Error(`unknown child ${req.childId} (adoptExisting first)`);
+    const runner = this.runner;
+    if (!runner?.attachLive) {
+      throw new Error(`subagent ${req.childId} cannot attach a live turn`);
+    }
+    child.prompt = req.taskPrompt ?? req.prompt;
+    child.preamble = req.agent.systemPrompt || undefined;
+    child.model = req.model ?? req.agent.model;
+    child.status = "running";
+    child.endedAt = undefined;
+    let handle: ChildHandle;
+    try {
+      handle = await runner.attachLive(req, (startingHandle) => {
+        child.handle = startingHandle;
+      });
+    } catch (error) {
+      const failed = child.handle as DisposableChildHandle | undefined;
+      child.handle = undefined;
+      await failed?.dispose?.();
+      throw error;
+    }
+    if (!this.children.has(child.childId)) return handle;
+    child.handle = handle;
+    handle.result.then((result) => this.settleChild(child.childId, result));
+    const resolved = handle.resolvedModel();
+    if (resolved) {
+      const thinking = handle.effectiveThinkingLevel?.();
+      child.model = `${resolved}${thinking ? `:${thinking}` : ""}`;
+    }
+    const run = this.runs.get(child.runId);
+    if (run) {
+      run.status = "running";
+      this.emit(run);
+    }
     return handle;
   }
 

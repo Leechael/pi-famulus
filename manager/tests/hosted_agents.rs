@@ -176,3 +176,130 @@ fn a_killed_hosted_child_stops_its_shell() {
     let rec = stopped.expect("the child's shell must stop after the hosted process dies");
     assert_ne!(rec["status"], "running", "{rec}");
 }
+
+const BUSY_PI: &str = r#"
+import json, sys, os, threading
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+abort_file = os.environ.get("ABORT_FILE", "")
+started_file = os.environ.get("STARTED_FILE", "")
+stop = threading.Event()
+def work():
+    if started_file:
+        open(started_file, "w").write("started")
+    stop.wait(120)
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    rid = msg.get("id")
+    kind = msg.get("type")
+    def reply(data):
+        emit({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
+    if kind == "get_state":
+        reply({
+            "sessionId": os.environ.get("PI_FAMULUS_CHILD_ID", "x"),
+            "sessionFile": os.environ.get("FAKE_SESSION_FILE", "/tmp/fake-session.jsonl"),
+            "isStreaming": not stop.is_set() and os.path.exists(started_file) if started_file else False,
+            "messageCount": 0,
+        })
+    elif kind == "prompt":
+        reply({"disposition": "started"})
+        emit({"type": "agent_start"})
+        threading.Thread(target=work, daemon=True).start()
+    elif kind == "abort":
+        if abort_file:
+            open(abort_file, "w").write("aborted")
+        stop.set()
+        reply({})
+        emit({"type": "agent_settled", "aborted": True})
+    else:
+        reply({})
+"#;
+
+fn spawn_busy(home: &Home, conn: &mut Conn, child_id: &str) -> (Value, std::path::PathBuf, std::path::PathBuf) {
+    let script = home.path.join("busy-pi.py");
+    if !script.exists() {
+        fs::write(&script, BUSY_PI).unwrap();
+    }
+    let session = home.path.join(format!("{child_id}.jsonl"));
+    let abort_file = home.path.join(format!("{child_id}.aborted"));
+    let started_file = home.path.join(format!("{child_id}.started"));
+    let mut env = task_env();
+    env["FAKE_SESSION_FILE"] = json!(session);
+    env["ABORT_FILE"] = json!(abort_file);
+    env["STARTED_FILE"] = json!(started_file);
+    let spawned = conn.request_ok(json!({
+        "type": "agent_spawn",
+        "child_id": child_id,
+        "run_id": "run_hosted",
+        "name": "worker",
+        "argv": ["python3", script],
+        "cwd": "/tmp",
+        "env": env,
+    }));
+    conn.request_ok(json!({
+        "type": "agent_input",
+        "child_id": child_id,
+        "op": "prompt",
+        "text": "work",
+        "source": "parent",
+    }));
+    let running = poll_until(Duration::from_secs(5), || {
+        let found = conn.request(json!({"type": "hosted_lookup", "session_id": child_id}));
+        (found["hosted"]["activity"] == "running").then_some(())
+    });
+    assert!(running.is_some(), "busy child never started: {spawned}");
+    (spawned, abort_file, started_file)
+}
+
+#[test]
+fn a_parent_reconnect_within_grace_does_not_abort_a_running_child() {
+    let home = Home::new("hosted-grace-rebind");
+    fs::write(home.path.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+    let _daemon = home.start_daemon();
+    let mut conn = home.connect();
+    conn.hello_ext("sess-grace");
+    let (_spawned, abort_file, _) = spawn_busy(&home, &mut conn, "ch_grace01");
+    drop(conn);
+    let disconnected = poll_until(Duration::from_secs(5), || {
+        let text = fs::read_to_string(home.path.join("sessions/sess-grace/events.jsonl")).ok()?;
+        text.contains("session.disconnect").then_some(())
+    });
+    assert!(disconnected.is_some(), "parent disconnect was never recorded");
+    let mut again = home.connect();
+    again.hello_ext("sess-grace");
+    home.wait_timer("agent-retention", 250);
+    home.advance_now(20_000);
+    home.settle();
+    assert!(!abort_file.exists(), "running child was aborted after a same-session reconnect");
+    let found = again.request_ok(json!({"type": "hosted_lookup", "session_id": "ch_grace01"}));
+    assert_eq!(found["hosted"]["activity"], "running", "{found}");
+}
+
+#[test]
+fn a_parent_that_does_not_reconnect_aborts_after_grace() {
+    let home = Home::new("hosted-grace-expire");
+    fs::write(home.path.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+    let _daemon = home.start_daemon();
+    let mut supervisor = home.connect();
+    supervisor.hello_cli();
+    supervisor.request_ok(json!({"type": "supervise"}));
+    let mut conn = home.connect();
+    conn.hello_ext("sess-expire");
+    let (_spawned, abort_file, _) = spawn_busy(&home, &mut conn, "ch_grace02");
+    drop(conn);
+    let disconnected = poll_until(Duration::from_secs(5), || {
+        let text = fs::read_to_string(home.path.join("sessions/sess-expire/events.jsonl")).ok()?;
+        text.contains("session.disconnect").then_some(())
+    });
+    assert!(disconnected.is_some(), "parent disconnect was never recorded");
+    home.wait_timer("agent-retention", 250);
+    home.advance_now(15_000);
+    home.settle();
+    let aborted = poll_until(Duration::from_secs(5), || abort_file.exists().then_some(()));
+    assert!(aborted.is_some(), "running child was not aborted after the disconnect grace elapsed");
+    drop(supervisor);
+}

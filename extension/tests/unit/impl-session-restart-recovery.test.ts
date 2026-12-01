@@ -277,7 +277,7 @@ describe("the same session reopened after pi crashed", () => {
     }
   });
 
-  it("does not recover another session's session-end monitor or a monitor that exited", async () => {
+  it("does not recover another session's session-end monitor and does prompt for one that exited while gone", async () => {
     hostedFakeState().tasks = [
       {
         task_id: "mon_other",
@@ -290,26 +290,28 @@ describe("the same session reopened after pi crashed", () => {
         task_id: "mon_exited",
         session_id: SESSION,
         kind: "monitor",
+        command: "ticker",
         status: "completed",
         end_reason: "exited",
+        exit_code: 0,
       },
     ];
     const ext = await startHostedExtension({ sessionId: SESSION, cwd: home });
     try {
       await settleAsync();
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await until(() => ext.pi.sent.some((entry) => (entry.message.details as { kind?: string })?.kind === "session-recovery"), "recovery notice");
       const recovery = ext.pi.sent.filter((entry) => (entry.message.details as { kind?: string })?.kind === "session-recovery");
       const text = recovery.map((entry) => entry.message.content ?? "").join("\n");
       expect({
-        recovery,
-        text,
+        count: recovery.length,
         namesOther: text.includes("mon_other"),
         namesExited: text.includes("mon_exited"),
+        mentionsGone: text.includes("ended while the session was gone"),
       }).toEqual({
-        recovery: [],
-        text: "",
+        count: 1,
         namesOther: false,
-        namesExited: false,
+        namesExited: true,
+        mentionsGone: true,
       });
     } finally {
       await ext.shutdown();

@@ -19,6 +19,7 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
 | Key | Default | Meaning |
 |---|---|---|
 | `foregroundBudgetMs` | 20000 (20s) | How long `bash` waits in the foreground before moving the command to the background. |
+| `session.detachOnShutdown` | `false` | Close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`. The daemon also reads this key: if it is true and `hosted.parentDisconnectGraceMs` is unset, abort is delayed 15s so a same-session reconnect can reattach. In this mode the supervisor must end a session's work (shells, monitors, hosted children); `pi-famulus kill-session` stops tasks only. Pending wakes are discarded on detach so reconnect can notify and start a turn. Chain steps not yet started and queued children do not survive the parent process. |
 | `managerPath` | null | Daemon executable to use; first in the [lookup order](#manager-binary-discovery). |
 | `budgetMs` | 45000 (45s) | How long a `subagent` call waits before returning a `run_id` and continuing in the background. |
 | `concurrency` | 4 | Default number of a call's subagents that run at once (the call's `concurrency` overrides it, 1–8). |
@@ -53,9 +54,14 @@ The daemon reads these keys from the same file:
 |---|---|---|
 | `goneSessionRetention` | `"24h"` | How long a disconnected session's files stay on disk. See [CLI: retention](cli.md#retention-of-gone-sessions). |
 | `finishedTaskRetention` | `"24h"` | How long a finished task's record and output stay on disk, even in a connected session. |
+| `hosted.parentDisconnectGraceMs` | `0` | How long a crashed parent may stay gone before running hosted children are aborted (ms). `0` aborts immediately. A same-session Hello cancels the abort. |
+| `logMaxBytes` | `16777216` (16 MiB) | Rotate `manager.log` and daemon `events.jsonl` when a file reaches this many bytes. `0` disables rotation. |
+| `logMaxFiles` | `4` | How many log files to keep, including the current one (`manager.log`, `manager.log.1`, …). |
 | `maxAgents`, `max<Kind>` | 8 (except `maxTestSuite` and `maxTest`: 2) | Machine-wide subagent limits. Change them with `pi-famulus config set`; see [global capacity](global-capacity.md). |
 
 The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to 24h and is reported by `pi-famulus doctor`.
+
+**Monitors after a parent restart:** a new pi process does not re-watch previous-process monitors and does not restore `wake_on`, `timeout_ms` / `persistent`, or `stall_after_ms`. It sends one custom message (`details.kind: "session-recovery"`, plain-text body, not an XML `<pi-famulus-wake>` envelope) listing each of this session's monitors (still running, or ended while the parent was gone) with status, unread output if any, and the log path. Structured copies of those facts are also on `details.monitorFacts`. The model decides whether to `task_output`, `task_stop`, or start a new monitor. A second restart does not repeat ids already in that wake. Unwatched running monitors are not timed out by this process; when one later exits, a `monitor-terminal` wake is sent immediately and starts a turn (it is not coalesced into the 10s watched-monitor batch, and it is not the passive clean-exit path). Same-process `/reload` keeps watching as before.
 
 ## Messaging bridge keys
 
@@ -87,6 +93,7 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `PI_FAMULUS_PAGER` | Pager for CLI listings; see [CLI: global options](cli.md#global-options). |
 | `PI_FAMULUS_SHELL` | Windows only: the shell the daemon uses for `bash` commands. |
 | `PI_FAMULUS_NO_NATIVE_FETCH` | Set to `1` to skip installing a missing platform package into the user cache. The session stays degraded until a binary is found by the lookup below. |
+| `PI_FAMULUS_DETACH_ON_SHUTDOWN` | Set to `1` to close the manager socket on shutdown without aborting hosted children or stopping shells and monitors. The daemon does not read this env: also set `session.detachOnShutdown` (implies a 15s abort grace) or `hosted.parentDisconnectGraceMs`. |
 
 ## Manager binary discovery
 

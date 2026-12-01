@@ -582,6 +582,17 @@ describe("pi-famulus-wake pill", () => {
   });
 });
 
+describe("session-recovery wake ids", () => {
+  it("collects monitor, task, and child ids from string lists", () => {
+    expect(wakeIds({
+      kind: "session-recovery",
+      monitors: ["mon_a"],
+      tasks: ["sh_b"],
+      children: ["ch_c"],
+    } as { kind?: string })).toEqual(["mon_a", "sh_b", "ch_c"]);
+  });
+});
+
 describe("monitor-session-end wake", () => {
   const details = {
     kind: "monitor-session-end" as const,

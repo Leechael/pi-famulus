@@ -250,7 +250,7 @@ test('CI shares scope, forces explicit build inputs, and gates all expensive job
   }
   for (const [name, want] of Object.entries(wants)) {
     const block = job(workflow, name);
-    assert.match(block, /needs: pi-matrix/);
+    assert.match(block, name === 'e2e' ? /needs: \[pi-matrix, native-packages\]/ : /needs: pi-matrix/);
     const gate = block.match(/^    if: (.+)$/m)?.[1]?.replace(/^\$\{\{ (.+) \}\}$/, '$1');
     assert.ok(gate, `missing gate: ${name}`);
     for (const combo of combos) {
@@ -384,7 +384,7 @@ test('PRs run one architecture per OS; main pushes, dispatches and releases run 
   const fromJSON = text => JSON.parse(text);
   const format = (template, ...args) => template.replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
   const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64', 'win32-x64', 'win32-arm64'];
-  const oses = ['macos-latest', 'ubuntu-latest', 'ubuntu-24.04-arm', 'windows-latest'];
+  const oses = ['macos-15', 'ubuntu-latest', 'ubuntu-24.04-arm', 'windows-latest'];
   for (const event of ['pull_request', 'push', 'workflow_dispatch', 'workflow_call', 'schedule']) {
     const pr = event === 'pull_request';
     const allArchitectures = evaluate(all, { github: { event_name: event } });
@@ -396,7 +396,7 @@ test('PRs run one architecture per OS; main pushes, dispatches and releases run 
       assert.deepEqual(ran, pr ? ['linux-x64', 'darwin-arm64', 'win32-x64'] : platforms, `${event} (${typeof delivered})`);
     }
     const e2eRan = oses.filter(os => !evaluate(e2eExclude, { fromJSON, github: { event_name: event } }).some(e => e.os === os));
-    assert.deepEqual(e2eRan, pr ? ['macos-latest', 'ubuntu-latest', 'windows-latest'] : oses, `e2e ${event}`);
+    assert.deepEqual(e2eRan, pr ? ['macos-15', 'ubuntu-latest', 'windows-latest'] : oses, `e2e ${event}`);
   }
   assert.doesNotMatch(job(native, 'root-package'), /needs:|matrix/);
 });

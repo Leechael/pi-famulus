@@ -27,6 +27,18 @@ export interface FamulusConfig {
   pollGuard?: boolean;
   /** Optional M3 subagent tuning section (design doc §4.6 limits). */
   subagent?: FamulusSubagentConfig;
+  /** Session lifecycle: detach background work instead of tearing it down. */
+  session?: FamulusSessionConfig;
+}
+
+/** Optional `session` section of config.json. */
+export interface FamulusSessionConfig {
+  /**
+   * Close the manager socket on shutdown without aborting hosted children or
+   * stopping shells/monitors. A later process can rebind the same session_id.
+   * Also `PI_FAMULUS_DETACH_ON_SHUTDOWN=1`.
+   */
+  detachOnShutdown?: boolean;
 }
 
 /** Optional `subagent` section of config.json; every field defaults (see resolveSubagentConfig). */
@@ -245,6 +257,12 @@ export function loadConfig(home: string = getFamulusHome()): FamulusConfig {
   ) {
     config.logLevel = obj.logLevel;
   }
+  if (typeof obj.session === "object" && obj.session !== null) {
+    const section = obj.session as Record<string, unknown>;
+    if (section.detachOnShutdown === true) {
+      config.session = { detachOnShutdown: true };
+    }
+  }
   if (typeof obj.subagent === "object" && obj.subagent !== null) {
     const section = obj.subagent as Record<string, unknown>;
     const subagent: FamulusSubagentConfig = {};
@@ -353,4 +371,15 @@ export function resolveManagerPath(
     if (managerCandidateProblem(candidate) === null) return candidate;
   }
   return null;
+}
+
+/** Close the socket on shutdown without aborting hosted work or stopping tasks. */
+export function shouldDetachOnShutdown(
+  config: FamulusConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const flag = env.PI_FAMULUS_DETACH_ON_SHUTDOWN;
+  if (flag === "1" || flag === "true") return true;
+  if (flag === "0" || flag === "false") return false;
+  return config.session?.detachOnShutdown === true;
 }

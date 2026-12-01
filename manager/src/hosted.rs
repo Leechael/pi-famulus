@@ -37,6 +37,8 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
+    /// Parent sessions whose disconnect abort is waiting for reconnect.
+    parent_close: HashMap<String, u64>,
 }
 
 struct Agent {
@@ -62,6 +64,8 @@ struct Agent {
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
+    /// completed / aborted / failed; None while a turn is in flight.
+    last_settle: Option<String>,
     child_conn: Option<u64>,
     watchers: HashSet<u64>,
     stdin: Option<mpsc::UnboundedSender<String>>,
@@ -102,6 +106,8 @@ struct DiskAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_version: Option<String>,
     last_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_settle: Option<String>,
 }
 
 impl Hosted {
@@ -111,6 +117,7 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
+                parent_close: HashMap::new(),
             })),
             notices,
         };
@@ -572,8 +579,19 @@ impl Hosted {
         }
     }
 
-    pub fn tick(&self) {
-        let now = now_ms();
+    /// Remember when this parent session's running children should be aborted
+    /// if it has not reconnected. `deadline_ms` is on the daemon clock.
+    pub fn schedule_parent_close(&self, parent_session: &str, deadline_ms: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.parent_close.entry(parent_session.to_string()).or_insert(deadline_ms);
+    }
+
+    /// Same-session Hello: the parent came back before the abort was due.
+    pub fn cancel_parent_close(&self, parent_session: &str) {
+        self.inner.lock().unwrap().parent_close.remove(parent_session);
+    }
+
+    pub fn tick(&self, now: u64) -> Vec<String> {
         let limits = limits_of(&self.inner.lock().unwrap().home);
         let mut park = Vec::new();
         let mut detach = Vec::new();
@@ -610,6 +628,19 @@ impl Hosted {
         for id in detach {
             self.release_driver(&id);
         }
+        let mut due = Vec::new();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.parent_close.retain(|sid, deadline| {
+                if now >= *deadline {
+                    due.push(sid.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        due
     }
 
     fn ensure_warm(&self, child_id: &str) -> impl std::future::Future<Output = Result<(), ProtoError>> + '_ {
@@ -692,6 +723,7 @@ impl Hosted {
         if let Some(agent) = g.agents.get_mut(child_id) {
             agent.activity = "failed".into();
             agent.residency = "none".into();
+            agent.last_settle = Some("failed".into());
             agent.stderr = error.to_string();
             agent.stdin.take();
         }
@@ -770,6 +802,7 @@ impl Hosted {
         let mut forward = false;
         let mut ui_cancel: Option<String> = None;
         let mut capped = Vec::new();
+        let mut persist_settle = false;
         {
             let mut g = self.inner.lock().unwrap();
             let Some(agent) = g.agents.get_mut(child_id) else { return };
@@ -788,12 +821,24 @@ impl Hosted {
                     "agent_start" => {
                         agent.activity = "running".into();
                         agent.idle_since = None;
+                        agent.last_text.clear();
+                        agent.last_settle = None;
                     }
                     "agent_settled" => {
+                        let aborted = value.get("aborted").and_then(|v| v.as_bool());
                         if agent.activity != "failed" {
                             agent.activity = "idle".into();
+                            // Older pi omits `aborted`; do not treat that as completed.
+                            agent.last_settle = Some(match aborted {
+                                Some(true) => "aborted".into(),
+                                Some(false) => "completed".into(),
+                                None => "unknown".into(),
+                            });
+                        } else {
+                            agent.last_settle = Some("failed".into());
                         }
                         agent.idle_since = Some(now_ms());
+                        persist_settle = true;
                         capped = over_cap_ids(&g);
                     }
                     "message_end" => {
@@ -811,6 +856,13 @@ impl Hosted {
                     }
                     _ => {}
                 }
+            }
+        }
+        if persist_settle {
+            let g = self.inner.lock().unwrap();
+            let home = g.home.clone();
+            if let Some(agent) = g.agents.get(child_id) {
+                agent.persist(&home);
             }
         }
         if let Some(tx) = completed {
@@ -912,6 +964,7 @@ impl Hosted {
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;
             agent.pi_version = disk.pi_version;
             agent.last_text = disk.last_text;
+            agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
             agent.persist(&home);
             let mut g = self.inner.lock().unwrap();
@@ -991,6 +1044,7 @@ impl Agent {
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
+            last_settle: None,
             child_conn: None,
             watchers: HashSet::new(),
             stdin: None,
@@ -1017,6 +1071,8 @@ impl Agent {
             cache_expires_at: self.cache_expires_at,
             cache_lifetime_ms: self.cache_lifetime_ms,
             pi_version: self.pi_version.clone(),
+            last_text: (!self.last_text.is_empty()).then(|| self.last_text.clone()),
+            last_settle: self.last_settle.clone(),
         }
     }
 
@@ -1034,6 +1090,8 @@ impl Agent {
             "pi_version": self.pi_version,
             "run_id": self.run_id,
             "name": self.name,
+            "last_text": self.last_text,
+            "last_settle": self.last_settle,
         })
     }
 
@@ -1073,6 +1131,7 @@ impl Agent {
             cache_lifetime_ms: self.cache_lifetime_ms,
             pi_version: self.pi_version.clone(),
             last_text: self.last_text.clone(),
+            last_settle: self.last_settle.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));
@@ -1182,6 +1241,20 @@ fn fresh_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How long a crashed parent may stay gone before running children are aborted.
+/// `hosted.parentDisconnectGraceMs` in config.json; 0 (default) aborts immediately.
+pub fn parent_disconnect_grace_ms(home: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return 0 };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return 0 };
+    if let Some(n) = v.get("hosted").and_then(|h| h.get("parentDisconnectGraceMs")).and_then(|n| n.as_u64()) {
+        return n;
+    }
+    // Detach-on-shutdown claims children survive a socket close; that is only
+    // true if abort is delayed. 15s matches the documented reconnect window.
+    let detach = v.get("session").and_then(|s| s.get("detachOnShutdown")).and_then(|n| n.as_bool()) == Some(true);
+    if detach { 15_000 } else { 0 }
+}
+
 fn limits_of(home: &Path) -> Limits {
     let mut limits = Limits { idle_min: 120_000, grace: 15_000, idle_max: 3_600_000, max_warm: 4 };
     let Ok(text) = std::fs::read_to_string(home.join("config.json")) else { return limits };
@@ -1234,5 +1307,36 @@ mod tests {
             .expect("the rpc wrapper must exit after stdin is closed")
             .expect("wait");
         assert!(status.success(), "cat should exit 0 on stdin EOF, got {status}");
+    }
+
+    #[test]
+    fn parent_close_grace_is_cancelled_or_expires() {
+        let dir = std::env::temp_dir().join(format!("pi-famulus-hosted-grace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        hosted.schedule_parent_close("sess-a", 100);
+        hosted.schedule_parent_close("sess-a", 50); // first deadline kept
+        assert!(hosted.tick(99).is_empty());
+        assert_eq!(hosted.tick(100), vec!["sess-a".to_string()]);
+        assert!(hosted.tick(200).is_empty());
+        hosted.schedule_parent_close("sess-b", 300);
+        hosted.cancel_parent_close("sess-b");
+        assert!(hosted.tick(300).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_disconnect_grace_reads_hosted_section() {
+        let dir = std::env::temp_dir().join(format!("pi-famulus-hosted-grace-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 0);
+        std::fs::write(dir.join("config.json"), r#"{"hosted":{"parentDisconnectGraceMs":15000}}"#).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 15000);
+        std::fs::write(dir.join("config.json"), r#"{"session":{"detachOnShutdown":true}}"#).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 15_000);
+        std::fs::write(dir.join("config.json"), r#"{"session":{"detachOnShutdown":true},"hosted":{"parentDisconnectGraceMs":0}}"#).unwrap();
+        assert_eq!(parent_disconnect_grace_ms(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -145,6 +145,8 @@ export interface SubagentToolDeps {
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
+  /** Persist that a subagent-done wake still needs to reach the session file. */
+  onTerminalWake?: (run: RunRecord) => void;
   listModels?: () => {
     provider: string;
     id: string;
@@ -235,6 +237,7 @@ function toNotificationInfo(record: RunRecord, now: number) {
       ...(c.result?.retryAfter !== undefined ? { retryAfter: c.result.retryAfter } : {}),
       ...(c.result?.warning !== undefined ? { warning: c.result.warning } : {}),
       ...(c.prompt !== undefined ? { prompt: c.prompt } : {}),
+      turn: c.turn ?? 1,
     })),
   };
 }
@@ -314,6 +317,7 @@ export function createSubagentTool(
     const terminalKey = record.children.map((c) => `${c.childId}:${c.turn ?? 1}`).join("|");
     if (runDoneSent.get(runId) === terminalKey) return;
     runDoneSent.set(runId, terminalKey);
+    deps.onTerminalWake?.(record);
     deps.getNotifyCenter()?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
   };
 

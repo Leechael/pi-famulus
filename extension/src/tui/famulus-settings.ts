@@ -47,6 +47,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     applies: RELOAD,
     specs: [
       int(["foregroundBudgetMs"], "20000", "How long bash waits before moving a command to the background (ms)."),
+      { path: ["session", "detachOnShutdown"], kind: "bool", default: "false", description: "On shutdown, close the manager socket without aborting hosted children or stopping shells and monitors. Also PI_FAMULUS_DETACH_ON_SHUTDOWN=1." },
       int(["subagentBudgetMs"], "45000", "Default wait before a subagent call runs in the background (ms); subagent.budgetMs overrides it."),
       { path: ["managerPath"], kind: "text", default: "auto", description: "Explicit pi-famulus executable; empty resolves it automatically." },
       { path: ["logLevel"], kind: "enum", values: ["debug", "info", "warn", "error"], default: "info", description: "Log level." },
@@ -90,6 +91,9 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       int(["maxWarmAgents"], "4", "Maximum warm hosted agents."),
       { path: ["goneSessionRetention"], kind: "duration", default: "24h", description: "How long files of disconnected sessions are kept (30m, 24h, 7d, 0s).", applies: RESTART },
       { path: ["finishedTaskRetention"], kind: "duration", default: "24h", description: "How long finished task records and output are kept.", applies: RESTART },
+      int(["hosted", "parentDisconnectGraceMs"], "0", "How long a crashed parent may stay gone before running hosted children are aborted (ms). 0 aborts immediately."),
+      int(["logMaxBytes"], "16777216", "Rotate manager.log and events.jsonl when a file reaches this many bytes. 0 disables rotation."),
+      int(["logMaxFiles"], "4", "How many log files to keep, including the current one."),
     ],
   },
   {

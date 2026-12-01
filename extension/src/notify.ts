@@ -425,6 +425,33 @@ export class NotifyCenter {
    * Held output for those terminal ids comes first, in held order; the terminal wake is last.
    * Taking a held output message counts as delivery for its acknowledgement.
    */
+  /** Drop queued wakes without sending or acknowledging delivery. */
+  discardPendingWakes(): void {
+    this.clearTimer();
+    this.clearTerminalTimer();
+    this.pendingExits = [];
+    this.pendingMonitors.clear();
+    this.pendingTerminals = [];
+    this.held = [];
+  }
+
+  /** Pending wakes to persist on file teardown, without sending through pi. */
+  drainPendingWakes(): NotifyMessage[] {
+    const messages: NotifyMessage[] = [];
+    if (this.pendingExits.length > 0) {
+      const events = this.pendingExits;
+      this.pendingExits = [];
+      const wake = formatTaskNotification(events, this.deps.listStillRunning?.() ?? []);
+      messages.push({ customType: FAMULUS_WAKE_CUSTOM_TYPE, content: wake.content, details: wake.details });
+    }
+    messages.push(...this.drainPendingMonitorTerminals());
+    for (const item of this.held.splice(0)) {
+      messages.push(item.message);
+      this.acknowledgeHeld(item);
+    }
+    return messages;
+  }
+
   drainPendingMonitorTerminals(): NotifyMessage[] {
     const items = this.takePendingTerminals();
     const ids = new Set(items.map((item) => item.id));

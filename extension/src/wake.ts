@@ -44,6 +44,8 @@ export interface SubagentDoneChild {
   statusAsOf?: WakeChildStatus;
   prompt: string;
   result: string;
+  /** User-turn index (1 = launch, +1 per resume). */
+  turn?: number;
   error?: string;
   /** Non-fatal caveat from the child run (e.g. an adapted model spec). */
   warning?: string;
@@ -250,6 +252,21 @@ export function wakeIds(details: { kind?: string }): string[] {
     const ids = (d as { ids?: string[] }).ids;
     if (ids && ids.length > 0) return ids;
     return ((d as { monitors?: { id: string }[] }).monitors ?? []).map((monitor) => monitor.id);
+  }
+  if (d.kind === "session-recovery") {
+    const rec = details as { monitors?: unknown; tasks?: unknown; children?: unknown };
+    const ids: string[] = [];
+    for (const list of [rec.monitors, rec.tasks, rec.children]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string") ids.push(item);
+        else if (item && typeof item === "object") {
+          const id = (item as { id?: string; childId?: string }).id ?? (item as { childId?: string }).childId;
+          if (typeof id === "string") ids.push(id);
+        }
+      }
+    }
+    return ids;
   }
   return [d.id ?? d.taskId ?? d.childId ?? d.from].filter((id): id is string => Boolean(id));
 }

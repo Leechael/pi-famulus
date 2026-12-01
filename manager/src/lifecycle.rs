@@ -6,9 +6,9 @@ use crate::proto::{now_ms, TaskStatus};
 use crate::registry::{self, Registry, TaskEntry};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
 #[cfg(all(debug_assertions, unix))]
 use std::io::Read;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
@@ -60,7 +60,10 @@ pub fn pi_agent_dir() -> PathBuf {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn windows_pipe_ident(home: &Path) -> String {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let key = windows_pipe_key(home.to_string_lossy().as_ref(), cwd.to_string_lossy().as_ref());
+    let key = windows_pipe_key(
+        home.to_string_lossy().as_ref(),
+        cwd.to_string_lossy().as_ref(),
+    );
     let h = crate::sys::fnv1a64(key.as_bytes());
     format!("pi-famulus-{h:x}")
 }
@@ -71,7 +74,6 @@ pub fn windows_pipe_ident(home: &Path) -> String {
 pub fn windows_pipe_key(home: &str, cwd: &str) -> String {
     crate::winpath::pipe_key(home, cwd)
 }
-
 
 pub fn socket_path(home: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -101,7 +103,74 @@ pub fn log_path(home: &Path) -> PathBuf {
     home.join("manager.log")
 }
 
+/// Default size cap for manager.log and daemon events.jsonl (16 MiB).
+pub const DEFAULT_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Current file plus this many-1 rotated siblings (manager.log, .1, .2, .3).
+pub const DEFAULT_LOG_MAX_FILES: usize = 4;
+
+/// `logMaxBytes` / `logMaxFiles` from config.json. `logMaxBytes: 0` disables rotation.
+pub fn log_limits(home: &Path) -> (u64, usize) {
+    let Ok(text) = fs::read_to_string(home.join("config.json")) else {
+        return (DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES);
+    };
+    let max_bytes = v
+        .get("logMaxBytes")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(DEFAULT_LOG_MAX_BYTES);
+    let max_files = v
+        .get("logMaxFiles")
+        .and_then(|n| n.as_u64())
+        .map(|n| n as usize)
+        .filter(|n| *n >= 1)
+        .unwrap_or(DEFAULT_LOG_MAX_FILES);
+    (max_bytes, max_files)
+}
+
+fn rotated_path(path: &Path, n: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{n}"));
+    PathBuf::from(name)
+}
+
+/// Rename `path` out of the way when it is at least `max_bytes`. Returns true if it rotated.
+pub fn rotate_if_needed(path: &Path, max_bytes: u64, max_files: usize) -> bool {
+    if max_bytes == 0 {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < max_bytes {
+        return false;
+    }
+    if max_files <= 1 {
+        let _ = fs::remove_file(path);
+        return true;
+    }
+    let last = max_files - 1;
+    let _ = fs::remove_file(rotated_path(path, last));
+    for n in (1..last).rev() {
+        let _ = fs::rename(rotated_path(path, n), rotated_path(path, n + 1));
+    }
+    let _ = fs::rename(path, rotated_path(path, 1));
+    true
+}
+
+/// Rotate manager.log and daemon-level events.jsonl; reopen stdio if the log moved.
+pub fn rotate_home_logs(home: &Path) {
+    let (max_bytes, max_files) = log_limits(home);
+    if rotate_if_needed(&log_path(home), max_bytes, max_files) {
+        redirect_stdio_to_log(home);
+    }
+    rotate_if_needed(&home.join("events.jsonl"), max_bytes, max_files);
+}
+
 /// Append one line to manager.log (best effort; never fails the caller).
+/// Rotation of this file is [`rotate_home_logs`]: rotating here would leave
+/// redirected stdio writing into the renamed inode.
 pub fn log_line(home: &Path, msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path(home)) {
         let _ = writeln!(f, "[{}] {msg}", now_ms());
@@ -116,7 +185,11 @@ pub fn log_line(home: &Path, msg: &str) {
 /// failures) has been printed. Best effort: on failure the original
 /// descriptors stay.
 pub fn redirect_stdio_to_log(home: &Path) {
-    let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path(home)) else {
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(home))
+    else {
         return;
     };
     #[cfg(unix)]
@@ -444,7 +517,10 @@ pub fn scan_tasks_except(
     registry: &mut Registry,
     live: &std::collections::HashSet<String>,
 ) -> ScanResult {
-    let mut result = ScanResult { orphaned: 0, loaded: 0 };
+    let mut result = ScanResult {
+        orphaned: 0,
+        loaded: 0,
+    };
     for mut rec in registry::load_all_records(home) {
         if live.contains(&rec.task_id) {
             continue;
@@ -480,10 +556,14 @@ pub fn scan_tasks_except(
                     "duration_ms": now.saturating_sub(rec.started_at),
                 }),
             );
-            registry.tasks.insert(rec.task_id.clone(), TaskEntry::terminal(rec));
+            registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::terminal(rec));
             result.orphaned += 1;
         } else {
-            registry.tasks.insert(rec.task_id.clone(), TaskEntry::terminal(rec));
+            registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::terminal(rec));
             result.loaded += 1;
         }
     }
@@ -512,13 +592,23 @@ mod tests {
     #[test]
     fn windows_pipe_ident_vectors() {
         for (home, hash) in [
-            (r"C:\Users\runneradmin\.pi\agent\pi-famulus", "70d9f71744070b1c"),
-            ("C:/Users/RunnerAdmin/.pi/agent/pi-famulus/", "70d9f71744070b1c"),
+            (
+                r"C:\Users\runneradmin\.pi\agent\pi-famulus",
+                "70d9f71744070b1c",
+            ),
+            (
+                "C:/Users/RunnerAdmin/.pi/agent/pi-famulus/",
+                "70d9f71744070b1c",
+            ),
             (r"C:\Users\张三\.pi\agent\pi-famulus", "3d482c281b363211"),
             (r"D:\", "cb481618f4f646d5"),
             (r"D:/famulus\\", "44a0c6fb5c0148ee"),
         ] {
-            assert_eq!(windows_pipe_ident(Path::new(home)), format!("pi-famulus-{hash}"), "{home}");
+            assert_eq!(
+                windows_pipe_ident(Path::new(home)),
+                format!("pi-famulus-{hash}"),
+                "{home}"
+            );
         }
     }
 
@@ -564,7 +654,10 @@ mod tests {
         } else {
             std::env::var_os("HOME").map(PathBuf::from).unwrap()
         };
-        assert_eq!(resolve_home(None), home.join(".pi").join("agent").join("pi-famulus"));
+        assert_eq!(
+            resolve_home(None),
+            home.join(".pi").join("agent").join("pi-famulus")
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -599,10 +692,16 @@ mod tests {
                 .filter(|fd| fd_path(*fd).is_some_and(|path| path == lock))
                 .count()
         };
-        assert!(matches!(claim_daemon(&home).unwrap(), Claim::AlreadyRunning { .. }));
+        assert!(matches!(
+            claim_daemon(&home).unwrap(),
+            Claim::AlreadyRunning { .. }
+        ));
         let before = open_fds();
         for _ in 0..3 {
-            assert!(matches!(claim_daemon(&home).unwrap(), Claim::AlreadyRunning { .. }));
+            assert!(matches!(
+                claim_daemon(&home).unwrap(),
+                Claim::AlreadyRunning { .. }
+            ));
         }
         assert_eq!(open_fds(), before, "each refused claim leaked a descriptor");
     }
@@ -733,6 +832,58 @@ mod tests {
         let e = &reg.tasks["sh_0000000b"];
         assert_eq!(e.record.output_size, 6);
         assert_eq!(e.output.lock().unwrap().total_size, 6);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn rotate_if_needed_keeps_a_bounded_history() {
+        let home = temp_home("log-rotate");
+        let path = home.join("manager.log");
+        fs::write(&path, vec![b'x'; 64]).unwrap();
+        assert!(rotate_if_needed(&path, 32, 3));
+        assert!(!path.exists());
+        assert_eq!(fs::read(home.join("manager.log.1")).unwrap().len(), 64);
+        fs::write(&path, vec![b'y'; 64]).unwrap();
+        assert!(rotate_if_needed(&path, 32, 3));
+        assert_eq!(
+            fs::read(home.join("manager.log.1")).unwrap(),
+            vec![b'y'; 64]
+        );
+        assert_eq!(
+            fs::read(home.join("manager.log.2")).unwrap(),
+            vec![b'x'; 64]
+        );
+        fs::write(&path, vec![b'z'; 64]).unwrap();
+        assert!(rotate_if_needed(&path, 32, 3));
+        assert!(!home.join("manager.log.3").exists());
+        assert_eq!(
+            fs::read(home.join("manager.log.1")).unwrap(),
+            vec![b'z'; 64]
+        );
+        assert_eq!(
+            fs::read(home.join("manager.log.2")).unwrap(),
+            vec![b'y'; 64]
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn log_limits_read_config_and_zero_disables_rotation() {
+        let home = temp_home("log-limits");
+        assert_eq!(
+            log_limits(&home),
+            (DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
+        );
+        fs::write(
+            home.join("config.json"),
+            r#"{"logMaxBytes":0,"logMaxFiles":2}"#,
+        )
+        .unwrap();
+        assert_eq!(log_limits(&home), (0, 2));
+        let path = home.join("manager.log");
+        fs::write(&path, vec![b'x'; 64]).unwrap();
+        assert!(!rotate_if_needed(&path, 0, 2));
+        assert!(path.exists());
         std::fs::remove_dir_all(&home).ok();
     }
 }
