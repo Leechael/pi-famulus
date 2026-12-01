@@ -1,4 +1,4 @@
-use super::config::{Config, Identity};
+use super::config::Config;
 use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -9,8 +9,6 @@ pub struct Options {
     pub sock: Option<PathBuf>,
     #[usage(long, global)]
     pub state_dir: Option<PathBuf>,
-    #[usage(long, global)]
-    pub server: Option<String>,
     #[usage(long, global)]
     pub token: Option<String>,
     #[usage(long, global)]
@@ -24,8 +22,6 @@ pub struct Options {
     #[usage(long, global)]
     pub local_only: bool,
     #[usage(long, global)]
-    pub insecure: bool,
-    #[usage(long, global)]
     pub save_token: bool,
 }
 
@@ -35,14 +31,12 @@ impl Options {
         Self {
             sock: None,
             state_dir: None,
-            server: None,
             token: None,
             name: None,
             mcp_listen: None,
             mcp_token: None,
             remote_messages: None,
             local_only: false,
-            insecure: false,
             save_token: false,
         }
     }
@@ -94,14 +88,6 @@ pub enum Command {
     IdleStatus {
         subscription_id: String,
     },
-    Enroll {
-        #[usage(long)]
-        new_identity: bool,
-    },
-    Device {
-        #[usage(long)]
-        json: bool,
-    },
     Session {
         #[usage(subcommand)]
         action: SessionCommand,
@@ -109,23 +95,6 @@ pub enum Command {
     Workspace {
         #[usage(subcommand)]
         action: WorkspaceCommand,
-    },
-    Listen {
-        #[usage(long)]
-        endpoint: String,
-        #[usage(long)]
-        forward_to: String,
-        #[usage(long)]
-        secret: Option<String>,
-    },
-    Inbox {
-        message_id: Option<String>,
-        #[usage(long = "as")]
-        origin: String,
-        #[usage(long, default = "20")]
-        limit: u32,
-        #[usage(long)]
-        cursor: Option<String>,
     },
     Events {
         #[usage(long, default = "0")]
@@ -359,16 +328,13 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                 message.join(" ")
             };
             if let Some(origin) = &origin {
-                if !cfg.local_only
-                    && !cfg
+                let local_origin = cfg.local_only
+                    || cfg
                         .endpoints
                         .iter()
-                        .any(|ep| ep.name == origin.trim_start_matches("webhook/"))
-                {
-                    if reply_to.is_some() {
-                        return Err("--as and --reply-to cannot be combined".into());
-                    }
-                    return super::relay::endpoint_send(&cfg, &to, &body, origin).await;
+                        .any(|endpoint| endpoint.name == origin.trim_start_matches("webhook/"));
+                if !local_origin && reply_to.is_some() {
+                    return Err("--as and --reply-to cannot be combined".into());
                 }
             }
             let reply = reply_to.or_else(|| {
@@ -387,21 +353,6 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         }
         Command::IdleStatus { subscription_id } => {
             json!({"op":"idle_status","subscription_id":subscription_id})
-        }
-        Command::Device { json: _json } => {
-            let identity = Identity::load(&cfg.state_dir)?;
-            let mut v = serde_json::to_value(&identity).map_err(|e| e.to_string())?;
-            v["credential"] = json!(if identity.credential.is_empty() {
-                "unenrolled"
-            } else {
-                "enrolled"
-            });
-            crate::out::line(&serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
-            return Ok(());
-        }
-        Command::Enroll { new_identity } => {
-            super::relay::enroll(&cfg, new_identity).await?;
-            return Ok(());
         }
         Command::Session { action } => match action {
             SessionCommand::Registrations { all, .. } => {
@@ -457,20 +408,6 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                 json!({"op":"workspace_close","to":id,"machine":machine})
             }
         },
-        Command::Listen {
-            endpoint,
-            forward_to,
-            secret,
-        } => {
-            return super::relay::listen(cfg, endpoint, forward_to, secret.unwrap_or_default())
-                .await
-        }
-        Command::Inbox {
-            message_id,
-            origin,
-            limit,
-            cursor,
-        } => return super::relay::inbox(&cfg, message_id, origin, limit, cursor).await,
         Command::Events { since, follow } => {
             return super::http::inspect_events(&cfg, since, follow).await
         }
@@ -511,23 +448,6 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
             report["socket"] = json!(cfg.sock);
             report["mcp_listen"] = json!(cfg.mcp_listen);
             json!({"report":report})
-        }
-        Err(error) if op == "send" => {
-            direct_fallback(&cfg, &error)?;
-            if !text(&req, "reply_to").is_empty() {
-                return Err("--reply-to requires the local client daemon".into());
-            }
-            if cfg.remote_messages == "refuse" {
-                return Err("cross-machine operation refused: remote_messages=refuse".into());
-            }
-            super::relay::call_once(
-                &cfg,
-                text(&req, "as"),
-                json!({"type":"send","to":req["to"],"body":req["body"]}),
-            )
-            .await?;
-            crate::out::line("ok");
-            return Ok(());
         }
         Err(error) => return Err(error),
     };
@@ -633,39 +553,12 @@ fn no_daemon(error: &str) -> bool {
     error.starts_with("client daemon is not running (")
 }
 
-/// A normally enrolled device configures no token: the saved identity
-/// credential for the selected server is the fallback credential, exactly as
-/// `call_once` resolves it.
-fn saved_credential_matches(cfg: &Config) -> bool {
-    let Ok(identity) = Identity::load(&cfg.state_dir) else {
-        return false;
-    };
-    !identity.credential.is_empty()
-        && identity.server.trim_end_matches('/') == cfg.server.trim_end_matches('/')
-}
-fn direct_fallback(cfg: &Config, error: &str) -> Result<(), String> {
-    if !no_daemon(error) || cfg.local_only {
-        return Err(error.into());
-    }
-    if cfg.token.is_empty() && !saved_credential_matches(cfg) {
-        return Err(format!("{error}\nor set messaging.token in config.json (or pass --token) to reach the relay without a daemon"));
-    }
-    Ok(())
-}
-
 async fn list_sessions(cfg: &Config, all: bool) -> Result<Value, String> {
-    match super::localrpc::call_raw(cfg, json!({"op":"list","all":all})).await {
-        Ok(reply) => {
-            if !text(&reply, "error").is_empty() {
-                return Err(text(&reply, "error").into());
-            }
-            Ok(reply)
-        }
-        Err(error) => {
-            direct_fallback(cfg, &error)?;
-            super::relay::call_once(cfg, "", json!({"type":"list"})).await
-        }
+    let reply = super::localrpc::call_raw(cfg, json!({"op":"list","all":all})).await?;
+    if !text(&reply, "error").is_empty() {
+        return Err(text(&reply, "error").into());
     }
+    Ok(reply)
 }
 
 async fn resolve_target(cfg: &Config, target: &str) -> Result<String, String> {
@@ -1051,66 +944,6 @@ mod tests {
         );
         assert!(idle_watcher(Some(" ".into()), Some("thread".into())).is_err());
         assert!(idle_watcher(None, None).is_err());
-    }
-
-    #[test]
-    fn direct_fallback_only_allows_authenticated_missing_daemon() {
-        let error = "client daemon is not running (/tmp/missing.sock): missing";
-        let state_dir = std::env::temp_dir().join(format!(
-            "famulus-fallback-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut cfg = Config {
-            state_dir: state_dir.clone(),
-            ..Config::default()
-        };
-        cfg.token.clear();
-        cfg.local_only = false;
-        assert!(direct_fallback(&cfg, error).is_err());
-        cfg.token = "test-token".into();
-        assert!(direct_fallback(&cfg, error).is_ok());
-        cfg.local_only = true;
-        assert!(direct_fallback(&cfg, error).is_err());
-        cfg.local_only = false;
-        assert!(direct_fallback(&cfg, "daemon closed connection or invalid frame").is_err());
-        std::fs::remove_dir_all(&state_dir).ok();
-    }
-
-    #[test]
-    fn direct_fallback_accepts_a_matching_saved_identity_credential() {
-        let error = "client daemon is not running (/tmp/missing.sock): missing";
-        for (identity_server, expected) in [
-            ("https://127.0.0.1:8443", true),
-            ("https://127.0.0.1:8443///", true),
-            ("https://another-server.invalid", false),
-        ] {
-            let state_dir = std::env::temp_dir().join(format!(
-                "famulus-fallback-ident-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            std::fs::create_dir_all(&state_dir).unwrap();
-            Identity {
-                device_id: uuid::Uuid::new_v4().to_string(),
-                credential: "saved-credential".into(),
-                server: identity_server.into(),
-                ..Identity::default()
-            }
-            .save(&state_dir)
-            .unwrap();
-            // The normal enrolled configuration: no configured token, the
-            // credential lives in the saved identity for the selected server.
-            let cfg = Config {
-                state_dir,
-                ..Config::default()
-            };
-            assert!(
-                direct_fallback(&cfg, error).is_ok() == expected,
-                "saved identity for {identity_server}: expected ok={expected}"
-            );
-        }
     }
 
     #[test]

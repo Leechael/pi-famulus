@@ -204,13 +204,7 @@ impl WssRelay {
         }
     }
 
-    fn start(
-        &self,
-        fixture: &mut Fixture,
-        insecure: bool,
-        toml_insecure: bool,
-        trusted_root: bool,
-    ) {
+    fn start(&self, fixture: &mut Fixture, tls_insecure: bool, trusted_root: bool) {
         let config = fs::read_to_string(fixture.root.join("client.toml"))
             .unwrap()
             .replace("local_only = true", "local_only = false");
@@ -218,8 +212,7 @@ impl WssRelay {
             fixture.root.join("client.toml"),
             format!(
                 "{config}\nserver='wss://{}/ws'\ntoken='fixture-token'\ntls_insecure={}\n",
-                self.address,
-                insecure || toml_insecure
+                self.address, tls_insecure
             ),
         )
         .unwrap();
@@ -274,7 +267,7 @@ impl Drop for WssRelay {
 fn wss_default_rejects_fixture_ca_without_sending_registration() {
     let mut fixture = stable_fixture();
     let relay = WssRelay::new(&fixture);
-    relay.start(&mut fixture, false, false, false);
+    relay.start(&mut fixture, false, false);
     assert!(
         !relay
             .handshakes
@@ -292,18 +285,10 @@ fn wss_default_rejects_fixture_ca_without_sending_registration() {
 }
 
 #[test]
-fn wss_insecure_cli_explicitly_allows_fixture_ca_and_registers() {
-    let mut fixture = stable_fixture();
-    let relay = WssRelay::new(&fixture);
-    relay.start(&mut fixture, true, false, false);
-    relay.registered(&fixture);
-}
-
-#[test]
 fn wss_tls_insecure_toml_explicitly_allows_fixture_ca_and_registers() {
     let mut fixture = stable_fixture();
     let relay = WssRelay::new(&fixture);
-    relay.start(&mut fixture, false, true, false);
+    relay.start(&mut fixture, true, false);
     relay.registered(&fixture);
 }
 
@@ -311,6 +296,6 @@ fn wss_tls_insecure_toml_explicitly_allows_fixture_ca_and_registers() {
 fn wss_explicit_trusted_roots_registers_without_disabling_verification() {
     let mut fixture = stable_fixture();
     let relay = WssRelay::new(&fixture);
-    relay.start(&mut fixture, false, false, true);
+    relay.start(&mut fixture, false, true);
     relay.registered(&fixture);
 }

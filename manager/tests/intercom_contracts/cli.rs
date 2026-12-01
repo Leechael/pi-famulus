@@ -9,10 +9,6 @@ fn non_ui_command_families_have_real_help_without_starting_daemon() {
         "send",
         "notify-idle",
         "idle-status",
-        "enroll",
-        "device",
-        "listen",
-        "inbox",
         "events",
         "message",
         "session",
@@ -31,6 +27,147 @@ fn non_ui_command_families_have_real_help_without_starting_daemon() {
             "help for {command} unexpectedly started intercom"
         );
     }
+    let root_help = fixture.run(&["--help"]);
+    assert_cli_ok(&root_help);
+    let root_help = String::from_utf8_lossy(&root_help.stdout);
+    for removed in ["enroll", "device", "listen", "inbox"] {
+        assert!(
+            !root_help
+                .lines()
+                .any(|line| line.trim_start().starts_with(removed)),
+            "removed command still appeared in CLI help: {removed}"
+        );
+    }
+    for removed in ["--server", "--insecure"] {
+        assert!(
+            !root_help.contains(removed),
+            "dead relay flag still appeared in CLI help: {removed}"
+        );
+    }
+}
+
+struct ConnectionProbe {
+    url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl ConnectionProbe {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("connection probe failed: {error}"),
+            }
+        });
+        Self {
+            url,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        std::thread::sleep(Duration::from_millis(25));
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.worker.take().unwrap().join().unwrap()
+    }
+}
+
+fn relay_fallback_fixture(server: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
+    fs::write(
+        config,
+        format!("{text}\nserver='{}'\ntoken='legacy-token'\n", server),
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+fn list_and_send_without_a_daemon_never_open_a_network_connection() {
+    for args in [vec!["agents"], vec!["send", "pi/remote", "must stay local"]] {
+        let probe = ConnectionProbe::new();
+        let fixture = relay_fallback_fixture(&probe.url);
+        let output = fixture.run(&args);
+        assert!(
+            !output.status.success(),
+            "no-daemon command unexpectedly worked"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("client daemon is not running"),
+            "wrong no-daemon failure: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !probe.finish(),
+            "no-daemon command opened the configured server"
+        );
+    }
+}
+
+#[test]
+fn unknown_send_origin_never_opens_the_configured_server() {
+    let probe = ConnectionProbe::new();
+    let fixture = relay_fallback_fixture(&probe.url);
+    let output = fixture.run(&[
+        "send",
+        "pi/remote",
+        "must stay local",
+        "--as",
+        "unknown-origin",
+    ]);
+    assert!(!output.status.success(), "unknown origin unexpectedly sent");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("client daemon is not running"),
+        "wrong no-daemon failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !probe.finish(),
+        "unknown --as origin opened the configured server"
+    );
+}
+
+#[test]
+fn configured_local_origin_accepts_as_with_reply_to() {
+    let mut fixture = Fixture::new();
+    fixture.config(
+        "[[endpoint]]\nname='source'\nurl='http://127.0.0.1:9/hook'\n",
+    );
+    fixture.start();
+    let mut target = fixture.plugin("target", "idle");
+    let output = fixture.run(&[
+        "send",
+        "pi/target",
+        "local source",
+        "--as",
+        "webhook/source",
+        "--reply-to",
+        "pi/reply",
+    ]);
+    assert_cli_ok(&output);
+    let delivered = target.event("deliver");
+    assert_eq!(delivered["body"], "local source");
+    assert_eq!(delivered["from"], "pi/reply");
 }
 
 #[test]
@@ -135,7 +272,13 @@ fn service_print_preserves_selected_manager_home_and_safe_environment_without_sa
         "<string>{}</string>",
         fixture.root.join("manager").display()
     )));
-    assert!(plist.contains(&fixture.root.join("manager/config.json").display().to_string()));
+    assert!(plist.contains(
+        &fixture
+            .root
+            .join("manager/config.json")
+            .display()
+            .to_string()
+    ));
     assert!(plist.contains("HTTP_PROXY") && plist.contains("http://proxy.invalid:1234"));
     assert!(plist.contains("CODEX_APP_SERVER_SOCK") && plist.contains(socket.to_str().unwrap()));
     assert!(!plist.contains(secret) && !plist.contains("print-only-secret&lt;&amp;"));
@@ -245,12 +388,7 @@ fn daemon_never_seeds_codex_hook_trust_without_explicit_setup() {
     let host = super::native::CodexPeer::hooks(
         &fixture,
         json!([
-            hook(
-                "modified",
-                "intercom@pi-famulus",
-                "new-hash",
-                "modified"
-            ),
+            hook("modified", "intercom@pi-famulus", "new-hash", "modified"),
             hook("missing", "intercom@pi-famulus", "hash-A", "untrusted")
         ]),
     );
@@ -553,12 +691,7 @@ fn online_status_uses_live_codex_reachability_and_readonly_hook_trust() {
     status_tool(&fixture, "codex", "codex-v1");
     let host = StatusCodex::new(
         &fixture,
-        json!([hook(
-            "pending",
-            "intercom@pi-famulus",
-            "hash-A",
-            "modified"
-        )]),
+        json!([hook("pending", "intercom@pi-famulus", "hash-A", "modified")]),
     );
     let path = fixture.root.join("status-bin");
     let environment = [
@@ -575,12 +708,7 @@ fn online_status_uses_live_codex_reachability_and_readonly_hook_trust() {
     );
     *host.hooks.lock().unwrap() = json!([
         hook("duplicate", "intercom@pi-famulus", "hash-A", "trusted"),
-        hook(
-            "duplicate",
-            "intercom@pi-famulus",
-            "hash-B",
-            "untrusted"
-        ),
+        hook("duplicate", "intercom@pi-famulus", "hash-B", "untrusted"),
         hook("foreign", "other@plugin", "hash-C", "untrusted"),
         hook("empty", "intercom@pi-famulus", "", "untrusted"),
         hook(

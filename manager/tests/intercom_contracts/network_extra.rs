@@ -41,10 +41,7 @@ fn hosted_manager_reports_latest_relay_error_and_clears_it_after_reconnect() {
             {
                 return status;
             }
-            assert!(
-                deadline.alive(),
-                "unexpected messaging status: {status}"
-            );
+            assert!(deadline.alive(), "unexpected messaging status: {status}");
             fixture.tick_within(&deadline);
         }
     };
@@ -58,10 +55,7 @@ fn hosted_manager_reports_latest_relay_error_and_clears_it_after_reconnect() {
         if report["relay_retry_at"].as_u64().is_some() {
             break report;
         }
-        assert!(
-            deadline.alive(),
-            "no retry was ever scheduled: {report}"
-        );
+        assert!(deadline.alive(), "no retry was ever scheduled: {report}");
         fixture.tick_within(&deadline);
     };
     assert!(
@@ -125,24 +119,50 @@ fn hosted_relay_uses_only_a_same_server_saved_credential_over_the_bootstrap_toke
 }
 
 #[test]
-fn hosted_authentication_failure_explains_explicit_enrollment() {
+fn hosted_authentication_failure_explains_device_credential_requirement() {
     let relay = WireRelay::with_transport(|_| vec![], false, true);
     let mut fixture = stable_fixture();
+    let state = fixture.root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let identity = state.join("device.json");
+    fs::write(
+        &identity,
+        serde_json::to_vec(&json!({
+            "device_id":uuid::Uuid::new_v4().to_string(),
+            "tenant_id":"fixture-tenant",
+            "credential":"stale-saved-device-credential",
+            "server":relay.url(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
     start_relay_options_env(&mut fixture, &relay, "", &[], &[]);
-    relay.request("_fixture_upgrade_attempt");
+    let request = relay.request("_fixture_upgrade_attempt");
+    assert!(
+        request["request"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("authorization: bearer stale-saved-device-credential"),
+        "{request}"
+    );
     let mut manager = manager_status_connection(&fixture);
     let deadline = fixture.deadline(TIMEOUT);
     loop {
         let status = manager.request_ok(json!({"type":"status"}))["messaging"].clone();
         if status["error"].as_str().unwrap_or("").contains("401") {
             assert_eq!(status["state"], "disconnected", "{status}");
+            let error = status["error"].as_str().unwrap();
             assert!(
-                status["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("intercom enroll"),
+                error.contains(&format!(
+                    "saved device credential {} is in use; remove or replace that file",
+                    identity.display()
+                )),
                 "{status}"
             );
+            assert!(!error.contains("messaging.token"), "{status}");
             break;
         }
         assert!(deadline.alive(), "{status}");
@@ -392,7 +412,10 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
              ({}ms of daemon time stepped, {:?} wall; clock: {}; rows: {rows:?})",
             deadline.stepped_ms(),
             deadline.elapsed(),
-            common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"})),
+            common::clock_request(
+                &fixture.root.join("manager"),
+                json!({"type":"clock_status"})
+            ),
         );
         fixture.tick_within(&deadline);
     }
@@ -710,319 +733,6 @@ fn uncertain_incoming_injection_late_read_proves_delivery_and_dedup_survives_ret
         )["status"],
         "read",
         "late authenticated read did not prove an uncertain injection happened"
-    );
-}
-
-#[test]
-fn enroll_and_device_persist_credentials_without_printing_secrets() {
-    let endpoint = HttpFixture::new(|request| {
-        assert_eq!(request.path, "/v1/enroll");
-        (
-            201,
-            json!({"tenant_id":"tenant-fixture","device_id":request.body["device_id"],"credential":"device-secret-never-print"}),
-        )
-    });
-    let fixture = stable_fixture();
-    fixture.config("enabled = false\n");
-    let url = endpoint.url();
-    let output = fixture.run(&[
-        "enroll",
-        "--server",
-        &url,
-        "--token",
-        "one-time-enrollment-secret",
-    ]);
-    assert_cli_ok(&output);
-    let printed = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!printed.contains("device-secret-never-print"));
-    assert!(!printed.contains("one-time-enrollment-secret"));
-    let request = endpoint.request();
-    assert_eq!(request.body["token"], "one-time-enrollment-secret");
-    assert_eq!(request.body["name"], "fixture-host");
-    assert!(request.body["client_version"].is_string());
-    let saved: Value =
-        serde_json::from_slice(&fs::read(fixture.root.join("state/device.json")).unwrap()).unwrap();
-    assert_eq!(saved["device_id"], request.body["device_id"]);
-    assert_eq!(saved["credential"], "device-secret-never-print");
-    assert_eq!(saved["server"], url);
-    let output = fixture.run(&["device"]);
-    assert_cli_ok(&output);
-    let device: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(device["device_id"], saved["device_id"]);
-    assert_eq!(device["credential"], "enrolled");
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("device-secret-never-print"));
-}
-
-#[test]
-fn endpoint_http_missing_endpoint_newline_falls_back_only_to_a_running_device_bound_daemon() {
-    let endpoint = HttpFixture::raw(|request| {
-        let body = request.body["body"].as_str().unwrap();
-        if let Some(status) = body.strip_prefix("negative-") {
-            (status.parse().unwrap(), b"endpoint not found\n".to_vec())
-        } else if body == "wrong-404" {
-            (404, b"unknown session\n".to_vec())
-        } else {
-            (404, b"endpoint not found\n".to_vec())
-        }
-    });
-    let mut fixture = stable_fixture();
-    fixture.start();
-    let mut target = fixture.plugin("endpoint-receiver", "busy");
-    let url = endpoint.url();
-    let config = fixture.root.join("client.toml");
-    let text = fs::read_to_string(&config)
-        .unwrap()
-        .replace("local_only = true", "local_only = false");
-    fs::write(&config, format!("{text}\nserver='{url}'\n")).unwrap();
-    let identity_path = fixture.root.join("state/device.json");
-    let mut identity: Value = serde_json::from_slice(&fs::read(&identity_path).unwrap()).unwrap();
-    identity["credential"] = json!("matching-device-binding");
-    identity["server"] = json!(url);
-    fs::write(&identity_path, serde_json::to_vec(&identity).unwrap()).unwrap();
-    for status in [400, 401, 403, 500, 503] {
-        let body = format!("negative-{status}");
-        let output = fixture.run(&[
-            "send",
-            "pi/endpoint-receiver",
-            "--as",
-            "hermes",
-            "--token",
-            "matching-device-binding",
-            &body,
-        ]);
-        assert!(
-            !output.status.success(),
-            "non-404 HTTP {status} must never use daemon fallback"
-        );
-        let request = endpoint.requests.recv_timeout(TIMEOUT).unwrap_or_else(|_| {
-            panic!(
-                "HTTP {status} fixture was never called: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        assert_eq!(request.body["body"], body);
-        assert_eq!(request.method, "POST");
-        target.no_event();
-    }
-    for (body, token) in [
-        ("wrong-404", "matching-device-binding"),
-        ("opaque-key-must-not-fallback", "opaque-endpoint-key"),
-    ] {
-        let output = fixture.run(&[
-            "send",
-            "pi/endpoint-receiver",
-            "--as",
-            "hermes",
-            "--token",
-            token,
-            body,
-        ]);
-        assert!(
-            !output.status.success(),
-            "wrong 404 body or opaque token must not use daemon fallback"
-        );
-        let request = endpoint.request();
-        assert_eq!(request.body["body"], body);
-        assert_eq!(
-            request.headers.get("authorization").map(String::as_str),
-            Some(format!("Bearer {token}").as_str())
-        );
-        target.no_event();
-    }
-    let body = "device-bound missing endpoint newline fallback";
-    let output = fixture.run(&[
-        "send",
-        "pi/endpoint-receiver",
-        "--as",
-        "hermes",
-        "--token",
-        "matching-device-binding",
-        body,
-    ]);
-    assert_cli_ok(&output);
-    let request = endpoint.request();
-    assert_eq!(request.body["body"], body);
-    let delivered = target.event("deliver");
-    assert_eq!(delivered["body"], body);
-    assert_eq!(delivered["reply_to"], "listen/hermes");
-    target.no_event();
-    assert!(
-        endpoint
-            .requests
-            .recv_timeout(Duration::from_millis(150))
-            .is_err(),
-        "daemon fallback must not resubmit an HTTP body or open a one-shot WebSocket"
-    );
-    let missing = fixture.root.join("no-client-daemon.sock");
-    let output = fixture.run(&[
-        "send",
-        "pi/endpoint-receiver",
-        "--as",
-        "hermes",
-        "--token",
-        "matching-device-binding",
-        "--sock",
-        missing.to_str().unwrap(),
-        "no-daemon-must-not-one-shot",
-    ]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("running client daemon"));
-    let request = endpoint.request();
-    assert_eq!(request.body["body"], "no-daemon-must-not-one-shot");
-    target.no_event();
-    assert!(
-        endpoint
-            .requests
-            .recv_timeout(Duration::from_millis(150))
-            .is_err(),
-        "missing daemon must not open a one-shot WebSocket or send a second body"
-    );
-}
-
-#[test]
-fn endpoint_http_queued_send_and_inbox_preserve_server_status_and_identity() {
-    let endpoint = HttpFixture::new(|request| {
-        if request.method == "POST" {
-            (
-                201,
-                json!({"message_id":"223bfe8d-0039-4cbd-b1f9-a892a2773d24","status":"queued"}),
-            )
-        } else if request.path.starts_with("/v1/inbox/") {
-            (
-                200,
-                json!({"id":"223bfe8d-0039-4cbd-b1f9-a892a2773d24","body":"inbox detail","status":"read"}),
-            )
-        } else {
-            (
-                200,
-                json!({"messages":[{"id":"223bfe8d-0039-4cbd-b1f9-a892a2773d24","body":"inbox detail","status":"delivered"}],"next_cursor":"next-page"}),
-            )
-        }
-    });
-    let fixture = stable_fixture();
-    let config = fs::read_to_string(fixture.root.join("client.toml"))
-        .unwrap()
-        .replace("local_only = true", "local_only = false");
-    fs::write(fixture.root.join("client.toml"), config).unwrap();
-    let url = endpoint.url();
-    let sent = fixture.run(&[
-        "send",
-        "--server",
-        &url,
-        "--token",
-        "endpoint-secret",
-        "--as",
-        "hermes",
-        "pi/offline",
-        "queued body",
-    ]);
-    assert_cli_ok(&sent);
-    let output: Value =
-        serde_json::from_slice(&sent.stdout).expect("queued endpoint send prints status+ID JSON");
-    assert_eq!(output["message_id"], "223bfe8d-0039-4cbd-b1f9-a892a2773d24");
-    assert_eq!(output["status"], "queued");
-    let request = endpoint.request();
-    assert!(request.path.starts_with("/v1/messages?"));
-    assert!(request.path.contains("as=hermes"));
-    assert_eq!(
-        request.headers.get("authorization").unwrap(),
-        "Bearer endpoint-secret"
-    );
-    assert_eq!(request.body["to"], "pi/offline");
-    assert_eq!(request.body["body"], "queued body");
-    let listed = fixture.run(&[
-        "inbox",
-        "--server",
-        &url,
-        "--token",
-        "endpoint-secret",
-        "--as",
-        "hermes",
-        "--limit",
-        "7",
-        "--cursor",
-        "cursor-one",
-    ]);
-    assert_cli_ok(&listed);
-    let request = endpoint.request();
-    assert_eq!(request.method, "GET");
-    assert!(request.path.contains("limit=7") && request.path.contains("cursor=cursor-one"));
-    let detail = fixture.run(&[
-        "inbox",
-        "--server",
-        &url,
-        "--token",
-        "endpoint-secret",
-        "--as",
-        "hermes",
-        "223bfe8d-0039-4cbd-b1f9-a892a2773d24",
-    ]);
-    assert_cli_ok(&detail);
-    assert!(endpoint
-        .request()
-        .path
-        .starts_with("/v1/inbox/223bfe8d-0039-4cbd-b1f9-a892a2773d24"));
-    assert!(
-        !fixture.sock.exists(),
-        "endpoint HTTP commands must not start a local daemon"
-    );
-}
-
-#[test]
-fn listen_announces_endpoint_forwards_signed_payload_and_returns_delivery_receipt() {
-    let endpoint = HttpFixture::new(|_| (200, json!({"status":"duplicate"})));
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = stable_fixture();
-    let url = relay.url();
-    let forward = endpoint.url();
-    let log = fs::File::create(fixture.root.join("serve.log")).unwrap();
-    fixture.child = Some(
-        fixture
-            .command()
-            .args([
-                "listen",
-                "--server",
-                &url,
-                "--token",
-                "listen-token",
-                "--endpoint",
-                "hermes",
-                "--forward-to",
-                &forward,
-                "--secret",
-                "hook-secret",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
-    relay.request("register");
-    let snapshot = relay.request("snapshot");
-    assert!(snapshot["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s["id"] == "listen/hermes" && s["harness"] == "webhook"));
-    relay.push(json!({"type":"deliver","session_id":"listen/hermes","from":"pi/remote","reply_to":"pi/remote","message_id":"223bfe8d-0039-4cbd-b1f9-a892a2773d25","body":"forward body"}));
-    let request = endpoint.request();
-    assert_eq!(request.body["message"]["body"], "forward body");
-    assert_eq!(
-        request.body["message"]["id"],
-        "223bfe8d-0039-4cbd-b1f9-a892a2773d25"
-    );
-    assert!(request.headers.contains_key("x-intercom-signature"));
-    let receipt = relay.request("receipt");
-    assert_eq!(receipt["status"], "delivered");
-    assert_eq!(
-        receipt["message_id"],
-        "223bfe8d-0039-4cbd-b1f9-a892a2773d25"
     );
 }
 

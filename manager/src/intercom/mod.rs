@@ -384,7 +384,7 @@ impl Runtime {
         self.native.stop_accepting();
     }
 }
-/// Prefer an enrolled credential over a bootstrap token, but only for the
+/// Prefer a saved device credential over a configured token, but only for the
 /// same server. Never send another server's saved credential.
 pub(crate) fn adopt_identity_credential(
     cfg: &mut Config,
@@ -398,7 +398,10 @@ pub(crate) fn adopt_identity_credential(
     {
         cfg.token = identity.credential.clone();
     } else if cfg.token.is_empty() {
-        return Err("enroll this device for the selected server with pi-famulus intercom enroll --server <server> --token <enrollment-token>, or pass a device credential".into());
+        return Err(
+            "no saved device credential applies; configure messaging.token with an existing device credential for the selected server"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -410,7 +413,7 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
     }
     if !c.local_only && c.token.is_empty() && !c.state_dir.join("device.json").exists() {
         return Err(
-            "run pi-famulus intercom enroll --server <server> --token <enrollment-token>, or pass a device credential; use --local-only for local messages"
+            "no saved device credential applies; configure messaging.token with an existing device credential, or use --local-only for local messages"
                 .into(),
         );
     }
@@ -430,7 +433,7 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
     };
     if !cfg.local_only && cfg.token.is_empty() {
         return Err(
-            "enroll this device or pass a device credential; use --local-only for local messages"
+            "no saved device credential applies; configure messaging.token with an existing device credential, or use --local-only for local messages"
                 .into(),
         );
     }

@@ -267,7 +267,6 @@ impl Fixture {
                     "--mcp-listen" => "mcp_listen",
                     "--mcp-token" => "mcp_token",
                     "--sock" => "sock",
-                    "--server" => "server",
                     "--token" => "token",
                     "--name" => "name",
                     "--remote-messages" => "remote_messages",
@@ -1164,12 +1163,11 @@ fn existing_state_directory_and_symlink_target_permissions_are_preserved() {
         if symlink {
             std::os::unix::fs::symlink(&target, fixture.root.join("state")).unwrap();
         }
-        let output = fixture.run(&["device"]);
-        assert_cli_ok(&output);
+        fixture.start();
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o750,
-            "device chmodded existing state directory (symlink={symlink})"
+            "serve chmodded existing state directory (symlink={symlink})"
         );
         assert_eq!(
             fs::metadata(target.join("device.json"))
@@ -1178,12 +1176,6 @@ fn existing_state_directory_and_symlink_target_permissions_are_preserved() {
                 .mode()
                 & 0o777,
             0o600
-        );
-        fixture.start();
-        assert_eq!(
-            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o750,
-            "serve chmodded existing state directory (symlink={symlink})"
         );
         if symlink {
             assert!(fs::symlink_metadata(fixture.root.join("state"))
@@ -1803,7 +1795,7 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
 }
 
 #[test]
-fn hosted_enabled_without_enrollment_reports_an_actionable_failure() {
+fn hosted_enabled_without_a_device_credential_reports_an_actionable_failure() {
     let mut fixture = Fixture::with_private_binary();
     let config = fs::read_to_string(fixture.root.join("client.toml"))
         .unwrap()
@@ -1813,13 +1805,14 @@ fn hosted_enabled_without_enrollment_reports_an_actionable_failure() {
     let mut manager = manager_status_connection(&fixture);
     let status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(status["messaging"]["state"], "unavailable", "{status}");
+    let error = status["messaging"]["error"].as_str().unwrap();
     assert!(
-        status["messaging"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("enroll"),
+        error.contains(
+            "no saved device credential applies; configure messaging.token with an existing device credential"
+        ),
         "{status}"
     );
+    assert!(!error.contains("remove or replace"), "{status}");
     assert!(!fixture.root.join("state/device.json").exists());
 }
 
