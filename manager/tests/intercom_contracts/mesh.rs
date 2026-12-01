@@ -239,6 +239,9 @@ fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     assert_eq!(sent["status"], "accepted", "{sent}");
     let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
     assert_eq!(deliver["body"], "hello-mesh", "{deliver}");
+    assert_ne!(deliver["from"], "relay", "{deliver}");
+    assert_eq!(deliver["from"], "pi/leaf-session", "{deliver}");
+    assert_eq!(deliver["machine_id"], "leaf", "{deliver}");
     let receipt = leaf_peer.event_stepping(&leaf, "receipt", 5_000);
     assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
     assert!(
@@ -248,16 +251,41 @@ fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
 }
 
 #[test]
+fn mesh_send_reaches_a_native_session() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let native = super::native::ClaudePeer::new(&root);
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    wait_listed(&root, "claude/native-fixture");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "claude/native-fixture");
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "claude/native-fixture",
+        "body": "mesh-native",
+        "from_mode": "prompting"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let user = native.frame_stepping(&root);
+    let content = user["message"]["content"].as_str().unwrap_or("");
+    assert!(
+        content.contains("mesh-native"),
+        "native did not receive mesh body: {user}"
+    );
+}
+
+#[test]
 fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     connect_listed_pair(&mut root, &mut leaf);
     let _root_peer = root.plugin("root-session", "idle");
-    let _leaf_peer = leaf.plugin("leaf-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
     root.let_pass(500);
     leaf.let_pass(500);
     wait_listed(&leaf, "pi/root-session");
-    drop(_leaf_peer);
     root.stop();
     wait_peer_state_for(&leaf, "disconnected", Duration::from_secs(15));
     leaf.let_pass(1_000);
@@ -279,6 +307,15 @@ fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect
     assert!(
         out.contains("unavailable") || out.contains("not connected"),
         "id@label after peer down: {out}"
+    );
+    let closed = leaf_peer.call(json!({
+        "op": "send",
+        "to": "pi/root-session@rooty",
+        "body": "after-close"
+    }));
+    assert_eq!(
+        closed["status"], "unavailable",
+        "closed-link send must be unavailable, not unknown: {closed}"
     );
 }
 

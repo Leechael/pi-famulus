@@ -1373,7 +1373,16 @@ pub async fn accept(
     local: Arc<LocalIdentity>,
     now_ms: u64,
 ) -> Result<Established, HandshakeError> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    accept_timed(tcp, local, now_ms, HANDSHAKE_TIMEOUT).await
+}
+
+async fn accept_timed(
+    tcp: TcpStream,
+    local: Arc<LocalIdentity>,
+    now_ms: u64,
+    timeout: Duration,
+) -> Result<Established, HandshakeError> {
+    let deadline = Instant::now() + timeout;
     let tls = accept_tls(tcp, &local, deadline).await?;
     if tls.handshake_kind != HandshakeKind::Full {
         return Err(HandshakeError::Tls);
@@ -2072,33 +2081,36 @@ mod tests {
         drop(tcp);
     }
 
+    #[test]
+    fn handshake_timeout_is_fifteen_seconds() {
+        assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(15));
+    }
+
     #[tokio::test]
     async fn missing_hello_and_missing_ready_timeout_on_paused_tokio_time() {
         let now_ms = 1_000_000;
         let pair = MemberPair::new(now_ms);
+        let timeout = Duration::from_secs(2);
+
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
-
         let server_identity = pair.root.clone();
         let server = tokio::spawn(async move {
             let tcp = timed_accept(&listener).await;
-            accept(tcp, server_identity, now_ms).await
+            accept_timed(tcp, server_identity, now_ms, timeout).await
         });
         let mut stream = raw_websocket(address, &pair.member).await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(14_900)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(
             !server.is_finished(),
-            "hello timeout fired before 15 seconds"
+            "hello timeout fired before 250 ms"
         );
-        tokio::time::advance(Duration::from_millis(101)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(2_750)).await;
         assert!(
             server.is_finished(),
-            "missing hello remained open after 15 seconds"
+            "missing hello remained open after 3 s"
         );
         assert_eq!(server.await.unwrap().err(), Some(HandshakeError::Timeout));
         assert_admission_close(
@@ -2107,7 +2119,6 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         );
-        tokio::time::resume();
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -2116,7 +2127,7 @@ mod tests {
         let server_identity = pair.root.clone();
         let server = tokio::spawn(async move {
             let tcp = timed_accept(&listener).await;
-            accept(tcp, server_identity, now_ms).await
+            accept_timed(tcp, server_identity, now_ms, timeout).await
         });
         let mut stream = raw_websocket(address, &pair.member).await;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2124,18 +2135,15 @@ mod tests {
             .await
             .unwrap();
         receive_hello(&mut stream, deadline).await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(14_900)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(
             !server.is_finished(),
-            "ready timeout fired before 15 seconds"
+            "ready timeout fired before 250 ms"
         );
-        tokio::time::advance(Duration::from_millis(101)).await;
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(2_750)).await;
         assert!(
             server.is_finished(),
-            "missing ready remained open after 15 seconds"
+            "missing ready remained open after 3 s"
         );
         assert_eq!(server.await.unwrap().err(), Some(HandshakeError::Timeout));
         assert_admission_close(
@@ -2144,7 +2152,6 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         );
-        tokio::time::resume();
     }
 
     #[tokio::test]

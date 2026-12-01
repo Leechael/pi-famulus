@@ -106,6 +106,19 @@ impl MeshLive {
         self.arbitration.contains_key(peer_id)
     }
 
+    #[cfg(test)]
+    pub(in crate::intercom) fn force_up(&mut self, peer_id: [u8; 32], id: LinkId) {
+        self.arbitration.insert(
+            peer_id,
+            Arbitration {
+                generation: 1,
+                direction: Direction::Outbound,
+                started_ms: 0,
+                id,
+            },
+        );
+    }
+
     pub fn report(&self) -> Value {
         json!({
             "state": self.state,
@@ -1196,24 +1209,30 @@ async fn handle_mesh_send(
     if mid.is_empty() || to.is_empty() {
         return error("protocol", "send requires message_id and to");
     }
-    let local = rt.state.lock().unwrap().sessions.contains_key(to);
-    if !local {
-        return error("unknown_session", &format!("unknown session {to}"));
-    }
+    let session_id = match rt.resolve_with_link(to).await {
+        Ok((row, None)) => str_field(&row, "id").to_string(),
+        Ok((_, Some(_))) => {
+            return error("unknown_session", &format!("unknown session {to}"));
+        }
+        Err(message) if message.starts_with("ambiguous") => {
+            return error("ambiguous", &message);
+        }
+        Err(message) => return error("unknown_session", &message),
+    };
     let from = match str_field(v, "from") {
         "" => str_field(v, "reply_to"),
         other => other,
     };
     let deliver = json!({
         "type": "deliver",
-        "session_id": to,
+        "session_id": session_id,
         "from": from,
         "body": v["body"],
         "reply_to": str_field(v, "reply_to"),
         "from_mode": str_field(v, "from_mode"),
         "message_id": mid
     });
-    if deliveries.push(to, deliver).is_err() {
+    if deliveries.push(&session_id, deliver).is_err() {
         return error("unavailable", "delivery queue full");
     }
     json!({
