@@ -23,6 +23,7 @@ pub mod winpath;
 pub mod pager;
 pub mod proto;
 pub mod registry;
+pub mod relay;
 pub mod rpc_child;
 pub mod runner;
 pub mod shellstart;
