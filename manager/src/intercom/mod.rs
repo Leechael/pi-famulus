@@ -607,8 +607,14 @@ impl Runtime {
                 row["name"] = json!(name);
             }
         }
-        rows.sort_by(|a, b| str_field(a, "id").cmp(str_field(b, "id")));
-        rows.dedup_by(|a, b| a["id"] == b["id"]);
+        rows.sort_by(|a, b| {
+            str_field(a, "id")
+                .cmp(str_field(b, "id"))
+                .then_with(|| str_field(a, "machine_id").cmp(str_field(b, "machine_id")))
+        });
+        rows.dedup_by(|a, b| {
+            a["id"] == b["id"] && str_field(a, "machine_id") == str_field(b, "machine_id")
+        });
         let routes = accepted_routes(&rows, &candidate_routes, &self.machine);
         (rows, routes)
     }
@@ -621,23 +627,39 @@ impl Runtime {
             && ["pi", "claude", "codex"].contains(&str_field(row, "harness"))
     }
     async fn resolve_with_link(&self, to: &str) -> Result<(Value, Option<link::LinkId>), String> {
+        if let Some((id, label)) = split_id_label(to) {
+            return self.resolve_id_at_label(id, label).await;
+        }
         let (rows, routes) = self.directory_with_routes().await;
-        let row = if let Some(v) = rows.iter().find(|v| str_field(v, "id") == to) {
-            v.clone()
-        } else {
-            let matches: Vec<_> = rows
-                .into_iter()
-                .filter(|v| {
-                    str_field(v, "name") == to
-                        || str_field(v, "name")
-                            .to_lowercase()
-                            .contains(&to.to_lowercase())
-                })
-                .collect();
-            match matches.len() {
-                1 => matches[0].clone(),
-                0 => return Err(format!("unknown session {to:?}")),
-                _ => return Err(format!("ambiguous session name {to:?}")),
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|v| str_field(v, "id") == to)
+            .cloned()
+            .collect();
+        let row = match matches.len() {
+            1 => matches[0].clone(),
+            n if n > 1 => {
+                let labels: Vec<_> = matches
+                    .iter()
+                    .map(|v| str_field(v, "machine_id").to_string())
+                    .collect();
+                return Err(format!("ambiguous session {to:?}: {labels:?}"));
+            }
+            _ => {
+                let matches: Vec<_> = rows
+                    .into_iter()
+                    .filter(|v| {
+                        str_field(v, "name") == to
+                            || str_field(v, "name")
+                                .to_lowercase()
+                                .contains(&to.to_lowercase())
+                    })
+                    .collect();
+                match matches.len() {
+                    1 => matches[0].clone(),
+                    0 => return Err(format!("unknown session {to:?}")),
+                    _ => return Err(format!("ambiguous session name {to:?}")),
+                }
             }
         };
         let link_id = routes
@@ -647,6 +669,52 @@ impl Runtime {
             ))
             .copied();
         Ok((row, link_id))
+    }
+
+    async fn resolve_id_at_label(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Result<(Value, Option<link::LinkId>), String> {
+        let (rows, routes) = self.directory_with_routes().await;
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|v| str_field(v, "id") == id && str_field(v, "machine_id") == label)
+            .cloned()
+            .collect();
+        if matches.len() > 1 {
+            return Err(format!("ambiguous session {id}@{label}"));
+        }
+        if let Some(row) = matches.into_iter().next() {
+            let link_id = routes
+                .get(&(id.to_string(), label.to_string()))
+                .copied();
+            return Ok((row, link_id));
+        }
+        match self.state.lock().unwrap().links.mesh_for_label(label) {
+            Err(candidates) => Err(format!(
+                "ambiguous machine {label:?}: candidates {candidates:?}"
+            )),
+            Ok(None) => Err(format!("unknown session {id}@{label}")),
+            Ok(Some(link_id)) => {
+                let writer = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .links
+                    .get(link_id)
+                    .connection
+                    .writer
+                    .is_some();
+                if writer {
+                    return Err(format!("unknown session {id}@{label}"));
+                }
+                Ok((
+                    json!({ "id": id, "machine_id": label, "harness": "pi" }),
+                    Some(link_id),
+                ))
+            }
+        }
     }
     pub async fn resolve(&self, to: &str) -> Result<Value, String> {
         self.resolve_with_link(to).await.map(|(row, _)| row)
@@ -1163,6 +1231,14 @@ impl Drop for Forwarding<'_> {
         }
     }
 }
+fn split_id_label(to: &str) -> Option<(&str, &str)> {
+    let (id, label) = to.rsplit_once('@')?;
+    if id.is_empty() || label.is_empty() {
+        return None;
+    }
+    Some((id, label))
+}
+
 fn remote_target(row: &Value, machine: &str) -> bool {
     let owner = str_field(row, "machine_id");
     (!owner.is_empty() && owner != machine)

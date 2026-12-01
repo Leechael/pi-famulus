@@ -3,9 +3,10 @@ use super::handshake::{
 };
 use super::identity::{self, fingerprint, load_mesh, mesh_id, MeshIdentity, MeshStamp, SKEW_MS};
 use crate::intercom::config::MeshPeer;
+use crate::intercom::frame::MAX_FRAME;
 use crate::intercom::link::LinkId;
 use crate::intercom::relay::{self, BACKOFF_MIN};
-use crate::intercom::{Shared, State};
+use crate::intercom::{str_field, Shared, State};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
@@ -35,6 +36,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
+const SNAPSHOT_DEBOUNCE_MS: u64 = 250;
+const SNAPSHOT_REFRESH_MS: u64 = 3_000;
 
 #[derive(Clone, Debug)]
 struct Arbitration {
@@ -733,7 +736,17 @@ async fn admit(
                 .map(|row| row.generation.wrapping_add(1))
                 .unwrap_or(1);
             state.links.insert(id);
-            state.links.get_mut(id).connection.generation = generation;
+            {
+                let link = state.links.get_mut(id);
+                link.connection.generation = generation;
+                link.connection.message_ids = true;
+                link.mesh_raw_name = sanitise_label(&name);
+                link.mesh_fingerprint = fp.clone();
+                if configured_address.is_some() {
+                    link.mesh_configured = true;
+                }
+            }
+            restamp_mesh_labels(&mut state);
             state.mesh.arbitration.insert(
                 peer_id,
                 Arbitration {
@@ -775,11 +788,43 @@ fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
 }
 
 fn settle_superseded(state: &mut State, id: LinkId) {
-    // 4a: unwritten waiters become `unavailable`; possibly-written become `unknown`.
     if state.links.contains(id) {
+        let generation = state.links.get(id).connection.generation;
+        settle_generation(state, id, generation);
         state.links.clear_connection(id);
     }
     state.mesh.wake.notify_waiters();
+}
+
+fn settle_generation(state: &mut State, id: LinkId, generation: u64) {
+    if !state.links.contains(id) {
+        return;
+    }
+    let link = state.links.get_mut(id);
+    let pending = std::mem::take(&mut link.connection.pending);
+    let written = std::mem::take(&mut link.connection.written);
+    let mut keep = std::collections::HashMap::new();
+    for ((gen, pid), tx) in pending {
+        if gen != generation {
+            keep.insert((gen, pid), tx);
+            continue;
+        }
+        let code = if written.contains(&(gen, pid.clone())) {
+            "unknown"
+        } else {
+            "unavailable"
+        };
+        let _ = tx.send(json!({
+            "type": "error",
+            "id": pid,
+            "rpc_reply": true,
+            "code": code,
+            "message": "link closed"
+        }));
+    }
+    let link = state.links.get_mut(id);
+    link.connection.pending = keep;
+    link.connection.written.extend(written.into_iter().filter(|(gen, _)| *gen != generation));
 }
 
 fn attach_status(
@@ -868,10 +913,30 @@ async fn session(
     not_after: u64,
     generation: u64,
 ) {
+    let (tx, mut rx) = mpsc::channel::<crate::intercom::Push>(128);
+    {
+        let mut state = rt.state.lock().unwrap();
+        if !state.links.contains(id) {
+            return;
+        }
+        let connection = &mut state.links.get_mut(id).connection;
+        if connection.generation != generation {
+            return;
+        }
+        connection.writer = Some(tx.clone());
+        connection.message_ids = true;
+        state.mesh.mesh_links = state.links.mesh_count();
+    }
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     if *stop.borrow() {
         close_replaced(&mut stream).await;
+        teardown(&rt, id, peer_id, &fp, generation);
+        return;
+    }
+    let mut last_snapshot = String::new();
+    let mut last_publish_ms = 0;
+    if !publish_snapshot(&rt, &mut stream, &mut last_snapshot, &mut last_publish_ms).await {
         teardown(&rt, id, peer_id, &fp, generation);
         return;
     }
@@ -897,6 +962,7 @@ async fn session(
         let until_expiry = Duration::from_millis(expiry.saturating_sub(now).max(1));
         let until_pong =
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
+        let until_snap = Duration::from_millis(SNAPSHOT_DEBOUNCE_MS);
         tokio::select! {
             _ = wake.notified() => continue,
             _ = stop.changed() => {
@@ -909,6 +975,15 @@ async fn session(
                 teardown(&rt, id, peer_id, &fp, generation);
                 return;
             }
+            _ = rt.clock.sleep("intercom-mesh-snapshot", until_snap) => {
+                let due = rt.clock.now_ms().saturating_sub(last_publish_ms);
+                if due >= SNAPSHOT_REFRESH_MS || due >= SNAPSHOT_DEBOUNCE_MS {
+                    if !publish_snapshot(&rt, &mut stream, &mut last_snapshot, &mut last_publish_ms).await {
+                        teardown(&rt, id, peer_id, &fp, generation);
+                        return;
+                    }
+                }
+            }
             _ = rt.clock.sleep("intercom-mesh-pong", until_pong.unwrap_or(Duration::from_secs(365 * 86400))), if pong_deadline.is_some() => {
                 teardown(&rt, id, peer_id, &fp, generation);
                 return;
@@ -919,6 +994,26 @@ async fn session(
                     return;
                 }
                 pong_deadline = Some(rt.clock.now_ms().saturating_add(PONG_WAIT.as_millis() as u64));
+            }
+            packet = rx.recv() => {
+                let Some(packet) = packet else {
+                    teardown(&rt, id, peer_id, &fp, generation);
+                    return;
+                };
+                let rpc_id = str_field(&packet.value, "id").to_string();
+                if !rpc_id.is_empty() {
+                    let mut state = rt.state.lock().unwrap();
+                    if state.links.contains(id) {
+                        state.links.get_mut(id).connection.written.insert((generation, rpc_id));
+                    }
+                }
+                let text = packet.value.to_string();
+                let sent = timed_send(&rt, &mut stream, Message::Text(text.into())).await;
+                drop(packet.fence);
+                if sent.is_err() {
+                    teardown(&rt, id, peer_id, &fp, generation);
+                    return;
+                }
             }
             incoming = stream.next() => {
                 match incoming {
@@ -932,7 +1027,19 @@ async fn session(
                         pong_deadline = None;
                         ping_deadline = rt.clock.now_ms().saturating_add(PING_INTERVAL.as_millis() as u64);
                     }
-                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                            close_protocol(&mut stream).await;
+                            teardown(&rt, id, peer_id, &fp, generation);
+                            return;
+                        };
+                        if !dispatch_frame(&rt, &mut stream, id, generation, v).await {
+                            close_protocol(&mut stream).await;
+                            teardown(&rt, id, peer_id, &fp, generation);
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => {
                         close_protocol(&mut stream).await;
                         teardown(&rt, id, peer_id, &fp, generation);
                         return;
@@ -946,6 +1053,232 @@ async fn session(
             }
         }
     }
+}
+
+async fn publish_snapshot(
+    rt: &Shared,
+    stream: &mut MeshStream,
+    last: &mut String,
+    last_ms: &mut u64,
+) -> bool {
+    let rows = {
+        let sessions = rt
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .map(|session| session.value.clone())
+            .collect();
+        relay::snapshot_rows(sessions)
+    };
+    let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
+    let encoded = frame.to_string();
+    if encoded.len() > MAX_FRAME {
+        mesh_log("snapshot exceeds 1 MiB; keeping previous");
+        return true;
+    }
+    let now = rt.clock.now_ms();
+    if encoded == *last && now.saturating_sub(*last_ms) < SNAPSHOT_REFRESH_MS {
+        return true;
+    }
+    if timed_send(rt, stream, Message::Text(encoded.clone().into()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    *last = encoded;
+    *last_ms = now;
+    true
+}
+
+async fn dispatch_frame(
+    rt: &Shared,
+    stream: &mut MeshStream,
+    id: LinkId,
+    generation: u64,
+    v: Value,
+) -> bool {
+    let rpc_id = str_field(&v, "id").to_string();
+    if !rpc_id.is_empty() {
+        let pending = {
+            let mut state = rt.state.lock().unwrap();
+            state
+                .links
+                .contains(id)
+                .then(|| {
+                    state
+                        .links
+                        .get_mut(id)
+                        .connection
+                        .take_pending(generation, &rpc_id)
+                })
+                .flatten()
+        };
+        if let Some(tx) = pending {
+            let _ = tx.send(v);
+            return true;
+        }
+    }
+    if v["rpc_reply"] == true {
+        return true;
+    }
+    match str_field(&v, "type") {
+        "snapshot" => {
+            apply_snapshot(rt, id, v);
+            true
+        }
+        "send" => {
+            let ack = handle_mesh_send(rt, id, &v).await;
+            timed_send(rt, stream, Message::Text(ack.to_string().into()))
+                .await
+                .is_ok()
+        }
+        "receipt" => {
+            handle_mesh_receipt(rt, id, &v).await;
+            true
+        }
+        "error" => true,
+        _ => false,
+    }
+}
+
+fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
+    let mut state = rt.state.lock().unwrap();
+    if !state.links.contains(id) {
+        return;
+    }
+    let label = state.links.get(id).mesh_label.clone();
+    let local = state.sessions.keys().cloned().collect::<Vec<_>>();
+    let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
+    let filtered: Vec<Value> = sessions
+        .into_iter()
+        .filter_map(|mut row| {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|key, _| !key.starts_with('_') && key != "pid");
+            }
+            let sid = str_field(&row, "id");
+            if sid.is_empty() || local.iter().any(|id| id == sid) {
+                return None;
+            }
+            if sid.starts_with("webhook/") {
+                return None;
+            }
+            row["machine_id"] = json!(label.clone());
+            Some(row)
+        })
+        .collect();
+    state.links.get_mut(id).connection.directory = filtered;
+    restamp_mesh_labels(&mut state);
+}
+
+fn restamp_mesh_labels(state: &mut State) {
+    let peers = state.links.mesh_identity_rows();
+    for (id, raw, fp) in &peers {
+        let same = peers.iter().filter(|(_, name, _)| name == raw).count();
+        let label = if same > 1 && fp.len() >= 8 {
+            format!("{raw}#{}", &fp[..8])
+        } else {
+            raw.clone()
+        };
+        let link = state.links.get_mut(*id);
+        link.mesh_label = label.clone();
+        for row in &mut link.connection.directory {
+            row["machine_id"] = json!(label.clone());
+        }
+    }
+}
+
+async fn handle_mesh_send(rt: &Shared, id: LinkId, v: &Value) -> Value {
+    let req_id = v["id"].clone();
+    let mid = str_field(v, "message_id");
+    let to = str_field(v, "to");
+    let error = |code: &str, message: &str| {
+        json!({
+            "type": "error",
+            "id": req_id,
+            "rpc_reply": true,
+            "code": code,
+            "message": message
+        })
+    };
+    if rt.cfg.remote_messages == "refuse" {
+        return error("refused", "cross-machine operation refused: remote_messages=refuse");
+    }
+    if mid.is_empty() || to.is_empty() {
+        return error("protocol", "send requires message_id and to");
+    }
+    let local = rt.state.lock().unwrap().sessions.contains_key(to);
+    if !local {
+        return error("unknown_session", &format!("unknown session {to}"));
+    }
+    let from = match str_field(v, "from") {
+        "" => str_field(v, "reply_to"),
+        other => other,
+    };
+    let deliver = json!({
+        "type": "deliver",
+        "session_id": to,
+        "from": from,
+        "body": v["body"],
+        "reply_to": str_field(v, "reply_to"),
+        "from_mode": str_field(v, "from_mode"),
+        "message_id": mid
+    });
+    let rt = rt.clone();
+    let to = to.to_string();
+    tokio::spawn(async move {
+        relay::deliver(rt, id, deliver).await;
+        let _ = to;
+    });
+    json!({
+        "type": "send",
+        "id": req_id,
+        "rpc_reply": true,
+        "message_id": mid,
+        "status": "accepted"
+    })
+}
+
+async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
+    let mid = str_field(v, "message_id");
+    let reporter = str_field(v, "from");
+    let status = str_field(v, "status");
+    let origin = {
+        let state = rt.state.lock().unwrap();
+        state.messages.get(mid).and_then(|delivery| {
+            (delivery.outbound_link == Some(id) && delivery.target == reporter)
+                .then(|| delivery.origin.clone())
+        })
+    };
+    let Some(origin) = origin else {
+        return;
+    };
+    if origin.starts_with("claude/") {
+        rt.receipt_with_reason(mid, reporter, status, str_field(v, "drop_reason"))
+            .await;
+    } else {
+        rt.record_status(mid, status, true);
+        let _ = rt
+            .push(
+                &origin,
+                json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
+            )
+            .await;
+    }
+}
+
+fn sanitise_label(name: &str) -> String {
+    sanitise_peer_name(name)
+        .chars()
+        .map(|ch| match ch {
+            '@' | '#' => '-',
+            c if c.is_whitespace() => '-',
+            c => c,
+        })
+        .take(64)
+        .collect()
 }
 
 async fn timed_send(rt: &Shared, stream: &mut MeshStream, message: Message) -> Result<(), ()> {
@@ -972,6 +1305,7 @@ fn teardown(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u6
 fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
     let mut state = rt.state.lock().unwrap();
     state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
+    settle_generation(&mut state, id, generation);
     let current = state
         .mesh
         .arbitration
@@ -982,10 +1316,14 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
         return;
     }
     state.mesh.arbitration.remove(&peer_id);
+    let keep = state.links.contains(id) && state.links.get(id).mesh_configured;
     if state.links.contains(id) {
         state.links.clear_connection(id);
-        state.links.remove(id);
+        if !keep {
+            state.links.remove(id);
+        }
     }
+    restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
     if let Some(peer) = state
         .mesh
@@ -1064,11 +1402,18 @@ fn mesh_log(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitise_peer_name;
+    use super::{sanitise_label, sanitise_peer_name};
 
     #[test]
     fn sanitise_strips_bidi_and_zero_width() {
         assert_eq!(sanitise_peer_name("ok\u{202E}bad\u{200B}"), "okbad");
         assert_eq!(sanitise_peer_name("plain"), "plain");
+    }
+
+    #[test]
+    fn sanitise_label_replaces_at_hash_and_space() {
+        assert_eq!(sanitise_label("castle#a1b2c3d4"), "castle-a1b2c3d4");
+        assert_eq!(sanitise_label("x@y"), "x-y");
+        assert_eq!(sanitise_label("a b"), "a-b");
     }
 }

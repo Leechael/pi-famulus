@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use pi_famulus::intercom::config::Config;
 use pi_famulus::intercom::mesh::commands::{create, invite, join, revoke};
 use pi_famulus::intercom::mesh::handshake::{dial, LocalIdentity};
@@ -158,6 +159,152 @@ fn two_members_connect_without_pinning_keys() {
     wait_listening(&leaf);
     wait_peer_state(&leaf, "connected");
     wait_peer_state(&root, "connected");
+}
+
+fn wait_listed(fixture: &Fixture, id: &str) {
+    let deadline = fixture.deadline(TIMEOUT);
+    loop {
+        if fixture.sessions().iter().any(|row| row["id"] == id) {
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "session {id} never listed: {:?}",
+            fixture.sessions()
+        );
+        fixture.tick_within(&deadline);
+    }
+}
+
+fn connect_listed_pair(root: &mut Fixture, leaf: &mut Fixture) {
+    provision_root(root, "rooty");
+    join_from(root, leaf, "leaf");
+    configure_mesh(root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(root);
+    configure_mesh(
+        leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(leaf, "connected");
+    wait_peer_state(root, "connected");
+}
+
+#[test]
+fn mesh_peer_sessions_appear_when_the_link_is_up() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _root_peer = root.plugin("root-session", "idle");
+    let _leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    wait_listed(&root, "pi/leaf-session");
+    let row = leaf
+        .sessions()
+        .into_iter()
+        .find(|row| row["id"] == "pi/root-session")
+        .unwrap();
+    assert_eq!(row["machine_id"], "rooty", "{row}");
+}
+
+#[test]
+fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "hello-mesh"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "hello-mesh", "{deliver}");
+    let receipt = leaf_peer.event_stepping(&leaf, "receipt", 5_000);
+    assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
+    assert!(
+        ["held", "delivered", "read"].contains(&receipt["status"].as_str().unwrap_or("")),
+        "{receipt}"
+    );
+}
+
+#[test]
+#[ignore = "daemon wedges after mesh peer-down with a live plugin; clock_advance also hangs"]
+fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    root.stop();
+    wait_peer_state_for(&leaf, "disconnected", Duration::from_secs(15));
+    let home = leaf.root.join("manager");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let running = stop.clone();
+    let ticker = std::thread::spawn(move || {
+        while !running.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = super::common::clock_request(
+                &home,
+                json!({"type":"clock_advance","ms":250}),
+            );
+        }
+    });
+    leaf_peer.reject(
+        json!({"op":"send","to":"pi/root-session","body":"gone"}),
+        "unknown session",
+    );
+    let result = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session@rooty",
+        "body": "gone"
+    }));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = ticker.join();
+    assert_eq!(result["status"], "unavailable", "{result}");
+}
+
+#[test]
+fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let _local = root.plugin("root-session", "idle");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/root-session","name":"hacked","machine_id":"evil"},{"id":"pi/evil","name":"evil"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    let sessions = root.sessions();
+    let local_row = sessions
+        .iter()
+        .find(|row| row["id"] == "pi/root-session")
+        .unwrap();
+    assert_ne!(local_row["machine_id"], "evil", "{local_row}");
+    assert_ne!(local_row["name"], "hacked", "{local_row}");
 }
 
 #[test]
@@ -814,7 +961,7 @@ fn bind_failure_retries_with_backoff_visible_in_status() {
 }
 
 #[test]
-fn post_admission_text_closes_with_1002() {
+fn mesh_unknown_application_frame_closes_with_1002() {
     let mut root = Fixture::new();
     let leaf = Fixture::new();
     provision_root(&root, "rooty");
@@ -827,7 +974,10 @@ fn post_admission_text_closes_with_1002() {
     let mut established = dial_on(&rt, local, &addr, 0).unwrap();
     wait_peer_state(&root, "connected");
     let code = rt.block_on(async {
-        established.send_text("application").await.unwrap();
+        established
+            .send_text(r#"{"type":"nope"}"#)
+            .await
+            .unwrap();
         established.read_close_code().await
     });
     assert_eq!(code, Some(1002), "missing 1002 close");

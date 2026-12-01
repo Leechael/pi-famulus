@@ -261,10 +261,14 @@ impl Established {
 
     pub async fn read_close_code(&mut self) -> Option<u16> {
         use futures_util::StreamExt;
-        match self.stream.next().await {
-            Some(Ok(Message::Close(Some(frame)))) => Some(u16::from(frame.code)),
-            Some(Ok(Message::Close(None))) => Some(1005),
-            _ => None,
+        loop {
+            match self.stream.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => return Some(u16::from(frame.code)),
+                Some(Ok(Message::Close(None))) => return Some(1005),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Text(_) | Message::Binary(_))) => {}
+                Some(Err(_)) | None => return None,
+            }
         }
     }
 }

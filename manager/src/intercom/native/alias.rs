@@ -651,23 +651,46 @@ fn registry_status(status: &str, pane: &str) -> Option<&'static str> {
 }
 
 #[cfg(unix)]
-fn link_marker(link_id: super::super::link::LinkId) -> &'static str {
+fn link_marker(link_id: super::super::link::LinkId) -> String {
     match link_id {
-        super::super::link::LinkId::LegacyRelay => "legacy-relay",
-        super::super::link::LinkId::Mesh(_) => "mesh",
+        super::super::link::LinkId::LegacyRelay => "legacy-relay".into(),
+        super::super::link::LinkId::Mesh(id) => {
+            format!(
+                "mesh:{}",
+                id.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            )
+        }
         #[cfg(test)]
-        super::super::link::LinkId::Synthetic => "synthetic",
+        super::super::link::LinkId::Synthetic => "synthetic".into(),
     }
 }
 
 #[cfg(unix)]
 pub(super) fn target_link(target: &Value) -> Option<super::super::link::LinkId> {
-    match str_field(target, "_alias_link") {
-        "legacy-relay" => Some(super::super::link::LinkId::LegacyRelay),
-        #[cfg(test)]
-        "synthetic" => Some(super::super::link::LinkId::Synthetic),
-        _ => None,
+    let marker = str_field(target, "_alias_link");
+    if marker == "legacy-relay" {
+        return Some(super::super::link::LinkId::LegacyRelay);
     }
+    #[cfg(test)]
+    if marker == "synthetic" {
+        return Some(super::super::link::LinkId::Synthetic);
+    }
+    if let Some(hex) = marker.strip_prefix("mesh:") {
+        if hex.len() == 64 {
+            let mut id = [0u8; 32];
+            let mut ok = true;
+            for i in 0..32 {
+                match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                    Ok(byte) => id[i] = byte,
+                    Err(_) => ok = false,
+                }
+            }
+            if ok {
+                return Some(super::super::link::LinkId::Mesh(id));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(unix)]

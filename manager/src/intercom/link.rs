@@ -1,6 +1,6 @@
 use super::Push;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 
@@ -48,9 +48,37 @@ impl Links {
 
     pub(super) fn mesh_count(&self) -> usize {
         self.0
-            .keys()
-            .filter(|id| matches!(id, LinkId::Mesh(_)))
+            .iter()
+            .filter(|(id, link)| {
+                matches!(id, LinkId::Mesh(_)) && link.connection.writer.is_some()
+            })
             .count()
+    }
+
+    pub(super) fn mesh_identity_rows(&self) -> Vec<(LinkId, String, String)> {
+        self.0
+            .iter()
+            .filter(|(id, link)| matches!(id, LinkId::Mesh(_)) && !link.mesh_raw_name.is_empty())
+            .map(|(id, link)| (*id, link.mesh_raw_name.clone(), link.mesh_fingerprint.clone()))
+            .collect()
+    }
+
+    pub(super) fn mesh_for_label(&self, label: &str) -> Result<Option<LinkId>, Vec<String>> {
+        let hits: Vec<(LinkId, String)> = self
+            .0
+            .iter()
+            .filter(|(id, link)| {
+                matches!(id, LinkId::Mesh(_))
+                    && !link.mesh_label.is_empty()
+                    && (link.mesh_label == label
+                        || (!label.contains('#') && link.mesh_raw_name == label))
+            })
+            .map(|(id, link)| (*id, link.mesh_label.clone()))
+            .collect();
+        if hits.len() > 1 {
+            return Err(hits.into_iter().map(|(_, label)| label).collect());
+        }
+        Ok(hits.into_iter().next().map(|(id, _)| id))
     }
 
     pub(super) fn legacy(&self) -> &LinkState {
@@ -122,6 +150,10 @@ pub(super) struct LinkState {
     pub(super) legacy_gate: Arc<Mutex<()>>,
     pub(super) legacy_active: Option<LegacyActive>,
     pub(super) connection: ConnectionState,
+    pub(super) mesh_label: String,
+    pub(super) mesh_raw_name: String,
+    pub(super) mesh_fingerprint: String,
+    pub(super) mesh_configured: bool,
 }
 
 pub(super) struct LegacyActive {
@@ -137,6 +169,7 @@ pub(super) struct ConnectionState {
     pub(super) generation: u64,
     pub(super) message_ids: bool,
     pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
+    pub(super) written: HashSet<(u64, String)>,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
@@ -149,6 +182,7 @@ impl ConnectionState {
         self.writer = None;
         self.message_ids = false;
         self.pending.clear();
+        self.written.clear();
         self.directory.clear();
         self.sent.clear();
         self.conflicts.clear();
