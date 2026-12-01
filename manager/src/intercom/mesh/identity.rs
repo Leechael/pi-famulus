@@ -1243,6 +1243,39 @@ pub fn verify(
     }
 }
 
+/// Member presentation with signature, mesh, and TLS binding checked, times not.
+/// First bundles and other kinds are [`VerifyError::Expired`] so the caller can refuse them.
+pub fn verify_member_ignore_expiry(
+    trusted_root_spki: &[u8],
+    presented: &[u8],
+    tls_spki: &[u8],
+) -> Result<VerifiedMember, VerifyError> {
+    if presented.first().copied() != Some(MEMBER_BUNDLE_KIND) {
+        return Err(VerifyError::Expired);
+    }
+    let (claimed_mesh, statement) = parse_member_bundle(presented)?;
+    let trusted_mesh = mesh_id(trusted_root_spki);
+    if claimed_mesh != trusted_mesh {
+        return Err(VerifyError::WrongMesh);
+    }
+    verify_statement(trusted_root_spki, MEMBER_DOMAIN, &statement)?;
+    let payload = parse_member(&statement.payload)?;
+    if payload.mesh_id != trusted_mesh {
+        return Err(VerifyError::WrongMesh);
+    }
+    if payload.device_spki != tls_spki {
+        return Err(VerifyError::KeyMismatch);
+    }
+    Ok(VerifiedMember {
+        spki: payload.device_spki,
+        name: payload.device_name,
+        not_after: payload.not_after,
+        kind: CredentialKind::Member,
+        invite_id: None,
+        invite_not_after: None,
+    })
+}
+
 pub fn renewal_due(presented: &[u8], now_ms: u64) -> Result<bool, VerifyError> {
     let (not_before, not_after) = match presented.first().copied() {
         Some(MEMBER_BUNDLE_KIND) => {

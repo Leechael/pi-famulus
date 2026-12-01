@@ -666,34 +666,36 @@ fn mesh_invalid_ack_is_protocol_error_not_unavailable_and_never_resends() {
     });
     root.let_pass(500);
     wait_listed(&root, "pi/dest");
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let reader = std::thread::spawn(move || {
-        let _ = go_rx.recv();
-        rt.block_on(async {
-            loop {
-                let text = established.read_text().await.unwrap();
-                let value: Value = serde_json::from_str(&text).unwrap();
-                if value["type"] == "send" {
-                    let id = value["id"].clone();
-                    established
-                        .send_text(&format!(
-                            r#"{{"type":"send","id":{},"rpc_reply":true,"message_id":"00000000-0000-0000-0000-000000000001","status":"accepted"}}"#,
-                            id
-                        ))
-                        .await
-                        .unwrap();
-                    break;
-                }
-            }
-        });
-    });
     let mut sender = root.plugin("root-session", "idle");
-    go_tx.send(()).unwrap();
-    sender.reject(
-        json!({"op":"send","to":"pi/dest","body":"once"}),
-        "protocol",
-    );
-    let _ = reader.join();
+    let send_thread = std::thread::spawn(move || {
+        sender.reject(
+            json!({"op":"send","to":"pi/dest","body":"once"}),
+            "protocol",
+        );
+    });
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("raw peer never saw a send")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "send" {
+                let id = value["id"].clone();
+                established
+                    .send_text(&format!(
+                        r#"{{"type":"send","id":{},"rpc_reply":true,"message_id":"00000000-0000-0000-0000-000000000001","status":"accepted"}}"#,
+                        id
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+    send_thread.join().expect("send RPC thread");
 }
 
 #[test]
