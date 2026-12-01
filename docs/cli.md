@@ -153,9 +153,9 @@ The live status becomes `active`; `connected_peers` becomes at least `1` after t
 
 Messaging is disabled by default. Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
 
-`pi-famulus status --json` exposes `messaging.state` and `messaging.connected_peers`. When leftover hosted keys were set, the top-level `legacyRelayIgnored` array lists their names. `/famulus` shows connection failures; disabled messaging is not reported as a connection failure.
+`pi-famulus status --json` exposes `messaging.state`, `messaging.connected_peers`, and `messaging.error` when the bridge or mesh fails to start or bind. `/famulus` shows those failures; disabled messaging is not an error. If leftover hosted keys are set, `pi-famulus intercom status --json` lists the ignored key names in its top-level `legacyRelayIgnored` array.
 
-`pi-famulus intercom send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. `webhook/<name>` rows remain receive-only targets for configured webhook endpoints.
+`pi-famulus intercom send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link.
 
 ## Quick reference
 
@@ -298,7 +298,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 - Session rows lead with the working-directory name. Session-owned monitors hang directly under the session (the synthetic `main` bucket is omitted in Active); subagent work shows `Session → Run → Agent → Task`. Live branches expand to the running leaf.
 - Other views: `2` agents leaderboard, `3` flat task table, `4` merged events.
 - Work-kind slot and CPU pressure stay in the header and, in Active scope, count only running work.
-- The header shows mesh messaging state, connected-peer count, and device name: `active`, `local-only`, or `inactive`. Deliberately disabled messaging shows `msg off`; a bridge startup failure shows `msg unavailable`. `/famulus` and `status --json` include the failure reason.
+- The header shows mesh messaging state, connected-peer count, and device name: `active`, `local-only`, or `inactive`. Deliberately disabled messaging shows `msg inactive`; a bridge startup failure shows `msg unavailable`. Check `/famulus` or `pi-famulus status --json` for the reason for a bridge or mesh failure.
 - Monitors show their stored `description`, or a short guess from the command (incident folder, ssh host and what it tails). Subagent rows show token I/O on the node and in the TOK I/O column.
 
 **Keys and mouse.** `?` lists every key by screen.

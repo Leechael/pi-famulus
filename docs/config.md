@@ -85,7 +85,7 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 |---|---|---|
 | `enabled` | `false` | Opt in to the plugin messaging features and daemon bridge. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus status --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
+| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus intercom status --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
@@ -96,8 +96,8 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 | `eventLogSize` | `4096` | Maximum retained bridge event-log entries. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
 | `mesh` | omitted | Optional mesh. Absent or no local identity: mesh is off and no extra port is bound. Reload is a daemon restart, same as other messaging keys. Identity files are under `stateDir/mesh/`. |
-| `mesh.listen` | `""` | `host:port` to accept mesh connections. Empty means dial only. |
-| `mesh.peers` | `[]` | `{ "address": "host:port", "key": "<fingerprint or SPKI hex>" }`. Duplicate addresses are refused. A missing `key` is unpinned (the dialer reveals its presentation to whoever answers). |
+| `mesh.listen` | `""` | `host:port` to accept mesh connections. Use brackets around IPv6 addresses, e.g. `[::1]:7443`. Empty means dial only. |
+| `mesh.peers` | `[]` | `{ "address": "host:port", "key": "<fingerprint or SPKI hex>" }`. Duplicate addresses and port `0` are refused. A missing `key` is unpinned (the dialer reveals its presentation to whoever answers). |
 
 Each webhook endpoint has:
 
