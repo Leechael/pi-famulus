@@ -382,9 +382,21 @@ impl Runtime {
     }
     /// Skip the current reconnect backoff: the relay supervisor attempts at
     /// once (restarting the relay task first if it died).
+    pub fn mesh_is_inactive(&self) -> bool {
+        self.state.lock().unwrap().mesh.state == "inactive"
+    }
+
     pub fn relay_reconnect_now(&self) {
-        let wake = self.state.lock().unwrap().links.legacy().wake.clone();
-        wake.notify_one();
+        let (legacy, mesh) = {
+            let mut state = self.state.lock().unwrap();
+            state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
+            (
+                state.links.legacy().wake.clone(),
+                state.mesh.wake.clone(),
+            )
+        };
+        legacy.notify_one();
+        mesh.notify_waiters();
     }
     /// Local sessions the connected relay assigns to another device.
     pub fn relay_conflicts(&self) -> Vec<Value> {

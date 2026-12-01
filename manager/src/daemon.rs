@@ -3856,9 +3856,15 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
     match runtime {
         Some(rt) if rt.cfg.local_only => Err(ProtoError::new(
             E_INTERCOM_DISABLED,
-            "messaging is local-only; there is no relay to reconnect",
+            "messaging is local-only; there is no mesh to reconnect",
         )),
         Some(rt) => {
+            if rt.mesh_is_inactive() {
+                return Err(ProtoError::new(
+                    E_INTERCOM_DISABLED,
+                    "mesh is inactive; there is nothing to reconnect",
+                ));
+            }
             rt.relay_reconnect_now();
             Ok(UnitOk {})
         }

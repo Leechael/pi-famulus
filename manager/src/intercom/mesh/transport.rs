@@ -64,7 +64,8 @@ pub(in crate::intercom) struct MeshLive {
     last_refusal: HashMap<String, u64>,
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
-    wake: Arc<Notify>,
+    pub(in crate::intercom) wake: Arc<Notify>,
+    pub(in crate::intercom) reconnect_epoch: u64,
     pub local_not_after: Option<u64>,
     pub local_kind: Option<String>,
     pub renewal_due_at: Option<u64>,
@@ -90,6 +91,7 @@ impl Default for MeshLive {
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
             wake: Arc::new(Notify::new()),
+            reconnect_epoch: 0,
             local_not_after: None,
             local_kind: None,
             renewal_due_at: None,
@@ -840,6 +842,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer) {
                 return;
             }
             DialOutcome::Failed(reason) => {
+                mesh_log(&format!("{}: {reason}", peer.address));
                 let (wait, next) = relay::next_backoff(delay);
                 let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
                 set_peer(&rt, &peer.address, |row| {
@@ -848,8 +851,19 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer) {
                     row.retry_at_ms = Some(retry_at);
                 });
                 delay = next;
+                let (wake, epoch) = {
+                    let state = rt.state.lock().unwrap();
+                    (state.mesh.wake.clone(), state.mesh.reconnect_epoch)
+                };
+                if rt.state.lock().unwrap().mesh.reconnect_epoch != epoch {
+                    delay = BACKOFF_MIN;
+                    continue;
+                }
                 tokio::select! {
                     _ = stop.changed() => return,
+                    _ = wake.notified() => {
+                        delay = BACKOFF_MIN;
+                    }
                     _ = rt.clock.sleep("intercom-mesh-dial", wait) => {}
                 }
             }
@@ -876,9 +890,10 @@ async fn wait_before_redial(
     }
     let wait = delay.max(BACKOFF_MIN);
     let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
-    // Keep the configured row's backoff visible after a short-lived link.
+    let wake = rt.state.lock().unwrap().mesh.wake.clone();
     tokio::select! {
         _ = stop.changed() => {},
+        _ = wake.notified() => {},
         _ = rt.clock.sleep("intercom-mesh-dial", wait) => {}
     }
     let _ = retry_at;
@@ -2354,10 +2369,12 @@ fn teardown(
     }
     let writer = {
         let mut state = rt.state.lock().unwrap();
-        let Some(link) = state.links.try_get_mut(id) else {
+        if !state.links.contains(id) {
+            drop(state);
             end_session(rt, id, peer_id, fp, generation);
             return;
-        };
+        }
+        let link = state.links.get_mut(id);
         if link.connection.generation == generation {
             link.connection.writer = None;
             relay::park_controls(link, unsent);
@@ -2480,7 +2497,12 @@ fn mesh_log(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitise_label, sanitise_peer_name};
+    use super::{sanitise_label, sanitise_peer_name, teardown, Shared};
+    use crate::intercom::config::{Config, Identity};
+    use crate::intercom::link::LinkId;
+    use crate::intercom::{Runtime, State};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn sanitise_strips_bidi_and_zero_width() {
@@ -2493,5 +2515,67 @@ mod tests {
         assert_eq!(sanitise_label("castle#a1b2c3d4"), "castle-a1b2c3d4");
         assert_eq!(sanitise_label("x@y"), "x-y");
         assert_eq!(sanitise_label("a b"), "a-b");
+    }
+
+    fn runtime() -> Shared {
+        use std::collections::{HashMap, HashSet, VecDeque};
+        Arc::new(Runtime {
+            cfg: Config::default(),
+            clock: crate::clock::Clock::default(),
+            identity: Identity {
+                device_id: uuid::Uuid::new_v4().to_string(),
+                ..Identity::default()
+            },
+            machine: "deadlock-fixture".into(),
+            stop: tokio::sync::watch::channel(false).0,
+            closing: tokio::sync::watch::channel(false).0,
+            rpc_tasks: Mutex::new(Vec::new()),
+            native: crate::intercom::native::Native::new(),
+            tool_status: tokio::sync::OnceCell::new(),
+            mcp_url: Mutex::new(String::new()),
+            state: Mutex::new(State {
+                sessions: HashMap::new(),
+                unpublished: HashMap::new(),
+                exited: HashSet::new(),
+                messages: HashMap::new(),
+                history: HashSet::new(),
+                pending_local: HashSet::new(),
+                pending_remote: HashSet::new(),
+                relay_workspaces: HashSet::new(),
+                created: Vec::new(),
+                supervised: false,
+                incoming: Default::default(),
+                subscriptions: HashMap::new(),
+                idle_stable: HashMap::new(),
+                next_epoch: 0,
+                next_conn: 0,
+                events: VecDeque::new(),
+                seq: 0,
+                links: Default::default(),
+                port_conns: HashSet::new(),
+                aliases: HashMap::new(),
+                mcp_status: String::new(),
+                native_status: String::new(),
+                mesh: Default::default(),
+            }),
+        })
+    }
+
+    #[test]
+    fn teardown_after_link_removed_does_not_deadlock() {
+        let rt = runtime();
+        let id = LinkId::Mesh([0x11; 32]);
+        let peer_id = [0x11; 32];
+        rt.state.lock().unwrap().links.insert(id);
+        rt.state.lock().unwrap().links.remove(id);
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            teardown(&rt, id, peer_id, "deadlock-fp", 1, &mut rx);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("teardown deadlocked after the link was already removed");
     }
 }
