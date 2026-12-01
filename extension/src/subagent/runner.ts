@@ -552,7 +552,14 @@ class InProcessChildHandle implements DisposableChildHandle {
     });
     const pendingAbort = this.abortPromise;
     this.abortPromise = null;
-    void this.startResumedTurn(gen, message, pendingAbort);
+    void this.startResumedTurn(gen, message, pendingAbort).catch((err) => {
+      this.settle(gen, {
+        status: "failed",
+        text: this.partialText(),
+        error: errorMessage(err),
+        durationMs: this.now() - this.runStartedAt,
+      });
+    });
   }
 
   /**

@@ -39,18 +39,32 @@ interface HostedFakeState {
   connectGate: Promise<void> | null;
   /** What list() returns. */
   tasks: Array<Record<string, unknown>>;
+  /** When set, list() rejects. */
+  listError: Error | null;
   /** When false, tools degrade to the local bash fallback. */
   available: boolean;
   /** hostedLookup answers keyed by session/child id. */
   lookups: Map<string, Record<string, unknown>>;
+  /** When set, shutdownSession() rejects. */
+  shutdownError: Error | null;
 }
 
 const KEY = Symbol.for("pi-famulus.test.hosted-fakes");
 
 export function hostedFakeState(): HostedFakeState {
   const scope = globalThis as typeof globalThis & { [KEY]?: HostedFakeState };
-  scope[KEY] ??= { instances: [], connectGate: null, tasks: [], available: true, lookups: new Map() };
+  scope[KEY] ??= {
+    instances: [],
+    connectGate: null,
+    tasks: [],
+    listError: null,
+    available: true,
+    lookups: new Map(),
+    shutdownError: null,
+  };
   scope[KEY].lookups ??= new Map();
+  scope[KEY].listError ??= null;
+  scope[KEY].shutdownError ??= null;
   return scope[KEY];
 }
 
@@ -59,8 +73,10 @@ export function resetHostedFakes(): void {
   state.instances.length = 0;
   state.connectGate = null;
   state.tasks = [];
+  state.listError = null;
   state.available = true;
   state.lookups.clear();
+  state.shutdownError = null;
 }
 
 export class FakeHostedManager {
@@ -152,6 +168,8 @@ export class FakeHostedManager {
   }
 
   async list(): Promise<Array<Record<string, unknown>>> {
+    const error = hostedFakeState().listError;
+    if (error) throw error;
     return hostedFakeState().tasks;
   }
 
@@ -181,6 +199,8 @@ export class FakeHostedManager {
 
   async shutdownSession(): Promise<unknown[]> {
     this.shutdownCalls++;
+    const error = hostedFakeState().shutdownError;
+    if (error) throw error;
     return [];
   }
 

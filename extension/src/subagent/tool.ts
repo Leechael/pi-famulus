@@ -147,6 +147,8 @@ export interface SubagentToolDeps {
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
   /** Persist that a subagent-done wake still needs to reach the session file. */
   onTerminalWake?: (run: RunRecord) => void;
+  /** Operator path when in-process inject retries are exhausted. */
+  onWakeUndelivered?: (info: { runId: string; error: string; attempts: number }) => void;
   listModels?: () => {
     provider: string;
     id: string;
@@ -300,8 +302,18 @@ export function createSubagentTool(
     return registry;
   };
 
-  /** Last terminal state a subagent-done was sent for, per run. */
+  /** Last terminal state a subagent-done was successfully injected for, per run. */
   const runDoneSent = new Map<string, string>();
+  const wakeAttempts = new Map<string, number>();
+  const wakeRetryTimers = new Map<string, ClockTimer>();
+  const TERMINAL_WAKE_RETRY_LIMIT = 5;
+  const TERMINAL_WAKE_RETRY_MS = 1000;
+  const wakeAttemptKey = (runId: string, terminalKey: string): string => `${runId}::${terminalKey}`;
+  const clearWakeRetry = (key: string): void => {
+    const timer = wakeRetryTimers.get(key);
+    if (timer !== undefined) clock.clearTimeout(timer);
+    wakeRetryTimers.delete(key);
+  };
   const notifyRunCompleted = (registry: SubagentRegistry, runId: string): void => {
     const record = registry.get(runId);
     if (!record) {
@@ -316,9 +328,37 @@ export function createSubagentTool(
     // state, identified by every child's turn number.
     const terminalKey = record.children.map((c) => `${c.childId}:${c.turn ?? 1}`).join("|");
     if (runDoneSent.get(runId) === terminalKey) return;
-    runDoneSent.set(runId, terminalKey);
-    deps.onTerminalWake?.(record);
-    deps.getNotifyCenter()?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
+    const attemptKey = wakeAttemptKey(runId, terminalKey);
+    try {
+      deps.onTerminalWake?.(record);
+    } catch {
+      // Persist is best-effort; inject still has to be attempted.
+    }
+    try {
+      deps.getNotifyCenter()?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
+      runDoneSent.set(runId, terminalKey);
+      clearWakeRetry(attemptKey);
+      wakeAttempts.delete(attemptKey);
+    } catch (err) {
+      const attempts = (wakeAttempts.get(attemptKey) ?? 0) + 1;
+      wakeAttempts.set(attemptKey, attempts);
+      if (attempts >= TERMINAL_WAKE_RETRY_LIMIT) {
+        clearWakeRetry(attemptKey);
+        const error = err instanceof Error ? err.message : String(err);
+        deps.onWakeUndelivered?.({ runId, error, attempts });
+        return;
+      }
+      if (!wakeRetryTimers.has(attemptKey)) {
+        wakeRetryTimers.set(
+          attemptKey,
+          clock.setTimeout(() => {
+            wakeRetryTimers.delete(attemptKey);
+            if (!deps.getRegistry()) return;
+            notifyRunCompleted(registry, runId);
+          }, TERMINAL_WAKE_RETRY_MS),
+        );
+      }
+    }
   };
 
   /**
@@ -363,11 +403,12 @@ export function createSubagentTool(
     const record = registry.list().find((run) => run.children.some((c) => c.childId === childId));
     if (!record) return;
     const handedOver = new Set<string>();
-    void registry.getResult(childId)?.then(() => {
+    const onResumeSettled = (): void => {
       if (!notifyChildHandover(registry, record.runId, childId, handedOver)) {
         notifyRunCompleted(registry, record.runId);
       }
-    });
+    };
+    void registry.getResult(childId)?.then(onResumeSettled, onResumeSettled);
   };
   deps.registerResumeWatch?.(armResumeWake);
 
@@ -464,10 +505,11 @@ export function createSubagentTool(
     const syncSettled = new Promise<void>((resolve) => {
       settleSync = resolve;
     });
-    void tracked.then(async () => {
+    const notifyWhenAsync = async (): Promise<void> => {
       await syncSettled;
       if (!deliveredSync) notifyRunCompleted(registry, run.runId);
-    });
+    };
+    void tracked.then(notifyWhenAsync, notifyWhenAsync);
 
     const backgroundedText = (reason: string): AgentToolResult<unknown> => ({
       content: [

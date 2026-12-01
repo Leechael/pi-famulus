@@ -8,7 +8,7 @@ import { FAMULUS_WAKE_CUSTOM_TYPE } from "../../src/wake";
 import type { OverrunTick } from "../../src/subagent/overrun";
 import type { AgentDefinition } from "../../src/subagent/types";
 import { parseAgentMarkdown } from "../../src/agents/definition";
-import { SessionFactory, tick } from "./subagent-fakes";
+import { SessionFactory, tick, type FakeChildSession } from "./subagent-fakes";
 
 async function flushMicrotasks(): Promise<void> {
   for (let i = 0; i < 16; i++) await Promise.resolve();
@@ -22,6 +22,9 @@ function makeStack(
     maxConcurrentChildren?: number;
     managerAdmissionDelayMs?: number;
     resolveAgent?: (name: string | undefined) => AgentDefinition;
+    onTerminalWake?: (run: { runId: string }) => void;
+    onWakeUndelivered?: (info: { runId: string; error: string; attempts: number }) => void;
+    notifyImpl?: () => void;
   } = {},
 ) {
   const clock = new ManualClock();
@@ -52,9 +55,12 @@ function makeStack(
   });
   registry.setRunner(runner);
   const notify = vi.fn();
+  if (opts.notifyImpl) notify.mockImplementation(opts.notifyImpl);
   const tool = createSubagentTool({
     getRegistry: () => registry,
     getNotifyCenter: () => ({ notify }),
+    onTerminalWake: opts.onTerminalWake,
+    onWakeUndelivered: opts.onWakeUndelivered,
     budgetMs: () => opts.budgetMs ?? 45_000,
     defaultTimeoutMs: 600_000,
     defaultConcurrency: 4,
@@ -361,6 +367,67 @@ describe("subagent tool — tasks", () => {
   });
 });
 
+describe("subagent tool — terminal wake delivery", () => {
+  it("retries a throwing parent inject until notify succeeds", async () => {
+    const persisted: string[] = [];
+    let calls = 0;
+    const { exec, factory, clock, notify } = makeStack({
+      autoComplete: null,
+      onTerminalWake: (run) => {
+        persisted.push(run.runId);
+      },
+      notifyImpl: () => {
+        calls += 1;
+        if (calls < 3) throw new Error("inject failed");
+      },
+    });
+    await exec({ tasks: [{ prompt: "x" }], async: true });
+    await flushMicrotasks();
+    factory.sessions[0].complete("late result");
+    await flushMicrotasks();
+    expect(persisted).toHaveLength(1);
+    expect(calls).toBe(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+    clock.advanceBy(1000);
+    await flushMicrotasks();
+    expect(calls).toBe(2);
+    clock.advanceBy(1000);
+    await flushMicrotasks();
+    expect(calls).toBe(3);
+    expect(notify.mock.calls.at(-1)?.[0].content).toContain("late result");
+  });
+
+  it("keeps wake_due persist and warns WAKE_UNDELIVERED after retries are spent", async () => {
+    const persisted: string[] = [];
+    const undelivered: Array<{ runId: string; error: string; attempts: number }> = [];
+    const { exec, factory, clock } = makeStack({
+      autoComplete: null,
+      onTerminalWake: (run) => {
+        persisted.push(run.runId);
+      },
+      onWakeUndelivered: (info) => {
+        undelivered.push(info);
+      },
+      notifyImpl: () => {
+        throw new Error("inject failed");
+      },
+    });
+    const started = await exec({ tasks: [{ prompt: "x" }], async: true });
+    const runId = (started.details as { run_id: string }).run_id;
+    await flushMicrotasks();
+    factory.sessions[0].complete("gone");
+    await flushMicrotasks();
+    for (let i = 0; i < 8; i++) {
+      clock.advanceBy(1000);
+      await flushMicrotasks();
+    }
+    expect(persisted.length).toBeGreaterThan(0);
+    expect(undelivered).toEqual([
+      expect.objectContaining({ runId, error: expect.stringContaining("inject failed"), attempts: 5 }),
+    ]);
+  });
+});
+
 describe("subagent tool — chain", () => {
   it("runs steps sequentially with interpolation", async () => {
     const { exec, factory } = makeStack();
@@ -494,6 +561,20 @@ describe("subagent tool — management actions", () => {
     await flushMicrotasks();
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify.mock.calls[0][0].content).toContain("second result");
+  });
+
+  it("a detached resume rejection still sends subagent-done", async () => {
+    const { exec, factory, notify } = makeStack();
+    const started = await exec({ tasks: [{ prompt: "a" }] });
+    const runId = (started.details as { run_id: string }).run_id;
+    factory.sessions[0].prompt = (() => {
+      throw new Error("prompt exploded");
+    }) as FakeChildSession["prompt"];
+    await exec({ action: "resume", run_id: runId, message: "now do more" });
+    await flushMicrotasks();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls[0][0].content).toContain('status="failed"');
+    expect(notify.mock.calls[0][0].content).toContain("prompt exploded");
   });
 
   it("resume requires the child to be terminal", async () => {

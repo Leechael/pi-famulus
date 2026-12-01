@@ -58,6 +58,9 @@ export interface AgentChildRecord {
   transcript?: string;
   /** A subagent-done wake still needs to land in the session file. */
   wake_due?: boolean;
+  /** Last coded reconcile/delivery warning for this child, if any. */
+  reconcile_error?: string;
+  reconcile_code?: string;
 }
 
 export type AgentEndReason =
@@ -113,13 +116,18 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord): v
   mkdirSync(dir, { recursive: true });
   const path = agentRecordPath(home, record.session_id, record.child_id);
   let next = record;
-  if (record.wake_due !== false) {
-    try {
-      const prev = parseRecord(readFileSync(path, "utf8"));
-      if (prev?.wake_due === true) next = { ...record, wake_due: true };
-    } catch {
-      /* no previous record */
+  try {
+    const prev = parseRecord(readFileSync(path, "utf8"));
+    if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
+    if (record.reconcile_error === undefined && prev?.reconcile_error) {
+      next = {
+        ...next,
+        reconcile_error: prev.reconcile_error,
+        ...(prev.reconcile_code ? { reconcile_code: prev.reconcile_code } : {}),
+      };
     }
+  } catch {
+    /* no previous record */
   }
   const tempPath = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {

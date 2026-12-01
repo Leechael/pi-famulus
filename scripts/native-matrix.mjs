@@ -6,8 +6,9 @@
 //
 // Prints `matrix=<json>` for $GITHUB_OUTPUT. With `false` (pull requests)
 // only one architecture per OS runs: the platform code differs by OS
-// (process groups, proc_pidinfo, job objects), not by CPU. Pushes to main,
-// dispatches and releases pass `true` and get all six.
+// (process groups, proc_pidinfo, job objects), not by CPU. PRs select Intel
+// on macOS to avoid the scarce ARM64 pool. Main pushes and releases still
+// select all six; standalone dispatches also default to all six.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';

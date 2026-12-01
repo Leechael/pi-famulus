@@ -2,11 +2,12 @@
  * A supervisor can ask the extension to leave background work running when
  * this pi process exits, so a later process can rebind the same session.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { hostedFakeState, resetHostedFakes, startHostedExtension } from "./hosted-fakes";
+import { hostedFakeState, resetHostedFakes, startHostedExtension, until } from "./hosted-fakes";
+import { readSessionHealth, WARN_CODE } from "../../src/operator-warn";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -49,6 +50,38 @@ describe("detach on shutdown", () => {
       await ext.pi.emit("session_shutdown", { reason: "quit" }, ext.ctx);
       expect(ext.manager.shutdownCalls).toBe(1);
     } finally {
+      await ext.shutdown().catch(() => {});
+    }
+  });
+
+  it("records SHUTDOWN_SESSION when shutdown_session throws", async () => {
+    hostedFakeState().shutdownError = new Error("daemon gone");
+    const ext = await startHostedExtension({ sessionId: "sess-shutdown-warn", cwd: home });
+    await ext.pi.emit("session_shutdown", { reason: "quit" }, ext.ctx);
+    const health = readSessionHealth(home, "sess-shutdown-warn");
+    expect(health).toMatchObject({
+      reconcile_code: WARN_CODE.SHUTDOWN_SESSION,
+      reconcile_error: "daemon gone",
+    });
+    const events = readFileSync(join(home, "sessions", "sess-shutdown-warn", "events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { type?: string; code?: string });
+    expect(events.some((row) => row.type === "warn" && row.code === "SHUTDOWN_SESSION")).toBe(true);
+  });
+
+  it("records RECONCILE_TASKS when manager list throws", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-reconcile-warn", cwd: home });
+    try {
+      hostedFakeState().listError = new Error("list exploded");
+      ext.manager.fireReconnect();
+      await until(() => readSessionHealth(home, "sess-reconcile-warn")?.reconcile_code === WARN_CODE.RECONCILE_TASKS, "RECONCILE_TASKS health");
+      expect(readSessionHealth(home, "sess-reconcile-warn")).toMatchObject({
+        reconcile_code: WARN_CODE.RECONCILE_TASKS,
+        reconcile_error: "list exploded",
+      });
+    } finally {
+      hostedFakeState().listError = null;
       await ext.shutdown().catch(() => {});
     }
   });
