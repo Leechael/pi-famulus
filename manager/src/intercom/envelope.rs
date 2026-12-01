@@ -652,6 +652,34 @@ mod tests {
     }
 
     #[test]
+    fn hpke_aad_rejects_each_modified_routing_field_without_signature_check() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        for case in 0..7 {
+            let mut parsed = parse_envelope(envelope.as_bytes()).unwrap();
+            match case {
+                0 => parsed.routing.to.push('x'),
+                1 => parsed.routing.from.push('x'),
+                2 => parsed.routing.reply_to.push('x'),
+                3 => parsed.routing.from_mode.push('x'),
+                4 => parsed.routing.message_id.push('x'),
+                5 => parsed.routing.created_at_ms += 1,
+                6 => parsed.routing.expires_at_ms += 1,
+                _ => unreachable!(),
+            }
+            let private_key = fixture
+                .ring
+                .key_for_open(parsed.suite, &parsed.prekey_id, fixture.now)
+                .unwrap();
+            assert_eq!(
+                open_ciphertext(parsed, &private_key),
+                Err(EnvelopeError::OpenFailed),
+                "routing case {case} was not bound as HPKE AAD"
+            );
+        }
+    }
+
+    #[test]
     fn envelope_rejects_mutated_prekey_enc_ciphertext_and_signature() {
         let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
         let envelope = fixture.seal(fixture.routing_at(fixture.now));
