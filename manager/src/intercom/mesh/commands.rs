@@ -1225,6 +1225,22 @@ mod tests {
     }
 
     #[test]
+    fn loaded_mesh_builds_local_identity_from_its_directory() {
+        let home = temp("local-id");
+        let cfg = config_at(&home);
+        create(&cfg, Some("rooty"), 9_000_000).unwrap();
+        let MeshIdentity::Ready(loaded) = load_mesh(&home.join("mesh")) else {
+            panic!("expected ready mesh");
+        };
+        let dir = loaded.dir.clone();
+        let spki = loaded.device.spki().to_vec();
+        let local = crate::intercom::mesh::handshake::LocalIdentity::from_loaded(*loaded);
+        assert_eq!(local.identity_dir(), dir.as_path());
+        assert_eq!(local.device_spki(), spki);
+        assert!(dir.ends_with("mesh"));
+    }
+
+    #[test]
     fn duration_parser_accepts_unit_suffixes() {
         assert_eq!(parse_duration_ms("15").unwrap(), 15_000);
         assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);

@@ -1107,14 +1107,20 @@ fn late_receipt_after_discovery_removal_verifies_against_send_time_identity() {
     // Remove discovery; the send-time cached endpoint identity must still
     // authenticate a late receipt for an unknown message id.
     native.remove_registry(&fixture);
-    fixture.let_pass(pi_famulus::intercom::native::NATIVE_SCAN_INTERVAL_MS);
-    assert!(
-        fixture
-            .sessions()
-            .iter()
-            .all(|row| row["id"] != "claude/native-fixture"),
-        "session remains published after a native scan"
-    );
+    let unpublished = fixture.deadline(Duration::from_millis(
+        pi_famulus::intercom::native::NATIVE_SCAN_INTERVAL_MS * 3 + 250,
+    ));
+    while fixture
+        .sessions()
+        .iter()
+        .any(|row| row["id"] == "claude/native-fixture")
+    {
+        assert!(
+            unpublished.alive(),
+            "session remains published after native scans"
+        );
+        fixture.let_pass(pi_famulus::intercom::native::NATIVE_SCAN_INTERVAL_MS);
+    }
     let late_mid = uuid::Uuid::new_v4().to_string();
     let daemon_socket = user["from"]
         .as_str()

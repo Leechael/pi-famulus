@@ -27,6 +27,8 @@ mod pi_port;
 mod network;
 #[path = "intercom_contracts/wss.rs"]
 mod wss;
+#[path = "intercom_contracts/mesh.rs"]
+mod mesh;
 
 use serde_json::{json, Value};
 use std::collections::VecDeque;

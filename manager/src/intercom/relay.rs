@@ -416,8 +416,8 @@ pub(super) async fn call_on(
     result
 }
 pub(super) const AUTH_RETRY_DELAY: Duration = Duration::from_secs(300);
-pub(super) const BACKOFF_MIN: Duration = Duration::from_secs(1);
-pub(super) const BACKOFF_MAX: Duration = Duration::from_secs(30);
+pub(crate) const BACKOFF_MIN: Duration = Duration::from_secs(1);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const HEALTHY_SESSION: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
@@ -481,7 +481,7 @@ fn transport_error_message(rt: &Runtime, error: &TransportError) -> String {
     }
 }
 
-pub(super) fn next_backoff(cur: Duration) -> (Duration, Duration) {
+pub(crate) fn next_backoff(cur: Duration) -> (Duration, Duration) {
     let cur = cur.clamp(BACKOFF_MIN, BACKOFF_MAX);
     let bytes = *uuid::Uuid::new_v4().as_bytes();
     let random = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as f64 / u64::MAX as f64;

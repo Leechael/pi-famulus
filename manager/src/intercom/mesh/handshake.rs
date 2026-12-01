@@ -110,6 +110,21 @@ pub struct LocalIdentity {
 }
 
 impl LocalIdentity {
+    pub fn from_loaded(loaded: identity::LoadedMesh) -> Arc<Self> {
+        Arc::new(Self::new(
+            Arc::new(loaded.device),
+            loaded.root_spki,
+            loaded.presentation.as_bytes().to_vec(),
+            loaded.name,
+            loaded.dir,
+            loaded.root.map(Arc::new),
+        ))
+    }
+
+    pub fn identity_dir(&self) -> &Path {
+        &self.identity_dir
+    }
+
     pub(crate) fn new(
         device: Arc<DeviceIdentity>,
         root_spki: Vec<u8>,
@@ -138,6 +153,13 @@ impl LocalIdentity {
 
     pub fn device_spki(&self) -> &[u8] {
         self.device.spki()
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
+        let mut next = self.clone();
+        next.presentation = presentation;
+        Arc::new(next)
     }
 }
 
@@ -217,6 +239,34 @@ pub type MeshStream = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 pub struct Established {
     pub stream: MeshStream,
     pub admitted: Admitted,
+}
+
+#[cfg(feature = "test-clock")]
+impl Established {
+    pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
+        use futures_util::SinkExt;
+        self.stream
+            .send(Message::Text(text.to_string().into()))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn send_binary(&mut self, bytes: &[u8]) -> Result<(), String> {
+        use futures_util::SinkExt;
+        self.stream
+            .send(Message::Binary(bytes.to_vec().into()))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn read_close_code(&mut self) -> Option<u16> {
+        use futures_util::StreamExt;
+        match self.stream.next().await {
+            Some(Ok(Message::Close(Some(frame)))) => Some(u16::from(frame.code)),
+            Some(Ok(Message::Close(None))) => Some(1005),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1224,6 +1274,11 @@ async fn close_for(stream: &mut PreWebSocket, error: HandshakeError, deadline: I
     }
 }
 
+fn pinned_peer_matches(expected: &[u8], peer_spki: &[u8]) -> bool {
+    expected == peer_spki
+        || (expected.len() == 32 && identity::mesh_id(peer_spki).as_slice() == expected)
+}
+
 pub async fn dial(
     tcp: TcpStream,
     local: Arc<LocalIdentity>,
@@ -1237,7 +1292,7 @@ pub async fn dial(
     }
     if expected_peer_spki
         .as_deref()
-        .is_some_and(|expected| expected != tls.peer_spki.as_slice())
+        .is_some_and(|expected| !pinned_peer_matches(expected, &tls.peer_spki))
     {
         return Err(HandshakeError::UnexpectedPeer);
     }
@@ -1789,6 +1844,72 @@ mod tests {
             bounded(async { tokio::join!(listener_side, dialer_side) }).await;
         assert!(application.is_empty());
         assert_eq!(dialer_result.err(), Some(HandshakeError::UnexpectedPeer));
+    }
+
+    #[tokio::test]
+    async fn dialer_fingerprint_pin_mismatch_is_refused_before_sending_http_or_hello_bytes() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_side = async {
+            let tcp = timed_accept(&listener).await;
+            let mut tls = accept_tls(tcp, &pair.root, Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            let mut application = Vec::new();
+            let read = tokio::time::timeout(
+                Duration::from_secs(2),
+                tls.stream.read_to_end(&mut application),
+            )
+            .await
+            .unwrap();
+            if let Err(error) = read {
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+            application
+        };
+        let dialer_side = async {
+            let tcp = timed_connect(address).await;
+            dial(
+                tcp,
+                pair.member.clone(),
+                Some(identity::mesh_id(pair.member.device_spki()).to_vec()),
+                now_ms,
+            )
+            .await
+        };
+        let (application, dialer_result) =
+            bounded(async { tokio::join!(listener_side, dialer_side) }).await;
+        assert!(application.is_empty());
+        assert_eq!(dialer_result.err(), Some(HandshakeError::UnexpectedPeer));
+    }
+
+    #[tokio::test]
+    async fn dialer_fingerprint_pin_of_the_listener_establishes() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let pin = identity::mesh_id(pair.root.device_spki()).to_vec();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_identity = pair.root.clone();
+        let dialer_identity = pair.member.clone();
+        let listener_side = async {
+            let tcp = timed_accept(&listener).await;
+            accept(tcp, listener_identity, now_ms).await
+        };
+        let dialer_side = async {
+            let tcp = timed_connect(address).await;
+            dial(tcp, dialer_identity, Some(pin), now_ms).await
+        };
+        let (listener_result, dialer_result) =
+            bounded(async { tokio::join!(listener_side, dialer_side) }).await;
+        listener_result.unwrap();
+        dialer_result.unwrap();
     }
 
     #[tokio::test]

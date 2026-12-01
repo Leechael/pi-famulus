@@ -88,6 +88,7 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
             aliases: HashMap::new(),
             mcp_status: String::new(),
             native_status: String::new(),
+            mesh: Default::default(),
         }),
     })
 }

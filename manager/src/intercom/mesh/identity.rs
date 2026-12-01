@@ -34,6 +34,31 @@ const MEMBERSHIP_FILE: &str = "mesh-membership.bin";
 const TRUST_FILE: &str = "mesh-trust.json";
 const REGISTRY_LOCK_FILE: &str = ".mesh-registry.lock";
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MeshStamp {
+    membership: Option<(u64, u64)>,
+    registry: Option<(u64, u64)>,
+}
+
+pub fn mesh_stamp(state_dir: &Path) -> MeshStamp {
+    let dir = state_dir.join("mesh");
+    MeshStamp {
+        membership: file_stamp(&dir.join(MEMBERSHIP_FILE)),
+        registry: file_stamp(&dir.join(REGISTRY_FILE)),
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some((modified, meta.len()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialKind {
     Member,
@@ -459,6 +484,7 @@ struct StoredTrust {
     version: u8,
     root_spki: String,
     #[serde(default)]
+    #[allow(dead_code)]
     peers: Vec<String>,
 }
 
@@ -1603,7 +1629,7 @@ pub(crate) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
         .filter(|raw| raw.len() == 32)
 }
 
-fn mesh_id(root_spki: &[u8]) -> [u8; 32] {
+pub(crate) fn mesh_id(root_spki: &[u8]) -> [u8; 32] {
     let digest = ring::digest::digest(&ring::digest::SHA256, root_spki);
     digest.as_ref().try_into().expect("sha256 length")
 }
