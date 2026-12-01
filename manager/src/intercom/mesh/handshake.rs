@@ -272,6 +272,23 @@ impl Established {
         }
     }
 
+    pub async fn respond_pings(&mut self) {
+        use futures_util::{SinkExt, StreamExt};
+        let read = async {
+            loop {
+                match self.stream.next().await {
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = self.stream.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(100), read).await;
+    }
+
     pub async fn send_binary(&mut self, bytes: &[u8]) -> Result<(), String> {
         use futures_util::SinkExt;
         self.stream
@@ -3049,6 +3066,28 @@ mod tests {
             listener.err(),
             Some(HandshakeError::NotAMember(VerifyError::DelegationExpired)),
             "expired First is refused even at the root"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_member_absent_from_the_registry_is_not_renewal_only() {
+        const SKEW_MS: u64 = 5 * 60 * 1000;
+        let issued_at = 1_000_000;
+        let short = MemberPair::new_with_member_validity(issued_at, 1_000);
+        let expired_at = issued_at + 1_000 + SKEW_MS;
+        let path = short.root.identity_dir().join("mesh-registry.json");
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if let Some(members) = registry["members"].as_array_mut() {
+            members.retain(|row| row["name"] != "member");
+        }
+        std::fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+        let (listener, _) =
+            handshake_results(short.root.clone(), short.member.clone(), expired_at).await;
+        assert_eq!(
+            listener.err(),
+            Some(HandshakeError::NotAMember(VerifyError::Expired)),
+            "expired Member missing from the registry must not be renewal-only"
         );
     }
 
