@@ -564,6 +564,31 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
 
 #[tokio::test]
 async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
+    let failed = TestPath::new("failed-migration");
+    let connection = rusqlite::Connection::open(&failed.0).unwrap();
+    connection
+        .execute("CREATE TABLE tenants(bad INTEGER)", [])
+        .unwrap();
+    drop(connection);
+    assert!(matches!(
+        SqliteStore::open(&failed.0, clock_at(1_000), Policy::default()).await,
+        Err(StoreError::Migration)
+    ));
+    let connection = rusqlite::Connection::open(&failed.0).unwrap();
+    let migration_table: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!migration_table, "failed migration leaked partial schema");
+    connection.execute("DROP TABLE tenants", []).unwrap();
+    drop(connection);
+    SqliteStore::open(&failed.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+
     let path = TestPath::new("migration");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
         .await
