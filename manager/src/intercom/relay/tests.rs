@@ -404,6 +404,107 @@ async fn relay_send_rejects_a_body_whose_encoded_frame_exceeds_the_relay_frame_l
 }
 
 #[tokio::test]
+async fn closed_mesh_send_is_unavailable_when_unwritten_and_unknown_when_written() {
+    let peer = [7u8; 32];
+    let id = LinkId::Mesh(peer);
+    let rt = transport_runtime(Config::default());
+    let (writer, _wire) = mpsc::channel(8);
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.links.insert(id);
+        let connection = &mut state.links.get_mut(id).connection;
+        connection.writer = Some(writer);
+        connection.generation = 1;
+        connection.message_ids = true;
+        state.mesh.force_up(peer, id);
+    }
+
+    let unwritten = {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            send_on(
+                &rt,
+                id,
+                "pi/origin",
+                "pi/target",
+                "body",
+                "",
+                "mid-unwritten",
+                None,
+            )
+            .await
+        })
+    };
+    let waited = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        {
+            let state = rt.state.lock().unwrap();
+            if !state.links.get(id).connection.pending.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < waited,
+            "unwritten send never registered a waiter"
+        );
+        tokio::task::yield_now().await;
+    }
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.links.get_mut(id).connection.settle_generation(1);
+    }
+    let unwritten = tokio::time::timeout(Duration::from_secs(2), unwritten)
+        .await
+        .expect("unwritten send did not finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(unwritten["status"], "unavailable", "{unwritten}");
+
+    let (writer, mut wire) = mpsc::channel(8);
+    {
+        let mut state = rt.state.lock().unwrap();
+        let connection = &mut state.links.get_mut(id).connection;
+        connection.writer = Some(writer);
+        connection.generation = 2;
+        state.mesh.force_up(peer, id);
+    }
+    let written = {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            send_on(
+                &rt,
+                id,
+                "pi/origin",
+                "pi/target",
+                "body",
+                "",
+                "mid-written",
+                None,
+            )
+            .await
+        })
+    };
+    let packet = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+        .await
+        .expect("written send never reached the writer")
+        .expect("writer closed");
+    let rpc_id = str_field(&packet.value, "id").to_string();
+    {
+        let mut state = rt.state.lock().unwrap();
+        let connection = &mut state.links.get_mut(id).connection;
+        connection.written.insert((2, rpc_id));
+        connection.settle_generation(2);
+    }
+    let written = tokio::time::timeout(Duration::from_secs(2), written)
+        .await
+        .expect("written send did not finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(written["status"], "unknown", "{written}");
+    let _ = wire;
+}
+
+#[tokio::test]
 async fn mcp_refuses_to_start_without_a_token_or_on_an_unapproved_public_address() {
     let rt = |listen: &str, token: &str, allow: bool| {
         transport_runtime(Config {

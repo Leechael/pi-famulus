@@ -186,6 +186,20 @@ pub(super) async fn enqueue_control_on(
         return Ok(());
     }
 }
+fn status_from_call_error(error: &str) -> &'static str {
+    if error == "not connected to relay" {
+        return "unavailable";
+    }
+    let code = error.split_once(':').map(|(code, _)| code).unwrap_or(error);
+    match code {
+        "unavailable" => "unavailable",
+        "unknown_session" => "unknown_session",
+        "refused" => "refused",
+        "ambiguous" => "ambiguous",
+        _ => "unknown",
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Keep link selection explicit at the transport boundary.
 pub(super) async fn send_on(
     rt: &Runtime,
@@ -330,11 +344,7 @@ pub(super) async fn send_on(
                 .as_ref()
                 .map(|a| a.current_id.as_str())
                 .unwrap_or(mid);
-            let status = if error == "not connected to relay" {
-                "unavailable"
-            } else {
-                "unknown"
-            };
+            let status = status_from_call_error(&error);
             if let Some(delivery) = state.messages.get_mut(id) {
                 delivery.consider(status, true, rt.clock.now_ms());
             }
@@ -405,7 +415,7 @@ pub(super) async fn call_on(
         })
         .await;
     let result = if sent.is_err() {
-        Err("relay send outcome unknown".into())
+        Err("not connected to relay".into())
     } else {
         match tokio::time::timeout(Duration::from_secs(15), rx).await {
             Ok(Ok(v)) => {
@@ -1286,12 +1296,27 @@ pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
     } else {
         match rt.resolve(target).await {
             Ok(row) => {
-                let from = if target.starts_with("pi/") && str_field(&v, "from").is_empty() {
-                    "relay"
-                } else {
-                    str_field(&v, "from")
-                };
-                let frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
+                let mut from = str_field(&v, "from").to_string();
+                let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
+                if let LinkId::Mesh(_) = link_id {
+                    let label = {
+                        let state = rt.state.lock().unwrap();
+                        if state.links.contains(link_id) {
+                            state.links.get(link_id).mesh_label.clone()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    if from.is_empty() {
+                        from = label.clone();
+                        frame["from"] = json!(from);
+                    }
+                    if !label.is_empty() {
+                        frame["machine_id"] = json!(label);
+                    }
+                } else if target.starts_with("pi/") && from.is_empty() {
+                    frame["from"] = json!("relay");
+                }
                 rt.inject_from_link(
                     link_id,
                     &row,
@@ -2063,5 +2088,36 @@ mod webhook_tests {
         let _ = task.await;
         http.abort();
         assert!(clock.manual().unwrap().status().pending.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod call_error_status {
+    use super::status_from_call_error;
+
+    #[test]
+    fn maps_error_codes_to_send_statuses() {
+        assert_eq!(
+            status_from_call_error("not connected to relay"),
+            "unavailable"
+        );
+        assert_eq!(
+            status_from_call_error("unavailable: link closed"),
+            "unavailable"
+        );
+        assert_eq!(
+            status_from_call_error("unknown: link closed"),
+            "unknown"
+        );
+        assert_eq!(
+            status_from_call_error("unknown_session: missing"),
+            "unknown_session"
+        );
+        assert_eq!(status_from_call_error("refused: remote_messages"), "refused");
+        assert_eq!(status_from_call_error("ambiguous: two peers"), "ambiguous");
+        assert_eq!(
+            status_from_call_error("relay send outcome unknown"),
+            "unknown"
+        );
     }
 }

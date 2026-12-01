@@ -626,7 +626,7 @@ impl Runtime {
             && row["all"] != true
             && ["pi", "claude", "codex"].contains(&str_field(row, "harness"))
     }
-    async fn resolve_with_link(&self, to: &str) -> Result<(Value, Option<link::LinkId>), String> {
+    pub(in crate::intercom) async fn resolve_with_link(&self, to: &str) -> Result<(Value, Option<link::LinkId>), String> {
         if let Some((id, label)) = split_id_label(to) {
             return self.resolve_id_at_label(id, label).await;
         }
