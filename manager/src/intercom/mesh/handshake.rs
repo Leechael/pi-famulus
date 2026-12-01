@@ -393,13 +393,22 @@ impl Drop for FirstSeenLock {
 }
 
 #[cfg(not(unix))]
-struct FirstSeenLock;
+struct FirstSeenLock(std::fs::File);
 
 #[cfg(not(unix))]
 impl FirstSeenLock {
     fn acquire(dir: &Path) -> Result<Self, HandshakeError> {
         identity::private_dir(dir).map_err(|_| HandshakeError::Io)?;
-        Ok(Self)
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(FIRST_SEEN_LOCK_FILE))
+            .map_err(|_| HandshakeError::Io)?;
+        // Blocking exclusive lock, released when the handle closes.
+        file.lock().map_err(|_| HandshakeError::Io)?;
+        Ok(Self(file))
     }
 }
 
@@ -1243,7 +1252,9 @@ fn hex_decode(input: &str) -> Option<Vec<u8>> {
     }
     input
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Some((hex_value(pair[0])? << 4) | hex_value(pair[1])?))
         .collect()
 }
@@ -4041,9 +4052,22 @@ mod tests {
             .unwrap();
         let address = listener.local_addr().unwrap();
         let server_identity = pair.root.clone();
+        // The client must not close until the server has consumed the
+        // pipelined frame: closing a socket with unread data makes Windows
+        // send RST, which discards bytes still queued on the server side.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = async move {
             let tcp = timed_accept(&listener).await;
-            accept(tcp, server_identity, now_ms).await
+            let mut established = accept(tcp, server_identity, now_ms)
+                .await
+                .expect("listener should admit pipelined peer");
+            let message = tokio::time::timeout(Duration::from_secs(2), established.stream.next())
+                .await
+                .expect("pipelined application frame stalled")
+                .unwrap()
+                .unwrap();
+            let _ = done_tx.send(());
+            message
         };
         let member = pair.member.clone();
         let client = async move {
@@ -4094,15 +4118,9 @@ mod tests {
             tls.flush().await.unwrap();
             let mut discard = vec![0_u8; 4096];
             let _ = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut discard)).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = done_rx.await;
         };
-        let (server_result, ()) = bounded(async { tokio::join!(server, client) }).await;
-        let mut established = server_result.expect("listener should admit pipelined peer");
-        let message = tokio::time::timeout(Duration::from_secs(2), established.stream.next())
-            .await
-            .expect("pipelined application frame stalled")
-            .unwrap()
-            .unwrap();
+        let (message, ()) = bounded(async { tokio::join!(server, client) }).await;
         assert_eq!(message, Message::Binary(vec![0x5a; 20_000].into()));
     }
 
