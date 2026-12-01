@@ -1191,6 +1191,33 @@ async fn sqlite_store_partial_snapshot_preserves_foreign_owner() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sqlite_store_process_lock_canonicalizes_nonexistent_parent_alias() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "pi-famulus-relay-store-parent-alias-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let real_parent = root.join("real");
+    let alias_parent = root.join("alias");
+    std::fs::create_dir_all(&real_parent).unwrap();
+    symlink(&real_parent, &alias_parent).unwrap();
+    let real = real_parent.join("relay.sqlite3");
+    let alias = alias_parent.join("relay.sqlite3");
+    let first = SqliteStore::open(&real, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        SqliteStore::open(&alias, clock_at(1_000), Policy::default()).await,
+        Err(StoreError::Busy)
+    ));
+    drop(first);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sqlite_store_process_lock_covers_symlink_alias() {
     use std::os::unix::fs::symlink;
 
