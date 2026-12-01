@@ -654,6 +654,9 @@ fn native_user_to_local_codex_alias_keeps_original_uuid_through_real_host_read_r
     native.no_frame();
 }
 
+const NATIVE_SCAN_OBSERVATION: Duration =
+    Duration::from_millis(pi_famulus::intercom::native::NATIVE_SCAN_INTERVAL_MS + 250);
+
 #[test]
 fn failed_namespace_bind_preserves_old_alias_and_revokes_idle_before_retry() {
     let mut fixture = Fixture::new();
@@ -732,7 +735,7 @@ fn failed_namespace_bind_preserves_old_alias_and_revokes_idle_before_retry() {
         initial["orig_msg_id"],
         "223bfe8d-0039-4cbd-b1f9-a892a2773d33"
     );
-    let deadline = fixture.deadline(Duration::from_millis(800));
+    let deadline = fixture.deadline(NATIVE_SCAN_OBSERVATION);
     while deadline.alive() {
         fixture.sessions();
         let retained = alias_record(&fixture, "pi/migrating");
@@ -747,7 +750,7 @@ fn failed_namespace_bind_preserves_old_alias_and_revokes_idle_before_retry() {
             "resumed predecessor republished a withdrawn idle capability"
         );
         assert!(UnixStream::connect(&old_socket).is_ok());
-        thread::sleep(Duration::from_millis(20));
+        fixture.tick_within(&deadline);
     }
     let shorter = fixture.root.join("later-native");
     fs::rename(&preferred, &shorter).unwrap();
@@ -857,7 +860,7 @@ fn same_inode_successor_generation_is_not_reclaimed_until_unpublish_and_survives
         identity: (metadata.dev(), metadata.ino()),
         bytes: bytes.clone(),
     };
-    let deadline = fixture.deadline(Duration::from_millis(800));
+    let deadline = fixture.deadline(NATIVE_SCAN_OBSERVATION);
     while deadline.alive() {
         plugin.register("owned", "waiting", &["read_receipts", "idle_state_v1"]);
         fixture.sessions();
@@ -877,7 +880,7 @@ fn same_inode_successor_generation_is_not_reclaimed_until_unpublish_and_survives
             0,
             "same active publication reclaimed a tombstoned successor"
         );
-        thread::sleep(Duration::from_millis(20));
+        fixture.tick_within(&deadline);
     }
     plugin.ok(json!({"op":"unregister"}));
     plugin.register("owned", "busy", &["read_receipts", "idle_state_v1"]);
@@ -1104,7 +1107,14 @@ fn late_receipt_after_discovery_removal_verifies_against_send_time_identity() {
     // Remove discovery; the send-time cached endpoint identity must still
     // authenticate a late receipt for an unknown message id.
     native.remove_registry(&fixture);
-    fixture.wait_absent("claude/native-fixture");
+    fixture.let_pass(pi_famulus::intercom::native::NATIVE_SCAN_INTERVAL_MS);
+    assert!(
+        fixture
+            .sessions()
+            .iter()
+            .all(|row| row["id"] != "claude/native-fixture"),
+        "session remains published after a native scan"
+    );
     let late_mid = uuid::Uuid::new_v4().to_string();
     let daemon_socket = user["from"]
         .as_str()
@@ -1116,16 +1126,16 @@ fn late_receipt_after_discovery_removal_verifies_against_send_time_identity() {
         &daemon_socket,
         json!({"type":"control","action":"peer_message_status","from":format!("uds:{}", native.path.display()),"orig_msg_id":late_mid,"status":"delivered"}),
     );
-    let deadline = fixture.deadline(TIMEOUT);
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
         if plugin_message_status(&mut fixture, &json!(late_mid)) == "delivered" {
             break;
         }
         assert!(
-            deadline.alive(),
+            Instant::now() < deadline,
             "late receipt never verified against the send-time identity"
         );
-        fixture.tick_within(&deadline);
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1164,7 +1174,9 @@ fn receipt_from_never_seen_socket_is_dropped_unrecorded() {
     let _listener = common::bind_private_unix(&path);
     let fabricated = uuid::Uuid::new_v4().to_string();
     let base_state = |fixture: &Fixture| fixture.connect().ok(json!({"op":"debug_native_base"}));
-    let accepted_before = fixture.manual.then(|| base_state(&fixture)["accepted"].as_u64().unwrap());
+    let accepted_before = fixture
+        .manual
+        .then(|| base_state(&fixture)["accepted"].as_u64().unwrap());
     let mut link = UnixStream::connect(&base_socket).unwrap();
     link.write_all(
         format!(
@@ -1186,7 +1198,10 @@ fn receipt_from_never_seen_socket_is_dropped_unrecorded() {
         if state["accepted"].as_u64().unwrap() > before && state["busy"] == 0 {
             break;
         }
-        assert!(Instant::now() < deadline, "the receipt link was never handled: {state}");
+        assert!(
+            Instant::now() < deadline,
+            "the receipt link was never handled: {state}"
+        );
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
