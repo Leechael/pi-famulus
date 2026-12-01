@@ -3,28 +3,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
     DigitallySignedStruct, SignatureScheme,
 };
-use std::sync::{Arc, OnceLock};
-
-/// The platform trust store, loaded once per process: on macOS the Keychain
-/// walk costs ~200ms and would otherwise block a runtime worker per dial.
-pub(super) fn native_roots() -> Arc<rustls::RootCertStore> {
-    static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
-    ROOTS
-        .get_or_init(|| {
-            let loaded = rustls_native_certs::load_native_certs();
-            for error in &loaded.errors {
-                eprintln!("intercom tls: platform trust store: {error}");
-            }
-            let mut roots = rustls::RootCertStore::empty();
-            for certificate in loaded.certs {
-                if let Err(error) = roots.add(certificate) {
-                    eprintln!("intercom tls: ignored platform certificate: {error}");
-                }
-            }
-            Arc::new(roots)
-        })
-        .clone()
-}
+use std::sync::Arc;
 
 pub(super) fn connector(insecure: bool) -> Result<tokio_tungstenite::Connector, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -32,7 +11,7 @@ pub(super) fn connector(insecure: bool) -> Result<tokio_tungstenite::Connector, 
     let roots = if insecure {
         Arc::new(rustls::RootCertStore::empty())
     } else {
-        native_roots()
+        super::super::tls::native_roots()
     };
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
