@@ -814,6 +814,7 @@ impl RootAuthority {
             self.registry.revoked.push(wanted.to_ascii_lowercase());
             self.persist_registry()?;
         }
+        let _ = remove_issued(&self.dir, wanted);
         Ok(())
     }
 
@@ -1224,6 +1225,19 @@ pub fn store_issued(dir: &Path, fingerprint: &str, presented: &[u8]) -> Result<(
         .insert(fingerprint.to_string(), hex_encode(presented));
     private_write(
         &dir.join(ISSUED_FILE),
+        &serde_json::to_vec(&file).map_err(|_| IdentityError::Malformed)?,
+    )
+}
+
+pub fn remove_issued(dir: &Path, fingerprint: &str) -> Result<(), IdentityError> {
+    let path = dir.join(ISSUED_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let mut file: IssuedFile = serde_json::from_slice(&bytes).unwrap_or_default();
+    file.credentials.remove(fingerprint);
+    private_write(
+        &path,
         &serde_json::to_vec(&file).map_err(|_| IdentityError::Malformed)?,
     )
 }
@@ -3252,5 +3266,41 @@ mod tests {
         assert!(matches!(load_mesh(&a), MeshIdentity::Corrupt(_)));
         std::fs::remove_dir_all(a).ok();
         std::fs::remove_dir_all(b).ok();
+    }
+
+    #[test]
+    fn install_own_member_refuses_first_and_equal_or_older_not_after() {
+        let now = 10_000_000;
+        let root_dir = temp_dir("install-root");
+        let join_dir = temp_dir("install-join");
+        let mut initialized = RootAuthority::init(&root_dir, "founder", now, 86_400_000).unwrap();
+        let invite = initialized
+            .authority
+            .create_invite(now, 50_000, Vec::new())
+            .unwrap();
+        let joined = join_local(&join_dir, invite.expose_secret(), "joiner", now).unwrap();
+        let first = joined.credential.as_bytes().to_vec();
+        let mut authority = initialized.authority;
+        let member = authority
+            .admit_first(&first, joined.device.spki(), now, 100_000)
+            .unwrap();
+        let root_spki = authority.root_spki().to_vec();
+        let device = joined.device.spki().to_vec();
+        assert!(install_own_member(&join_dir, &root_spki, &device, &first, now, 0).is_err());
+        let (bytes, not_after) =
+            install_own_member(&join_dir, &root_spki, &device, member.as_bytes(), now, 0).unwrap();
+        assert_eq!(not_after, now + 100_000);
+        assert!(install_own_member(
+            &join_dir,
+            &root_spki,
+            &device,
+            member.as_bytes(),
+            now,
+            not_after
+        )
+        .is_err());
+        let _ = bytes;
+        std::fs::remove_dir_all(root_dir).ok();
+        std::fs::remove_dir_all(join_dir).ok();
     }
 }
