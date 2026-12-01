@@ -778,6 +778,86 @@ mod tests {
         ))
     }
 
+    fn hand_signed_announcement(
+        device: &DeviceIdentity,
+        credential: &[u8],
+        not_before_ms: u64,
+        not_after_ms: u64,
+    ) -> Vec<u8> {
+        let (_, public_key) = Kem::gen_keypair();
+        let public_key: [u8; ID_LEN] = public_key
+            .to_bytes()
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let device_id = device_id(device.spki());
+        let prekey_id = calculate_prekey_id(
+            DECLARATION_VERSION,
+            SUITE_ID,
+            &device_id,
+            &public_key,
+            not_before_ms,
+            not_after_ms,
+        );
+        let mut declaration = encode_declaration_core(
+            SUITE_ID,
+            &device_id,
+            &prekey_id,
+            &public_key,
+            not_before_ms,
+            not_after_ms,
+        );
+        declaration.extend_from_slice(
+            &device
+                .sign(&signed_message(PREKEY_DOMAIN, &declaration))
+                .unwrap(),
+        );
+        encode_announcement(credential, &declaration).unwrap()
+    }
+
+    #[test]
+    fn hand_signed_declaration_over_24_hours_is_rejected() {
+        let now = 1_000_000;
+        let dir = temp_dir("declaration-over-24h");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let announcement = hand_signed_announcement(
+            &initialized.device,
+            initialized.credential.as_bytes(),
+            now,
+            now + PREKEY_LIFETIME_MS + 1,
+        );
+
+        assert_eq!(
+            verify_announcement(initialized.authority.root_spki(), &announcement, now),
+            Err(PrekeyError::InvalidValidity)
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hand_signed_declaration_beyond_credential_expiry_is_rejected() {
+        let now = 1_000_000;
+        let credential_lifetime = PREKEY_LIFETIME_MS / 2;
+        let dir = temp_dir("declaration-beyond-credential");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, credential_lifetime).unwrap();
+        let announcement = hand_signed_announcement(
+            &initialized.device,
+            initialized.credential.as_bytes(),
+            now,
+            now + credential_lifetime + 1,
+        );
+
+        assert_eq!(
+            verify_announcement(initialized.authority.root_spki(), &announcement, now),
+            Err(PrekeyError::InvalidValidity)
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn signed_prekey_announcement_is_bound_to_mesh_credential() {
         let now = 1_000_000;
