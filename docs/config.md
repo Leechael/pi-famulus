@@ -57,16 +57,13 @@ These keys belong in the `subagent` object unless noted otherwise.
 
 ## Messaging bridge settings
 
-These keys belong in the `messaging` object in the same `config.json`. Messaging is disabled unless `messaging.enabled` is explicitly `true`; setting a server or token alone does not enable it. While disabled, the plugin registers no messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts or completion, and the daemon starts no bridge. `PI_FAMULUS_NO_INTERCOM` also disables messaging. Other messaging settings have no environment-variable or alternate-file overrides. Reload the extension after changing `enabled`; daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
+These keys belong in the `messaging` object in the same `config.json`. Messaging is disabled unless `messaging.enabled` is explicitly `true`. While disabled, the plugin registers no messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts or completion, and the daemon starts no bridge. `PI_FAMULUS_NO_INTERCOM` also disables messaging. Other messaging settings have no environment-variable or alternate-file overrides. Reload the extension after changing `enabled`; daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
 
 ```json
 {
   "messaging": {
     "enabled": false,
-    "server": "https://127.0.0.1:8443",
-    "token": "",
     "name": "",
-    "tlsInsecure": false,
     "sock": "/run/user/1000/pi-famulus/client.sock",
     "stateDir": "~/.pi/agent/pi-famulus/messaging",
     "mcpListen": "",
@@ -87,17 +84,15 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Opt in to the plugin messaging features and daemon bridge. |
-| `server` | `"https://127.0.0.1:8443"` | Relay server URL. |
-| `token` | `""` | Existing device credential for the legacy relay session. A saved device credential for the same server takes precedence. `/famulus` stores this as a redacted secret value; it no longer performs enrollment. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
-| `tlsInsecure` | `false` | Disable normal relay TLS certificate verification. |
+| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. Status lists them in `legacyRelayIgnored`. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
 | `mcpToken` | `""` | MCP bearer token. When empty, the daemon generates and privately stores a stable token. |
 | `mcpAllowNonLoopback` | `false` | Explicitly permit a non-loopback MCP listener. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
-| `localOnly` | `false` | Use only local sessions without a relay. Requires `enabled: true`; without this flag, a missing existing device credential is reported as an error. |
+| `localOnly` | `false` | Use only local sessions; no mesh listen or dial. Requires `enabled: true`. |
 | `eventLogSize` | `4096` | Maximum retained bridge event-log entries. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
 | `mesh` | omitted | Optional mesh. Absent or no local identity: mesh is off and no extra port is bound. Reload is a daemon restart, same as other messaging keys. Identity files are under `stateDir/mesh/`. |
@@ -117,9 +112,9 @@ The default socket is `$XDG_RUNTIME_DIR/pi-famulus/client.sock` when `XDG_RUNTIM
 
 A non-loopback `mcpListen` requires `mcpAllowNonLoopback: true` and a non-empty `mcpToken`. A webhook with a secret must use HTTPS or a loopback URL.
 
-The standalone hosted-server enrollment flow has been removed. During the temporary period before the legacy relay session itself is removed, an already-issued device credential may be supplied through `messaging.token` or loaded from a matching saved `device.json`. No command or `/famulus` action exchanges an enrollment token. Set `localOnly: true` explicitly if only same-machine messaging is wanted.
+Hosted enrollment is gone. Leftover `server` / `token` / `tlsInsecure` parse and are ignored. Mesh identity lives under `stateDir/mesh/`. Keep `device.json` `device_id`. Set `localOnly: true` for same-machine messaging only.
 
-`/famulus` distinguishes disabled messaging from connection failures and shows the latest relay error, including HTTP authentication failures. The plugin also reports failures without disabling shell, task or subagent features. Successful reconnection clears the previous connection error. While the relay is `disconnected` or `unavailable`, `/famulus` offers **Reconnect messaging now** (needs a current manager daemon), and the summary line shows a retry countdown. The pi footer shows one short line such as `msg: reconnecting · retry in 12s · <error>`, and a failure produces one notice per outage plus one when it is over, however the error text changes.
+`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes mesh dialers. Until mesh can reach other networks, messaging is same-LAN / local only.
 
 ## Environment variables
 
