@@ -774,6 +774,88 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
 }
 
 #[tokio::test]
+async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
+    let path = TestPath::new("terminal-expiry-race");
+    let clock = clock_at(1_000);
+    let policy = Policy {
+        queue_ttl: std::time::Duration::from_millis(500),
+        terminal_retention: std::time::Duration::from_millis(500),
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock.clone(), policy)
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+
+    let expires = store
+        .submit(&sender, message("expiry-wins", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &expires).await;
+    assert!(matches!(
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .as_slice(),
+        [Outbound::Delivery(_)]
+    ));
+    clock.manual().unwrap().advance(500);
+    assert_eq!(
+        store
+            .acknowledge(
+                &recipient,
+                DeliveryReceipt {
+                    message_id: "expiry-wins".into(),
+                    status: MessageStatus::Delivered,
+                },
+            )
+            .await,
+        Err(StoreError::InvalidTransition)
+    );
+    assert!(matches!(
+        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
+        [Outbound::Receipt(ReceiptAttempt {
+            status: MessageStatus::Expired,
+            ..
+        })]
+    ));
+
+    let delivered = store
+        .submit(&sender, message("ack-wins", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &delivered).await;
+    let attempt = store.claim_outbound(&recipient, 1).await.unwrap();
+    let Outbound::Delivery(attempt) = attempt.into_iter().next().unwrap() else {
+        panic!("expected delivery")
+    };
+    store
+        .acknowledge(
+            &recipient,
+            DeliveryReceipt {
+                message_id: attempt.message_id,
+                status: MessageStatus::Delivered,
+            },
+        )
+        .await
+        .unwrap();
+    clock.manual().unwrap().advance(500);
+    let maintenance = store.maintain().await.unwrap();
+    assert_eq!(maintenance.expired, 0);
+    assert_eq!(maintenance.collected, 2);
+    assert!(store
+        .submit(&sender, message("ack-wins", "pi/recipient", b"replacement"))
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
 async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them() {
     let path = TestPath::new("snapshot");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
