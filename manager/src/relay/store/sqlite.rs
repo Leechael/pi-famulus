@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
+const GLOBAL_MAINTENANCE_INDEXES: &str = include_str!("migrations/002_global_maintenance_indexes.sql");
 const BUSY_BACKOFFS_MS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
+const MAINTENANCE_BATCH_SIZE: usize = 64;
 
 struct ProcessLock {
     _file: File,
@@ -172,7 +174,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             |row| row.get(0),
         )
         .map_err(map_sql_error)?;
-    let current = if has_migration_table {
+    let mut current = if has_migration_table {
         connection
             .query_row(
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
@@ -197,6 +199,22 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             .map_err(|_| StoreError::Migration)?;
         transaction
             .execute_batch(INITIAL_MIGRATION)
+            .map_err(|_| StoreError::Migration)?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
+                params![1, crate::proto::now_ms() as i64],
+            )
+            .map_err(|_| StoreError::Migration)?;
+        transaction.commit().map_err(|_| StoreError::Migration)?;
+        current = 1;
+    }
+    if current == 1 {
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| StoreError::Migration)?;
+        transaction
+            .execute_batch(GLOBAL_MAINTENANCE_INDEXES)
             .map_err(|_| StoreError::Migration)?;
         transaction
             .execute(
@@ -285,16 +303,49 @@ fn verify_lease(transaction: &Transaction<'_>, lease: &ConnectionLease) -> Resul
     }
 }
 
+fn mark_expired(
+    transaction: &Transaction<'_>,
+    tenant_id: &str,
+    message_id: &str,
+    now: i64,
+) -> Result<bool, StoreError> {
+    let changed = transaction
+        .execute(
+            "UPDATE messages SET status = 'expired', updated_at_ms = ?3,\n               delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n             WHERE tenant_id = ?1 AND message_id = ?2 AND expires_at_ms <= ?3\n               AND status IN ('queued','accepted','held','unknown')",
+            params![tenant_id, message_id, now],
+        )
+        .map_err(map_sql_error)?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    transaction
+        .execute(
+            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n             VALUES (?1, ?2, 'expired', NULL, '{}', ?3)",
+            params![tenant_id, message_id, now],
+        )
+        .map_err(map_sql_error)?;
+    Ok(true)
+}
+
+fn expire_message_if_due(
+    transaction: &Transaction<'_>,
+    tenant_id: &str,
+    message_id: &str,
+    now: i64,
+) -> Result<bool, StoreError> {
+    mark_expired(transaction, tenant_id, message_id, now)
+}
+
 fn expire_due(transaction: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
     let mut due = Vec::new();
     {
         let mut statement = transaction
             .prepare(
-                "SELECT tenant_id, message_id FROM messages\n                 WHERE status IN ('queued','accepted','held','unknown') AND expires_at_ms <= ?1\n                 ORDER BY expires_at_ms, created_at_ms, message_id",
+                "SELECT tenant_id, message_id FROM messages\n                 WHERE status IN ('queued','accepted','held','unknown') AND expires_at_ms <= ?1\n                 ORDER BY expires_at_ms, created_at_ms, tenant_id, message_id LIMIT ?2",
             )
             .map_err(map_sql_error)?;
         let rows = statement
-            .query_map(params![now], |row| {
+            .query_map(params![now, MAINTENANCE_BATCH_SIZE as i64], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(map_sql_error)?;
@@ -302,21 +353,11 @@ fn expire_due(transaction: &Transaction<'_>, now: i64) -> Result<usize, StoreErr
             due.push(row.map_err(map_sql_error)?);
         }
     }
+    let mut expired = 0;
     for (tenant_id, message_id) in &due {
-        transaction
-            .execute(
-                "UPDATE messages SET status = 'expired', updated_at_ms = ?3,\n                   delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                 WHERE tenant_id = ?1 AND message_id = ?2\n                   AND status IN ('queued','accepted','held','unknown')",
-                params![tenant_id, message_id, now],
-            )
-            .map_err(map_sql_error)?;
-        transaction
-            .execute(
-                "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n                 VALUES (?1, ?2, 'expired', NULL, '{}', ?3)",
-                params![tenant_id, message_id, now],
-            )
-            .map_err(map_sql_error)?;
+        expired += usize::from(mark_expired(transaction, tenant_id, message_id, now)?);
     }
-    Ok(due.len())
+    Ok(expired)
 }
 
 fn receipt_token(lease: &ConnectionLease, message_id: String, event_id: i64) -> OutboundToken {
@@ -615,6 +656,7 @@ impl Store for SqliteStore {
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
             expire_due(&transaction, now)?;
+            expire_message_if_due(&transaction, &lease.tenant_id, &message.id, now)?;
 
             type Existing = (
                 String,
@@ -711,8 +753,8 @@ impl Store for SqliteStore {
             let (to_device_id, target_online) = target.ok_or(StoreError::NotFound)?;
             let count: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown')",
-                    params![lease.tenant_id, message.to_session],
+                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown') AND expires_at_ms > ?3",
+                    params![lease.tenant_id, message.to_session, now],
                     |row| row.get(0),
                 )
                 .map_err(map_sql_error)?;
@@ -732,8 +774,8 @@ impl Store for SqliteStore {
             }
             let backlog: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown')",
-                    params![lease.tenant_id, message.to_session],
+                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown') AND expires_at_ms > ?3",
+                    params![lease.tenant_id, message.to_session, now],
                     |row| row.get(0),
                 )
                 .map_err(map_sql_error)?;
@@ -809,8 +851,8 @@ impl Store for SqliteStore {
                 }
                 let blocked: i64 = transaction
                     .query_row(
-                        "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ('queued','accepted','held','unknown')\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
-                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                        "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ('queued','accepted','held','unknown') AND earlier.expires_at_ms > ?5\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
+                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), now],
                         |row| row.get(0),
                     )
                     .map_err(map_sql_error)?;
@@ -985,6 +1027,7 @@ impl Store for SqliteStore {
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
             expire_due(&transaction, now)?;
+            expire_message_if_due(&transaction, &lease.tenant_id, &receipt.message_id, now)?;
             let current: Option<(String, String)> = transaction
                 .query_row(
                     "SELECT to_device_id, status FROM messages WHERE tenant_id = ?1 AND message_id = ?2",
@@ -1033,8 +1076,8 @@ impl Store for SqliteStore {
             let cutoff = now.saturating_sub(retention);
             let collected = transaction
                 .execute(
-                    "DELETE FROM messages WHERE status IN ('delivered','read','refused','denied','dropped','expired')\n                     AND updated_at_ms <= ?1",
-                    params![cutoff],
+                    "DELETE FROM messages WHERE rowid IN (\n                       SELECT rowid FROM messages\n                       WHERE status IN ('delivered','read','refused','denied','dropped','expired')\n                         AND updated_at_ms < ?1\n                       ORDER BY updated_at_ms, tenant_id, message_id LIMIT ?2\n                     )",
+                    params![cutoff, MAINTENANCE_BATCH_SIZE as i64],
                 )
                 .map_err(map_sql_error)?;
             transaction.commit().map_err(map_sql_error)?;
