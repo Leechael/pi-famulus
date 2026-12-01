@@ -152,8 +152,7 @@ struct TtySignalGuard;
 impl TtySignalGuard {
     fn install() -> Self {
         use std::sync::atomic::Ordering;
-        let handler =
-            restore_tty_echo as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        let handler = restore_tty_echo as extern "C" fn(libc::c_int) as libc::sighandler_t;
         unsafe {
             PREV_SIGINT.store(libc::signal(libc::SIGINT, handler), Ordering::SeqCst);
             PREV_SIGTERM.store(libc::signal(libc::SIGTERM, handler), Ordering::SeqCst);
@@ -1124,7 +1123,7 @@ mod tests {
         let home = temp("lock-wait");
         let cfg = config_at(&home);
         create(&cfg, Some("rooty"), 8_000_000).unwrap();
-        let lock_path = home.join("mesh").join(".mesh-registry.lock");
+        let lock_path = home.join(".mesh-registry.lock");
         let holder = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

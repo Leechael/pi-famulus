@@ -46,7 +46,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const ADMISSION_CLOSE_REASON: &str = "not a member";
 const PROTOCOL_CLOSE_REASON: &str = "protocol error";
 const FIRST_SEEN_FILE: &str = "mesh-first-seen.json";
-const FIRST_SEEN_LOCK_FILE: &str = ".mesh-first-seen.lock";
+const FIRST_SEEN_LOCK_KIND: &str = "first-seen";
 const SEC_WEBSOCKET_EXTENSIONS: HeaderName = HeaderName::from_static("sec-websocket-extensions");
 
 #[cfg(test)]
@@ -366,7 +366,8 @@ impl FirstSeenLock {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         identity::private_dir(dir).map_err(|_| HandshakeError::Io)?;
-        let path = dir.join(FIRST_SEEN_LOCK_FILE);
+        let path = identity::sibling_lock_path(dir, FIRST_SEEN_LOCK_KIND)
+            .map_err(|_| HandshakeError::Io)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -404,7 +405,10 @@ impl FirstSeenLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join(FIRST_SEEN_LOCK_FILE))
+            .open(
+                identity::sibling_lock_path(dir, FIRST_SEEN_LOCK_KIND)
+                    .map_err(|_| HandshakeError::Io)?,
+            )
             .map_err(|_| HandshakeError::Io)?;
         // Blocking exclusive lock, released when the handle closes.
         file.lock().map_err(|_| HandshakeError::Io)?;
@@ -2194,10 +2198,7 @@ mod tests {
         });
         let mut stream = raw_websocket(address, &pair.member).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(
-            !server.is_finished(),
-            "hello timeout fired before 250 ms"
-        );
+        assert!(!server.is_finished(), "hello timeout fired before 250 ms");
         tokio::time::sleep(Duration::from_millis(2_750)).await;
         assert!(
             server.is_finished(),
@@ -2227,10 +2228,7 @@ mod tests {
             .unwrap();
         receive_hello(&mut stream, deadline).await.unwrap();
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(
-            !server.is_finished(),
-            "ready timeout fired before 250 ms"
-        );
+        assert!(!server.is_finished(), "ready timeout fired before 250 ms");
         tokio::time::sleep(Duration::from_millis(2_750)).await;
         assert!(
             server.is_finished(),
@@ -2818,14 +2816,13 @@ mod tests {
 
         establish(root.clone(), first_a.clone(), now_ms).await;
         #[cfg(unix)]
-        for file in [FIRST_SEEN_FILE, FIRST_SEEN_LOCK_FILE] {
+        for file in [
+            root_dir.path().join(FIRST_SEEN_FILE),
+            identity::sibling_lock_path(root_dir.path(), FIRST_SEEN_LOCK_KIND).unwrap(),
+        ] {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(root_dir.path().join(file))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "{file} must be owner-only");
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be owner-only", file.display());
         }
 
         let restarted_root = Arc::new(LocalIdentity::new(
@@ -3058,8 +3055,7 @@ mod tests {
             short.root.identity_dir.clone(),
             None,
         ));
-        let (listener, _) =
-            handshake_results(non_root, short.member.clone(), expired_at).await;
+        let (listener, _) = handshake_results(non_root, short.member.clone(), expired_at).await;
         assert_eq!(
             listener.err(),
             Some(HandshakeError::NotAMember(VerifyError::Expired)),
@@ -3074,13 +3070,8 @@ mod tests {
             .authority
             .create_invite(issued_at, 60_000, Vec::new())
             .unwrap();
-        let first = join_local(
-            first_dir.path(),
-            invite.expose_secret(),
-            "first",
-            issued_at,
-        )
-        .unwrap();
+        let first =
+            join_local(first_dir.path(), invite.expose_secret(), "first", issued_at).unwrap();
         let root = Arc::new(LocalIdentity::new(
             Arc::new(initialized.device),
             initialized.authority.root_spki().to_vec(),
@@ -3097,8 +3088,7 @@ mod tests {
             first_dir.path().to_path_buf(),
             None,
         ));
-        let (listener, _) =
-            handshake_results(root, first, issued_at + 60_000 + SKEW_MS).await;
+        let (listener, _) = handshake_results(root, first, issued_at + 60_000 + SKEW_MS).await;
         assert_eq!(
             listener.err(),
             Some(HandshakeError::NotAMember(VerifyError::DelegationExpired)),

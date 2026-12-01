@@ -33,7 +33,20 @@ const REGISTRY_FILE: &str = "mesh-registry.json";
 const MEMBERSHIP_FILE: &str = "mesh-membership.bin";
 const ISSUED_FILE: &str = "mesh-issued.json";
 const TRUST_FILE: &str = "mesh-trust.json";
-const REGISTRY_LOCK_FILE: &str = ".mesh-registry.lock";
+const REGISTRY_LOCK_KIND: &str = "registry";
+
+/// Path of an advisory lock file for the identity directory `dir`.
+///
+/// The lock lives next to the directory, never inside it: `forget_mesh` and
+/// the commit path rename the directory while holding the lock, and Windows
+/// refuses to rename a directory that contains a file with an open handle.
+pub(super) fn sibling_lock_path(dir: &Path, kind: &str) -> Result<PathBuf, IdentityError> {
+    let name = dir.file_name().ok_or(IdentityError::Io)?;
+    let mut file = std::ffi::OsString::from(".");
+    file.push(name);
+    file.push(format!("-{kind}.lock"));
+    Ok(dir.parent().unwrap_or_else(|| Path::new("")).join(file))
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MeshStamp {
@@ -293,7 +306,7 @@ impl RegistryLock {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         private_dir(dir)?;
-        let path = dir.join(REGISTRY_LOCK_FILE);
+        let path = sibling_lock_path(dir, REGISTRY_LOCK_KIND)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -331,7 +344,7 @@ impl RegistryLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join(REGISTRY_LOCK_FILE))
+            .open(sibling_lock_path(dir, REGISTRY_LOCK_KIND)?)
             .map_err(|_| IdentityError::Io)?;
         // Blocking exclusive lock, released when the handle closes.
         file.lock().map_err(|_| IdentityError::Io)?;
@@ -2250,6 +2263,39 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lock_files_live_outside_the_renamed_identity_dir() {
+        // Windows cannot rename a directory holding a file with an open
+        // handle, so no lock handle may point inside the identity dir.
+        let parent =
+            std::env::temp_dir().join(format!("pi-famulus-lockpath-{}", uuid::Uuid::new_v4()));
+        let dir = parent.join("mesh");
+        for kind in [REGISTRY_LOCK_KIND, "first-seen"] {
+            let path = sibling_lock_path(&dir, kind).unwrap();
+            assert!(
+                !path.starts_with(&dir),
+                "{} is inside {}",
+                path.display(),
+                dir.display()
+            );
+            assert_eq!(path.parent(), Some(parent.as_path()));
+        }
+        assert_ne!(
+            sibling_lock_path(&dir, REGISTRY_LOCK_KIND).unwrap(),
+            sibling_lock_path(&dir, "first-seen").unwrap()
+        );
+        let lock = RegistryLock::acquire(&dir).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().ends_with(".lock"),
+                "lock file inside dir"
+            );
+        }
+        drop(lock);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
     use super::*;
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
