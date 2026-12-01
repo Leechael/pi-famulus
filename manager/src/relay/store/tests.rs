@@ -684,6 +684,10 @@ async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
         [Outbound::Delivery(_)]
     ));
     store.replace_sessions(&recipient, vec![]).await.unwrap();
+    assert!(
+        store.claim_outbound(&recipient, 1).await.unwrap().is_empty(),
+        "an omitted target session remained dispatchable"
+    );
     store
         .replace_sessions(&recipient, vec![session("pi/recipient")])
         .await
