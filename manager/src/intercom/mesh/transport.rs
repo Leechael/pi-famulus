@@ -591,11 +591,24 @@ fn write_registry_under_gate<T, E>(
 ) -> Result<T, E> {
     let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
     let _gate = gate.lock().unwrap();
+    let previous = rt.state.lock().unwrap().mesh.stamp.clone();
     let before = mesh_dir_stamp(dir);
     let value = write()?;
     let after = mesh_dir_stamp(dir);
-    if own_registry_write(&before, &after) && identity::mesh_stamp(&rt.cfg.state_dir) == after {
-        rt.state.lock().unwrap().mesh.stamp = after;
+    if before == previous && own_registry_write(&before, &after) {
+        // The CLI uses a separate registry lock. If it revoked an active peer
+        // while we waited for that lock, don't mask the change with our stamp.
+        let peers: Vec<_> = {
+            let state = rt.state.lock().unwrap();
+            state.mesh.arbitration.values().filter_map(|row| {
+                state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone())
+            }).collect()
+        };
+        if RootAuthority::load(dir).is_ok_and(|root| {
+            peers.iter().all(|spki| matches!(root.is_revoked(spki), Ok(false)))
+        }) {
+            advance_own_stamp(rt, &previous, after);
+        }
     }
     Ok(value)
 }
@@ -607,13 +620,21 @@ fn write_membership_under_gate<T, E>(
 ) -> Result<T, E> {
     let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
     let _gate = gate.lock().unwrap();
+    let previous = rt.state.lock().unwrap().mesh.stamp.clone();
     let before = mesh_dir_stamp(dir);
     let value = write()?;
     let after = mesh_dir_stamp(dir);
-    if own_membership_write(&before, &after) && identity::mesh_stamp(&rt.cfg.state_dir) == after {
-        rt.state.lock().unwrap().mesh.stamp = after;
+    if before == previous && own_membership_write(&before, &after) {
+        advance_own_stamp(rt, &previous, after);
     }
     Ok(value)
+}
+
+fn advance_own_stamp(rt: &Shared, previous: &MeshStamp, after: MeshStamp) {
+    let mut state = rt.state.lock().unwrap();
+    if state.mesh.stamp == *previous && identity::mesh_stamp(&rt.cfg.state_dir) == after {
+        state.mesh.stamp = after;
+    }
 }
 
 async fn renew_loop(rt: Shared) {
@@ -2633,6 +2654,29 @@ mod tests {
             &super::engine::delivery_lanes(&rt, id),
         ).await;
         assert_eq!(response["code"], "refused", "{response}");
+    }
+
+    #[test]
+    fn registry_write_does_not_hide_an_external_revocation() {
+        use super::{fingerprint, mesh_dir_stamp, RootAuthority};
+        let temp = std::env::temp_dir().join(format!("famulus-transport-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.clone();
+        super::super::commands::create(&rt.cfg, Some("root"), 0).unwrap();
+        let dir = rt.cfg.state_dir.join("mesh");
+        let root = RootAuthority::load(&dir).unwrap();
+        let own_spki = root.list()[0].spki.clone();
+        let previous = mesh_dir_stamp(&dir);
+        rt.state.lock().unwrap().mesh.stamp = previous.clone();
+
+        // External CLI write between the last supervisor poll and our write.
+        RootAuthority::load(&dir).unwrap().revoke_fingerprint(&fingerprint(&own_spki)).unwrap();
+        super::write_registry_under_gate(&rt, &dir, || Ok::<_, ()>(())).unwrap();
+
+        assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
+        assert_ne!(mesh_dir_stamp(&dir), previous);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
