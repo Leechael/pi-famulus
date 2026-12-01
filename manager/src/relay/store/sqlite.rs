@@ -11,7 +11,7 @@ const SCHEMA_VERSION: i64 = 1;
 const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
 
 struct ProcessLock {
-    _guard: Mutex<fd_lock::RwLockWriteGuard<'static, File>>,
+    _file: File,
 }
 
 impl ProcessLock {
@@ -23,18 +23,11 @@ impl ProcessLock {
             .write(true)
             .open(path)
             .map_err(|_| StoreError::Unavailable)?;
-        let lock: &'static mut fd_lock::RwLock<File> =
-            Box::leak(Box::new(fd_lock::RwLock::new(file)));
-        let guard = lock.try_write().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                StoreError::Busy
-            } else {
-                StoreError::Unavailable
-            }
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => StoreError::Busy,
+            std::fs::TryLockError::Error(_) => StoreError::Unavailable,
         })?;
-        Ok(Self {
-            _guard: Mutex::new(guard),
-        })
+        Ok(Self { _file: file })
     }
 }
 
@@ -56,7 +49,7 @@ impl SqliteStore {
         clock: Clock,
         policy: Policy,
     ) -> Result<Self, StoreError> {
-        let path = path.as_ref().to_path_buf();
+        let path = canonical_database_path(path.as_ref())?;
         let opened = tokio::task::spawn_blocking(move || open_database(&path))
             .await
             .map_err(|_| StoreError::Unavailable)??;
@@ -82,10 +75,22 @@ impl SqliteStore {
     }
 }
 
-fn open_database(path: &Path) -> Result<Inner, StoreError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| StoreError::Unavailable)?;
+fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return std::fs::canonicalize(path).map_err(|_| StoreError::Unavailable);
     }
+    let file_name = path.file_name().ok_or(StoreError::InvalidInput)?;
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = match parent {
+        Some(parent) => parent.to_path_buf(),
+        None => std::env::current_dir().map_err(|_| StoreError::Unavailable)?,
+    };
+    std::fs::create_dir_all(&parent).map_err(|_| StoreError::Unavailable)?;
+    let parent = std::fs::canonicalize(parent).map_err(|_| StoreError::Unavailable)?;
+    Ok(parent.join(file_name))
+}
+
+fn open_database(path: &Path) -> Result<Inner, StoreError> {
     let lock_path = lock_path(path);
     let process_lock = ProcessLock::acquire(&lock_path)?;
     let mut connection = Connection::open(path).map_err(map_sql_error)?;
