@@ -101,7 +101,7 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 | `eventLogSize` | `4096` | Maximum retained bridge event-log entries. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
 | `mesh` | omitted | Optional mesh. Absent or no local identity: mesh is off and no extra port is bound. Reload is a daemon restart, same as other messaging keys. Identity files are under `stateDir/mesh/`. |
-| `mesh.listen` | `""` | `host:port` to accept mesh connections (3b2). Empty means dial only. |
+| `mesh.listen` | `""` | `host:port` to accept mesh connections. Empty means dial only. |
 | `mesh.peers` | `[]` | `{ "address": "host:port", "key": "<fingerprint or SPKI hex>" }`. Duplicate addresses are refused. A missing `key` is unpinned (the dialer reveals its presentation to whoever answers). |
 
 Each webhook endpoint has:

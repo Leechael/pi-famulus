@@ -1136,7 +1136,7 @@ pub fn forget_mesh(dir: &Path) -> Result<(), IdentityError> {
     Ok(())
 }
 
-/// Restore a root backup. See the 3b1 review table: clean homes get a new
+/// Restore a root backup. Clean homes get a new
 /// device credential; same-mesh members keep theirs; anything else is refused.
 pub fn restore_root(
     dir: &Path,

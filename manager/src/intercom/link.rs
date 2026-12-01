@@ -1,5 +1,5 @@
 use super::Push;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
@@ -195,12 +195,57 @@ impl ConnectionState {
     ) -> Option<oneshot::Sender<Value>> {
         self.pending.remove(&(generation, id.to_string()))
     }
+
+    /// Complete waiters for `generation`. Unwritten → unavailable; written → unknown.
+    pub(super) fn settle_generation(&mut self, generation: u64) {
+        let pending = std::mem::take(&mut self.pending);
+        let written = std::mem::take(&mut self.written);
+        for ((gen, pid), tx) in pending {
+            if gen != generation {
+                self.pending.insert((gen, pid), tx);
+                continue;
+            }
+            let code = if written.contains(&(gen, pid.clone())) {
+                "unknown"
+            } else {
+                "unavailable"
+            };
+            let _ = tx.send(json!({
+                "type": "error",
+                "id": pid,
+                "rpc_reply": true,
+                "code": code,
+                "message": "link closed"
+            }));
+        }
+        self.written
+            .extend(written.into_iter().filter(|(gen, _)| *gen != generation));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn settle_generation_unwritten_is_unavailable_written_is_unknown() {
+        let mut connection = ConnectionState::default();
+        let (tx_u, mut rx_u) = oneshot::channel();
+        let (tx_w, mut rx_w) = oneshot::channel();
+        let (tx_keep, mut rx_keep) = oneshot::channel();
+        connection.pending.insert((1, "u".into()), tx_u);
+        connection.pending.insert((1, "w".into()), tx_w);
+        connection.pending.insert((2, "keep".into()), tx_keep);
+        connection.written.insert((1, "w".into()));
+        connection.settle_generation(1);
+        let u = rx_u.try_recv().unwrap();
+        let w = rx_w.try_recv().unwrap();
+        assert_eq!(u["code"], "unavailable");
+        assert_eq!(w["code"], "unknown");
+        assert!(rx_keep.try_recv().is_err());
+        assert!(connection.pending.contains_key(&(2, "keep".into())));
+    }
 
     #[test]
     fn disconnect_removes_only_its_directory_and_order_is_stable() {

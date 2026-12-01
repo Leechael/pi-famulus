@@ -691,22 +691,17 @@ impl Runtime {
                 .copied();
             return Ok((row, link_id));
         }
-        match self.state.lock().unwrap().links.mesh_for_label(label) {
+        let state = self.state.lock().unwrap();
+        match state.links.mesh_for_label(label) {
             Err(candidates) => Err(format!(
                 "ambiguous machine {label:?}: candidates {candidates:?}"
             )),
             Ok(None) => Err(format!("unknown session {id}@{label}")),
+            Ok(Some(link_id)) if !state.links.contains(link_id) => {
+                Err(format!("unknown session {id}@{label}"))
+            }
             Ok(Some(link_id)) => {
-                let writer = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .links
-                    .get(link_id)
-                    .connection
-                    .writer
-                    .is_some();
-                if writer {
+                if state.links.get(link_id).connection.writer.is_some() {
                     return Err(format!("unknown session {id}@{label}"));
                 }
                 Ok((
