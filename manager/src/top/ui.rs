@@ -326,21 +326,26 @@ pub fn live_pill(state: &TopState) -> Vec<Span<'static>> {
 
 /// Mesh / messaging bridge: `● msg active · 1 peer · name`.
 pub fn messaging_spans(m: &crate::proto::MessagingStatus) -> Vec<Span<'static>> {
+    messaging_spans_with_width(m, usize::MAX)
+}
+
+fn messaging_spans_with_width(m: &crate::proto::MessagingStatus, width: usize) -> Vec<Span<'static>> {
     let (dot, color, label) = match m.state.as_str() {
         "active" => ("● ", OK, "active"),
         "localOnly" => ("◌ ", MUTED, "local-only"),
         "inactive" => ("○ ", DIM, "inactive"),
         "unavailable" => ("○ ", ERR, "unavailable"),
-        _ => ("○ ", DIM, "off"),
+        _ => ("○ ", DIM, "inactive"),
     };
     let mut spans = vec![sp(fg(color), dot), sp(fg(DIM), "msg "), sp(fg(color), label)];
     if m.state == "active" {
         spans.push(sp(fg(DIM), " · "));
         spans.push(sp(fg(TEXT), format!("{} peer{}", m.connected_peers, if m.connected_peers == 1 { "" } else { "s" })));
     }
-    if !m.name.is_empty() {
+    let name_room = width.saturating_sub(spans_width(&spans) + 3); // " · "
+    if name_room > 0 && !m.name.is_empty() {
         spans.push(sp(fg(DIM), " · "));
-        spans.push(sp(fg(TEXT), m.name.clone()));
+        spans.push(sp(fg(TEXT), fmt::truncate_width(&m.name, name_room)));
     }
     spans
 }
@@ -475,8 +480,9 @@ fn draw_overview(frame: &mut Frame, area: Rect, state: &TopState) {
         block = block.title_bottom(Line::from(left));
     }
     if let Some(m) = &h.messaging {
-        // Shares the bottom border with `pid · up`; dropped when they would collide.
-        let msg = trail(BOX_OVERVIEW, seg_bottom(BOX_OVERVIEW, messaging_spans(m)));
+        // Reserve the bottom-title border glyphs before fitting the device name.
+        let cap = room.saturating_sub(pid_w + 3);
+        let msg = trail(BOX_OVERVIEW, seg_bottom(BOX_OVERVIEW, messaging_spans_with_width(m, cap)));
         if pid_w + spans_width(&msg) <= room {
             block = block.title_bottom(Line::from(msg).right_aligned());
         }
@@ -2833,6 +2839,24 @@ mod tests {
             }
             assert!(text.contains("tree") || text.contains("pi-famulus"), "{c}x{r}: {text}");
         }
+    }
+
+    #[test]
+    fn overview_keeps_mesh_state_when_the_device_name_does_not_fit() {
+        let mut state = TopState::new(1_000, None, None);
+        state.apply(&snap(), &[], &HashMap::new());
+        state.header.pid = Some(12345);
+        state.header.messaging = Some(crate::proto::MessagingStatus {
+            state: "active".into(),
+            connected_peers: 2,
+            name: "long-device-name-that-does-not-fit".into(),
+            error: String::new(),
+        });
+        let narrow = render(100, 30, &mut state);
+        assert!(narrow.contains("msg active · 2 peers"), "{narrow}");
+        assert!(narrow.contains("· long…") && !narrow.contains("long-device-name-that-does-not-fit"), "{narrow}");
+        let wide = render(180, 30, &mut state);
+        assert!(wide.contains("msg active · 2 peers · long-device-name-that-does-not-fit"), "{wide}");
     }
 
     #[test]

@@ -343,16 +343,27 @@ impl Running {
     }
 }
 impl Runtime {
-    /// User-facing messaging state and number of connected mesh peers.
-    pub fn messaging_status(&self) -> (&'static str, usize) {
+    /// User-facing mesh state, connected peers, and any startup/listener error.
+    pub fn messaging_status(&self) -> (&'static str, usize, String) {
         if self.cfg.local_only {
-            return ("localOnly", 0);
+            return ("localOnly", 0, String::new());
         }
         let state = self.state.lock().unwrap();
-        if state.mesh.state == "active" {
-            ("active", state.mesh.mesh_links)
+        let mesh = &state.mesh;
+        if mesh.state == "active" {
+            let error = if mesh.listener.starts_with("bind failed:") {
+                format!("mesh listener {}", mesh.listener)
+            } else {
+                String::new()
+            };
+            ("active", mesh.mesh_links, error)
         } else {
-            ("inactive", 0)
+            let error = match mesh.reason.as_str() {
+                "" => String::new(),
+                "absent" => "mesh identity is missing".into(),
+                reason => format!("mesh identity unavailable: {reason}"),
+            };
+            ("inactive", 0, error)
         }
     }
     /// Skip the current mesh dial backoff and attempt configured peers now.

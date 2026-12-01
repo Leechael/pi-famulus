@@ -192,7 +192,7 @@ export interface MessagingStatus {
   name: string;
   /** Number of connected mesh peers. */
   connected_peers?: number;
-  /** Why the bridge could not start. */
+  /** Bridge startup or mesh identity/listener error. */
   error?: string;
 }
 

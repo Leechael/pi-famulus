@@ -3811,12 +3811,12 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
     let runtime = rt_slot.lock().unwrap().clone();
     match runtime {
         Some(rt) => {
-            let (mesh_state, connected_peers) = rt.messaging_status();
+            let (mesh_state, connected_peers, error) = rt.messaging_status();
             MessagingStatus {
                 state: mesh_state.into(),
                 name: rt.cfg.display_name(),
                 connected_peers,
-                error: String::new(),
+                error,
             }
         }
         None => {

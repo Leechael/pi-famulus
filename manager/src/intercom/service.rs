@@ -255,13 +255,6 @@ fn mcp_persist_plan(
     if listen_save.is_none() && token_save.is_none() {
         return (None, None, Vec::new());
     }
-    let mut fields = Vec::new();
-    if listen_save.is_some() {
-        fields.push("mcp_listen");
-    }
-    if token_save.is_some() {
-        fields.push("mcp_token");
-    }
     let would_save: Vec<&'static str> = [
         listen_save.is_some().then_some("mcp_listen to config"),
         token_save.is_some().then_some("mcp_token to config"),
@@ -311,7 +304,7 @@ fn validate_socket(service_sock: &Path, cli_sock: &Path, config_path: &Path) -> 
         return Err(format!("sock {:?} in {} is relative, but launchd starts the daemon from a different working directory; use an absolute path", service_sock, config_path.display()));
     }
     if clean_path(service_sock) != clean_path(cli_sock) {
-        return Err(format!("service will use socket {} but this command uses {}; set sock = {:?} in {} before installing", service_sock.display(), cli_sock.display(), cli_sock, config_path.display()));
+        return Err(format!("service will use socket {} but this command uses {}; set messaging.sock to {:?} in {} before installing", service_sock.display(), cli_sock.display(), cli_sock, config_path.display()));
     }
     Ok(())
 }
@@ -339,7 +332,6 @@ fn clean_path(path: &Path) -> PathBuf {
 
 async fn install(home: &Path, cfg: &Config) -> Result<(), String> {
     let detected = prepare(home, cfg).await?;
-    let _ = render_plist(&detected);
     let service_sock = launchd_socket(&read_config(&detected.config_path)?);
     validate_socket(&service_sock, &cfg.sock, &detected.config_path)?;
     reject_external_daemon(home, cfg).await?;
@@ -515,7 +507,7 @@ fn warn_config_permissions(path: &Path) {
         if let Ok(meta) = std::fs::metadata(path) {
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o600 {
-                eprintln!("warning: config file permissions are {mode:04o}; chmod 600 {} to protect its token", path.display());
+                eprintln!("warning: config file permissions are {mode:04o}; chmod 600 {} to protect its credentials", path.display());
             }
         }
     }
@@ -910,10 +902,21 @@ fn format_status(status: &Status, report: Option<&Value>, cli_sock: &Path, issue
     let field = |key: &str| report[key].as_str().unwrap_or("");
     let pid = report_pid(report);
     let socket = field("socket");
+    let mesh = &report["mesh"];
+    let reason = mesh["reason"].as_str().unwrap_or("");
+    let mesh_status = match mesh["state"].as_str() {
+        Some("active") => {
+            let peers = mesh["meshLinks"].as_u64().unwrap_or(0);
+            format!("active · {peers} peer{}", if peers == 1 { "" } else { "s" })
+        }
+        Some("inactive") if reason == "local_only" => "local-only".into(),
+        Some("inactive") if !reason.is_empty() => format!("inactive ({reason})"),
+        _ if mesh.is_object() => "inactive".into(),
+        _ => "not configured".into(),
+    };
     text.push_str(&format!(
-        "Daemon: {} (pid {pid})\nRelay: {}\nSocket: {socket}\n",
-        field("daemon"),
-        field("relay")
+        "Daemon: {} (pid {pid})\nMesh: {mesh_status}\nSocket: {socket}\n",
+        field("daemon")
     ));
     if !cli_sock.as_os_str().is_empty()
         && !socket.is_empty()
@@ -1507,10 +1510,14 @@ mod tests {
             log_path: "/client.log".into(),
             ..Status::default()
         };
-        let report = json!({"daemon":"running", "relay":"connected", "pid":456, "socket":"/other.sock", "supervised":false});
+        let report = json!({
+            "daemon":"running", "pid":456, "socket":"/other.sock", "supervised":false,
+            "mesh":{"state":"active","meshLinks":2}
+        });
         let text = format_status(&st, Some(&report), Path::new("/cli.sock"), "");
         assert!(text.starts_with("Launch agent: running (pid 123)\nInstalled: true\nPlist: /agent.plist\nLogs: /client.log\n"));
-        assert!(text.contains("Daemon: running (pid 456)\nRelay: connected\nSocket: /other.sock\n"));
+        assert!(text.contains("Daemon: running (pid 456)\nMesh: active · 2 peers\nSocket: /other.sock\n"));
+        assert!(!text.contains("Relay:"));
         assert!(
             text.contains("Warning: CLI socket /cli.sock differs from daemon socket /other.sock")
         );
@@ -1518,7 +1525,11 @@ mod tests {
             .contains("Warning: manager pid 456 is not supervised by the launch agent (pid 123)"));
         let leased =
             json!({"daemon":"running", "pid":456, "socket":"/cli.sock", "supervised":true});
-        assert!(!format_status(&st, Some(&leased), Path::new("/cli.sock"), "").contains("Warning"));
+        let no_mesh = format_status(&st, Some(&leased), Path::new("/cli.sock"), "");
+        assert!(no_mesh.contains("Mesh: not configured\n"));
+        assert!(!no_mesh.contains("Warning"));
+        let local = json!({"daemon":"running","pid":456,"mesh":{"state":"inactive","reason":"local_only"}});
+        assert!(format_status(&st, Some(&local), Path::new(""), "").contains("Mesh: local-only\n"));
         st.loaded = false;
         assert!(format_status(&st, Some(&leased), Path::new(""), "")
             .contains("is supervised outside the launch agent"));

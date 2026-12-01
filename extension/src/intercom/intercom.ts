@@ -282,9 +282,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     try {
       const { messaging } = await client.status();
       if (stopped || epoch !== expectedEpoch || !lastCtx || !useContext(lastCtx)) return;
-      if (!messaging || messaging.state === "inactive") {
-        updateMessagingError();
-      } else if (messaging.error || messaging.state === "unavailable") {
+      if (messaging && (messaging.error || messaging.state === "unavailable")) {
         setMessagingFooter(messagingFooter(messaging));
       } else {
         updateMessagingError();
