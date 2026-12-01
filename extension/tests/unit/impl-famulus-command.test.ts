@@ -91,10 +91,10 @@ function type(screen: Component, text: string) {
   for (const ch of text) screen.handleInput(ch);
 }
 
-function openMessagingToken(screen: Component) {
+function openMessagingMcpToken(screen: Component) {
   press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
-  press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // token
-  expect(screen.render(160).join("\n")).toContain("messaging.token");
+  press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // mcpToken
+  expect(screen.render(160).join("\n")).toContain("messaging.mcpToken");
 }
 
 describe("/famulus status", () => {
@@ -223,7 +223,7 @@ describe("/famulus settings", () => {
     } });
     expect(wide).toContain("Messaging:  connected · castle · 2 sessions unpublished");
     const shown = lines.join("\n").replace(/\s+/g, " ");
-    expect(shown).toContain("Unpublished: the relay assigns these sessions to another device");
+    expect(shown).toContain("Unpublished:");
     expect(shown).toContain("grok (claude/0fe3c5c0) owned by Cube");
     expect(shown).toContain("pi/b not listed");
     expect(shown).not.toContain("\u001b[31m");
@@ -309,69 +309,71 @@ describe("/famulus settings", () => {
     await runInteractive(configPath, (screen) => {
       press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
       section = screen.render(120).join("\n");
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // localOnly: false → true
+      press(screen, KEY.down, KEY.down, KEY.enter); // localOnly: false → true
       press(screen, KEY.esc, KEY.esc);
     });
     expect(section).toMatch(new RegExp(`name\\s+${hostname().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { localOnly: true } });
   });
 
-  it("shows only whether the legacy relay credential is set", async () => {
+  it("shows only whether the MCP token is set", async () => {
     const rows: string[] = [];
-    for (const config of [undefined, '{"messaging":{"token":"private-device-credential"}}\n']) {
+    for (const config of [undefined, '{"messaging":{"mcpToken":"private-mcp-token"}}\n']) {
       await runInteractive(freshConfig(config), (screen) => {
-        press(screen, KEY.down, KEY.down, KEY.down, KEY.enter, KEY.down, KEY.down, KEY.down);
+        press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
+        press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
         rows.push(screen.render(200).join("\n"));
         press(screen, KEY.esc, KEY.esc);
       });
     }
-    expect(rows[0]).toMatch(/token\s+not set/);
-    expect(rows[1]).toMatch(/token\s+set/);
-    expect(rows.join("\n")).not.toContain("private-device-credential");
+    expect(rows[0]).toMatch(/mcpToken\s+generated/);
+    expect(rows[1]).toMatch(/mcpToken\s+set/);
+    expect(rows.join("\n")).not.toContain("private-mcp-token");
     expect(rows.join("\n")).not.toContain("enroll");
   });
 
   it("never shows a stored secret", async () => {
-    const configPath = freshConfig('{"messaging":{"token":"s3cret-token"}}\n');
+    const configPath = freshConfig('{"messaging":{"mcpToken":"s3cret-token"}}\n');
     let screens: string[] = [];
     await runInteractive(configPath, (screen) => {
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter, KEY.down, KEY.down, KEY.down);
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
       screens.push(screen.render(120).join("\n"));
       press(screen, KEY.enter);
       screens.push(screen.render(120).join("\n"));
-      press(screen, KEY.enter); // empty keeps the token
+      press(screen, KEY.enter);
       press(screen, KEY.esc, KEY.esc);
     });
     expect(screens.join("\n")).not.toContain("s3cret-token");
-    expect(screens[0]).toMatch(/token\s+set/);
-    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { token: "s3cret-token" } });
+    expect(screens[0]).toMatch(/mcpToken\s+set/);
+    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { mcpToken: "s3cret-token" } });
   });
 
   it("cancelling the token prompt leaves configuration untouched", async () => {
-    const original = '{"messaging":{"enabled":false,"token":"existing-device-credential"},"logLevel":"debug"}\n';
+    const original = '{"messaging":{"enabled":false,"mcpToken":"existing-mcp-token"},"logLevel":"debug"}\n';
     const configPath = freshConfig(original);
     await runInteractive(configPath, (screen) => {
-      openMessagingToken(screen);
+      openMessagingMcpToken(screen);
       type(screen, "replacement-that-must-not-be-saved");
       press(screen, KEY.esc, KEY.esc, KEY.esc);
     });
     expect(readFileSync(configPath, "utf8")).toBe(original);
   });
 
-  it("stores an entered legacy device credential directly without displaying it", async () => {
+  it("stores an entered MCP token directly without displaying it", async () => {
     const configPath = freshConfig('{"messaging":{"enabled":false},"logLevel":"debug"}\n');
-    const credential = "private-legacy-device-credential";
+    const credential = "private-mcp-token";
     await runInteractive(configPath, (screen) => {
-      openMessagingToken(screen);
+      openMessagingMcpToken(screen);
       type(screen, credential);
       press(screen, KEY.enter);
       const rendered = screen.render(160).join("\n");
-      expect(rendered).toMatch(/token\s+set/);
+      expect(rendered).toMatch(/mcpToken\s+set/);
       expect(rendered).not.toContain(credential);
       press(screen, KEY.esc, KEY.esc);
     });
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({
-      messaging: { enabled: false, token: credential },
+      messaging: { enabled: false, mcpToken: credential },
       logLevel: "debug",
     });
   });

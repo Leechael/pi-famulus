@@ -1,6 +1,5 @@
 //! Black-box contracts for a daemon whose spawner went away and for the
-//! relay controls the extension drives: stdio redirect, reconnect-now,
-//! `retry_at_ms` and `device_id` in `status`.
+//! reconnect control the extension drives.
 #![cfg(unix)]
 
 mod common;
@@ -8,39 +7,10 @@ mod common;
 use common::*;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
-const S: fn(u64) -> Duration = Duration::from_secs;
-
-/// A relay that answers every upgrade with HTTP 401, which parks the
-/// daemon's reconnect loop for the 300s auth backoff. Counts the attempts.
-fn rejecting_relay() -> (String, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let counted = attempts.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            counted.fetch_add(1, Ordering::SeqCst);
-            let mut request = [0u8; 4096];
-            let _ = stream.read(&mut request);
-            let _ = stream.write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-        }
-    });
-    (format!("http://{address}"), attempts)
-}
-
-/// A real-time home whose manager config enables messaging toward `server`.
+/// A real-time home whose manager config enables messaging.
 fn messaging_home(name: &str, messaging: Value) -> Home {
     let home = Home::new_real(name);
     fs::set_permissions(&home.path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -80,18 +50,6 @@ fn status_conn(home: &Home) -> Conn {
     conn
 }
 
-fn messaging_status(conn: &mut Conn) -> Value {
-    conn.request_ok(json!({"type":"status"}))["messaging"].clone()
-}
-
-fn relay_log_lines(home: &Home) -> usize {
-    fs::read_to_string(home.path.join("manager.log"))
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| line.contains("intercom relay:"))
-        .count()
-}
-
 /// The extension spawns the daemon with pipes it reads; when that pi exits
 /// the peers vanish. The daemon must keep working and log to manager.log.
 #[test]
@@ -115,40 +73,6 @@ fn contention_line_still_reaches_the_spawners_pipe() {
         String::from_utf8_lossy(&output.stdout).contains("pi-famulus already running"),
         "{output:?}"
     );
-}
-
-#[test]
-fn status_reports_next_retry_and_reconnect_now_skips_the_backoff() {
-    let (server, attempts) = rejecting_relay();
-    let home = messaging_home("retry-at", json!({"server": server, "token": "bootstrap"}));
-    let _daemon = home.adopt(command(&home).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-    let mut conn = status_conn(&home);
-    assert!(poll_true(S(5), || attempts.load(Ordering::SeqCst) == 1));
-    let status = poll_until(S(5), || {
-        let status = messaging_status(&mut conn);
-        status["retry_at_ms"].is_u64().then_some(status)
-    })
-    .expect("a disconnected relay reports its next retry");
-    assert_eq!(status["state"], "disconnected", "{status}");
-    let now = proto_now_ms();
-    let retry_at = status["retry_at_ms"].as_u64().unwrap();
-    assert!(
-        retry_at > now + 250_000 && retry_at <= now + 301_000,
-        "auth failure backs off ~300s: retry_at={retry_at} now={now}"
-    );
-    let report = conn.request_ok(json!({"type":"messaging_reconnect"}));
-    assert!(report.get("error").is_none(), "{report}");
-    assert!(
-        poll_true(S(5), || attempts.load(Ordering::SeqCst) == 2),
-        "reconnect-now did not attempt before the backoff elapsed"
-    );
-}
-
-fn proto_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 #[test]

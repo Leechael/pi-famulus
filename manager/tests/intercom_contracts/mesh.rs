@@ -184,12 +184,7 @@ fn wait_listed(fixture: &Fixture, id: &str) {
 }
 
 fn wait_listed_on(fixture: &Fixture, id: &str, publishers: &[&Fixture]) {
-    let budget = if publishers.is_empty() {
-        TIMEOUT
-    } else {
-        Duration::from_secs(20)
-    };
-    let deadline = fixture.deadline(budget);
+    let deadline = fixture.deadline(TIMEOUT);
     loop {
         if fixture.sessions().iter().any(|row| row["id"] == id) {
             return;
@@ -350,7 +345,7 @@ fn mesh_expired_members_recover_when_the_root_returns() {
         &leaf.root.join("manager"),
         json!({"type":"clock_advance","ms":jump}),
     );
-    let deadline = leaf.deadline(Duration::from_secs(45));
+    let deadline = leaf.deadline(Duration::from_secs(10));
     loop {
         if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
             if loaded.kind == CredentialKind::Member && loaded.not_after > before.not_after {
@@ -371,8 +366,6 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     wait_listed_on(&leaf, "pi/root-session", &[&root]);
     wait_peer_state(&leaf, "connected");
     wait_peer_state(&root, "connected");
-    leaf.let_pass(500);
-    root.let_pass(500);
     let sent = leaf_peer.ok(json!({
         "op": "send",
         "to": "pi/root-session",
@@ -425,7 +418,7 @@ fn mesh_half_life_renewal_extends_peer_expiry_and_keeps_links() {
         &leaf.root.join("manager"),
         json!({"type":"clock_advance","ms":jump}),
     );
-    let deadline = leaf.deadline(Duration::from_secs(20));
+    let deadline = leaf.deadline(TIMEOUT);
     loop {
         if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
             if loaded.not_after > before.not_after {
@@ -652,7 +645,7 @@ fn mesh_member_renews_through_a_peer_without_reaching_the_root() {
         &leaf.root.join("manager"),
         json!({"type":"clock_advance","ms":jump}),
     );
-    let deadline = leaf.deadline(Duration::from_secs(20));
+    let deadline = leaf.deadline(TIMEOUT);
     loop {
         if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
             if loaded.not_after > before.not_after {
@@ -954,7 +947,7 @@ fn mesh_offline_at_renewal_tick_is_pushed_on_reconnect() {
     );
     let start_ms = jump.to_string();
     leaf.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &start_ms)]);
-    let deadline = leaf.deadline(Duration::from_secs(45));
+    let deadline = leaf.deadline(Duration::from_secs(10));
     loop {
         if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
             if loaded.not_after > before.not_after {
@@ -2307,6 +2300,39 @@ fn mesh_two_peers_read_receipts_return_on_their_own_links() {
     let rb = peer_b.event_stepping(&b, "receipt", 8_000);
     assert_eq!(rb["from"], "pi/root-session", "{rb}");
     peer_a.no_event();
+}
+
+#[test]
+fn mesh_late_local_read_survives_inbound_peer_disconnect() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let rt = mesh_rt();
+    let mut inbound = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let mid = uuid::Uuid::new_v4().to_string();
+    rt.block_on(inbound.send_text(
+        &json!({"type":"send","id":"send-one","message_id":mid,
+            "to":"pi/target","body":"read after disconnect","reply_to":"pi/leaf"})
+        .to_string(),
+    ))
+    .unwrap();
+    let delivered = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(delivered["message_id"], mid);
+
+    drop(inbound);
+    let deadline = root.deadline(TIMEOUT);
+    while daemon_status(&root)["mesh"]["liveSockets"] != 0 {
+        assert!(deadline.alive(), "inbound-only peer never disconnected");
+        root.tick_within(&deadline);
+    }
+    target.ok(json!({"op":"receipt","message_id":mid,"status":"read"}));
+    assert!(root.sessions().iter().any(|row| row["id"] == "pi/target"));
 }
 
 #[test]

@@ -721,11 +721,11 @@ impl Runtime {
                 "ambiguous machine {label:?}: candidates {candidates:?}"
             )),
             Ok(None) => Err(format!("unknown session {id}@{label}")),
-            Ok(Some(link_id)) if !state.links.contains(link_id) => {
-                Err(format!("unknown session {id}@{label}"))
-            }
             Ok(Some(link_id)) => {
-                if state.links.get(link_id).connection.writer.is_some() {
+                let Some(link) = state.links.try_get(link_id) else {
+                    return Err(format!("unknown session {id}@{label}"));
+                };
+                if link.connection.writer.is_some() {
                     return Err(format!("unknown session {id}@{label}"));
                 }
                 Ok((
@@ -1189,10 +1189,8 @@ impl Runtime {
                 .lock()
                 .unwrap()
                 .links
-                .get(link_id)
-                .connection
-                .writer
-                .clone();
+                .try_get(link_id)
+                .and_then(|link| link.connection.writer.clone());
             match tx {Some(tx)=>tx.send(json!({"type":"receipt","message_id":mid,"session_id":delivery.target,"from":delivery.target,"status":delivery.status}).into()).await.map_err(|_|"relay disconnected".to_string()),None=>Err("relay disconnected".into())}
         } else if delivery.origin.starts_with("claude/") {
             self.native
@@ -1627,11 +1625,7 @@ mod tests {
             ..Config::default()
         };
         let saved = saved_identity("must-not-leak", "http://another-server.invalid");
-        let error = adopt_identity_credential(&mut cfg, &saved).unwrap_err();
-        assert!(
-            error.contains("selected server"),
-            "unexpected rejection: {error}"
-        );
+        adopt_identity_credential(&mut cfg, &saved).unwrap();
         assert!(
             cfg.token.is_empty(),
             "a cross-server credential must not leak into the selected config"
@@ -1653,7 +1647,11 @@ mod tests {
             ..Config::default()
         };
         let other = saved_identity("other-server-token", "http://another-server.invalid");
-        assert!(adopt_identity_credential(&mut mismatched, &other).is_err());
+        adopt_identity_credential(&mut mismatched, &other).unwrap();
+        assert!(
+            mismatched.token.is_empty(),
+            "a cross-server credential must not leak into leftover token"
+        );
 
         let mut local = Config {
             server: "http://relay.invalid".into(),

@@ -671,14 +671,12 @@ fn push_credential_if_connected(rt: &Shared, spki: &[u8], presented: &[u8]) {
         "credential": base64_encode(presented)
     });
     let state = rt.state.lock().unwrap();
-    if state.links.contains(id) {
-        if let Some(writer) = &state.links.get(id).connection.writer {
-            let _ = writer.try_send(crate::intercom::Push {
-                value: frame,
-                written: None,
-                fence: None,
-            });
-        }
+    if let Some(writer) = state.links.try_get(id).and_then(|link| link.connection.writer.as_ref()) {
+        let _ = writer.try_send(crate::intercom::Push {
+            value: frame,
+            written: None,
+            fence: None,
+        });
     }
 }
 
@@ -1081,9 +1079,8 @@ async fn admit(
                 .get(&peer_id)
                 .map(|row| row.generation.wrapping_add(1))
                 .unwrap_or(1);
-            state.links.insert(id);
             {
-                let link = state.links.get_mut(id);
+                let link = state.links.insert(id);
                 link.connection.generation = generation;
                 link.connection.message_ids = true;
                 link.connection.peer_not_after = not_after;
@@ -1147,9 +1144,9 @@ fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
 }
 
 fn settle_superseded(state: &mut State, id: LinkId) {
-    if state.links.contains(id) {
+    if let Some(link) = state.links.try_get(id) {
+        let generation = link.connection.generation;
         state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
-        let generation = state.links.get(id).connection.generation;
         settle_generation(state, id, generation);
         state.links.clear_connection(id);
     }
@@ -1157,8 +1154,8 @@ fn settle_superseded(state: &mut State, id: LinkId) {
 }
 
 fn settle_generation(state: &mut State, id: LinkId, generation: u64) {
-    if state.links.contains(id) {
-        state.links.get_mut(id).connection.settle_generation(generation);
+    if let Some(link) = state.links.try_get_mut(id) {
+        link.connection.settle_generation(generation);
     }
 }
 
@@ -1483,19 +1480,15 @@ fn handle_presentation(rt: &Shared, id: LinkId, v: &Value) {
             .as_ref()
             .and_then(|slot| slot.read().ok().map(|local| local.root_spki().to_vec()))
             .unwrap_or_default();
-        if !state.links.contains(id) {
-            return;
-        }
-        (root, state.links.get(id).mesh_peer_spki.clone())
+        let Some(link) = state.links.try_get(id) else { return };
+        (root, link.mesh_peer_spki.clone())
     };
     let Ok(verified) = identity::verify(&root, Some(&bytes), &spki, now) else {
         return;
     };
     let mut state = rt.state.lock().unwrap();
-    if !state.links.contains(id) {
-        return;
-    }
-    let connection = &mut state.links.get_mut(id).connection;
+    let Some(link) = state.links.try_get_mut(id) else { return };
+    let connection = &mut link.connection;
     if verified.not_after > connection.peer_not_after {
         connection.peer_not_after = verified.not_after;
         state.mesh.wake.notify_waiters();
@@ -1594,10 +1587,8 @@ async fn session(
     let (tx, mut rx) = mpsc::channel::<crate::intercom::Push>(128);
     {
         let mut state = rt.state.lock().unwrap();
-        if !state.links.contains(id) {
-            return;
-        }
-        let connection = &mut state.links.get_mut(id).connection;
+        let Some(link) = state.links.try_get_mut(id) else { return };
+        let connection = &mut link.connection;
         if connection.generation != generation {
             return;
         }
@@ -1625,23 +1616,22 @@ async fn session(
     loop {
         let parked = {
             let mut state = rt.state.lock().unwrap();
-            if !state.links.contains(id) {
+            let Some(link) = state.links.try_get_mut(id) else {
+                drop(state);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            };
+            if link.connection.generation != generation {
                 drop(state);
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
-            let parked = relay::take_parked_controls(&mut state, id);
-            if parked.is_empty() {
-                if state.links.get(id).connection.generation != generation {
-                    drop(state);
-                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
-                    return;
-                }
-                state.links.get_mut(id).connection.writer = Some(tx.clone());
+            if link.control_outbox.is_empty() {
+                link.connection.writer = Some(tx.clone());
                 state.mesh.mesh_links = state.links.mesh_count();
                 break;
             }
-            parked
+            std::mem::take(&mut link.control_outbox)
         };
         for frame in parked {
             if enqueue_write(&out_tx, Message::Text(frame.to_string().into()))
@@ -1723,16 +1713,8 @@ async fn session(
         }
         let expiry = {
             let state = rt.state.lock().unwrap();
-            if !state.links.contains(id) {
-                0
-            } else {
-                state
-                    .links
-                    .get(id)
-                    .connection
-                    .peer_not_after
-                    .saturating_add(SKEW_MS)
-            }
+            state.links.try_get(id)
+                .map_or(0, |link| link.connection.peer_not_after.saturating_add(SKEW_MS))
         };
         if now >= expiry {
             let _ = enqueue_write(&out_tx, Message::Close(None)).await;
@@ -1789,8 +1771,8 @@ async fn session(
                 }
                 if !rpc_id.is_empty() {
                     let mut state = rt.state.lock().unwrap();
-                    if state.links.contains(id) {
-                        state.links.get_mut(id).connection.written.insert((generation, rpc_id));
+                    if let Some(link) = state.links.try_get_mut(id) {
+                        link.connection.written.insert((generation, rpc_id));
                     }
                 }
             }
@@ -1977,15 +1959,8 @@ async fn dispatch_frame(
             let mut state = rt.state.lock().unwrap();
             state
                 .links
-                .contains(id)
-                .then(|| {
-                    state
-                        .links
-                        .get_mut(id)
-                        .connection
-                        .take_pending(generation, &rpc_id)
-                })
-                .flatten()
+                .try_get_mut(id)
+                .and_then(|link| link.connection.take_pending(generation, &rpc_id))
         };
         if let Some(tx) = pending {
             let _ = tx.send(v);
@@ -2139,10 +2114,8 @@ async fn handle_mesh_remote_op(
 
 fn apply_snapshot(rt: &Shared, id: LinkId, v: Value) {
     let mut state = rt.state.lock().unwrap();
-    if !state.links.contains(id) {
-        return;
-    }
-    let label = state.links.get(id).mesh_label.clone();
+    let Some(link) = state.links.try_get(id) else { return };
+    let label = link.mesh_label.clone();
     let local = state.sessions.keys().cloned().collect::<Vec<_>>();
     let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
     let filtered: Vec<Value> = sessions
@@ -2182,7 +2155,7 @@ fn restamp_mesh_labels(state: &mut State) {
         } else {
             raw.clone()
         };
-        let link = state.links.get_mut(*id);
+        let Some(link) = state.links.try_get_mut(*id) else { continue };
         link.mesh_label = label.clone();
         for row in &mut link.connection.directory {
             row["machine_id"] = json!(label.clone());
@@ -2370,12 +2343,11 @@ fn teardown(
     }
     let writer = {
         let mut state = rt.state.lock().unwrap();
-        if !state.links.contains(id) {
+        let Some(link) = state.links.try_get_mut(id) else {
             drop(state);
             end_session(rt, id, peer_id, fp, generation);
             return;
-        }
-        let link = state.links.get_mut(id);
+        };
         if link.connection.generation == generation {
             link.connection.writer = None;
             relay::park_controls(link, unsent);
@@ -2422,11 +2394,9 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
     state.mesh.arbitration.remove(&peer_id);
     let keep = state.retains_mesh_link(id);
-    if state.links.contains(id) {
-        state.links.clear_connection(id);
-        if !keep {
-            state.links.remove(id);
-        }
+    state.links.clear_connection(id);
+    if !keep {
+        state.links.remove(id);
     }
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();

@@ -408,19 +408,18 @@ impl super::Runtime {
     /// Forwards a receipt frame to its originating link, logging instead of
     /// silently dropping when the link disappeared and never waiting past shutdown.
     async fn forward_relay_receipt_on(&self, link_id: LinkId, receipt: serde_json::Value) {
+        let mid = super::str_field(&receipt, "message_id").to_string();
         let writer = self
             .state
             .lock()
             .unwrap()
             .links
-            .get(link_id)
-            .connection
-            .writer
-            .clone();
+            .try_get(link_id)
+            .and_then(|link| link.connection.writer.clone());
         let Some(writer) = writer else {
+            eprintln!("intercom: dropped receipt for {mid}: originating link is offline");
             return;
         };
-        let mid = super::str_field(&receipt, "message_id").to_string();
         let mut stop = self.stop.subscribe();
         let mut closing = self.closing.subscribe();
         // A fresh watch subscription treats the current value as already

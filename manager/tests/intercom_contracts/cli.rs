@@ -38,7 +38,7 @@ fn non_ui_command_families_have_real_help_without_starting_daemon() {
             "removed command still appeared in CLI help: {removed}"
         );
     }
-    for removed in ["--server", "--insecure"] {
+    for removed in ["--server", "--insecure", "--token", "--save-token"] {
         assert!(
             !root_help.contains(removed),
             "dead relay flag still appeared in CLI help: {removed}"
@@ -251,13 +251,17 @@ fn service_print_keeps_original_macos_only_boundary_without_side_effects() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn service_print_preserves_selected_manager_home_and_safe_environment_without_saving_token() {
+fn service_print_supports_mesh_only_config_and_preserves_safe_environment() {
     let fixture = Fixture::new();
-    let before = fs::read(fixture.root.join("client.toml")).unwrap();
-    let secret = "print-only-secret<&>";
+    let config = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
+    fs::write(&config, format!("{text}\n[mesh]\nlisten = '127.0.0.1:0'\n")).unwrap();
+    let before = fs::read(&config).unwrap();
     let socket = fixture.root.join("existing-codex.sock");
     let output = fixture.run_env(
-        &["service", "print", "--save-token", "--token", secret],
+        &["service", "print"],
         &[
             ("HTTP_PROXY", "http://proxy.invalid:1234"),
             ("CODEX_APP_SERVER_SOCK", socket.to_str().unwrap()),
@@ -279,39 +283,15 @@ fn service_print_preserves_selected_manager_home_and_safe_environment_without_sa
     ));
     assert!(plist.contains("HTTP_PROXY") && plist.contains("http://proxy.invalid:1234"));
     assert!(plist.contains("CODEX_APP_SERVER_SOCK") && plist.contains(socket.to_str().unwrap()));
-    assert!(!plist.contains(secret) && !plist.contains("print-only-secret&lt;&amp;"));
     assert_eq!(
         fs::read(fixture.root.join("client.toml")).unwrap(),
         before,
-        "print saved a preview token"
+        "print changed mesh-only config"
     );
     assert!(!fixture
         .root
         .join("Library/LaunchAgents/com.pi-famulus.client.plist")
         .exists());
-    assert!(!fixture.sock.exists());
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn service_print_refuses_token_in_carried_environment_without_echoing_it() {
-    let fixture = Fixture::new();
-    let secret = "hidden-token<&>";
-    let proxy = format!("http://user:{secret}@proxy.invalid");
-    let output = fixture.run_env(
-        &["service", "print", "--save-token", "--token", secret],
-        &[("HTTP_PROXY", &proxy)],
-    );
-    assert!(!output.status.success());
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !all.contains(secret) && !all.contains("hidden-token&lt;&amp;"),
-        "service rejection disclosed the token"
-    );
     assert!(!fixture.sock.exists());
 }
 

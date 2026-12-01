@@ -10,8 +10,6 @@ pub struct Options {
     #[usage(long, global)]
     pub state_dir: Option<PathBuf>,
     #[usage(long, global)]
-    pub token: Option<String>,
-    #[usage(long, global)]
     pub name: Option<String>,
     #[usage(long, global)]
     pub mcp_listen: Option<String>,
@@ -21,8 +19,6 @@ pub struct Options {
     pub remote_messages: Option<String>,
     #[usage(long, global)]
     pub local_only: bool,
-    #[usage(long, global)]
-    pub save_token: bool,
 }
 
 impl Options {
@@ -31,13 +27,11 @@ impl Options {
         Self {
             sock: None,
             state_dir: None,
-            token: None,
             name: None,
             mcp_listen: None,
             mcp_token: None,
             remote_messages: None,
             local_only: false,
-            save_token: false,
         }
     }
 }
