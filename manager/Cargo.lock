@@ -894,6 +894,7 @@ dependencies = [
  "percent-encoding",
  "ratatui",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",
