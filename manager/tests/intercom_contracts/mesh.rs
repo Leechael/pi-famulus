@@ -3426,7 +3426,7 @@ fn simultaneous_dial_ends_with_one_link_each() {
 }
 
 fn established_tcp_for_pid(pid: u64) -> usize {
-    let output = std::process::Command::new("lsof")
+    let output = common::command("lsof")
         .args([
             "-nP",
             "-a",
