@@ -39,8 +39,14 @@ impl Clock {
         #[cfg(feature = "test-clock")]
         {
             if std::env::var("PI_FAMULUS_TEST_CLOCK").as_deref() == Ok("manual") {
+                let manual = std::sync::Arc::new(manual::Manual::default());
+                if let Ok(start) = std::env::var("PI_FAMULUS_TEST_CLOCK_START_MS") {
+                    if let Ok(ms) = start.parse::<u64>() {
+                        manual.set_now_ms(ms);
+                    }
+                }
                 return Clock {
-                    manual: Some(std::sync::Arc::new(manual::Manual::default())),
+                    manual: Some(manual),
                 };
             }
         }
