@@ -320,12 +320,22 @@ impl Drop for RegistryLock {
 }
 
 #[cfg(not(unix))]
-struct RegistryLock;
+struct RegistryLock(std::fs::File);
 
 #[cfg(not(unix))]
 impl RegistryLock {
-    fn acquire(_dir: &Path) -> Result<Self, IdentityError> {
-        Ok(Self)
+    fn acquire(dir: &Path) -> Result<Self, IdentityError> {
+        private_dir(dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(REGISTRY_LOCK_FILE))
+            .map_err(|_| IdentityError::Io)?;
+        // Blocking exclusive lock, released when the handle closes.
+        file.lock().map_err(|_| IdentityError::Io)?;
+        Ok(Self(file))
     }
 }
 
@@ -2218,7 +2228,9 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let high = hex_nibble(pair[0])?;
             let low = hex_nibble(pair[1])?;
