@@ -422,7 +422,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
             origin,
             reply_to,
         } => {
-            let origin = origin.filter(|value| !value.is_empty());
+            let origin = checked_endpoint_origin(origin)?;
             let reply_to = reply_to.filter(|value| !value.is_empty());
             let body = if message.is_empty() || message == ["-"] {
                 use std::io::Read;
@@ -725,6 +725,24 @@ fn session_matches(
             || text(row, "machine_name") == machine
             || text(row, "machine_id").starts_with(&format!("{machine}@"))
     }) && cwd.is_none_or(|cwd| text(row, "cwd").starts_with(cwd))
+}
+
+fn checked_endpoint_origin(origin: Option<String>) -> Result<Option<String>, String> {
+    let Some(origin) = origin.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if !origin.starts_with("webhook/") && super::valid_intercom_id(&origin) {
+        return Err(format!(
+            "--as names a webhook endpoint, not a session; cannot send as {origin:?}"
+        ));
+    }
+    let name = origin.strip_prefix("webhook/").unwrap_or(&origin);
+    if !crate::daemon::valid_session_id(name) {
+        return Err(
+            "--as must be an endpoint name using only letters, digits, '-', '_' or '.'".into(),
+        );
+    }
+    Ok(Some(origin))
 }
 
 fn codex_reply_to(id: Option<String>) -> Option<String> {
@@ -1051,6 +1069,23 @@ mod tests {
         );
         assert!(idle_watcher(Some(" ".into()), Some("thread".into())).is_err());
         assert!(idle_watcher(None, None).is_err());
+    }
+
+    #[test]
+    fn send_as_accepts_endpoint_names_and_rejects_session_ids() {
+        assert_eq!(checked_endpoint_origin(None).unwrap(), None);
+        assert_eq!(
+            checked_endpoint_origin(Some("alerts".into())).unwrap(),
+            Some("alerts".into())
+        );
+        assert_eq!(
+            checked_endpoint_origin(Some("webhook/alerts".into())).unwrap(),
+            Some("webhook/alerts".into())
+        );
+        let error = checked_endpoint_origin(Some("pi/session".into())).unwrap_err();
+        assert!(error.contains("not a session"), "{error}");
+        let error = checked_endpoint_origin(Some("bad/name/extra".into())).unwrap_err();
+        assert!(error.contains("endpoint name"), "{error}");
     }
 
     #[test]
