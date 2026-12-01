@@ -465,7 +465,8 @@ pub(super) fn rank(status: &str) -> u8 {
         "accepted" | "queued" => 1,
         "held" | "unknown" => 2,
         "delivered" => 3,
-        "read" | "refused" | "denied" | "expired" | "dropped" | "unavailable" => 4,
+        "read" | "refused" | "denied" | "expired" | "dropped" | "unavailable"
+        | "unknown_session" | "ambiguous" => 4,
         _ => 0,
     }
 }
@@ -473,6 +474,9 @@ impl Delivery {
     pub fn route_terminal(&self) -> bool {
         if self.origin.is_empty() {
             return false;
+        }
+        if matches!(self.status.as_str(), "unavailable" | "unknown_session" | "ambiguous") {
+            return true;
         }
         if self.target.starts_with("codex/")
             || self.target.starts_with("pi/") && !self.remote_native
