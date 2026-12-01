@@ -29,7 +29,7 @@ const START_SESSION: &str = "start_session";
 const SESSION_STATUS: &str = "session_status";
 const STOP_SESSION: &str = "stop_session";
 // Nothing larger than one relay frame can be delivered remotely.
-const MAX_BODY: usize = super::relay::MAX_FRAME;
+const MAX_BODY: usize = super::frame::MAX_FRAME;
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Reply = Response<Body>;
 
