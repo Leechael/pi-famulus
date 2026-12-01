@@ -1,4 +1,4 @@
-use super::{Delivery, State};
+use super::{link::LinkId, Delivery, State};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) fn normalize_drop_reason(reason: &str) -> &str {
@@ -20,6 +20,13 @@ pub struct InjectionDedup {
     seen: HashMap<String, Injected>,
     order: VecDeque<String>,
     inflight: HashMap<String, Inflight>,
+    sources: HashMap<String, InjectionSource>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InjectionSource {
+    Unknown,
+    Local,
+    Link(LinkId),
 }
 struct Inflight {
     done: tokio::sync::watch::Sender<bool>,
@@ -34,6 +41,7 @@ pub struct CarriedInjection {
     #[serde(default)]
     pub unknown: Option<String>,
 }
+
 impl InjectionDedup {
     pub(super) fn from_carried(entries: Vec<CarriedInjection>) -> Self {
         let mut dedup = Self::default();
@@ -49,6 +57,9 @@ impl InjectionDedup {
             if dedup.seen.insert(entry.id.clone(), injected).is_some() {
                 dedup.order.retain(|seen| *seen != entry.id);
             }
+            dedup
+                .sources
+                .insert(entry.id.clone(), InjectionSource::Unknown);
             dedup.order.push_back(entry.id);
         }
         dedup
@@ -94,6 +105,7 @@ impl State {
                 .unwrap_or(0);
             if let Some(evicted) = incoming.order.remove(settled) {
                 incoming.seen.remove(&evicted);
+                incoming.sources.remove(&evicted);
             }
         }
     }
@@ -122,6 +134,8 @@ impl Drop for InjectionAttempt<'_> {
         };
         if let Some(unknown) = unknown {
             state.remember_injection(&self.id, &self.target, unknown);
+        } else {
+            state.incoming.sources.remove(&self.id);
         }
         if let Some(inflight) = inflight {
             inflight.done.send_replace(true);
@@ -129,8 +143,41 @@ impl Drop for InjectionAttempt<'_> {
     }
 }
 impl super::Runtime {
+    pub(super) async fn inject_from_link(
+        &self,
+        link_id: LinkId,
+        target: &serde_json::Value,
+        frame: serde_json::Value,
+        mode: &str,
+        pinned: bool,
+        fence: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<String, String> {
+        self.inject_with_source(
+            InjectionSource::Link(link_id),
+            target,
+            frame,
+            mode,
+            pinned,
+            fence,
+        )
+        .await
+    }
+
     pub(super) async fn inject_local(
         &self,
+        target: &serde_json::Value,
+        frame: serde_json::Value,
+        mode: &str,
+        pinned: bool,
+        fence: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<String, String> {
+        self.inject_with_source(InjectionSource::Local, target, frame, mode, pinned, fence)
+            .await
+    }
+
+    async fn inject_with_source(
+        &self,
+        source: InjectionSource,
         target: &serde_json::Value,
         frame: serde_json::Value,
         mode: &str,
@@ -147,17 +194,16 @@ impl super::Runtime {
         let mut attempt = loop {
             let waiter = {
                 let mut state = self.state.lock().unwrap();
-                if let Some(seen) = state.incoming.seen.get(mid).cloned() {
+                let seen = state.incoming.seen.get(mid).cloned();
+                if let Some(seen) = &seen {
                     if seen.target != id {
                         return Err(format!(
                             "injection identity conflict: message id {mid:?} is already settled for target {:?}",
                             seen.target
                         ));
                     }
-                    state.remember_injection(mid, &seen.target, seen.unknown.clone());
-                    return seen.unknown.map_or(Ok("delivered".into()), Err);
                 }
-                if let Some(inflight) = state.incoming.inflight.get(mid) {
+                let waiter = if let Some(inflight) = state.incoming.inflight.get(mid) {
                     if inflight.target != id {
                         return Err(format!(
                             "injection identity conflict: message id {mid:?} is already in flight for target {:?}",
@@ -166,18 +212,34 @@ impl super::Runtime {
                     }
                     Some(inflight.done.subscribe())
                 } else {
-                    if !mid.is_empty() {
-                        state.incoming.inflight.insert(
-                            mid.to_string(),
-                            Inflight {
-                                done: tokio::sync::watch::channel(false).0,
-                                target: id.to_string(),
-                                read: false,
-                            },
-                        );
-                    }
                     None
+                };
+                if !mid.is_empty() {
+                    match state.incoming.sources.get(mid) {
+                        Some(InjectionSource::Unknown) | None => {
+                            state.incoming.sources.insert(mid.to_string(), source);
+                        }
+                        Some(existing) if *existing != source => {
+                            return Err("injection source identity conflict".into())
+                        }
+                        Some(_) => {}
+                    }
                 }
+                if let Some(seen) = seen {
+                    state.remember_injection(mid, &seen.target, seen.unknown.clone());
+                    return seen.unknown.map_or(Ok("delivered".into()), Err);
+                }
+                if waiter.is_none() && !mid.is_empty() {
+                    state.incoming.inflight.insert(
+                        mid.to_string(),
+                        Inflight {
+                            done: tokio::sync::watch::channel(false).0,
+                            target: id.to_string(),
+                            read: false,
+                        },
+                    );
+                }
+                waiter
             };
             match waiter {
                 Some(mut done) => {
@@ -233,7 +295,7 @@ impl super::Runtime {
         } else {
             super::str_field(frame, "status")
         };
-        let route = {
+        let (route, reply_link) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
             let admitted = state
@@ -251,7 +313,16 @@ impl super::Runtime {
                 // delivery notifications do not prove the frame was injected.
                 state.settle_injection_on_read(mid, reporter, true);
             }
-            route
+            let reply_link = state
+                .incoming
+                .sources
+                .get(mid)
+                .and_then(|source| match source {
+                    InjectionSource::Link(link_id) => Some(*link_id),
+                    InjectionSource::Unknown | InjectionSource::Local => None,
+                })
+                .or_else(|| state.links.sole_link());
+            (route, reply_link)
         };
         if route {
             self.receipt_with_reason(
@@ -272,7 +343,9 @@ impl super::Runtime {
         ) {
             receipt["drop_reason"] = serde_json::json!(reason);
         }
-        self.forward_relay_receipt(receipt).await;
+        if let Some(reply_link) = reply_link {
+            self.forward_relay_receipt_on(reply_link, receipt).await;
+        }
     }
     /// Settle every unread (non-terminal) delivery targeted at `target` as
     /// dropped: the recipient's session is gone for good (its connection
@@ -293,7 +366,7 @@ impl super::Runtime {
         }
     }
     pub(super) async fn local_receipt(&self, mid: &str, reporter: &str, status: &str) {
-        let route = {
+        let (route, reply_link) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
             let admitted = state
@@ -307,22 +380,42 @@ impl super::Runtime {
             if status == "read" {
                 state.settle_injection_on_read(mid, reporter, false);
             }
-            route
+            let reply_link = state
+                .incoming
+                .sources
+                .get(mid)
+                .and_then(|source| match source {
+                    InjectionSource::Link(link_id) => Some(*link_id),
+                    InjectionSource::Unknown | InjectionSource::Local => None,
+                })
+                .or_else(|| state.links.sole_link());
+            (route, reply_link)
         };
         if route {
             self.receipt(mid, reporter, status).await;
             return;
         }
         self.record_status(mid, status, false);
-        self.forward_relay_receipt(
-            serde_json::json!({"type":"receipt","from":reporter,"message_id":mid,"status":status}),
-        )
-        .await;
+        if let Some(reply_link) = reply_link {
+            self.forward_relay_receipt_on(
+                reply_link,
+                serde_json::json!({"type":"receipt","from":reporter,"message_id":mid,"status":status}),
+            )
+            .await;
+        }
     }
-    /// Forwards a receipt frame to the relay, logging instead of silently
-    /// dropping when the relay disappeared and never waiting past shutdown.
-    async fn forward_relay_receipt(&self, receipt: serde_json::Value) {
-        let writer = self.state.lock().unwrap().links.legacy().connection.writer.clone();
+    /// Forwards a receipt frame to its originating link, logging instead of
+    /// silently dropping when the link disappeared and never waiting past shutdown.
+    async fn forward_relay_receipt_on(&self, link_id: LinkId, receipt: serde_json::Value) {
+        let writer = self
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .get(link_id)
+            .connection
+            .writer
+            .clone();
         let Some(writer) = writer else {
             return;
         };
@@ -523,17 +616,18 @@ impl State {
         reply_relay: bool,
         now: u64,
     ) -> Result<(), String> {
+        let reply_link = reply_relay.then_some(LinkId::LegacyRelay);
         self.prune_deliveries(now);
         if let Some(existing) = self.messages.get(id) {
             if existing.origin != origin
                 || existing.target != target
-                || existing.reply_relay != reply_relay
+                || existing.reply_link != reply_link
             {
                 return Err("delivery identity conflict".into());
             }
             return Ok(());
         }
-        let tracked = reply_relay
+        let tracked = reply_link.is_some()
             || !remote
                 && (target.starts_with("pi/")
                     || target.starts_with("claude/")
@@ -580,8 +674,9 @@ impl State {
                 retry_delay: 0,
                 forwarding: false,
                 drop_reason: String::new(),
-                reply_relay,
-                remote_native: remote && origin.starts_with("claude/") && !reply_relay,
+                reply_link,
+                outbound_link: None,
+                remote_native: remote && origin.starts_with("claude/") && reply_link.is_none(),
                 target_endpoint: None,
                 origin_endpoint: None,
                 reply_endpoint: None,
@@ -621,6 +716,22 @@ impl State {
     }
     pub fn active(&self, id: &str) -> bool {
         self.pending_local.contains(id) || self.pending_remote.contains(id)
+    }
+    pub(super) fn relay_receipt_origin(
+        &self,
+        link_id: LinkId,
+        mid: &str,
+        reporter: &str,
+        origin: &str,
+    ) -> Option<String> {
+        self.messages
+            .get(mid)
+            .filter(|delivery| {
+                delivery.outbound_link == Some(link_id)
+                    && delivery.target == reporter
+                    && delivery.origin == origin
+            })
+            .map(|delivery| delivery.origin.clone())
     }
     pub fn commit_delivery(&mut self, id: &str, token: &std::sync::Arc<()>) {
         if self.messages.get(id).is_some_and(|delivery| {
@@ -727,6 +838,179 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn injection_source_is_bound_at_admission() {
+        let rt = runtime();
+        let target = json!({"id":"pi/target","machine_id":"local-host","harness":"pi"});
+        let frame = json!({"type":"deliver","message_id":"same-injection"});
+        let (tx, mut rx) = mpsc::channel(1);
+        rt.state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert("pi/target".into(), session(tx, 1, 1));
+        let writer = tokio::spawn(async move {
+            let push = rx.recv().await.unwrap();
+            push.written.unwrap().send(Ok(())).unwrap();
+        });
+        assert_eq!(
+            rt.inject_local(&target, frame.clone(), "", false, None)
+                .await
+                .unwrap(),
+            "delivered"
+        );
+        writer.await.unwrap();
+        assert_eq!(
+            rt.inject_from_link(LinkId::Synthetic, &target, frame, "", false, None)
+                .await
+                .unwrap_err(),
+            "injection source identity conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn definitive_injection_failure_releases_its_source_binding() {
+        let rt = runtime();
+        let target = json!({"id":"pi/missing","machine_id":"local-host","harness":"pi"});
+        let frame = json!({"type":"deliver","message_id":"retryable-injection"});
+        assert!(rt
+            .inject_local(&target, frame.clone(), "", false, None)
+            .await
+            .is_err());
+        let error = rt
+            .inject_from_link(LinkId::Synthetic, &target, frame, "", false, None)
+            .await
+            .unwrap_err();
+        assert_ne!(error, "injection source identity conflict");
+        assert!(!rt
+            .state
+            .lock()
+            .unwrap()
+            .incoming
+            .sources
+            .contains_key("retryable-injection"));
+    }
+
+    #[tokio::test]
+    async fn receipt_with_reason_replies_only_on_the_deliverys_link() {
+        let rt = runtime();
+        let (legacy_tx, mut legacy_rx) = mpsc::channel(1);
+        let (synthetic_tx, mut synthetic_rx) = mpsc::channel(1);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert_synthetic();
+            state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+            state.links.get_mut(LinkId::Synthetic).connection.writer = Some(synthetic_tx);
+            state
+                .admit(
+                    "linked-receipt",
+                    "pi/origin",
+                    "pi/target",
+                    false,
+                    false,
+                    rt.clock.now_ms(),
+                )
+                .unwrap();
+            let delivery = state.messages.get_mut("linked-receipt").unwrap();
+            delivery.reply_link = Some(LinkId::Synthetic);
+        }
+        rt.receipt_with_reason("linked-receipt", "pi/target", "read", "")
+            .await;
+        let receipt = tokio::time::timeout(Duration::from_secs(1), synthetic_rx.recv())
+            .await
+            .expect("receipt_with_reason did not use the delivery link")
+            .expect("synthetic receipt writer closed");
+        assert_eq!(receipt.value["message_id"], "linked-receipt");
+        assert!(legacy_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn inbound_receipt_cannot_settle_an_outbound_delivery_from_another_link() {
+        let rt = runtime();
+        let mut state = rt.state.lock().unwrap();
+        state
+            .admit(
+                "outbound",
+                "pi/origin",
+                "pi/target",
+                true,
+                false,
+                rt.clock.now_ms(),
+            )
+            .unwrap();
+        state.messages.get_mut("outbound").unwrap().outbound_link = Some(LinkId::Synthetic);
+        assert!(state
+            .relay_receipt_origin(LinkId::LegacyRelay, "outbound", "pi/target", "pi/origin",)
+            .is_none());
+        assert_eq!(
+            state.relay_receipt_origin(LinkId::Synthetic, "outbound", "pi/target", "pi/origin",),
+            Some("pi/origin".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_provenance_is_not_guessed_when_multiple_links_exist() {
+        let rt = runtime();
+        let (legacy_tx, mut legacy_rx) = mpsc::channel(1);
+        let (synthetic_tx, mut synthetic_rx) = mpsc::channel(1);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert_synthetic();
+            state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+            state.links.get_mut(LinkId::Synthetic).connection.writer = Some(synthetic_tx);
+        }
+
+        rt.local_receipt("evicted-source", "pi/target", "read")
+            .await;
+        assert!(legacy_rx.try_recv().is_err());
+        assert!(synthetic_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn inbound_receipt_returns_on_its_originating_link() {
+        let rt = runtime();
+        let (legacy_tx, mut legacy_rx) = mpsc::channel(2);
+        let (synthetic_tx, mut synthetic_rx) = mpsc::channel(2);
+        let (target_tx, mut target_rx) = mpsc::channel(1);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert_synthetic();
+            state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+            state.links.get_mut(LinkId::Synthetic).connection.writer = Some(synthetic_tx);
+            state
+                .sessions
+                .insert("pi/target".into(), session(target_tx, 1, 1));
+        }
+        let delivered = tokio::spawn(async move {
+            let push = target_rx.recv().await.unwrap();
+            push.written.unwrap().send(Ok(())).unwrap();
+        });
+
+        let target = json!({"id":"pi/target","machine_id":"local-host","harness":"pi"});
+        assert_eq!(
+            rt.inject_from_link(
+                LinkId::Synthetic,
+                &target,
+                json!({"type":"deliver","message_id":"from-synthetic"}),
+                "",
+                false,
+                None,
+            )
+            .await
+            .unwrap(),
+            "delivered"
+        );
+        delivered.await.unwrap();
+        rt.local_receipt("from-synthetic", "pi/target", "read")
+            .await;
+        let receipt = tokio::time::timeout(Duration::from_secs(1), synthetic_rx.recv())
+            .await
+            .expect("receipt did not arrive on its originating synthetic link")
+            .expect("synthetic link writer closed before the receipt arrived");
+        assert_eq!(receipt.value["message_id"], "from-synthetic");
+        assert!(legacy_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn codex_origin_terminal_receipts_consume_without_a_pi_connection_or_model_turn() {
         let rt = runtime();
         for (mid, target, status) in [
@@ -798,6 +1082,7 @@ mod tests {
             .send_resolved(
                 "pi/origin",
                 json!({"id":"webhook/reject","harness":"webhook"}),
+                None,
                 "actual rejected webhook body",
                 "",
                 mid,
@@ -1475,7 +1760,15 @@ mod tests {
             state.remember_injection("unknown", "pi/other", Some("outcome unknown".into()));
             state.incoming.carried()
         };
-        let carried = serde_json::from_value(serde_json::to_value(carried).unwrap()).unwrap();
+        let encoded = serde_json::to_value(&carried).unwrap();
+        assert!(encoded.as_array().unwrap().iter().all(|entry| {
+            entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| ["id", "target", "unknown"].contains(&key.as_str()))
+        }));
+        let carried = serde_json::from_value(encoded).unwrap();
         let restored = InjectionDedup::from_carried(carried);
         assert_eq!(restored.order, ["delivered", "unknown"]);
         assert_eq!(restored.seen["delivered"].target, "pi/target");
@@ -1484,6 +1777,56 @@ mod tests {
         assert_eq!(
             restored.seen["unknown"].unknown.as_deref(),
             Some("outcome unknown")
+        );
+    }
+
+    #[tokio::test]
+    async fn carried_dedup_binds_unknown_provenance_on_first_valid_replay() {
+        let carried = vec![CarriedInjection {
+            id: "carried".into(),
+            target: "pi/target".into(),
+            unknown: None,
+        }];
+        let target = json!({"id":"pi/target","harness":"pi"});
+        let frame = json!({"type":"deliver","message_id":"carried"});
+
+        let local = runtime();
+        local.state.lock().unwrap().incoming = InjectionDedup::from_carried(carried.clone());
+        assert_eq!(
+            local
+                .inject_local(&target, frame.clone(), "", false, None)
+                .await
+                .unwrap(),
+            "delivered"
+        );
+        assert_eq!(
+            local.state.lock().unwrap().incoming.sources["carried"],
+            InjectionSource::Local
+        );
+
+        let linked = runtime();
+        linked.state.lock().unwrap().incoming = InjectionDedup::from_carried(carried);
+        assert!(linked
+            .inject_from_link(
+                LinkId::Synthetic,
+                &json!({"id":"pi/other","harness":"pi"}),
+                frame.clone(),
+                "",
+                false,
+                None,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            linked
+                .inject_from_link(LinkId::Synthetic, &target, frame, "", false, None)
+                .await
+                .unwrap(),
+            "delivered"
+        );
+        assert_eq!(
+            linked.state.lock().unwrap().incoming.sources["carried"],
+            InjectionSource::Link(LinkId::Synthetic)
         );
     }
 
@@ -1685,11 +2028,20 @@ mod tests {
         let rt = runtime();
         let (tx, _rx) = mpsc::channel(1);
         tx.send(json!({"type":"fill"}).into()).await.unwrap();
-        rt.state.lock().unwrap().links.get_mut(super::super::link::LinkId::LegacyRelay).connection.writer = Some(tx);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get_mut(super::super::link::LinkId::LegacyRelay)
+            .connection
+            .writer = Some(tx);
         rt.stop.send_replace(true);
         tokio::time::timeout(
             Duration::from_millis(100),
-            rt.forward_relay_receipt(json!({"message_id":"already-stopped"})),
+            rt.forward_relay_receipt_on(
+                LinkId::LegacyRelay,
+                json!({"message_id":"already-stopped"}),
+            ),
         )
         .await
         .expect("a pre-existing stop signal left receipt forwarding blocked");

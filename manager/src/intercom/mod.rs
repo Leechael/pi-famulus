@@ -95,7 +95,8 @@ pub struct Delivery {
     pub retry_delay: u64,
     pub forwarding: bool,
     pub drop_reason: String,
-    pub reply_relay: bool,
+    reply_link: Option<link::LinkId>,
+    outbound_link: Option<link::LinkId>,
     pub remote_native: bool,
     pub target_endpoint: Option<Value>,
     pub origin_endpoint: Option<Value>,
@@ -153,6 +154,7 @@ pub struct Idle {
     pub backend: String,
     pub remote_origin: String,
     pub remote_machine: String,
+    remote_link: Option<link::LinkId>,
     pub native: bool,
     pub source_identity: String,
     pub admitting: bool,
@@ -527,14 +529,25 @@ impl Runtime {
             s.events.pop_front();
         }
     }
-    pub async fn directory(&self) -> Vec<Value> {
-        let (mut rows, remote): (Vec<Value>, Vec<Value>) = {
+    async fn directory_with_routes(&self) -> (Vec<Value>, HashMap<(String, String), link::LinkId>) {
+        let (mut rows, routed): (Vec<Value>, Vec<(link::LinkId, Value)>) = {
             let s = self.state.lock().unwrap();
             (
                 s.sessions.values().map(|s| s.value.clone()).collect(),
-                s.links.directory_rows(),
+                s.links.routed_directory_rows(),
             )
         };
+        let mut candidate_routes = HashMap::new();
+        let mut remote = Vec::with_capacity(routed.len());
+        for (link_id, row) in routed {
+            candidate_routes
+                .entry((
+                    str_field(&row, "id").to_string(),
+                    str_field(&row, "machine_id").to_string(),
+                ))
+                .or_insert(link_id);
+            remote.push(row);
+        }
         rows.extend(self.native.list().await);
         herdr::overlay(self, &mut rows).await;
         for ep in &self.cfg.endpoints {
@@ -549,32 +562,47 @@ impl Runtime {
         }
         rows.sort_by(|a, b| str_field(a, "id").cmp(str_field(b, "id")));
         rows.dedup_by(|a, b| a["id"] == b["id"]);
-        rows
+        let routes = accepted_routes(&rows, &candidate_routes, &self.machine);
+        (rows, routes)
+    }
+    pub async fn directory(&self) -> Vec<Value> {
+        self.directory_with_routes().await.0
     }
     pub fn local_agent(&self, row: &Value) -> bool {
         (str_field(row, "machine_id").is_empty() || str_field(row, "machine_id") == self.machine)
             && row["all"] != true
             && ["pi", "claude", "codex"].contains(&str_field(row, "harness"))
     }
+    async fn resolve_with_link(&self, to: &str) -> Result<(Value, Option<link::LinkId>), String> {
+        let (rows, routes) = self.directory_with_routes().await;
+        let row = if let Some(v) = rows.iter().find(|v| str_field(v, "id") == to) {
+            v.clone()
+        } else {
+            let matches: Vec<_> = rows
+                .into_iter()
+                .filter(|v| {
+                    str_field(v, "name") == to
+                        || str_field(v, "name")
+                            .to_lowercase()
+                            .contains(&to.to_lowercase())
+                })
+                .collect();
+            match matches.len() {
+                1 => matches[0].clone(),
+                0 => return Err(format!("unknown session {to:?}")),
+                _ => return Err(format!("ambiguous session name {to:?}")),
+            }
+        };
+        let link_id = routes
+            .get(&(
+                str_field(&row, "id").to_string(),
+                str_field(&row, "machine_id").to_string(),
+            ))
+            .copied();
+        Ok((row, link_id))
+    }
     pub async fn resolve(&self, to: &str) -> Result<Value, String> {
-        let rows = self.directory().await;
-        if let Some(v) = rows.iter().find(|v| str_field(v, "id") == to) {
-            return Ok(v.clone());
-        }
-        let matches: Vec<_> = rows
-            .into_iter()
-            .filter(|v| {
-                str_field(v, "name") == to
-                    || str_field(v, "name")
-                        .to_lowercase()
-                        .contains(&to.to_lowercase())
-            })
-            .collect();
-        match matches.len() {
-            1 => Ok(matches[0].clone()),
-            0 => Err(format!("unknown session {to:?}")),
-            _ => Err(format!("ambiguous session name {to:?}")),
-        }
+        self.resolve_with_link(to).await.map(|(row, _)| row)
     }
     pub async fn push(&self, target: &str, value: Value) -> Result<(), String> {
         let tx = self
@@ -613,11 +641,12 @@ impl Runtime {
         reply: &str,
         mode: &str,
     ) -> Result<Value, String> {
-        let target = self.resolve(to).await?;
+        let (target, target_link) = self.resolve_with_link(to).await?;
         let origin = if from.is_empty() { reply } else { from };
         self.send_resolved(
             origin,
             target,
+            target_link,
             body,
             mode,
             &uuid::Uuid::new_v4().to_string(),
@@ -648,10 +677,12 @@ impl Runtime {
             native_mid.to_string()
         };
         let guard = self.native.route_guard(&reply_endpoint).await?;
+        let target_link = self.native.target_link(&target);
         let result = self
             .send_resolved(
                 origin,
                 target,
+                target_link,
                 body,
                 mode,
                 &mid,
@@ -713,6 +744,7 @@ impl Runtime {
         &self,
         origin: &str,
         target: Value,
+        target_link: Option<link::LinkId>,
         body: &str,
         mode: &str,
         mid: &str,
@@ -739,11 +771,23 @@ impl Runtime {
             None if origin.starts_with("claude/") && !remote => self.native.reply_endpoint(to).ok(),
             _ => None,
         };
+        let outbound_link = if remote {
+            Some(target_link.ok_or("remote target has no link provenance")?)
+        } else {
+            None
+        };
         {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
             state.admit(mid, origin, to, remote, false, self.clock.now_ms())?;
             if let Some(delivery) = state.messages.get_mut(mid) {
+                if delivery
+                    .outbound_link
+                    .is_some_and(|existing| Some(existing) != outbound_link)
+                {
+                    return Err("delivery link identity conflict".into());
+                }
+                delivery.outbound_link = outbound_link;
                 delivery.target_endpoint = Some(target.clone());
                 delivery.origin_endpoint = origin_endpoint;
                 delivery.reply_endpoint = reply_endpoint;
@@ -752,8 +796,8 @@ impl Runtime {
                 }
             }
         }
-        if remote {
-            return relay::send(self, origin, to, body, mode, mid, fence).await;
+        if let Some(link_id) = outbound_link {
+            return relay::send_on(self, link_id, origin, to, body, mode, mid, fence).await;
         }
         let frame = json!({"type":"deliver","session_id":to,"from":origin,"body":body,"reply_to":origin,"message_id":mid});
         let result = if str_field(&target, "harness") == "webhook" {
@@ -994,8 +1038,16 @@ impl Runtime {
         }
     }
     async fn forward_receipt(&self, mid: &str, delivery: Delivery, reason: &str) -> bool {
-        let result = if delivery.reply_relay {
-            let tx = self.state.lock().unwrap().links.legacy().connection.writer.clone();
+        let result = if let Some(link_id) = delivery.reply_link {
+            let tx = self
+                .state
+                .lock()
+                .unwrap()
+                .links
+                .get(link_id)
+                .connection
+                .writer
+                .clone();
             match tx {Some(tx)=>tx.send(json!({"type":"receipt","message_id":mid,"session_id":delivery.target,"from":delivery.target,"status":delivery.status}).into()).await.map_err(|_|"relay disconnected".to_string()),None=>Err("relay disconnected".into())}
         } else if delivery.origin.starts_with("claude/") {
             self.native
@@ -1070,6 +1122,24 @@ fn remote_target(row: &Value, machine: &str) -> bool {
 }
 /// Remote rows never shadow local sessions. Only server-hosted webhook
 /// endpoints may omit a machine, and retain internal relay provenance.
+fn accepted_routes(
+    rows: &[Value],
+    candidates: &HashMap<(String, String), link::LinkId>,
+    machine: &str,
+) -> HashMap<(String, String), link::LinkId> {
+    rows.iter()
+        .filter_map(|row| {
+            if !remote_target(row, machine) {
+                return None;
+            }
+            let key = (
+                str_field(row, "id").to_string(),
+                str_field(row, "machine_id").to_string(),
+            );
+            candidates.get(&key).copied().map(|link_id| (key, link_id))
+        })
+        .collect()
+}
 fn merge_remote(rows: &mut Vec<Value>, remote: Vec<Value>, machine: &str) {
     let local: HashSet<String> = rows
         .iter()
@@ -1306,6 +1376,34 @@ async fn tool_version(name: &str) -> Option<(std::path::PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_remote_collision_cannot_stamp_a_route_on_a_local_row() {
+        let rows = vec![json!({"id":"pi/local","machine_id":""})];
+        let candidates =
+            HashMap::from([(("pi/local".into(), String::new()), link::LinkId::Synthetic)]);
+        assert!(
+            accepted_routes(&rows, &candidates, "local-host").is_empty(),
+            "discarded remote collision stamped a route on a local row"
+        );
+
+        let hosted = vec![json!({
+            "id":"webhook/hosted",
+            "machine_id":"",
+            "harness":"webhook",
+            "_relay_endpoint":true
+        })];
+        let hosted_candidates = HashMap::from([(
+            ("webhook/hosted".into(), String::new()),
+            link::LinkId::Synthetic,
+        )]);
+        assert_eq!(
+            accepted_routes(&hosted, &hosted_candidates, "local-host")
+                .get(&("webhook/hosted".into(), String::new()))
+                .copied(),
+            Some(link::LinkId::Synthetic)
+        );
+    }
 
     fn saved_identity(credential: &str, server: &str) -> Identity {
         Identity {

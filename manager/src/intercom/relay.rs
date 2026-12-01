@@ -97,11 +97,17 @@ fn park_controls(link: &mut LinkState, mut frames: std::collections::VecDeque<Va
         eprintln!("intercom relay: outbox full; dropped oldest idle control");
     }
 }
-pub async fn enqueue_control(rt: &Runtime, frame: Value) -> Result<(), String> {
-    enqueue_control_on(rt, LinkId::LegacyRelay, frame).await
+fn take_parked_controls(
+    state: &mut super::State,
+    link_id: LinkId,
+) -> std::collections::VecDeque<Value> {
+    std::mem::take(&mut state.links.get_mut(link_id).control_outbox)
 }
-
-async fn enqueue_control_on(rt: &Runtime, link_id: LinkId, frame: Value) -> Result<(), String> {
+pub(super) async fn enqueue_control_on(
+    rt: &Runtime,
+    link_id: LinkId,
+    frame: Value,
+) -> Result<(), String> {
     if !is_control(&frame) {
         return Err("only idle_cancel and idle_notice may be queued".into());
     }
@@ -152,8 +158,10 @@ async fn enqueue_control_on(rt: &Runtime, link_id: LinkId, frame: Value) -> Resu
         return Ok(());
     }
 }
-pub async fn send(
+#[allow(clippy::too_many_arguments)] // Keep link selection explicit at the transport boundary.
+pub(super) async fn send_on(
     rt: &Runtime,
+    link_id: LinkId,
     origin: &str,
     target: &str,
     body: &str,
@@ -161,7 +169,6 @@ pub async fn send(
     mid: &str,
     fence: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Value, String> {
-    let link_id = LinkId::LegacyRelay;
     let (capability, generation, connected, legacy_gate) = {
         let state = rt.state.lock().unwrap();
         let link = state.links.get(link_id);
@@ -291,11 +298,35 @@ pub async fn send(
     }
 }
 pub async fn call(rt: &Runtime, req: Value) -> Result<Value, String> {
-    let link_id = LinkId::LegacyRelay;
-    let generation = rt.state.lock().unwrap().links.get(link_id).connection.generation;
+    call_on_link(rt, LinkId::LegacyRelay, req).await
+}
+pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Result<Value, String> {
+    let link_id = {
+        let state = rt.state.lock().unwrap();
+        state
+            .links
+            .link_for_machine(machine)
+            .or_else(|| state.links.sole_link())
+            .ok_or("remote machine link is ambiguous or unavailable")?
+    };
+    call_on_link(rt, link_id, req).await
+}
+pub(super) async fn call_on_link(
+    rt: &Runtime,
+    link_id: LinkId,
+    req: Value,
+) -> Result<Value, String> {
+    let generation = rt
+        .state
+        .lock()
+        .unwrap()
+        .links
+        .get(link_id)
+        .connection
+        .generation;
     call_on(rt, link_id, req, generation, None).await
 }
-async fn call_on(
+pub(super) async fn call_on(
     rt: &Runtime,
     link_id: LinkId,
     mut req: Value,
@@ -312,7 +343,7 @@ async fn call_on(
             return Err("relay connection changed before send".into());
         }
         let writer = connection.writer.clone().ok_or("not connected to relay")?;
-        connection.pending.insert(id.clone(), tx);
+        connection.pending.insert((generation, id.clone()), tx);
         writer
     };
     let _pending = PendingCall {
@@ -1184,8 +1215,15 @@ async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
                     str_field(&v, "from")
                 };
                 let frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
-                rt.inject_local(&row, frame, str_field(&v, "from_mode"), false, None)
-                    .await
+                rt.inject_from_link(
+                    link_id,
+                    &row,
+                    frame,
+                    str_field(&v, "from_mode"),
+                    false,
+                    None,
+                )
+                .await
             }
             Err(error) => Err(error),
         }
@@ -1237,8 +1275,9 @@ async fn session(
     let generation = loop {
         let mut batch = {
             let mut state = rt.state.lock().unwrap();
-            let link = state.links.get_mut(link_id);
-            if link.control_outbox.is_empty() {
+            let batch = take_parked_controls(&mut state, link_id);
+            if batch.is_empty() {
+                let link = state.links.get_mut(link_id);
                 let connection = &mut link.connection;
                 connection.generation = connection.generation.wrapping_add(1);
                 connection.message_ids = welcome["send_message_id_v1"].as_bool() == Some(true);
@@ -1246,7 +1285,7 @@ async fn session(
                 link.error.clear();
                 break connection.generation;
             }
-            std::mem::take(&mut link.control_outbox)
+            batch
         };
         while let Some(frame) = batch.pop_front() {
             if let Err(error) = ws.send(Message::Text(frame.to_string().into())).await {
@@ -1266,7 +1305,7 @@ async fn session(
                     let _ = reply.send(value);
                 }
                 OrderedIncoming::Control(frame) => {
-                    if let Some(response) = idle_runtime.idle_wire(frame).await {
+                    if let Some(response) = idle_runtime.idle_wire_on(link_id, frame).await {
                         let _ = idle_writer.send(response.into()).await;
                     }
                 }
@@ -1308,7 +1347,7 @@ async fn session(
                             let origin={let mut state=rt.state.lock().unwrap();
                                 let rekey=state.links.get(link_id).legacy_active.as_ref().filter(|a|a.origin==str_field(&v,"session_id")&&a.target==reporter&&a.current_id==a.private_id&&!state.messages.contains_key(mid)&&super::deliveries::rank(status)>0).map(|a|a.current_id.clone());
                                 if let Some(private)=rekey{if state.rekey_delivery(&private,mid).is_ok(){if let Some(active)=state.links.get_mut(link_id).legacy_active.as_mut(){active.current_id=mid.into();}}}
-                                state.messages.get(mid).filter(|d|d.target==reporter&&d.origin==str_field(&v,"session_id")).map(|d|d.origin.clone())};
+                                state.relay_receipt_origin(link_id,mid,reporter,str_field(&v,"session_id"))};
                             if let Some(origin)=origin {
                                 if origin.starts_with("claude/"){rt.receipt_with_reason(mid,reporter,status,str_field(&v,"drop_reason")).await;}else{
                                     rt.record_status(mid,status,true);
@@ -1385,12 +1424,7 @@ fn finish_session(
         }
     }
     park_controls(link, unsent);
-    let connection = &mut link.connection;
-    connection.message_ids = false;
-    connection.pending.clear();
-    connection.directory.clear();
-    connection.sent.clear();
-    connection.conflicts.clear();
+    state.links.clear_connection(link_id);
 }
 pub async fn enroll(c: &Config, new_identity: bool) -> Result<(), String> {
     if c.token.is_empty() {

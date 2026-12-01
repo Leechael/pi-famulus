@@ -92,6 +92,163 @@ fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
     })
 }
 
+#[tokio::test]
+async fn parked_control_is_never_sent_on_another_link_writer() {
+    let rt = transport_runtime(Config::default());
+    let (legacy_tx, mut legacy_rx) = tokio::sync::mpsc::channel(4);
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.links.insert_synthetic();
+        state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(legacy_tx);
+    }
+    enqueue_control_on(
+        &rt,
+        LinkId::Synthetic,
+        json!({"type":"idle_notice","id":"synthetic-parked"}),
+    )
+    .await
+    .unwrap();
+    enqueue_control_on(
+        &rt,
+        LinkId::LegacyRelay,
+        json!({"type":"idle_notice","id":"legacy-live"}),
+    )
+    .await
+    .unwrap();
+
+    let sent = tokio::time::timeout(Duration::from_secs(1), legacy_rx.recv())
+        .await
+        .expect("legacy control did not reach the legacy writer")
+        .expect("legacy writer closed before receiving its control");
+    assert_eq!(
+        sent.value["id"], "legacy-live",
+        "control from another link reached the legacy writer"
+    );
+    assert!(legacy_rx.try_recv().is_err());
+    assert_eq!(
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get(LinkId::Synthetic)
+            .control_outbox[0]["id"],
+        "synthetic-parked"
+    );
+}
+
+#[test]
+fn setup_time_control_drain_takes_only_the_selected_links_outbox() {
+    let rt = transport_runtime(Config::default());
+    let batch = {
+        let mut state = rt.state.lock().unwrap();
+        state.links.insert_synthetic();
+        state
+            .links
+            .get_mut(LinkId::LegacyRelay)
+            .control_outbox
+            .push_back(json!({"id":"legacy-parked"}));
+        state
+            .links
+            .get_mut(LinkId::Synthetic)
+            .control_outbox
+            .push_back(json!({"id":"synthetic-parked"}));
+        take_parked_controls(&mut state, LinkId::Synthetic)
+    };
+    assert_eq!(batch.len(), 1, "setup drain selected the wrong outbox");
+    assert_eq!(
+        batch[0]["id"], "synthetic-parked",
+        "setup drain selected another link's parked control"
+    );
+    assert_eq!(
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get(LinkId::LegacyRelay)
+            .control_outbox[0]["id"],
+        "legacy-parked"
+    );
+}
+
+#[tokio::test]
+async fn supervisor_error_and_retry_writes_stay_on_the_selected_link() {
+    let rt = transport_runtime(Config::default());
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.links.insert_synthetic();
+        let legacy = state.links.get_mut(LinkId::LegacyRelay);
+        legacy.error = "legacy-error".into();
+        legacy.retry_at_ms = Some(11);
+    }
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let task_starts = starts.clone();
+    let task = tokio::spawn(supervise_with(rt.clone(), LinkId::Synthetic, move |_| {
+        if task_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::spawn(async { panic!("synthetic supervisor failure") })
+        } else {
+            tokio::spawn(std::future::pending())
+        }
+    }));
+    until("synthetic supervisor error", || {
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get(LinkId::Synthetic)
+            .error
+            .contains("synthetic supervisor failure")
+    })
+    .await;
+    {
+        let state = rt.state.lock().unwrap();
+        let legacy = state.links.get(LinkId::LegacyRelay);
+        assert_eq!(legacy.error, "legacy-error");
+        assert_eq!(legacy.retry_at_ms, Some(11));
+        let synthetic = state.links.get(LinkId::Synthetic);
+        assert!(synthetic.retry_at_ms.is_some());
+    }
+    rt.stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("synthetic supervisor did not stop")
+        .unwrap();
+}
+
+#[test]
+fn session_teardown_clears_only_the_selected_link() {
+    let rt = transport_runtime(Config::default());
+    let (legacy_tx, _legacy_rx) = tokio::sync::mpsc::channel(2);
+    let (synthetic_tx, mut synthetic_rx) = tokio::sync::mpsc::channel(2);
+    synthetic_tx
+        .try_send(json!({"type":"idle_notice","id":"queued"}).into())
+        .unwrap();
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.links.insert_synthetic();
+        let legacy = state.links.get_mut(LinkId::LegacyRelay);
+        legacy.connection.writer = Some(legacy_tx);
+        legacy.connection.directory = vec![json!({"id":"pi/legacy"})];
+        let synthetic = state.links.get_mut(LinkId::Synthetic);
+        synthetic.connection.writer = Some(synthetic_tx);
+        synthetic.connection.directory = vec![json!({"id":"pi/synthetic"})];
+    }
+    finish_session(
+        &rt,
+        LinkId::Synthetic,
+        &mut synthetic_rx,
+        Some(json!({"type":"idle_cancel","id":"failed"})),
+    );
+    let state = rt.state.lock().unwrap();
+    let legacy = state.links.get(LinkId::LegacyRelay);
+    assert!(legacy.connection.writer.is_some());
+    assert_eq!(legacy.connection.directory[0]["id"], "pi/legacy");
+    let synthetic = state.links.get(LinkId::Synthetic);
+    assert!(synthetic.connection.writer.is_none());
+    assert!(synthetic.connection.directory.is_empty());
+    assert_eq!(synthetic.control_outbox[0]["id"], "failed");
+    assert_eq!(synthetic.control_outbox[1]["id"], "queued");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stalled_real_relay_writer_fails_after_original_ten_second_write_deadline() {
@@ -225,8 +382,9 @@ async fn relay_send_rejects_a_body_whose_encoded_frame_exceeds_the_relay_frame_l
     let body = "\"".repeat(MAX_FRAME / 2 + 1);
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        send(
+        send_on(
             &rt,
+            LinkId::LegacyRelay,
             "pi/origin",
             "pi/remote",
             &body,
@@ -728,7 +886,11 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         state.links.get_mut(LinkId::LegacyRelay).connection.generation = 1;
         state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(dead_tx);
     }
-    enqueue_control(&rt, json!({"type":"idle_notice","id":"parked"}))
+    enqueue_control_on(
+        &rt,
+        LinkId::LegacyRelay,
+        json!({"type":"idle_notice","id":"parked"}),
+    )
         .await
         .unwrap();
     assert_eq!(
@@ -744,7 +906,11 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         state.links.get_mut(LinkId::LegacyRelay).connection.generation = 2;
         state.links.get_mut(LinkId::LegacyRelay).connection.writer = Some(live_tx);
     }
-    enqueue_control(&rt, json!({"type":"idle_cancel","id":"fresh"}))
+    enqueue_control_on(
+        &rt,
+        LinkId::LegacyRelay,
+        json!({"type":"idle_cancel","id":"fresh"}),
+    )
         .await
         .unwrap();
     let first = live_rx.recv().await.unwrap().value;

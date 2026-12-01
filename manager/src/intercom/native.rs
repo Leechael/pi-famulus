@@ -310,12 +310,10 @@ impl Native {
                     .or_else(|| {
                         state
                             .links
-                            .legacy()
-                            .connection
-                            .directory
-                            .iter()
+                            .directory_rows()
+                            .into_iter()
                             .find(|row| str_field(row, "id") == origin)
-                            .map(|row| str_field(row, "name").to_string())
+                            .map(|row| str_field(&row, "name").to_string())
                     })
             })
             .filter(|name| !name.is_empty())
@@ -523,6 +521,17 @@ impl Native {
             .ok_or("thread not loaded in this app-server; refusing to resume elsewhere")?;
         let text = self.peer_message(&format!("codex/{thread}"), origin, body);
         desktop.send(thread, text, mid, fence).await
+    }
+    pub(super) fn target_link(&self, target: &Value) -> Option<super::link::LinkId> {
+        #[cfg(unix)]
+        {
+            alias::target_link(target)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            None
+        }
     }
     pub fn endpoint(&self, id: &str) -> Option<Value> {
         let rows = self.rows.lock().unwrap();

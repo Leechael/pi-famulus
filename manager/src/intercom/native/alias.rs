@@ -265,18 +265,23 @@ pub(super) fn validate_alias(native: &Native, endpoint: &Value) -> Result<(), St
             let remote = !str_field(target, "machine_id").is_empty()
                 && str_field(target, "machine_id") != rt.machine;
             let row = if remote {
+                let expected_link =
+                    target_link(target).ok_or("native alias target has no link provenance")?;
                 rt.state
                     .lock()
                     .unwrap()
                     .links
-                    .legacy()
-                    .connection
-                    .directory
-                    .iter()
-                    .find(|row| {
-                        row["id"] == target["id"] && row["machine_id"] == target["machine_id"]
+                    .routed_directory_rows()
+                    .into_iter()
+                    .find(|(link_id, row)| {
+                        *link_id == expected_link
+                            && row["id"] == target["id"]
+                            && row["machine_id"] == target["machine_id"]
                     })
-                    .cloned()
+                    .map(|(link_id, mut row)| {
+                        row["_alias_link"] = json!(link_marker(link_id));
+                        row
+                    })
             } else if target["_alias_owner"].is_number() {
                 rt.state
                     .lock()
@@ -646,6 +651,25 @@ fn registry_status(status: &str, pane: &str) -> Option<&'static str> {
 }
 
 #[cfg(unix)]
+fn link_marker(link_id: super::super::link::LinkId) -> &'static str {
+    match link_id {
+        super::super::link::LinkId::LegacyRelay => "legacy-relay",
+        #[cfg(test)]
+        super::super::link::LinkId::Synthetic => "synthetic",
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn target_link(target: &Value) -> Option<super::super::link::LinkId> {
+    match str_field(target, "_alias_link") {
+        "legacy-relay" => Some(super::super::link::LinkId::LegacyRelay),
+        #[cfg(test)]
+        "synthetic" => Some(super::super::link::LinkId::Synthetic),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
 fn project_alias(mut row: Value, machine: &str) -> Option<Value> {
     let id = str_field(&row, "id").to_string();
     if id.is_empty() || row["all"] == true {
@@ -721,6 +745,7 @@ fn source_identity(row: &Value, machine: &str) -> String {
         str_field(row, "machine_id"),
         row["_alias_owner"],
         row["_alias_epoch"],
+        row["_alias_link"],
         if remote || pid == 0 {
             String::new()
         } else {
@@ -793,11 +818,17 @@ async fn reconcile_alias_batch(rt: &Shared, failed: &mut HashSet<String>) -> Res
     if let Err(error) = reconcile_base(rt).await {
         eprintln!("intercom native base: {error}");
     }
-    let rows = rt.directory().await;
+    let (rows, routes) = rt.directory_with_routes().await;
     let mut desired = {
         let state = rt.state.lock().unwrap();
         rows.into_iter()
             .filter_map(|mut row| {
+                if let Some(link_id) = routes.get(&(
+                    str_field(&row, "id").to_string(),
+                    str_field(&row, "machine_id").to_string(),
+                )) {
+                    row["_alias_link"] = json!(link_marker(*link_id));
+                }
                 let local = str_field(&row, "machine_id").is_empty()
                     || str_field(&row, "machine_id") == rt.machine;
                 if local {
@@ -2623,6 +2654,25 @@ mod tests {
         row["_alias_owner"] = json!(1);
         row["_alias_epoch"] = json!(2);
         assert_ne!(source_identity(&row, "local"), first);
+        row["_alias_epoch"] = json!(1);
+        row["_alias_link"] = json!("legacy-relay");
+        assert_ne!(source_identity(&row, "local"), first);
+    }
+
+    #[test]
+    fn alias_target_link_marker_preserves_the_selected_route() {
+        for link_id in [
+            crate::intercom::link::LinkId::LegacyRelay,
+            crate::intercom::link::LinkId::Synthetic,
+        ] {
+            let marker = link_marker(link_id);
+            assert_eq!(
+                target_link(&json!({"_alias_link":marker})),
+                Some(link_id),
+                "alias link marker did not round-trip"
+            );
+        }
+        assert_eq!(target_link(&json!({})), None);
     }
 
     #[tokio::test]
