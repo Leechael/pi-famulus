@@ -152,19 +152,12 @@ struct TtySignalGuard;
 impl TtySignalGuard {
     fn install() -> Self {
         use std::sync::atomic::Ordering;
+        let handler =
+            restore_tty_echo as extern "C" fn(libc::c_int) as libc::sighandler_t;
         unsafe {
-            PREV_SIGINT.store(
-                libc::signal(libc::SIGINT, restore_tty_echo as usize),
-                Ordering::SeqCst,
-            );
-            PREV_SIGTERM.store(
-                libc::signal(libc::SIGTERM, restore_tty_echo as usize),
-                Ordering::SeqCst,
-            );
-            PREV_SIGHUP.store(
-                libc::signal(libc::SIGHUP, restore_tty_echo as usize),
-                Ordering::SeqCst,
-            );
+            PREV_SIGINT.store(libc::signal(libc::SIGINT, handler), Ordering::SeqCst);
+            PREV_SIGTERM.store(libc::signal(libc::SIGTERM, handler), Ordering::SeqCst);
+            PREV_SIGHUP.store(libc::signal(libc::SIGHUP, handler), Ordering::SeqCst);
         }
         Self
     }

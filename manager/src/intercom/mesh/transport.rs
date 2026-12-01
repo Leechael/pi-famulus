@@ -1297,19 +1297,18 @@ async fn send_renewal_credential(
     )
     .await;
     match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => {
+        Ok(Some(Ok(Message::Text(text))))
             if serde_json::from_str::<Value>(&text)
                 .ok()
-                .is_some_and(|value| str_field(&value, "type") != "credential")
-            {
-                let _ = stream
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::Protocol,
-                        reason: "protocol error".into(),
-                    })))
-                    .await;
-                return;
-            }
+                .is_some_and(|value| str_field(&value, "type") != "credential") =>
+        {
+            let _ = stream
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Protocol,
+                    reason: "protocol error".into(),
+                })))
+                .await;
+            return;
         }
         Ok(Some(Ok(Message::Binary(_)))) => {
             let _ = stream
