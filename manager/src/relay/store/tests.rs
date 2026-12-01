@@ -1062,7 +1062,9 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
     clock.manual().unwrap().advance(500);
     let maintenance = store.maintain().await.unwrap();
     assert_eq!(maintenance.expired, 0);
-    assert_eq!(maintenance.collected, 2);
+    assert_eq!(maintenance.collected, 0);
+    clock.manual().unwrap().advance(1);
+    assert_eq!(store.maintain().await.unwrap().collected, 2);
     assert!(store
         .submit(&sender, message("ack-wins", "pi/recipient", b"replacement"))
         .await
