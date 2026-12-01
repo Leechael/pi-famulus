@@ -63,6 +63,651 @@ async fn connect(
         .unwrap()
 }
 
+fn message(id: &str, to: &str, payload: &[u8]) -> NewMessage {
+    NewMessage {
+        id: id.into(),
+        to_session: to.into(),
+        from_session: None,
+        reply_to: None,
+        from_mode: "session".into(),
+        payload: payload.to_vec(),
+    }
+}
+
+async fn confirm_submit(store: &SqliteStore, lease: &ConnectionLease, outcome: &SubmitOutcome) {
+    if let Some(token) = outcome.initial_receipt_token.clone() {
+        store.confirm_outbound(lease, token).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_store_queues_offline_and_replays_on_reconnect() {
+    let path = TestPath::new("queue");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+
+    let outcome = store
+        .submit(&sender, message("message-1", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, MessageStatus::Queued);
+    confirm_submit(&store, &sender, &outcome).await;
+
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let claimed = store.claim_outbound(&recipient, 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    let Outbound::Delivery(delivery) = &claimed[0] else {
+        panic!("expected delivery")
+    };
+    assert_eq!(delivery.message_id, "message-1");
+    assert_eq!(delivery.payload, b"opaque");
+}
+
+#[tokio::test]
+async fn sqlite_store_backfills_delivered_receipt_after_sender_reconnect() {
+    let path = TestPath::new("receipt");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender-1").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("message-1", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    store.disconnect(&sender).await.unwrap();
+
+    let claimed = store.claim_outbound(&recipient, 10).await.unwrap();
+    let Outbound::Delivery(delivery) = claimed.into_iter().next().unwrap() else {
+        panic!("expected delivery")
+    };
+    store
+        .confirm_outbound(&recipient, delivery.token)
+        .await
+        .unwrap();
+    store
+        .acknowledge(
+            &recipient,
+            DeliveryReceipt {
+                message_id: "message-1".into(),
+                status: MessageStatus::Delivered,
+            },
+        )
+        .await
+        .unwrap();
+
+    let sender = connect(&store, "tenant", "sender", "sender-2").await;
+    let receipts = store.claim_outbound(&sender, 10).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    let Outbound::Receipt(receipt) = &receipts[0] else {
+        panic!("expected receipt")
+    };
+    assert_eq!(receipt.message_id, "message-1");
+    assert_eq!(receipt.status, MessageStatus::Delivered);
+}
+
+#[tokio::test]
+async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
+    let path = TestPath::new("ttl-expiry");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    let outcome = store
+        .submit(&sender, message("expires", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+
+    clock
+        .manual()
+        .unwrap()
+        .advance(7 * 24 * 60 * 60 * 1_000);
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert!(store.claim_outbound(&recipient, 10).await.unwrap().is_empty());
+    let receipt = store.claim_outbound(&sender, 10).await.unwrap();
+    assert!(matches!(
+        receipt.as_slice(),
+        [Outbound::Receipt(ReceiptAttempt {
+            status: MessageStatus::Expired,
+            ..
+        })]
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
+    let path = TestPath::new("credential-expiry");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = store
+        .connect(device("tenant", "sender", 1_500), ConnectionId("sender".into()))
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    let outcome = store
+        .submit(&sender, message("expires", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    clock.manual().unwrap().advance(500);
+    store.maintain().await.unwrap();
+    let receipt = store.claim_outbound(&sender, 10).await.unwrap();
+    assert!(matches!(
+        receipt.as_slice(),
+        [Outbound::Receipt(ReceiptAttempt {
+            status: MessageStatus::Expired,
+            ..
+        })]
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
+    let path = TestPath::new("cap");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    for index in 0..1000 {
+        store
+            .submit(
+                &sender,
+                message(&format!("message-{index:04}"), "pi/recipient", b"opaque"),
+            )
+            .await
+            .unwrap();
+    }
+    let retry = store
+        .submit(&sender, message("message-0000", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(
+        store
+            .submit(&sender, message("message-1000", "pi/recipient", b"opaque"))
+            .await,
+        Err(StoreError::Capacity)
+    );
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let first = store.claim_outbound(&recipient, 1).await.unwrap();
+    let Outbound::Delivery(first) = &first[0] else {
+        panic!("expected delivery")
+    };
+    assert_eq!(first.message_id, "message-0000");
+}
+
+#[tokio::test]
+async fn sqlite_store_preserves_fifo_with_reverse_lexical_ids() {
+    let path = TestPath::new("fifo");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    store
+        .submit(&sender, message("z-first", "pi/recipient", b"first"))
+        .await
+        .unwrap();
+    clock.manual().unwrap().advance(1);
+    store
+        .submit(&sender, message("a-second", "pi/recipient", b"second"))
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let claimed = store.claim_outbound(&recipient, 2).await.unwrap();
+    assert_eq!(
+        claimed
+            .into_iter()
+            .map(|outbound| match outbound {
+                Outbound::Delivery(delivery) => delivery.message_id,
+                Outbound::Receipt(_) => panic!("unexpected receipt"),
+            })
+            .collect::<Vec<_>>(),
+        vec!["z-first", "a-second"]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_dedups_identical_retry_and_rejects_conflicting_retry() {
+    let path = TestPath::new("dedup");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let first = store
+        .submit(&sender, message("same", "pi/recipient", b"original"))
+        .await
+        .unwrap();
+    let retry = store
+        .submit(&sender, message("same", "pi/recipient", b"original"))
+        .await
+        .unwrap();
+    assert!(!first.deduplicated);
+    assert!(retry.deduplicated);
+    assert_eq!(
+        store
+            .submit(&sender, message("same", "pi/recipient", b"changed"))
+            .await,
+        Err(StoreError::MessageConflict)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
+    let path = TestPath::new("authorization");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant-a", "sender", "sender").await;
+    let recipient = connect(&store, "tenant-a", "recipient", "recipient").await;
+    let bystander = connect(&store, "tenant-a", "bystander", "bystander").await;
+    let intruder = connect(&store, "tenant-b", "intruder", "intruder").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store
+        .replace_sessions(&bystander, vec![session("pi/bystander")])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .submit(&intruder, message("foreign", "pi/recipient", b"bad"))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    let mut spoofed = message("spoof", "pi/recipient", b"bad");
+    spoofed.from_session = Some("pi/bystander".into());
+    assert_eq!(
+        store.submit(&sender, spoofed).await,
+        Err(StoreError::NotFound)
+    );
+    let outcome = store
+        .submit(&sender, message("legit", "pi/recipient", b"good"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    assert_eq!(
+        store
+            .acknowledge(
+                &bystander,
+                DeliveryReceipt {
+                    message_id: "legit".into(),
+                    status: MessageStatus::Delivered,
+                },
+            )
+            .await,
+        Err(StoreError::NotFound)
+    );
+    assert!(store.claim_outbound(&bystander, 10).await.unwrap().is_empty());
+    assert!(store.claim_outbound(&intruder, 10).await.unwrap().is_empty());
+    assert!(matches!(
+        store.claim_outbound(&recipient, 10).await.unwrap().as_slice(),
+        [Outbound::Delivery(_)]
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
+    let path = TestPath::new("concurrent-cap");
+    let policy = Policy {
+        per_session_cap: 20,
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock_at(1_000), policy)
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    let outcomes = futures_util::future::join_all((0..40).map(|index| {
+        let store = store.clone();
+        let sender = sender.clone();
+        async move {
+            store
+                .submit(
+                    &sender,
+                    message(&format!("concurrent-{index}"), "pi/recipient", b"opaque"),
+                )
+                .await
+        }
+    }))
+    .await;
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 20);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| **outcome == Err(StoreError::Capacity))
+            .count(),
+        20
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_requeues_claimed_delivery_after_reopen() {
+    let path = TestPath::new("delivery-recovery");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("recover", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    assert!(matches!(
+        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        [Outbound::Delivery(_)]
+    ));
+    drop(store);
+
+    let store = SqliteStore::open(&path.0, clock, Policy::default())
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        [Outbound::Delivery(DeliveryAttempt { message_id, .. })] if message_id == "recover"
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
+    let path = TestPath::new("receipt-recovery");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender-1").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("recover", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    let delivery = store.claim_outbound(&recipient, 1).await.unwrap();
+    let Outbound::Delivery(delivery) = delivery.into_iter().next().unwrap() else {
+        panic!("expected delivery")
+    };
+    store
+        .confirm_outbound(&recipient, delivery.token)
+        .await
+        .unwrap();
+    store
+        .acknowledge(
+            &recipient,
+            DeliveryReceipt {
+                message_id: "recover".into(),
+                status: MessageStatus::Delivered,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
+        [Outbound::Receipt(_)]
+    ));
+    drop(store);
+
+    let store = SqliteStore::open(&path.0, clock, Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender-2").await;
+    assert!(matches!(
+        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
+        [Outbound::Receipt(ReceiptAttempt { message_id, status: MessageStatus::Delivered, .. })]
+            if message_id == "recover"
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
+    let path = TestPath::new("migration");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute(
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (2, 0)",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    assert!(matches!(
+        SqliteStore::open(&path.0, clock_at(1_000), Policy::default()).await,
+        Err(StoreError::SchemaTooNew)
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_reserves_submit_receipt_and_enforces_cursor_order() {
+    let path = TestPath::new("receipt-order");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("ordered", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert!(store.claim_outbound(&sender, 10).await.unwrap().is_empty());
+    confirm_submit(&store, &sender, &outcome).await;
+    let delivery = store.claim_outbound(&recipient, 1).await.unwrap();
+    let Outbound::Delivery(delivery) = delivery.into_iter().next().unwrap() else {
+        panic!("expected delivery")
+    };
+    store
+        .acknowledge(
+            &recipient,
+            DeliveryReceipt {
+                message_id: delivery.message_id,
+                status: MessageStatus::Delivered,
+            },
+        )
+        .await
+        .unwrap();
+    let receipts = store.claim_outbound(&sender, 1).await.unwrap();
+    let Outbound::Receipt(first) = receipts.into_iter().next().unwrap() else {
+        panic!("expected receipt")
+    };
+    assert_eq!(first.status, MessageStatus::Delivered);
+    let mut skipped = first.token.clone();
+    skipped.event_id = skipped.event_id.map(|id| id + 1);
+    assert_eq!(
+        store.confirm_outbound(&sender, skipped).await,
+        Err(StoreError::InvalidTransition)
+    );
+    store.confirm_outbound(&sender, first.token).await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
+    let path = TestPath::new("snapshot-reclaim");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("reclaim", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    assert!(matches!(
+        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        [Outbound::Delivery(_)]
+    ));
+    store.replace_sessions(&recipient, vec![]).await.unwrap();
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        [Outbound::Delivery(DeliveryAttempt { message_id, .. })] if message_id == "reclaim"
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
+    let path = TestPath::new("renewal-expiry");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = store
+        .connect(device("tenant", "sender", 1_500), ConnectionId("sender-1".into()))
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    let outcome = store
+        .submit(&sender, message("renewal", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    let sender = store
+        .connect(device("tenant", "sender", 10_000), ConnectionId("sender-2".into()))
+        .await
+        .unwrap();
+    clock.manual().unwrap().advance(500);
+    store.maintain().await.unwrap();
+    assert!(matches!(
+        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
+        [Outbound::Receipt(ReceiptAttempt { status: MessageStatus::Expired, .. })]
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
+    let path = TestPath::new("tenant-reuse");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let a_sender = connect(&store, "tenant-a", "sender", "a-sender").await;
+    let a_recipient = connect(&store, "tenant-a", "recipient", "a-recipient").await;
+    let b_sender = connect(&store, "tenant-b", "sender", "b-sender").await;
+    let b_recipient = connect(&store, "tenant-b", "recipient", "b-recipient").await;
+    store
+        .replace_sessions(&a_recipient, vec![session("pi/shared")])
+        .await
+        .unwrap();
+    store
+        .replace_sessions(&b_recipient, vec![session("pi/shared")])
+        .await
+        .unwrap();
+    store
+        .submit(&a_sender, message("shared-id", "pi/shared", b"tenant-a"))
+        .await
+        .unwrap();
+    store
+        .submit(&b_sender, message("shared-id", "pi/shared", b"tenant-b"))
+        .await
+        .unwrap();
+    let a = store.claim_outbound(&a_recipient, 1).await.unwrap();
+    let b = store.claim_outbound(&b_recipient, 1).await.unwrap();
+    assert!(matches!(a.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-a"));
+    assert!(matches!(b.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-b"));
+}
+
 #[tokio::test]
 async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them() {
     let path = TestPath::new("snapshot");
