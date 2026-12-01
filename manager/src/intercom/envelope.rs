@@ -1,0 +1,905 @@
+#![allow(dead_code)] // The relay-path adapter is M2 slice 4b.
+
+use super::{
+    frame::MAX_FRAME,
+    mesh::identity::{self, DeviceIdentity},
+    prekey::{
+        device_id, KemPrivateKey, PrekeyError, PrekeyRing, VerifiedPrekey, CLOCK_SKEW_MS,
+        QUEUE_TTL_MS, SUITE_ID,
+    },
+};
+use hpke::{
+    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, single_shot_open,
+    single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable,
+};
+
+const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_DOMAIN: &[u8] = b"pi-famulus envelope v1";
+const ID_LEN: usize = 32;
+const SIGNATURE_LEN: usize = 64;
+const ENC_LEN: usize = 32;
+
+type Kem = X25519HkdfSha256;
+type Aead = ChaCha20Poly1305;
+type Kdf = HkdfSha256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvelopeError {
+    Malformed,
+    UnsupportedVersion,
+    UnsupportedSuite,
+    InvalidCredential,
+    SenderKeyMismatch,
+    InvalidSignature,
+    WrongRecipient,
+    PrekeyUnavailable,
+    RetentionExpired,
+    InvalidTimes,
+    Expired,
+    CreatedInFuture,
+    SealFailed,
+    OpenFailed,
+    TooLarge,
+}
+
+impl std::fmt::Display for EnvelopeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "envelope is malformed",
+            Self::UnsupportedVersion => "envelope version is unsupported",
+            Self::UnsupportedSuite => "envelope suite is unsupported",
+            Self::InvalidCredential => "sender credential is invalid",
+            Self::SenderKeyMismatch => "sender key does not match credential",
+            Self::InvalidSignature => "envelope signature is invalid",
+            Self::WrongRecipient => "envelope is for another recipient",
+            Self::PrekeyUnavailable => "recipient prekey is unavailable",
+            Self::RetentionExpired => "recipient prekey retention has expired",
+            Self::InvalidTimes => "envelope validity interval is invalid",
+            Self::Expired => "envelope has expired",
+            Self::CreatedInFuture => "envelope creation time is in the future",
+            Self::SealFailed => "envelope encryption failed",
+            Self::OpenFailed => "envelope decryption failed",
+            Self::TooLarge => "envelope exceeds the frame limit",
+        })
+    }
+}
+
+impl std::error::Error for EnvelopeError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedDevice {
+    pub(crate) spki: Vec<u8>,
+    pub(crate) device_id: [u8; ID_LEN],
+    pub(crate) not_after_ms: u64,
+}
+
+impl VerifiedDevice {
+    pub(crate) fn verify(
+        trusted_root_spki: &[u8],
+        credential: &[u8],
+        now_ms: u64,
+    ) -> Result<Self, EnvelopeError> {
+        let verified = identity::verify_anywhere(trusted_root_spki, credential, now_ms)
+            .map_err(|_| EnvelopeError::InvalidCredential)?;
+        Ok(Self {
+            device_id: device_id(&verified.spki),
+            spki: verified.spki,
+            not_after_ms: verified.not_after,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Routing {
+    pub(crate) to: String,
+    pub(crate) from: String,
+    pub(crate) reply_to: String,
+    pub(crate) from_mode: String,
+    pub(crate) message_id: String,
+    pub(crate) created_at_ms: u64,
+    pub(crate) expires_at_ms: u64,
+}
+
+impl Routing {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        to: impl Into<String>,
+        from: impl Into<String>,
+        reply_to: impl Into<String>,
+        from_mode: impl Into<String>,
+        message_id: impl Into<String>,
+        created_at_ms: u64,
+        sender_credential_not_after_ms: u64,
+    ) -> Result<Self, EnvelopeError> {
+        let expires_at_ms = created_at_ms
+            .checked_add(QUEUE_TTL_MS)
+            .ok_or(EnvelopeError::InvalidTimes)?
+            .min(sender_credential_not_after_ms);
+        if expires_at_ms < created_at_ms {
+            return Err(EnvelopeError::InvalidTimes);
+        }
+        let routing = Self {
+            to: to.into(),
+            from: from.into(),
+            reply_to: reply_to.into(),
+            from_mode: from_mode.into(),
+            message_id: message_id.into(),
+            created_at_ms,
+            expires_at_ms,
+        };
+        if routing.to.is_empty() || routing.message_id.is_empty() {
+            return Err(EnvelopeError::Malformed);
+        }
+        Ok(routing)
+    }
+
+    fn validate_for_sender(&self, sender_not_after_ms: u64) -> Result<(), EnvelopeError> {
+        let expected = self
+            .created_at_ms
+            .checked_add(QUEUE_TTL_MS)
+            .ok_or(EnvelopeError::InvalidTimes)?
+            .min(sender_not_after_ms);
+        if self.expires_at_ms != expected || self.expires_at_ms < self.created_at_ms {
+            return Err(EnvelopeError::InvalidTimes);
+        }
+        if self.to.is_empty() || self.message_id.is_empty() {
+            return Err(EnvelopeError::Malformed);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct EnvelopeBytes(Vec<u8>);
+
+impl EnvelopeBytes {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EnvelopeBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnvelopeBytes(<redacted>)")
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct OpenedEnvelope {
+    pub(crate) routing: Routing,
+    pub(crate) plaintext: Vec<u8>,
+}
+
+impl std::fmt::Debug for OpenedEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedEnvelope")
+            .field("routing", &self.routing)
+            .field("plaintext", &"<redacted>")
+            .finish()
+    }
+}
+
+pub(crate) fn seal(
+    sender_identity: &DeviceIdentity,
+    sender: &VerifiedDevice,
+    recipient: &VerifiedPrekey,
+    routing: Routing,
+    plaintext: &[u8],
+) -> Result<EnvelopeBytes, EnvelopeError> {
+    if sender.device_id != device_id(sender_identity.spki()) {
+        return Err(EnvelopeError::SenderKeyMismatch);
+    }
+    if recipient.suite != SUITE_ID {
+        return Err(EnvelopeError::UnsupportedSuite);
+    }
+    routing.validate_for_sender(sender.not_after_ms)?;
+    let aad = encode_routing(
+        &sender.device_id,
+        &recipient.device_id,
+        &recipient.prekey_id,
+        &routing,
+    )?;
+    let public_key = <Kem as KemTrait>::PublicKey::from_bytes(&recipient.public_key)
+        .map_err(|_| EnvelopeError::Malformed)?;
+    let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, Kem>(
+        &OpModeS::Base,
+        &public_key,
+        ENVELOPE_DOMAIN,
+        plaintext,
+        &aad,
+    )
+    .map_err(|_| EnvelopeError::SealFailed)?;
+    let enc = enc.to_bytes();
+    let mut unsigned = aad;
+    put_u16_bytes(&mut unsigned, enc.as_slice())?;
+    put_u32_bytes(&mut unsigned, &ciphertext)?;
+    let signature = sender_identity
+        .sign(&signed_message(&unsigned))
+        .map_err(|_| EnvelopeError::SealFailed)?;
+    unsigned.extend_from_slice(&signature);
+    if unsigned.len() > MAX_FRAME {
+        return Err(EnvelopeError::TooLarge);
+    }
+    Ok(EnvelopeBytes(unsigned))
+}
+
+pub(crate) fn open(
+    envelope: &[u8],
+    expected_recipient: [u8; ID_LEN],
+    sender: &VerifiedDevice,
+    prekeys: &mut PrekeyRing,
+    now_ms: u64,
+) -> Result<OpenedEnvelope, EnvelopeError> {
+    let parsed = parse_envelope(envelope)?;
+    if parsed.recipient_device_id != expected_recipient {
+        return Err(EnvelopeError::WrongRecipient);
+    }
+    if parsed.sender_device_key_id != sender.device_id {
+        return Err(EnvelopeError::SenderKeyMismatch);
+    }
+    identity::verify_device_signature(
+        &sender.spki,
+        &signed_message(parsed.unsigned),
+        parsed.signature,
+    )
+    .map_err(|_| EnvelopeError::InvalidSignature)?;
+    parsed.routing.validate_for_sender(sender.not_after_ms)?;
+    if parsed.routing.created_at_ms > now_ms.saturating_add(CLOCK_SKEW_MS) {
+        return Err(EnvelopeError::CreatedInFuture);
+    }
+    if now_ms > parsed.routing.expires_at_ms.saturating_add(CLOCK_SKEW_MS) {
+        return Err(EnvelopeError::Expired);
+    }
+    let private_key = prekeys
+        .key_for_open(parsed.suite, &parsed.prekey_id, now_ms)
+        .map_err(map_prekey_error)?;
+    open_ciphertext(parsed, &private_key)
+}
+
+fn open_ciphertext(
+    parsed: ParsedEnvelope<'_>,
+    private_key: &KemPrivateKey,
+) -> Result<OpenedEnvelope, EnvelopeError> {
+    let enc = <Kem as KemTrait>::EncappedKey::from_bytes(parsed.enc)
+        .map_err(|_| EnvelopeError::Malformed)?;
+    let aad = encode_routing(
+        &parsed.sender_device_key_id,
+        &parsed.recipient_device_id,
+        &parsed.prekey_id,
+        &parsed.routing,
+    )?;
+    let plaintext = single_shot_open::<Aead, Kdf, Kem>(
+        &OpModeR::Base,
+        private_key,
+        &enc,
+        ENVELOPE_DOMAIN,
+        parsed.ciphertext,
+        &aad,
+    )
+    .map_err(|_| EnvelopeError::OpenFailed)?;
+    Ok(OpenedEnvelope {
+        routing: parsed.routing,
+        plaintext,
+    })
+}
+
+fn map_prekey_error(error: PrekeyError) -> EnvelopeError {
+    match error {
+        PrekeyError::RetentionExpired => EnvelopeError::RetentionExpired,
+        PrekeyError::UnsupportedSuite => EnvelopeError::UnsupportedSuite,
+        _ => EnvelopeError::PrekeyUnavailable,
+    }
+}
+
+struct ParsedEnvelope<'a> {
+    suite: u16,
+    sender_device_key_id: [u8; ID_LEN],
+    recipient_device_id: [u8; ID_LEN],
+    prekey_id: [u8; ID_LEN],
+    routing: Routing,
+    enc: &'a [u8],
+    ciphertext: &'a [u8],
+    signature: &'a [u8],
+    unsigned: &'a [u8],
+}
+
+fn parse_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, EnvelopeError> {
+    if bytes.len() > MAX_FRAME || bytes.len() < SIGNATURE_LEN {
+        return Err(if bytes.len() > MAX_FRAME {
+            EnvelopeError::TooLarge
+        } else {
+            EnvelopeError::Malformed
+        });
+    }
+    let unsigned_len = bytes.len() - SIGNATURE_LEN;
+    let (unsigned, signature) = bytes.split_at(unsigned_len);
+    let mut input = unsigned;
+    if take_u8(&mut input)? != ENVELOPE_VERSION {
+        return Err(EnvelopeError::UnsupportedVersion);
+    }
+    let suite = take_u16(&mut input)?;
+    if suite != SUITE_ID {
+        return Err(EnvelopeError::UnsupportedSuite);
+    }
+    let sender_device_key_id = take_array(&mut input)?;
+    let recipient_device_id = take_array(&mut input)?;
+    let prekey_id = take_array(&mut input)?;
+    let routing = Routing {
+        to: take_string(&mut input)?,
+        from: take_string(&mut input)?,
+        reply_to: take_string(&mut input)?,
+        from_mode: take_string(&mut input)?,
+        message_id: take_string(&mut input)?,
+        created_at_ms: take_u64(&mut input)?,
+        expires_at_ms: take_u64(&mut input)?,
+    };
+    if routing.to.is_empty() || routing.message_id.is_empty() {
+        return Err(EnvelopeError::Malformed);
+    }
+    let enc = take_u16_bytes(&mut input)?;
+    if enc.len() != ENC_LEN {
+        return Err(EnvelopeError::Malformed);
+    }
+    let ciphertext = take_u32_bytes(&mut input)?;
+    if !input.is_empty() {
+        return Err(EnvelopeError::Malformed);
+    }
+    Ok(ParsedEnvelope {
+        suite,
+        sender_device_key_id,
+        recipient_device_id,
+        prekey_id,
+        routing,
+        enc,
+        ciphertext,
+        signature,
+        unsigned,
+    })
+}
+
+fn encode_routing(
+    sender_device_key_id: &[u8; ID_LEN],
+    recipient_device_id: &[u8; ID_LEN],
+    prekey_id: &[u8; ID_LEN],
+    routing: &Routing,
+) -> Result<Vec<u8>, EnvelopeError> {
+    let mut out = Vec::new();
+    out.push(ENVELOPE_VERSION);
+    out.extend_from_slice(&SUITE_ID.to_be_bytes());
+    out.extend_from_slice(sender_device_key_id);
+    out.extend_from_slice(recipient_device_id);
+    out.extend_from_slice(prekey_id);
+    put_string(&mut out, &routing.to)?;
+    put_string(&mut out, &routing.from)?;
+    put_string(&mut out, &routing.reply_to)?;
+    put_string(&mut out, &routing.from_mode)?;
+    put_string(&mut out, &routing.message_id)?;
+    out.extend_from_slice(&routing.created_at_ms.to_be_bytes());
+    out.extend_from_slice(&routing.expires_at_ms.to_be_bytes());
+    Ok(out)
+}
+
+fn signed_message(unsigned: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(ENVELOPE_DOMAIN.len() + 1 + unsigned.len());
+    message.extend_from_slice(ENVELOPE_DOMAIN);
+    message.push(0);
+    message.extend_from_slice(unsigned);
+    message
+}
+
+fn put_string(out: &mut Vec<u8>, value: &str) -> Result<(), EnvelopeError> {
+    put_u32_bytes(out, value.as_bytes())
+}
+
+fn put_u16_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), EnvelopeError> {
+    let len = u16::try_from(bytes.len()).map_err(|_| EnvelopeError::TooLarge)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_u32_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), EnvelopeError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| EnvelopeError::TooLarge)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_u8(input: &mut &[u8]) -> Result<u8, EnvelopeError> {
+    Ok(take_exact(input, 1)?[0])
+}
+
+fn take_u16(input: &mut &[u8]) -> Result<u16, EnvelopeError> {
+    Ok(u16::from_be_bytes(
+        take_exact(input, 2)?
+            .try_into()
+            .map_err(|_| EnvelopeError::Malformed)?,
+    ))
+}
+
+fn take_u64(input: &mut &[u8]) -> Result<u64, EnvelopeError> {
+    Ok(u64::from_be_bytes(
+        take_exact(input, 8)?
+            .try_into()
+            .map_err(|_| EnvelopeError::Malformed)?,
+    ))
+}
+
+fn take_array(input: &mut &[u8]) -> Result<[u8; ID_LEN], EnvelopeError> {
+    take_exact(input, ID_LEN)?
+        .try_into()
+        .map_err(|_| EnvelopeError::Malformed)
+}
+
+fn take_string(input: &mut &[u8]) -> Result<String, EnvelopeError> {
+    std::str::from_utf8(take_u32_bytes(input)?)
+        .map(str::to_owned)
+        .map_err(|_| EnvelopeError::Malformed)
+}
+
+fn take_u16_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], EnvelopeError> {
+    let len = take_u16(input)? as usize;
+    take_exact(input, len)
+}
+
+fn take_u32_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], EnvelopeError> {
+    let len = u32::from_be_bytes(
+        take_exact(input, 4)?
+            .try_into()
+            .map_err(|_| EnvelopeError::Malformed)?,
+    ) as usize;
+    take_exact(input, len)
+}
+
+fn take_exact<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], EnvelopeError> {
+    if input.len() < len {
+        return Err(EnvelopeError::Malformed);
+    }
+    let (head, tail) = input.split_at(len);
+    *input = tail;
+    Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intercom::{
+        mesh::identity::{join_local, InitializedMesh, JoinedMesh, RootAuthority},
+        prekey::{verify_announcement, PrekeyRing, PREKEY_LIFETIME_MS},
+    };
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pi-famulus-envelope-{label}-{}",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    struct Fixture {
+        now: u64,
+        recipient_dir: std::path::PathBuf,
+        sender_dir: std::path::PathBuf,
+        recipient: InitializedMesh,
+        sender: JoinedMesh,
+        sender_device: VerifiedDevice,
+        ring: PrekeyRing,
+        prekey: VerifiedPrekey,
+    }
+
+    impl Fixture {
+        fn new(sender_validity_ms: u64) -> Self {
+            let now = 1_000_000;
+            let recipient_dir = temp_dir("recipient");
+            let sender_dir = temp_dir("sender");
+            let mut recipient =
+                RootAuthority::init(&recipient_dir, "recipient", now, 14 * PREKEY_LIFETIME_MS)
+                    .unwrap();
+            let invite = recipient
+                .authority
+                .create_invite(now, sender_validity_ms, Vec::new())
+                .unwrap();
+            let sender = join_local(&sender_dir, invite.expose_secret(), "sender", now).unwrap();
+            let sender_device = VerifiedDevice::verify(
+                recipient.authority.root_spki(),
+                sender.credential.as_bytes(),
+                now,
+            )
+            .unwrap();
+            let mut ring = PrekeyRing::default();
+            let announcement = ring
+                .rotate(
+                    &recipient.device,
+                    recipient.credential.as_bytes(),
+                    recipient.authority.root_spki(),
+                    now,
+                )
+                .unwrap();
+            let prekey =
+                verify_announcement(recipient.authority.root_spki(), &announcement, now).unwrap();
+            Self {
+                now,
+                recipient_dir,
+                sender_dir,
+                recipient,
+                sender,
+                sender_device,
+                ring,
+                prekey,
+            }
+        }
+
+        fn routing_at(&self, created_at_ms: u64) -> Routing {
+            Routing::new(
+                "pi/target",
+                "pi/sender",
+                "pi/reply",
+                "delegate",
+                "message-1",
+                created_at_ms,
+                self.sender_device.not_after_ms,
+            )
+            .unwrap()
+        }
+
+        fn seal(&self, routing: Routing) -> EnvelopeBytes {
+            seal(
+                &self.sender.device,
+                &self.sender_device,
+                &self.prekey,
+                routing,
+                b"secret payload",
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.recipient_dir);
+            let _ = std::fs::remove_dir_all(&self.sender_dir);
+        }
+    }
+
+    struct Offsets {
+        strings: [usize; 5],
+        created_at: usize,
+        expires_at: usize,
+        enc: usize,
+        ciphertext: usize,
+        signature: usize,
+    }
+
+    fn offsets(bytes: &[u8]) -> Offsets {
+        let mut cursor = 1 + 2 + 3 * ID_LEN;
+        let mut strings = [0usize; 5];
+        for offset in &mut strings {
+            let len = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4;
+            *offset = cursor;
+            assert!(len > 0);
+            cursor += len;
+        }
+        let created_at = cursor;
+        cursor += 8;
+        let expires_at = cursor;
+        cursor += 8;
+        let enc_len = u16::from_be_bytes(bytes[cursor..cursor + 2].try_into().unwrap()) as usize;
+        cursor += 2;
+        let enc = cursor;
+        cursor += enc_len;
+        let ciphertext_len =
+            u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        let ciphertext = cursor;
+        cursor += ciphertext_len;
+        assert_eq!(cursor + SIGNATURE_LEN, bytes.len());
+        Offsets {
+            strings,
+            created_at,
+            expires_at,
+            enc,
+            ciphertext,
+            signature: cursor,
+        }
+    }
+
+    #[test]
+    fn envelope_v1_round_trips_with_exact_routing_and_payload() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = fixture.seal(routing.clone());
+        let opened = open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id,
+            &fixture.sender_device,
+            &mut fixture.ring,
+            fixture.now,
+        )
+        .unwrap();
+
+        assert_eq!(opened.routing, routing);
+        assert_eq!(opened.plaintext, b"secret payload");
+        assert_eq!(opened.routing.created_at_ms, fixture.now);
+        assert_eq!(
+            opened.routing.expires_at_ms,
+            fixture.sender_device.not_after_ms
+        );
+    }
+
+    #[test]
+    fn envelope_rejects_each_tampered_routing_field_and_signed_time() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        let positions = offsets(envelope.as_bytes());
+        for offset in positions
+            .strings
+            .into_iter()
+            .chain([positions.created_at, positions.expires_at])
+        {
+            let mut mutated = envelope.as_bytes().to_vec();
+            mutated[offset] ^= 1;
+            assert_eq!(
+                open(
+                    &mutated,
+                    fixture.prekey.device_id,
+                    &fixture.sender_device,
+                    &mut fixture.ring,
+                    fixture.now,
+                ),
+                Err(EnvelopeError::InvalidSignature),
+                "mutation at byte {offset} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_rejects_mutated_prekey_enc_ciphertext_and_signature() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        let positions = offsets(envelope.as_bytes());
+        for offset in [
+            1 + 2 + 2 * ID_LEN,
+            positions.enc,
+            positions.ciphertext,
+            positions.signature,
+        ] {
+            let mut mutated = envelope.as_bytes().to_vec();
+            mutated[offset] ^= 1;
+            assert_eq!(
+                open(
+                    &mutated,
+                    fixture.prekey.device_id,
+                    &fixture.sender_device,
+                    &mut fixture.ring,
+                    fixture.now,
+                ),
+                Err(EnvelopeError::InvalidSignature),
+                "mutation at byte {offset} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_rejects_mutated_version_suite_sender_and_recipient_ids() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        let cases = [
+            (0usize, EnvelopeError::UnsupportedVersion),
+            (1usize, EnvelopeError::UnsupportedSuite),
+            (3usize, EnvelopeError::SenderKeyMismatch),
+            (3 + ID_LEN, EnvelopeError::WrongRecipient),
+        ];
+        for (offset, expected) in cases {
+            let mut mutated = envelope.as_bytes().to_vec();
+            mutated[offset] ^= 1;
+            assert_eq!(
+                open(
+                    &mutated,
+                    fixture.prekey.device_id,
+                    &fixture.sender_device,
+                    &mut fixture.ring,
+                    fixture.now,
+                ),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_replay_to_different_recipient_is_wrong_recipient() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        let mut other_recipient = fixture.prekey.device_id;
+        other_recipient[0] ^= 1;
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                other_recipient,
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::WrongRecipient)
+        );
+    }
+
+    #[test]
+    fn envelope_signed_times_cap_replay_and_reject_future_creation() {
+        let mut fixture = Fixture::new(2 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        assert_eq!(routing.expires_at_ms, fixture.sender_device.not_after_ms);
+        let envelope = fixture.seal(routing.clone());
+
+        open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id,
+            &fixture.sender_device,
+            &mut fixture.ring,
+            routing.expires_at_ms + CLOCK_SKEW_MS,
+        )
+        .unwrap();
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                fixture.prekey.device_id,
+                &fixture.sender_device,
+                &mut fixture.ring,
+                routing.expires_at_ms + CLOCK_SKEW_MS + 1,
+            ),
+            Err(EnvelopeError::Expired)
+        );
+
+        let future = fixture.routing_at(fixture.now + CLOCK_SKEW_MS + 1);
+        let future_envelope = fixture.seal(future);
+        assert_eq!(
+            open(
+                future_envelope.as_bytes(),
+                fixture.prekey.device_id,
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::CreatedInFuture)
+        );
+    }
+
+    #[test]
+    fn rotation_decrypts_an_old_envelope_inside_retention_window() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let envelope = fixture.seal(fixture.routing_at(fixture.now));
+        fixture
+            .ring
+            .rotate(
+                &fixture.recipient.device,
+                fixture.recipient.credential.as_bytes(),
+                fixture.recipient.authority.root_spki(),
+                fixture.now + PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+
+        let opened = open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id,
+            &fixture.sender_device,
+            &mut fixture.ring,
+            fixture.now + PREKEY_LIFETIME_MS,
+        )
+        .unwrap();
+        assert_eq!(opened.plaintext, b"secret payload");
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let digit = |byte| match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    _ => panic!("invalid hex fixture"),
+                };
+                (digit(pair[0]) << 4) | digit(pair[1])
+            })
+            .collect()
+    }
+
+    struct FixedRng {
+        bytes: Vec<u8>,
+        offset: usize,
+    }
+
+    impl hpke::rand_core::TryRng for FixedRng {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            let mut bytes = [0; 4];
+            self.try_fill_bytes(&mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut bytes = [0; 8];
+            self.try_fill_bytes(&mut bytes)?;
+            Ok(u64::from_le_bytes(bytes))
+        }
+
+        fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Self::Error> {
+            let end = self.offset + destination.len();
+            destination.copy_from_slice(&self.bytes[self.offset..end]);
+            self.offset = end;
+            Ok(())
+        }
+    }
+
+    impl hpke::rand_core::TryCryptoRng for FixedRng {}
+
+    #[test]
+    fn rfc_9180_x25519_sha256_chacha20poly1305_vector_matches() {
+        let ikm_recipient = hex("1ac01f181fdf9f352797655161c58b75c656a6cc2716dcb66372da835542e1df");
+        let ikm_ephemeral = hex("909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b");
+        let (_, recipient_public) = Kem::derive_keypair(&ikm_recipient);
+        let mut rng = FixedRng {
+            bytes: ikm_ephemeral,
+            offset: 0,
+        };
+        let (enc, mut context) = hpke::setup_sender_with_rng::<Aead, Kdf, Kem>(
+            &OpModeS::Base,
+            &recipient_public,
+            b"Ode on a Grecian Urn",
+            &mut rng,
+        )
+        .unwrap();
+        let ciphertext = context
+            .seal(b"Beauty is truth, truth beauty", b"Count-0")
+            .unwrap();
+
+        assert_eq!(
+            enc.to_bytes().as_slice(),
+            hex("1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a")
+        );
+        assert_eq!(
+            ciphertext,
+            hex("1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28")
+        );
+        assert_eq!(<Kem as KemTrait>::KEM_ID, 0x0020);
+        assert_eq!(<Kdf as hpke::kdf::Kdf>::KDF_ID, 0x0001);
+        assert_eq!(<Aead as hpke::aead::Aead>::AEAD_ID, 0x0003);
+    }
+
+    #[test]
+    fn relay_swapped_valid_prekey_replays_to_wrong_recipient() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let other_dir = temp_dir("swapped-recipient");
+        let other =
+            RootAuthority::init(&other_dir, "other", fixture.now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut other_ring = PrekeyRing::default();
+        let announcement = other_ring
+            .rotate(
+                &other.device,
+                other.credential.as_bytes(),
+                other.authority.root_spki(),
+                fixture.now,
+            )
+            .unwrap();
+        let other_prekey =
+            verify_announcement(other.authority.root_spki(), &announcement, fixture.now).unwrap();
+        let envelope = seal(
+            &fixture.sender.device,
+            &fixture.sender_device,
+            &other_prekey,
+            fixture.routing_at(fixture.now),
+            b"secret payload",
+        )
+        .unwrap();
+
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                fixture.prekey.device_id,
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::WrongRecipient)
+        );
+        std::fs::remove_dir_all(other_dir).unwrap();
+    }
+}
