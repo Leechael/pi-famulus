@@ -630,6 +630,40 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
 }
 
 #[tokio::test]
+async fn sqlite_store_global_maintenance_queries_use_global_indexes() {
+    let path = TestPath::new("maintenance-indexes");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let explain = |sql: &str| {
+        let mut statement = connection.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let expiry = explain(
+        "EXPLAIN QUERY PLAN SELECT tenant_id, message_id FROM messages
+         WHERE status IN ('queued','accepted','held','unknown') AND expires_at_ms <= 1000
+         ORDER BY expires_at_ms, created_at_ms, tenant_id, message_id LIMIT 64",
+    );
+    assert!(expiry.contains("messages_expiry"), "{expiry}");
+    let gc = explain(
+        "EXPLAIN QUERY PLAN DELETE FROM messages WHERE rowid IN (
+           SELECT rowid FROM messages
+           WHERE status IN ('delivered','read','refused','denied','dropped','expired')
+             AND updated_at_ms < 1000
+           ORDER BY updated_at_ms, tenant_id, message_id LIMIT 64
+         )",
+    );
+    assert!(gc.contains("messages_gc"), "{gc}");
+}
+
+#[tokio::test]
 async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let failed = TestPath::new("failed-migration");
     let connection = rusqlite::Connection::open(&failed.0).unwrap();
@@ -668,7 +702,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (2, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (3, 0)",
             [],
         )
         .unwrap();
@@ -842,6 +876,115 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
     assert!(
         matches!(b.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-b")
     );
+}
+
+#[tokio::test]
+async fn sqlite_store_bounds_expiry_batches_without_dispatch_or_capacity_leaks() {
+    let path = TestPath::new("bounded-expiry");
+    let clock = clock_at(1_000);
+    let policy = Policy {
+        queue_ttl: std::time::Duration::from_millis(500),
+        per_session_cap: 1,
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock.clone(), policy)
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let sessions = (0..70)
+        .map(|index| session(&format!("pi/recipient-{index:02}")))
+        .collect();
+    store.replace_sessions(&recipient, sessions).await.unwrap();
+    for index in 0..70 {
+        let outcome = store
+            .submit(
+                &sender,
+                message(
+                    &format!("message-{index:02}"),
+                    &format!("pi/recipient-{index:02}"),
+                    b"opaque",
+                ),
+            )
+            .await
+            .unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    clock.manual().unwrap().advance(500);
+    assert_eq!(store.maintain().await.unwrap().expired, 64);
+    assert!(store.claim_outbound(&recipient, 100).await.unwrap().is_empty());
+
+    let due = store
+        .submit(
+            &sender,
+            message("message-69", "pi/recipient-69", b"opaque"),
+        )
+        .await
+        .unwrap();
+    assert!(due.deduplicated);
+    assert_eq!(due.status, MessageStatus::Expired);
+    assert!(store
+        .submit(
+            &sender,
+            message("replacement", "pi/recipient-69", b"replacement"),
+        )
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn sqlite_store_bounds_gc_batches_and_retains_cutoff_equality() {
+    let path = TestPath::new("bounded-gc");
+    let clock = clock_at(1_000);
+    let policy = Policy {
+        terminal_retention: std::time::Duration::from_millis(500),
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock.clone(), policy)
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let sessions = (0..70)
+        .map(|index| session(&format!("pi/recipient-{index:02}")))
+        .collect();
+    store.replace_sessions(&recipient, sessions).await.unwrap();
+    for index in 0..70 {
+        let outcome = store
+            .submit(
+                &sender,
+                message(
+                    &format!("message-{index:02}"),
+                    &format!("pi/recipient-{index:02}"),
+                    b"opaque",
+                ),
+            )
+            .await
+            .unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    let deliveries = store.claim_outbound(&recipient, 100).await.unwrap();
+    assert_eq!(deliveries.len(), 70);
+    for delivery in deliveries {
+        let Outbound::Delivery(delivery) = delivery else {
+            panic!("expected delivery")
+        };
+        store
+            .acknowledge(
+                &recipient,
+                DeliveryReceipt {
+                    message_id: delivery.message_id,
+                    status: MessageStatus::Delivered,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    clock.manual().unwrap().advance(500);
+    assert_eq!(store.maintain().await.unwrap().collected, 0);
+    clock.manual().unwrap().advance(1);
+    assert_eq!(store.maintain().await.unwrap().collected, 64);
+    assert_eq!(store.maintain().await.unwrap().collected, 6);
 }
 
 #[tokio::test]
