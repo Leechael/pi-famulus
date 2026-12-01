@@ -43,6 +43,54 @@ fn mcp_bind_failure_keeps_the_bridge_working_and_reports_the_error() {
 }
 
 #[test]
+fn manager_status_reports_mesh_bind_failure_without_disabling_local_messaging() {
+    let mut fixture = Fixture::with_private_binary();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap();
+    super::mesh::configure_mesh(&fixture, &format!("[mesh]\nlisten='{address}'\n"));
+    super::mesh::provision_root(&fixture, "fixture-host");
+    fixture.start();
+    let deadline = fixture.deadline(TIMEOUT);
+    let mut control = manager(&fixture);
+    let status = loop {
+        let response = fixture.connect().ok(json!({"op":"status"}));
+        if response["report"]["mesh"]["listener"].as_str().is_some_and(|listener| listener.starts_with("bind failed:")) {
+            break control.request_ok(json!({"type":"status"}));
+        }
+        assert!(deadline.alive(), "listener failure never recorded: {response}");
+        fixture.tick_within(&deadline);
+    };
+    assert_eq!(status["messaging"]["state"], "active", "{status}");
+    assert!(status["messaging"]["error"].as_str().is_some_and(|error| error.starts_with("mesh listener bind failed:")), "{status}");
+    let mut sender = fixture.plugin("sender", "busy");
+    let mut target = fixture.plugin("target", "busy");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"local messaging still works"}));
+    assert_eq!(target.event("deliver")["message_id"], sent["message_id"]);
+}
+
+#[test]
+fn manager_status_distinguishes_missing_mesh_identity_from_local_only() {
+    let mut fixture = Fixture::with_private_binary();
+    super::mesh::configure_mesh(&fixture, "[mesh]\nlisten='127.0.0.1:0'\n");
+    fixture.start();
+    let deadline = fixture.deadline(TIMEOUT);
+    while fixture.connect().ok(json!({"op":"status"}))["report"]["mesh"]["reason"] != "absent" {
+        assert!(deadline.alive(), "missing identity not recorded");
+        fixture.tick_within(&deadline);
+    }
+    let status = manager(&fixture).request_ok(json!({"type":"status"}));
+    assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+    assert_eq!(status["messaging"]["error"], "mesh identity is missing", "{status}");
+
+    let mut local = Fixture::with_private_binary();
+    local.config("[mesh]\nlisten='127.0.0.1:0'\n");
+    local.start();
+    let status = manager(&local).request_ok(json!({"type":"status"}));
+    assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+    assert!(status["messaging"].get("error").is_none(), "{status}");
+}
+
+#[test]
 fn an_unusable_bridge_configuration_leaves_the_manager_running_without_messaging() {
     let mut fixture = Fixture::new();
     fixture.config("remote_messages = 'sometimes'\n");
