@@ -93,22 +93,31 @@ impl SqliteStore {
         let retry_busy = self.retry_busy;
         tokio::task::spawn_blocking(move || {
             let mut connection = inner.connection.lock().map_err(|_| StoreError::Corrupt)?;
-            if !retry_busy {
-                return operation(&mut connection);
+            if retry_busy {
+                run_with_busy_retry(&mut connection, operation)
+            } else {
+                operation(&mut connection)
             }
-            for delay_ms in BUSY_BACKOFFS_MS {
-                match operation(&mut connection) {
-                    Err(StoreError::Busy) => {
-                        std::thread::sleep(Duration::from_millis(delay_ms));
-                    }
-                    result => return result,
-                }
-            }
-            operation(&mut connection)
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
     }
+}
+
+fn run_with_busy_retry<T, F>(
+    connection: &mut Connection,
+    operation: F,
+) -> Result<T, StoreError>
+where
+    F: Fn(&mut Connection) -> Result<T, StoreError>,
+{
+    for delay_ms in BUSY_BACKOFFS_MS {
+        match operation(connection) {
+            Err(StoreError::Busy) => std::thread::sleep(Duration::from_millis(delay_ms)),
+            result => return result,
+        }
+    }
+    operation(connection)
 }
 
 fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
@@ -194,70 +203,83 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         return Err(StoreError::SchemaTooNew);
     }
     if current == 0 {
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| StoreError::Migration)?;
-        transaction
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS schema_migrations (\n                    version INTEGER PRIMARY KEY,\n                    applied_at_ms INTEGER NOT NULL\n                );",
-            )
-            .map_err(|_| StoreError::Migration)?;
-        transaction
-            .execute_batch(INITIAL_MIGRATION)
-            .map_err(|_| StoreError::Migration)?;
-        transaction
-            .execute(
-                "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
-                params![1, crate::proto::now_ms() as i64],
-            )
-            .map_err(|_| StoreError::Migration)?;
-        transaction.commit().map_err(|_| StoreError::Migration)?;
+        run_with_busy_retry(connection, |connection| {
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            transaction
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations (\n                        version INTEGER PRIMARY KEY,\n                        applied_at_ms INTEGER NOT NULL\n                    );",
+                )
+                .map_err(map_migration_error)?;
+            transaction
+                .execute_batch(INITIAL_MIGRATION)
+                .map_err(map_migration_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
+                    params![1, crate::proto::now_ms() as i64],
+                )
+                .map_err(map_migration_error)?;
+            transaction.commit().map_err(map_migration_error)
+        })?;
         current = 1;
     }
     if current == 1 {
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| StoreError::Migration)?;
-        transaction
-            .execute_batch(GLOBAL_MAINTENANCE_INDEXES)
-            .map_err(|_| StoreError::Migration)?;
-        transaction
-            .execute(
-                "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
-                params![SCHEMA_VERSION, crate::proto::now_ms() as i64],
-            )
-            .map_err(|_| StoreError::Migration)?;
-        transaction.commit().map_err(|_| StoreError::Migration)?;
+        run_with_busy_retry(connection, |connection| {
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            transaction
+                .execute_batch(GLOBAL_MAINTENANCE_INDEXES)
+                .map_err(map_migration_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
+                    params![SCHEMA_VERSION, crate::proto::now_ms() as i64],
+                )
+                .map_err(map_migration_error)?;
+            transaction.commit().map_err(map_migration_error)
+        })?;
     }
     Ok(())
 }
 
 fn recover(connection: &mut Connection) -> Result<(), StoreError> {
-    let transaction = connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(map_sql_error)?;
-    transaction
-        .execute(
-            "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL",
-            [],
-        )
-        .map_err(map_sql_error)?;
-    transaction
-        .execute("UPDATE sessions SET online = 0", [])
-        .map_err(map_sql_error)?;
-    transaction
-        .execute(
-            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL",
-            [],
-        )
-        .map_err(map_sql_error)?;
-    transaction
-        .execute(
-            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL",
-            [],
-        )
-        .map_err(map_sql_error)?;
-    transaction.commit().map_err(map_sql_error)
+    run_with_busy_retry(connection, |connection| {
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL",
+                [],
+            )
+            .map_err(map_sql_error)?;
+        transaction
+            .execute("UPDATE sessions SET online = 0", [])
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL",
+                [],
+            )
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL",
+                [],
+            )
+            .map_err(map_sql_error)?;
+        transaction.commit().map_err(map_sql_error)
+    })
+}
+
+fn map_migration_error(error: SqlError) -> StoreError {
+    match map_sql_error(error) {
+        StoreError::Busy => StoreError::Busy,
+        _ => StoreError::Migration,
+    }
 }
 
 fn map_sql_error(error: SqlError) -> StoreError {
