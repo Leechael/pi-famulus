@@ -113,6 +113,11 @@ pub enum Command {
         #[usage(subcommand)]
         action: ServiceCommand,
     },
+    /// Local mesh identity. Does not open a network port.
+    Mesh {
+        #[usage(subcommand)]
+        action: MeshCommand,
+    },
 }
 #[derive(usage::Subcommands)]
 pub enum SessionCommand {
@@ -232,6 +237,108 @@ pub enum ServiceCommand {
     },
 }
 
+#[derive(usage::Subcommands)]
+pub enum MeshCommand {
+    /// Create a mesh root on this machine.
+    Create {
+        #[usage(long)]
+        name: Option<String>,
+    },
+    /// Print a one-time invite token (root only). The token is a secret.
+    Invite {
+        #[usage(long)]
+        ttl: Option<String>,
+        #[usage(long)]
+        json: bool,
+    },
+    /// Redeem an invite. Passing the token as an argument stores it in shell history; use '-' to read stdin.
+    Join {
+        token: String,
+        #[usage(long)]
+        name: Option<String>,
+    },
+    /// Show local mesh identity and configured peers.
+    Status {
+        #[usage(long)]
+        json: bool,
+    },
+    /// Write a root backup. Never writes into the identity directory.
+    ExportRoot {
+        path: String,
+        #[usage(long = "passphrase-file")]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Restore a root backup.
+    ImportRoot {
+        path: String,
+        #[usage(long = "passphrase-file")]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Revoke a device fingerprint or an invite id (root only).
+    Revoke {
+        device: Option<String>,
+        #[usage(long)]
+        invite: Option<String>,
+    },
+    /// Remove local mesh membership.
+    Leave {
+        #[usage(long)]
+        yes: bool,
+        #[usage(long = "forget-root")]
+        forget_root: bool,
+        #[usage(long)]
+        force: bool,
+    },
+}
+
+fn run_mesh(cfg: &Config, action: MeshCommand) -> Result<(), String> {
+    let now_ms = crate::proto::now_ms();
+    let output = match action {
+        MeshCommand::Create { name } => {
+            super::mesh::commands::create(cfg, name.as_deref(), now_ms)?
+        }
+        MeshCommand::Invite { ttl, json } => {
+            super::mesh::commands::invite(cfg, ttl.as_deref(), json, now_ms)?
+        }
+        MeshCommand::Join { token, name } => {
+            super::mesh::commands::join(cfg, &token, name.as_deref(), now_ms)?
+        }
+        MeshCommand::Status { json } => super::mesh::commands::status(cfg, json)?,
+        MeshCommand::ExportRoot {
+            path,
+            passphrase_file,
+        } => {
+            let passphrase = super::mesh::commands::read_passphrase(passphrase_file.as_deref())?;
+            super::mesh::commands::export_root(cfg, &path, &passphrase)?
+        }
+        MeshCommand::ImportRoot {
+            path,
+            passphrase_file,
+        } => {
+            super::mesh::commands::guard_import_sources(&path, passphrase_file.is_some())?;
+            let passphrase = super::mesh::commands::read_passphrase(passphrase_file.as_deref())?;
+            super::mesh::commands::import_root(cfg, &path, &passphrase, now_ms)?
+        }
+        MeshCommand::Revoke { device, invite } => {
+            super::mesh::commands::revoke(cfg, device.as_deref(), invite.as_deref())?
+        }
+        MeshCommand::Leave {
+            yes,
+            forget_root,
+            force,
+        } => super::mesh::commands::leave(cfg, yes, forget_root, force)?,
+    };
+    if !output.stderr.is_empty() {
+        eprintln!("{}", output.stderr);
+    }
+    if output.stdout.ends_with('\n') {
+        crate::out::bytes(output.stdout.as_bytes());
+    } else {
+        crate::out::line(&output.stdout);
+    }
+    Ok(())
+}
+
 pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(), String> {
     if let Command::Help { path } = &action {
         crate::out::bytes(help_text(path)?.as_bytes());
@@ -241,6 +348,12 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         return crate::client::cmd_serve(&home).await;
     }
     let cfg = Config::load(&home, &options)?;
+    if matches!(&action, Command::Mesh { .. }) {
+        let Command::Mesh { action } = action else {
+            unreachable!("matched mesh")
+        };
+        return run_mesh(&cfg, action);
+    }
     let (as_json, collection) = match &action {
         Command::Status { json, .. } => (*json, "report"),
         Command::Session {
@@ -416,7 +529,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         Command::Service { action } => {
             return super::service::run(&home, &cfg, &options, action).await
         }
-        Command::Help { .. } | Command::Serve => unreachable!(),
+        Command::Help { .. } | Command::Serve | Command::Mesh { .. } => unreachable!(),
     };
     let op = text(&req, "op").to_string();
     let r = match super::localrpc::call_raw(&cfg, req.clone()).await {
