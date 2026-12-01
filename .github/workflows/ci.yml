@@ -225,14 +225,12 @@ jobs:
     name: e2e (${{ matrix.os }})
     strategy:
       fail-fast: false
-      # macos-15 is the pool that actually gets a runner; macos-latest currently
-      # queues ~15m with no runner and cancels. ubuntu-latest tracks the current
-      # hosted image; other Ubuntu jobs are pinned. Wait for native-packages so
-      # darwin-arm64 (also macos-15) has finished before e2e takes that runner.
+      # PR #145 twice went unassigned on macOS ARM64 even after its native
+      # package job finished. Keep macOS E2E required on Intel for PRs; the
+      # native package still tests ARM64, and non-PR E2E stays on ARM64.
       matrix:
-        os: [macos-15, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
-        # One architecture per OS on PRs; main pushes and releases run all.
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"}]' || '[]') }}
+        os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"},{"os":"ubuntu-24.04-arm"}]' || '[{"os":"macos-15-intel"}]') }}
     runs-on: ${{ matrix.os }}
     concurrency:
       group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha) || format('e2e-{0}-{1}', github.run_id, matrix.os) }}
