@@ -119,7 +119,10 @@ impl MessageStatus {
     }
 
     pub(crate) fn is_undelivered(self) -> bool {
-        matches!(self, Self::Queued | Self::Accepted | Self::Held | Self::Unknown)
+        matches!(
+            self,
+            Self::Queued | Self::Accepted | Self::Held | Self::Unknown
+        )
     }
 
     pub(crate) fn permits(self, next: Self) -> bool {

@@ -183,16 +183,17 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
 
-    clock
-        .manual()
-        .unwrap()
-        .advance(7 * 24 * 60 * 60 * 1_000);
+    clock.manual().unwrap().advance(7 * 24 * 60 * 60 * 1_000);
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
     store
         .replace_sessions(&recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    assert!(store.claim_outbound(&recipient, 10).await.unwrap().is_empty());
+    assert!(store
+        .claim_outbound(&recipient, 10)
+        .await
+        .unwrap()
+        .is_empty());
     let receipt = store.claim_outbound(&sender, 10).await.unwrap();
     assert!(matches!(
         receipt.as_slice(),
@@ -211,7 +212,10 @@ async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
         .await
         .unwrap();
     let sender = store
-        .connect(device("tenant", "sender", 1_500), ConnectionId("sender".into()))
+        .connect(
+            device("tenant", "sender", 1_500),
+            ConnectionId("sender".into()),
+        )
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
@@ -400,10 +404,22 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
             .await,
         Err(StoreError::NotFound)
     );
-    assert!(store.claim_outbound(&bystander, 10).await.unwrap().is_empty());
-    assert!(store.claim_outbound(&intruder, 10).await.unwrap().is_empty());
+    assert!(store
+        .claim_outbound(&bystander, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .claim_outbound(&intruder, 10)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(matches!(
-        store.claim_outbound(&recipient, 10).await.unwrap().as_slice(),
+        store
+            .claim_outbound(&recipient, 10)
+            .await
+            .unwrap()
+            .as_slice(),
         [Outbound::Delivery(_)]
     ));
 }
@@ -438,7 +454,10 @@ async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
         }
     }))
     .await;
-    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 20);
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+        20
+    );
     assert_eq!(
         outcomes
             .iter()
@@ -467,7 +486,11 @@ async fn sqlite_store_requeues_claimed_delivery_after_reopen() {
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
     assert!(matches!(
-        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .as_slice(),
         [Outbound::Delivery(_)]
     ));
     drop(store);
@@ -628,7 +651,11 @@ async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
     assert!(matches!(
-        store.claim_outbound(&recipient, 1).await.unwrap().as_slice(),
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .as_slice(),
         [Outbound::Delivery(_)]
     ));
     store.replace_sessions(&recipient, vec![]).await.unwrap();
@@ -650,7 +677,10 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
         .await
         .unwrap();
     let sender = store
-        .connect(device("tenant", "sender", 1_500), ConnectionId("sender-1".into()))
+        .connect(
+            device("tenant", "sender", 1_500),
+            ConnectionId("sender-1".into()),
+        )
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
@@ -665,14 +695,20 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
     let sender = store
-        .connect(device("tenant", "sender", 10_000), ConnectionId("sender-2".into()))
+        .connect(
+            device("tenant", "sender", 10_000),
+            ConnectionId("sender-2".into()),
+        )
         .await
         .unwrap();
     clock.manual().unwrap().advance(500);
     store.maintain().await.unwrap();
     assert!(matches!(
         store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
-        [Outbound::Receipt(ReceiptAttempt { status: MessageStatus::Expired, .. })]
+        [Outbound::Receipt(ReceiptAttempt {
+            status: MessageStatus::Expired,
+            ..
+        })]
     ));
 }
 
@@ -704,8 +740,12 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
         .unwrap();
     let a = store.claim_outbound(&a_recipient, 1).await.unwrap();
     let b = store.claim_outbound(&b_recipient, 1).await.unwrap();
-    assert!(matches!(a.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-a"));
-    assert!(matches!(b.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-b"));
+    assert!(
+        matches!(a.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-a")
+    );
+    assert!(
+        matches!(b.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-b")
+    );
 }
 
 #[tokio::test]
@@ -767,7 +807,10 @@ async fn sqlite_store_replaced_connection_becomes_stale() {
         .await
         .unwrap();
 
-    assert_eq!(store.disconnect(&old).await, Err(StoreError::StaleConnection));
+    assert_eq!(
+        store.disconnect(&old).await,
+        Err(StoreError::StaleConnection)
+    );
     assert_eq!(
         store.replace_sessions(&old, vec![]).await,
         Err(StoreError::StaleConnection)
@@ -798,10 +841,7 @@ async fn sqlite_store_partial_snapshot_preserves_foreign_owner() {
         .unwrap();
 
     let result = store
-        .replace_sessions(
-            &second,
-            vec![session("pi/owned"), session("pi/valid")],
-        )
+        .replace_sessions(&second, vec![session("pi/owned"), session("pi/valid")])
         .await
         .unwrap();
     assert_eq!(result.applied, vec!["pi/valid"]);
