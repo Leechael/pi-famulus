@@ -170,6 +170,7 @@ function lookup(config: Json, path: string[]): unknown {
 export function setConfigValue(path: string, keyPath: string[], value: unknown): void {
   const config = readConfig(path);
   let node = config;
+  const parents: { node: Json; key: string }[] = [];
   for (const key of keyPath.slice(0, -1)) {
     const next = node[key];
     if (next === undefined && value === undefined) return;
@@ -177,11 +178,19 @@ export function setConfigValue(path: string, keyPath: string[], value: unknown):
     else if (typeof next !== "object" || next === null || Array.isArray(next)) {
       throw new Error(`${key} in config.json is not an object`);
     }
+    parents.push({ node, key });
     node = node[key] as Json;
   }
   const leaf = keyPath[keyPath.length - 1];
-  if (value === undefined) delete node[leaf];
-  else node[leaf] = value;
+  if (value === undefined) {
+    if (!Object.hasOwn(node, leaf)) return;
+    delete node[leaf];
+    for (const parent of parents.reverse()) {
+      if (Object.keys(node).length !== 0) break;
+      delete parent.node[parent.key];
+      node = parent.node;
+    }
+  } else node[leaf] = value;
   writeConfigObject(path, config);
 }
 
@@ -305,7 +314,7 @@ export function sectionPage(deps: SettingsPageDeps, section: SettingsSection, cl
     const raw = lookup(config, spec.path);
     const item: PiTuiSettingItem = {
       id: keyOf(spec),
-      label: spec.path[spec.path.length - 1],
+      label: section.id === "messaging" ? spec.path.slice(1).join(".") : spec.path[spec.path.length - 1],
       description: describe(spec, section, raw),
       currentValue: displayValue(spec, raw),
     };
