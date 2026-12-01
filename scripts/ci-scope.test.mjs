@@ -396,7 +396,9 @@ test('PRs run one architecture per OS; main pushes, dispatches and releases run 
       assert.deepEqual(ran, pr ? ['linux-x64', 'darwin-arm64', 'win32-x64'] : platforms, `${event} (${typeof delivered})`);
     }
     const e2eRan = oses.filter(os => !evaluate(e2eExclude, { fromJSON, github: { event_name: event } }).some(e => e.os === os));
-    assert.deepEqual(e2eRan, pr ? ['macos-latest', 'ubuntu-latest', 'windows-latest'] : oses, `e2e ${event}`);
+    // PRs skip macOS e2e: a queued GitHub-hosted macOS job is cancelled at ~15m
+    // with no runner and fails the required aggregate. Main still runs it.
+    assert.deepEqual(e2eRan, pr ? ['ubuntu-latest', 'windows-latest'] : oses, `e2e ${event}`);
   }
   assert.doesNotMatch(job(native, 'root-package'), /needs:|matrix/);
 });
