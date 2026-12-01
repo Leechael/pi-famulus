@@ -405,6 +405,7 @@ fn reset_aborted_links(rt: &Shared) {
         }
     }
     state.mesh.arbitration.clear();
+    state.mesh.pending_by_ip.clear(); // All inbound tasks have been joined.
     state.mesh.live_sockets = 0;
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
@@ -445,32 +446,25 @@ async fn listener_loop(
                     if *stop.borrow() {
                         return;
                     }
+                    let mut inbound = inbound.lock().await;
                     tokio::select! {
                         _ = stop.changed() => return,
+                        _ = inbound.join_next(), if !inbound.is_empty() => {}
                         accepted = listener.accept() => {
                             match accepted {
                                 Ok((tcp, peer_addr)) => {
                                     let _ = tcp.set_nodelay(true);
                                     let ip = peer_addr.ip();
-                                    if !try_reserve_source(&rt, ip) {
+                                    let Some(source) = SourceReservation::acquire(&rt, ip) else {
                                         log_refusal(&rt, &ip.to_string(), "per-source pre-admission cap; dropping connection");
-                                        drop(tcp);
                                         continue;
-                                    }
+                                    };
                                     match slots.clone().try_acquire_owned() {
                                         Ok(permit) => {
-                                            let rt = rt.clone();
-                                            let release_rt = rt.clone();
-                                            let local = local.clone();
-                                            inbound.lock().await.spawn(async move {
-                                                inbound_handshake(rt, local, tcp, ip, permit).await;
-                                                release_source(&release_rt, ip);
-                                            });
+                                            inbound.spawn(inbound_handshake(rt.clone(), local.clone(), tcp, source, permit));
                                         }
                                         Err(_) => {
-                                            release_source(&rt, ip);
                                             log_refusal(&rt, &ip.to_string(), "pre-admission cap; dropping connection");
-                                            drop(tcp);
                                         }
                                     }
                                 }
@@ -506,22 +500,31 @@ async fn listener_loop(
     }
 }
 
-fn try_reserve_source(rt: &Shared, ip: IpAddr) -> bool {
-    let mut state = rt.state.lock().unwrap();
-    let held = state.mesh.pending_by_ip.entry(ip).or_insert(0);
-    if *held >= per_source_limit() {
-        return false;
-    }
-    *held += 1;
-    true
+struct SourceReservation {
+    rt: Shared,
+    ip: IpAddr,
 }
 
-fn release_source(rt: &Shared, ip: IpAddr) {
-    let mut state = rt.state.lock().unwrap();
-    if let Some(held) = state.mesh.pending_by_ip.get_mut(&ip) {
-        *held = held.saturating_sub(1);
-        if *held == 0 {
-            state.mesh.pending_by_ip.remove(&ip);
+impl SourceReservation {
+    fn acquire(rt: &Shared, ip: IpAddr) -> Option<Self> {
+        let mut state = rt.state.lock().unwrap();
+        let held = state.mesh.pending_by_ip.entry(ip).or_insert(0);
+        if *held >= per_source_limit() {
+            return None;
+        }
+        *held += 1;
+        Some(Self { rt: rt.clone(), ip })
+    }
+}
+
+impl Drop for SourceReservation {
+    fn drop(&mut self) {
+        let mut state = self.rt.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(held) = state.mesh.pending_by_ip.get_mut(&self.ip) {
+            *held -= 1;
+            if *held == 0 {
+                state.mesh.pending_by_ip.remove(&self.ip);
+            }
         }
     }
 }
@@ -806,9 +809,10 @@ async fn inbound_handshake(
     rt: Shared,
     local: Arc<LocalIdentity>,
     tcp: TcpStream,
-    ip: IpAddr,
+    source: SourceReservation,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let ip = source.ip;
     if local_expired(&rt) {
         renew_self(&rt).await;
     }
@@ -823,13 +827,14 @@ async fn inbound_handshake(
         state.mesh.handshakes = state.mesh.handshakes.saturating_add(1);
     }
     let now = rt.clock.now_ms();
-    match accept(tcp, local.clone(), now).await {
+    let established = accept(tcp, local.clone(), now).await;
+    drop(permit);
+    drop(source);
+    match established {
         Ok(established) => {
-            drop(permit);
             admit(&rt, &local, established, None, true).await;
         }
         Err(error) => {
-            drop(permit);
             log_refusal(
                 &rt,
                 &ip.to_string(),
