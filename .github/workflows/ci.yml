@@ -215,22 +215,19 @@ jobs:
   # No model credentials, no network: pi runs with --offline.
   # Drives the real manager, the extension and the eval harness together.
   e2e:
-    needs: pi-matrix
+    needs: [pi-matrix, native-packages]
     if: needs.pi-matrix.outputs.rust == 'true' || needs.pi-matrix.outputs.extension == 'true' || needs.pi-matrix.outputs.eval == 'true'
     name: e2e (${{ matrix.os }})
     strategy:
       fail-fast: false
-      # macos-latest and ubuntu-latest intentionally track current hosted images
-      # for real-world compatibility coverage; other Ubuntu jobs are pinned.
+      # macos-15 is the pool that actually gets a runner; macos-latest currently
+      # queues ~15m with no runner and cancels. ubuntu-latest tracks the current
+      # hosted image; other Ubuntu jobs are pinned. Wait for native-packages so
+      # darwin-arm64 (also macos-15) has finished before e2e takes that runner.
       matrix:
-        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        os: [macos-15, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
         # One architecture per OS on PRs; main pushes and releases run all.
-        # PRs also skip macOS e2e: a queued GitHub-hosted macOS job is cancelled
-        # at ~15m with no runner, and that cancels the whole e2e family so the
-        # required aggregate fails even when ubuntu/windows passed. Keep
-        # macos-latest on main. Do not pin e2e to macos-15: that contends with
-        # native-packages darwin-arm64 for the same runner pool.
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"},{"os":"macos-latest"}]' || '[]') }}
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
