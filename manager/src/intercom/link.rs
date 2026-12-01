@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum LinkId {
     LegacyRelay,
+    Mesh([u8; 32]),
     #[cfg(test)]
     Synthetic,
 }
@@ -29,6 +30,27 @@ impl Links {
 
     pub(super) fn get_mut(&mut self, id: LinkId) -> &mut LinkState {
         self.0.get_mut(&id).expect("link must be registered")
+    }
+
+    pub(super) fn insert(&mut self, id: LinkId) {
+        self.0.entry(id).or_default();
+    }
+
+    pub(super) fn contains(&self, id: LinkId) -> bool {
+        self.0.contains_key(&id)
+    }
+
+    pub(super) fn remove(&mut self, id: LinkId) {
+        if !matches!(id, LinkId::LegacyRelay) {
+            self.0.remove(&id);
+        }
+    }
+
+    pub(super) fn mesh_count(&self) -> usize {
+        self.0
+            .keys()
+            .filter(|id| matches!(id, LinkId::Mesh(_)))
+            .count()
     }
 
     pub(super) fn legacy(&self) -> &LinkState {
@@ -196,6 +218,30 @@ mod tests {
             links.link_for_machine("synthetic-host"),
             Some(LinkId::Synthetic)
         );
+    }
+
+    #[test]
+    fn replacing_a_mesh_link_clears_the_superseded_connection_state() {
+        let mut links = Links::default();
+        let id = LinkId::Mesh([7; 32]);
+        links.insert(id);
+        let (tx, mut rx) = oneshot::channel();
+        links
+            .get_mut(id)
+            .connection
+            .pending
+            .insert((1, "waiter".into()), tx);
+        links.get_mut(id).connection.generation = 1;
+        links.clear_connection(id);
+        assert_eq!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
+            "superseded generation left its waiter open"
+        );
+        assert!(links.get_mut(id).connection.pending.is_empty());
+        assert!(links.get_mut(id).connection.writer.is_none());
+        links.remove(id);
+        assert!(!links.contains(id));
     }
 
     #[test]

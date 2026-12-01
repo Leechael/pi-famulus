@@ -1592,6 +1592,7 @@ mod tests {
                 aliases: HashMap::new(),
                 mcp_status: String::new(),
                 native_status: String::new(),
+                mesh: Default::default(),
             }),
         });
         *runtime.native.owner.lock().unwrap() = Arc::downgrade(&runtime);

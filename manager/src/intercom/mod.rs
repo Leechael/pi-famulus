@@ -145,6 +145,7 @@ pub struct State {
     pub aliases: HashMap<String, String>,
     pub mcp_status: String,
     pub native_status: String,
+    mesh: mesh::transport::MeshLive,
 }
 #[derive(Clone)]
 pub struct Idle {
@@ -305,9 +306,14 @@ impl Running {
         {
             eprintln!("intercom native: close timed out");
         }
-        for task in self.tasks {
-            task.abort();
-            let _ = task.await;
+        for mut task in self.tasks {
+            match tokio::time::timeout(NATIVE_CLOSE_TIMEOUT, &mut task).await {
+                Ok(_) => {}
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -390,7 +396,7 @@ pub(crate) fn adopt_identity_credential(
     cfg: &mut Config,
     identity: &Identity,
 ) -> Result<(), String> {
-    if cfg.local_only {
+    if cfg.local_only || cfg.mesh.is_some() {
         return Ok(());
     }
     if !identity.credential.is_empty()
@@ -408,10 +414,13 @@ pub(crate) fn adopt_identity_credential(
 pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, String> {
     c.validate()?;
     let config = c.clone();
-    if !c.local_only && c.server.is_empty() {
+    let mesh_snapshot = mesh::transport::load_snapshot(&c);
+    let mesh_cfg = mesh::transport::mesh_configured(&c);
+    if !c.local_only && !mesh_cfg && c.server.is_empty() {
         return Err("server URL is required".into());
     }
-    if !c.local_only && c.token.is_empty() && !c.state_dir.join("device.json").exists() {
+    if !c.local_only && !mesh_cfg && c.token.is_empty() && !c.state_dir.join("device.json").exists()
+    {
         return Err(
             "no saved device credential applies; configure messaging.token with an existing device credential, or use --local-only for local messages"
                 .into(),
@@ -431,7 +440,7 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
         Some(error) => format!("error: {error}"),
         None => "disabled".into(),
     };
-    if !cfg.local_only && cfg.token.is_empty() {
+    if !cfg.local_only && !mesh_cfg && cfg.token.is_empty() {
         return Err(
             "no saved device credential applies; configure messaging.token with an existing device credential, or use --local-only for local messages"
                 .into(),
@@ -481,6 +490,7 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
             aliases: HashMap::new(),
             mcp_status,
             native_status: "starting".into(),
+            mesh: Default::default(),
         }),
     });
     let (listener, socket_identity) = localrpc::bind(&runtime.cfg.sock).await?;
@@ -518,7 +528,27 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
             eprintln!("intercom native: {error}");
         }
     }
-    if !runtime.cfg.local_only {
+    {
+        let mut state = runtime.state.lock().unwrap();
+        state.mesh.stamp = mesh_snapshot.stamp.clone();
+        state.mesh.local_not_after = mesh_snapshot.not_after;
+        if mesh_cfg {
+            state.mesh.legacy_disabled = true;
+            if runtime.cfg.local_only {
+                state.mesh.state = "inactive".into();
+                state.mesh.reason = "local_only".into();
+            } else if mesh_snapshot.local.is_none() {
+                state.mesh.state = "inactive".into();
+                state.mesh.reason = mesh_snapshot.reason.into();
+            }
+        }
+    }
+    if mesh_cfg && !runtime.cfg.local_only {
+        let rt = runtime.clone();
+        running.tasks.push(tokio::spawn(async move {
+            mesh::transport::supervise(rt).await;
+        }));
+    } else if !mesh_cfg && !runtime.cfg.local_only {
         let rt = runtime.clone();
         running.tasks.push(tokio::spawn(async move {
             relay::supervise(rt).await;
@@ -527,6 +557,9 @@ pub async fn start(c: Config, clock: crate::clock::Clock) -> Result<Running, Str
     Ok(running)
 }
 impl Runtime {
+    pub fn mesh_directory_stamp(&self) -> mesh::identity::MeshStamp {
+        self.state.lock().unwrap().mesh.stamp.clone()
+    }
     fn generated_mcp_token_file(&self) -> String {
         let path = self.cfg.state_dir.join(config::MCP_TOKEN_FILE);
         match std::fs::read_to_string(&path) {
@@ -994,6 +1027,9 @@ impl Runtime {
         }
         if !legacy.is_empty() {
             report["pi_legacy"] = json!(legacy);
+        }
+        if mesh::transport::mesh_configured(&self.cfg) {
+            report["mesh"] = self.state.lock().unwrap().mesh.report();
         }
         report
     }

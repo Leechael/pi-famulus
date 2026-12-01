@@ -654,6 +654,7 @@ fn registry_status(status: &str, pane: &str) -> Option<&'static str> {
 fn link_marker(link_id: super::super::link::LinkId) -> &'static str {
     match link_id {
         super::super::link::LinkId::LegacyRelay => "legacy-relay",
+        super::super::link::LinkId::Mesh(_) => "mesh",
         #[cfg(test)]
         super::super::link::LinkId::Synthetic => "synthetic",
     }
