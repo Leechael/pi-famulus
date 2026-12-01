@@ -758,6 +758,33 @@ fn mesh_revoked_device_is_refused_at_the_root() {
     wait_peer_state_for(&leaf, "backoff", Duration::from_secs(15));
 }
 
+/// Regression: an identity-stamp restart must tear down active link state, not only its TCP task.
+#[test]
+fn mesh_revoking_an_active_device_closes_its_socket() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    wait_peer_state(&leaf, "connected");
+    let leaf_fp = fingerprint(ready_mesh(&leaf).device.spki());
+
+    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
+
+    let deadline = root.deadline(Duration::from_secs(15));
+    loop {
+        let status = daemon_status(&root);
+        if status["mesh"]["liveSockets"] == 0 {
+            break;
+        }
+        assert!(
+            deadline.alive(),
+            "revoked active link retained its socket: root={status} leaf={}",
+            daemon_status(&leaf)
+        );
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
+    }
+}
+
 #[test]
 fn mesh_revoked_device_is_omitted_from_later_bundles() {
     let mut root = Fixture::new();
@@ -3671,7 +3698,12 @@ fn refusal_revoked_at_the_root_leaves_no_link() {
     );
     leaf.start();
     wait_peer_state(&leaf, "backoff");
-    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+    let root_status = daemon_status(&root);
+    assert!(no_connected_link(&root), "{root_status}");
+    assert_eq!(
+        root_status["mesh"]["liveSockets"], 0,
+        "revoked dial retained a live socket: {root_status}"
+    );
 }
 
 fn provision_root_at(fixture: &Fixture, name: &str, now: u64) {

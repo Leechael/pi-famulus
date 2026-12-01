@@ -379,6 +379,34 @@ pub async fn run(rt: Shared, local: Arc<LocalIdentity>) {
     let mut inbound = inbound.lock().await;
     inbound.abort_all();
     while inbound.join_next().await.is_some() {}
+    reset_aborted_links(&rt);
+}
+
+fn reset_aborted_links(rt: &Shared) {
+    let mut state = rt.state.lock().unwrap();
+    let live: Vec<(LinkId, u64)> = state
+        .mesh
+        .arbitration
+        .values()
+        .map(|row| (row.id, row.generation))
+        .collect();
+    for (id, generation) in live {
+        settle_generation(&mut state, id, generation);
+        state.links.clear_connection(id);
+        if !state.retains_mesh_link(id) {
+            state.links.remove(id);
+        }
+    }
+    state.mesh.arbitration.clear();
+    state.mesh.live_sockets = 0;
+    restamp_mesh_labels(&mut state);
+    state.mesh.mesh_links = state.links.mesh_count();
+    for peer in &mut state.mesh.peers {
+        if peer.state.starts_with("connected") {
+            peer.state = "disconnected".into();
+        }
+    }
+    state.mesh.wake.notify_waiters();
 }
 
 async fn listener_loop(
