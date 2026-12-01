@@ -75,16 +75,9 @@ sessions/<session_id>/tasks/<task_id>.{json,output,stderr}
 sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extension
 ```
 
-## Messaging enrollment
+## Messaging relay status
 
-Messaging is disabled by default. Hosted relays require a device credential, not an old shared token. Register with an operator-issued enrollment token:
-
-```bash
-pi-famulus intercom enroll --server https://relay.example.com --token <enrollment-token>
-pi-famulus intercom device
-```
-
-The registration command works even when messaging is disabled and saves the returned credential privately without printing it. Then set `messaging.enabled: true` and the matching `messaging.server` in `config.json`, restart the daemon and reload the extension. The saved credential takes precedence over a configured token only for that same server. See [configuration](config.md#hosted-server-enrollment).
+Messaging is disabled by default. The legacy relay session can continue using an existing device credential from `messaging.token` or a matching saved `device.json`, but the standalone `enroll` and `device` commands have been removed. Set `localOnly: true` when only same-machine messaging is required.
 
 `pi-famulus status --json` exposes `messaging.state` and the latest connection failure in `messaging.error`. `/famulus` shows that error in the plugin; disabled messaging is not reported as a connection failure.
 
