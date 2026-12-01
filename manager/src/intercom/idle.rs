@@ -432,14 +432,14 @@ impl Runtime {
                 // watcher; the authenticated relay validates this snapshot.
                 // Rows cross to the relay, so internal fields (`_`-prefixed
                 // routing state and the host-only pid) must be stripped first.
-                let sessions = super::relay::snapshot_rows_with_webhooks(self, self.directory().await);
+                let sessions = super::engine::snapshot_rows_with_webhooks(self, self.directory().await);
                 let link_id = remote_link.ok_or("remote target has no link provenance")?;
                 let (writer, generation) = {
                     let state = self.state.lock().unwrap();
                     let link = state.links.try_get(link_id)
-                        .ok_or_else(|| relay::missing_link(link_id, "subscribe to idle"))?;
+                        .ok_or_else(|| engine::missing_link(link_id, "subscribe to idle"))?;
                     let connection = &link.connection;
-                    let writer = connection.writer.clone().ok_or("not connected to relay")?;
+                    let writer = connection.writer.clone().ok_or("not connected to peer")?;
                     (writer, connection.generation)
                 };
                 writer
@@ -449,7 +449,7 @@ impl Runtime {
                     )
                     .await
                     .map_err(|_| "relay connection closed".to_string())?;
-                let reply = relay::call_on(self, link_id, json!({"type":"idle_subscribe","machine_id":machine,"session_id":target,"watcher":watcher,"subscription_id":id}), generation, None).await?;
+                let reply = engine::call_on(self, link_id, json!({"type":"idle_subscribe","machine_id":machine,"session_id":target,"watcher":watcher,"subscription_id":id}), generation, None).await?;
                 remote_ack(&reply, id)
             } else {
                 Ok(None)
@@ -517,7 +517,7 @@ impl Runtime {
                 );
                 return;
             };
-            let _ = relay::enqueue_control_on(self, link_id, json!({"type":"idle_cancel","id":uuid::Uuid::new_v4().to_string(),
+            let _ = engine::enqueue_control_on(self, link_id, json!({"type":"idle_cancel","id":uuid::Uuid::new_v4().to_string(),
                 "machine_id":record.remote_machine,"subscription_id":id,"watcher":record.watcher,"session_id":record.target})).await;
         }
     }
@@ -575,7 +575,7 @@ impl Runtime {
                 eprintln!("intercom idle: remote notice {id} has no originating link; not sent");
                 return;
             };
-            let _ = relay::enqueue_control_on(self, link_id, json!({"type":"idle_notice","id":uuid::Uuid::new_v4().to_string(),
+            let _ = engine::enqueue_control_on(self, link_id, json!({"type":"idle_notice","id":uuid::Uuid::new_v4().to_string(),
                 "machine_id":record.remote_origin,"subscription_id":id,"watcher":record.watcher,"from":record.target,"status":record.status})).await;
         } else if record.native {
             // Native peers own their own 12h timer. The adapter may release its
@@ -607,10 +607,6 @@ impl Runtime {
             }
         }
     }
-    pub async fn idle_wire(&self, frame: Value) -> Option<Value> {
-        self.idle_wire_on(link::LinkId::LegacyRelay, frame).await
-    }
-
     pub(super) async fn idle_wire_on(
         &self,
         source_link: link::LinkId,
@@ -914,6 +910,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_LINK: link::LinkId = link::LinkId::Mesh([2u8; 32]);
     fn record(watcher: &str, target: &str) -> Idle {
         Idle {
             watcher: watcher.into(),
@@ -990,7 +988,7 @@ mod tests {
         let unknown = uuid::Uuid::new_v4().to_string();
         let mut admitted = record("codex/remote-watcher", "pi/target");
         admitted.remote_origin = "machine-A".into();
-        admitted.remote_link = Some(link::LinkId::LegacyRelay);
+        admitted.remote_link = Some(TEST_LINK);
         admitted.created = runtime.clock.now_ms();
         admitted.updated_at = admitted.created;
         runtime
@@ -1000,7 +998,7 @@ mod tests {
             .subscriptions
             .insert(known.clone(), admitted);
         let mut request = json!({"type":"idle_cancel","id":"unknown-cancel-request","origin_machine":"machine-A", "subscription_id":unknown,"watcher":"codex/remote-watcher","session_id":"pi/target"});
-        let response = runtime.idle_wire(request.clone()).await.unwrap();
+        let response = runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap();
         assert_eq!(response["type"], "error");
         assert_eq!(response["id"], request["id"]);
         assert_eq!(response["code"], "unavailable");
@@ -1026,7 +1024,7 @@ mod tests {
         );
         request["id"] = json!("known-cancel-request");
         assert_eq!(
-            runtime.idle_wire(request.clone()).await.unwrap()["type"],
+            runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap()["type"],
             "idle_cancel"
         );
         assert_eq!(
@@ -1034,7 +1032,7 @@ mod tests {
             "unavailable"
         );
         request["id"] = json!("known-cancel-retry");
-        let retry = runtime.idle_wire(request.clone()).await.unwrap();
+        let retry = runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap();
         assert_eq!(retry["type"], "idle_cancel");
         assert_eq!(retry["id"], request["id"]);
         assert_eq!(
@@ -1043,7 +1041,7 @@ mod tests {
         );
         request["origin_machine"] = json!("machine-B");
         assert_eq!(
-            runtime.idle_wire(request.clone()).await.unwrap()["type"],
+            runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap()["type"],
             "error"
         );
         assert_eq!(
@@ -1060,7 +1058,7 @@ mod tests {
             .status = "idle".into();
         request["origin_machine"] = json!("machine-A");
         assert_eq!(
-            runtime.idle_wire(request).await.unwrap()["type"],
+            runtime.idle_wire_on(TEST_LINK, request).await.unwrap()["type"],
             "idle_cancel"
         );
         assert_eq!(
@@ -1075,7 +1073,7 @@ mod tests {
         let mut subscription = record("pi/watcher", "pi/target");
         subscription.backend = "remote".into();
         subscription.remote_machine = "machine-A".into();
-        subscription.remote_link = Some(link::LinkId::LegacyRelay);
+        subscription.remote_link = Some(TEST_LINK);
         subscription.created = runtime.clock.now_ms();
         subscription.updated_at = subscription.created;
         runtime
@@ -1103,7 +1101,7 @@ mod tests {
             "subscribed"
         );
         assert!(runtime
-            .idle_wire_on(link::LinkId::LegacyRelay, notice)
+            .idle_wire_on(TEST_LINK, notice)
             .await
             .is_none());
         assert_eq!(
@@ -1152,7 +1150,7 @@ mod tests {
                 "",
                 "alias-generation",
                 None,
-                Some(link::LinkId::LegacyRelay),
+                Some(TEST_LINK),
             )
             .await
             .unwrap_err();

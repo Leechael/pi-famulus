@@ -246,24 +246,20 @@ pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
             Ok(row) => {
                 let mut from = str_field(&v, "from").to_string();
                 let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
-                if let LinkId::Mesh(_) = link_id {
-                    let label = {
-                        let state = rt.state.lock().unwrap();
-                        let Some(link) = state.links.try_get(link_id) else {
-                            eprintln!("intercom: dropped delivery for {mid}: originating link was removed");
-                            return;
-                        };
-                        link.mesh_label.clone()
+                let label = {
+                    let state = rt.state.lock().unwrap();
+                    let Some(link) = state.links.try_get(link_id) else {
+                        eprintln!("intercom: dropped delivery for {mid}: originating link was removed");
+                        return;
                     };
-                    if from.is_empty() {
-                        from = label.clone();
-                        frame["from"] = json!(from);
-                    }
-                    if !label.is_empty() {
-                        frame["machine_id"] = json!(label);
-                    }
-                } else if target.starts_with("pi/") && from.is_empty() {
-                    frame["from"] = json!("relay");
+                    link.mesh_label.clone()
+                };
+                if from.is_empty() {
+                    from = label.clone();
+                    frame["from"] = json!(from);
+                }
+                if !label.is_empty() {
+                    frame["machine_id"] = json!(label);
                 }
                 rt.inject_from_link(
                     link_id,

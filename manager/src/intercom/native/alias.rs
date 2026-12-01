@@ -653,7 +653,6 @@ fn registry_status(status: &str, pane: &str) -> Option<&'static str> {
 #[cfg(unix)]
 fn link_marker(link_id: super::super::link::LinkId) -> String {
     match link_id {
-        super::super::link::LinkId::LegacyRelay => "legacy-relay".into(),
         super::super::link::LinkId::Mesh(id) => {
             format!(
                 "mesh:{}",
@@ -668,9 +667,6 @@ fn link_marker(link_id: super::super::link::LinkId) -> String {
 #[cfg(unix)]
 pub(super) fn target_link(target: &Value) -> Option<super::super::link::LinkId> {
     let marker = str_field(target, "_alias_link");
-    if marker == "legacy-relay" {
-        return Some(super::super::link::LinkId::LegacyRelay);
-    }
     #[cfg(test)]
     if marker == "synthetic" {
         return Some(super::super::link::LinkId::Synthetic);
@@ -2679,14 +2675,14 @@ mod tests {
         row["_alias_epoch"] = json!(2);
         assert_ne!(source_identity(&row, "local"), first);
         row["_alias_epoch"] = json!(1);
-        row["_alias_link"] = json!("legacy-relay");
+        row["_alias_link"] = json!("mesh:0101010101010101010101010101010101010101010101010101010101010101");
         assert_ne!(source_identity(&row, "local"), first);
     }
 
     #[test]
     fn alias_target_link_marker_preserves_the_selected_route() {
         for link_id in [
-            crate::intercom::link::LinkId::LegacyRelay,
+            crate::intercom::link::LinkId::Mesh([3u8; 32]),
             crate::intercom::link::LinkId::Synthetic,
         ] {
             let marker = link_marker(link_id);

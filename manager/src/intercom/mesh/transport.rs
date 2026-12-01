@@ -7,7 +7,7 @@ use super::identity::{self, fingerprint, install_own_member, load_issued, load_m
 use crate::intercom::config::MeshPeer;
 use crate::intercom::frame::MAX_FRAME;
 use crate::intercom::link::LinkId;
-use crate::intercom::relay::{self, BACKOFF_MIN};
+use crate::intercom::engine::{self, BACKOFF_MIN};
 use crate::intercom::{str_field, Shared, State};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -441,7 +441,7 @@ async fn listener_loop(
                                 }
                                 Err(error) => {
                                     log_refusal(&rt, "accept", &format!("accept error: {error}"));
-                                    let (wait, next) = relay::next_backoff(delay);
+                                    let (wait, next) = engine::next_backoff(delay);
                                     delay = next;
                                     tokio::select! {
                                         _ = stop.changed() => return,
@@ -454,7 +454,7 @@ async fn listener_loop(
                 }
             }
             Err(error) => {
-                let (wait, next) = relay::next_backoff(delay);
+                let (wait, next) = engine::next_backoff(delay);
                 let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
                 {
                     let mut state = rt.state.lock().unwrap();
@@ -836,7 +836,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer) {
             }
             DialOutcome::Failed(reason) => {
                 mesh_log(&format!("{}: {reason}", peer.address));
-                let (wait, next) = relay::next_backoff(delay);
+                let (wait, next) = engine::next_backoff(delay);
                 let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
                 set_peer(&rt, &peer.address, |row| {
                     row.state = "backoff".into();
@@ -1077,7 +1077,6 @@ async fn admit(
             {
                 let link = state.links.insert(id);
                 link.connection.generation = generation;
-                link.connection.message_ids = true;
                 link.connection.peer_not_after = not_after;
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
@@ -1587,9 +1586,8 @@ async fn session(
         if connection.generation != generation {
             return;
         }
-        connection.message_ids = true;
     }
-    let deliveries = std::sync::Arc::new(relay::delivery_lanes(&rt, id));
+    let deliveries = std::sync::Arc::new(engine::delivery_lanes(&rt, id));
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     if *stop.borrow() {
@@ -1813,7 +1811,7 @@ async fn session(
                         );
                         if slow {
                             let rpc_id = v["id"].clone();
-                            let spawned = relay::spawn_remote_op(&mut op_tasks, {
+                            let spawned = engine::spawn_remote_op(&mut op_tasks, {
                                 let rt = rt.clone();
                                 let out_tx = out_tx.clone();
                                 let deliveries = deliveries.clone();
@@ -1915,7 +1913,7 @@ async fn publish_snapshot(
             .collect()
     };
     sessions.extend(rt.native.list().await);
-    let rows = relay::snapshot_rows_with_webhooks(rt, sessions);
+    let rows = engine::snapshot_rows_with_webhooks(rt, sessions);
     let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
@@ -1945,7 +1943,7 @@ async fn dispatch_frame(
     out: &mpsc::Sender<Message>,
     id: LinkId,
     generation: u64,
-    deliveries: &relay::Lanes<Value>,
+    deliveries: &engine::Lanes<Value>,
     v: Value,
 ) -> bool {
     let rpc_id = str_field(&v, "id").to_string();
@@ -2162,7 +2160,7 @@ async fn handle_mesh_send(
     rt: &Shared,
     _id: LinkId,
     v: &Value,
-    deliveries: &relay::Lanes<Value>,
+    deliveries: &engine::Lanes<Value>,
 ) -> Value {
     let req_id = v["id"].clone();
     let mid = str_field(v, "message_id");
@@ -2332,7 +2330,7 @@ fn teardown(
     rx.close();
     let mut unsent = std::collections::VecDeque::new();
     while let Ok(frame) = rx.try_recv() {
-        if relay::is_control(&frame.value) {
+        if engine::is_control(&frame.value) {
             unsent.push_back(frame.value);
         }
     }
@@ -2345,12 +2343,12 @@ fn teardown(
         };
         if link.connection.generation == generation {
             link.connection.writer = None;
-            relay::park_controls(link, unsent);
+            engine::park_controls(link, unsent);
             None
         } else {
-            relay::park_controls(link, unsent);
+            engine::park_controls(link, unsent);
             let writer = link.connection.writer.clone();
-            let parked = relay::take_parked_controls(&mut state, id);
+            let parked = engine::take_parked_controls(&mut state, id);
             Some((writer, parked))
         }
     };
@@ -2367,7 +2365,7 @@ fn teardown(
         }
         if !stranded.is_empty() {
             if let Some(link) = rt.state.lock().unwrap().links.try_get_mut(id) {
-                relay::park_controls(link, stranded);
+                engine::park_controls(link, stranded);
             }
         }
     }

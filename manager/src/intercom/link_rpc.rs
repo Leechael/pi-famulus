@@ -1,6 +1,6 @@
 use super::{
     frame::MAX_FRAME,
-    link::{LegacyActive, LinkId, LinkState},
+    link::{LinkId, LinkState},
     str_field, Runtime,
 };
 use serde_json::{json, Value};
@@ -32,7 +32,7 @@ pub(super) fn park_controls(link: &mut LinkState, mut frames: std::collections::
     link.control_outbox = frames;
     while link.control_outbox.len() > 256 {
         link.control_outbox.pop_front();
-        eprintln!("intercom relay: outbox full; dropped oldest idle control");
+        eprintln!("intercom: outbox full; dropped oldest idle control");
     }
 }
 pub(super) fn take_parked_controls(
@@ -47,7 +47,7 @@ pub(super) fn take_parked_controls(
 }
 pub(super) fn missing_link(id: LinkId, action: &str) -> &'static str {
     eprintln!("intercom: cannot {action}: link {id:?} was removed");
-    "not connected to relay"
+    "not connected to peer"
 }
 
 pub(super) async fn enqueue_control_on(
@@ -122,14 +122,14 @@ pub(super) async fn enqueue_control_on(
         }
         if link.control_outbox.len() >= 256 {
             link.control_outbox.pop_front();
-            eprintln!("intercom relay: outbox full; dropped oldest idle control");
+            eprintln!("intercom: outbox full; dropped oldest idle control");
         }
         link.control_outbox.push_back(frame);
         return Ok(());
     }
 }
 pub(super) fn status_from_call_error(error: &str) -> &'static str {
-    if error == "not connected to relay" {
+    if error == "not connected to peer" {
         return "unavailable";
     }
     let code = error.split_once(':').map(|(code, _)| code).unwrap_or(error);
@@ -153,7 +153,7 @@ pub(super) async fn send_on(
     mid: &str,
     fence: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Value, String> {
-    let (capability, generation, connected, legacy_gate) = {
+    let (generation, connected) = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(link_id) else {
             drop(state);
@@ -161,91 +161,35 @@ pub(super) async fn send_on(
             rt.record_status(mid, "unavailable", false);
             return Ok(json!({"message_id":mid,"status":"unavailable","error":error}));
         };
+        #[cfg(not(test))]
+        let LinkId::Mesh(peer_id) = link_id;
+        #[cfg(test)]
+        let peer_id = match link_id {
+            LinkId::Mesh(peer_id) => peer_id,
+            LinkId::Synthetic => return Err("send requires a mesh link".into()),
+        };
         (
-            link.connection.message_ids,
             link.connection.generation,
-            link.connection.writer.is_some(),
-            link.legacy_gate.clone(),
+            link.connection.writer.is_some() && state.mesh.peer_up(&peer_id),
         )
     };
-    let mesh = matches!(link_id, LinkId::Mesh(_));
-    let connected = connected
-        && match link_id {
-            LinkId::Mesh(peer_id) => rt.state.lock().unwrap().mesh.peer_up(&peer_id),
-            _ => true,
-        };
     if !connected {
         rt.record_status(mid, "unavailable", false);
         return Ok(
-            json!({"message_id":mid,"status":"unavailable","error":"not connected to relay"}),
+            json!({"message_id":mid,"status":"unavailable","error":"not connected to peer"}),
         );
     }
-    if !mesh && origin.starts_with("claude/") && !capability {
-        rt.state.lock().unwrap().forget_delivery(mid);
-        return Err(
-            "upgrade relay: native Claude sends require send_message_id_v1 correlation support"
-                .into(),
-        );
-    }
-    let mut request =
-        json!({"type":"send","to":target,"body":body,"reply_to":origin,"from_mode":mode});
-    if mesh || capability {
-        request["message_id"] = json!(mid);
-    }
+    let request = json!({"type":"send","to":target,"body":body,"reply_to":origin,
+        "from_mode":mode,"message_id":mid});
     // Leave headroom for the request id call_on adds.
     if request.to_string().len() + 64 > MAX_FRAME {
         rt.state.lock().unwrap().forget_delivery(mid);
         return Err(format!(
-            "message too large for relay: encoded send frame exceeds {MAX_FRAME} bytes"
+            "message too large: encoded send frame exceeds {MAX_FRAME} bytes"
         ));
-    }
-    let _gate = if capability {
-        None
-    } else {
-        Some(
-            tokio::time::timeout(Duration::from_secs(15), legacy_gate.lock())
-                .await
-                .map_err(|_| "legacy relay admission timed out".to_string())?,
-        )
-    };
-    if !mesh {
-        let rows = rt.directory().await;
-        let snapshot =
-            json!({"type":"snapshot","machine_id":rt.machine,"sessions":snapshot_rows(rows)});
-        let writer = {
-            let mut state = rt.state.lock().unwrap();
-            let link = state.links.try_get_mut(link_id)
-                .ok_or_else(|| missing_link(link_id, "send snapshot"))?;
-            if link.connection.generation != generation {
-                return Err("relay connection changed before send".into());
-            }
-            if !capability {
-                link.legacy_active = Some(LegacyActive {
-                    private_id: mid.into(),
-                    current_id: mid.into(),
-                    origin: origin.into(),
-                    target: target.into(),
-                });
-            }
-            link.connection
-                .writer
-                .clone()
-                .ok_or("not connected to relay")?
-        };
-        if writer.send(snapshot.into()).await.is_err() {
-            if let Some(link) = rt.state.lock().unwrap().links.try_get_mut(link_id) {
-                link.legacy_active = None;
-            }
-            return Err("relay connection changed before send".into());
-        }
     }
     let response = call_on(rt, link_id, request, generation, fence).await;
     let mut state = rt.state.lock().unwrap();
-    let active = if !capability {
-        state.links.try_get_mut(link_id).and_then(|link| link.legacy_active.take())
-    } else {
-        None
-    };
     match response {
         Ok(value) => {
             let assigned = str_field(&value, "message_id");
@@ -254,50 +198,31 @@ pub(super) async fn send_on(
             } else {
                 str_field(&value, "status")
             };
-            if assigned.is_empty()
-                || (capability || mesh) && assigned != mid
+            if assigned != mid
                 || super::deliveries::rank(status) == 0
                 || str_field(&value, "type") != "send"
-                || (mesh && status == "queued")
+                || status == "queued"
             {
                 state.forget_delivery(mid);
                 return Ok(
-                    json!({"message_id":mid,"error":"protocol error: invalid relay send acknowledgement"}),
+                    json!({"message_id":mid,"error":"protocol error: invalid peer send acknowledgement"}),
                 );
             }
-            if !capability {
-                let current = active
-                    .as_ref()
-                    .map(|a| a.current_id.as_str())
-                    .unwrap_or(mid);
-                if current != mid && current != assigned {
-                    return Ok(
-                        json!({"message_id":current,"status":"unknown","error":"legacy relay ACK conflicts with early receipt; outcome unknown"}),
-                    );
-                }
-                if current != assigned {
-                    state.rekey_delivery(current, assigned)?;
-                }
-            }
-            if let Some(delivery) = state.messages.get_mut(assigned) {
+            if let Some(delivery) = state.messages.get_mut(mid) {
                 delivery.consider(status, true, rt.clock.now_ms());
             }
-            let mut out = json!({"message_id":assigned,"status":status});
+            let mut out = json!({"message_id":mid,"status":status});
             if str_field(&value, "last_hop") == "unencrypted" {
                 out["last_hop"] = json!("unencrypted");
             }
             Ok(out)
         }
         Err(error) => {
-            let id = active
-                .as_ref()
-                .map(|a| a.current_id.as_str())
-                .unwrap_or(mid);
             let status = status_from_call_error(&error);
-            if let Some(delivery) = state.messages.get_mut(id) {
+            if let Some(delivery) = state.messages.get_mut(mid) {
                 delivery.consider(status, true, rt.clock.now_ms());
             }
-            Ok(json!({"message_id":id,"status":status,"error":error}))
+            Ok(json!({"message_id":mid,"status":status,"error":error}))
         }
     }
 }
@@ -311,11 +236,11 @@ pub async fn call(rt: &Runtime, mut req: Value) -> Result<Value, String> {
         }
     };
     if to.is_empty() {
-        return Err("not connected to relay".into());
+        return Err("not connected to peer".into());
     }
     let link_id = match rt.resolve_with_link(&to).await {
         Ok((_, Some(link_id))) => link_id,
-        Ok((_, None)) => return Err("not connected to relay".into()),
+        Ok((_, None)) => return Err("not connected to peer".into()),
         Err(error) => return Err(error),
     };
     let inbound = req["type"] == "inbound";
@@ -381,9 +306,9 @@ pub(super) async fn call_on(
             .ok_or_else(|| missing_link(link_id, "call peer"))?
             .connection;
         if connection.generation != generation {
-            return Err("relay connection changed before send".into());
+            return Err("link connection changed before send".into());
         }
-        let writer = connection.writer.clone().ok_or("not connected to relay")?;
+        let writer = connection.writer.clone().ok_or("not connected to peer")?;
         connection.pending.insert((generation, id.clone()), tx);
         writer
     };
@@ -401,7 +326,7 @@ pub(super) async fn call_on(
         })
         .await;
     let result = if sent.is_err() {
-        Err("not connected to relay".into())
+        Err("not connected to peer".into())
     } else {
         tokio::select! {
             v = rx => match v {
@@ -411,10 +336,10 @@ pub(super) async fn call_on(
                     str_field(&v, "message")
                 )),
                 Ok(v) => Ok(v),
-                Err(_) => Err("relay send outcome unknown".into()),
+                Err(_) => Err("peer send outcome unknown".into()),
             },
             _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => {
-                Err("relay send outcome unknown".into())
+                Err("peer send outcome unknown".into())
             }
         }
     };

@@ -357,12 +357,6 @@ impl Config {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Identity {
     pub device_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tenant_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub credential: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub server: String,
 }
 impl Identity {
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -371,7 +365,6 @@ impl Identity {
         if !path.exists() {
             let v = Self {
                 device_id: uuid::Uuid::new_v4().to_string(),
-                ..Self::default()
             };
             let tmp = dir.join(format!(".device-{}", uuid::Uuid::new_v4()));
             private_write(&tmp, &serde_json::to_vec(&v).map_err(|e| e.to_string())?)?;
@@ -483,6 +476,35 @@ mod tests {
             serde_json::from_value::<Config>(wire).unwrap(),
             Config::default()
         );
+    }
+
+    #[test]
+    fn legacy_device_identity_fields_are_ignored_and_not_resaved() {
+        let dir = std::env::temp_dir().join(format!(
+            "famulus-device-identity-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        private_dir(&dir).unwrap();
+        let device_id = uuid::Uuid::new_v4().to_string();
+        private_write(
+            &dir.join("device.json"),
+            serde_json::to_string(&serde_json::json!({
+                "device_id": device_id,
+                "tenant_id": "legacy-tenant",
+                "credential": "legacy-credential",
+                "server": "https://relay.invalid"
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let identity = Identity::load(&dir).unwrap();
+        assert_eq!(identity.device_id, device_id);
+        identity.save(&dir).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("device.json")).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"device_id":device_id}));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
