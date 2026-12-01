@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 #[allow(unused_imports)]
-pub(super) use super::delivery::{delivery_lanes, deliver_target, send_receipt, Lanes, LaneCaps, REMOTE_REFUSED};
+pub(super) use super::delivery::{delivery_lanes, deliver_target, send_receipt, Lanes, LaneCaps, MeshDelivery, REMOTE_REFUSED};
 #[allow(unused_imports)]
 pub(super) use super::link_rpc::{
     call, call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link, park_controls,

@@ -161,8 +161,13 @@ const DELIVERY_PER_TARGET: usize = 256;
 const DELIVERY_TARGETS: usize = 1024;
 const DELIVERY_ITEMS: usize = 4096;
 const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
-/// Hard cap on in-flight relay-initiated operations (and their overflow
-pub(super) fn delivery_lanes(rt: &Shared, link_id: LinkId) -> Lanes<Value> {
+pub(super) struct MeshDelivery {
+    pub(super) from_link: LinkId,
+    pub(super) peer_label: String,
+    pub(super) frame: Value,
+}
+
+pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
     let rt = rt.clone();
     Lanes::new(
         LaneCaps {
@@ -175,26 +180,26 @@ pub(super) fn delivery_lanes(rt: &Shared, link_id: LinkId) -> Lanes<Value> {
         // Charge the complete encoded frame, not just the body: the queue
         // retains the whole Value and headers/metadata can dominate a small
         // body, so sizing by body would let frames under-report their cost.
-        |frame| frame.to_string().len() + 256,
+        |delivery: &MeshDelivery| delivery.frame.to_string().len() + delivery.peer_label.len() + 256,
         {
             let rt = rt.clone();
-            std::sync::Arc::new(move |frame| Box::pin(deliver(rt.clone(), link_id, frame)))
+            std::sync::Arc::new(move |delivery| Box::pin(deliver(rt.clone(), delivery)))
         },
-        std::sync::Arc::new(move |frames| abandon_deliveries(&rt, link_id, frames)),
+        std::sync::Arc::new(move |frames| abandon_deliveries(&rt, frames)),
     )
 }
 /// Nacks deliveries stranded behind a lane worker that died, so senders get
 /// a terminal receipt instead of waiting out their timeout.
-fn abandon_deliveries(rt: &Shared, link_id: LinkId, frames: Vec<Value>) {
+fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     let rt = rt.clone();
     handle.spawn(async move {
-        for frame in frames {
+        for MeshDelivery { from_link, frame, .. } in frames {
             let mid = str_field(&frame, "message_id");
             if !mid.is_empty() {
-                send_receipt(&rt, link_id, mid, deliver_target(&frame), "dropped").await;
+                send_receipt(&rt, from_link, mid, deliver_target(&frame), "dropped").await;
             }
         }
     });
@@ -219,19 +224,11 @@ pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, targe
 // Every relay-initiated operation is refused, reads included: status and
 // agent_read/agent_wait expose local session state and terminal contents.
 pub(super) const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
-pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
+async fn deliver(rt: Shared, delivery: MeshDelivery) {
+    let MeshDelivery { from_link: link_id, peer_label: label, frame: v } = delivery;
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
-    let reply_to = str_field(&v, "reply_to");
-    let origin = if matches!(link_id, LinkId::Mesh(_)) {
-        reply_to
-    } else {
-        match reply_to {
-            "" if super::valid_intercom_id(str_field(&v, "from")) => str_field(&v, "from"),
-            "" => "",
-            reply_to => reply_to,
-        }
-    };
+    let origin = str_field(&v, "reply_to");
     let refused = rt.cfg.remote_messages == "refuse";
     let result = if refused {
         Err(REMOTE_REFUSED.to_string())
@@ -242,18 +239,10 @@ pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
     } else if let Err(error) = super::check_from_mode(str_field(&v, "from_mode")) {
         Err(error)
     } else {
-        match rt.resolve(target).await {
-            Ok(row) => {
+        match rt.resolve_with_link(target).await {
+            Ok((row, None)) if rt.local_agent(&row) => {
                 let mut from = str_field(&v, "from").to_string();
                 let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
-                let label = {
-                    let state = rt.state.lock().unwrap();
-                    let Some(link) = state.links.try_get(link_id) else {
-                        eprintln!("intercom: dropped delivery for {mid}: originating link was removed");
-                        return;
-                    };
-                    link.mesh_label.clone()
-                };
                 if from.is_empty() {
                     from = label.clone();
                     frame["from"] = json!(from);
@@ -271,6 +260,7 @@ pub(super) async fn deliver(rt: Shared, link_id: LinkId, v: Value) {
                 )
                 .await
             }
+            Ok(_) => Err("accepted delivery target is no longer local".into()),
             Err(error) => Err(error),
         }
     };
