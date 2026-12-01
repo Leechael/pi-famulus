@@ -54,21 +54,36 @@ impl CommandOutput {
 pub fn read_passphrase(file: Option<&Path>) -> Result<String, String> {
     if let Some(path) = file {
         return std::fs::read_to_string(path)
-            .map(|text| text.trim_end().to_string())
+            .map(|text| passphrase_text(&text))
             .map_err(|error| error.to_string());
     }
-    #[cfg(unix)]
+    let stdin = std::io::stdin();
+    #[cfg(any(unix, windows))]
     {
         use std::io::IsTerminal;
-        if std::io::stdin().is_terminal() {
+        if stdin.is_terminal() {
             return read_tty_passphrase();
         }
     }
+    read_stdin_passphrase(stdin.lock(), false)
+}
+
+fn passphrase_text(text: &str) -> String {
+    text.trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn read_stdin_passphrase(
+    mut input: impl std::io::BufRead,
+    interactive: bool,
+) -> Result<String, String> {
     let mut body = String::new();
-    std::io::stdin()
-        .read_to_string(&mut body)
-        .map_err(|error| error.to_string())?;
-    Ok(body.trim_end().to_string())
+    if interactive {
+        input.read_line(&mut body)
+    } else {
+        input.read_to_string(&mut body)
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(passphrase_text(&body))
 }
 
 #[cfg(unix)]
@@ -88,19 +103,22 @@ static mut TTY_OLD: libc::termios = unsafe { std::mem::zeroed() };
 #[cfg(unix)]
 extern "C" fn restore_tty_echo(sig: i32) {
     use std::sync::atomic::Ordering;
-    let fd = TTY_FD.load(Ordering::SeqCst);
-    if fd >= 0 {
-        unsafe {
-            libc::tcsetattr(fd, libc::TCSANOW, &raw const TTY_OLD);
-        }
-        TTY_FD.store(-1, Ordering::SeqCst);
-    }
     let previous = match sig {
         libc::SIGINT => PREV_SIGINT.load(Ordering::SeqCst),
         libc::SIGTERM => PREV_SIGTERM.load(Ordering::SeqCst),
         libc::SIGHUP => PREV_SIGHUP.load(Ordering::SeqCst),
         _ => libc::SIG_DFL,
     };
+    // An inherited ignored signal must not turn echo back on mid-prompt.
+    if previous == libc::SIG_IGN {
+        return;
+    }
+    let fd = TTY_FD.swap(-1, Ordering::SeqCst);
+    if fd >= 0 {
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &raw const TTY_OLD);
+        }
+    }
     unsafe {
         libc::signal(sig, previous);
         libc::raise(sig);
@@ -124,11 +142,12 @@ impl TtyEchoGuard {
             }
             let mut raw = old;
             raw.c_lflag &= !libc::ECHO;
-            if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
-                return Err("failed to disable echo; passphrase not read".into());
-            }
             TTY_OLD = old;
             TTY_FD.store(fd, Ordering::SeqCst);
+            if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {
+                TTY_FD.store(-1, Ordering::SeqCst);
+                return Err("failed to disable echo; passphrase not read".into());
+            }
             Ok(Self { fd, old })
         }
     }
@@ -176,23 +195,64 @@ impl Drop for TtySignalGuard {
 
 #[cfg(unix)]
 fn read_passphrase_from_tty(tty: &std::fs::File) -> Result<String, String> {
-    use std::io::{BufRead, BufReader};
     use std::os::fd::AsRawFd;
-    let fd = tty.as_raw_fd();
-    let _echo = TtyEchoGuard::disable(fd)?;
     let _signals = TtySignalGuard::install();
-    eprint!("Passphrase: ");
-    let mut line = String::new();
-    let result = BufReader::new(tty).read_line(&mut line);
-    eprintln!();
-    result.map_err(|error| error.to_string())?;
-    Ok(line.trim_end().to_string())
+    let _echo = TtyEchoGuard::disable(tty.as_raw_fd())?;
+    prompt_passphrase(std::io::BufReader::new(tty))
 }
 
 #[cfg(unix)]
 fn read_tty_passphrase() -> Result<String, String> {
     let tty = std::fs::File::open("/dev/tty").map_err(|error| error.to_string())?;
     read_passphrase_from_tty(&tty)
+}
+
+#[cfg(windows)]
+fn read_tty_passphrase() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        STD_INPUT_HANDLE,
+    };
+
+    struct ConsoleEchoGuard {
+        handle: HANDLE,
+        original_mode: u32,
+    }
+
+    impl Drop for ConsoleEchoGuard {
+        fn drop(&mut self) {
+            unsafe { SetConsoleMode(self.handle, self.original_mode) };
+        }
+    }
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut original_mode = 0;
+    if handle.is_null()
+        || handle == INVALID_HANDLE_VALUE
+        || unsafe { GetConsoleMode(handle, &mut original_mode) } == 0
+    {
+        return Err("failed to read terminal settings".into());
+    }
+    let guard = ConsoleEchoGuard {
+        handle,
+        original_mode,
+    };
+    let hidden_mode = (original_mode | ENABLE_LINE_INPUT) & !ENABLE_ECHO_INPUT;
+    if unsafe { SetConsoleMode(handle, hidden_mode) } == 0 {
+        return Err("failed to disable echo; passphrase not read".into());
+    }
+    let result = prompt_passphrase(std::io::stdin().lock());
+    drop(guard);
+    result
+}
+
+#[cfg(any(unix, windows))]
+fn prompt_passphrase(input: impl std::io::BufRead) -> Result<String, String> {
+    eprint!("Passphrase: ");
+    let result = read_stdin_passphrase(input, true);
+    eprintln!();
+    result
 }
 
 fn identity_dir(config: &Config) -> PathBuf {
@@ -943,6 +1003,26 @@ mod tests {
             load_mesh(&home.join("mesh")),
             MeshIdentity::Absent
         ));
+    }
+
+    #[test]
+    fn interactive_passphrase_stops_after_one_line_without_waiting_for_eof() {
+        struct OpenTerminal;
+        impl std::io::Read for OpenTerminal {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("attempted to read past Enter"))
+            }
+        }
+        let input = std::io::BufReader::new(b"secret\r\n".as_slice().chain(OpenTerminal));
+        assert_eq!(read_stdin_passphrase(input, true).unwrap(), "secret");
+    }
+
+    #[test]
+    fn passphrase_files_preserve_trailing_spaces_and_tabs() {
+        let home = temp("passphrase-whitespace");
+        let file = home.join("secret");
+        std::fs::write(&file, b" secret \t\r\n").unwrap();
+        assert_eq!(read_passphrase(Some(&file)).unwrap(), " secret \t");
     }
 
     #[test]
