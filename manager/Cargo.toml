@@ -31,6 +31,7 @@ hmac = "0.12"
 sha2 = "0.10"
 percent-encoding = "2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 
 # Tests only: paused tokio time proves the real clock's timers without
 # waiting for them (see clock.rs).

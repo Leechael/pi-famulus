@@ -20,6 +20,7 @@ pub mod mesh;
 pub mod native;
 pub mod port;
 mod engine;
+pub(crate) mod prekey;
 mod service;
 mod tls;
 mod webhook;
