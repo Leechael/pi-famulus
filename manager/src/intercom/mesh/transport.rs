@@ -1587,7 +1587,6 @@ async fn session(
             return;
         }
         connection.message_ids = true;
-        state.mesh.mesh_links = state.links.mesh_count();
     }
     let deliveries = std::sync::Arc::new(relay::delivery_lanes(&rt, id));
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
@@ -1624,6 +1623,7 @@ async fn session(
                     return;
                 }
                 state.links.get_mut(id).connection.writer = Some(tx.clone());
+                state.mesh.mesh_links = state.links.mesh_count();
                 break;
             }
             parked
@@ -1808,9 +1808,6 @@ async fn session(
                         let slow = matches!(
                             kind,
                             "send"
-                                | "idle_subscribe"
-                                | "idle_cancel"
-                                | "idle_notice"
                                 | "status"
                                 | "workspace_list"
                                 | "workspace_create"
@@ -2406,7 +2403,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     }
     state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
     state.mesh.arbitration.remove(&peer_id);
-    let keep = state.links.contains(id) && state.links.get(id).mesh_configured;
+    let keep = state.retains_mesh_link(id);
     if state.links.contains(id) {
         state.links.clear_connection(id);
         if !keep {
