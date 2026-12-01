@@ -505,6 +505,71 @@ async fn closed_mesh_send_is_unavailable_when_unwritten_and_unknown_when_written
 }
 
 #[tokio::test]
+async fn mesh_queued_ack_is_protocol_error_at_the_caller() {
+    let peer = [8u8; 32];
+    let id = LinkId::Mesh(peer);
+    let rt = transport_runtime(Config::default());
+    let (writer, mut wire) = mpsc::channel(8);
+    {
+        let mut state = rt.state.lock().unwrap();
+        state.links.insert(id);
+        let connection = &mut state.links.get_mut(id).connection;
+        connection.writer = Some(writer);
+        connection.generation = 1;
+        connection.message_ids = true;
+        state.mesh.force_up(peer, id);
+    }
+    let send = {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            send_on(
+                &rt,
+                id,
+                "pi/origin",
+                "pi/target",
+                "body",
+                "",
+                "mid-queued",
+                None,
+            )
+            .await
+        })
+    };
+    let packet = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+        .await
+        .expect("send never reached the writer")
+        .expect("writer closed");
+    let rpc_id = str_field(&packet.value, "id").to_string();
+    let mid = str_field(&packet.value, "message_id").to_string();
+    let tx = {
+        let mut state = rt.state.lock().unwrap();
+        state
+            .links
+            .get_mut(id)
+            .connection
+            .take_pending(1, &rpc_id)
+            .expect("missing waiter")
+    };
+    tx.send(json!({
+        "type": "send",
+        "id": rpc_id,
+        "rpc_reply": true,
+        "message_id": mid,
+        "status": "queued"
+    }))
+    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), send)
+        .await
+        .expect("queued ack send did not finish")
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.get("error").and_then(Value::as_str).is_some_and(|e| e.contains("protocol")),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn mcp_refuses_to_start_without_a_token_or_on_an_unapproved_public_address() {
     let rt = |listen: &str, token: &str, allow: bool| {
         transport_runtime(Config {

@@ -31,6 +31,7 @@ const ROOT_KEY_FILE: &str = "mesh-root.pk8";
 const DEVICE_KEY_FILE: &str = "mesh-device.pk8";
 const REGISTRY_FILE: &str = "mesh-registry.json";
 const MEMBERSHIP_FILE: &str = "mesh-membership.bin";
+const ISSUED_FILE: &str = "mesh-issued.json";
 const TRUST_FILE: &str = "mesh-trust.json";
 const REGISTRY_LOCK_FILE: &str = ".mesh-registry.lock";
 
@@ -737,6 +738,37 @@ impl RootAuthority {
         Ok(credential)
     }
 
+    pub fn issue_for(
+        &mut self,
+        device_spki: &[u8],
+        now_ms: u64,
+        validity_ms: u64,
+    ) -> Result<CredentialBytes, IdentityError> {
+        let spki = hex_encode(device_spki);
+        let _lock = RegistryLock::acquire(&self.dir)?;
+        self.reload_registry()?;
+        let fp = fingerprint(device_spki);
+        if self
+            .registry
+            .revoked
+            .iter()
+            .any(|entry| entry == &spki || entry == &fp)
+        {
+            return Err(IdentityError::Revoked);
+        }
+        let name = self
+            .registry
+            .members
+            .iter()
+            .find(|member| member.spki == spki)
+            .ok_or(IdentityError::UnknownMember)?
+            .name
+            .clone();
+        let credential = self.issue_member(device_spki, &name, now_ms, validity_ms)?;
+        self.persist_registry()?;
+        Ok(credential)
+    }
+
     pub fn find_spki_for_fingerprint(&self, wanted: &str) -> Result<Vec<u8>, IdentityError> {
         let _lock = RegistryLock::acquire(&self.dir)?;
         let registry: Registry = serde_json::from_slice(
@@ -1136,6 +1168,45 @@ pub fn install_own_member(
     Ok((presented.to_vec(), verified.not_after))
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct IssuedFile {
+    version: u32,
+    credentials: std::collections::BTreeMap<String, String>,
+}
+
+pub fn load_issued(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let Ok(bytes) = std::fs::read(dir.join(ISSUED_FILE)) else {
+        return Default::default();
+    };
+    let Ok(file) = serde_json::from_slice::<IssuedFile>(&bytes) else {
+        return Default::default();
+    };
+    if file.version != 1 {
+        return Default::default();
+    }
+    file.credentials
+        .into_iter()
+        .filter_map(|(fp, hex)| hex_decode(&hex).map(|bytes| (fp, bytes)))
+        .collect()
+}
+
+pub fn store_issued(dir: &Path, fingerprint: &str, presented: &[u8]) -> Result<(), IdentityError> {
+    let mut file = match std::fs::read(dir.join(ISSUED_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => IssuedFile {
+            version: 1,
+            credentials: Default::default(),
+        },
+    };
+    file.version = 1;
+    file.credentials
+        .insert(fingerprint.to_string(), hex_encode(presented));
+    private_write(
+        &dir.join(ISSUED_FILE),
+        &serde_json::to_vec(&file).map_err(|_| IdentityError::Malformed)?,
+    )
+}
+
 /// Remove the mesh identity directory atomically: rename, then delete.
 pub fn forget_mesh(dir: &Path) -> Result<(), IdentityError> {
     if let Some(parent) = dir.parent() {
@@ -1281,7 +1352,7 @@ pub fn verify_member_ignore_expiry(
     if payload.mesh_id != trusted_mesh {
         return Err(VerifyError::WrongMesh);
     }
-    if payload.device_spki != tls_spki {
+    if !tls_spki.is_empty() && payload.device_spki != tls_spki {
         return Err(VerifyError::KeyMismatch);
     }
     Ok(VerifiedMember {
@@ -1292,6 +1363,16 @@ pub fn verify_member_ignore_expiry(
         invite_id: None,
         invite_not_after: None,
     })
+}
+
+/// Verify a member presentation without a TLS SPKI (bundle forwarding).
+pub fn verify_member_anywhere(
+    trusted_root_spki: &[u8],
+    presented: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedMember, VerifyError> {
+    let unbound = verify_member_ignore_expiry(trusted_root_spki, presented, &[])?;
+    verify(trusted_root_spki, Some(presented), &unbound.spki, now_ms)
 }
 
 pub fn renewal_due(presented: &[u8], now_ms: u64) -> Result<bool, VerifyError> {
