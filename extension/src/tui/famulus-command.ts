@@ -1,6 +1,6 @@
 /**
  * /famulus — which pi-famulus binary this session uses, which versions run,
- * whether messaging reaches its relay, and the settings pages.
+ * whether messaging reaches its mesh, and the settings pages.
  */
 import { execFile } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
@@ -70,7 +70,7 @@ export function formatConflicts(m: MessagingStatus | null): string {
     const owner = singleLine(c.owner);
     return owner ? `${who} owned by ${owner}` : `${who} not listed`;
   });
-  return `Unpublished: the relay assigns these sessions to another device, so peers cannot reach them until they restart: ${rows.join("; ")}`;
+  return `Unpublished: ${rows.join("; ")}`;
 }
 
 export function formatFamulusInfo(info: FamulusInfo): string {
@@ -134,9 +134,9 @@ export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<Famu
 type OverviewChoice = "reload" | "reconnect" | undefined;
 
 /** Whether "Reconnect messaging now" makes sense for what the manager reported. */
-const canReconnect = (m: MessagingStatus | null) => m?.state === "disconnected" || m?.state === "unavailable";
+const canReconnect = (m: MessagingStatus | null) => m?.state === "disconnected" || m?.state === "unavailable" || m?.state === "inactive";
 
-/** Ask the manager to retry the relay now; the notice text says how that went. */
+/** Ask the manager to wake mesh dialers now; the notice text says how that went. */
 export async function requestMessagingReconnect(client: ManagerClient | null): Promise<{ text: string; error: boolean }> {
   if (!client?.isAvailable()) return { text: "The manager is not connected.", error: true };
   try {
@@ -185,7 +185,7 @@ function showOverview(
       ...(canReconnect(info.messaging) ? [{
         id: "reconnect",
         label: "Reconnect messaging now",
-        description: "Retry the relay connection immediately instead of waiting for the next attempt",
+        description: "Wake mesh dialers immediately instead of waiting for the next backoff",
         currentValue: "",
         values: [""],
       }] : []),

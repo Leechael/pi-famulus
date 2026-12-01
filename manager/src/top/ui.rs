@@ -324,12 +324,12 @@ pub fn live_pill(state: &TopState) -> Vec<Span<'static>> {
     }
 }
 
-/// Relay link of the messaging bridge: `● msg connected · name`.
+/// Mesh / messaging bridge: `● msg connected · name`.
 pub fn messaging_spans(m: &crate::proto::MessagingStatus) -> Vec<Span<'static>> {
     let (dot, color, label) = match m.state.as_str() {
-        "connected" => ("● ", OK, "connected"),
+        "connected" | "active" => ("● ", OK, "connected"),
         "disconnected" => ("○ ", ERR, "disconnected"),
-        "local_only" => ("◌ ", MUTED, "local-only"),
+        "local_only" | "inactive" => ("◌ ", MUTED, "local-only"),
         "unavailable" => ("○ ", ERR, "unavailable"),
         _ => ("○ ", DIM, "off"),
     };
@@ -337,10 +337,6 @@ pub fn messaging_spans(m: &crate::proto::MessagingStatus) -> Vec<Span<'static>> 
     if !m.name.is_empty() {
         spans.push(sp(fg(DIM), " · "));
         spans.push(sp(fg(TEXT), m.name.clone()));
-    }
-    if !m.conflicts.is_empty() {
-        spans.push(sp(fg(DIM), " · "));
-        spans.push(sp(fg(WARN), format!("{} unpublished", m.conflicts.len())));
     }
     spans
 }
@@ -3459,12 +3455,9 @@ mod tests {
             let mut state = TopState::new(1_000, None, None);
             state.apply(&snap, &[], &HashMap::new());
             let text = render(cols, rows, &mut state);
-            assert!(text.contains("msg connected · castle · 2 unpublished"), "{cols}x{rows}: {text}");
+            assert!(text.contains("msg connected · castle"), "{cols}x{rows}: {text}");
+            assert!(!text.contains("unpublished"), "{cols}x{rows}: {text}");
         }
-        snap.daemon.as_mut().unwrap().messaging.as_mut().unwrap().conflicts.clear();
-        let mut state = TopState::new(1_000, None, None);
-        state.apply(&snap, &[], &HashMap::new());
-        assert!(!render(120, 30, &mut state).contains("unpublished"));
     }
 
     #[test]
