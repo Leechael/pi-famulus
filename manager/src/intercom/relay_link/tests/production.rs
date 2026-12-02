@@ -6,6 +6,8 @@ use tokio::{
     net::UnixStream,
 };
 
+mod endpoint;
+
 const MARKER: &str = "relay-e2ee-plain-marker-cf621-e943";
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -187,6 +189,7 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .request(json!({"op":"send","to":qualified,"body":MARKER,"from_mode":"prompting"}))
         .await;
     assert_eq!(sent["status"], "queued", "{sent}");
+    assert!(sent.get("last_hop").is_none());
     let mid = sent["message_id"].as_str().unwrap();
     let opaque: Vec<u8> = Database::open(&f.db)
         .unwrap()
@@ -219,6 +222,7 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     let mut rx = Plugin::connect(&recv_cfg, TARGET).await;
     let delivery = rx.until(|v| v["type"] == "deliver").await;
     assert_eq!(delivery["body"], MARKER);
+    assert!(delivery.get("plaintext").is_none() && delivery.get("unverified_source").is_none());
     assert_eq!(delivery["from"], SOURCE);
     wait_status(&f, mid, "delivered").await;
     wait_projection(&sender.runtime, mid, "delivered").await;
@@ -325,6 +329,8 @@ fn listed_manifest(
             harness: "pi".into(),
             name: None,
             cwd: None,
+            plaintext: None,
+            endpoint: None,
         }],
         announcement,
     )?;

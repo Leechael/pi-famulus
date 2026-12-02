@@ -280,7 +280,7 @@ pub(super) fn direct(
     json!({"type":"send","id":req_id,"rpc_reply":true,"message_id":mid,"status":"accepted"})
 }
 
-pub(super) fn valid_device_session(id: &str) -> bool {
+pub(crate) fn valid_device_session(id: &str) -> bool {
     super::valid_intercom_id(id)
         && ["pi/", "claude/", "codex/"]
             .iter()

@@ -353,7 +353,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
       pi.sendMessage(
         {
           customType: RECEIPT_NOTE_TYPE,
-          content: `<intercom-receipt status="${xmlAttr(status)}" from="${xmlAttr(from)}" />`,
+          content: `<intercom-receipt status="${xmlAttr(status)}" from="${xmlAttr(from)}"${frame.last_hop === "unencrypted" ? ' last_hop="unencrypted"' : ""} />`,
           display: true,
           details: { status, from },
         },
@@ -410,6 +410,9 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const body = frame.body || "";
     const messageId = frame.message_id || "";
     let framed = buildEnvelope(from, body, fromSession);
+    if (frame.unverified_source === true) {
+      framed = "[pi-famulus: unverified endpoint source]\n" + framed;
+    }
     // A sender with no reply identity (bare machine id, no session id)
     // cannot be answered; say so instead of letting the agent discover
     // not_found on a reply attempt.

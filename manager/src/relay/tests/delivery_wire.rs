@@ -65,6 +65,8 @@ async fn publish(client: &mut Client, publisher: Publisher<'_>, session: &str) {
                 name: None,
                 harness: "pi".into(),
                 cwd: None,
+                plaintext: None,
+                endpoint: None,
             }],
             None,
         )

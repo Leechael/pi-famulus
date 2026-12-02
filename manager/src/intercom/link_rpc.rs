@@ -424,18 +424,3 @@ pub(super) fn snapshot_rows(rows: Vec<Value>) -> Vec<Value> {
         .map(super::public_row)
         .collect()
 }
-
-pub(super) fn snapshot_rows_with_webhooks(rt: &Runtime, sessions: Vec<Value>) -> Vec<Value> {
-    let mut rows = snapshot_rows(sessions);
-    for endpoint in &rt.cfg.endpoints {
-        rows.push(json!({
-            "id": format!("webhook/{}", endpoint.name),
-            "name": endpoint.name,
-            "harness": "webhook",
-            "status": "idle",
-            "cwd": "",
-            "plaintext": true
-        }));
-    }
-    rows
-}

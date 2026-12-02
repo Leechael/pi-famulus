@@ -1,4 +1,7 @@
 //! Device ingress authority, independent of delivery history and legacy dedup.
+mod endpoint;
+pub(super) use endpoint::Post;
+
 use super::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
 use ring::{
     hmac,
@@ -141,7 +144,7 @@ impl Ledger {
                     tx.execute("INSERT INTO meta VALUES (1, 0, ?1)", [secret.as_slice()])
                         .ok()?;
                 }
-                1 | 2 => {}
+                1..=3 => {}
                 _ => return None,
             }
             if tx
@@ -160,6 +163,7 @@ impl Ledger {
                 )
                 .ok()?;
             }
+            endpoint::migrate(&tx).ok()?;
             let secret: Vec<u8> = tx
                 .query_row("SELECT secret FROM meta WHERE id=1", [], |r| r.get(0))
                 .ok()?;
@@ -181,6 +185,7 @@ impl Ledger {
     pub(super) fn floor(&mut self, now: u64) -> Result<u64, Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let floor = advance(&tx, now)?;
+        endpoint::collect(&tx, floor)?;
         tx.commit().map_err(|_| Unavailable)?;
         Ok(floor)
     }

@@ -115,6 +115,7 @@ fn manifest_fixture(
             signer_credential: lease.credential().clone(),
         },
         sessions,
+        endpoints: vec![],
     }
 }
 
@@ -1015,7 +1016,7 @@ async fn sqlite_store_retries_busy_startup_migration() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[tokio::test]
@@ -1150,7 +1151,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (4, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (5, 0)",
             [],
         )
         .unwrap();
@@ -2148,7 +2149,7 @@ async fn sqlite_store_upgrades_empty_legacy_schema() {
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
 }
 

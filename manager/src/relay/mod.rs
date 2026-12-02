@@ -5,6 +5,7 @@ pub mod store;
 mod admission;
 pub(crate) mod client;
 pub(crate) mod directory;
+pub(crate) mod endpoint;
 pub(crate) mod manifest;
 #[cfg(test)]
 mod serve;

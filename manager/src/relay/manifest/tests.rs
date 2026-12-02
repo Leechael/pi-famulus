@@ -2,12 +2,50 @@ use super::*;
 use crate::intercom::mesh::identity::{join_local, RootAuthority};
 use crate::relay::{directory::Directory, tests::TempDir, wire::Listed};
 
+#[test]
+fn relay_manifest_endpoint_requires_exact_member_signature_and_never_marks_device() {
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", 1000, 10_000).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let publisher = Publisher { state: &state, root, device: &mesh.device, credential };
+    let owner = identity::fingerprint(mesh.device.spki());
+    let address = Address { owner: owner.clone(), id: "webhook/alerts".into(), generation: uuid::Uuid::new_v4() };
+    let good = endpoint_row(address.clone(), "machine");
+    let signed = publisher.sign_at(1, 3000, vec![good.clone()], None).unwrap();
+    let mut directory = Directory::open(root, &temp.0, vec![credential.to_vec()]).unwrap();
+    let listing = |signed: &[u8]| Listed { manifest: base64_encode(signed),
+        member: base64_encode(credential), online: vec![] };
+    let qualified = format!("webhook/alerts@{owner}");
+    directory.refresh(vec![listing(&signed)], 2000).unwrap();
+    assert_eq!(directory.resolve(&qualified, 2000).unwrap().endpoint().unwrap().address, address);
+    assert!(directory.resolve(&qualified, 3000).is_err());
+    let mut tampered = signed.clone();
+    let at = tampered.windows(b"plaintext".len()).position(|w| w == b"plaintext").unwrap();
+    tampered[at] = b'P';
+    assert!(directory.refresh(vec![listing(&tampered)], 2000).is_err());
+
+    let mut wrong_owner = good.clone();
+    wrong_owner.endpoint.as_mut().unwrap().address.owner = "a".repeat(64);
+    let mut wrong_machine = good;
+    wrong_machine.endpoint.as_mut().unwrap().machine = "someone-else".into();
+    let mut device = row("pi/device");
+    device.plaintext = Some(true);
+    for invalid in [wrong_owner, wrong_machine, device, row("webhook/alerts")] {
+        let signed = publisher.sign_at(2, 3000, vec![invalid], None).unwrap();
+        assert!(verify(root, signed, credential.to_vec(), 2000).is_err());
+    }
+}
+
 fn row(id: &str) -> Row {
     Row {
         id: id.into(),
         name: None,
         harness: "pi".into(),
         cwd: None,
+        plaintext: None,
+        endpoint: None,
     }
 }
 fn listed(signed: &[u8], member: &[u8], session: &str) -> Listed {

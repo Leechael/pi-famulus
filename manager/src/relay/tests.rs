@@ -2,6 +2,9 @@ use super::serve::{self, Observer, Phase};
 
 pub(crate) mod delivery_wire;
 mod directory_wire;
+mod endpoint_wire;
+#[cfg(unix)]
+pub(crate) mod external_endpoint_relay;
 use super::store::{
     sqlite::{relay_connect::Faults, SqliteStore},
     Policy,
@@ -48,9 +51,13 @@ impl Drop for TempDir {
 
 fn independent_relay_key() -> Arc<CertifiedKey> {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    relay_key(pkcs8.as_ref().to_vec())
+}
+
+fn relay_key(pkcs8: Vec<u8>) -> Arc<CertifiedKey> {
     let key = rustls::crypto::ring::default_provider()
         .key_provider
-        .load_private_key(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()).into())
+        .load_private_key(PrivatePkcs8KeyDer::from(pkcs8).into())
         .unwrap();
     Arc::new(CertifiedKey::new(
         vec![key.public_key().unwrap().as_ref().to_vec().into()],

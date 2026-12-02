@@ -2,7 +2,7 @@
 use super::store::{
     ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt, StoreError,
 };
-use super::submission::{Routing, Submission};
+use super::{endpoint, submission::{Routing, Submission}};
 #[cfg(test)]
 use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,26 @@ pub(crate) enum Request {
         id: String,
         submission: Submission,
     },
+    PlaintextEndpointSubmit {
+        v: u8,
+        id: String,
+        submission: endpoint::Submission,
+    },
+    EndpointClaim {
+        v: u8,
+        id: String,
+    },
+    EndpointFinish {
+        v: u8,
+        id: String,
+        claim: endpoint::Claim,
+        receipt: Option<endpoint::Receipt>,
+    },
+    EndpointStatus {
+        v: u8,
+        id: String,
+        message_id: String,
+    },
     Receipt {
         v: u8,
         id: String,
@@ -52,6 +72,10 @@ impl Request {
             Self::List { id, .. }
             | Self::Snapshot { id, .. }
             | Self::Send { id, .. }
+            | Self::PlaintextEndpointSubmit { id, .. }
+            | Self::EndpointClaim { id, .. }
+            | Self::EndpointFinish { id, .. }
+            | Self::EndpointStatus { id, .. }
             | Self::Receipt { id, .. } => id,
         }
     }
@@ -66,6 +90,10 @@ impl Request {
             Self::List { v, .. }
             | Self::Snapshot { v, .. }
             | Self::Send { v, .. }
+            | Self::PlaintextEndpointSubmit { v, .. }
+            | Self::EndpointClaim { v, .. }
+            | Self::EndpointFinish { v, .. }
+            | Self::EndpointStatus { v, .. }
             | Self::Receipt { v, .. } => *v,
         };
         let id = request.id();
@@ -117,6 +145,18 @@ pub(crate) enum Outcome {
         message_id: String,
         status: String,
         deduplicated: bool,
+    },
+    EndpointQueued {
+        message_id: String,
+        deduplicated: bool,
+    },
+    EndpointClaimed {
+        item: Option<Box<endpoint::Item>>,
+    },
+    EndpointFinished {},
+    EndpointState {
+        live: bool,
+        receipt: Option<endpoint::Receipt>,
     },
     ReceiptAck {
         message_id: String,

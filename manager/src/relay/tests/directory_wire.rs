@@ -20,6 +20,8 @@ fn row(id: &str) -> Row {
         name: None,
         harness: "pi".into(),
         cwd: None,
+        plaintext: None,
+        endpoint: None,
     }
 }
 fn snapshot(id: &str, member: &[u8], signed: &[u8]) -> Request {

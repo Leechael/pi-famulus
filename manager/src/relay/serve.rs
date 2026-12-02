@@ -691,6 +691,31 @@ impl Relay {
                     Err(err) => wire::error(err, INVALID),
                 }
             }
+            Request::PlaintextEndpointSubmit { submission, .. } => {
+                const INVALID: &str = "invalid plaintext endpoint submission";
+                let Ok(verified) = submission.verify(root, now) else {
+                    return wire::error(StoreError::InvalidInput, INVALID);
+                };
+                let message_id = verified.route().message_id.clone();
+                match store.submit_endpoint(lease, verified).await {
+                    Ok(deduplicated) => Some(Outcome::EndpointQueued { message_id, deduplicated }),
+                    Err(err) => wire::error(err, INVALID),
+                }
+            }
+            Request::EndpointClaim { .. } => match store.claim_endpoint(lease).await {
+                Ok(item) => Some(Outcome::EndpointClaimed { item: item.map(Box::new) }),
+                Err(err) => wire::error(err, "invalid endpoint claim"),
+            },
+            Request::EndpointFinish { claim, receipt, .. } =>
+                match store.finish_endpoint(lease, claim, receipt, root.to_vec()).await {
+                    Ok(()) => Some(Outcome::EndpointFinished {}),
+                    Err(err) => wire::error(err, "invalid endpoint finish"),
+                },
+            Request::EndpointStatus { message_id, .. } =>
+                match store.endpoint_status(lease, message_id).await {
+                    Ok((live, receipt)) => Some(Outcome::EndpointState { live, receipt }),
+                    Err(err) => wire::error(err, "invalid endpoint status"),
+                },
             Request::Send { submission, .. } => {
                 const INVALID: &str = "invalid message request";
                 let Ok(message) = submission.verify(root, lease, now) else {

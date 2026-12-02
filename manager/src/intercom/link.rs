@@ -156,6 +156,7 @@ pub(super) struct ConnectionState {
     pub(super) prewrite_loss: HashMap<(u64, String), oneshot::Sender<()>>,
     pub(super) peer_not_after: u64,
     pub(super) mesh_root: String,
+    pub(super) endpoint_snapshot: Option<(u64, [u8; 32])>,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
@@ -169,6 +170,7 @@ impl ConnectionState {
         self.prewrite_loss.clear();
         self.directory.clear();
         self.mesh_root.clear();
+        self.endpoint_snapshot = None;
         self.sent.clear();
     }
 

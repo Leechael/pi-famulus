@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod config;
 mod deliveries;
+mod endpoints;
 mod delivery;
 pub(crate) mod envelope;
 mod frame;
@@ -69,6 +70,8 @@ pub fn carried_dedup() -> Vec<CarriedInjection> {
     CARRIED_DEDUP.lock().unwrap().clone()
 }
 pub type Shared = Arc<Runtime>;
+
+pub(crate) use replay::valid_device_session as device_session_id;
 pub struct Push {
     pub value: Value,
     pub written: Option<oneshot::Sender<Result<(), String>>>,
@@ -567,6 +570,11 @@ impl Runtime {
         let mut candidate_routes = HashMap::new();
         let mut remote = Vec::with_capacity(routed.len());
         for (link_id, row) in routed {
+            if plaintext_target(&row)
+                && !row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| self.clock.now_ms() < end)
+            {
+                continue;
+            }
             candidate_routes
                 .entry((
                     str_field(&row, "id").to_string(),
@@ -578,7 +586,10 @@ impl Runtime {
         rows.extend(self.native.list().await);
         herdr::overlay(self, &mut rows).await;
         for ep in &self.cfg.endpoints {
-            rows.push(json!({"id":format!("webhook/{}",ep.name),"name":ep.name,"harness":"webhook","status":"idle","cwd":"","plaintext":true}));
+            let id = format!("webhook/{}",ep.name);
+            if endpoints::local(&self.cfg, &id).is_some() {
+                rows.push(json!({"id":id,"name":ep.name,"harness":"webhook","status":"idle","cwd":"","plaintext":true}));
+            }
         }
         if let Some(machine) = machine {
             // Scope before the merge: a local ID can shadow a peer's row in
@@ -632,7 +643,8 @@ impl Runtime {
         let (rows, routes) = self.directory_for_machine(machine).await;
         let matches: Vec<_> = rows
             .iter()
-            .filter(|v| str_field(v, "id") == to)
+            .filter(|v| str_field(v, "id") == to
+                && (!plaintext_target(v) || !remote_target(v, &self.machine)))
             .cloned()
             .collect();
         let row = match matches.len() {
@@ -686,7 +698,8 @@ impl Runtime {
         let (rows, routes) = self.directory_with_routes().await;
         let matches: Vec<_> = rows
             .iter()
-            .filter(|v| str_field(v, "id") == id && str_field(v, "machine_id") == label)
+            .filter(|v| str_field(v, "id") == id && (str_field(v, "machine_id") == label
+                || (id.starts_with("webhook/") && str_field(v, "owner_device") == label)))
             .cloned()
             .collect();
         if matches.len() > 1 {
@@ -694,9 +707,15 @@ impl Runtime {
         }
         if let Some(row) = matches.into_iter().next() {
             let link_id = routes
-                .get(&(id.to_string(), label.to_string()))
+                .get(&(id.to_string(), str_field(&row, "machine_id").to_owned()))
                 .copied();
             return Ok((row, link_id));
+        }
+        if id.starts_with("webhook/") {
+            if label == self.machine && endpoints::local(&self.cfg, id).is_some() {
+                return Ok((json!({"id":id,"harness":"webhook","plaintext":true}), None));
+            }
+            return Err(format!("unknown endpoint {id}@{label}"));
         }
         let state = self.state.lock().unwrap();
         match state.links.mesh_for_label(label) {
@@ -759,6 +778,9 @@ impl Runtime {
         mode: &str,
     ) -> Result<Value, String> {
         let origin = if from.is_empty() { reply } else { from };
+        if origin.starts_with("webhook/") {
+            return Err("endpoint source requires authenticated endpoint ingress".into());
+        }
         if let Some(result) = relay_link::send(self, origin, to, body, mode).await {
             return result;
         }
@@ -949,7 +971,11 @@ impl Runtime {
                     "dropped"
                 };
                 self.record_status(mid, status, false);
-                Ok(json!({"message_id":mid,"status":status,"error":error}))
+                let mut output = json!({"message_id":mid,"status":status,"error":error});
+                if str_field(&target, "harness") == "webhook" {
+                    output["last_hop"] = json!(crate::relay::endpoint::LAST_HOP);
+                }
+                Ok(output)
             }
         }
     }
@@ -1250,13 +1276,9 @@ fn split_id_label(to: &str) -> Option<(&str, &str)> {
 
 fn remote_target(row: &Value, machine: &str) -> bool {
     let owner = str_field(row, "machine_id");
-    (!owner.is_empty() && owner != machine)
-        || (row["_relay_endpoint"] == true
-            && str_field(row, "id").starts_with("webhook/")
-            && str_field(row, "harness") == "webhook")
+    !owner.is_empty() && owner != machine
 }
-/// Remote rows never shadow local sessions. Only server-hosted webhook
-/// endpoints may omit a machine, and retain internal relay provenance.
+/// Remote rows never shadow local sessions; remote routes require an owner.
 fn accepted_routes(
     rows: &[Value],
     candidates: &HashMap<(String, String), link::LinkId>,
@@ -1283,24 +1305,13 @@ fn merge_remote(rows: &mut Vec<Value>, remote: Vec<Value>, machine: &str) {
     rows.extend(remote.into_iter().filter_map(|mut row| {
         let owner = str_field(&row, "machine_id");
         let id = str_field(&row, "id");
-        let hosted = owner.is_empty()
-            && id.starts_with("webhook/")
-            && valid_intercom_id(id)
-            && str_field(&row, "harness") == "webhook";
-        let peer_webhook = id.starts_with("webhook/")
-            && str_field(&row, "harness") == "webhook"
-            && !owner.is_empty()
-            && owner != machine;
-        if (local.contains(id) && !peer_webhook)
-            || (!hosted && !peer_webhook && (owner.is_empty() || owner == machine))
-        {
+        let peer_webhook = crate::relay::endpoint::valid_id(id)
+            && row["plaintext"] == true && str_field(&row, "harness") == "webhook";
+        if owner.is_empty() || owner == machine || (local.contains(id) && !peer_webhook)
+            || (plaintext_target(&row) && !peer_webhook) {
             return None;
         }
-        let fields = row.as_object_mut()?;
-        fields.remove("_relay_endpoint");
-        if hosted {
-            fields.insert("_relay_endpoint".into(), json!(true));
-        }
+        row.as_object_mut()?.remove("_relay_endpoint");
         Some(row)
     }));
 }
@@ -1545,12 +1556,7 @@ mod tests {
             ("webhook/hosted".into(), String::new()),
             link::LinkId::Synthetic,
         )]);
-        assert_eq!(
-            accepted_routes(&hosted, &hosted_candidates, "local-host")
-                .get(&("webhook/hosted".into(), String::new()))
-                .copied(),
-            Some(link::LinkId::Synthetic)
-        );
+        assert!(accepted_routes(&hosted, &hosted_candidates, "local-host").is_empty());
     }
 
     /// The tool probe and the Herdr endpoint resolve inside the test

@@ -1375,10 +1375,18 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
             if id.is_empty() {
                 return Err("message_id required".into());
             }
+            if let Some((status, updated, inbound)) = rt.endpoint_message_status(id) {
+                let mut output = json!({"messageId":id,"status":status,"updatedAt":rfc3339(updated),
+                    "last_hop":crate::relay::endpoint::LAST_HOP});
+                if inbound { output["unverified_source"] = json!(true); }
+                return Ok(output);
+            }
             let mut state = rt.state.lock().unwrap();
             state.prune_deliveries(rt.clock.now_ms());
             state.messages.get(id).filter(|_| state.history.contains(id)).map(|delivery| {
-                json!({"messageId":id,"status":delivery.status,"updatedAt":rfc3339(delivery.updated_at)})
+                let mut output = json!({"messageId":id,"status":delivery.status,"updatedAt":rfc3339(delivery.updated_at)});
+                super::Runtime::add_message_provenance(delivery, &mut output);
+                output
             }).ok_or_else(|| "unknown message id".into())
         }
         "notify_when_idle" => {
