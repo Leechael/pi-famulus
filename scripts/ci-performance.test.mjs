@@ -19,9 +19,11 @@ test('one complete simulated-clock suite per platform, independent of packaging'
   // The real-clock rerun of the whole suite is gone: waits are simulated,
   // and the real-time canaries (Home::new_real) run inside this suite.
   assert.doesNotMatch(tests, /clock: \[|matrix\.clock/);
-  assert.match(tests, /- run: node \.\.\/scripts\/cargo-test-parallel\.mjs --locked --features test-clock\n\s+if: runner.os == 'Linux'/);
-  assert.match(tests, /- run: cargo test --locked --features test-clock\n\s+if: runner.os != 'Linux'/);
-  assert.equal((tests.match(/(cargo test|cargo-test-parallel\.mjs) --locked/g) ?? []).length, 2, 'exactly one suite command per OS family');
+  assert.match(tests, /if: runner.os == 'Linux'\n\s+run: node \.\.\/scripts\/cargo-test-parallel\.mjs --locked --features test-clock/);
+  assert.match(tests, /if: runner.os != 'Linux'\n\s+run: cargo test --locked --features test-clock/);
+  assert.match(tests, /run: cargo build --locked && cargo test --locked --lib/);
+  assert.match(tests, /PI_FAMULUS_RELAY_CONFORMANCE: 1\n\s+run: cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1/);
+  assert.equal((tests.match(/(cargo test|cargo-test-parallel\.mjs) --locked/g) ?? []).length, 4, 'two platform suite choices plus default-lib and Rust relay conformance');
   assert.match(tests, /if: format\('\{0\}', inputs.manager-tests\) == 'true'/);
   assert.match(tests, /timeout-minutes: 45/);
   assert.doesNotMatch(tests, /--skip|continue-on-error/);

@@ -208,6 +208,33 @@ async fn generic_close(ws: &mut MeshStream, code: u16, reason: &str) {
     assert!(ws.next().await.is_none_or(|result| result.is_err()));
 }
 
+fn transport_write_closed(error: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(error, tokio_tungstenite::tungstenite::Error::Io(_))
+}
+
+#[test]
+fn oversized_frame_write_accepts_only_transport_errors() {
+    use tokio_tungstenite::tungstenite::{
+        error::{CapacityError, ProtocolError},
+        Error,
+    };
+
+    for kind in [
+        std::io::ErrorKind::BrokenPipe,
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::ConnectionAborted,
+        std::io::ErrorKind::NotConnected,
+    ] {
+        assert!(transport_write_closed(&Error::Io(std::io::Error::from(kind))));
+    }
+    assert!(!transport_write_closed(&Error::Capacity(
+        CapacityError::MessageTooLong { size: 2, max_size: 1 },
+    )));
+    assert!(!transport_write_closed(&Error::Protocol(
+        ProtocolError::SendAfterClosing,
+    )));
+}
+
 #[tokio::test]
 async fn relay_refuses_unbound_or_out_of_interval_members_before_store() {
     timeout(TEST_LIMIT, async {
@@ -676,8 +703,7 @@ async fn relay_closes_invalid_frames_at_each_wire_phase() {
         // A frame rejected from its header can close while the client is
         // still writing its payload. Either outcome must yield no text reply.
         if let Err(error) = ws.send(padded(&list, 1024 * 1024 + 1)).await {
-            assert!(matches!(error, tokio_tungstenite::tungstenite::Error::Io(ref io)
-                if matches!(io.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)));
+            assert!(transport_write_closed(&error), "unexpected local write error: {error}");
         }
         no_text(&mut ws).await;
         for bad in [

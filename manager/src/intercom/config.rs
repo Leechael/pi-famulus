@@ -69,6 +69,9 @@ impl std::fmt::Debug for RelaySection {
 
 fn relay_section<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RelaySection>, D::Error> {
     let value = serde_json::Value::deserialize(de)?;
+    if value.is_null() {
+        return Ok(None);
+    }
     let section = match serde_json::from_value::<RelayConfig>(value.clone()) {
         Ok(config) if value.is_object() && config.valid() => RelaySection::Valid(config),
         _ => RelaySection::Invalid(value),
@@ -516,6 +519,13 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_null_relay_is_unset() {
+        let config: Config = serde_json::from_value(serde_json::json!({"relay": null})).unwrap();
+        assert!(config.relay.is_none());
+        assert!(serde_json::to_value(config).unwrap().get("relay").is_none());
+    }
 
     #[test]
     fn unknown_config_keys_are_rejected_instead_of_ignored() {
