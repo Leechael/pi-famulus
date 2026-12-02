@@ -1573,6 +1573,7 @@ mod tests {
         assert!(!socket.exists(), "{}", socket.display());
     }
 
+    #[cfg(unix)] // The local intercom listener is Unix-only.
     #[tokio::test]
     async fn relay_config_stays_disabled_without_blocking_local_startup() {
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -1594,18 +1595,27 @@ mod tests {
                 "enabled":true, "relay":relay, "sock":root.join("bridge.sock")
             }}).to_string()).unwrap();
             let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
-            let running = start(cfg, crate::clock::Clock::default()).await.unwrap();
-            let status = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let running = tokio::time::timeout(Duration::from_secs(2), start(cfg, crate::clock::Clock::default()))
+                .await.expect("local startup waited for the relay").unwrap();
+            // The valid-config supervisor is asynchronous. Wait on its own
+            // state without repeatedly invoking the tool and Herdr probes.
+            tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let report = running.runtime.status_report().await;
-                    if report["relay"]["status"] == "disabled" { break report; }
-                    tokio::task::yield_now().await;
+                    let relay = running.runtime.state.lock().unwrap().incoming.replay.relay_status.report();
+                    if relay["status"] == "disabled" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await.unwrap();
+            }).await.expect("relay did not report its local configuration failure");
+            let status = running.runtime.status_report().await;
+            assert!(running.runtime.cfg.sock.exists(), "local listener did not bind");
             assert_eq!(status["daemon"], "running");
             assert_eq!(status["relay"]["status"], "disabled");
             assert!(status["relay"]["reason"].as_str().unwrap().starts_with(reason));
-            running.shutdown().await;
+            tokio::time::timeout(Duration::from_secs(2), running.shutdown())
+                .await
+                .expect("local shutdown must not depend on spawned tasks being polled before it");
         }
         assert!(tokio::time::timeout(std::time::Duration::from_millis(30), dial_probe.accept()).await.is_err());
         assert!(serde_json::from_value::<Config>(json!({"enabled": "not-a-bool"})).is_err());
