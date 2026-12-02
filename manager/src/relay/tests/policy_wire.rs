@@ -364,6 +364,69 @@ async fn policy_deny_pair_hides_signed_manifest_and_blocks_send() {
     }).await.unwrap();
 }
 
+struct DenyFirstDelivery;
+
+impl Authorizer for DenyFirstDelivery {
+    fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
+        Ok(!matches!(action, Action::Deliver {
+            message_id: "first-denied", kind: DeliveryKind::Device, ..
+        }))
+    }
+}
+
+#[tokio::test]
+async fn policy_denied_queue_head_does_not_block_the_next_message_or_accept_the_head() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, DenyFirstDelivery, tenants)).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-queue-sender");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        drop(recipient);
+        timeout(TEST_LIMIT, async {
+            loop {
+                let online: i64 = rusqlite::Connection::open(&f.db).unwrap().query_row(
+                    "SELECT online FROM sessions WHERE session_id = ?1", [TARGET], |row| row.get(0),
+                ).unwrap();
+                if online == 0 { break }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        for message_id in ["first-denied", "second-allowed"] {
+            assert!(matches!(origin.call(device_send(
+                &root, &sender.device, credential.as_bytes(), &f.device(), message_id,
+            )).await.unwrap(), Outcome::Accepted { status, .. } if status == "queued"));
+        }
+
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        let Push::Deliver(delivery) = timeout(TEST_LIMIT, recipient.next_push()).await.unwrap().unwrap()
+        else { panic!("expected allowed delivery") };
+        assert_eq!(delivery.routing.message_id, "second-allowed");
+
+        let db = rusqlite::Connection::open(&f.db).unwrap();
+        let states: Vec<(String, String, bool)> = db.prepare(
+            "SELECT message_id, status, delivery_claim_generation IS NOT NULL
+             FROM messages ORDER BY created_at_ms, message_id",
+        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
+            .map(Result::unwrap).collect();
+        assert_eq!(states, [
+            ("first-denied".into(), "queued".into(), false),
+            ("second-allowed".into(), "accepted".into(), true),
+        ]);
+        drop(db);
+        drop(origin);
+        drop(recipient);
+        f.stop().await;
+    }).await.unwrap();
+}
+
 struct GateDeliveries(Arc<AtomicU8>);
 
 impl Authorizer for GateDeliveries {

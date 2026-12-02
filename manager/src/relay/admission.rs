@@ -11,6 +11,14 @@ use std::collections::HashMap;
 /// use pi_famulus::relay::policy::VerifiedAdmission;
 /// let _ = VerifiedAdmission { root: String::new(), device: String::new(), member: todo!() };
 /// ```
+///
+/// ```
+/// use pi_famulus::relay::policy::VerifiedAdmission;
+///
+/// fn inspect(admission: &VerifiedAdmission) -> (&str, &str) {
+///     (admission.root(), admission.device())
+/// }
+/// ```
 pub struct VerifiedAdmission {
     root: String,
     device: String,

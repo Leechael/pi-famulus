@@ -36,9 +36,12 @@ a valid tenant name and preserves the legacy root-named namespace.
 Startup validates configuration, TLS, and SQLite before listening. Readiness
 prints JSON with `listen` and `spki_pin` (lowercase hex SHA-256 of the server
 SPKI). Distribute this pin over a trusted channel for the manager's relay
-configuration; it is not a TOFU handshake. There is no CA, plaintext, bearer,
-or legacy Go-protocol fallback. SIGINT and, on Unix, SIGTERM stop acceptance
-and bound shutdown of the connection tasks and SQLite worker.
+configuration; it is not a TOFU handshake. Encrypted device messaging has no
+CA, bearer, legacy Go-protocol, or plaintext fallback. Plaintext webhook routing
+is a separate, explicit dual opt-in: the relay must set `plaintext_endpoints`
+and the endpoint-owning manager must publish that endpoint with
+`relayPlaintext = true`. SIGINT and, on Unix, SIGTERM stop acceptance and bound
+shutdown of the connection tasks and SQLite worker.
 
 ## Cryptography and policy are separate
 
