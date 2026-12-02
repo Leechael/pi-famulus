@@ -205,15 +205,23 @@ impl super::Runtime {
 
     // Input already reserved in the durable device ledger. The local wire id
     // is reservation-specific; never consult the legacy business-id cache.
-    pub(super) async fn inject_replay_local(&self, target: &serde_json::Value, frame: serde_json::Value, mode: &str) -> Result<String, String> {
-        use super::str_field;
-        if *self.closing.borrow() || *self.stop.borrow() {
-            return Err("intercom is shutting down".into());
+    pub(super) async fn inject_replay_local(&self, target: &serde_json::Value, frame: serde_json::Value, mode: &str) -> super::replay::InjectionOutcome {
+        use super::{ingress::Proven, replay::InjectionOutcome::*, str_field};
+        if *self.closing.borrow() || *self.stop.borrow() || self.cfg.remote_messages == "refuse" {
+            return ProvenNoWrite;
         }
         match str_field(target, "harness") {
-            "pi" => self.push(str_field(target, "id"), frame).await.map(|_| "delivered".into()),
-            "claude" | "codex" => self.native.send(target, str_field(&frame, "reply_to"), str_field(&frame, "body"), mode, str_field(&frame, "message_id"), None).await,
-            _ => Err("unsupported session harness".into()),
+            "pi" => match self.push_with_outcome(str_field(target, "id"), frame).await {
+                Ok(()) => Written(Proven::Delivered),
+                Err((false, _)) => ProvenNoWrite,
+                Err((true, _)) => Uncertain,
+            },
+            "claude" | "codex" => match self.native.send(target, str_field(&frame, "reply_to"), str_field(&frame, "body"), mode, str_field(&frame, "message_id"), None).await.as_deref() {
+                Ok("read") => Written(Proven::Read),
+                Ok("delivered") => Written(Proven::Delivered),
+                _ => Uncertain,
+            },
+            _ => ProvenNoWrite,
         }
     }
 

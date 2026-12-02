@@ -224,6 +224,7 @@ pub(crate) enum Push {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Clone))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Deliver {
     pub origin_device_id: String,

@@ -28,6 +28,13 @@ pub(super) struct Verified {
     pub lifetime: Lifetime,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InjectionOutcome {
+    Written(Proven),
+    ProvenNoWrite,
+    Uncertain,
+}
+
 impl Runtime {
     pub(super) fn with_ingress<T>(
         &self,
@@ -108,16 +115,24 @@ impl Runtime {
         }
     }
 
-    pub(super) async fn inject_replay(&self, verified: Verified, label: &str, frame: &Value) {
+    pub(super) async fn inject_replay(&self, verified: Verified, label: &str, frame: &Value) -> InjectionOutcome {
+        use InjectionOutcome::*;
+
         let target = str_field(frame, "session_id");
-        let Ok((row, None)) = self.resolve_with_link(target).await else {
-            return;
+        let release = || {
+            if matches!(verified.path, PathTaken::Relay { .. }) {
+                let _ = self.with_ingress(|ledger| ledger.release_open(&verified.key));
+            }
+            ProvenNoWrite
         };
-        if !self.local_agent(&row)
-            || str_field(&row, "id") != target
-            || self.cfg.remote_messages == "refuse"
-        {
-            return;
+        if *self.closing.borrow() || *self.stop.borrow() || self.cfg.remote_messages == "refuse" {
+            return release();
+        }
+        let Ok((row, None)) = self.resolve_with_link(target).await else {
+            return release();
+        };
+        if !self.local_agent(&row) || str_field(&row, "id") != target {
+            return release();
         }
         let semantics = Semantics {
             target,
@@ -148,7 +163,7 @@ impl Runtime {
             }
         };
         let reservation = tokio::time::timeout(std::time::Duration::from_secs(5), reserve).await;
-        let status = match reservation.unwrap_or(Ok(Ok(Reservation::InFlight))) {
+        let (outcome, status) = match reservation.unwrap_or(Ok(Ok(Reservation::InFlight))) {
             Ok(Ok(Reservation::New(attempt))) => {
                 let mut guard = Guard {
                     rt: self,
@@ -161,30 +176,38 @@ impl Runtime {
                 let result = self
                     .inject_replay_local(&row, local_frame, semantics.mode)
                     .await;
-                let result = match result.as_deref() {
-                    Ok("read") => Ok(Proven::Read),
-                    Ok("delivered") => Ok(Proven::Delivered),
-                    // Native/port adapters may not know whether they wrote.
-                    _ => Err(true),
+                let settlement = match result {
+                    Written(proof) => Ok(proof),
+                    ProvenNoWrite => Err(false),
+                    Uncertain => Err(true),
                 };
-                self.with_ingress(|ledger| ledger.finish(guard.attempt.as_ref().unwrap(), result))
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                    .inspect(|_| {
+                match self.with_ingress(|ledger| ledger.finish(guard.attempt.as_ref().unwrap(), settlement)) {
+                    Ok(Ok(proof)) => {
                         guard.attempt.take();
-                    })
-                    .map_or("unknown", Proven::as_str)
+                        match (proof, result) {
+                            (Some(proof), _) => (Written(proof), proof.as_str()),
+                            (None, ProvenNoWrite) if matches!(verified.path, PathTaken::Relay { .. }) => {
+                                // No terminal relay receipt: the queued delivery may retry.
+                                return ProvenNoWrite;
+                            }
+                            (None, ProvenNoWrite) => (ProvenNoWrite, "dropped"),
+                            _ => (Uncertain, "unknown"),
+                        }
+                    }
+                    _ => (Uncertain, "unknown"),
+                }
             }
-            Ok(Ok(Reservation::Existing(Some(status)))) => status.as_str(),
-            Ok(Ok(Reservation::Existing(None) | Reservation::InFlight)) => "unknown",
-            Ok(Ok(Reservation::Conflict)) => "refused",
-            _ => "dropped",
+            Ok(Ok(Reservation::Existing(Some(proof)))) => (Written(proof), proof.as_str()),
+            Ok(Ok(Reservation::Existing(None) | Reservation::InFlight)) => (Uncertain, "unknown"),
+            Ok(Ok(Reservation::Conflict)) => (ProvenNoWrite, "refused"),
+            Ok(Ok(Reservation::Expired | Reservation::Capacity)) => return release(),
+            _ => (Uncertain, "unknown"),
         };
         if let Some(boundary) = verified.lifetime.boundary() {
             self.emit_replay_receipt(&verified.key, target, &verified.path, boundary, status)
                 .await;
         }
+        outcome
     }
 }
 

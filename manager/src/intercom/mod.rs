@@ -741,6 +741,12 @@ impl Runtime {
         self.resolve_with_link(to).await.map(|(row, _)| row)
     }
     pub async fn push(&self, target: &str, value: Value) -> Result<(), String> {
+        self.push_with_outcome(target, value).await.map_err(|(_, error)| error)
+    }
+
+    // An enqueue failure proves no write; once dequeued, even a writer's
+    // error may follow a partial write. Do not infer proof from error text.
+    async fn push_with_outcome(&self, target: &str, value: Value) -> Result<(), (bool, String)> {
         let tx = self
             .state
             .lock()
@@ -748,7 +754,7 @@ impl Runtime {
             .sessions
             .get(target)
             .map(|s| s.tx.clone())
-            .ok_or_else(|| "session unavailable".to_string())?;
+            .ok_or_else(|| (false, "session unavailable".to_string()))?;
         let (written, rx) = oneshot::channel();
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -759,13 +765,13 @@ impl Runtime {
             }),
         )
         .await
-        .map_err(|_| "plugin write timeout".to_string())?
-        .map_err(|_| "plugin disconnected".to_string())?;
+        .map_err(|_| (false, "plugin write timeout".to_string()))?
+        .map_err(|_| (false, "plugin disconnected".to_string()))?;
         tokio::select! {
             biased;
-            result = rx => result.map_err(|_| "plugin write outcome unknown".to_string())?,
+            result = rx => result.unwrap_or_else(|_| Err("plugin write outcome unknown".into())).map_err(|error| (true, error)),
             _ = self.clock.sleep("intercom-write-ack", Duration::from_secs(5)) => {
-                Err("plugin write outcome unknown".into())
+                Err((true, "plugin write outcome unknown".into()))
             }
         }
     }
