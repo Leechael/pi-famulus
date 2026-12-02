@@ -766,12 +766,15 @@ fn push_credential_if_connected(rt: &Shared, spki: &[u8], presented: &[u8]) {
 }
 
 fn remember_issued(rt: &Shared, fingerprint: &str, presented: &[u8]) {
-    rt.state
-        .lock()
-        .unwrap()
-        .mesh
-        .bundle
-        .insert(fingerprint.to_string(), presented.to_vec());
+    let mut state = rt.state.lock().unwrap();
+    let bundle = &mut state.mesh.bundle;
+    if bundle.get(fingerprint).is_some_and(|old| {
+        identity::issued_member_expiry(old).zip(identity::issued_member_expiry(presented))
+            .is_some_and(|(old, new)| old >= new)
+    }) {
+        return;
+    }
+    bundle.insert(fingerprint.to_string(), presented.to_vec());
 }
 
 fn purge_revoked_bundle(rt: &Shared) {
@@ -1508,8 +1511,12 @@ async fn authorize_at_root(
                 return Err(IdentityError::Revoked);
             }
             let fp = fingerprint(&admitted.peer_spki);
-            let _ = store_issued(&dir, &fp, credential.as_bytes());
-            remember_issued(&rt, &fp, credential.as_bytes());
+            match identity::store_latest_issued(&dir, &fp, credential.as_bytes()) {
+                Ok(latest) => remember_issued(&rt, &fp, &latest),
+                Err(IdentityError::Revoked) => return Err(IdentityError::Revoked),
+                Err(_) => remember_issued(&rt, &fp, credential.as_bytes()),
+            }
+            // The retry is idempotent on the wire; the cache remains current.
             Ok(Some(credential))
         } else if load()?.is_revoked(&admitted.peer_spki)? {
             Err(IdentityError::Revoked)
@@ -3292,6 +3299,32 @@ mod tests {
             panic!("peer credential missing");
         };
         *loaded
+    }
+
+    #[tokio::test]
+    async fn first_retry_keeps_the_exact_newer_renewed_credential_in_cache_and_bundle() {
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let presented = peer.presentation.as_bytes().to_vec();
+        let spki = peer.device.spki();
+        let fp = super::fingerprint(spki);
+        let admitted = super::super::handshake::Admitted {
+            peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::First,
+            credential_not_after: peer.not_after, direction: super::Direction::Inbound,
+            renewal_only: false, presented,
+        };
+        let original = super::authorize_at_root(&rt, &local, &admitted).await.unwrap().unwrap();
+        let dir = local.identity_dir();
+        let renewed = super::RootAuthority::load(dir).unwrap()
+            .issue_for(spki, rt.clock.now_ms() + 1, super::DEFAULT_MEMBER_VALIDITY_MS * 2).unwrap();
+        super::store_issued(dir, &fp, renewed.as_bytes()).unwrap();
+        super::remember_issued(&rt, &fp, renewed.as_bytes());
+        let retry = super::authorize_at_root(&rt, &local, &admitted).await.unwrap().unwrap();
+        assert_ne!(original.as_bytes(), renewed.as_bytes());
+        assert_eq!(retry.as_bytes(), original.as_bytes(), "First retry must stay idempotent");
+        assert!(super::load_issued(dir)[&fp] == renewed.as_bytes(), "First retry replaced the issued cache");
+        assert!(rt.state.lock().unwrap().mesh.bundle[&fp] == renewed.as_bytes(), "First retry replaced the credential bundle");
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

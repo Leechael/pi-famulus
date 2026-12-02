@@ -1341,6 +1341,15 @@ pub fn load_issued(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 }
 
 pub fn store_issued(dir: &Path, fingerprint: &str, presented: &[u8]) -> Result<(), IdentityError> {
+    store_latest_issued(dir, fingerprint, presented).map(|_| ())
+}
+
+/// Store a root-issued credential without rolling back a newer cached member.
+pub(super) fn store_latest_issued(
+    dir: &Path,
+    fingerprint: &str,
+    presented: &[u8],
+) -> Result<Vec<u8>, IdentityError> {
     // Do not acquire a lock on behalf of an already removed root.
     if !root_key_present(dir) {
         return Err(IdentityError::NotInitialized);
@@ -1358,13 +1367,30 @@ pub fn store_issued(dir: &Path, fingerprint: &str, presented: &[u8]) -> Result<(
             credentials: Default::default(),
         },
     };
+    let fp = fingerprint.to_ascii_lowercase();
+    let verified = |bytes: &[u8]| {
+        verify_member_ignore_expiry(root.root_spki(), bytes, &[]).ok()
+            .filter(|member| self::fingerprint(&member.spki) == fp)
+    };
+    if let Some(old) = file.credentials.get(&fp).and_then(|hex| hex_decode(hex)) {
+        if old == presented || verified(&old).zip(verified(presented))
+            .is_some_and(|(old, new)| old.not_after >= new.not_after)
+        {
+            return Ok(old);
+        }
+    }
     file.version = 1;
-    file.credentials
-        .insert(fingerprint.to_ascii_lowercase(), hex_encode(presented));
+    file.credentials.insert(fp, hex_encode(presented));
     private_write(
         &dir.join(ISSUED_FILE),
         &serde_json::to_vec(&file).map_err(|_| IdentityError::Malformed)?,
-    )
+    )?;
+    Ok(presented.to_vec())
+}
+
+pub(super) fn issued_member_expiry(presented: &[u8]) -> Option<u64> {
+    let (_, statement) = parse_member_bundle(presented).ok()?;
+    Some(parse_member(&statement.payload).ok()?.not_after)
 }
 
 fn remove_issued_under_lock(
