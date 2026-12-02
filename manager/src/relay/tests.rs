@@ -665,7 +665,12 @@ async fn relay_closes_invalid_frames_at_each_wire_phase() {
         let list = json!({"type":"list","v":1,"id":"max"});
         ws.send(padded(&list, 1024 * 1024)).await.unwrap();
         assert_eq!(reply(&mut ws).await["id"], "max");
-        ws.send(padded(&list, 1024 * 1024 + 1)).await.unwrap();
+        // A frame rejected from its header can close while the client is
+        // still writing its payload. Either outcome must yield no text reply.
+        if let Err(error) = ws.send(padded(&list, 1024 * 1024 + 1)).await {
+            assert!(matches!(error, tokio_tungstenite::tungstenite::Error::Io(ref io)
+                if matches!(io.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)));
+        }
         no_text(&mut ws).await;
         for bad in [
             text(json!({"type":"unknown","id":"uncorrelatable"})),
