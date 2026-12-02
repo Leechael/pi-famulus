@@ -386,6 +386,50 @@ fn mesh_upgraded_first_socket_outlives_the_invite() {
 }
 
 #[test]
+fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
+    let mut root = Fixture::new();
+    let original = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "rooty");
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    for (fixture, name) in [(&original, "original"), (&other, "other")] {
+        fs::create_dir_all(fixture.root.join("state")).unwrap();
+        join(&mesh_home(fixture), &token, Some(name), 0).unwrap();
+    }
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let local = local_identity(&original);
+    let credential_on = |now| {
+        let mut conn = dial_on(&rt, local.clone(), &addr, now).expect("original First could not reconnect");
+        rt.block_on(async {
+            let text = tokio::time::timeout(TIMEOUT, conn.read_text()).await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(frame["type"], "credential", "{frame}");
+            frame["credential"].as_str().unwrap().to_owned()
+        })
+    };
+    // Read the bytes as an observer but deliberately do not install them, as
+    // if the peer crashed before its credential write reached disk.
+    let original_credential = credential_on(0);
+    assert_eq!(ready_mesh(&original).kind, CredentialKind::First);
+    root.let_pass(1_000);
+    let retry_credential = credential_on(1_000);
+    assert_eq!(retry_credential, original_credential, "retry changed the signed Member or its expiry");
+    assert!(dial_on(&rt, local_identity(&other), &addr, 1_000).is_err());
+
+    let fp = fingerprint(local.device_spki());
+    root.stop();
+    revoke(&mesh_home(&root), Some(&fp), None).unwrap();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    assert!(dial_on(&rt, local, &addr, 0).is_err(), "revoked original device retried its invite");
+    assert!(no_connected_link(&root));
+}
+
+#[test]
 fn mesh_expired_members_recover_when_the_root_returns() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
