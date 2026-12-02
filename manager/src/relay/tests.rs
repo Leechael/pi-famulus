@@ -254,7 +254,7 @@ async fn relay_refuses_unbound_or_out_of_interval_members_before_store() {
         }
         assert_eq!(
             fixture.stop().await,
-            [Phase::TlsProof; 8],
+            [Phase::TlsProof, Phase::ConnectionEnded].repeat(8),
             "a refused presentation advanced past TLS proof"
         );
     })
@@ -265,7 +265,7 @@ async fn relay_refuses_unbound_or_out_of_interval_members_before_store() {
 #[tokio::test]
 async fn relay_wrong_pin_stops_before_client_proof_or_store() {
     timeout(TEST_LIMIT, async {
-        let fixture = Fixture::start().await;
+        let mut fixture = Fixture::start().await;
         let mut wrong_pin = fixture.pin;
         wrong_pin[31] ^= 1;
         assert_eq!(
@@ -273,10 +273,12 @@ async fn relay_wrong_pin_stops_before_client_proof_or_store() {
             Some(HandshakeError::UnexpectedPeer)
         );
         assert_eq!(fixture.lease_rows(), 0);
-        assert!(
-            fixture.stop().await.is_empty(),
+        assert_eq!(
+            fixture.events.recv().await,
+            Some(Phase::ConnectionEnded),
             "TLS client proof completed despite a wrong server pin"
         );
+        assert!(fixture.stop().await.is_empty());
     })
     .await
     .unwrap();
@@ -339,7 +341,10 @@ async fn relay_rejects_operations_before_ready_including_pipelined_frames() {
             generic_close(&mut socket, 1002, "protocol error").await;
             assert_eq!(fixture.lease_rows(), 0);
         }
-        assert_eq!(fixture.stop().await, [Phase::TlsProof; 6]);
+        assert_eq!(
+            fixture.stop().await,
+            [Phase::TlsProof, Phase::ConnectionEnded].repeat(6)
+        );
     })
     .await
     .unwrap();
@@ -406,6 +411,97 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
     })
     .await
     .expect("replacement or shutdown did not complete");
+}
+
+#[tokio::test]
+async fn relay_closes_invalid_frames_at_each_wire_phase() {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame, FrameHeader,
+        coding::{Data, OpCode},
+    };
+    fn compressed_text() -> Message {
+        Message::Frame(Frame::from_payload(
+            FrameHeader {
+                rsv1: true,
+                is_final: true,
+                opcode: OpCode::Data(Data::Text),
+                ..FrameHeader::default()
+            },
+            r#"{"type":"list","id":"compressed"}"#.into(),
+        ))
+    }
+    fn padded(json: &Value, len: usize) -> Message {
+        let mut json = json.to_string();
+        json.push_str(&" ".repeat(len - json.len()));
+        Message::Text(json.into())
+    }
+    async fn no_text(ws: &mut MeshStream) {
+        let result = ws.next().await;
+        assert!(
+            result.is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))),
+            "unexpected text reply"
+        );
+    }
+    timeout(TEST_LIMIT, async {
+        let fixture = Fixture::start().await;
+        let mut presentation = hello(&fixture.root(), fixture.mesh.credential.as_bytes());
+        for frame in [
+            padded(&presentation, 16 * 1024 + 1),
+            compressed_text(),
+            Message::Binary(presentation.to_string().into_bytes().into()),
+            Message::Text(
+                presentation
+                    .to_string()
+                    .replacen("\"v\":1", "\"v\":1,\"v\":1", 1)
+                    .into(),
+            ),
+        ] {
+            let mut ws = fixture
+                .dial(&fixture.mesh.device, fixture.pin)
+                .await
+                .unwrap();
+            ws.send(frame).await.unwrap();
+            no_text(&mut ws).await;
+            assert_eq!(fixture.lease_rows(), 0);
+        }
+        presentation["v"] = json!(2);
+        let mut ws = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        ws.send(text(presentation.clone())).await.unwrap();
+        no_text(&mut ws).await;
+        assert_eq!(fixture.lease_rows(), 0);
+
+        presentation["v"] = json!(1);
+        let mut ws = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        ws.send(padded(&presentation, 16 * 1024)).await.unwrap();
+        assert_eq!(reply(&mut ws).await["type"], "relay_ready");
+        let list = json!({"type":"list","id":"max"});
+        ws.send(padded(&list, 1024 * 1024)).await.unwrap();
+        assert_eq!(reply(&mut ws).await["id"], "max");
+        ws.send(padded(&list, 1024 * 1024 + 1)).await.unwrap();
+        no_text(&mut ws).await;
+        for bad in [
+            text(json!({"type":"unknown","id":"uncorrelatable"})),
+            text(json!({"type":"list","v":2,"id":"wrong-version"})),
+            text(json!({"type":"list","rpc_reply":true,"id":"wrong-direction"})),
+            text(json!({"type":"relay_ready","v":1,"id":"wrong-role"})),
+            text(presentation),
+            Message::Binary(list.to_string().into_bytes().into()),
+            compressed_text(),
+        ] {
+            let mut ws = fixture.admit().await;
+            ws.send(bad).await.unwrap();
+            no_text(&mut ws).await;
+        }
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
