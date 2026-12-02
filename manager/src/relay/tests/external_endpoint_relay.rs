@@ -13,7 +13,7 @@ impl Fixture {
         let db = temp.0.join("relay.sqlite3");
         identity::private_write(&temp.0.join("relay.key"), bytes.as_ref()).unwrap();
         identity::private_write(&temp.0.join("root.spki"), mesh.authority.root_spki()).unwrap();
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = crate::sys::command_tokio(std::env::current_exe().unwrap())
             .args(["--exact", CHILD, "--ignored", "--nocapture"])
             .env("PI_ENDPOINT_RELAY_TEST_DIRECTORY", &temp.0)
             .stdin(Stdio::piped())
@@ -21,6 +21,8 @@ impl Fixture {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let child_pid = child.id().expect("endpoint relay child PID unavailable");
+        eprintln!("spawned endpoint relay child with PID {child_pid}");
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let addr = timeout(TEST_LIMIT, async {
             loop {
@@ -28,7 +30,7 @@ impl Fixture {
                 assert_ne!(
                     stdout.read_line(&mut line).await.unwrap(),
                     0,
-                    "relay child exited"
+                    "endpoint relay child {child_pid} exited before readiness"
                 );
                 if let Some(address) = line.strip_prefix("ENDPOINT_RELAY_READY ") {
                     break address.trim().parse().unwrap();
@@ -43,11 +45,13 @@ impl Fixture {
             let _ = stopped.await;
             drop(stdin);
             let _stdout = stdout;
-            let result = timeout(TEST_LIMIT, child.wait())
-                .await
-                .map_err(|_| std::io::Error::other("endpoint relay child did not stop"))??;
+            let result = timeout(TEST_LIMIT, child.wait()).await.map_err(|_| {
+                std::io::Error::other(format!("endpoint relay child {child_pid} did not stop"))
+            })??;
             if !result.success() {
-                return Err(std::io::Error::other("endpoint relay child failed"));
+                return Err(std::io::Error::other(format!(
+                    "endpoint relay child {child_pid} failed: {result}"
+                )));
             }
             Ok(())
         });
