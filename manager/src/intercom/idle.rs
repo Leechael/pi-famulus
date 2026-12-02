@@ -986,6 +986,7 @@ mod tests {
         let (stop, _) = watch::channel(false);
         let (closing, _) = watch::channel(false);
         Runtime {
+            persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
             identity: Identity::default(),

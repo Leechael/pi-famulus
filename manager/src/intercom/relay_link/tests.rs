@@ -232,7 +232,7 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
     assert_eq!(status(&fixture, mid).as_deref(), Some("delivered"));
     // Reopen manager storage, not just the WebSocket. The read is retried
     // only by the same pinned relay identity.
-    rx_mgr.state.lock().unwrap().incoming.replay.ledger.take();
+    rx_mgr.persistence.ledger.lock().unwrap().take();
     let receiver = attach(&rx_mgr, recipient).await.unwrap();
     wait_status(&fixture, mid, "read").await;
     receiver.stop().await;
@@ -462,7 +462,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         .with_ingress(|ledger| ledger.ack(&handle.scope, got))
         .unwrap()
         .unwrap();
-    rx_mgr.state.lock().unwrap().incoming.replay.ledger.take();
+    rx_mgr.persistence.ledger.lock().unwrap().take();
     assert!(e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.is_err());
     assert!(
         plugin.try_recv().is_err(),

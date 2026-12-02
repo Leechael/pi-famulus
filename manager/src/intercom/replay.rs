@@ -11,16 +11,30 @@ pub(super) const LOCAL_PREFIX: &str = "remote-";
 
 #[derive(Default)]
 pub(super) struct Ingress {
-    pub(super) ledger: Option<Ledger>,
     pub(super) unavailable: bool,
     pub(super) direct_only_fallback: bool,
-    epoch: uuid::Uuid,
     changed: std::sync::Arc<tokio::sync::Notify>,
     pub(super) relay_status: super::relay_link::LinkStatus,
     pub(super) relay:  Option<super::relay_link::Handle>,
     #[cfg(test)]
     pub(super) relay_admitting: bool,
     pub(super) relay_generation: u64,
+}
+
+pub(super) struct Persistence {
+    pub(super) ledger: std::sync::Mutex<Option<Ledger>>,
+    epoch: uuid::Uuid,
+    pub(super) receipts: tokio::sync::Notify,
+}
+
+impl Default for Persistence {
+    fn default() -> Self {
+        Self {
+            ledger: Default::default(),
+            epoch: uuid::Uuid::new_v4(),
+            receipts: Default::default(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -42,22 +56,26 @@ impl Runtime {
         &self,
         f: impl FnOnce(&mut Ledger) -> T,
     ) -> Result<T, super::ingress::Unavailable> {
-        let mut state = self.state.lock().unwrap();
-        let ingress = &mut state.incoming.replay;
-        if ingress.ledger.is_none() {
+        let mut ledger = self.persistence.ledger.lock().unwrap();
+        if ledger.is_none() {
             match Ledger::open(&self.cfg.state_dir.join("mesh")) {
-                Ok(ledger) => {
-                    ingress.ledger = Some(ledger);
-                    ingress.epoch = uuid::Uuid::new_v4();
-                    ingress.unavailable = false;
+                Ok(opened) => {
+                    *ledger = Some(opened);
+                    self.state.lock().unwrap().incoming.replay.unavailable = false;
                 }
                 Err(error) => {
-                    ingress.unavailable = true;
+                    drop(ledger);
+                    self.state.lock().unwrap().incoming.replay.unavailable = true;
                     return Err(error);
                 }
             }
         }
-        Ok(f(ingress.ledger.as_mut().unwrap()))
+        let ledger = ledger.as_mut().unwrap();
+        let result = f(ledger);
+        if std::mem::take(&mut ledger.receipt_dirty) {
+            self.persistence.receipts.notify_one();
+        }
+        Ok(result)
     }
 
     pub(super) async fn replay_receipt(
@@ -101,7 +119,7 @@ impl Runtime {
             PathTaken::Direct { generation, epoch } => {
                 let writer = {
                     let state = self.state.lock().unwrap();
-                    if state.incoming.replay.epoch.to_string() != *epoch {
+                    if self.persistence.epoch.to_string() != *epoch {
                         return;
                     }
                     state
@@ -320,7 +338,7 @@ pub(super) fn direct(
                 origin: link.mesh_fingerprint.clone(),
                 id: mid.into(),
             },
-            state.incoming.replay.epoch.to_string(),
+            rt.persistence.epoch.to_string(),
             link.mesh_label.clone(),
         )
     };

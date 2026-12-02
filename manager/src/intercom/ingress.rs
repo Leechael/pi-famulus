@@ -105,6 +105,7 @@ pub(super) struct Unavailable;
 pub(super) struct Ledger {
     db: Connection,
     digest_key: hmac::Key,
+    pub(super) receipt_dirty: bool,
     // One recovery writer per manager state directory, including across exec.
     _owner: OwnerLock,
 }
@@ -155,7 +156,7 @@ impl Ledger {
                     tx.execute("INSERT INTO meta VALUES (1, 0, ?1)", [secret.as_slice()])
                         .ok()?;
                 }
-                1..=3 => {}
+                1..=4 => {}
                 _ => return None,
             }
             if tx
@@ -175,6 +176,22 @@ impl Ledger {
                 .ok()?;
             }
             endpoint::migrate(&tx).ok()?;
+            if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0)).ok()? == 3 {
+                // Preserve the old FIFO order and make existing rows immediately due.
+                tx.execute_batch("ALTER TABLE receipt_outbox RENAME TO receipt_outbox_v3;
+                    CREATE TABLE receipt_outbox (
+                      seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                      origin TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL,
+                      commitment BLOB NOT NULL, route TEXT NOT NULL, boundary INTEGER NOT NULL,
+                      attempts INTEGER NOT NULL DEFAULT 0, next_try INTEGER NOT NULL DEFAULT 0,
+                      UNIQUE(scope,origin,id,status,commitment));
+                    INSERT INTO receipt_outbox(seq,scope,origin,id,status,commitment,route,boundary)
+                      SELECT seq,scope,origin,id,status,commitment,route,boundary FROM receipt_outbox_v3
+                      ORDER BY seq DESC LIMIT 1024;
+                    DROP TABLE receipt_outbox_v3;
+                    CREATE INDEX receipt_due ON receipt_outbox(scope,next_try,seq);
+                    PRAGMA user_version=4;").ok()?;
+            }
             let secret: Vec<u8> = tx
                 .query_row("SELECT secret FROM meta WHERE id=1", [], |r| r.get(0))
                 .ok()?;
@@ -186,6 +203,7 @@ impl Ledger {
             tx.commit().ok()?;
             Some(Self {
                 db,
+                receipt_dirty: false,
                 digest_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
                 _owner: owner,
             })
@@ -345,9 +363,10 @@ impl Ledger {
             tx.execute(
                 "DELETE FROM relay_open WHERE root=?1 AND origin=?2 AND id=?3",
                 params![a.key.root, a.key.origin, a.key.id],
-            ).map_err(|_| Unavailable)?;
+            )
+            .map_err(|_| Unavailable)?;
         }
-        if let Some(status @ (3 | 4)) = proved {
+        let inserted = if let Some(status @ (3 | 4)) = proved {
             queue(
                 &tx,
                 &a.key,
@@ -355,9 +374,12 @@ impl Ledger {
                 &a.path,
                 a.boundary,
                 if status == 4 { "read" } else { "delivered" },
-            )?;
-        }
+            )?
+        } else {
+            false
+        };
         tx.commit().map_err(|_| Unavailable)?;
+        self.receipt_dirty |= inserted;
         Ok(match proved {
             Some(3) => Some(Proven::Delivered),
             Some(4) => Some(Proven::Read),
@@ -379,10 +401,13 @@ impl Ledger {
             let path = serde_json::from_str(&path).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
             Ok(Attempt { key: Key {root:r.get(0)?, origin:r.get(1)?, id:r.get(2)?}, path, target:reporter.to_owned(), local_id:id.to_owned(), boundary:r.get::<_,i64>(4)? as u64 })
         }).optional().map_err(|_| Unavailable)?;
-        if let Some(a) = &attempt {
-            queue(&tx, &a.key, &a.target, &a.path, a.boundary, "read")?;
-        }
+        let inserted = if let Some(a) = &attempt {
+            queue(&tx, &a.key, &a.target, &a.path, a.boundary, "read")?
+        } else {
+            false
+        };
         tx.commit().map_err(|_| Unavailable)?;
+        self.receipt_dirty |= inserted;
         Ok(attempt)
     }
     pub(super) fn submit(
@@ -462,10 +487,11 @@ impl Ledger {
         now: u64,
     ) -> Result<(), Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
-        if advance(&tx, now)? <= boundary {
-            queue(&tx, key, target, path, boundary, status)?;
-        }
-        tx.commit().map_err(|_| Unavailable)
+        let inserted = advance(&tx, now)? <= boundary
+            && queue(&tx, key, target, path, boundary, status)?;
+        tx.commit().map_err(|_| Unavailable)?;
+        self.receipt_dirty |= inserted;
+        Ok(())
     }
 
     pub(super) fn receipts(
@@ -473,30 +499,55 @@ impl Ledger {
         scope: &str,
         now: u64,
     ) -> Result<Vec<PendingReceipt>, Unavailable> {
-        let tx = self.db.transaction().map_err(|_| Unavailable)?;
-        let now = advance(&tx, now)?;
-        let mut stmt = tx.prepare("SELECT seq,route,status FROM receipt_outbox WHERE scope=?1 AND boundary>=?2 ORDER BY seq LIMIT 4").map_err(|_| Unavailable)?;
+        let mut stmt = self.db.prepare("SELECT seq,route,status,attempts FROM receipt_outbox
+            WHERE scope=?1 AND boundary>=max(?2,(SELECT floor FROM meta))
+              AND next_try<=max(?2,(SELECT floor FROM meta)) ORDER BY next_try,seq LIMIT 4").map_err(|_| Unavailable)?;
         let values = stmt
             .query_map(params![scope, now as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, u32>(3)?,
                 ))
             })
             .map_err(|_| Unavailable)?
             .map(|r| {
-                let (seq, route, status) = r.map_err(|_| Unavailable)?;
+                let (seq, route, status, attempts) = r.map_err(|_| Unavailable)?;
                 Ok(PendingReceipt {
                     seq,
                     route: serde_json::from_str(&route).map_err(|_| Unavailable)?,
                     status,
+                    attempts,
                 })
             })
-            .collect::<Result<Vec<_>, Unavailable>>()?;
-        drop(stmt);
-        tx.commit().map_err(|_| Unavailable)?;
-        Ok(values)
+            .collect();
+        values
+    }
+
+    pub(super) fn next_receipt(&self, scope: &str, now: u64) -> Result<Option<u64>, Unavailable> {
+        // If the persisted clock is ahead and a row is already due under it,
+        // let the scheduler run now rather than waiting for wall time to catch up.
+        self.db.query_row(
+            "SELECT min(CASE WHEN next_try<=(SELECT floor FROM meta) THEN ?2 ELSE next_try END)
+            FROM receipt_outbox WHERE scope=?1 AND boundary>=max(?2,(SELECT floor FROM meta))
+              AND next_try<=boundary",
+            params![scope, i64::try_from(now).map_err(|_| Unavailable)?],
+            |r| r.get::<_, Option<i64>>(0),
+        ).map(|due| due.map(|ms| ms as u64)).map_err(|_| Unavailable)
+    }
+
+    // Reserve the next attempt before calling the relay. Transport loss can
+    // hide an ack; a reconnect retries safely, but not in a tight loop.
+    pub(super) fn defer_receipt(&mut self, scope: &str, receipt: &PendingReceipt, now: u64) -> Result<bool, Unavailable> {
+        let delay = (100_i64 << receipt.attempts.min(9)).min(30_000);
+        let now = i64::try_from(now).map_err(|_| Unavailable)?;
+        self.db.execute(
+            "UPDATE receipt_outbox SET attempts=min(attempts+1,10),
+             next_try=min(9223372036854775807-?4,max(?3,(SELECT floor FROM meta)))+?4
+             WHERE seq=?1 AND scope=?2 AND boundary>=max(?3,(SELECT floor FROM meta))",
+            params![receipt.seq, scope, now, delay],
+        ).map(|n| n != 0).map_err(|_| Unavailable)
     }
 
     pub(super) fn ack(&mut self, scope: &str, receipt: &PendingReceipt) -> Result<(), Unavailable> {
@@ -513,6 +564,7 @@ impl Ledger {
 
 pub(super) struct PendingReceipt {
     pub(super) seq: i64,
+    attempts: u32,
     pub(super) route: (Key, String, PathTaken),
     pub(super) status: String,
 }
@@ -524,19 +576,20 @@ fn queue(
     path: &PathTaken,
     boundary: u64,
     status: &str,
-) -> Result<(), Unavailable> {
+) -> Result<bool, Unavailable> {
     let PathTaken::Relay {
         scope, commitment, ..
     } = path
     else {
-        return Ok(());
+        return Ok(false);
     };
     if !matches!(status, "delivered" | "read") {
-        return Ok(());
+        return Ok(false);
     }
     let route = serde_json::to_string(&(key, target, path)).map_err(|_| Unavailable)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO receipt_outbox VALUES (NULL,?1,?2,?3,?4,?5,?6,?7)",
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO receipt_outbox(scope,origin,id,status,commitment,route,boundary,next_try)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,floor FROM meta WHERE floor<=?7",
         params![
             scope,
             key.origin,
@@ -548,11 +601,14 @@ fn queue(
         ],
     )
     .map_err(|_| Unavailable)?;
+    if inserted == 0 {
+        return Ok(false);
+    }
     let dropped = tx.execute("DELETE FROM receipt_outbox WHERE seq IN (SELECT seq FROM receipt_outbox ORDER BY seq DESC LIMIT -1 OFFSET 1024)", []).map_err(|_| Unavailable)?;
     if dropped != 0 {
         eprintln!("intercom: durable relay receipt outbox full; oldest receipt evicted");
     }
-    Ok(())
+    Ok(true)
 }
 
 fn origin_has_room(tx: &Transaction<'_>, key: &Key) -> Result<bool, Unavailable> {
