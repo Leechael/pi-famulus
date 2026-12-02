@@ -122,6 +122,7 @@ fn store_debug_output_redacts_payloads_and_nonces() {
         tenant_id: "tenant".into(),
         message_id: "message".into(),
         event_id: None,
+        event_status: None,
         generation: 7,
         nonce,
     };
@@ -270,11 +271,13 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
         .replace_sessions(&recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    assert!(store
-        .claim_outbound(&recipient, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .claim_outbound(&recipient, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let receipt = store.claim_outbound(&sender, 10).await.unwrap();
     assert!(matches!(
         receipt.as_slice(),
@@ -536,16 +539,20 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
             .await,
         Err(StoreError::NotFound)
     );
-    assert!(store
-        .claim_outbound(&bystander, 10)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .claim_outbound(&intruder, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .claim_outbound(&bystander, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .claim_outbound(&intruder, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         store
             .claim_outbound(&recipient, 10)
@@ -592,11 +599,13 @@ async fn sqlite_store_bystander_cannot_claim_another_origins_receipt() {
         .await
         .unwrap();
 
-    assert!(store
-        .claim_outbound(&bystander, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .claim_outbound(&bystander, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         store.claim_outbound(&sender, 10).await.unwrap().as_slice(),
         [Outbound::Receipt(ReceiptAttempt {
@@ -1032,7 +1041,67 @@ async fn sqlite_store_reserves_submit_receipt_and_enforces_cursor_order() {
         store.confirm_outbound(&sender, skipped).await,
         Err(StoreError::InvalidTransition)
     );
+    let mut wrong_status = first.token.clone();
+    wrong_status.event_status = Some(MessageStatus::Read);
+    assert_eq!(
+        store.confirm_outbound(&sender, wrong_status).await,
+        Err(StoreError::InvalidTransition)
+    );
     store.confirm_outbound(&sender, first.token).await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_store_dedup_does_not_borrow_same_lease_backfill_token() {
+    let path = TestPath::new("dedup-backfill");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender-1").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    let request = message("interleaved", "pi/recipient", b"opaque");
+    let initial = store.submit(&sender, request.clone()).await.unwrap();
+    assert_eq!(initial.status, MessageStatus::Queued);
+    store.disconnect(&sender).await.unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender-2").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert_eq!(store.claim_outbound(&recipient, 1).await.unwrap().len(), 1);
+    let Outbound::Receipt(backfill) = store
+        .claim_outbound(&sender, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!("expected receipt")
+    };
+    assert_eq!(backfill.status, MessageStatus::Queued);
+    let retry = store.submit(&sender, request).await.unwrap();
+    assert_eq!(retry.status, MessageStatus::Accepted);
+    assert!(
+        retry.initial_receipt_token.is_none(),
+        "dedup ACK must not confirm a different event"
+    );
+    assert!(store.claim_outbound(&sender, 1).await.unwrap().is_empty());
+    store
+        .confirm_outbound(&sender, backfill.token)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
+        [Outbound::Receipt(ReceiptAttempt {
+            status: MessageStatus::Accepted,
+            ..
+        })]
+    ));
 }
 
 #[tokio::test]
@@ -1430,10 +1499,12 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
     assert_eq!(maintenance.collected, 0);
     clock.manual().unwrap().advance(1);
     assert_eq!(store.maintain().await.unwrap().collected, 2);
-    assert!(store
-        .submit(&sender, message("ack-wins", "pi/recipient", b"replacement"))
-        .await
-        .is_ok());
+    assert!(
+        store
+            .submit(&sender, message("ack-wins", "pi/recipient", b"replacement"))
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
