@@ -164,7 +164,7 @@ impl Runtime {
             return Err("endpoint ingress requires an exact local device session".into());
         };
         if !self
-            .with_ingress(|db| db.reserve_endpoint_ingress(&id, &scope, expiry, now))
+            .with_ingress(|db| db.reserve_endpoint_ingress(&id, &scope, &to, expiry, now))
             .map_err(|_| refused)?
             .map_err(|_| refused)?
         {

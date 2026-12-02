@@ -30,6 +30,13 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         // A running or crashed POST has an unknown external side effect. Do
         // not re-POST it. No delivered result is manufactured on recovery.
     }
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0))? == 5 {
+        // Old rows have no authenticated recipient binding, so leave their
+        // target empty: a late read must fail closed rather than guess.
+        tx.execute_batch("ALTER TABLE endpoint_ingress
+              ADD COLUMN target TEXT NOT NULL DEFAULT '';
+            PRAGMA user_version=6;")?;
+    }
     Ok(())
 }
 
@@ -271,6 +278,7 @@ impl Ledger {
         &mut self,
         id: &str,
         source: &str,
+        target: &str,
         expiry: u64,
         now: u64,
     ) -> Result<bool, Unavailable> {
@@ -292,8 +300,10 @@ impl Ledger {
         }
         let inserted = tx
             .execute(
-                "INSERT OR IGNORE INTO endpoint_ingress VALUES (?1,?2,?3,'unknown',?4)",
-                params![id, source, expiry as i64, now as i64],
+                "INSERT OR IGNORE INTO endpoint_ingress
+                 (id,source,expiry,status,updated,target)
+                 VALUES (?1,?2,?4,'unknown',?5,?3)",
+                params![id, source, target, expiry as i64, now as i64],
             )
             .map_err(|_| Unavailable)?;
         tx.commit().map_err(|_| Unavailable)?;
@@ -308,11 +318,30 @@ impl Ledger {
     ) -> Result<(), Unavailable> {
         self.db
             .execute(
-                "UPDATE endpoint_ingress SET status=?2,updated=?3 WHERE id=?1",
+                "UPDATE endpoint_ingress SET status=?2,updated=?3
+                 WHERE id=?1 AND status<>'read'",
                 params![id, status, now as i64],
             )
             .map_err(|_| Unavailable)?;
         Ok(())
+    }
+
+    pub(in crate::intercom) fn read_endpoint_ingress(
+        &mut self,
+        id: &str,
+        target: &str,
+        now: u64,
+    ) -> Result<bool, Unavailable> {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        let changed = tx.execute(
+            "UPDATE endpoint_ingress SET status='read',updated=?3
+             WHERE id=?1 AND target=?2 AND expiry>=?3
+               AND status IN ('unknown','delivered')",
+            params![id,target,now as i64],
+        ).map_err(|_| Unavailable)? == 1;
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(changed)
     }
 
     pub(in crate::intercom) fn endpoint_projection(

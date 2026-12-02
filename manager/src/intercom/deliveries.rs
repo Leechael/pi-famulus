@@ -436,9 +436,9 @@ impl super::Runtime {
                 });
             (route, reply_link, endpoint_ingress)
         };
-        if endpoint_ingress && status == "read" {
+        if status == "read" && (endpoint_ingress || self.has_ingress_store()) {
             let _ = self
-                .with_ingress(|db| db.settle_endpoint_ingress(mid, "read", self.clock.now_ms()));
+                .with_ingress(|db| db.read_endpoint_ingress(mid, reporter, self.clock.now_ms()));
         }
         if route {
             self.receipt(mid, reporter, status).await;

@@ -52,6 +52,7 @@ fn receipt_outbox_migrates_old_rows_and_never_reuses_a_sequence() {
     let db = Ledger::open(&dir.0).unwrap();
     db.db.execute_batch("DROP TABLE receipt_outbox;
         ALTER TABLE meta DROP COLUMN forward_jump;
+        ALTER TABLE endpoint_ingress DROP COLUMN target;
         CREATE TABLE receipt_outbox (
             seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, origin TEXT NOT NULL,
             id TEXT NOT NULL, status TEXT NOT NULL, commitment BLOB NOT NULL,
