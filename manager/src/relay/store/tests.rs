@@ -1572,6 +1572,105 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
 }
 
 #[tokio::test]
+async fn sqlite_store_rejected_late_proof_closes_window_across_rollback_and_reopen() {
+    let path = TestPath::new("proof-watermark");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let expiry = 2_000;
+    let deadline = expiry + CLOCK_SKEW_MS;
+    for (id, signed_expires_at_ms) in [
+        ("direct-read", expiry),
+        ("too-late", expiry),
+        ("not-dispatchable", deadline + 1),
+    ] {
+        let outcome = store
+            .submit(
+                &sender,
+                NewMessage {
+                    signed_expires_at_ms,
+                    ..message(id, "pi/recipient", b"opaque")
+                },
+            )
+            .await
+            .unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    clock.resume_at(expiry);
+    assert_eq!(store.maintain().await.unwrap().expired, 2);
+
+    clock.resume_at(deadline);
+    for invalid in [
+        MessageStatus::Refused,
+        MessageStatus::Denied,
+        MessageStatus::Dropped,
+    ] {
+        assert_eq!(
+            store
+                .acknowledge(
+                    &recipient,
+                    receipt_fixture(&recipient, "direct-read", invalid, b"opaque")
+                )
+                .await,
+            Err(StoreError::InvalidTransition)
+        );
+    }
+    // A real recipient read is sufficient; no prior Delivered is needed.
+    store
+        .acknowledge(
+            &recipient,
+            receipt_fixture(&recipient, "direct-read", MessageStatus::Read, b"opaque"),
+        )
+        .await
+        .unwrap();
+    let attempts = store.claim_outbound(&sender, 2).await.unwrap();
+    assert!(attempts.iter().any(|outbound| matches!(outbound, Outbound::Receipt(ReceiptAttempt { message_id, status: MessageStatus::Read, proof: Some(_), .. }) if message_id == "direct-read")));
+    clock.resume_at(deadline + 1);
+    assert_eq!(
+        store
+            .acknowledge(
+                &recipient,
+                receipt_fixture(&recipient, "too-late", MessageStatus::Read, b"opaque")
+            )
+            .await,
+        Err(StoreError::InvalidTransition)
+    );
+    drop(store);
+
+    clock.resume_at(deadline - 1);
+    let store = SqliteStore::open(&path.0, clock, Policy::default())
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "reopened").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .acknowledge(
+                &recipient,
+                receipt_fixture(&recipient, "too-late", MessageStatus::Read, b"opaque")
+            )
+            .await,
+        Err(StoreError::InvalidTransition)
+    );
+    assert!(
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "rollback revived dispatch eligibility"
+    );
+}
+
+#[tokio::test]
 async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equality() {
     let path = TestPath::new("late-proof");
     let clock = clock_at(1_000);
