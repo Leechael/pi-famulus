@@ -1,10 +1,9 @@
-//! A sequential, pinned client for real-wire fixtures. No runtime manager
-//! callers or reconnect/push handling until the subsequent verticals.
+//! Sequential pinned client for real-wire fixtures only. No manager ingress.
 use super::{
     directory::Target,
-    fixture_send::{Routing, Submission},
-    manifest::Invalid,
-    wire::{self, Outcome, Request, VERSION},
+    fixture_send::{self, Routing, Submission},
+    manifest::{self, Invalid},
+    wire::{self, Deliver, Outcome, Push, Request, VERSION},
 };
 use crate::intercom::mesh::{
     handshake::{base64_encode, dial_relay_socket, MeshStream},
@@ -12,14 +11,56 @@ use crate::intercom::mesh::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 use tokio::{
     net::TcpStream,
     time::{timeout_at, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
 
-pub(super) struct Client(MeshStream);
+pub(super) struct Client {
+    socket: MeshStream,
+    pushes: VecDeque<Push>,
+}
+
+pub(super) struct ValidatedDelivery {
+    pub routing: Routing,
+    pub origin: String,
+    pub member: Vec<u8>,
+    pub dispatch_deadline_ms: u64,
+    pub opaque: Vec<u8>,
+    pub fixture_bytes: Vec<u8>,
+}
+
+impl ValidatedDelivery {
+    pub(super) fn verify(
+        delivery: Deliver,
+        root: &[u8],
+        recipient: &DeviceIdentity,
+        session: &str,
+        now: u64,
+    ) -> Result<Self, Invalid> {
+        let member = manifest::member(root, manifest::strict_base64(&delivery.member)?, now)?;
+        let opaque = manifest::strict_base64(&delivery.opaque)?;
+        let (signed, fixture_bytes) = fixture_send::open(root, &member, &opaque, now)?;
+        if delivery.origin_device_id != identity::fingerprint(&member.spki)
+            || signed != delivery.routing
+            || signed.expected_recipient_device_id != identity::fingerprint(recipient.spki())
+            || signed.to_session != session
+        {
+            return Err(Invalid);
+        }
+        // Relay deadline is diagnostic, never validation time or signed expiry.
+        Ok(Self {
+            routing: signed,
+            origin: delivery.origin_device_id,
+            dispatch_deadline_ms: delivery.dispatch_deadline_ms,
+            member: member.evidence.signed_bytes,
+            fixture_bytes: fixture_bytes.to_vec(),
+            opaque,
+        })
+    }
+}
 
 impl Client {
     pub(super) async fn connect(
@@ -40,8 +81,15 @@ impl Client {
             struct Ready { #[serde(rename = "type")] kind: String, v: u8, root: String, device: String }
             let Ready { kind, v, root: admitted_root, device: admitted_device } = read(&mut ws).await?;
             if kind != "relay_ready" || v != VERSION || admitted_root != root || admitted_device != identity::fingerprint(device.spki()) { return Err(Invalid); }
-            Ok(Self(ws))
+            Ok(Self { socket: ws, pushes: VecDeque::new() })
         }).await.map_err(|_| Invalid)?
+    }
+
+    pub(super) async fn next_push(&mut self) -> Result<Push, Invalid> {
+        if let Some(push) = self.pushes.pop_front() {
+            return Ok(push);
+        }
+        read(&mut self.socket).await
     }
 
     pub(super) async fn call(&mut self, request: Request) -> Result<Outcome, Invalid> {
@@ -52,11 +100,21 @@ impl Client {
             #[serde(flatten)]
             outcome: Outcome,
         }
-        self.0
+        self.socket
             .send(wire::frame(&request).ok_or(Invalid)?)
             .await
             .map_err(|_| Invalid)?;
-        let reply: Reply = read(&mut self.0).await?;
+        let reply: Reply = loop {
+            let raw = text(&mut self.socket).await?;
+            if let Ok(reply) = serde_json::from_str::<Reply>(&raw) {
+                break reply;
+            }
+            if self.pushes.len() == 4 {
+                return Err(Invalid);
+            }
+            self.pushes
+                .push_back(serde_json::from_str(&raw).map_err(|_| Invalid)?);
+        };
         if !reply.rpc_reply
             || reply.id != request.id()
             || !matches!(
@@ -105,8 +163,16 @@ impl Client {
 }
 
 async fn read<T: serde::de::DeserializeOwned>(ws: &mut MeshStream) -> Result<T, Invalid> {
-    let Some(Ok(Message::Text(frame))) = ws.next().await else {
-        return Err(Invalid);
-    };
-    serde_json::from_str(&frame).map_err(|_| Invalid)
+    serde_json::from_str(&text(ws).await?).map_err(|_| Invalid)
+}
+
+async fn text(ws: &mut MeshStream) -> Result<tokio_tungstenite::tungstenite::Utf8Bytes, Invalid> {
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Text(text))) => return Ok(text),
+            Some(Ok(Message::Ping(_))) => ws.flush().await.map_err(|_| Invalid)?,
+            Some(Ok(Message::Pong(_))) => {}
+            _ => return Err(Invalid),
+        }
+    }
 }

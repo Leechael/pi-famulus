@@ -1,5 +1,6 @@
 use super::serve::{self, Observer, Phase};
 
+mod delivery_wire;
 mod directory_wire;
 use super::store::{
     sqlite::{relay_connect::Faults, SqliteStore},

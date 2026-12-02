@@ -83,13 +83,13 @@ async fn relay_directory_wire_commits_only_the_verified_pinned_target() {
         };
         let accepted = b.send(&root, &sender.device, sender_member.as_bytes(), &target, routing.clone(), CIPHERTEXT).await.unwrap();
         assert!(matches!(accepted, Outcome::Accepted { message_id, status, deduplicated: false } if message_id == MSG && status == "accepted"));
-        // Observe the committed Store row immediately after the ACK, with no dispatch enabled.
+        // Observe the committed Store row immediately after the ACK, with the opaque signed envelope intact.
         let db = rusqlite::Connection::open(&fixture.db).unwrap();
         let record = db.query_row(
             "SELECT to_device_id, origin_device_id, to_session_id, sender_credential, signed_created_at_ms, signed_expires_at_ms, payload FROM messages WHERE message_id = ?1",
             [MSG], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, Vec<u8>>(6)?)),
         ).unwrap();
-        assert_eq!(record, (recipient_id.clone(), sender_id, TARGET.into(), sender_member.as_bytes().to_vec(), NOW as i64, NOW as i64 + 10_000, CIPHERTEXT.to_vec()));
+        assert_eq!(record, (recipient_id.clone(), sender_id, TARGET.into(), sender_member.as_bytes().to_vec(), NOW as i64, NOW as i64 + 10_000, crate::relay::manifest::strict_base64(&Submission::sign(&root, &sender.device, sender_member.as_bytes(), routing.clone(), CIPHERTEXT).unwrap().opaque).unwrap()));
         let retry = b.send(&root, &sender.device, sender_member.as_bytes(), &target, routing.clone(), CIPHERTEXT).await.unwrap();
         assert!(matches!(retry, Outcome::Accepted { message_id, deduplicated: true, .. } if message_id == MSG));
         error(b.send(&root, &sender.device, sender_member.as_bytes(), &target, routing.clone(), &CIPHERTEXT[1..]).await.unwrap(), "invalid_argument", "invalid message request");
