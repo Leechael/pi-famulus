@@ -124,7 +124,7 @@ pub(super) async fn send(
         .ok()
         .and_then(Result::ok)
         .unwrap_or_else(|| {
-            Ok(json!({"message_id":mid,"status":"unknown","last_hop":LAST_HOP,"error":"relay send outcome unknown"}))
+            Ok(json!({"message_id":mid,"status":"unknown","authority":"relay","last_hop":LAST_HOP,"error":"relay send outcome unknown"}))
         })
         .map_err(str::to_owned)
 }
@@ -179,7 +179,7 @@ pub(super) async fn submit(
         },
         _ => {
             return Ok(Ok(
-                json!({"message_id":mid,"status":"unknown","last_hop":LAST_HOP}),
+                json!({"message_id":mid,"status":"unknown","authority":"relay","last_hop":LAST_HOP}),
             ))
         }
     };
@@ -214,6 +214,7 @@ pub(super) async fn poll_receipt(
     )
     .await?;
     let now = e2ee::local_now(rt)?;
+    let unsigned_unknown = matches!(&result, Outcome::EndpointState { unknown: true, receipt: None, .. });
     let status = match result {
         Outcome::EndpointState {
             receipt: Some(receipt),
@@ -231,9 +232,13 @@ pub(super) async fn poll_receipt(
             .map(|(status, _)| status),
         _ => None,
     };
-    let projected = status
-        .map(Status::as_str)
-        .or_else(|| (now >= pending.expiry).then_some("expired"));
+    let projected = status.map(Status::as_str).or_else(|| {
+        if unsigned_unknown {
+            Some("settled_unknown")
+        } else {
+            (now >= pending.expiry).then_some("expired")
+        }
+    });
     rt.with_ingress(|db| db.update_endpoint(&h.scope, mid, projected, now))
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
@@ -263,7 +268,7 @@ pub(super) async fn claim(
     rt: &Shared,
     h: &Handle,
     client: &mut Client,
-    posts: &mut tokio::task::JoinSet<(Claim, Option<Receipt>)>,
+    posts: &mut tokio::task::JoinSet<(Claim, Finish)>,
 ) -> Result<(), Invalid> {
     let Outcome::EndpointClaimed { item } = call(
         client,
@@ -288,11 +293,27 @@ pub(super) async fn claim(
                 item.dispatch_deadline_ms,
             )
             .await
-            .ok();
+            .unwrap_or(Finish::Release);
             (item.claim, receipt)
         });
     }
     Ok(())
+}
+
+pub(super) enum Finish {
+    Release,
+    Unknown,
+    Proven(Box<Receipt>),
+}
+
+impl Finish {
+    pub(super) fn parts(self) -> (Option<Receipt>, bool) {
+        match self {
+            Self::Release => (None, false),
+            Self::Unknown => (None, true),
+            Self::Proven(receipt) => (Some(*receipt), false),
+        }
+    }
 }
 
 async fn deliver(
@@ -301,7 +322,7 @@ async fn deliver(
     claim: &Claim,
     submission: endpoint::Submission,
     deadline: u64,
-) -> Result<Receipt, Invalid> {
+) -> Result<Finish, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
     if !h.active_config(rt) || rt.cfg.remote_messages == "refuse" || now >= deadline {
@@ -331,8 +352,8 @@ async fn deliver(
         Post::Recorded(status) => status,
         Post::Conflict => return Err(Invalid),
         // A previous process may have made the HTTP request. The result is
-        // not known, so fail closed, without replaying or attesting success.
-        Post::Uncertain => Status::Dropped,
+        // not known. Never replay it or attest a terminal HTTP result.
+        Post::Uncertain => return Ok(Finish::Unknown),
         Post::New => {
             // An origin-scoped ID on the HTTP wire too, stable across a lost ack.
             let id = format!("{}:{}", b.origin, b.message_id);
@@ -348,11 +369,10 @@ async fn deliver(
                 reply_to: &reply,
                 body: &verified.submission().body,
             };
-            let result = webhook::post_claimed_webhook(endpoint_cfg, &message, &rt.clock).await;
-            let status = if result.is_ok() {
-                Status::Delivered
-            } else {
-                Status::Dropped
+            let status = match webhook::post_claimed_webhook(endpoint_cfg, &message, &rt.clock).await {
+                webhook::ClaimedOutcome::Delivered => Status::Delivered,
+                webhook::ClaimedOutcome::Dropped => Status::Dropped,
+                webhook::ClaimedOutcome::Unknown => return Ok(Finish::Unknown),
             };
             rt.with_ingress(|db| db.complete_endpoint_post(&b, status))
                 .map_err(|_| Invalid)?
@@ -360,5 +380,5 @@ async fn deliver(
             status
         }
     };
-    Receipt::sign(b, outcome, &p.device, &p.credential)
+    Ok(Finish::Proven(Box::new(Receipt::sign(b, outcome, &p.device, &p.credential)?)))
 }

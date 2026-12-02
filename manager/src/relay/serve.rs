@@ -705,14 +705,14 @@ impl Relay {
                 Ok(item) => Some(Outcome::EndpointClaimed { item: item.map(Box::new) }),
                 Err(err) => wire::error(err, "invalid endpoint claim"),
             },
-            Request::EndpointFinish { claim, receipt, .. } =>
-                match store.finish_endpoint(lease, claim, receipt, root.to_vec()).await {
+            Request::EndpointFinish { claim, receipt, unknown, .. } =>
+                match store.finish_endpoint(lease, claim, receipt, unknown, root.to_vec()).await {
                     Ok(()) => Some(Outcome::EndpointFinished {}),
                     Err(err) => wire::error(err, "invalid endpoint finish"),
                 },
             Request::EndpointStatus { message_id, .. } =>
                 match store.endpoint_status(lease, message_id).await {
-                    Ok((live, receipt)) => Some(Outcome::EndpointState { live, receipt }),
+                    Ok((live, receipt, unknown)) => Some(Outcome::EndpointState { live, receipt, unknown }),
                     Err(err) => wire::error(err, "invalid endpoint status"),
                 },
             Request::Send { submission, .. } => {

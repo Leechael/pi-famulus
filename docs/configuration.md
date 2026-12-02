@@ -80,14 +80,16 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
 | `localOnly` | `false` | Local sessions only; no mesh or relay. Requires `enabled: true`. |
 | `eventLogSize` | `4096` | Maximum retained bridge events. |
-| `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), and `auth` (default `"hmac"`). Secret-bearing webhooks require HTTPS or a loopback URL. |
+| `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), `auth` (default `"hmac"`), and `relayPlaintext` (default `false`). Secret-bearing webhooks require HTTPS or a loopback URL. |
 | `mesh.listen` | `""` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |
 | `mesh.peers` | `[]` | Peers with `address` (nonzero port required) and optional `key`. Pin `key` to the remote machine's device fingerprint or SPKI hex. |
 | `relay` | unset | External device relay: `{ "url": "wss://host[:port]/relay/v1", "key": "<64 hex digits>" }`. The key is the relay's SHA-256 TLS SPKI fingerprint, not a token or the mesh root. |
 
-See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for mesh enrollment and direct connections. The optional external relay requires a current root-signed mesh Member on each device. Use `session-id@device-fingerprint` for a relay-only destination; relay listings alone do not authorize a bare name. The manager sends message bodies only in end-to-end encrypted envelopes, without a plaintext fallback. The relay can see routing metadata and receipt proofs. This build does not serve a relay.
+See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for mesh enrollment and direct connections. The optional external relay requires a current root-signed mesh Member on each device. Use `session-id@device-fingerprint` for a relay-only destination; relay listings alone do not authorize a bare name. Device message bodies travel in end-to-end encrypted envelopes, without a plaintext fallback. The relay can see routing metadata and receipt proofs. The manager connects to an external relay.
 
-`pi-famulus intercom status --json` reports the relay connection state, failure reason, and retry time separately from mesh. A malformed relay setting, a missing Member, or a pin mismatch does not disable the local bridge. Relay routing in this slice covers device messages only; it does not expose endpoints, an inbox, or a plaintext exception.
+A webhook is a separate plaintext exception. A manager advertises it to the relay only if that endpoint sets `relayPlaintext = true`, and the relay server must also allow plaintext endpoints (`plaintext_endpoints`). Use the exact `webhook/<name>@<owner-device-fingerprint>` to send through the relay. The relay can read the body and hold it in an inbox until the owner claims it or the item expires; the webhook URL and secret stay with the owner. `queued` with `authority: "relay"` means the relay accepted the item into its inbox, not that the webhook received a POST. `last_hop: "unencrypted"` identifies the hop outside end-to-end protection, even when the POST uses HTTPS. The opt-in does not change local or direct mesh webhook behavior.
+
+`pi-famulus intercom status --json` reports the relay connection state, failure reason, and retry time separately from mesh. A malformed relay setting, a missing Member, or a pin mismatch does not disable the local bridge.
 
 ## Environment variables
 

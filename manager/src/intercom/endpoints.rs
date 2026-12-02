@@ -27,7 +27,7 @@ pub(super) fn addresses(rt: &Runtime, spki: &[u8]) -> Result<Vec<Address>, Inval
     let mut configs = BTreeMap::new();
     for ep in &rt.cfg.endpoints {
         let id = format!("webhook/{}", ep.name);
-        if local(&rt.cfg, &id).is_some() {
+        if ep.relay_plaintext && local(&rt.cfg, &id).is_some() {
             configs.insert(id, serde_json::to_vec(ep).map_err(|_| Invalid)?);
         }
     }

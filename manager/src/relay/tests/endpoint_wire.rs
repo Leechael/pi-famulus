@@ -185,7 +185,7 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
         "cannot skip a claimed FIFO head"
     );
     assert!(
-        matches!(pb.call(Request::EndpointFinish {v:VERSION,id:id(),claim:current.claim.clone(),receipt:None}).await.unwrap(),
+        matches!(pb.call(Request::EndpointFinish {v:VERSION,id:id(),claim:current.claim.clone(),receipt:None,unknown:false}).await.unwrap(),
         Outcome::Error {code,..} if code=="not_found")
     );
     // A same-origin replay is idempotent; a different origin has its own ID scope.
@@ -211,7 +211,7 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
     let replacement_claim = claim(&mut replacement).await.unwrap().claim;
     assert_ne!(current.claim.nonce, replacement_claim.nonce);
     assert!(
-        matches!(replacement.call(Request::EndpointFinish{v:VERSION,id:id(),claim:current.claim,receipt:None})
+        matches!(replacement.call(Request::EndpointFinish{v:VERSION,id:id(),claim:current.claim,receipt:None,unknown:false})
         .await.unwrap(), Outcome::Error {code,..} if code=="not_found")
     );
     let binding = first.verify(root, NOW).unwrap().binding();
@@ -219,7 +219,7 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
     let mut forged = receipt.clone();
     forged.member = base64_encode(cb.as_bytes());
     assert!(
-        matches!(replacement.call(Request::EndpointFinish{v:VERSION,id:id(),claim:replacement_claim.clone(),receipt:Some(forged)})
+        matches!(replacement.call(Request::EndpointFinish{v:VERSION,id:id(),claim:replacement_claim.clone(),receipt:Some(forged),unknown:false})
         .await.unwrap(), Outcome::Error{code,..} if code=="invalid_argument")
     );
     assert!(matches!(
@@ -228,7 +228,8 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
                 v: VERSION,
                 id: id(),
                 claim: replacement_claim,
-                receipt: Some(receipt)
+                receipt: Some(receipt),
+                unknown: false,
             })
             .await
             .unwrap(),
@@ -242,7 +243,8 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
                 v: VERSION,
                 id: id(),
                 claim: next.claim,
-                receipt: None
+                receipt: None,
+                unknown: false,
             })
             .await
             .unwrap(),
@@ -272,7 +274,8 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
             .unwrap(),
         Outcome::EndpointState {
             live: false,
-            receipt: None
+            receipt: None,
+            unknown: false,
         }
     ));
     f.stop().await;

@@ -1072,6 +1072,7 @@ mod tests {
             url: format!("http://{address}"),
             secret: String::new(),
             auth: "hmac".into(),
+            relay_plaintext: false,
         });
         let mid = "definitive-webhook-rejection";
         let result = rt

@@ -540,6 +540,7 @@ mod webhook_tests {
                 url,
                 secret: "secret".into(),
                 auth: "hmac".into(),
+                relay_plaintext: false,
             };
             let message = WebhookMessage {
                 id: "fixed-id",
@@ -573,6 +574,7 @@ mod webhook_tests {
                 url,
                 secret: String::new(),
                 auth: "hmac".into(),
+                relay_plaintext: false,
             };
             post_webhook_message(
                 &Config::default(),
