@@ -80,6 +80,8 @@ pub struct SqliteStore {
     retry_busy: bool,
     #[cfg(test)]
     list_work: Arc<Mutex<ListWork>>,
+    #[cfg(test)]
+    relay_worker: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[cfg(test)]
@@ -115,6 +117,8 @@ impl SqliteStore {
             retry_busy: true,
             #[cfg(test)]
             list_work: Arc::default(),
+            #[cfg(test)]
+            relay_worker: None,
         })
     }
 
@@ -135,6 +139,7 @@ impl SqliteStore {
             policy,
             retry_busy: false,
             list_work: Arc::default(),
+            relay_worker: None,
         })
     }
 
@@ -148,9 +153,22 @@ impl SqliteStore {
         T: Send + 'static,
         F: Fn(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
+        #[cfg(test)]
+        let permit = match &self.relay_worker {
+            Some(worker) => Some(
+                worker
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| StoreError::Unavailable)?,
+            ),
+            None => None,
+        };
         let inner = self.inner.clone();
         let retry_busy = self.retry_busy;
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _permit = permit;
             let mut connection = inner.connection.lock().map_err(|_| StoreError::Corrupt)?;
             if retry_busy {
                 run_with_busy_retry(&mut connection, operation)

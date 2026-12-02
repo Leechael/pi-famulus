@@ -1,6 +1,7 @@
+use super::manifest::{member, strict_base64};
 use super::store::MemberCredentialEvidence;
 use super::wire::Hello;
-use crate::intercom::mesh::{handshake::base64_decode, identity};
+use crate::intercom::mesh::identity;
 use std::collections::HashMap;
 
 /// The Store takes this verified proof, never trust supplied by the wire.
@@ -41,34 +42,26 @@ impl Roots {
         ))
     }
 
+    pub(super) fn get(&self, root: &str) -> Option<&[u8]> {
+        self.0.get(root).map(Vec::as_slice)
+    }
+
     pub(super) fn admit(
         &self,
         hello: Hello,
         tls_spki: &[u8],
         now: u64,
     ) -> Result<Principal, Unauthenticated> {
-        let root = self.0.get(&hello.root).ok_or(Unauthenticated)?;
-        let signed_bytes = base64_decode(&hello.member).ok_or(Unauthenticated)?;
-        let member = identity::verify(root, Some(&signed_bytes), tls_spki, now)
-            .map_err(|_| Unauthenticated)?;
-        if member.kind != identity::CredentialKind::Member {
-            return Err(Unauthenticated);
-        }
-        // The existing Mesh verifier accepts clock skew. Relay admission needs
-        // the exact signed validity interval, without a renewal-only exception.
-        let bounds = identity::verify_anywhere_with_validity(root, &signed_bytes, now)
-            .map_err(|_| Unauthenticated)?;
-        if now < bounds.not_before() || now >= bounds.not_after() {
+        let root = self.get(&hello.root).ok_or(Unauthenticated)?;
+        let signed_bytes = strict_base64(&hello.member).map_err(|_| Unauthenticated)?;
+        let member = member(root, signed_bytes, now).map_err(|_| Unauthenticated)?;
+        if member.spki != tls_spki {
             return Err(Unauthenticated);
         }
         Ok(Principal {
             root: hello.root,
-            device: identity::fingerprint(&member.spki),
-            member: MemberCredentialEvidence {
-                not_before_ms: bounds.not_before(),
-                not_after_ms: bounds.not_after(),
-                signed_bytes,
-            },
+            device: identity::fingerprint(tls_spki),
+            member: member.evidence,
         })
     }
 }

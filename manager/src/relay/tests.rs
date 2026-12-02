@@ -1,4 +1,6 @@
 use super::serve::{self, Observer, Phase};
+
+mod directory_wire;
 use super::store::{
     sqlite::{relay_connect::Faults, SqliteStore},
     Policy,
@@ -27,10 +29,10 @@ const NOW: u64 = 1_000_000;
 const VALIDITY: u64 = 100_000;
 const TEST_LIMIT: Duration = Duration::from_secs(5);
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("relay-auth-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
@@ -71,7 +73,7 @@ struct Fixture {
 impl Fixture {
     async fn start() -> Self {
         let temp = TempDir::new();
-        let mesh = RootAuthority::init(&temp.0.join("mesh"), "device", NOW, VALIDITY).unwrap();
+        let mesh = RootAuthority::init(&temp.0.join("mesh"), "machine", NOW, VALIDITY).unwrap();
         let relay = independent_relay_key();
         let pin = identity::mesh_id(relay.cert[0].as_ref());
         assert_ne!(pin, identity::mesh_id(mesh.device.spki()));
@@ -481,13 +483,13 @@ async fn relay_delayed_pre_ready_request_preserves_incumbent() {
         while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
         while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
         replacement
-            .send(text(json!({"type":"list","id":"before-commit"})))
+            .send(text(json!({"type":"list","v":1,"id":"before-commit"})))
             .await
             .unwrap();
         generic_close(&mut replacement, 1002, "protocol error").await;
         transaction.rollback().unwrap();
         incumbent
-            .send(text(json!({"type":"list","id":"incumbent"})))
+            .send(text(json!({"type":"list","v":1,"id":"incumbent"})))
             .await
             .unwrap();
         assert_eq!(reply(&mut incumbent).await["id"], "incumbent");
@@ -567,7 +569,7 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
         );
         fixture.clock.manual().unwrap().advance(VALIDITY);
         winner
-            .send(text(json!({"type":"list","id":"winner"})))
+            .send(text(json!({"type":"list","v":1,"id":"winner"})))
             .await
             .unwrap();
         assert_eq!(reply(&mut winner).await["id"], "winner");
@@ -660,7 +662,7 @@ async fn relay_closes_invalid_frames_at_each_wire_phase() {
             .unwrap();
         ws.send(padded(&presentation, 16 * 1024)).await.unwrap();
         assert_eq!(reply(&mut ws).await["type"], "relay_ready");
-        let list = json!({"type":"list","id":"max"});
+        let list = json!({"type":"list","v":1,"id":"max"});
         ws.send(padded(&list, 1024 * 1024)).await.unwrap();
         assert_eq!(reply(&mut ws).await["id"], "max");
         ws.send(padded(&list, 1024 * 1024 + 1)).await.unwrap();
@@ -668,7 +670,9 @@ async fn relay_closes_invalid_frames_at_each_wire_phase() {
         for bad in [
             text(json!({"type":"unknown","id":"uncorrelatable"})),
             text(json!({"type":"list","v":2,"id":"wrong-version"})),
-            text(json!({"type":"list","rpc_reply":true,"id":"wrong-direction"})),
+            text(json!({"type":"list","id":"missing-version"})),
+            text(json!({"type":"list","v":1,"rpc_reply":true,"id":"wrong-direction"})),
+            text(json!({"type":"receipt","v":1,"id":"not-in-this-slice"})),
             text(json!({"type":"relay_ready","v":1,"id":"wrong-role"})),
             text(presentation),
             Message::Binary(list.to_string().into_bytes().into()),
@@ -689,22 +693,20 @@ async fn relay_errors_are_correlated_only_for_valid_authenticated_requests() {
     timeout(TEST_LIMIT, async {
         let fixture = Fixture::start().await;
         let mut ws = fixture.admit().await;
-        for (op, id) in [
-            ("list", "request-A"),
-            ("send", "request-B"),
-            ("receipt", "request-C"),
-        ] {
-            ws.send(text(json!({"type":op, "id":id}))).await.unwrap();
-            assert_eq!(
-                reply(&mut ws).await,
-                json!({
-                    "type":"error", "id":id, "rpc_reply":true,
-                    "code":"unavailable", "message":"operation unavailable",
-                })
-            );
-        }
+        ws.send(text(
+            json!({"type":"snapshot", "v":1, "id":"request-A", "member":"!", "manifest":"!"}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            reply(&mut ws).await,
+            json!({
+                "type":"error", "id":"request-A", "rpc_reply":true,
+                "code":"invalid_argument", "message":"invalid snapshot request",
+            })
+        );
         ws.send(Message::Text(
-            r#"{"type":"list","id":"ambiguous-A","id":"ambiguous-B"}"#.into(),
+            r#"{"type":"list","v":1,"id":"ambiguous-A","id":"ambiguous-B"}"#.into(),
         ))
         .await
         .unwrap();

@@ -1,12 +1,13 @@
 use super::admission::{Principal, Roots};
+use super::manifest;
 use super::store::{
     sqlite::{
         relay_connect::{Faults, RelayStore},
         SqliteStore,
     },
-    ConnectionId, ConnectionLease,
+    ConnectionId, ConnectionLease, MessageStatus, Store, StoreError,
 };
-use super::wire::{self, Hello, Ready, Request};
+use super::wire::{self, Hello, Outcome, Ready, Reply, Request};
 use crate::clock::Clock;
 use crate::intercom::mesh::handshake::{rpk_server_config, MeshStream, PreWebSocket, RelayTls};
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -267,7 +268,7 @@ impl Relay {
             _ = shutdown.changed() => {},
             _ = &mut retired => {},
             _ = self.expire_at(expires) => {},
-            _ = self.requests(socket, expires) => {},
+            _ = self.requests(socket, &lease) => {},
         }
         self.disconnect(&slot, id, lease, shutdown).await;
     }
@@ -376,7 +377,8 @@ impl Relay {
         true
     }
 
-    async fn requests(&self, mut socket: MeshStream, expires: u64) {
+    async fn requests(&self, mut socket: MeshStream, lease: &ConnectionLease) {
+        let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
         let mut live_until = Instant::now() + LIVENESS_TIME;
         let mut ping_seq = 0_u64;
@@ -421,7 +423,33 @@ impl Relay {
                         let _ = write(&mut socket, wire::protocol_close()).await;
                         return;
                     };
-                    if !write(&mut socket, request.unavailable()).await {
+                    let id = request.id().to_owned();
+                    // Timeout/cancellation may race a commit. Close instead of
+                    // reporting a rejection we cannot prove.
+                    let Ok(Some(outcome)) = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        self.dispatch(request, lease),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let Some(reply) = wire::frame(&Reply {
+                        id: &id,
+                        rpc_reply: true,
+                        outcome,
+                    })
+                    .or_else(|| {
+                        wire::frame(&Reply {
+                            id: &id,
+                            rpc_reply: true,
+                            outcome: wire::error(StoreError::ListOverflow, "")
+                                .expect("correlatable"),
+                        })
+                    }) else {
+                        return;
+                    };
+                    if self.now() >= expires || !write(&mut socket, reply).await {
                         return;
                     }
                 }
@@ -430,6 +458,62 @@ impl Relay {
                     return;
                 }
                 _ => return,
+            }
+        }
+    }
+    async fn dispatch(&self, request: Request, lease: &ConnectionLease) -> Option<Outcome> {
+        let now = self.now();
+        let root = self.roots.get(lease.tenant_id())?;
+        let store = self.store.sqlite();
+        match request {
+            Request::List { .. } => match store.list_sessions(lease).await {
+                Ok(snapshot) => Some(Outcome::List {
+                    manifests: wire::list(snapshot),
+                }),
+                Err(err) => wire::error(err, "invalid list request"),
+            },
+            Request::Snapshot {
+                member, manifest, ..
+            } => {
+                const INVALID: &str = "invalid snapshot request";
+                let verified = manifest::strict_base64(&manifest).and_then(|doc| {
+                    manifest::verify(root, doc, manifest::strict_base64(&member)?, now)
+                });
+                let Ok(verified) = verified else {
+                    return wire::error(StoreError::InvalidInput, INVALID);
+                };
+                if verified.evidence.owner_device_id != lease.device_id()
+                    || &verified.evidence.signer_credential != lease.credential()
+                {
+                    return wire::error(StoreError::InvalidInput, INVALID);
+                }
+                match store.replace_sessions(lease, verified.into()).await {
+                    Ok(result) => Some(Outcome::Snapshot {
+                        applied: result.applied,
+                        conflicts: result.conflicts,
+                    }),
+                    Err(err) => wire::error(err, INVALID),
+                }
+            }
+            Request::Send { submission, .. } => {
+                const INVALID: &str = "invalid message request";
+                let Ok(message) = submission.verify(root, lease, now) else {
+                    return wire::error(StoreError::InvalidInput, INVALID);
+                };
+                match store.submit(lease, message).await {
+                    Ok(result) => Some(Outcome::Accepted {
+                        message_id: result.message_id,
+                        // Only admission is asserted here, never settlement.
+                        status: if result.status == MessageStatus::Queued {
+                            "queued"
+                        } else {
+                            "accepted"
+                        }
+                        .into(),
+                        deduplicated: result.deduplicated,
+                    }),
+                    Err(err) => wire::error(err, INVALID),
+                }
             }
         }
     }

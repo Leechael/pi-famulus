@@ -26,6 +26,14 @@ pub fn require_device_encryption() -> Result<(), ActivationError> {
 #[cfg(test)]
 mod admission;
 #[cfg(test)]
+mod directory;
+#[cfg(test)]
+mod fixture_client;
+#[cfg(test)]
+mod fixture_send;
+#[cfg(test)]
+mod manifest;
+#[cfg(test)]
 mod serve;
 #[cfg(test)]
 mod tests;
