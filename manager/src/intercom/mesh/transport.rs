@@ -1105,7 +1105,21 @@ async fn admit(
         None
     };
     let own_first = rt.state.lock().unwrap().mesh.local_kind.as_deref() == Some("first");
+    let mut not_after = admitted.credential_not_after;
     if let Some(credential) = &first_member {
+        // Redemption retries may return the original credential, not a fresh
+        // seven-day lease. Use its signed bounds, never the invite or now().
+        let Ok(member) = identity::verify(
+            local.root_spki(), Some(credential.as_bytes()), &admitted.peer_spki, rt.clock.now_ms(),
+        ) else {
+            close_replaced(&mut stream).await;
+            return AdmitEnd::Lost;
+        };
+        if member.kind != CredentialKind::Member {
+            close_replaced(&mut stream).await;
+            return AdmitEnd::Lost;
+        }
+        not_after = member.not_after;
         // Send the upgrade on the exact socket that redeemed the invite,
         // before either side makes an arbitration winner routable.
         let frame = json!({
@@ -1141,7 +1155,6 @@ async fn admit(
     let name = sanitise_peer_name(&admitted.peer_name);
     let name = if name.is_empty() { fp[..8].to_string() } else { name };
     let direction = admitted.direction;
-    let not_after = admitted.credential_not_after;
     let pinned = configured_address
         .as_ref()
         .and_then(|address| {
@@ -1842,6 +1855,20 @@ async fn drive_session(
             }
         }
     });
+    // Receipts have no RPC id to reject when the remote-op pool is full.
+    // Keep them ordered and independent of slow requests from any peer.
+    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(64);
+    control_worker.spawn({
+        let rt = rt.clone();
+        async move {
+            while let Some(frame) = receipt_rx.recv().await {
+                if stale_generation(&rt, peer_id, generation) {
+                    break;
+                }
+                handle_mesh_receipt(&rt, id, &frame).await;
+            }
+        }
+    });
     let mut last_snapshot = String::new();
     let mut last_publish_ms = 0;
     let mut snapshot_oversize_logged = false;
@@ -2031,10 +2058,18 @@ async fn drive_session(
                             handle_rpc_reply(&rt, id, generation, v);
                             continue;
                         }
+                        if kind == "receipt" {
+                            if receipt_tx.try_send(v).is_err() {
+                                mesh_log("receipt queue full; closing peer link");
+                                let _ = out_tx.try_send(Message::Close(None));
+                                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                                return;
+                            }
+                            continue;
+                        }
                         let slow = matches!(
                             kind,
                             "send"
-                                | "receipt"
                                 | "status"
                                 | "workspace_list"
                                 | "workspace_create"
@@ -2263,13 +2298,8 @@ async fn dispatch_frame(
         }
         "send" => {
             let ack = handle_mesh_send(rt, id, generation, &v, deliveries).await;
-            enqueue_write(out, Message::Text(ack.to_string().into()))
-                .await
-                .is_ok()
-        }
-        "receipt" => {
-            handle_mesh_receipt(rt, id, &v).await;
-            true
+            let protocol_error = ack["code"] == "protocol";
+            enqueue_write(out, Message::Text(ack.to_string().into())).await.is_ok() && !protocol_error
         }
         "status"
         | "workspace_list"
@@ -2511,8 +2541,12 @@ async fn handle_mesh_send(
     if to.strip_prefix("webhook/").is_some_and(|name| rt.cfg.endpoints.iter().any(|ep| ep.name == name)) {
         let target = json!({"id":to,"harness":"webhook"});
         let frame = json!({"message_id":mid,"from":label,"body":v["body"]});
-        let status = rt.inject_from_link(id, &target, frame, "", false, None).await
-            .unwrap_or_else(|_| "dropped".into());
+        let status = match rt.inject_from_link(id, &target, frame, "", false, None).await {
+            Ok(status) => status,
+            Err(message) if message.contains("outcome unknown") => "unknown".into(),
+            Err(message) if message.contains("identity conflict") => return error("refused", &message),
+            Err(_) => "dropped".into(),
+        };
         return json!({
             "type": "send",
             "id": req_id,
@@ -2557,11 +2591,22 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     let mid = str_field(v, "message_id");
     let reporter = str_field(v, "from");
     let status = str_field(v, "status");
+    if super::super::deliveries::rank(status) == 0 {
+        return;
+    }
     let origin = {
-        let state = rt.state.lock().unwrap();
-        state.messages.get(mid).and_then(|delivery| {
-            (delivery.outbound_link == Some(id) && delivery.target == reporter)
-                .then(|| delivery.origin.clone())
+        let mut state = rt.state.lock().unwrap();
+        let now = rt.clock.now_ms();
+        state.prune_deliveries(now);
+        state.messages.get_mut(mid).and_then(|delivery| {
+            if delivery.outbound_link != Some(id) || delivery.target != reporter {
+                return None;
+            }
+            if delivery.origin.starts_with("claude/") || delivery.consider(status, true, now) {
+                Some(delivery.origin.clone())
+            } else {
+                None
+            }
         })
     };
     let Some(origin) = origin else {
@@ -2571,7 +2616,7 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         rt.receipt_with_reason(mid, reporter, status, str_field(v, "drop_reason"))
             .await;
     } else {
-        rt.record_status(mid, status, true);
+        rt.record("receipt", mid, reporter, status);
         let _ = rt
             .push(
                 &origin,
@@ -2743,7 +2788,9 @@ fn log_refusal(rt: &Shared, ip: &str, message: &str) {
             .mesh
             .last_refusal
             .retain(|_, at| now.saturating_sub(*at) < REFUSAL_LOG_MS * 2);
-        if now.saturating_sub(*state.mesh.last_refusal.get(ip).unwrap_or(&0)) < REFUSAL_LOG_MS {
+        if state.mesh.last_refusal.get(ip)
+            .is_some_and(|at| now.saturating_sub(*at) < REFUSAL_LOG_MS)
+        {
             return;
         }
         state.mesh.last_refusal.insert(ip.to_string(), now);
@@ -2865,6 +2912,238 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
         assert!(ended.is_ok(), "the failed slow ACK left the link up");
         assert!(!rt.state.lock().unwrap().mesh.peer_up(&peer_id));
+    }
+
+    fn add_session(rt: &Shared, sid: &str) -> tokio::sync::mpsc::Receiver<crate::intercom::Push> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().sessions.insert(sid.into(), crate::intercom::Session {
+            value: super::json!({"id":sid,"harness":"pi"}), owner: 1, epoch: 1, tx,
+            disconnect: None, caps: Default::default(), idle_since: None,
+        });
+        rx
+    }
+
+    const TEST_PEER: [u8; 32] = [7; 32];
+    const TEST_LINK: LinkId = LinkId::Mesh(TEST_PEER);
+
+    fn up(rt: &Shared) {
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.force_up(TEST_PEER, TEST_LINK);
+        let link = state.links.insert(TEST_LINK);
+        link.connection.generation = 1;
+        link.connection.peer_not_after = u64::MAX;
+        link.mesh_raw_name = "trusted".into();
+        link.mesh_label = "trusted".into();
+    }
+
+    fn new_work(rt: &Shared) -> Arc<super::MeshWork> {
+        Arc::new(super::MeshWork { deliveries: Arc::new(super::engine::delivery_lanes(rt)), ops: Mutex::default() })
+    }
+
+    fn drive_test_socket(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        let (out, outgoing) = tokio::sync::mpsc::channel(64);
+        let rt = rt.clone();
+        let task = tokio::spawn(async move {
+            let admitted = super::super::handshake::Admitted {
+                peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
+                credential_not_after: u64::MAX, direction: super::Direction::Inbound,
+                renewal_only: false, presented: vec![],
+            };
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false, &work, &out, incoming).await;
+        });
+        (task, outgoing)
+    }
+
+    fn text(value: super::Value) -> super::Message {
+        super::Message::Text(value.to_string().into())
+    }
+
+    async fn socket_text_until(
+        outgoing: &mut tokio::sync::mpsc::Receiver<super::Message>,
+        predicate: impl Fn(&super::Value) -> bool,
+    ) -> super::Value {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let frame = outgoing.recv().await.expect("socket closed before expected frame");
+                if let super::Message::Text(payload) = frame {
+                    let frame: super::Value = serde_json::from_str(&payload).unwrap();
+                    if predicate(&frame) {
+                        break frame;
+                    }
+                }
+            }
+        }).await.expect("socket never wrote expected frame")
+    }
+
+    fn fill_inbox_then_send(rt: Shared, frame: super::Value) -> impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin {
+        let mut frame = Some(frame);
+        futures_util::stream::poll_fn(move |_| {
+            let Some(frame) = frame.take() else { return std::task::Poll::Pending };
+            // Fill the link's real inbox from the first poll of the incoming
+            // stream: the driver cannot have drained any of these yet.
+            let writer = rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.clone().unwrap();
+            let capacity = writer.max_capacity();
+            assert_eq!(capacity, 128);
+            for n in 0..capacity {
+                assert!(writer.try_send(super::json!({"type":"error","test_sequence":n}).into()).is_ok());
+            }
+            assert_eq!(writer.capacity(), 0);
+            std::task::Poll::Ready(Some(Ok(text(frame))))
+        })
+    }
+
+    #[tokio::test]
+    async fn slow_send_protocol_failure_tears_down_its_link() {
+        use super::json;
+        use futures_util::StreamExt;
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let stream = futures_util::stream::iter([Ok(text(json!({"type":"send","id":"bad"})))])
+            .chain(futures_util::stream::pending());
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
+        let error = socket_text_until(&mut out, |v| v["id"] == "bad").await;
+        assert_eq!(error["code"], "protocol", "{error}");
+        let close = tokio::time::timeout(Duration::from_secs(1), out.recv()).await.expect("protocol error left link up");
+        assert!(matches!(close, Some(super::Message::Close(Some(frame))) if frame.code == super::CloseCode::Protocol));
+        task.await.unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
+        assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+    }
+
+    #[tokio::test]
+    async fn full_mesh_inbox_does_not_deadlock_idle_followup() {
+        use super::json;
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let sub = uuid::Uuid::new_v4().to_string();
+        let now = rt.clock.now_ms();
+        rt.state.lock().unwrap().subscriptions.insert(sub.clone(), crate::intercom::Idle {
+            watcher: "pi/watcher".into(), target: "pi/target".into(), mode: "relay".into(),
+            status: "subscribed".into(), updated_at: now, created: now, epoch: None,
+            backend: "remote".into(), remote_origin: "origin".into(), remote_machine: "trusted".into(),
+            remote_link: Some(TEST_LINK), native: false, source_identity: String::new(), admitting: false,
+            superseded: false,
+        });
+        // Completion of this chained watch emits a follow-up to the same
+        // link. The bounded inbox cannot accept it until the reader drains.
+        let stream = fill_inbox_then_send(rt.clone(), json!({"type":"idle_notice","subscription_id":sub,"watcher":"pi/watcher","from":"pi/target","status":"idle"}));
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
+        let followup = socket_text_until(&mut out, |v| v["type"] == "idle_notice").await;
+        assert_eq!(followup["subscription_id"], sub);
+        assert_eq!(followup["status"], "idle");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_mesh_inbox_and_busy_remote_ops_do_not_lose_receipts() {
+        use super::json;
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.admit("mid", "claude/watcher", "pi/target", true, rt.clock.now_ms()).unwrap();
+            let delivery = state.messages.get_mut("mid").unwrap();
+            delivery.outbound_link = Some(TEST_LINK);
+            delivery.reply_link = Some(TEST_LINK);
+        }
+        let work = new_work(&rt);
+        for _ in 0..super::engine::REMOTE_OP_TASKS {
+            assert!(super::engine::spawn_remote_op(&mut work.ops.lock().unwrap(), std::future::pending()));
+        }
+        let stream = fill_inbox_then_send(rt.clone(), json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"read"}));
+        let (task, mut out) = drive_test_socket(&rt, local, work, stream);
+        let receipt = socket_text_until(&mut out, |v| v["type"] == "receipt").await;
+        assert_eq!(receipt["message_id"], "mid");
+        assert_eq!(receipt["status"], "read");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_plugin_delivery_survives_socket_teardown() {
+        use super::{json, Message};
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let work = new_work(&rt);
+        let mut plugin = add_session(&rt, "pi/target");
+        // Backpressure the plugin before accepting the send. There cannot be
+        // an injected frame until we release this placeholder after teardown.
+        rt.state.lock().unwrap().sessions["pi/target"].tx.try_send(json!({"type":"blocked"}).into()).unwrap_or_else(|_| panic!("fill plugin inbox"));
+        let (inbound, rx) = tokio::sync::mpsc::channel(2);
+        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
+        let (task, mut out) = drive_test_socket(&rt, local, work.clone(), stream);
+        inbound.send(text(json!({"type":"send","id":"rpc","message_id":"mid","to":"pi/target","body":"accepted while blocked"}))).await.unwrap();
+        let ack = socket_text_until(&mut out, |v| v["id"] == "rpc").await;
+        assert_eq!(ack["status"], "accepted", "{ack}");
+        inbound.send(Message::Close(None)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        assert_eq!(plugin.recv().await.unwrap().value["type"], "blocked");
+        let delivery = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
+        assert_eq!(delivery.value["type"], "deliver");
+        assert_eq!(delivery.value["message_id"], "mid");
+        assert_eq!(delivery.value["body"], "accepted while blocked");
+        delivery.written.unwrap().send(Ok(())).unwrap();
+        drop(work);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mesh_receipt_pushes_only_valid_forward_transitions() {
+        let rt = runtime();
+        let id = LinkId::Mesh([1; 32]);
+        let mut plugin = add_session(&rt, "pi/watcher");
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.admit("mid", "pi/watcher", "pi/peer", true, rt.clock.now_ms()).unwrap();
+            state.messages.get_mut("mid").unwrap().outbound_link = Some(id);
+        }
+        let ((), observed) = tokio::join!(async {
+            for status in ["delivered", "read", "delivered", "read", "invented"] {
+                super::handle_mesh_receipt(&rt, id, &super::json!({"message_id":"mid","from":"pi/peer","status":status})).await;
+            }
+            // Close the test plugin only after the final receipt is processed.
+            rt.state.lock().unwrap().sessions.remove("pi/watcher");
+        }, async {
+            let mut observed = Vec::new();
+            while let Some(frame) = plugin.recv().await {
+                observed.push(frame.value["status"].as_str().unwrap().to_string());
+                frame.written.unwrap().send(Ok(())).unwrap();
+            }
+            observed
+        });
+        assert_eq!(observed, ["delivered", "read"]);
+        assert_eq!(rt.state.lock().unwrap().messages["mid"].status, "read");
+    }
+
+    #[tokio::test]
+    async fn mesh_webhook_retry_reports_a_carried_unknown_outcome() {
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+        });
+        let id = LinkId::Mesh([1; 32]);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let connection = &mut state.links.insert(id).connection;
+            connection.generation = 1;
+            connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            state.remember_injection("mid", "webhook/hook", Some("injection outcome unknown: cancelled".into()));
+        }
+        let response = super::handle_mesh_send(&rt, id, 1,
+            &super::json!({"type":"send","id":"retry","to":"webhook/hook","message_id":"mid","body":"body"}),
+            &super::engine::delivery_lanes(&rt),
+        ).await;
+        assert_eq!(response["status"], "unknown", "{response}");
+        assert_eq!(response["last_hop"], "unencrypted", "{response}");
     }
 
     #[tokio::test]
