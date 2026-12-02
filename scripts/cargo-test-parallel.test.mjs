@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { SOLO, defaultJobs, run, schedule, testBinaries } from './cargo-test-parallel.mjs';
+import { EventEmitter } from 'node:events';
+import { SOLO, defaultJobs, run, runDoctests, schedule, testBinaries } from './cargo-test-parallel.mjs';
 
 const artifact = (name, kind, test, executable) => JSON.stringify({
   reason: 'compiler-artifact', target: { name, kind: [kind], src_path: `/m/${name}.rs` }, profile: { test }, executable,
@@ -26,6 +27,31 @@ test('collects exactly the test executables cargo built, including custom harnes
     ['intercom', 'test', '/t/debug/deps/intercom-2'],
     ['platform', 'test', '/t/debug/deps/platform-3'],
   ]);
+});
+
+test('runs doctests with the same Cargo arguments after --no-run omitted them', async () => {
+  const calls = [];
+  const spawnCargo = (command, args, options) => {
+    calls.push({ command, args, options });
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit('close', 0));
+    return child;
+  };
+  await runDoctests(['--locked', '--features', 'test-clock'], spawnCargo);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'cargo');
+  assert.deepEqual(calls[0].args, ['test', '--locked', '--features', 'test-clock', '--doc']);
+  assert.equal(calls[0].options.stdio, 'inherit');
+  assert.match(calls[0].options.cwd.replaceAll('\\', '/'), /\/manager$/);
+});
+
+test('a doctest failure fails the parallel suite', async () => {
+  const spawnCargo = () => {
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit('close', 101));
+    return child;
+  };
+  await assert.rejects(runDoctests(['--locked'], spawnCargo), /cargo test --doc exited 101/);
 });
 
 test('schedules every binary once: longest first, load-sensitive suites alone at the end', () => {
