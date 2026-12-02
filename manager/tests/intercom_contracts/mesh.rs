@@ -426,8 +426,7 @@ fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
     root.start();
     assert_eq!(wait_listening(&root), addr);
     assert!(dial_on(&rt, local, &addr, 0).is_err(), "revoked original device retried its invite");
-    let logs = root_handshake_logs(&root);
-    assert!(logs.contains("inbound handshake: Revoked"), "{logs}");
+    wait_root_handshake_log(&root, "inbound handshake: Revoked");
     assert!(no_connected_link(&root));
 }
 
@@ -922,8 +921,7 @@ fn redeemed_invite_does_not_open_live_access_for_another_device() {
     let addr = wait_listening(&root);
     let rt = mesh_rt();
     assert!(dial_on(&rt, local_identity(&other), &addr, 0).is_err());
-    let logs = root_handshake_logs(&root);
-    assert!(logs.contains("inbound handshake: InviteReused"), "{logs}");
+    wait_root_handshake_log(&root, "inbound handshake: InviteReused");
     assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 0);
     let _member = dial_on(&rt, local_identity(&peer), &addr, 0).unwrap();
     wait_peer_state(&root, "connected");
@@ -952,15 +950,27 @@ fn mesh_revoked_device_is_refused_at_the_root() {
     // A TCP connection is necessary but not sufficient: prove the restarted
     // root saw this credential and refused it, rather than hitting ECONNREFUSED.
     assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
-    let logs = root_handshake_logs(&root);
-    assert!(logs.contains("inbound handshake: Revoked"), "{logs}");
+    wait_root_handshake_log(&root, "inbound handshake: Revoked");
     assert!(no_connected_link(&root));
 }
 
-fn root_handshake_logs(root: &Fixture) -> String {
-    ["manager/manager.log", "manager/daemon.stderr"].map(|path| {
-        fs::read_to_string(root.root.join(path)).unwrap_or_default()
-    }).join("\n")
+fn wait_root_handshake_log(root: &Fixture, expected: &str) {
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        let logs = ["serve.log", "manager/manager.log", "manager/daemon.stderr"]
+            .map(|path| {
+                let contents = fs::read_to_string(root.root.join(path)).unwrap_or_default();
+                format!("{path}:\n{contents}")
+            })
+            .join("\n");
+        // The remote TCP failure can be visible before the listener task has
+        // written its diagnostic. A missing diagnostic still fails on timeout.
+        if logs.contains(expected) {
+            return;
+        }
+        assert!(deadline.alive(), "missing {expected:?} in root handshake logs:\n{logs}");
+        root.tick_within(&deadline);
+    }
 }
 
 /// Regression: an identity-stamp restart must tear down active link state, not only its TCP task.
