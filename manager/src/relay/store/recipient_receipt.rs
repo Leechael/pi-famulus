@@ -1,10 +1,11 @@
 //! Canonical recipient receipt v1. The only path that can mint a Store receipt.
-use super::{ConnectionLease, DeliveryReceipt, MessageStatus, StoreError, VerifiedRecipientProof};
+use super::MessageStatus;
+#[cfg(test)]
+use super::{ConnectionLease, DeliveryReceipt, StoreError, VerifiedRecipientProof};
 use crate::intercom::mesh::identity::{self, DeviceIdentity};
-use crate::relay::{
-    fixture_send::message_id,
-    manifest::{self, Invalid},
-};
+use crate::relay::manifest::{self, Invalid};
+#[cfg(test)]
+use crate::relay::submission::message_id;
 use serde::{Deserialize, Serialize};
 
 const DOMAIN: &[u8] = b"pi-famulus/relay/recipient-receipt/v1\0";
@@ -36,11 +37,13 @@ impl From<Status> for MessageStatus {
 /// Neither field supplies authority. Store scopes the lookup to the target lease.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(test)]
 pub(crate) struct Route {
     pub origin_device_id: String,
     pub message_id: String,
 }
 
+#[cfg(test)]
 impl Route {
     pub(crate) fn valid(&self) -> bool {
         manifest::fingerprint(&self.origin_device_id) && message_id(&self.message_id)
@@ -105,11 +108,13 @@ struct Document {
 
 /// A role-scoped lookup, returned only by Store. Its fields don't confer any
 /// authority until crypto succeeds and acknowledge rechecks the exact bindings.
+#[cfg(test)]
 pub(crate) struct Candidate {
     pub(crate) lease: ConnectionLease,
     pub(crate) binding: Binding,
 }
 
+#[cfg(test)]
 impl Candidate {
     pub(crate) fn verify(
         self,

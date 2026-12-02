@@ -2,7 +2,7 @@ use super::{
     manifest::{self, Invalid, Verified},
     wire::Listed,
 };
-use crate::intercom::mesh::identity;
+use crate::intercom::{mesh::identity, prekey::VerifiedPrekey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -44,6 +44,7 @@ struct Entry {
     online: HashSet<String>,
     rows: Vec<manifest::Row>,
     spki: Vec<u8>,
+    prekey: Option<VerifiedPrekey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub(crate) struct Target {
     credential: [u8; 32],
     expires: u64,
     spki: Vec<u8>,
+    prekey: Option<VerifiedPrekey>,
 }
 
 impl Target {
@@ -63,7 +65,12 @@ impl Target {
     pub(crate) fn session(&self) -> &str {
         &self.session
     }
-    pub(crate) fn spki(&self) -> &[u8] { &self.spki }
+    pub(crate) fn spki(&self) -> &[u8] {
+        &self.spki
+    }
+    pub(crate) fn prekey(&self) -> Option<&VerifiedPrekey> {
+        self.prekey.as_ref()
+    }
 
     pub(crate) fn belongs_to(&self, root: &[u8]) -> bool {
         self.root == identity::fingerprint(root)
@@ -75,6 +82,7 @@ pub(crate) struct Directory {
     pin_path: PathBuf,
     sequences: BTreeMap<String, SequencePin>,
     visible: HashMap<String, Entry>,
+    cached: HashMap<String, Entry>,
     bare: HashMap<String, Target>,
     seen_time: u64,
     // Independently pinned local Member evidence, not a list supplied by the
@@ -107,6 +115,7 @@ impl Directory {
             pin_path,
             sequences,
             visible: HashMap::new(),
+            cached: HashMap::new(),
             bare: HashMap::new(),
             seen_time: 0,
             trusted_labels,
@@ -123,7 +132,7 @@ impl Directory {
         let mut dependencies_changed = HashSet::new();
         // Expired sequence/route pins are retired using only trusted local time.
         sequences.retain(|device, pin| {
-            if now < pin.expires {
+            if now < pin.not_after {
                 return true;
             }
             dependencies_changed.insert(device.clone());
@@ -144,8 +153,9 @@ impl Directory {
                         return Err(Invalid);
                     }
                     dependencies_changed.insert(device.clone());
-                } else if next.sequence < prior.sequence
-                    || (next.sequence == prior.sequence && next.document != prior.document)
+                } else if now < prior.expires
+                    && (next.sequence < prior.sequence
+                        || (next.sequence == prior.sequence && next.document != prior.document))
                 {
                     return Err(Invalid);
                 }
@@ -163,6 +173,7 @@ impl Directory {
                     Entry {
                         rows: doc.rows().to_vec(),
                         spki: doc.spki,
+                        prekey: doc.prekey,
                         name: doc.machine,
                         signed,
                         online,
@@ -180,6 +191,15 @@ impl Directory {
         if sequences != self.sequences {
             let bytes = serde_json::to_vec(&sequences).map_err(|_| Invalid)?;
             identity::private_write(&self.pin_path, &bytes).map_err(|_| Invalid)?;
+        }
+        self.cached
+            .retain(|device, _| sequences.get(device).is_some_and(|pin| now < pin.expires));
+        for (device, entry) in &visible {
+            if entry.prekey.is_some() {
+                self.cached.insert(device.clone(), entry.clone());
+            } else {
+                self.cached.remove(device);
+            }
         }
         self.sequences = sequences;
         self.visible = visible;
@@ -242,20 +262,33 @@ impl Directory {
                 }
                 expected
             };
-        if !live(&device, session) {
+        let entry = self
+            .visible
+            .get(&device)
+            .or_else(|| self.cached.get(&device))
+            .ok_or(Invalid)?;
+        let pin = self.sequences.get(&device).ok_or(Invalid)?;
+        let offline_pin = manifest::fingerprint(selector)
+            && entry.signed.contains(session)
+            && entry
+                .prekey
+                .as_ref()
+                .is_some_and(|key| now < key.not_after_ms());
+        if now >= pin.expires || !(live(&device, session) || offline_pin) {
             return Err(Invalid);
         }
-        let pin = self.sequences.get(&device).ok_or(Invalid)?;
         Ok(Target {
             root: identity::fingerprint(&self.root),
             device: device.clone(),
             session: session.into(),
             credential: pin.credential,
             expires: pin.expires,
-            spki: self.visible.get(&device).ok_or(Invalid)?.spki.clone(),
+            spki: entry.spki.clone(),
+            prekey: entry.prekey.clone(),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn pin_bare(&mut self, verified_handle: Target, now: u64) -> Result<(), Invalid> {
         let now = self.observe(now);
         if !verified_handle.belongs_to(&self.root)
@@ -282,17 +315,56 @@ impl Directory {
 
     pub(crate) fn rows(&mut self, now: u64) -> Vec<(String, String, manifest::Row)> {
         let now = self.observe(now);
-        self.visible.iter().filter(|(device, _)| self.sequences.get(*device).is_some_and(|pin| now < pin.expires))
-            .flat_map(|(device, e)| e.rows.iter().filter(|row| e.online.contains(&row.id))
-                .map(|row| (device.clone(), e.name.clone(), row.clone())))
+        self.visible
+            .iter()
+            .filter(|(device, _)| {
+                self.sequences
+                    .get(*device)
+                    .is_some_and(|pin| now < pin.expires)
+            })
+            .flat_map(|(device, e)| {
+                e.rows
+                    .iter()
+                    .filter(|row| e.online.contains(&row.id))
+                    .map(|row| (device.clone(), e.name.clone(), row.clone()))
+            })
             .collect()
     }
 
     pub(crate) fn still_pinned(&mut self, target: &Target, now: u64) -> bool {
         let now = self.observe(now);
-        target.belongs_to(&self.root) && now < target.expires && self.sequences.get(&target.device)
-            .is_some_and(|pin| now < pin.expires && pin.credential == target.credential)
-            && self.visible.get(&target.device).is_some_and(|entry| entry.signed.contains(&target.session))
+        target.belongs_to(&self.root)
+            && now < target.expires
+            && self
+                .sequences
+                .get(&target.device)
+                .is_some_and(|pin| now < pin.expires && pin.credential == target.credential)
+            && self
+                .visible
+                .get(&target.device)
+                .or_else(|| self.cached.get(&target.device))
+                .is_some_and(|entry| {
+                    entry.signed.contains(&target.session) && entry.prekey == target.prekey
+                })
+    }
+
+    // A queued sender need not still be listed. Once we have verified newer
+    // membership for this fingerprint, however, the old presentation cannot
+    // authenticate new deliveries (even when the newer manifest has expired).
+    pub(crate) fn accepts_sender(&self, device: &str, credential: &[u8], now: u64) -> bool {
+        let hash = manifest::digest(credential);
+        self.sequences
+            .get(device)
+            .is_none_or(|pin| now >= pin.not_after || pin.credential == hash)
+            && !self.trusted_labels.iter().any(|known| {
+                manifest::member(&self.root, known.clone(), now).is_ok_and(|m| {
+                    identity::fingerprint(&m.spki) == device
+                        && manifest::digest(known) != hash
+                        && manifest::member(&self.root, credential.to_vec(), now).is_ok_and(
+                            |sender| m.evidence.not_after_ms >= sender.evidence.not_after_ms,
+                        )
+                })
+            })
     }
 
     fn observe(&mut self, now: u64) -> u64 {

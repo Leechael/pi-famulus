@@ -12,7 +12,6 @@
 use std::fmt;
 use std::time::Duration;
 
-#[cfg(test)]
 pub(crate) mod recipient_receipt;
 pub mod sqlite;
 
@@ -184,8 +183,8 @@ pub struct VerifiedEnvelopeSender {
 }
 
 #[cfg(test)]
-impl From<super::fixture_send::VerifiedSender> for VerifiedEnvelopeSender {
-    fn from(verified: super::fixture_send::VerifiedSender) -> Self {
+impl From<super::submission::VerifiedSender> for VerifiedEnvelopeSender {
+    fn from(verified: super::submission::VerifiedSender) -> Self {
         let (tenant_id, device_id, credential) = verified.into_store_parts();
         Self {
             tenant_id,

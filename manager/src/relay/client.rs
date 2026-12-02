@@ -1,18 +1,25 @@
-//! Sequential pinned client for real-wire fixtures only. No manager ingress.
+//! Sequential, generation-owned pinned relay transport.
+#[cfg(test)]
 use super::{
     directory::Target,
-    fixture_send::{self, Routing, Submission},
-    manifest::{self, Invalid},
+    manifest,
     store::recipient_receipt::Binding,
-    wire::{self, Deliver, Outcome, Push, Request, VERSION},
+    submission::{self, Routing, Submission},
+    wire::Deliver,
+};
+use super::{
+    manifest::Invalid,
+    wire::{self, Outcome, Push, Request, VERSION},
 };
 use crate::intercom::mesh::{
-    handshake::{base64_encode, dial_relay_socket, MeshStream},
+    handshake::{base64_encode, dial_pinned_relay, HandshakeError, MeshStream},
     identity::{self, DeviceIdentity},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::{collections::VecDeque, time::Duration};
 use tokio::{
     net::TcpStream,
     time::{timeout_at, Instant},
@@ -24,6 +31,7 @@ pub(crate) struct Client {
     pushes: VecDeque<Push>,
 }
 
+#[cfg(test)]
 pub(crate) struct ValidatedDelivery {
     pub routing: Routing,
     pub origin: String,
@@ -33,6 +41,7 @@ pub(crate) struct ValidatedDelivery {
     pub fixture_bytes: Vec<u8>,
 }
 
+#[cfg(test)]
 impl ValidatedDelivery {
     pub(crate) fn binding(&self, root: &[u8]) -> Binding {
         Binding {
@@ -54,7 +63,7 @@ impl ValidatedDelivery {
     ) -> Result<Self, Invalid> {
         let member = manifest::member(root, manifest::strict_base64(&delivery.member)?, now)?;
         let opaque = manifest::strict_base64(&delivery.opaque)?;
-        let (signed, fixture_bytes) = fixture_send::open(root, &member, &opaque, now)?;
+        let (signed, fixture_bytes) = submission::open(root, &member, &opaque, now)?;
         if delivery.origin_device_id != identity::fingerprint(&member.spki)
             || signed != delivery.routing
             || signed.expected_recipient_device_id != identity::fingerprint(recipient.spki())
@@ -74,7 +83,15 @@ impl ValidatedDelivery {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DialError {
+    Transport,
+    Pin,
+    Admission,
+}
+
 impl Client {
+    #[cfg(test)]
     pub(crate) async fn connect(
         addr: SocketAddr,
         pin: [u8; 32],
@@ -82,19 +99,41 @@ impl Client {
         device: &DeviceIdentity,
         credential: &[u8],
     ) -> Result<Self, Invalid> {
+        let url = reqwest::Url::parse(&format!("wss://{addr}/relay/v1")).map_err(|_| Invalid)?;
+        Self::dial(&url, pin, root, device, credential)
+            .await
+            .map_err(|_| Invalid)
+    }
+
+    pub(crate) async fn dial(
+        url: &reqwest::Url,
+        pin: [u8; 32],
+        root: &[u8],
+        device: &DeviceIdentity,
+        credential: &[u8],
+    ) -> Result<Self, DialError> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let authority = url
+            .as_str()
+            .strip_prefix("wss://")
+            .and_then(|s| s.strip_suffix(url.path()))
+            .ok_or(DialError::Transport)?;
         timeout_at(deadline, async {
-            let tcp = TcpStream::connect(addr).await.map_err(|_| Invalid)?;
-            let mut ws = dial_relay_socket(tcp, device, pin, deadline).await.map_err(|_| Invalid)?;
+            let host = url.host_str().ok_or(DialError::Transport)?.trim_matches(['[', ']']);
+            let port = url.port_or_known_default().ok_or(DialError::Transport)?;
+            let tcp = TcpStream::connect((host, port)).await.map_err(|_| DialError::Transport)?;
+            let mut ws = dial_pinned_relay(tcp, device, pin, authority, deadline).await.map_err(|err| {
+                if matches!(err, HandshakeError::UnexpectedPeer) { DialError::Pin } else { DialError::Transport }
+            })?;
             let root = identity::fingerprint(root);
-            ws.send(wire::frame(&serde_json::json!({"type":"relay_hello", "v": VERSION, "root":root, "member":base64_encode(credential)})).ok_or(Invalid)?).await.map_err(|_| Invalid)?;
+            ws.send(wire::frame(&serde_json::json!({"type":"relay_hello", "v": VERSION, "root":root, "member":base64_encode(credential)})).ok_or(DialError::Admission)?).await.map_err(|_| DialError::Transport)?;
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Ready { #[serde(rename = "type")] kind: String, v: u8, root: String, device: String }
-            let Ready { kind, v, root: admitted_root, device: admitted_device } = read(&mut ws).await?;
-            if kind != "relay_ready" || v != VERSION || admitted_root != root || admitted_device != identity::fingerprint(device.spki()) { return Err(Invalid); }
+            let Ready { kind, v, root: admitted_root, device: admitted_device } = read(&mut ws).await.map_err(|_| DialError::Admission)?;
+            if kind != "relay_ready" || v != VERSION || admitted_root != root || admitted_device != identity::fingerprint(device.spki()) { return Err(DialError::Admission); }
             Ok(Self { socket: ws, pushes: VecDeque::new() })
-        }).await.map_err(|_| Invalid)?
+        }).await.map_err(|_| DialError::Transport)?
     }
 
     pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
@@ -151,6 +190,7 @@ impl Client {
         Ok(reply.outcome)
     }
 
+    #[cfg(test)]
     pub(crate) async fn send(
         &mut self,
         root: &[u8],

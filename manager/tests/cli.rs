@@ -40,10 +40,10 @@ fn section_has_command(section: &str, name: &str) -> bool {
 }
 
 #[test]
-fn relay_serve_refuses_until_envelope_wiring_is_available() {
+fn relay_serve_does_not_embed_a_server() {
     let output = run(&["relay", "serve"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("EncryptionRequired"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not embed a relay server"));
 }
 
 #[test]

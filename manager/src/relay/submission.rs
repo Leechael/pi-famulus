@@ -1,7 +1,9 @@
-//! Test-build-only signed public routing + opaque fixture bytes. This is not
-//! an encryption codec and cannot be negotiated or used by a shipped binary.
+//! Relay admission metadata and commitment to the exact opaque device envelope.
+
 use super::manifest::{self, Invalid};
-use super::store::{ConnectionLease, MemberCredentialEvidence, NewMessage};
+use super::store::MemberCredentialEvidence;
+#[cfg(test)]
+use super::store::{ConnectionLease, NewMessage};
 use crate::intercom::{
     mesh::{
         handshake::base64_encode,
@@ -11,7 +13,7 @@ use crate::intercom::{
 };
 use serde::{Deserialize, Serialize};
 
-const DOMAIN: &[u8] = b"pi-famulus/relay/test-only-send/v1\0";
+const DOMAIN: &[u8] = b"pi-famulus/relay/device-send/v1\0";
 // Leave headroom under the 1 MiB framed message cap for the delivery projection
 // (including base64 Member evidence, duplicated routing, and both deadlines).
 const MAX_OPAQUE: usize = 640 * 1024;
@@ -39,12 +41,14 @@ struct Document {
     payload_hash: [u8; 32],
 }
 
+#[cfg(test)]
 pub(crate) struct VerifiedSender {
     root: String,
     device: String,
     member: MemberCredentialEvidence,
 }
 
+#[cfg(test)]
 impl VerifiedSender {
     pub(crate) fn into_store_parts(self) -> (String, String, MemberCredentialEvidence) {
         (self.root, self.device, self.member)
@@ -58,7 +62,7 @@ pub(crate) struct Submission {
     pub opaque: String,
 }
 
-// Preserve the original signed fixture envelope byte-for-byte in Store.
+// Preserve the original signed relay submission byte-for-byte in Store.
 fn unpack(opaque: &[u8]) -> Result<(&[u8], &[u8]), Invalid> {
     let (size, rest) = opaque.split_first_chunk::<4>().ok_or(Invalid)?;
     let (proof, body) = rest
@@ -97,6 +101,7 @@ impl Submission {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn verify(
         self,
         root: &[u8],

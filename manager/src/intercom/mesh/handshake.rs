@@ -1016,7 +1016,7 @@ async fn client_websocket_upgrade_on(
     tls: TlsStream<TcpStream>,
     tickets_received: Arc<AtomicU32>,
     path: &'static str,
-    host: &'static str,
+    host: &str,
 ) -> Result<PreWebSocket, HandshakeError> {
     let tls_failed = Arc::new(AtomicBool::new(false));
     let io = TokioIo::new(TrackedTls::new(tls, tickets_received, tls_failed.clone()));
@@ -1136,7 +1136,6 @@ async fn server_websocket_upgrade_on(
     })
 }
 
-#[cfg(test)]
 const RELAY_PATH: &str = "/relay/v1";
 
 #[cfg(test)] // The listener has no production activation until 4b.
@@ -1170,11 +1169,21 @@ impl RelayTls {
     }
 }
 
-#[cfg(test)] // In-process fixture dial; the production manager is still gated.
+#[cfg(test)]
 pub(crate) async fn dial_relay_socket(
     tcp: TcpStream,
     device: &DeviceIdentity,
     pin: [u8; 32],
+    deadline: Instant,
+) -> Result<MeshStream, HandshakeError> {
+    dial_pinned_relay(tcp, device, pin, "relay.invalid", deadline).await
+}
+
+pub(crate) async fn dial_pinned_relay(
+    tcp: TcpStream,
+    device: &DeviceIdentity,
+    pin: [u8; 32],
+    authority: &str,
     deadline: Instant,
 ) -> Result<MeshStream, HandshakeError> {
     let config = rpk_client_config(device_key(device)?, Some(pin))?;
@@ -1185,7 +1194,7 @@ pub(crate) async fn dial_relay_socket(
     let tickets = Arc::new(AtomicU32::new(0));
     let socket = timeout_at(
         deadline,
-        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, "relay.invalid"),
+        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority),
     )
     .await
     .map_err(|_| HandshakeError::Timeout)??;

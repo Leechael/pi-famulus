@@ -1633,7 +1633,6 @@ impl VerifiedCredentialValidity {
         &self.member.spki
     }
 
-    #[cfg(test)]
     pub(crate) fn member(&self) -> &VerifiedMember {
         &self.member
     }
