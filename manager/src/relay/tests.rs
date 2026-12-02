@@ -1,5 +1,8 @@
 use super::serve::{self, Observer, Phase};
-use super::store::{sqlite::SqliteStore, Policy};
+use super::store::{
+    sqlite::{relay_connect::Faults, SqliteStore},
+    Policy,
+};
 use crate::clock::Clock;
 use crate::intercom::mesh::{
     handshake::{base64_encode, dial_relay_socket, HandshakeError, MeshStream},
@@ -56,6 +59,7 @@ struct Fixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
     events: mpsc::Receiver<Phase>,
+    faults: Arc<Faults>,
     db: PathBuf,
     clock: Clock,
     addr: SocketAddr,
@@ -82,19 +86,24 @@ impl Fixture {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let (obs, events) = mpsc::channel(64);
+        let faults = Arc::new(Faults::default());
         let task = tokio::spawn(serve::run(
             listener,
             relay,
             vec![mesh.authority.root_spki().to_vec()],
             store,
             clock.clone(),
-            Observer(obs),
+            Observer {
+                events: obs,
+                faults: faults.clone(),
+            },
             stopped,
         ));
         Self {
             stop,
             task,
             events,
+            faults,
             db,
             clock,
             addr,
@@ -353,6 +362,94 @@ async fn relay_rejects_operations_before_ready_including_pipelined_frames() {
             fixture.stop().await,
             [Phase::TlsProof, Phase::ConnectionEnded].repeat(6)
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_slow_store_blocks_only_that_principal_and_shutdown_is_bounded() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let invite = fixture
+            .mesh
+            .authority
+            .create_invite(NOW, VALIDITY, vec![])
+            .unwrap();
+        let joined = join_local(
+            &fixture.temp.0.join("other"),
+            invite.expose_secret(),
+            "other",
+            NOW,
+        )
+        .unwrap();
+        let member = fixture
+            .mesh
+            .authority
+            .admit_first(
+                joined.credential.as_bytes(),
+                joined.device.spki(),
+                NOW,
+                VALIDITY,
+            )
+            .unwrap();
+        let (waiting, release) = fixture.faults.connect.arm();
+        let mut delayed = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        delayed
+            .send(text(hello(
+                &fixture.root(),
+                fixture.mesh.credential.as_bytes(),
+            )))
+            .await
+            .unwrap();
+        waiting.await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(30), delayed.next())
+                .await
+                .is_err(),
+            "relay_ready must not be sent while Store connect is held"
+        );
+        assert_eq!(fixture.lease_rows(), 0);
+        while let Ok(event) = fixture.events.try_recv() {
+            assert!(!matches!(
+                event,
+                Phase::ConnectCommitted | Phase::ReadyQueued | Phase::ReadyWritten
+            ));
+        }
+        let mut unrelated = fixture.dial(&joined.device, fixture.pin).await.unwrap();
+        unrelated
+            .send(text(hello(&fixture.root(), member.as_bytes())))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), reply(&mut unrelated))
+                .await
+                .expect("slow principal blocked unrelated Store admission")["type"],
+            "relay_ready"
+        );
+        release.send(true).unwrap();
+        assert_eq!(reply(&mut delayed).await["type"], "relay_ready");
+        assert_eq!(fixture.generation_and_online(), (1, 1));
+
+        let (waiting, _never_release) = fixture.faults.connect.arm();
+        let mut wedged = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        wedged
+            .send(text(hello(
+                &fixture.root(),
+                fixture.mesh.credential.as_bytes(),
+            )))
+            .await
+            .unwrap();
+        waiting.await.unwrap();
+        timeout(Duration::from_secs(3), fixture.stop())
+            .await
+            .expect("shutdown waited indefinitely on Store");
     })
     .await
     .unwrap();

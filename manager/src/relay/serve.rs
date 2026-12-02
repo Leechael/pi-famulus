@@ -1,6 +1,9 @@
 use super::admission::{Principal, Roots};
 use super::store::{
-    sqlite::{relay_connect::RelayStore, SqliteStore},
+    sqlite::{
+        relay_connect::{Faults, RelayStore},
+        SqliteStore,
+    },
     ConnectionId, ConnectionLease,
 };
 use super::wire::{self, Hello, Ready, Request};
@@ -10,7 +13,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use rustls::{sign::CertifiedKey, ServerConfig};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(test)]
@@ -40,14 +43,14 @@ pub(super) enum Phase {
     ConnectionEnded,
 }
 
-pub(super) struct Observer(#[cfg(test)] pub(super) mpsc::Sender<Phase>);
+pub(super) struct Observer {
+    pub(super) events: mpsc::Sender<Phase>,
+    pub(super) faults: Arc<Faults>,
+}
 
 impl Observer {
     fn emit(&self, phase: Phase) {
-        #[cfg(test)]
-        let _ = self.0.try_send(phase);
-        #[cfg(not(test))]
-        let _ = phase;
+        let _ = self.events.try_send(phase);
     }
 }
 
@@ -56,7 +59,10 @@ type PrincipalKey = (String, String);
 struct ActorSlot {
     id: ConnectionId,
     retire: oneshot::Sender<()>,
+    capacity: OwnedSemaphorePermit,
 }
+
+type PrincipalSlot = Mutex<Option<ActorSlot>>;
 
 struct Relay {
     roots: Roots,
@@ -66,9 +72,8 @@ struct Relay {
     seen_time: AtomicU64,
     observer: Observer,
     admitted: Arc<Semaphore>,
-    // Serializes connect, publication of the winning actor, and disconnect.
-    // No socket awaits under this lock and at most one initiated SQLite job.
-    actors: Mutex<HashMap<PrincipalKey, ActorSlot>>,
+    // The registry lock only finds/inserts per-principal slots.
+    actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
 }
 
 pub(super) async fn run(
@@ -84,12 +89,12 @@ pub(super) async fn run(
         roots: Roots::new(roots).map_err(|_| std::io::Error::other("invalid relay trust roots"))?,
         tls: rpk_server_config(identity)
             .map_err(|_| std::io::Error::other("invalid relay identity"))?,
-        store: RelayStore::new(store),
+        store: RelayStore::new(store, observer.faults.clone()),
         clock,
         seen_time: AtomicU64::new(0),
         observer,
         admitted: Arc::new(Semaphore::new(ADMITTED_LIMIT)),
-        actors: Mutex::new(HashMap::new()),
+        actors: SyncMutex::new(HashMap::new()),
     });
     let handshakes = Arc::new(Semaphore::new(HANDSHAKE_LIMIT));
     let (shutdown, _) = watch::channel(None);
@@ -119,10 +124,16 @@ pub(super) async fn run(
         }
     };
     drop(listener);
-    shutdown.send_replace(Some(Instant::now() + CLEANUP_TIME));
-    // Cancellation immediately drops network futures. Actors with initiated
-    // SQLite work drain it before exiting (aborting its waiter is not rollback).
-    while tasks.join_next().await.is_some() {}
+    let deadline = Instant::now() + CLEANUP_TIME;
+    shutdown.send_replace(Some(deadline));
+    if timeout_at(deadline, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.shutdown().await;
+    }
     result
 }
 
@@ -130,6 +141,17 @@ impl Relay {
     fn now(&self) -> u64 {
         let now = self.clock.now_ms();
         now.max(self.seen_time.fetch_max(now, Ordering::Relaxed))
+    }
+
+    fn principal_slot(&self, key: PrincipalKey) -> Arc<PrincipalSlot> {
+        let mut slots = self.actors.lock().expect("relay registry poisoned");
+        slots.retain(|_, slot| slot.strong_count() != 0);
+        if let Some(existing) = slots.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let slot = Arc::new(Mutex::new(None));
+        slots.insert(key, Arc::downgrade(&slot));
+        slot
     }
 
     async fn connection(
@@ -147,22 +169,27 @@ impl Relay {
                 _ => return,
             },
         };
-        let Ok(admitted) = self.admitted.clone().try_acquire_owned() else {
-            return;
-        };
-        let mut actors = tokio::select! {
+        let slot = self.principal_slot(principal.key());
+        let mut actor = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
-            result = timeout_at(deadline, self.actors.lock()) => match result {
-                Ok(registry) => registry,
+            _ = socket.early_input() => {
+                let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+                return;
+            }
+            result = timeout_at(deadline, slot.lock()) => match result {
+                Ok(actor) => actor,
                 Err(_) => return,
             },
         };
-        if socket.early_input().now_or_never().is_some() || Instant::now() >= deadline {
-            drop(actors);
-            let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
-            return;
-        }
+        let new_capacity = if actor.is_some() {
+            None // Replacements reuse the incumbent's slot even at capacity.
+        } else {
+            let Ok(capacity) = self.admitted.clone().try_acquire_owned() else {
+                return;
+            };
+            Some(capacity)
+        };
         let id = ConnectionId(uuid::Uuid::new_v4().to_string());
         let (prepared, mut grant) = oneshot::channel();
         let connect = self
@@ -191,18 +218,19 @@ impl Relay {
         let Ok(Ok(lease)) = timeout_at(deadline, &mut connect).await else {
             return;
         };
-        let key = (lease.tenant_id().to_owned(), lease.device_id().to_owned());
         let (retire, mut retired) = oneshot::channel();
-        if let Some(old) = actors.insert(
-            key.clone(),
-            ActorSlot {
-                id: id.clone(),
-                retire,
-            },
-        ) {
+        let capacity = if let Some(old) = actor.take() {
             let _ = old.retire.send(());
-        }
-        drop(actors);
+            old.capacity
+        } else {
+            new_capacity.expect("new principal owns capacity")
+        };
+        *actor = Some(ActorSlot {
+            id: id.clone(),
+            retire,
+            capacity,
+        });
+        drop(actor);
         self.observer.emit(Phase::ConnectCommitted);
         let expires = lease.credential().not_after_ms;
         tokio::select! {
@@ -212,8 +240,7 @@ impl Relay {
             _ = self.expire_at(expires) => {},
             _ = self.session(socket, &lease, deadline, handshake) => {},
         }
-        self.disconnect(key, id, lease, shutdown).await;
-        drop(admitted);
+        self.disconnect(&slot, id, lease, shutdown).await;
     }
 
     async fn admission(
@@ -244,38 +271,20 @@ impl Relay {
 
     async fn disconnect(
         &self,
-        key: PrincipalKey,
+        slot: &PrincipalSlot,
         id: ConnectionId,
         lease: ConnectionLease,
-        mut shutdown: watch::Receiver<Option<Instant>>,
+        shutdown: watch::Receiver<Option<Instant>>,
     ) {
-        let stop_by = *shutdown.borrow_and_update();
-        let mut actors = if let Some(by) = stop_by {
-            let Ok(actors) = timeout_at(by, self.actors.lock()).await else {
-                return;
-            };
-            actors
-        } else {
-            tokio::select! {
-                actors = self.actors.lock() => actors,
-                _ = shutdown.changed() => {
-                    let by = shutdown.borrow().unwrap_or_else(Instant::now);
-                    let Ok(actors) = timeout_at(by, self.actors.lock()).await else { return };
-                    actors
-                }
-            }
-        };
-        // A lock can become available exactly as its timeout fires. Don't
-        // start more work after the budget; Store recovery clears old leases.
-        if shutdown.borrow().is_some_and(|by| Instant::now() >= by) {
+        let by = shutdown
+            .borrow()
+            .unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
+        let Ok(mut actor) = timeout_at(by, slot.lock()).await else {
             return;
-        }
-        if actors.get(&key).is_some_and(|slot| slot.id == id) {
-            let by = shutdown
-                .borrow()
-                .unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
+        };
+        if actor.as_ref().is_some_and(|actor| actor.id == id) {
+            actor.take();
             let _ = timeout_at(by, self.store.disconnect(&lease, by)).await;
-            actors.remove(&key);
         }
     }
 

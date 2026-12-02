@@ -11,6 +11,10 @@ pub(super) struct Principal {
 }
 
 impl Principal {
+    pub(super) fn key(&self) -> (String, String) {
+        (self.root.clone(), self.device.clone())
+    }
+
     pub(super) fn into_store_parts(self) -> (String, String, MemberCredentialEvidence) {
         (self.root, self.device, self.member)
     }
