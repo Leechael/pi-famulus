@@ -1,4 +1,4 @@
-use super::{config, str_field, Runtime};
+use super::{config, idle::SessionTarget, str_field, Runtime};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -340,27 +340,53 @@ async fn revalidate_pane(row: &Value, pane_id: &str) -> Result<(), String> {
 fn looks_like_pane_id(token: &str) -> bool {
     token.contains(":p") || token.contains(":t")
 }
+async fn resolve_target(
+    rt: &Runtime,
+    target: SessionTarget<'_>,
+    relay: bool,
+) -> Result<(Value, Option<super::link::LinkId>), String> {
+    if !target.requires_exact_id(relay) {
+        return rt.resolve_with_link(target.token).await;
+    }
+    // Qualified targets must come from an exact directory row with its
+    // accepted route. The general resolver can synthesize an offline row or
+    // do a substring lookup, neither of which identifies a Herdr target.
+    let (rows, routes) = rt.directory_with_routes().await;
+    let row = target
+        .exact_row(&rows)?
+        .ok_or_else(|| format!("unknown session {:?}", target.token))?;
+    let route = routes
+        .get(&(target.id.into(), str_field(row, "machine_id").into()))
+        .copied();
+    Ok((row.clone(), route))
+}
 /// A relay peer may only drive panes that host a local agent session; raw pane
 /// ids and Herdr-detected panes without an intercom session are local-only.
 async fn pane_for(rt: &Runtime, token: &str, relay: bool) -> Result<String, String> {
-    match rt.resolve(token).await {
-        Ok(row) if relay && !rt.local_agent(&row) => Err(format!(
-            "session {} is not a local agent session",
-            str_field(&row, "id")
-        )),
-        Ok(row) if !str_field(&row, "herdr_pane_id").is_empty() => {
+    let target = SessionTarget::parse(token);
+    match resolve_target(rt, target, relay).await {
+        Ok((row, _))
+            if super::remote_target(&row, &rt.machine) || relay && !rt.local_agent(&row) =>
+        {
+            Err(format!(
+                "session {} is not a local agent session",
+                str_field(&row, "id")
+            ))
+        }
+        Ok((row, _)) if !str_field(&row, "herdr_pane_id").is_empty() => {
             let pane = str_field(&row, "herdr_pane_id").to_string();
             if relay {
                 revalidate_pane(&row, &pane).await?;
             }
             Ok(pane)
         }
-        Ok(row) => Err(format!(
+        Ok((row, _)) => Err(format!(
             "session {} is not in a herdr pane",
             str_field(&row, "id")
         )),
         Err(error) => {
             if !relay
+                && !target.is_qualified()
                 && looks_like_pane_id(token)
                 && panes()
                     .await?
@@ -744,18 +770,26 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
     let op = str_field(req, "op");
     let machine = str_field(req, "machine");
     let target = str_field(req, "to");
-    let resolved = if !target.is_empty() && !["workspace_close"].contains(&op) {
-        rt.resolve_with_link(target).await.ok()
-    } else {
+    let session_target = SessionTarget::parse(target);
+    let qualified = !relay && op != "workspace_close" && session_target.is_qualified();
+    let resolved = if relay || target.is_empty() || op == "workspace_close" {
         None
-    };
-    let remote = if !machine.is_empty() {
-        machine
+    } else if qualified {
+        Some(resolve_target(rt, session_target, false).await?)
     } else {
-        resolved
-            .as_ref()
-            .map(|(row, _)| str_field(row, "machine_id"))
-            .unwrap_or("")
+        rt.resolve_with_link(target).await.ok()
+    };
+    let owner = resolved
+        .as_ref()
+        .map(|(row, _)| str_field(row, "machine_id"))
+        .unwrap_or("");
+    if qualified && !machine.is_empty() && machine != owner {
+        return Err(format!("target {target:?} is not on machine {machine:?}"));
+    }
+    let remote = if machine.is_empty() || qualified {
+        owner
+    } else {
+        machine
     };
     // An identity-checked request (the MCP stop) is judged against this
     // machine's herdr and never relayed: a peer, perhaps on an older version,
@@ -770,14 +804,16 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
             "an identity-checked {op} is handled only on this machine; refused for {machine}"
         ));
     }
-    if !checked && !remote.is_empty() && remote != rt.machine {
+    if !relay && !checked && !remote.is_empty() && remote != rt.machine {
         if rt.cfg.remote_messages == "refuse" {
             return Err("cross-machine operation refused: remote_messages=refuse".into());
         }
         let mut forwarded = req.clone();
         forwarded["type"] = json!(op);
         forwarded["machine_id"] = json!(remote);
-        forwarded["session_id"] = json!(target);
+        // The qualifier belongs to this daemon's directory. The host
+        // receives a canonical ID and verifies the local pane itself.
+        forwarded["session_id"] = json!(if qualified { session_target.id } else { target });
         // Stamp the provenance the target checks workspace ownership against;
         // without it every legitimate cross-machine workspace op is refused.
         forwarded["origin_machine"] = json!(rt.machine);
@@ -786,7 +822,7 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
         } else {
             req["workspace"].clone()
         };
-        return if machine.is_empty() {
+        return if qualified || machine.is_empty() {
             let link_id = resolved
                 .as_ref()
                 .and_then(|(_, link_id)| *link_id)

@@ -944,7 +944,7 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
     ]);
     let herdr_path = herdr.path.to_str().unwrap().to_string();
     start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
-    let _pane = pane_plugin(&root, "pi-pane", "pane-one");
+    let _pane = register_in_pane(&root, "pi-pane", "pi/missing", "pane-one");
     root.let_pass(500);
     leaf.let_pass(500);
     let deadline = leaf.deadline(TIMEOUT);
@@ -963,6 +963,22 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
     let keys = cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
     assert!(keys.get("error").is_none(), "{keys}");
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+
+    cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    root.connect().ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+
+    for (to, machine) in [
+        ("pi/pi-pane@root", "rooty"),
+        ("pi/pi-pane@rooty", "leaf"),
+        ("pi/pi-pan@rooty", ""),
+        ("pi/missing", "rooty"),
+    ] {
+        let refused = cli.call(json!({"op":"agent_keys","to":to,"machine":machine,"keys":["c"]}));
+        assert_ne!(refused["ok"], true, "mismatched target reached Herdr: {refused}");
+    }
+    assert_no_herdr_method(&herdr, &["agent.send_keys"]);
 }
 
 #[test]
@@ -991,15 +1007,23 @@ fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
     let mut cli = leaf.connect();
     cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
-    herdr.set_panes(vec![json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/shell"})]);
-    herdr.drain();
-    root.let_pass(250);
-    leaf.let_pass(250);
-    let shell = cli.call(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["c"],"machine":"rooty"}));
-    assert_ne!(shell["ok"], true, "typed into a reassigned shell pane: {shell}");
-    let deadline = Instant::now() + Duration::from_millis(400);
-    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        assert_ne!(request["method"], "agent.send_keys", "refused keys reached Herdr: {request}");
+    for reassigned in [
+        json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/shell"}),
+        json!({
+            "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","agent":"pi",
+            "agent_session":{"agent":"pi","kind":"session_id","value":"pi-foreign"}
+        }),
+    ] {
+        herdr.set_panes(vec![reassigned]);
+        herdr.drain();
+        root.let_pass(250);
+        leaf.let_pass(250);
+        let refused = cli.call(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["c"]}));
+        assert!(
+            refused["error"].as_str().is_some_and(|error| error.starts_with("unavailable:")),
+            "expected the host to refuse a reassigned pane: {refused}"
+        );
+        assert_no_herdr_method(&herdr, &["agent.send_keys"]);
     }
 }
 
