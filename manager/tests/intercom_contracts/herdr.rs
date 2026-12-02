@@ -958,7 +958,7 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
     }
     let mut cli = leaf.connect();
     let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"],"machine":"rooty"}));
-    assert_ne!(shell["ok"], true, "typed into a shell pane: {shell}");
+    assert_eq!(shell["error"], "unavailable: unknown session \"ws-one:p9\"", "typed into a shell pane: {shell}");
     herdr.drain();
     let keys = cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
     assert!(keys.get("error").is_none(), "{keys}");
@@ -966,18 +966,27 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
 
     cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["Enter"]}));
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
-    root.connect().ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
+    let mut local = root.connect();
+    local.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    // This alias deliberately resembles a session ID, but the directory
+    // resolves it to pi/pi-pane. Only that canonical ID may cross the mesh.
+    local.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    cli.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
     assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
 
-    for (to, machine) in [
-        ("pi/pi-pane@root", "rooty"),
-        ("pi/pi-pane@rooty", "leaf"),
-        ("pi/pi-pan@rooty", ""),
-        ("pi/missing", "rooty"),
+    for (to, machine, expected) in [
+        ("pi/pi-pane@root", "rooty", "unknown session \"pi/pi-pane@root\""),
+        ("pi/pi-pane@rooty", "leaf", "target \"pi/pi-pane@rooty\" is not on machine \"leaf\""),
+        ("pi/pi-pan@rooty", "", "unknown session \"pi/pi-pan@rooty\""),
+        ("pi/absent", "rooty", "unavailable: unknown session \"pi/absent\""),
     ] {
         let refused = cli.call(json!({"op":"agent_keys","to":to,"machine":machine,"keys":["c"]}));
-        assert_ne!(refused["ok"], true, "mismatched target reached Herdr: {refused}");
+        assert_eq!(refused["error"], expected, "wrong refusal: {refused}");
     }
+    let refused = local.call(json!({"op":"agent_keys","to":"pi/absent","keys":["c"]}));
+    assert_eq!(refused["error"], "unknown session \"pi/absent\"", "{refused}");
     assert_no_herdr_method(&herdr, &["agent.send_keys"]);
 }
 

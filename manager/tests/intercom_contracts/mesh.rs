@@ -426,6 +426,8 @@ fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
     root.start();
     assert_eq!(wait_listening(&root), addr);
     assert!(dial_on(&rt, local, &addr, 0).is_err(), "revoked original device retried its invite");
+    let logs = root_handshake_logs(&root);
+    assert!(logs.contains("inbound handshake: Revoked"), "{logs}");
     assert!(no_connected_link(&root));
 }
 
@@ -904,23 +906,24 @@ fn mesh_revoked_invite_never_opens_a_routable_root_session() {
 }
 
 #[test]
-fn redeemed_invite_does_not_reopen_live_access() {
+fn redeemed_invite_does_not_open_live_access_for_another_device() {
     let mut root = Fixture::new();
     let peer = Fixture::new();
+    let other = Fixture::new();
     provision_root(&root, "rooty");
-    join_from(&root, &peer, "peer");
-    let first = local_identity(&peer);
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    for (fixture, name) in [(&peer, "peer"), (&other, "other")] {
+        fs::create_dir_all(fixture.root.join("state")).unwrap();
+        join(&mesh_home(fixture), &token, Some(name), 0).unwrap();
+    }
     redeem_member(&root, &peer);
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
     let addr = wait_listening(&root);
     let rt = mesh_rt();
-    if let Ok(mut refused) = dial_on(&rt, first, &addr, 0) {
-        let received = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), refused.read_text()).await
-        });
-        assert!(matches!(received, Ok(Err(_))), "redeemed invite became live: {received:?}");
-    }
+    assert!(dial_on(&rt, local_identity(&other), &addr, 0).is_err());
+    let logs = root_handshake_logs(&root);
+    assert!(logs.contains("inbound handshake: InviteReused"), "{logs}");
     assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 0);
     let _member = dial_on(&rt, local_identity(&peer), &addr, 0).unwrap();
     wait_peer_state(&root, "connected");
@@ -949,11 +952,15 @@ fn mesh_revoked_device_is_refused_at_the_root() {
     // A TCP connection is necessary but not sufficient: prove the restarted
     // root saw this credential and refused it, rather than hitting ECONNREFUSED.
     assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
-    let logs = ["manager/manager.log", "manager/daemon.stderr"].map(|path| {
-        fs::read_to_string(root.root.join(path)).unwrap_or_default()
-    }).join("\n");
+    let logs = root_handshake_logs(&root);
     assert!(logs.contains("inbound handshake: Revoked"), "{logs}");
     assert!(no_connected_link(&root));
+}
+
+fn root_handshake_logs(root: &Fixture) -> String {
+    ["manager/manager.log", "manager/daemon.stderr"].map(|path| {
+        fs::read_to_string(root.root.join(path)).unwrap_or_default()
+    }).join("\n")
 }
 
 /// Regression: an identity-stamp restart must tear down active link state, not only its TCP task.
@@ -1037,6 +1044,7 @@ fn mesh_revoked_device_is_omitted_from_later_bundles() {
 
 #[test]
 fn mesh_presentation_for_another_member_does_not_extend_this_link() {
+    use pi_famulus::intercom::mesh::identity::{install_own_member, RootAuthority};
     let mut root = Fixture::new();
     let a = Fixture::new();
     let mut b = Fixture::new();
@@ -1046,10 +1054,21 @@ fn mesh_presentation_for_another_member_does_not_extend_this_link() {
         .unwrap()
         .stdout;
     join(&mesh_home(&a), &token, Some("a"), 0).unwrap();
+    let first = ready_mesh(&a);
+    let member_ttl = 1_000;
+    // A redeemed First now gets the Member's signed expiry. Give A a genuinely
+    // short Member lease so this test still isolates the foreign presentation.
+    let member = RootAuthority::load(&root.root.join("state/mesh")).unwrap()
+        .admit_first(first.presentation.as_bytes(), first.device.spki(), 0, member_ttl).unwrap();
+    install_own_member(&first.dir, &first.root_spki, first.device.spki(), member.as_bytes(), 0, 0).unwrap();
+    assert_eq!(ready_mesh(&a).not_after, member_ttl);
     join_from(&root, &b, "b");
+    redeem_member(&root, &b);
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
     let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&a), &addr, 0).unwrap();
     configure_mesh(
         &b,
         &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
@@ -1060,8 +1079,6 @@ fn mesh_presentation_for_another_member_does_not_extend_this_link() {
     let MeshIdentity::Ready(b_id) = load_mesh(&b.root.join("state/mesh")) else {
         panic!("b identity");
     };
-    let rt = mesh_rt();
-    let mut established = dial_on(&rt, local_identity(&a), &addr, 0).unwrap();
     let deadline = root.deadline(Duration::from_secs(8));
     loop {
         if daemon_status(&root)["mesh"]["liveSockets"] == 2 {
@@ -1079,10 +1096,10 @@ fn mesh_presentation_for_another_member_does_not_extend_this_link() {
             .await
             .unwrap();
     });
-    let skew = 5 * 60 * 1000 + 2_000;
+    let after_a_expires = member_ttl + 5 * 60 * 1000 + 2_000;
     let mut advanced = 0;
-    while advanced < skew {
-        let step = 10_000.min(skew - advanced);
+    while advanced < after_a_expires {
+        let step = 10_000.min(after_a_expires - advanced);
         super::common::clock_request(
             &root.root.join("manager"),
             json!({"type":"clock_advance","ms":step}),

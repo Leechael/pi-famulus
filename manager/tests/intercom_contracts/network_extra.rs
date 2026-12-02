@@ -728,7 +728,7 @@ fn local_active_capacity_rejects_1025th_before_bytes_but_remote_history_still_ad
 }
 
 #[test]
-fn relay_terminal_status_is_first_writer_wins_even_after_requeue_and_lower_receipts() {
+fn mesh_receipts_are_forward_only_and_the_first_terminal_status_wins() {
     let relay = WireRelay::new(|request| {
         if request["type"] == "send" {
             vec![
@@ -746,15 +746,25 @@ fn relay_terminal_status_is_first_writer_wins_even_after_requeue_and_lower_recei
     for terminal in ["denied", "expired", "refused"] {
         let sent = sender.ok(json!({"op":"send","to":"pi/remote","body":"terminal state"}));
         let id = sent["message_id"].clone();
-        for state in ["held", terminal, "queued", "delivered", "read"] {
+        for state in ["held", terminal] {
             relay.push(json!({"type":"receipt","session_id":"pi/sender","from":"pi/remote","message_id":id,"status":state}));
             let event = sender.event("receipt");
             assert_eq!(event["message_id"], id);
-            assert_eq!(
-                event["status"], state,
-                "receipt stream remains arrival-ordered; only query projection folds status"
-            );
+            assert_eq!(event["status"], state);
         }
+        for state in ["queued", "delivered", "read"] {
+            relay.push(json!({"type":"receipt","session_id":"pi/sender","from":"pi/remote","message_id":id,"status":state}));
+        }
+        // WireRelay now speaks mesh. A valid receipt on the same ordered lane
+        // proves the prior frames were processed without notifying the plugin.
+        let barrier = sender.ok(json!({"op":"send","to":"pi/remote","body":"receipt barrier"}));
+        let barrier_id = &barrier["message_id"];
+        assert_ne!(barrier_id, &id);
+        relay.push(json!({"type":"receipt","from":"pi/remote","message_id":barrier_id,"status":"delivered"}));
+        let event = sender.event("receipt");
+        assert_eq!(event["message_id"], *barrier_id, "a non-forward receipt leaked: {event}");
+        assert_eq!(event["status"], "delivered");
+        sender.no_event();
         let status = tool(
             address,
             &fixture.mcp_token(),

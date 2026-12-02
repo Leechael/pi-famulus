@@ -35,6 +35,7 @@ pub const PONG_WAIT_MS: u64 = 20_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RECEIPT_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -1858,6 +1859,7 @@ async fn drive_session(
     // Receipts have no RPC id to reject when the remote-op pool is full.
     // Keep them ordered and independent of slow requests from any peer.
     let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(64);
+    let mut receipt_overflow_logged = false;
     control_worker.spawn({
         let rt = rt.clone();
         async move {
@@ -2059,11 +2061,9 @@ async fn drive_session(
                             continue;
                         }
                         if kind == "receipt" {
-                            if receipt_tx.try_send(v).is_err() {
-                                mesh_log("receipt queue full; closing peer link");
-                                let _ = out_tx.try_send(Message::Close(None));
-                                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
-                                return;
+                            if receipt_tx.try_send(v).is_err() && !receipt_overflow_logged {
+                                mesh_log("receipt queue full; dropping receipt and keeping link up");
+                                receipt_overflow_logged = true;
                             }
                             continue;
                         }
@@ -2543,8 +2543,9 @@ async fn handle_mesh_send(
         let frame = json!({"message_id":mid,"from":label,"body":v["body"]});
         let status = match rt.inject_from_link(id, &target, frame, "", false, None).await {
             Ok(status) => status,
+            Err(message) if message.starts_with("injection identity conflict:")
+                || message == "injection source identity conflict" => return error("refused", &message),
             Err(message) if message.contains("outcome unknown") => "unknown".into(),
-            Err(message) if message.contains("identity conflict") => return error("refused", &message),
             Err(_) => "dropped".into(),
         };
         return json!({
@@ -2594,36 +2595,44 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     if super::super::deliveries::rank(status) == 0 {
         return;
     }
-    let origin = {
+    let route = {
         let mut state = rt.state.lock().unwrap();
-        let now = rt.clock.now_ms();
-        state.prune_deliveries(now);
-        state.messages.get_mut(mid).and_then(|delivery| {
-            if delivery.outbound_link != Some(id) || delivery.target != reporter {
-                return None;
-            }
-            if delivery.origin.starts_with("claude/") || delivery.consider(status, true, now) {
-                Some(delivery.origin.clone())
-            } else {
-                None
-            }
-        })
+        state.prune_deliveries(rt.clock.now_ms());
+        state.messages.get(mid)
+            .filter(|delivery| delivery.outbound_link == Some(id) && delivery.target == reporter)
+            .filter(|delivery| delivery.origin.starts_with("claude/")
+                || (delivery.status != status && !delivery.ignores(status, true)))
+            .map(|delivery| (delivery.origin.clone(), delivery.token.clone()))
     };
-    let Some(origin) = origin else {
+    let Some((origin, token)) = route else {
         return;
     };
     if origin.starts_with("claude/") {
-        rt.receipt_with_reason(mid, reporter, status, str_field(v, "drop_reason"))
-            .await;
-    } else {
-        rt.record("receipt", mid, reporter, status);
-        let _ = rt
-            .push(
-                &origin,
-                json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
-            )
-            .await;
+        // The native receipt path owns its retry bookkeeping, including
+        // clearing the in-flight flag if this deadline cancels the forward.
+        if tokio::time::timeout(RECEIPT_PUSH_TIMEOUT,
+            rt.receipt_with_reason(mid, reporter, status, str_field(v, "drop_reason")),
+        ).await.is_err() {
+            log_refusal(rt, &format!("{id:?}"), "native receipt forward timed out");
+        }
+        return;
     }
+    let written = tokio::time::timeout(RECEIPT_PUSH_TIMEOUT, rt.push(
+        &origin,
+        json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
+    )).await;
+    if !matches!(written, Ok(Ok(()))) {
+        log_refusal(rt, &format!("{id:?}"), "local receipt write failed; leaving status retryable");
+        return;
+    }
+    // A failed local push is not a forwarded receipt. Advance only after
+    // the write ACK, and only on the same route if it was replaced meanwhile.
+    if let Some(delivery) = rt.state.lock().unwrap().messages.get_mut(mid)
+        .filter(|delivery| Arc::ptr_eq(&delivery.token, &token) && delivery.outbound_link == Some(id))
+    {
+        delivery.consider(status, true, rt.clock.now_ms());
+    }
+    rt.record("receipt", mid, reporter, status);
 }
 
 fn sanitise_label(name: &str) -> String {
@@ -3122,6 +3131,83 @@ mod tests {
         });
         assert_eq!(observed, ["delivered", "read"]);
         assert_eq!(rt.state.lock().unwrap().messages["mid"].status, "read");
+    }
+
+    #[tokio::test]
+    async fn failed_local_receipt_can_be_replayed() {
+        use super::json;
+        let rt = runtime();
+        let mut plugin = add_session(&rt, "pi/sender");
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.admit("mid", "pi/sender", "pi/target", true, rt.clock.now_ms()).unwrap();
+            state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
+        }
+        let receipt = json!({"message_id":"mid","from":"pi/target","status":"read"});
+        for (result, expected) in [(Err("write failed".into()), "accepted"), (Ok(()), "read")] {
+            tokio::join!(
+                super::handle_mesh_receipt(&rt, TEST_LINK, &receipt),
+                async {
+                    let pushed = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
+                    assert_eq!(pushed.value["status"], "read");
+                    pushed.written.unwrap().send(result).unwrap();
+                }
+            );
+            assert_eq!(rt.state.lock().unwrap().messages["mid"].status, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_receipt_lane_does_not_close_a_healthy_link() {
+        use super::{json, Message};
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let mut plugin = add_session(&rt, "pi/stalled");
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.admit("mid", "pi/stalled", "pi/target", true, rt.clock.now_ms()).unwrap();
+            state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
+        }
+        let (inbound, rx) = tokio::sync::mpsc::channel(128);
+        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
+        let receipt = text(json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"delivered"}));
+        inbound.send(receipt.clone()).await.unwrap();
+        let stalled = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
+        assert_eq!(stalled.value["status"], "delivered");
+        // Hold the write ACK so the receipt worker cannot drain its 64 slots.
+        let stalled_ack = stalled.written.unwrap();
+        for _ in 0..65 {
+            inbound.try_send(receipt.clone()).unwrap();
+        }
+        inbound.try_send(text(json!({"type":"status","id":"after-burst"}))).unwrap();
+        let response = socket_text_until(&mut out, |v| v["id"] == "after-burst").await;
+        assert_eq!(response["type"], "status", "{response}");
+        assert!(rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        inbound.send(Message::Close(None)).await.unwrap();
+        task.await.unwrap();
+        drop(stalled_ack);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_conflict_with_outcome_unknown_in_id_is_refused() {
+        use super::json;
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+        });
+        up(&rt);
+        let poisoned_id = "peer-controlled outcome unknown";
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            state.remember_injection(poisoned_id, "webhook/other", None);
+        }
+        let send = json!({"type":"send","id":"conflict","message_id":poisoned_id,"to":"webhook/hook","body":"body"});
+        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries).await;
+        assert_eq!(response["code"], "refused", "{response}");
+        assert!(response["message"].as_str().unwrap().starts_with("injection identity conflict:"));
     }
 
     #[tokio::test]
