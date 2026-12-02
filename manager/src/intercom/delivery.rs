@@ -88,6 +88,12 @@ impl<T: Send + 'static> Lanes<T> {
             workers: Default::default(),
         }
     }
+    pub(super) async fn shutdown(self) {
+        // Wait for in-flight guards to settle before another relay generation
+        // can start. Drop alone requests cancellation without joining it.
+        self.workers.into_inner().unwrap().shutdown().await;
+    }
+
     /// Returns the item back when its lane, the lane table, the byte budget
     /// or the global item cap is full.
     pub(super) fn push(&self, key: &str, item: T) -> Result<(), T> {
