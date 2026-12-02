@@ -40,7 +40,7 @@ const REGISTRY_LOCK_KIND: &str = "registry";
 /// The lock lives next to the directory, never inside it: `forget_mesh` and
 /// the commit path rename the directory while holding the lock, and Windows
 /// refuses to rename a directory that contains a file with an open handle.
-pub(super) fn sibling_lock_path(dir: &Path, kind: &str) -> Result<PathBuf, IdentityError> {
+pub(crate) fn sibling_lock_path(dir: &Path, kind: &str) -> Result<PathBuf, IdentityError> {
     let name = dir.file_name().ok_or(IdentityError::Io)?;
     let mut file = std::ffi::OsString::from(".");
     file.push(name);

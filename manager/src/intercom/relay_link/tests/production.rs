@@ -469,7 +469,8 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let listed = listed_manifest(&dir, &receiver, &ann, TARGET).unwrap();
     let mut substituted = listed.clone();
     substituted.member = base64_encode(&sender.credential);
-    assert!(route_dir.refresh(vec![substituted], NOW).is_err());
+    route_dir.refresh(vec![substituted], NOW).unwrap();
+    assert!(route_dir.resolve(&qualified, NOW).is_err());
     route_dir.refresh(vec![listed], NOW).unwrap();
     let pinned = route_dir.resolve(&qualified, NOW).unwrap();
     let mut absent = PrekeyRing::default();

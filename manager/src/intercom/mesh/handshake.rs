@@ -98,6 +98,13 @@ pub fn keep(
 }
 
 #[derive(Clone)]
+struct CachedEndpointManifest {
+    rows: Vec<crate::relay::manifest::Row>,
+    expires_at_ms: u64,
+    encoded: (String, String),
+}
+
+#[derive(Clone)]
 pub struct LocalIdentity {
     device: Arc<DeviceIdentity>,
     root_spki: Vec<u8>,
@@ -105,6 +112,7 @@ pub struct LocalIdentity {
     name: String,
     identity_dir: PathBuf,
     root_authority: Option<Arc<RootAuthority>>,
+    endpoint_manifest: Arc<Mutex<Option<CachedEndpointManifest>>>,
     #[cfg(test)]
     tls_identity: Option<Arc<CertifiedKey>>,
 }
@@ -125,16 +133,38 @@ impl LocalIdentity {
         &self, rt: &crate::intercom::Runtime, now: u64,
     ) -> Result<Option<(String, String)>, crate::relay::manifest::Invalid> {
         if rt.cfg.endpoints.is_empty() {
+            *self.endpoint_manifest.lock().unwrap() = None;
             return Ok(None);
         }
         let rows = crate::intercom::endpoints::rows(rt, self.device_spki(), &self.name)?;
+        let mut cache = self.endpoint_manifest.lock().unwrap();
+        if let Some(cached) = cache.as_ref().filter(|cached| {
+            cached.rows == rows
+                && now.saturating_add(
+                    crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+                ) < cached.expires_at_ms
+        }) {
+            return Ok(Some(cached.encoded.clone()));
+        }
+        let member = crate::relay::manifest::member(
+            self.root_spki(), self.presentation.clone(), now,
+        )?;
+        let expires_at_ms = member.evidence.not_after_ms.min(now.saturating_add(
+            crate::relay::manifest::ENDPOINT_MANIFEST_LIFETIME_MS,
+        ));
         let signed = crate::relay::manifest::Publisher {
             state: self.identity_dir(),
             root: self.root_spki(),
             device: &self.device,
             credential: &self.presentation,
-        }.publish_endpoints(now, rows)?;
-        Ok(Some((base64_encode(&self.presentation), base64_encode(&signed))))
+        }.publish_endpoints(now, rows.clone())?;
+        let encoded = (base64_encode(&self.presentation), base64_encode(&signed));
+        *cache = Some(CachedEndpointManifest {
+            rows,
+            expires_at_ms,
+            encoded: encoded.clone(),
+        });
+        Ok(Some(encoded))
     }
 
     pub fn identity_dir(&self) -> &Path {
@@ -156,6 +186,7 @@ impl LocalIdentity {
             name,
             identity_dir,
             root_authority,
+            endpoint_manifest: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             tls_identity: None,
         }
@@ -178,6 +209,7 @@ impl LocalIdentity {
     pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
         let mut next = self.clone();
         next.presentation = presentation;
+        next.endpoint_manifest = Arc::new(Mutex::new(None));
         Arc::new(next)
     }
 }
