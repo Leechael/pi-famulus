@@ -7,7 +7,9 @@ pub enum ActivationError {
 
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("EncryptionRequired: relay device messaging requires end-to-end encryption (M2-4b)")
+        f.write_str(
+            "EncryptionRequired: relay device messaging requires end-to-end encryption (M2-4b)",
+        )
     }
 }
 

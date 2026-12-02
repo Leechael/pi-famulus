@@ -33,6 +33,7 @@ pub(super) enum Phase {
     ConnectCommitted,
     ReadyQueued,
     ReadyWritten,
+    ConnectionEnded,
 }
 
 pub(super) struct Observer(#[cfg(test)] pub(super) mpsc::Sender<Phase>);
@@ -62,7 +63,7 @@ struct Relay {
     observer: Observer,
     admitted: Arc<Semaphore>,
     // Serializes connect, publication of the winning actor, and disconnect.
-    // No socket I/O under this lock and at most one initiated SQLite job.
+    // No socket awaits under this lock and at most one initiated SQLite job.
     actors: Mutex<HashMap<PrincipalKey, ActorSlot>>,
 }
 
@@ -101,7 +102,12 @@ pub(super) async fn run(
             socket = listener.accept() => match socket {
                 Ok((tcp, _)) => {
                     if let Ok(permit) = handshakes.clone().try_acquire_owned() {
-                        tasks.spawn(relay.clone().connection(tcp, permit, shutdown.subscribe()));
+                        let relay = relay.clone();
+                        let shutdown = shutdown.subscribe();
+                        tasks.spawn(async move {
+                            relay.connection(tcp, permit, shutdown).await;
+                            relay.observer.emit(Phase::ConnectionEnded);
+                        });
                     }
                 }
                 Err(error) => break Err(error),
@@ -123,7 +129,7 @@ impl Relay {
     }
 
     async fn connection(
-        self: Arc<Self>,
+        &self,
         tcp: TcpStream,
         handshake: OwnedSemaphorePermit,
         mut shutdown: watch::Receiver<Option<Instant>>,
@@ -231,6 +237,11 @@ impl Relay {
                 }
             }
         };
+        // A lock can become available exactly as its timeout fires. Don't
+        // start more work after the budget; Store recovery clears old leases.
+        if shutdown.borrow().is_some_and(|by| Instant::now() >= by) {
+            return;
+        }
         if actors.get(&key).is_some_and(|slot| slot.id == id) {
             let _ = self.store.disconnect(&lease).await;
             actors.remove(&key);
@@ -268,11 +279,9 @@ impl Relay {
             return;
         }
         // One staged control frame and a single FIFO writer in this actor.
+        let ready = Ready::frame(lease);
         self.observer.emit(Phase::ReadyQueued);
-        if !matches!(
-            timeout_at(deadline, socket.send(Ready::frame(lease))).await,
-            Ok(Ok(()))
-        ) {
+        if !matches!(timeout_at(deadline, socket.send(ready)).await, Ok(Ok(()))) {
             return;
         }
         self.observer.emit(Phase::ReadyWritten);
