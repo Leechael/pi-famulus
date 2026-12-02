@@ -1,7 +1,7 @@
 use super::commands::DEFAULT_MEMBER_VALIDITY_MS;
 use super::handshake::{
     accept, base64_decode, base64_encode, dial, keep, Direction, HandshakeError, Keep,
-    LocalIdentity, MeshStream,
+    LocalIdentity,
 };
 use super::identity::{self, fingerprint, install_own_member, load_issued, load_mesh, mesh_dir_stamp, mesh_id, own_membership_write, own_registry_write, renewal_due, renewal_due_at, root_key_present, store_issued, CredentialKind, MeshIdentity, MeshStamp, RootAuthority, SKEW_MS};
 use crate::intercom::config::MeshPeer;
@@ -1295,11 +1295,10 @@ fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
 
 fn claim_configured_address(state: &mut State, id: LinkId, address: String) {
     for old in state.links.claim_mesh_address(id, address) {
-        let peer_id = match old {
-            LinkId::Mesh(peer_id) => peer_id,
-            #[cfg(test)]
-            LinkId::Synthetic => unreachable!("only mesh links claim addresses"),
-        };
+        #[cfg(not(test))]
+        let LinkId::Mesh(peer_id) = old;
+        #[cfg(test)]
+        let LinkId::Mesh(peer_id) = old else { unreachable!("only mesh links claim addresses") };
         if state.mesh.arbitration.remove(&peer_id).is_some() {
             settle_superseded(state, old);
         }
@@ -1771,7 +1770,9 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
 async fn session(
     rt: Shared,
     id: LinkId,
-    mut stream: MeshStream,
+    mut stream: impl futures_util::Stream<
+        Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+    > + Sink<Message> + Unpin + Send + 'static,
     peer_id: [u8; 32],
     fp: String,
     generation: u64,
@@ -3160,6 +3161,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mesh_rpc_replies_bypass_all_64_busy_remote_op_slots() {
+        use super::{json, Message};
+        use tokio::sync::{mpsc, oneshot};
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let work = new_work(&rt);
+        {
+            let mut ops = work.ops.lock().unwrap();
+            for _ in 0..64 {
+                assert!(super::engine::spawn_remote_op(&mut ops, std::future::pending()));
+            }
+            assert_eq!(ops.len(), 64);
+        }
+        let (inbound, rx) = mpsc::channel(4);
+        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|msg| (Ok(msg), rx))
+        }));
+        let (task, mut out) = drive_test_socket(&rt, local, work.clone(), stream);
+        socket_text_until(&mut out, |frame| frame["type"] == "snapshot").await;
+        let pending = ["status", "idle_subscribe"].map(|kind| {
+            let (tx, rx) = oneshot::channel();
+            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.pending
+                .insert((1, kind.into()), tx);
+            rx
+        });
+        inbound.send(text(json!({"type":"status","id":"overflow"}))).await.unwrap();
+        for kind in ["status", "idle_subscribe"] {
+            inbound.send(text(json!({"type":kind,"id":kind,"rpc_reply":true}))).await.unwrap();
+        }
+        for (kind, rx) in ["status", "idle_subscribe"].into_iter().zip(pending) {
+            let reply = tokio::time::timeout(Duration::from_secs(1), rx).await
+                .expect("saturated work pool blocked an RPC reply").unwrap();
+            assert_eq!(reply["id"], kind);
+        }
+        let capacity = socket_text_until(&mut out, |frame| frame["id"] == "overflow").await;
+        assert_eq!(capacity["code"], "unavailable");
+        assert_eq!(work.ops.lock().unwrap().len(), 64);
+        inbound.send(Message::Close(None)).await.unwrap();
+        task.await.unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
     async fn accepted_plugin_delivery_survives_socket_teardown() {
         use super::{json, Message};
         let (rt, local, temp) = root_runtime();
@@ -3381,12 +3425,18 @@ mod tests {
         incoming: std::collections::VecDeque<super::Message>,
         sent: Vec<super::Message>,
         stall_close: bool,
+        pending_read: bool,
+        close_started: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     impl futures_util::Stream for RenewalSocket {
         type Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>;
         fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
-            std::task::Poll::Ready(self.incoming.pop_front().map(Ok))
+            match self.incoming.pop_front() {
+                Some(message) => std::task::Poll::Ready(Some(Ok(message))),
+                None if self.pending_read => std::task::Poll::Pending,
+                None => std::task::Poll::Ready(None),
+            }
         }
     }
 
@@ -3402,8 +3452,11 @@ mod tests {
             Ok(())
         }
 
-        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
             if self.stall_close && self.sent.last().is_some_and(super::Message::is_close) {
+                if let Some(started) = self.close_started.take() {
+                    let _ = started.send(());
+                }
                 std::task::Poll::Pending
             } else {
                 std::task::Poll::Ready(Ok(()))
@@ -3413,6 +3466,39 @@ mod tests {
         fn poll_close(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
             self.poll_flush(cx)
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mesh_session_stop_bounds_a_stalled_close_flush() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let work = new_work(&rt);
+        let (close_started, close_seen) = tokio::sync::oneshot::channel();
+        let socket = RenewalSocket {
+            stall_close: true, pending_read: true, close_started: Some(close_started),
+            ..Default::default()
+        };
+        let admitted = super::super::handshake::Admitted {
+            peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
+            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
+            renewal_only: false, presented: vec![],
+        };
+        let session = super::session(
+            rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
+            admitted, false, &work, None,
+        );
+        tokio::pin!(session);
+        assert!(futures_util::poll!(&mut session).is_pending());
+        assert!(rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.is_some());
+        rt.stop.send_replace(true);
+        let (done, close) = tokio::join!(
+            tokio::time::timeout(super::CLOSE_FLUSH_TIMEOUT + Duration::from_millis(20), &mut session),
+            tokio::time::timeout(super::CLOSE_FLUSH_TIMEOUT, close_seen),
+        );
+        assert!(matches!(close, Ok(Ok(()))), "stop did not attempt to flush a Close");
+        assert!(done.is_ok(), "stop waited beyond the bounded Close grace");
+        assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3736,7 +3822,7 @@ mod tests {
         let _local = add_session(&rt, "pi/local");
         let work = new_work(&rt);
         let send = async |from| {
-            super::handle_mesh_send(&rt, TEST_LINK, 1, &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}), &work.deliveries).await
+            super::handle_mesh_send(&rt, TEST_LINK, 1, &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}), &work.deliveries, &mut None).await
         };
         assert_eq!(send("pi/unique").await["status"], "accepted");
         let mut refused = Vec::new();
