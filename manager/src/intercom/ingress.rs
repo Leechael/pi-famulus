@@ -229,6 +229,14 @@ impl Ledger {
         Ok(reserved)
     }
 
+    pub(super) fn release_open(&mut self, key: &Key) -> Result<(), Unavailable> {
+        self.db.execute(
+            "DELETE FROM relay_open WHERE root=?1 AND origin=?2 AND id=?3",
+            params![key.root, key.origin, key.id],
+        ).map_err(|_| Unavailable)?;
+        Ok(())
+    }
+
     pub(super) fn reserve(
         &mut self,
         key: Key,
@@ -333,6 +341,12 @@ impl Ledger {
             })
             .optional()
             .map_err(|_| Unavailable)?;
+        if result == Err(false) && proved.is_none() && matches!(a.path, PathTaken::Relay { .. }) {
+            tx.execute(
+                "DELETE FROM relay_open WHERE root=?1 AND origin=?2 AND id=?3",
+                params![a.key.root, a.key.origin, a.key.id],
+            ).map_err(|_| Unavailable)?;
+        }
         if let Some(status @ (3 | 4)) = proved {
             queue(
                 &tx,

@@ -283,12 +283,24 @@ pub(crate) fn seal(
     Ok(EnvelopeBytes(unsigned))
 }
 
-pub(crate) fn open(
+#[cfg(test)]
+fn open(
     envelope: &[u8],
     expected_recipient: [u8; ID_LEN],
     sender: &VerifiedDevice,
     prekeys: &mut PrekeyRing,
     now_ms: u64,
+) -> Result<OpenedEnvelope, EnvelopeError> {
+    open_with_gate(envelope, expected_recipient, sender, prekeys, now_ms, || true)
+}
+
+pub(crate) fn open_with_gate(
+    envelope: &[u8],
+    expected_recipient: [u8; ID_LEN],
+    sender: &VerifiedDevice,
+    prekeys: &mut PrekeyRing,
+    now_ms: u64,
+    reserve: impl FnOnce() -> bool,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
     let effective_now = prekeys.observe_and_prune(now_ms);
     let parsed = parse_envelope(envelope)?;
@@ -306,12 +318,13 @@ pub(crate) fn open(
     let private_key = prekeys
         .key_for_open(parsed.suite, &parsed.prekey_id, effective_now)
         .map_err(map_prekey_error)?;
-    open_ciphertext(parsed, private_key)
+    open_ciphertext_with_gate(parsed, private_key, reserve)
 }
 
-fn open_ciphertext(
+fn open_ciphertext_with_gate(
     parsed: ParsedEnvelope<'_>,
     private_key: &KemPrivateKey,
+    reserve: impl FnOnce() -> bool,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
     let enc = <Kem as KemTrait>::EncappedKey::from_bytes(parsed.enc)
         .map_err(|_| EnvelopeError::Malformed)?;
@@ -321,6 +334,9 @@ fn open_ciphertext(
         &parsed.prekey_id,
         &parsed.routing,
     )?;
+    if !reserve() {
+        return Err(EnvelopeError::OpenFailed);
+    }
     let plaintext = single_shot_open::<Aead, Kdf, Kem>(
         &OpModeR::Base,
         private_key,
@@ -761,7 +777,7 @@ mod tests {
                 .key_for_open(parsed.suite, &parsed.prekey_id, fixture.now)
                 .unwrap();
             assert_eq!(
-                open_ciphertext(parsed, private_key),
+                open_ciphertext_with_gate(parsed, private_key, || true),
                 Err(EnvelopeError::OpenFailed),
                 "routing case {case} was not bound as HPKE AAD"
             );

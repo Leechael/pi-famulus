@@ -144,7 +144,7 @@ pub(super) fn validate(
     rt: &Runtime,
     h: &super::Handle,
     keys: &Keys,
-    d: Deliver,
+    d: &Deliver,
 ) -> Result<(Verified, String, Value), Invalid> {
     let p = &h.config;
     let now = local_now(rt)?;
@@ -161,15 +161,6 @@ pub(super) fn validate(
         created_at_ms: r.created_at_ms,
         expires_at_ms: r.expires_at_ms,
     };
-    // The signed admission wrapper already authenticated the origin, id, and
-    // exact ciphertext bytes. Never reserve an id from an unsigned push.
-    if !rt
-        .with_ingress(|db| db.reserve_open(&key, lifetime, now))
-        .map_err(|_| Invalid)?
-        .map_err(|_| Invalid)?
-    {
-        return Err(Invalid);
-    }
     let recipient = identity::fingerprint(p.device.spki());
     if d.origin_device_id != key.origin
         || r != d.routing
@@ -206,7 +197,13 @@ pub(super) fn validate(
         // relay timestamp (even a signed one) is passed to observe/prune.
         let effective = ring.observe_and_prune(now);
         keys.persist(&ring)?;
-        envelope::open(bytes, local_id, &sender, &mut ring, effective).map_err(|_| Invalid)?
+        envelope::open_with_gate(bytes, local_id, &sender, &mut ring, effective, || {
+            matches!(
+                rt.with_ingress(|db| db.reserve_open(&key, lifetime, effective)),
+                Ok(Ok(true))
+            )
+        })
+        .map_err(|_| Invalid)?
     };
     let (commitment, body) = opened.plaintext.split_first_chunk::<32>().ok_or(Invalid)?;
     if *commitment != manifest::digest(body) {

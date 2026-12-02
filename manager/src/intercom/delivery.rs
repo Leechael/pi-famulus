@@ -171,14 +171,7 @@ pub(super) struct MeshDelivery {
 
 pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
     let rt = rt.clone();
-    Lanes::new(
-        LaneCaps {
-            workers: DELIVERY_WORKERS,
-            per_key: DELIVERY_PER_TARGET,
-            keys: DELIVERY_TARGETS,
-            budget: DELIVERY_BYTES,
-            max_items: DELIVERY_ITEMS,
-        },
+    session_lanes(
         // Charge the complete encoded frame, not just the body: the queue
         // retains the whole Value and headers/metadata can dominate a small
         // body, so sizing by body would let frames under-report their cost.
@@ -190,6 +183,25 @@ pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
         std::sync::Arc::new(move |frames| abandon_deliveries(&rt, frames)),
     )
 }
+pub(super) fn session_lanes<T: Send + 'static>(
+    size: fn(&T) -> usize,
+    run: Runner<T>,
+    abandon: Abandon<T>,
+) -> Lanes<T> {
+    Lanes::new(
+        LaneCaps {
+            workers: DELIVERY_WORKERS,
+            per_key: DELIVERY_PER_TARGET,
+            keys: DELIVERY_TARGETS,
+            budget: DELIVERY_BYTES,
+            max_items: DELIVERY_ITEMS,
+        },
+        size,
+        run,
+        abandon,
+    )
+}
+
 /// Nacks deliveries stranded behind a lane worker that died, so senders get
 /// a terminal receipt instead of waiting out their timeout.
 fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {

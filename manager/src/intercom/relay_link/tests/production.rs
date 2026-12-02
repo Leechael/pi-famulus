@@ -380,7 +380,7 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
     let unretained = route_dir.resolve(&qualified, NOW).unwrap();
     assert!(!route_dir.still_pinned(&pinned, NOW));
     let handle = make_handle(&target, receiver.clone(), keys.clone());
-    let make_delivery = |id: &str, target: &Target| {
+    let make_delivery = |sender: &LinkConfig, id: &str, target: &Target| {
         let sender_cred =
             envelope::VerifiedDevice::verify(&sender.root, &sender.credential, NOW).unwrap();
         let routing = Routing {
@@ -410,30 +410,51 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
             dispatch_deadline_ms: u64::MAX,
         }
     };
-    let (rt, _rx) = manager(&target.state_dir, TARGET);
-    let mut mismatch = make_delivery("outer-mismatch", &pinned);
+    let (rt, mut rx) = manager(&target.state_dir, TARGET);
+    // A definitive local refusal must leave the exact queued ciphertext usable.
+    let retry = serde_json::to_vec(&make_delivery(&sender, "temporarily-absent", &pinned)).unwrap();
+    let copy = || serde_json::from_slice::<Deliver>(&retry).unwrap();
+    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).unwrap();
+    let session = rt.state.lock().unwrap().sessions.remove(TARGET).unwrap();
+    assert_eq!(
+        rt.inject_replay(verified, &label, &frame).await,
+        replay::InjectionOutcome::ProvenNoWrite
+    );
+    rt.state.lock().unwrap().sessions.insert(TARGET.into(), session);
+    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).unwrap();
+    let observe = async {
+        let push = next(&mut rx).await;
+        assert_eq!(push.value["body"], MARKER);
+        push.written.unwrap().send(Ok(())).unwrap();
+    };
+    tokio::join!(rt.inject_replay(verified, &label, &frame), observe);
+    assert!(e2ee::validate(&rt, &handle, &keys, &copy()).is_err());
+
+    let exact_routing = make_delivery(&sender, "outer-mismatch", &pinned);
+    let exact_routing_wire = serde_json::to_vec(&exact_routing).unwrap();
+    let mut mismatch = exact_routing;
     mismatch.routing.to_session = "pi/wrong".into();
-    assert!(e2ee::validate(&rt, &handle, &keys, mismatch).is_err());
+    assert!(e2ee::validate(&rt, &handle, &keys, &mismatch).is_err());
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
-        make_delivery("outer-mismatch", &pinned)
+        &serde_json::from_slice(&exact_routing_wire).unwrap()
     )
-    .is_err());
+    .is_ok(), "bad outer routing must not spend the open");
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
-        make_delivery("not-retained", &unretained)
+        &make_delivery(&sender, "not-retained", &unretained)
     )
     .is_err());
-    let exact = make_delivery("once", &pinned);
+    let exact = make_delivery(&sender, "once", &pinned);
     let exact_wire = serde_json::to_vec(&exact).unwrap();
     assert!(!exact_wire
         .windows(MARKER.len())
         .any(|b| b == MARKER.as_bytes()));
-    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, exact).unwrap();
+    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &exact).unwrap();
     assert_eq!(
         frame["body"], MARKER,
         "untrusted relay time cannot prune the ring"
@@ -448,6 +469,15 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
         device: sender.device.clone(),
         credential: renewed.as_bytes().to_vec(),
     };
+    let old_ann = PrekeyRing::default()
+        .current_or_rotate(&sender.device, &sender.credential, &sender.root, NOW)
+        .unwrap();
+    handle.directory.lock().unwrap().refresh(
+        vec![listed_manifest(&source_dir, &sender, &old_ann, SOURCE).unwrap()], NOW,
+    ).unwrap();
+    let redelivery = make_delivery(&newer, "not-yet-listed", &pinned);
+    let redelivery_wire = serde_json::to_vec(&redelivery).unwrap();
+    assert!(e2ee::validate(&rt, &handle, &keys, &redelivery).is_err());
     let newer_ann = PrekeyRing::default()
         .current_or_rotate(&newer.device, &newer.credential, &newer.root, NOW)
         .unwrap();
@@ -460,11 +490,15 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
             NOW,
         )
         .unwrap();
+    let redeliver = || serde_json::from_slice::<Deliver>(&redelivery_wire).unwrap();
+    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &redeliver()).unwrap();
+    assert_eq!(frame["body"], MARKER);
+    assert!(e2ee::validate(&rt, &handle, &keys, &redeliver()).is_err());
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
-        make_delivery("stale-credential", &pinned)
+        &make_delivery(&sender, "stale-credential", &pinned)
     )
     .is_err());
     drop(rt);
@@ -483,14 +517,14 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
         &reopened,
         &handle,
         &keys,
-        make_delivery("stale-after-reopen", &pinned)
+        &make_delivery(&sender, "stale-after-reopen", &pinned)
     )
     .is_err());
     assert!(e2ee::validate(
         &reopened,
         &handle,
         &keys,
-        serde_json::from_slice(&exact_wire).unwrap()
+        &serde_json::from_slice(&exact_wire).unwrap()
     )
     .is_err());
     f.stop().await;

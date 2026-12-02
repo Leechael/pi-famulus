@@ -277,7 +277,7 @@ async fn drive(
     refresh.tick().await;
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut deliveries = tokio::task::JoinSet::new();
+    let deliveries = relay_lanes(&rt, &handle);
     let mut posts = tokio::task::JoinSet::new();
     let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
     endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -314,21 +314,15 @@ async fn drive(
                     }
                     None => break,
                 },
-                push = client.next_push(), if deliveries.len() < 16 => match push? {
+                push = client.next_push() => match push? {
                     Push::Deliver(deliver) => {
-                        let validated = match &handle.crypto {
-                            Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, deliver),
-                            #[cfg(test)]
-                            Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver),
-                        };
-                        if let Ok((verified, label, frame)) = validated {
-                            let rt = rt.clone();
-                            deliveries.spawn(async move { rt.inject_replay(verified, &label, &frame).await; });
+                        let target = deliver.routing.to_session.clone();
+                        if let Err(deliver) = deliveries.push(&target, deliver) {
+                            log_relay_rejection(&deliver, "delivery lane full");
                         }
                     }
                     Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
                 },
-                _ = deliveries.join_next(), if !deliveries.is_empty() => {},
                 done = posts.join_next(), if !posts.is_empty() => {
                     let (claim, receipt) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
                     let _ = call(&mut client, Request::EndpointFinish {
@@ -359,7 +353,7 @@ async fn drive(
     tokio::select! { biased; _ = stopped.changed() => {}, _ = stop.changed() => {}, _ = closing.changed() => {}, _ = run => {} }
     drop(client);
     drop(inbox);
-    deliveries.shutdown().await;
+    drop(deliveries);
     posts.shutdown().await;
     let mut state = rt.state.lock().unwrap();
     if state
@@ -371,6 +365,46 @@ async fn drive(
     {
         state.incoming.replay.relay = None;
     }
+}
+
+fn log_relay_rejection(deliver: &crate::relay::wire::Deliver, reason: &str) {
+    let bounded = |s: &str| s.chars().take(128).collect::<String>();
+    eprintln!(
+        "intercom: rejected relay delivery: {reason}; unverified origin={:?} message_id={:?} target={:?}",
+        bounded(&deliver.origin_device_id),
+        bounded(&deliver.routing.message_id),
+        bounded(&deliver.routing.to_session),
+    );
+}
+
+fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::relay::wire::Deliver> {
+    let rt = rt.clone();
+    let handle = handle.clone();
+    super::delivery::session_lanes(
+        |deliver| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
+        Arc::new(move |deliver| {
+            let rt = rt.clone();
+            let handle = handle.clone();
+            Box::pin(async move {
+                // No reservation until a worker takes the item. Full or
+                // abandoned queues leave relay ciphertext eligible to retry.
+                let validated = match &handle.crypto {
+                    Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver),
+                    #[cfg(test)]
+                    Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone()),
+                };
+                match validated {
+                    Ok((verified, label, frame)) => {
+                        if rt.inject_replay(verified, &label, &frame).await == replay::InjectionOutcome::ProvenNoWrite {
+                            log_relay_rejection(&deliver, "local injection did not write");
+                        }
+                    }
+                    Err(_) => log_relay_rejection(&deliver, "validation or replay gate"),
+                }
+            })
+        }),
+        Arc::new(|_| {}),
+    )
 }
 
 async fn publish(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), Invalid> {
