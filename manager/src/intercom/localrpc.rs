@@ -75,7 +75,8 @@ pub async fn bind(_path: &Path) -> Result<(tokio::net::TcpListener, (u64, u64)),
 #[cfg(unix)]
 pub async fn serve(rt: Shared, listener: tokio::net::UnixListener) {
     let mut stop = rt.closing.subscribe();
-    loop {
+    // Shutdown can start before this spawned listener is first polled.
+    while !*stop.borrow() {
         tokio::select! {biased;_=stop.changed()=>break,accepted=listener.accept()=>match accepted {Ok((stream,_))=>{if *stop.borrow(){break;}let owner=rt.clone();let task=tokio::spawn(async move{connection(owner,stream).await;});let mut tasks=rt.rpc_tasks.lock().unwrap();tasks.retain(|task|!task.is_finished());tasks.push(task);},Err(e)=>{eprintln!("intercom accept: {e}");tokio::time::sleep(Duration::from_millis(50)).await;}}}
     }
 }
