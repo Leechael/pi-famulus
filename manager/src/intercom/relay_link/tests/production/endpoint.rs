@@ -527,14 +527,23 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         "endpoint ingress durable projection did not advance to read after restart"
     );
 
-    let authorized = localrpc::call_raw(
-        &owner_cfg,
-        json!({"op":"endpoint_ingress","endpoint":HOOK,"secret":SECRET,
-        "recipient_device":sender_device,"to":SOURCE,"body":"hosted reply"}),
-    )
+    let authorized = tokio::time::timeout(LIMIT, async {
+        loop {
+            let authorized = localrpc::call_raw(
+                &owner_cfg,
+                json!({"op":"endpoint_ingress","endpoint":HOOK,"secret":SECRET,
+                "recipient_device":sender_device,"to":SOURCE,"body":"hosted reply"}),
+            )
+            .await
+            .unwrap();
+            if authorized["signed"].is_object() {
+                break authorized;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
     .await
-    .unwrap();
-    assert!(authorized["signed"].is_object(), "{authorized}");
+    .expect("restarted endpoint owner did not reconnect to the relay");
     let remote = json!({"op":"endpoint_ingress","signed":authorized["signed"]});
     let mut tampered = remote.clone();
     tampered["signed"]["body"] = json!("changed reply");
