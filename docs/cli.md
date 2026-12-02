@@ -480,6 +480,12 @@ Prints `task_id=sh_… pid=12345`.
 
 ---
 
+## External relay
+
+`pi-famulus relay serve --config /path/to/relay.json` starts a standalone
+Rust relay, not the manager. See [Standalone relay and hosted policy](relay-policy.md)
+for the required TLS identity, root enrollment, SQLite path, limits, and SPKI pin.
+
 ## Daemon
 
 ### `config`
