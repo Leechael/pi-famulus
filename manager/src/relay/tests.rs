@@ -1,15 +1,15 @@
 use super::serve::{self, Observer, Phase};
-use super::store::{Policy, sqlite::SqliteStore};
+use super::store::{sqlite::SqliteStore, Policy};
 use crate::clock::Clock;
 use crate::intercom::mesh::{
-    handshake::{HandshakeError, MeshStream, base64_encode, dial_relay_socket},
-    identity::{self, DeviceIdentity, InitializedMesh, RootAuthority, join_local},
+    handshake::{base64_encode, dial_relay_socket, HandshakeError, MeshStream},
+    identity::{self, join_local, DeviceIdentity, InitializedMesh, RootAuthority},
 };
 use futures_util::{SinkExt, StreamExt};
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::sign::CertifiedKey;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout};
+use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
 const NOW: u64 = 1_000_000;
@@ -143,6 +143,13 @@ impl Fixture {
             .unwrap()
             .query_row("SELECT COUNT(*) FROM devices", [], |row| row.get(0))
             .unwrap()
+    }
+
+    fn generation_and_online(&self) -> (i64, i64) {
+        rusqlite::Connection::open(&self.db).unwrap().query_row(
+            "SELECT active_generation, online FROM devices WHERE tenant_id = ?1 AND device_id = ?2",
+            [&self.root(), &self.device()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap()
     }
 
     async fn stop(mut self) -> Vec<Phase> {
@@ -301,6 +308,7 @@ async fn relay_tls_pin_and_membership_gate_before_application() {
         for phase in [
             Phase::TlsProof,
             Phase::MemberVerified,
+            Phase::ConnectWaiting,
             Phase::ConnectCommitted,
             Phase::ReadyQueued,
             Phase::ReadyWritten,
@@ -351,6 +359,49 @@ async fn relay_rejects_operations_before_ready_including_pipelined_frames() {
 }
 
 #[tokio::test]
+async fn relay_delayed_pre_ready_request_preserves_incumbent() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let mut incumbent = fixture.admit().await;
+        assert_eq!(fixture.generation_and_online(), (1, 1));
+        // Hold a real SQLite write lock. The replacement's complete hello is
+        // accepted on the wire; the forbidden request is a separate write.
+        let mut database = rusqlite::Connection::open(&fixture.db).unwrap();
+        let transaction = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let mut replacement = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        replacement
+            .send(text(hello(
+                &fixture.root(),
+                fixture.mesh.credential.as_bytes(),
+            )))
+            .await
+            .unwrap();
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+        replacement
+            .send(text(json!({"type":"list","id":"before-commit"})))
+            .await
+            .unwrap();
+        generic_close(&mut replacement, 1002, "protocol error").await;
+        transaction.rollback().unwrap();
+        incumbent
+            .send(text(json!({"type":"list","id":"incumbent"})))
+            .await
+            .unwrap();
+        assert_eq!(reply(&mut incumbent).await["id"], "incumbent");
+        assert_eq!(fixture.generation_and_online(), (1, 1));
+        assert!(!fixture.stop().await.contains(&Phase::ConnectCommitted));
+    })
+    .await
+    .expect("pre-ready read must win while SQLite is busy");
+}
+
+#[tokio::test]
 async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;
@@ -369,12 +420,10 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
             .await
             .unwrap();
         assert_eq!(reply(&mut winner).await["type"], "relay_ready");
-        assert!(
-            loser
-                .next()
-                .await
-                .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_))))
-        );
+        assert!(loser
+            .next()
+            .await
+            .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
         let db = rusqlite::Connection::open(&fixture.db).unwrap();
         assert_eq!(
             db.query_row("SELECT active_generation, online FROM devices", [], |row| {
@@ -390,12 +439,10 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
             .unwrap();
         assert_eq!(reply(&mut winner).await["id"], "winner");
         fixture.clock.manual().unwrap().advance(VALIDITY);
-        assert!(
-            winner
-                .next()
-                .await
-                .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_))))
-        );
+        assert!(winner
+            .next()
+            .await
+            .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
         // An upgraded socket that never sends its hello must be joined too.
         let mut stalled = fixture
             .dial(&fixture.mesh.device, fixture.pin)
@@ -416,8 +463,8 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
 #[tokio::test]
 async fn relay_closes_invalid_frames_at_each_wire_phase() {
     use tokio_tungstenite::tungstenite::protocol::frame::{
-        Frame, FrameHeader,
         coding::{Data, OpCode},
+        Frame, FrameHeader,
     };
     fn compressed_text() -> Message {
         Message::Frame(Frame::from_payload(
