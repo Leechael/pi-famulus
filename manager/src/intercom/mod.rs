@@ -13,6 +13,7 @@ mod frame;
 mod herdr;
 mod http;
 mod idle;
+mod ingress;
 mod link;
 mod link_rpc;
 mod liveness;
@@ -22,6 +23,9 @@ pub mod native;
 pub mod port;
 mod engine;
 pub(crate) mod prekey;
+mod replay;
+#[cfg(test)]
+pub(crate) mod relay_link;
 mod service;
 mod tls;
 mod webhook;
@@ -606,7 +610,14 @@ impl Runtime {
         (rows, routes)
     }
     pub async fn directory(&self) -> Vec<Value> {
-        self.directory_with_routes().await.0
+        let rows = self.directory_with_routes().await.0;
+        #[cfg(test)]
+        let rows = {
+            let mut rows = rows;
+            relay_link::merge(self, &mut rows);
+            rows
+        };
+        rows
     }
     pub fn local_agent(&self, row: &Value) -> bool {
         (str_field(row, "machine_id").is_empty() || str_field(row, "machine_id") == self.machine)
@@ -753,8 +764,12 @@ impl Runtime {
         reply: &str,
         mode: &str,
     ) -> Result<Value, String> {
-        let (target, target_link) = self.resolve_with_link(to).await?;
         let origin = if from.is_empty() { reply } else { from };
+        #[cfg(test)]
+        if let Some(result) = relay_link::send(self, origin, to, body, mode).await {
+            return result;
+        }
+        let (target, target_link) = self.resolve_with_link(to).await?;
         self.send_resolved(
             origin,
             target,

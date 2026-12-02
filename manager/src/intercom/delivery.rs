@@ -164,6 +164,7 @@ const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct MeshDelivery {
     pub(super) from_link: LinkId,
     pub(super) peer_label: String,
+    pub(super) replay: Option<super::replay::Verified>,
     pub(super) frame: Value,
     pub(super) webhook_ack: Option<tokio::sync::oneshot::Receiver<()>>,
 }
@@ -197,7 +198,10 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     };
     let rt = rt.clone();
     handle.spawn(async move {
-        for MeshDelivery { from_link, frame, webhook_ack, .. } in frames {
+        for MeshDelivery { from_link, frame, replay, webhook_ack, .. } in frames {
+            if replay.is_some() {
+                continue;
+            }
             if let Some(ack) = webhook_ack {
                 let _ = ack.await;
             }
@@ -229,7 +233,17 @@ pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, targe
 // agent_read/agent_wait expose local session state and terminal contents.
 pub(super) const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
 async fn deliver(rt: Shared, delivery: MeshDelivery) {
-    let MeshDelivery { from_link: link_id, peer_label: label, frame: v, webhook_ack } = delivery;
+    let MeshDelivery {
+        from_link: link_id,
+        peer_label: label,
+        frame: v,
+        replay,
+        webhook_ack,
+    } = delivery;
+    if let Some(verified) = replay {
+        rt.inject_replay(verified, &label, &v).await;
+        return;
+    }
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
     if let Some(ack) = webhook_ack {

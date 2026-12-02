@@ -12,7 +12,7 @@ const TEST_LINK: LinkId = LinkId::Mesh([9u8; 32]);
 fn transport_runtime(cfg: Config) -> Shared {
     transport_runtime_on(cfg, crate::clock::Clock::default())
 }
-fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
+pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
     use std::{
         collections::{HashMap, HashSet, VecDeque},
         sync::Mutex,

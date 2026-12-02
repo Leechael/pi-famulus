@@ -153,7 +153,10 @@ pub(super) struct ConnectionState {
     pub(super) generation: u64,
     pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
     pub(super) written: HashSet<(u64, String)>,
+    #[cfg(test)]
+    pub(super) prewrite_loss: HashMap<(u64, String), oneshot::Sender<()>>,
     pub(super) peer_not_after: u64,
+    pub(super) mesh_root: String,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
@@ -164,7 +167,10 @@ impl ConnectionState {
         self.writer = None;
         self.pending.clear();
         self.written.clear();
+        #[cfg(test)]
+        self.prewrite_loss.clear();
         self.directory.clear();
+        self.mesh_root.clear();
         self.sent.clear();
     }
 
@@ -175,6 +181,8 @@ impl ConnectionState {
     ) -> Option<oneshot::Sender<Value>> {
         let key = (generation, id.to_string());
         self.written.remove(&key);
+        #[cfg(test)]
+        self.prewrite_loss.remove(&key);
         self.pending.remove(&key)
     }
 
@@ -192,6 +200,10 @@ impl ConnectionState {
             } else {
                 "unavailable"
             };
+            #[cfg(test)]
+            if let Some(proof) = self.prewrite_loss.remove(&(gen, pid.clone())) {
+                if code == "unavailable" { let _ = proof.send(()); }
+            }
             let _ = tx.send(json!({
                 "type": "error",
                 "id": pid,
