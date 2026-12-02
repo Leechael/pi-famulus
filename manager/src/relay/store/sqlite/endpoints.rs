@@ -180,14 +180,19 @@ mod inbox {
         }
 
         // Confirm consumes a claim only after the hosting device returns a
-        // signed terminal result. Release consumes just the claim.
+        // signed terminal result, or discards the body without proof on an
+        // explicitly unknown result. Release consumes just the claim.
         pub(crate) async fn finish_endpoint(
             &self,
             lease: &ConnectionLease,
             claim: Claim,
             receipt: Option<Receipt>,
+            unknown: bool,
             root: Vec<u8>,
         ) -> Result<(), StoreError> {
+            if receipt.is_some() && unknown {
+                return Err(StoreError::InvalidInput);
+            }
             self.endpoint_transaction(lease, move |tx, lease, now| {
                 let (position, endpoint_id, generation, commitment): (i64, String, String, Vec<u8>) = tx.query_row(
                     "SELECT i.position, i.endpoint_id, i.endpoint_generation, i.commitment
@@ -214,9 +219,9 @@ mod inbox {
                     if owner.evidence != lease.credential { return Err(StoreError::InvalidInput); }
                     serde_json::to_string(receipt).map_err(|_| StoreError::InvalidInput)
                 }).transpose()?;
-                tx.execute("UPDATE endpoint_inbox SET submission=CASE WHEN ?2 IS NULL THEN submission ELSE NULL END,
+                tx.execute("UPDATE endpoint_inbox SET submission=CASE WHEN ?2 IS NULL AND NOT ?3 THEN submission ELSE NULL END,
                     receipt=?2, claim_generation=NULL, claim_connection=NULL, claim_nonce=NULL WHERE position=?1",
-                    params![position, receipt]).map_err(map_sql_error)?;
+                    params![position, receipt, unknown]).map_err(map_sql_error)?;
                 Ok(())
             }).await
         }
@@ -225,17 +230,19 @@ mod inbox {
             &self,
             lease: &ConnectionLease,
             message_id: String,
-        ) -> Result<(bool, Option<Receipt>), StoreError> {
+        ) -> Result<(bool, Option<Receipt>, bool), StoreError> {
             if !crate::relay::submission::message_id(&message_id) {
                 return Err(StoreError::InvalidInput);
             }
             self.endpoint_transaction(lease, move |tx, lease, now| {
-                let (live, receipt): (bool, Option<String>) = tx
+                let (live, receipt, unknown): (bool, Option<String>, bool) = tx
                     .query_row(
-                        "SELECT expires_at_ms>?4, receipt FROM endpoint_inbox WHERE tenant_id=?1
+                        "SELECT expires_at_ms>?4, receipt,
+                            expires_at_ms>?4 AND submission IS NULL AND receipt IS NULL
+                        FROM endpoint_inbox WHERE tenant_id=?1
                      AND origin_device_id=?2 AND message_id=?3",
                         params![lease.tenant_id, lease.device_id, message_id, now],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(map_sql_error)?
@@ -245,6 +252,7 @@ mod inbox {
                     receipt
                         .map(|r| serde_json::from_str(&r).map_err(|_| StoreError::Corrupt))
                         .transpose()?,
+                    unknown,
                 ))
             })
             .await

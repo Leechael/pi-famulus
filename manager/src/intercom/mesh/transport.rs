@@ -3393,6 +3393,7 @@ mod tests {
         let mut rt = runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
             name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
         });
         up(&rt);
         let poisoned_id = "peer-controlled outcome unknown";
@@ -3412,6 +3413,7 @@ mod tests {
         let mut rt = runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
             name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
         });
         let id = LinkId::Mesh([1; 32]);
         let (writer, mut receipts) = tokio::sync::mpsc::channel(1);

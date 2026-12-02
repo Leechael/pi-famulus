@@ -30,7 +30,8 @@ backups or SQLite storage).
 | Absent → queued | Authenticated sender | Exact current owner/generation and origin-scoped message commitment |
 | Queued → claimed | Current owner lease | Live FIFO head; random claim nonce scoped to the lease |
 | Claimed → queued | Owner release or replacement lease | Old lease/nonce cannot settle |
-| Claimed → delivered/dropped | Owner confirms after HTTP outcome | Owner signature binds endpoint, generation, origin, message ID and content commitment |
+| Claimed → delivered/dropped | Owner confirms HTTP success or proves no transmission | Owner signature binds endpoint, generation, origin, message ID and content commitment |
+| Claimed → unknown | Owner cannot prove the HTTP outcome, including on crash recovery | No signature and no repeat POST; the relay clears the body so the next item can progress |
 | Pending → expired → collected | Deadline / Store maintenance | No new delivery after expiry; bounded GC and separate dedup retention |
 
 The owner reserves a POST durably before invoking the webhook transport.

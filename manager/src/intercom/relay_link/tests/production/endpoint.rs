@@ -76,6 +76,12 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         url: hook_url.clone(),
         secret: SECRET.into(),
         auth: "hmac".into(),
+        relay_plaintext: true,
+    });
+    owner_cfg.endpoints.push(Endpoint {
+        name: "private".into(),
+        relay_plaintext: false,
+        ..owner_cfg.endpoints[0].clone()
     });
     let identity::MeshIdentity::Ready(owner_identity) =
         identity::load_mesh(&owner_cfg.state_dir.join("mesh"))
@@ -111,7 +117,8 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         &owner,
     )
     .await;
-    for unqualified in ["alerts", HOOK, "aler", "webhook/ale@hook-owner"] {
+    let private = format!("webhook/private@{owner}");
+    for unqualified in ["alerts", HOOK, "aler", "webhook/ale@hook-owner", &private] {
         let response = tx
             .request(json!({"op":"send","to":unqualified,"body":BODY}))
             .await;
@@ -122,6 +129,7 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         .request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":BODY}))
         .await;
     assert_eq!(sent["status"], "queued", "{sent}");
+    assert_eq!(sent["authority"], "relay", "{sent}");
     assert_eq!(sent["last_hop"], "unencrypted");
     let mid = sent["message_id"].as_str().unwrap();
     let raw = persisted_submission(&f, mid);
@@ -162,10 +170,9 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     assert_eq!(receipt["status"], "delivered", "{receipt}");
     assert_eq!(receipt["last_hop"], "unencrypted");
     assert_eq!(receipt["owner_device"], owner);
-    assert_eq!(
-        wait_status(&sender_cfg, mid, "delivered").await["last_hop"],
-        "unencrypted"
-    );
+    let proven = wait_status(&sender_cfg, mid, "delivered").await;
+    assert_eq!(proven["last_hop"], "unencrypted");
+    assert_eq!(proven["authority"], "relay");
 
     let allow = json!({"op":"endpoint_ingress","endpoint":HOOK,"secret":SECRET,"to":TARGET,"body":"a reply"});
     let mut wrong = allow.clone();
@@ -280,6 +287,25 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
             .0,
         protocol::Status::Delivered
     );
+    // Receiving an HTTP rejection proves that the request reached a server,
+    // not that the webhook avoided its side effect. Do not sign "dropped".
+    let failed = tx.request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"ambiguous"})).await;
+    let failed_mid = failed["message_id"].as_str().unwrap();
+    assert_eq!(failed["status"], "queued", "{failed}");
+    let (_, _, mut webhook) = post(&listener).await;
+    webhook.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    let unknown = wait_status(&sender_cfg, failed_mid, "unknown").await;
+    assert_eq!(unknown["authority"], "relay");
+    assert!(row(&f, "SELECT receipt IS NULL AND submission IS NULL FROM endpoint_inbox WHERE message_id=?1", failed_mid));
+
+    // A subsequent item for the same endpoint must not be blocked by the
+    // unsigned completion. Refusal to connect is proven pre-transmission.
+    drop(listener);
+    let refused = tx.request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"no connection"})).await;
+    let refused_mid = refused["message_id"].as_str().unwrap();
+    assert_eq!(refused["status"], "queued", "{refused}");
+    assert_eq!(wait_status(&sender_cfg, refused_mid, "dropped").await["authority"], "relay");
+
     hosting.shutdown().await;
     sender.shutdown().await;
     std::fs::remove_dir(owner_cfg.sock.parent().unwrap()).unwrap();

@@ -512,8 +512,12 @@ impl Port {
             "message_status" => {
                 if let Some((status, updated, inbound)) = self.rt.endpoint_message_status(str_field(req, "message_id")) {
                     let mut output = json!({"message_id":req["message_id"],"status":status,"updated_at":updated,
-                        "last_hop":crate::relay::endpoint::LAST_HOP,"authority":"relay"});
-                    if inbound { output["unverified_source"] = json!(true); }
+                        "last_hop":crate::relay::endpoint::LAST_HOP});
+                    if inbound {
+                        output["unverified_source"] = json!(true);
+                    } else {
+                        output["authority"] = json!("relay");
+                    }
                     return Ok(output);
                 }
                 let mut s = self.rt.state.lock().unwrap();

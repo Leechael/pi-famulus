@@ -279,7 +279,7 @@ async fn drive(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let deliveries = relay_lanes(&rt, &handle);
-    let mut posts = tokio::task::JoinSet::new();
+    let mut posts = tokio::task::JoinSet::<(_, endpoint::Finish)>::new();
     let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
     endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stop = rt.stop.subscribe();
@@ -325,14 +325,16 @@ async fn drive(
                     Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
                 },
                 done = posts.join_next(), if !posts.is_empty() => {
-                    let (claim, receipt) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
+                    let (claim, finish) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
+                    let (receipt, unknown) = finish.parts();
                     let _ = call(&mut client, Request::EndpointFinish {
-                        v: VERSION, id: rpc_id(), claim, receipt,
+                        v: VERSION, id: rpc_id(), claim, receipt, unknown,
                     }).await?;
                 }
                 _ = endpoint_poll.tick(), if matches!(&handle.crypto, Crypto::Hpke(_)) => {
                     endpoint::poll_receipt(&rt, &handle, &mut client).await?;
-                    if posts.is_empty() && !rt.cfg.endpoints.is_empty() && rt.cfg.remote_messages != "refuse" {
+                    if posts.is_empty() && rt.cfg.endpoints.iter().any(|ep| ep.relay_plaintext)
+                        && rt.cfg.remote_messages != "refuse" {
                         endpoint::claim(&rt, &handle, &mut client, &mut posts).await?;
                     }
                 }

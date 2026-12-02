@@ -102,6 +102,8 @@ pub struct Endpoint {
     pub secret: String,
     #[serde(default = "hmac_auth")]
     pub auth: String,
+    #[serde(default, rename = "relayPlaintext")]
+    pub relay_plaintext: bool,
 }
 fn hmac_auth() -> String {
     "hmac".into()
@@ -529,6 +531,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.endpoints[0].auth, "hmac");
+        assert!(!parsed.endpoints[0].relay_plaintext);
+        let opts_in: Endpoint = serde_json::from_value(serde_json::json!({
+            "name":"hook","url":"https://x","relayPlaintext":true
+        })).unwrap();
+        assert!(opts_in.relay_plaintext);
         let wire = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(
             serde_json::from_value::<Config>(wire).unwrap(),
@@ -641,6 +648,7 @@ mod tests {
                 url: url.into(),
                 secret: secret.into(),
                 auth: "bearer".into(),
+                relay_plaintext: false,
             }],
             ..Config::default()
         };
@@ -673,6 +681,7 @@ mod tests {
                 url: "https://hooks.example.com/x".into(),
                 secret: String::new(),
                 auth: "bearer".into(),
+                relay_plaintext: false,
             }],
             ..Config::default()
         };

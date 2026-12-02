@@ -331,7 +331,7 @@ impl Ledger {
             .map_err(|_| Unavailable)?;
         row.map(|(status, updated, ingress)| {
             Ok((
-                status,
+                if status == "settled_unknown" { "unknown".into() } else { status },
                 updated.try_into().map_err(|_| Unavailable)?,
                 ingress,
             ))

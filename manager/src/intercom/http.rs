@@ -1383,8 +1383,12 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
             }
             if let Some((status, updated, inbound)) = rt.endpoint_message_status(id) {
                 let mut output = json!({"messageId":id,"status":status,"updatedAt":rfc3339(updated),
-                    "last_hop":crate::relay::endpoint::LAST_HOP,"authority":"relay"});
-                if inbound { output["unverified_source"] = json!(true); }
+                    "last_hop":crate::relay::endpoint::LAST_HOP});
+                if inbound {
+                    output["unverified_source"] = json!(true);
+                } else {
+                    output["authority"] = json!("relay");
+                }
                 return Ok(output);
             }
             let mut state = rt.state.lock().unwrap();

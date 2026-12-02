@@ -409,6 +409,7 @@ async fn webhook_secrets_are_never_sent_over_cleartext_to_a_remote_host() {
         url: "http://192.0.2.1:9/hook".into(),
         secret: "secret".into(),
         auth: "bearer".into(),
+        relay_plaintext: false,
     };
     let message = WebhookMessage {
         id: "id",

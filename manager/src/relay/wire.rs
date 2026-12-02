@@ -50,6 +50,8 @@ pub(crate) enum Request {
         id: String,
         claim: endpoint::Claim,
         receipt: Option<endpoint::Receipt>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unknown: bool,
     },
     EndpointStatus {
         v: u8,
@@ -157,6 +159,8 @@ pub(crate) enum Outcome {
     EndpointState {
         live: bool,
         receipt: Option<endpoint::Receipt>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unknown: bool,
     },
     ReceiptAck {
         message_id: String,
