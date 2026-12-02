@@ -854,12 +854,19 @@ impl Store for SqliteStore {
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
             let now = checked_i64(clock.now_ms())?;
-            let not_before = checked_i64(lease.credential.not_before_ms)?;
-            let not_after = checked_i64(lease.credential.not_after_ms)?;
-            if now < not_before || now >= not_after {
+            let lease_not_before = checked_i64(lease.credential.not_before_ms)?;
+            let lease_not_after = checked_i64(lease.credential.not_after_ms)?;
+            if now < lease_not_before || now >= lease_not_after {
                 return Err(StoreError::CredentialExpired);
             }
             if message.signed_sender_device_id != lease.device_id {
+                return Err(StoreError::InvalidInput);
+            }
+            let not_before = checked_i64(message.sender_credential.not_before_ms)?;
+            let not_after = checked_i64(message.sender_credential.not_after_ms)?;
+            if not_before >= not_after || message.sender_credential.signed_bytes.is_empty()
+                || message.sender_credential.signed_bytes.len() > 16 * 1024
+            {
                 return Err(StoreError::InvalidInput);
             }
             let skew = checked_i64(CLOCK_SKEW_MS)?;
@@ -888,7 +895,7 @@ impl Store for SqliteStore {
                     params![lease.tenant_id, message.id, lease.device_id, message.to_session,
                         message.expected_recipient_device_id, message.from_session, message.reply_to,
                         message.from_mode, message.payload, signed_created, signed_expiry,
-                        not_before, not_after, lease.credential.signed_bytes],
+                        not_before, not_after, message.sender_credential.signed_bytes],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
@@ -965,7 +972,7 @@ impl Store for SqliteStore {
                     "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms,\n                       sender_not_before_ms, sender_credential, signed_created_at_ms, signed_expires_at_ms, receipt_deadline_ms, envelope_commitment)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                     params![lease.tenant_id, message.id, lease.device_id, message.to_session, to_device_id,
                         message.from_session, message.reply_to, message.from_mode, message.payload,
-                        status.as_str(), not_after, now, expires_at, not_before, lease.credential.signed_bytes,
+                        status.as_str(), not_after, now, expires_at, not_before, message.sender_credential.signed_bytes,
                         signed_created, signed_expiry, receipt_deadline, &Sha256::digest(&message.payload)[..]],
                 )
                 .map_err(map_sql_error)?;

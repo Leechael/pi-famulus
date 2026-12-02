@@ -156,6 +156,8 @@ pub struct NewMessage {
     pub id: MessageId,
     // The caller verifies these values against the signed outer envelope.
     pub signed_sender_device_id: DeviceId,
+    /// Exact verified envelope signer credential, independent of the active lease credential.
+    pub sender_credential: MemberCredentialEvidence,
     pub expected_recipient_device_id: DeviceId,
     pub signed_created_at_ms: u64,
     pub signed_expires_at_ms: u64,

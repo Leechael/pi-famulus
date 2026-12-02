@@ -172,6 +172,7 @@ fn message(id: &str, to: &str, payload: &[u8]) -> NewMessage {
     NewMessage {
         id: id.into(),
         signed_sender_device_id: "sender".into(),
+        sender_credential: device("tenant", "sender", 10_000_000_000).credential,
         expected_recipient_device_id: "recipient".into(),
         signed_created_at_ms: 1_000,
         signed_expires_at_ms: 1_000 + QUEUE_TTL_MS + CLOCK_SKEW_MS,
@@ -386,6 +387,7 @@ async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
             &sender,
             NewMessage {
                 signed_expires_at_ms: 2_000,
+                sender_credential: sender.credential().clone(),
                 ..message("expires", "pi/recipient", b"opaque")
             },
         )
@@ -429,6 +431,7 @@ async fn sqlite_store_rejects_submit_at_sender_expiry_equality() {
                 &sender,
                 NewMessage {
                     signed_expires_at_ms: 2_000,
+                    sender_credential: sender.credential().clone(),
                     ..message("at-boundary", "pi/recipient", b"opaque")
                 }
             )
@@ -1244,6 +1247,7 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
             &sender,
             NewMessage {
                 signed_expires_at_ms: 2_000,
+                sender_credential: sender.credential().clone(),
                 ..message("renewal", "pi/recipient", b"opaque")
             },
         )
@@ -1275,7 +1279,8 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
         .await
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
-    let original = sender.credential().clone();
+    let original = device("tenant", "sender", 8_999 + CLOCK_SKEW_MS).credential;
+    assert_ne!(sender.credential(), &original);
     publish(&store, &sender, vec![session("pi/sender")])
         .await
         .unwrap();
@@ -1283,22 +1288,42 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
     let stale = connect(&store, "tenant", "stale", "stale").await;
     let mut request = message("pin", "pi/recipient", b"opaque evidence");
     request.expected_recipient_device_id = stale.device_id().into();
+    request.sender_credential = original.clone();
     request.signed_expires_at_ms = 9_000;
     request.from_session = Some("pi/sender".into());
     request.reply_to = Some("pi/return".into());
-    // Both calls compete for a formerly absent session: neither order may route
-    // a stale handle to the device that wins ownership.
-    let (published, submit) = tokio::join!(
-        publish(&store, &recipient, vec![session("pi/recipient")]),
-        store.submit(&sender, request.clone()),
+    // Order 1: submission comes first, while ownership is still absent.
+    assert_eq!(
+        store.submit(&sender, request.clone()).await,
+        Err(StoreError::NotFound)
     );
-    assert_eq!(published.unwrap().applied, ["pi/recipient"]);
-    assert_eq!(submit, Err(StoreError::NotFound));
+    assert_eq!(
+        publish(&store, &recipient, vec![session("pi/recipient")])
+            .await
+            .unwrap()
+            .applied,
+        ["pi/recipient"]
+    );
+    // Order 2: ownership already exists, but the expected device is wrong.
+    // A losing publisher cannot transfer the winner's durable ownership.
+    assert_eq!(
+        publish(&store, &stale, vec![session("pi/recipient")])
+            .await
+            .unwrap()
+            .conflicts,
+        ["pi/recipient"]
+    );
     assert_eq!(
         store.submit(&sender, request.clone()).await,
         Err(StoreError::NotFound)
     );
     request.expected_recipient_device_id = recipient.device_id().into();
+    let mut online = request.clone();
+    online.id = "positive-online".into();
+    assert_eq!(
+        store.submit(&sender, online).await.unwrap().status,
+        MessageStatus::Accepted
+    );
     store.disconnect(&recipient).await.unwrap();
     let accepted = store.submit(&sender, request.clone()).await.unwrap();
     assert_eq!(accepted.status, MessageStatus::Queued);
@@ -1327,8 +1352,20 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
         )
         .await
         .unwrap();
+    let retry = store.submit(&renewed, request.clone()).await.unwrap();
+    assert!(retry.deduplicated);
+    assert_eq!(retry.status, MessageStatus::Queued);
+    assert!(retry.initial_receipt_token.is_none());
+    let mut changed_payload = request.clone();
+    changed_payload.payload.push(0);
     assert_eq!(
-        store.submit(&renewed, request.clone()).await,
+        store.submit(&renewed, changed_payload).await,
+        Err(StoreError::MessageConflict)
+    );
+    let mut changed_credential = request.clone();
+    changed_credential.sender_credential.signed_bytes.push(0);
+    assert_eq!(
+        store.submit(&renewed, changed_credential).await,
         Err(StoreError::MessageConflict)
     );
     drop(store);
@@ -1340,10 +1377,15 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
     publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    let delivered = store.claim_outbound(&recipient, 1).await.unwrap();
-    let [Outbound::Delivery(attempt)] = delivered.as_slice() else {
-        panic!("expected one delivery")
-    };
+    let delivered = store.claim_outbound(&recipient, 2).await.unwrap();
+    assert_eq!(delivered.len(), 2);
+    let attempt = delivered
+        .iter()
+        .find_map(|outbound| match outbound {
+            Outbound::Delivery(attempt) if attempt.message_id == request.id => Some(attempt),
+            _ => None,
+        })
+        .expect("offline admission did not reopen to the pinned recipient");
     assert_eq!(attempt.message_id, request.id);
     assert_eq!(attempt.origin_device_id, "sender");
     assert_eq!(attempt.recipient_device_id, "recipient");
@@ -1392,7 +1434,8 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         .connect(auth, ConnectionId("sender".into()))
         .await
         .unwrap();
-    let request = |created, expiry| NewMessage {
+    let request = |sender: &ConnectionLease, created, expiry| NewMessage {
+        sender_credential: sender.credential().clone(),
         signed_created_at_ms: created,
         signed_expires_at_ms: expiry,
         ..message("signed-bounds", "pi/recipient", b"opaque")
@@ -1400,22 +1443,26 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
     let check = |req, expected| async {
         assert_eq!(store.submit(&sender, req).await, Err(expected));
     };
-    check(request(now + 2, now + 1), StoreError::InvalidInput).await;
+    check(request(&sender, now + 2, now + 1), StoreError::InvalidInput).await;
     check(
-        request(now, now + QUEUE_TTL_MS + CLOCK_SKEW_MS + 1),
+        request(&sender, now, now + QUEUE_TTL_MS + CLOCK_SKEW_MS + 1),
         StoreError::InvalidInput,
     )
     .await;
     check(
-        request(now - 101 - CLOCK_SKEW_MS, now + 1),
+        request(&sender, now - 101 - CLOCK_SKEW_MS, now + 1),
         StoreError::InvalidInput,
     )
     .await;
-    check(request(now - 100, now), StoreError::CredentialExpired).await;
+    check(
+        request(&sender, now - 100, now),
+        StoreError::CredentialExpired,
+    )
+    .await;
     check(
         NewMessage {
             signed_sender_device_id: "other".into(),
-            ..request(now, now + 1)
+            ..request(&sender, now, now + 1)
         },
         StoreError::InvalidInput,
     )
@@ -1432,7 +1479,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         store
             .submit(
                 &sender,
-                request(limit - QUEUE_TTL_MS + 1, limit - CLOCK_SKEW_MS)
+                request(&sender, limit - QUEUE_TTL_MS + 1, limit - CLOCK_SKEW_MS)
             )
             .await,
         Err(StoreError::InvalidInput),
@@ -1442,7 +1489,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         store
             .submit(
                 &sender,
-                request(limit - QUEUE_TTL_MS, limit - CLOCK_SKEW_MS)
+                request(&sender, limit - QUEUE_TTL_MS, limit - CLOCK_SKEW_MS)
             )
             .await,
         Err(StoreError::InvalidInput)
@@ -1451,7 +1498,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         store
             .submit(
                 &sender,
-                request(limit - QUEUE_TTL_MS - CLOCK_SKEW_MS, limit)
+                request(&sender, limit - QUEUE_TTL_MS - CLOCK_SKEW_MS, limit)
             )
             .await,
         Err(StoreError::InvalidInput)
@@ -1464,7 +1511,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         .await
         .unwrap();
     assert_eq!(
-        store.submit(&sender, request(now, now + 1)).await,
+        store.submit(&sender, request(&sender, now, now + 1)).await,
         Err(StoreError::InvalidInput)
     );
     let sender = store
@@ -1476,7 +1523,10 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         .unwrap();
     assert_eq!(
         store
-            .submit(&sender, request(now, now + 100 + CLOCK_SKEW_MS + 1))
+            .submit(
+                &sender,
+                request(&sender, now, now + 100 + CLOCK_SKEW_MS + 1)
+            )
             .await,
         Err(StoreError::InvalidInput)
     );
@@ -1484,7 +1534,11 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         store
             .submit(
                 &sender,
-                request(now + 100 + CLOCK_SKEW_MS, now + 100 + CLOCK_SKEW_MS)
+                request(
+                    &sender,
+                    now + 100 + CLOCK_SKEW_MS,
+                    now + 100 + CLOCK_SKEW_MS
+                )
             )
             .await,
         Err(StoreError::InvalidInput),
@@ -1492,7 +1546,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
     );
     assert!(
         store
-            .submit(&sender, request(now, now + 100 + CLOCK_SKEW_MS))
+            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
             .await
             .is_ok()
     );
@@ -1503,7 +1557,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
     assert_eq!(attempt.dispatch_deadline_ms, now + 100);
     assert_eq!(attempt.signed_expires_at_ms, now + 100 + CLOCK_SKEW_MS);
     clock.manual().unwrap().advance(100);
-    let mut new = request(now, now + 101);
+    let mut new = request(&sender, now, now + 101);
     new.id = "current-time".into();
     assert_eq!(
         store.submit(&sender, new).await,
@@ -1511,7 +1565,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
     );
     assert_eq!(
         store
-            .submit(&sender, request(now, now + 100 + CLOCK_SKEW_MS))
+            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
             .await,
         Err(StoreError::CredentialExpired)
     );
@@ -1685,6 +1739,7 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
             &second,
             NewMessage {
                 signed_sender_device_id: second.device_id().into(),
+                sender_credential: second.credential().clone(),
                 ..message("same", "pi/recipient", b"second")
             },
         )
