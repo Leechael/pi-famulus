@@ -325,6 +325,37 @@ async fn sqlite_store_queues_offline_and_replays_on_reconnect() {
 }
 
 #[tokio::test]
+async fn sqlite_store_rejects_new_submissions_at_recipient_manifest_expiry() {
+    let path = TestPath::new("expired-target-manifest");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let mut manifest = manifest_fixture(&recipient, 1, vec![session("pi/recipient")]);
+    manifest.evidence.signed_expires_at_ms = 1_010;
+    store.replace_sessions(&recipient, manifest).await.unwrap();
+    store.disconnect(&recipient).await.unwrap();
+    store
+        .submit(&sender, message("before", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    clock.manual().unwrap().advance(10);
+    assert_eq!(
+        store
+            .submit(&sender, message("at-expiry", "pi/recipient", b"opaque"))
+            .await,
+        Err(StoreError::NotFound)
+    );
+    let retry = store
+        .submit(&sender, message("before", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert!(retry.deduplicated);
+}
+
+#[tokio::test]
 async fn sqlite_store_backfills_delivered_receipt_after_sender_reconnect() {
     let path = TestPath::new("receipt");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
