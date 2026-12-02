@@ -1225,6 +1225,7 @@ async fn admit(
             );
             state.mesh.live_sockets = state.mesh.live_sockets.saturating_add(1);
             state.mesh.mesh_links = state.links.mesh_count();
+            state.mesh.wake.notify_waiters();
             attach_status(
                 &mut state.mesh,
                 configured_address.clone(),
@@ -1775,8 +1776,9 @@ async fn drive_session(
     let (tx, mut rx) = mpsc::channel::<crate::intercom::Push>(128);
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
+    let writer = SocketWriter { rt: &rt, peer_id, generation, out: out_tx, wake: &wake };
     loop {
-        let parked = {
+        {
             let mut state = rt.state.lock().unwrap();
             let Some(link) = state.links.try_get_mut(id) else {
                 drop(state);
@@ -1793,15 +1795,17 @@ async fn drive_session(
                 state.mesh.mesh_links = state.links.mesh_count();
                 break;
             }
-            std::mem::take(&mut link.control_outbox)
+        }
+        let Ok(permit) = writer.reserve().await else {
+            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+            return;
         };
-        for frame in parked {
-            if enqueue_write(out_tx, Message::Text(frame.to_string().into()))
-                .await
-                .is_err()
-            {
-                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
-                return;
+        // Don't remove parked controls until the writer has capacity. In
+        // particular, an aborted reload must leave the rest of the deque intact.
+        let mut state = rt.state.lock().unwrap();
+        if let Some(link) = state.links.try_get_mut(id).filter(|link| link.connection.generation == generation) {
+            if let Some(frame) = link.control_outbox.pop_front() {
+                permit.send(Message::Text(frame.to_string().into()));
             }
         }
     }
@@ -1843,7 +1847,7 @@ async fn drive_session(
     let mut snapshot_oversize_logged = false;
     if !publish_snapshot(
         &rt,
-        out_tx,
+        &writer,
         &mut last_snapshot,
         &mut last_publish_ms,
         &mut snapshot_oversize_logged,
@@ -1887,7 +1891,7 @@ async fn drive_session(
         if now >= snap_deadline {
             if !publish_snapshot(
                 &rt,
-                out_tx,
+                &writer,
                 &mut last_snapshot,
                 &mut last_publish_ms,
                 &mut snapshot_oversize_logged,
@@ -1952,7 +1956,7 @@ async fn drive_session(
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() => {
-                if out_tx.try_send(Message::Ping(Vec::new().into())).is_err() {
+                if writer.send(Message::Ping(Vec::new().into())).await.is_err() {
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
@@ -1969,7 +1973,7 @@ async fn drive_session(
                     && !str_field(&packet.value, "reply_to").is_empty()
                     && !publish_snapshot(
                         &rt,
-                        out_tx,
+                        &writer,
                         &mut last_snapshot,
                         &mut last_publish_ms,
                         &mut snapshot_oversize_logged,
@@ -1979,8 +1983,8 @@ async fn drive_session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
-                if !queue_packet(&rt, id, peer_id, generation, out_tx, packet) {
-                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                if let Err(packet) = queue_packet(&writer, id, packet).await {
+                    teardown_with_packet(&rt, id, peer_id, &fp, generation, &mut rx, Some(packet));
                     return;
                 }
             }
@@ -1992,7 +1996,7 @@ async fn drive_session(
                 }
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
-                        if out_tx.try_send(Message::Pong(payload)).is_err() {
+                        if writer.send(Message::Pong(payload)).await.is_err() {
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         }
@@ -2063,7 +2067,7 @@ async fn drive_session(
                                     "code": "unavailable",
                                     "message": "mesh operation capacity reached; retry later"
                                 });
-                                if out_tx.try_send(Message::Text(reply.to_string().into())).is_err() {
+                                if writer.send(Message::Text(reply.to_string().into())).await.is_err() {
                                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                                     return;
                                 }
@@ -2106,26 +2110,66 @@ fn close_protocol(out: &mpsc::Sender<Message>) {
     })));
 }
 
-fn queue_packet(
-    rt: &Shared,
-    id: LinkId,
+struct SocketWriter<'a> {
+    rt: &'a Shared,
     peer_id: [u8; 32],
     generation: u64,
-    out: &mpsc::Sender<Message>,
-    packet: crate::intercom::Push,
-) -> bool {
-    let Ok(permit) = out.try_reserve() else {
-        return false;
-    };
-    let text = packet.value.to_string();
-    let mut state = rt.state.lock().unwrap();
-    if state.mesh.arbitration.get(&peer_id).is_none_or(|row| row.generation != generation) {
-        return false;
+    out: &'a mpsc::Sender<Message>,
+    wake: &'a Notify,
+}
+
+impl SocketWriter<'_> {
+    async fn reserve(&self) -> Result<mpsc::Permit<'_, Message>, ()> {
+        let mut stop = self.rt.stop.subscribe();
+        let reserve = self.out.reserve();
+        tokio::pin!(reserve);
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            loop {
+                let changed = self.wake.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if *stop.borrow() || stale_generation(self.rt, self.peer_id, self.generation) {
+                    return Err(());
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Err(()),
+                    _ = &mut changed => continue,
+                    permit = &mut reserve => return permit.map_err(|_| ()),
+                }
+            }
+        }).await.map_err(|_| ())?
     }
-    let Some(link) = state.links.try_get_mut(id) else { return false };
+
+    async fn send(&self, message: Message) -> Result<(), ()> {
+        let permit = self.reserve().await?;
+        let state = self.rt.state.lock().unwrap();
+        if state.mesh.arbitration.get(&self.peer_id).is_none_or(|row| row.generation != self.generation) {
+            return Err(());
+        }
+        permit.send(message);
+        Ok(())
+    }
+}
+
+async fn queue_packet(
+    writer: &SocketWriter<'_>,
+    id: LinkId,
+    packet: crate::intercom::Push,
+) -> Result<(), crate::intercom::Push> {
+    let Ok(permit) = writer.reserve().await else {
+        return Err(packet);
+    };
+    let generation = writer.generation;
+    let text = packet.value.to_string();
+    let mut state = writer.rt.state.lock().unwrap();
+    if state.mesh.arbitration.get(&writer.peer_id).is_none_or(|row| row.generation != generation) {
+        return Err(packet);
+    }
+    let Some(link) = state.links.try_get_mut(id) else { return Err(packet) };
     let connection = &mut link.connection;
     if connection.generation != generation || connection.writer.is_none() {
-        return false;
+        return Err(packet);
     }
     let rpc_id = str_field(&packet.value, "id");
     if !rpc_id.is_empty() && packet.value["rpc_reply"] != true && !engine::is_control(&packet.value) {
@@ -2133,14 +2177,14 @@ fn queue_packet(
         // The caller may already have timed out/cancelled while this packet
         // waited in the session inbox. Don't write a settled request.
         if !connection.pending.contains_key(&key) {
-            return true;
+            return Ok(());
         }
         connection.written.insert(key);
     }
     // Sending through a reserved slot is synchronous. Keep it in the same
     // critical section as the written mark and generation check.
     permit.send(Message::Text(text.into()));
-    true
+    Ok(())
 }
 
 pub(in crate::intercom) fn note_local_sessions_changed(rt: &Shared) {
@@ -2154,7 +2198,7 @@ async fn enqueue_write(out: &mpsc::Sender<Message>, message: Message) -> Result<
 
 async fn publish_snapshot(
     rt: &Shared,
-    out: &mpsc::Sender<Message>,
+    writer: &SocketWriter<'_>,
     last: &mut String,
     last_ms: &mut u64,
     oversize_logged: &mut bool,
@@ -2183,7 +2227,7 @@ async fn publish_snapshot(
     if encoded == *last && now.saturating_sub(*last_ms) < SNAPSHOT_REFRESH_MS {
         return true;
     }
-    if out.try_send(Message::Text(encoded.clone().into())).is_err() {
+    if writer.send(Message::Text(encoded.clone().into())).await.is_err() {
         return false;
     }
     *last = encoded;
@@ -2567,8 +2611,23 @@ fn teardown(
     generation: u64,
     rx: &mut mpsc::Receiver<crate::intercom::Push>,
 ) {
+    teardown_with_packet(rt, id, peer_id, fp, generation, rx, None);
+}
+
+fn teardown_with_packet(
+    rt: &Shared,
+    id: LinkId,
+    peer_id: [u8; 32],
+    fp: &str,
+    generation: u64,
+    rx: &mut mpsc::Receiver<crate::intercom::Push>,
+    packet: Option<crate::intercom::Push>,
+) {
     rx.close();
     let mut unsent = std::collections::VecDeque::new();
+    if let Some(packet) = packet.filter(|packet| engine::is_control(&packet.value)) {
+        unsent.push_back(packet.value);
+    }
     while let Ok(frame) = rx.try_recv() {
         if engine::is_control(&frame.value) {
             unsent.push_back(frame.value);
@@ -2596,7 +2655,7 @@ fn teardown(
         let mut stranded = std::collections::VecDeque::new();
         if let Some(writer) = writer {
             for frame in parked {
-                if writer.try_send(frame.clone().into()).is_err() {
+                if !stranded.is_empty() || writer.try_send(frame.clone().into()).is_err() {
                     stranded.push_back(frame);
                 }
             }
@@ -2889,13 +2948,44 @@ mod tests {
             (sent, unsent)
         };
         let packet = |id: &str| super::json!({"type":"send","id":id}).into();
-        assert!(super::queue_packet(&rt, id, peer_id, 1, &out, packet("sent")));
+        let wake = rt.state.lock().unwrap().mesh.wake.clone();
+        let writer = super::SocketWriter { rt: &rt, peer_id, generation: 1, out: &out, wake: &wake };
+        assert!(super::queue_packet(&writer, id, packet("sent")).await.is_ok());
         super::end_session(&rt, id, peer_id, "peer", 1);
         assert_eq!(sent.await.unwrap()["code"], "unknown");
         assert_eq!(unsent.await.unwrap()["code"], "unavailable");
         assert!(rx.try_recv().is_ok());
-        assert!(!super::queue_packet(&rt, id, peer_id, 1, &out, packet("unsent")));
+        assert!(super::queue_packet(&writer, id, packet("unsent")).await.is_err());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn writer_burst_waits_for_capacity_without_losing_the_link() {
+        use tokio::sync::mpsc;
+        let rt = runtime();
+        let peer_id = [4; 32];
+        let id = LinkId::Mesh(peer_id);
+        let (out, mut rx) = mpsc::channel(1);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.force_up(peer_id, id);
+            let link = state.links.insert(id);
+            link.connection.generation = 1;
+            link.connection.writer = Some(mpsc::channel(1).0);
+        }
+        let first = super::Message::Ping(vec![1].into());
+        out.try_send(first.clone()).unwrap();
+        let drain = tokio::spawn(async move {
+            assert_eq!(rx.recv().await.unwrap(), first);
+            rx.recv().await
+        });
+        let frame = super::json!({"type":"idle_cancel","subscription_id":"first"});
+        let wake = rt.state.lock().unwrap().mesh.wake.clone();
+        let writer = super::SocketWriter { rt: &rt, peer_id, generation: 1, out: &out, wake: &wake };
+        assert!(super::queue_packet(&writer, id, frame.clone().into()).await.is_ok());
+        let sent = tokio::time::timeout(Duration::from_secs(1), drain).await.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<super::Value>(sent.to_text().unwrap()).unwrap(), frame);
+        assert!(rt.state.lock().unwrap().mesh.peer_up(&peer_id));
     }
 
     #[test]
