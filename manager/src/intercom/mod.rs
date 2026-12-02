@@ -193,6 +193,7 @@ impl State {
 pub struct Runtime {
     pub cfg: Config,
     pub clock: crate::clock::Clock,
+    persistence: replay::Persistence,
     pub identity: Identity,
     pub machine: String,
     pub state: Mutex<State>,
@@ -430,6 +431,7 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     let (stop, _) = watch::channel(false);
     let (closing, _) = watch::channel(false);
     let runtime = Arc::new(Runtime {
+        persistence: Default::default(),
         cfg,
         clock,
         identity,

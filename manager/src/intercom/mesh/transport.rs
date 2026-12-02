@@ -2952,6 +2952,7 @@ mod tests {
     fn runtime() -> Shared {
         use std::collections::{HashMap, HashSet, VecDeque};
         Arc::new(Runtime {
+            persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
             identity: Identity {

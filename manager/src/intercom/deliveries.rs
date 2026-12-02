@@ -803,6 +803,7 @@ mod tests {
 
     fn runtime() -> Runtime {
         let rt = Runtime {
+            persistence: Default::default(),
             cfg: Config {
                 local_only: true,
                 mcp_listen: String::new(),

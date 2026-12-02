@@ -18,6 +18,7 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
         sync::Mutex,
     };
     let rt = Arc::new(Runtime {
+            persistence: Default::default(),
         cfg,
         clock,
         identity: Identity {

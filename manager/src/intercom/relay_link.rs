@@ -273,6 +273,7 @@ async fn drive(
     mut stopped: watch::Receiver<bool>,
 ) {
     let mut maintenance = tokio::time::interval(Duration::from_millis(100));
+    let mut receipt_due = Some(0); // Reconnect rediscovers durable work.
     let mut refresh = tokio::time::interval(Duration::from_secs(3));
     refresh.tick().await;
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -335,7 +336,12 @@ async fn drive(
                         endpoint::claim(&rt, &handle, &mut client, &mut posts).await?;
                     }
                 }
-                _ = maintenance.tick() => flush(&rt,&handle,&mut client).await?,
+                _ = rt.persistence.receipts.notified() => receipt_due = Some(0),
+                _ = maintenance.tick(), if receipt_due.is_some() => {
+                    if receipt_due.is_some_and(|due| due <= rt.clock.now_ms()) {
+                        receipt_due = flush(&rt, &handle, &mut client).await?;
+                    }
+                }
                 _ = refresh.tick() => {
                     if matches!(&handle.crypto, Crypto::Hpke(_)) {
                         publish(&rt, &handle, &mut client).await?;
@@ -351,10 +357,17 @@ async fn drive(
         Ok::<(), Invalid>(())
     };
     tokio::select! { biased; _ = stopped.changed() => {}, _ = stop.changed() => {}, _ = closing.changed() => {}, _ = run => {} }
-    drop(client);
     drop(inbox);
     deliveries.shutdown().await;
     posts.shutdown().await;
+    // A lost or unfinished RPC leaves unsent rows in SQLite for reconnect.
+    if *stop.borrow() || *closing.borrow() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            flush(&rt, &handle, &mut client),
+        ).await;
+    }
+    drop(client);
     let mut state = rt.state.lock().unwrap();
     if state
         .incoming
@@ -438,9 +451,11 @@ impl Handle {
     }
 
     fn active_config(&self, rt: &Runtime) -> bool {
-        !*rt.closing.borrow()
-            && !*rt.stop.borrow()
-            && self.identity_stamp == identity::mesh_stamp(&rt.cfg.state_dir)
+        !*rt.closing.borrow() && !*rt.stop.borrow() && self.same_identity(rt)
+    }
+
+    fn same_identity(&self, rt: &Runtime) -> bool {
+        self.identity_stamp == identity::mesh_stamp(&rt.cfg.state_dir)
     }
 }
 
@@ -654,13 +669,24 @@ pub(super) fn queue_receipt(
     });
 }
 
-async fn flush(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), Invalid> {
-    let items = rt
-        .with_ingress(|db| db.receipts(&h.scope, rt.clock.now_ms()))
+async fn receipt_io<T: Send + 'static>(
+    rt: &Shared,
+    f: impl FnOnce(&mut super::ingress::Ledger, u64) -> Result<T, super::ingress::Unavailable>
+        + Send + 'static,
+) -> Result<T, Invalid> {
+    let rt = rt.clone();
+    tokio::task::spawn_blocking(move || rt.with_ingress(|db| f(db, rt.clock.now_ms())))
+        .await
         .map_err(|_| Invalid)?
-        .map_err(|_| Invalid)?;
+        .map_err(|_| Invalid)?
+        .map_err(|_| Invalid)
+}
+
+async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u64>, Invalid> {
+    let scope = h.scope.clone();
+    let items = receipt_io(rt, move |db, now| db.receipts(&scope, now)).await?;
     for receipt in items {
-        if !h.active_config(rt) {
+        if !h.same_identity(rt) {
             return Err(Invalid);
         }
         let (
@@ -689,27 +715,37 @@ async fn flush(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), Inva
             envelope_commitment: *commitment,
         };
         let proof = base64_encode(&binding.sign(&h.config.device, status)?);
+        let (origin, mid) = (key.origin.clone(), key.id.clone());
+        let scope = h.scope.clone();
+        let (live, receipt) = receipt_io(rt, move |db, now| {
+            Ok((db.defer_receipt(&scope, &receipt, now)?, receipt))
+        }).await?;
+        if !live || !h.same_identity(rt) {
+            continue;
+        }
         let outcome = call(
             client,
             Request::Receipt {
                 v: VERSION,
                 id: rpc_id(),
-                origin_device_id: key.origin.clone(),
-                message_id: key.id.clone(),
+                origin_device_id: origin,
+                message_id: mid,
                 status: receipt.status.clone(),
                 proof,
             },
         )
         .await?;
-        if matches!(outcome, Outcome::ReceiptAck { .. }) {
-            rt.with_ingress(|db| db.ack(&h.scope, &receipt))
-                .map_err(|_| Invalid)?
-                .map_err(|_| Invalid)?;
-        } else if !matches!(outcome, Outcome::Error { .. }) {
-            return Err(Invalid);
+        match outcome {
+            Outcome::ReceiptAck { .. } => {}
+            Outcome::Error { code, .. } if matches!(code.as_str(), "not_found" | "invalid_argument") => {}
+            Outcome::Error { .. } => continue, // Retry transient/unknown errors.
+            _ => return Err(Invalid),
         }
+        let scope = h.scope.clone();
+        receipt_io(rt, move |db, _| db.ack(&scope, &receipt)).await?;
     }
-    Ok(())
+    let scope = h.scope.clone();
+    receipt_io(rt, move |db, now| db.next_receipt(&scope, now)).await
 }
 
 // The resolved candidate carries the exact identity and current mesh generation.

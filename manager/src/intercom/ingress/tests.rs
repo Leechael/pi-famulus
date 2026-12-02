@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn receipt_outbox_fifo_cap_and_reconnect() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let path = PathTaken::Relay {
+        scope: "relay".into(),
+        generation: 1,
+        recipient: "recipient".into(),
+        commitment: [7; 32],
+    };
+    let mut key = Key {
+        root: "root".into(),
+        origin: "origin".into(),
+        id: String::new(),
+    };
+    for n in 0..1025 {
+        key.id = n.to_string();
+        db.queue(&key, "pi/target", &path, 100_000, "delivered", 100)
+            .unwrap();
+    }
+    let batch = db.receipts("relay", 100).unwrap();
+    assert_eq!(
+        batch.iter().map(|r| r.route.0.id.as_str()).collect::<Vec<_>>(),
+        ["1", "2", "3", "4"]
+    );
+    db.defer_receipt("relay", &batch[0], 100).unwrap();
+    drop(db);
+    let mut db = Ledger::open(&dir.0).unwrap();
+    assert_eq!(db.receipts("relay", 199).unwrap()[0].route.0.id, "2");
+    let mut seen = 0;
+    loop {
+        let batch = db.receipts("relay", 200).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for r in batch {
+            seen += 1;
+            if r.route.0.id == "1" {
+                assert_eq!(seen, 1024, "retry is due after fresh work");
+            }
+            db.ack("relay", &r).unwrap();
+        }
+    }
+    assert_eq!(seen, 1024);
+}
+
+#[test]
 fn preopen_tombstone_cap_is_per_origin_and_persists_through_inclusive_boundary() {
     let dir = crate::relay::tests::TempDir::new();
     let key = Key {

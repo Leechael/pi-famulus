@@ -1555,6 +1555,7 @@ mod tests {
         let (stop, _) = watch::channel(false);
         let (closing, _) = watch::channel(false);
         let runtime = Arc::new(Runtime {
+            persistence: Default::default(),
             cfg: Config {
                 local_only: true,
                 mcp_listen: String::new(),
