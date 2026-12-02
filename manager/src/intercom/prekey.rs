@@ -8,9 +8,9 @@ pub(crate) const SUITE_ID: u16 = 0x0001;
 pub(crate) const PREKEY_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const QUEUE_TTL_MS: u64 = 7 * PREKEY_LIFETIME_MS;
 pub(crate) const CLOCK_SKEW_MS: u64 = identity::SKEW_MS;
-const DECLARATION_VERSION: u8 = 1;
+const DECLARATION_VERSION: u8 = 2;
 const ANNOUNCEMENT_VERSION: u8 = 1;
-const SECRET_STATE_VERSION: u8 = 1;
+const SECRET_STATE_VERSION: u8 = 2;
 const PREKEY_DOMAIN: &[u8] = b"pi-famulus prekey v1";
 const PREKEY_ID_DOMAIN: &[u8] = b"pi-famulus prekey id v1";
 const SECRET_MAGIC: &[u8; 4] = b"PPK1";
@@ -65,6 +65,7 @@ pub(crate) struct VerifiedPrekey {
     device_id: [u8; ID_LEN],
     prekey_id: [u8; ID_LEN],
     public_key: [u8; ID_LEN],
+    credential_digest: [u8; ID_LEN],
     not_before_ms: u64,
     not_after_ms: u64,
     credential_not_before_ms: u64,
@@ -238,7 +239,8 @@ impl PrekeyRing {
             .checked_add(PREKEY_LIFETIME_MS)
             .ok_or(PrekeyError::InvalidValidity)?
             .min(credential_validity.not_after_ms);
-        if let Some(current) = self.reusable_current(device, trusted_root_spki, None, effective_now)
+        if let Some(current) =
+            self.reusable_current(device, trusted_root_spki, Some(credential), effective_now)
         {
             if current_covers(current, desired_not_after) {
                 return Ok(current.announcement.clone());
@@ -303,10 +305,12 @@ impl PrekeyRing {
             .try_into()
             .map_err(|_| PrekeyError::Crypto)?;
         let device_id = device_id(device.spki());
+        let credential_digest = credential_digest(credential);
         let prekey_id = calculate_prekey_id(
             DECLARATION_VERSION,
             SUITE_ID,
             &device_id,
+            &credential_digest,
             &public_key,
             effective_now,
             not_after_ms,
@@ -314,6 +318,7 @@ impl PrekeyRing {
         let core = encode_declaration_core(
             SUITE_ID,
             &device_id,
+            &credential_digest,
             &prekey_id,
             &public_key,
             effective_now,
@@ -359,6 +364,33 @@ impl PrekeyRing {
         prekey_id: &[u8; ID_LEN],
         now_ms: u64,
     ) -> Result<&KemPrivateKey, PrekeyError> {
+        self.select_for_open(suite, prekey_id, now_ms)
+            .map(|(entry, _)| entry.private_key.as_ref())
+    }
+
+    pub(crate) fn key_for_open_at(
+        &mut self,
+        suite: u16,
+        prekey_id: &[u8; ID_LEN],
+        created_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<(&KemPrivateKey, u64), PrekeyError> {
+        let (entry, effective_now) = self.select_for_open(suite, prekey_id, now_ms)?;
+        if created_at_ms < entry.not_before_ms.saturating_sub(CLOCK_SKEW_MS) {
+            return Err(PrekeyError::PrekeyNotYetValid);
+        }
+        if created_at_ms >= entry.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
+            return Err(PrekeyError::PrekeyExpired);
+        }
+        Ok((entry.private_key.as_ref(), effective_now))
+    }
+
+    fn select_for_open(
+        &mut self,
+        suite: u16,
+        prekey_id: &[u8; ID_LEN],
+        now_ms: u64,
+    ) -> Result<(&PrivatePrekey, u64), PrekeyError> {
         let effective_now = self.advance_time(now_ms);
         let selected_expired = self.entries.iter().any(|entry| {
             entry.suite == suite
@@ -376,7 +408,7 @@ impl PrekeyRing {
         else {
             return Err(PrekeyError::PrekeyUnavailable);
         };
-        Ok(entry.private_key.as_ref())
+        Ok((entry, effective_now))
     }
 
     pub(crate) fn observe_and_prune(&mut self, now_ms: u64) -> u64 {
@@ -417,7 +449,10 @@ impl PrekeyRing {
         Ok(SecretStateBytes(out))
     }
 
-    pub(crate) fn decode_secret_state(bytes: SecretStateBytes) -> Result<Self, PrekeyError> {
+    pub(crate) fn decode_secret_state(
+        bytes: SecretStateBytes,
+        trusted_root_spki: &[u8],
+    ) -> Result<Self, PrekeyError> {
         let mut input = bytes.as_bytes();
         if take_exact(&mut input, SECRET_MAGIC.len())? != SECRET_MAGIC {
             return Err(PrekeyError::Malformed);
@@ -427,6 +462,9 @@ impl PrekeyRing {
         }
         let greatest_observed_ms = take_u64(&mut input)?;
         let count = take_u16(&mut input)? as usize;
+        if count > input.len() / SECRET_STATE_ENTRY_FIXED_LEN {
+            return Err(PrekeyError::Malformed);
+        }
         let mut entries = Vec::with_capacity(count);
         let mut current_count = 0usize;
         for _ in 0..count {
@@ -454,17 +492,12 @@ impl PrekeyRing {
             {
                 return Err(PrekeyError::Malformed);
             }
-            let (_, declaration) = parse_announcement(&announcement)?;
-            if declaration.len() < SIGNATURE_LEN {
-                return Err(PrekeyError::Malformed);
-            }
-            let declaration =
-                parse_declaration_core(&declaration[..declaration.len() - SIGNATURE_LEN])?;
-            if declaration.suite != suite
-                || declaration.prekey_id != prekey_id
-                || declaration.public_key != public_key
-                || declaration.not_before_ms != not_before_ms
-                || declaration.not_after_ms != not_after_ms
+            let verified = verify_announcement(trusted_root_spki, &announcement, not_before_ms)?;
+            if verified.suite != suite
+                || verified.prekey_id != prekey_id
+                || verified.public_key != public_key
+                || verified.not_before_ms != not_before_ms
+                || verified.not_after_ms != not_after_ms
             {
                 return Err(PrekeyError::PrekeyMismatch);
             }
@@ -563,7 +596,9 @@ pub(crate) fn verify_announcement(
     }
     let (core, signature) = declaration.split_at(declaration.len() - SIGNATURE_LEN);
     let parsed = parse_declaration_core(core)?;
-    if device_id(verified.spki()) != parsed.device_id {
+    if device_id(verified.spki()) != parsed.device_id
+        || credential_digest(credential) != parsed.credential_digest
+    {
         return Err(PrekeyError::PrekeyMismatch);
     }
     identity::verify_device_signature(
@@ -577,6 +612,7 @@ pub(crate) fn verify_announcement(
             DECLARATION_VERSION,
             parsed.suite,
             &parsed.device_id,
+            &parsed.credential_digest,
             &parsed.public_key,
             parsed.not_before_ms,
             parsed.not_after_ms,
@@ -617,10 +653,18 @@ fn signed_message(domain: &[u8], payload: &[u8]) -> Vec<u8> {
     out
 }
 
+fn credential_digest(credential: &[u8]) -> [u8; ID_LEN] {
+    ring::digest::digest(&ring::digest::SHA256, credential)
+        .as_ref()
+        .try_into()
+        .expect("sha256 length")
+}
+
 fn calculate_prekey_id(
     version: u8,
     suite: u16,
     device_id: &[u8; ID_LEN],
+    credential_digest: &[u8; ID_LEN],
     public_key: &[u8; ID_LEN],
     not_before_ms: u64,
     not_after_ms: u64,
@@ -631,6 +675,7 @@ fn calculate_prekey_id(
     input.push(version);
     input.extend_from_slice(&suite.to_be_bytes());
     input.extend_from_slice(device_id);
+    input.extend_from_slice(credential_digest);
     put_u16_bytes(&mut input, public_key).expect("fixed public key length");
     input.extend_from_slice(&not_before_ms.to_be_bytes());
     input.extend_from_slice(&not_after_ms.to_be_bytes());
@@ -641,6 +686,7 @@ fn calculate_prekey_id(
 fn encode_declaration_core(
     suite: u16,
     device_id: &[u8; ID_LEN],
+    credential_digest: &[u8; ID_LEN],
     prekey_id: &[u8; ID_LEN],
     public_key: &[u8; ID_LEN],
     not_before_ms: u64,
@@ -650,6 +696,7 @@ fn encode_declaration_core(
     out.push(DECLARATION_VERSION);
     out.extend_from_slice(&suite.to_be_bytes());
     out.extend_from_slice(device_id);
+    out.extend_from_slice(credential_digest);
     out.extend_from_slice(prekey_id);
     put_u16_bytes(&mut out, public_key).expect("fixed public key length");
     out.extend_from_slice(&not_before_ms.to_be_bytes());
@@ -667,6 +714,7 @@ fn parse_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyError> {
         return Err(PrekeyError::UnsupportedSuite);
     }
     let device_id = take_array(&mut input)?;
+    let credential_digest = take_array(&mut input)?;
     let prekey_id = take_array(&mut input)?;
     let public_key: [u8; ID_LEN] = take_u16_bytes(&mut input)?
         .try_into()
@@ -681,6 +729,7 @@ fn parse_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyError> {
         device_id,
         prekey_id,
         public_key,
+        credential_digest,
         not_before_ms,
         not_after_ms,
         credential_not_before_ms: 0,
@@ -783,6 +832,27 @@ mod tests {
         ))
     }
 
+    fn signed_entry_announcement(
+        entry: &PrivatePrekey,
+        device: &DeviceIdentity,
+        credential: &[u8],
+    ) -> Vec<u8> {
+        let digest = credential_digest(credential);
+        let mut declaration = encode_declaration_core(
+            entry.suite,
+            &device_id(device.spki()),
+            &digest,
+            &entry.prekey_id,
+            &entry.public_key,
+            entry.not_before_ms,
+            entry.not_after_ms,
+        );
+        declaration.extend_from_slice(
+            &device.sign(&signed_message(PREKEY_DOMAIN, &declaration)).unwrap(),
+        );
+        encode_announcement(credential, &declaration).unwrap()
+    }
+
     fn hand_signed_announcement(
         device: &DeviceIdentity,
         credential: &[u8],
@@ -792,10 +862,12 @@ mod tests {
         let (_, public_key) = Kem::gen_keypair();
         let public_key: [u8; ID_LEN] = public_key.to_bytes().as_slice().try_into().unwrap();
         let device_id = device_id(device.spki());
+        let credential_digest = credential_digest(credential);
         let prekey_id = calculate_prekey_id(
             DECLARATION_VERSION,
             SUITE_ID,
             &device_id,
+            &credential_digest,
             &public_key,
             not_before_ms,
             not_after_ms,
@@ -803,6 +875,7 @@ mod tests {
         let mut declaration = encode_declaration_core(
             SUITE_ID,
             &device_id,
+            &credential_digest,
             &prekey_id,
             &public_key,
             not_before_ms,
@@ -921,7 +994,7 @@ mod tests {
 
         let (credential, declaration) = parse_announcement(&announcement).unwrap();
         let mut swapped_declaration = declaration.to_vec();
-        let public_key_offset = 1 + 2 + ID_LEN + ID_LEN + 2;
+        let public_key_offset = 1 + 2 + ID_LEN + ID_LEN + ID_LEN + 2;
         swapped_declaration[public_key_offset] ^= 1;
         let swapped = encode_announcement(credential, &swapped_declaration).unwrap();
         assert_eq!(
@@ -938,6 +1011,33 @@ mod tests {
 
         std::fs::remove_dir_all(root_dir).unwrap();
         std::fs::remove_dir_all(other_dir).unwrap();
+    }
+
+    #[test]
+    fn prekey_announcement_rejects_same_device_credential_swap() {
+        let now = 1_000_000;
+        let dir = temp_dir("prekey-same-device-credential-swap");
+        let mut initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let announcement = PrekeyRing::default()
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let renewed = initialized.authority
+            .issue_for(initialized.device.spki(), now, 14 * PREKEY_LIFETIME_MS)
+            .unwrap();
+        let (_, declaration) = parse_announcement(&announcement).unwrap();
+        let swapped = encode_announcement(renewed.as_bytes(), declaration).unwrap();
+
+        assert_eq!(
+            verify_announcement(initialized.authority.root_spki(), &swapped, now),
+            Err(PrekeyError::PrekeyMismatch)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1104,7 +1204,8 @@ mod tests {
             )
             .unwrap();
         let state = b_ring.encode_secret_state().unwrap();
-        let mut restored = PrekeyRing::decode_secret_state(state).unwrap();
+        let mut restored =
+            PrekeyRing::decode_secret_state(state, b.authority.root_spki()).unwrap();
 
         let returned = restored
             .current_or_rotate(
@@ -1212,6 +1313,40 @@ mod tests {
     }
 
     #[test]
+    fn credential_renewal_never_reuses_an_announcement_with_old_credential() {
+        let now = 1_000_000;
+        let dir = temp_dir("renewal-credential-binding");
+        let mut initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        let first = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let renewed = initialized
+            .authority
+            .issue_for(initialized.device.spki(), now, PREKEY_LIFETIME_MS / 2)
+            .unwrap();
+        let returned = ring
+            .rotate_for_credential_renewal(
+                &initialized.device,
+                renewed.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+
+        assert_ne!(returned, first);
+        assert!(announcement_uses(&returned, renewed.as_bytes()));
+        assert!(!announcement_uses(&returned, initialized.credential.as_bytes()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn observing_one_key_prunes_every_key_past_retention() {
         let now = 1_000_000;
         let dir = temp_dir("prune-all");
@@ -1289,6 +1424,80 @@ mod tests {
     }
 
     #[test]
+    fn secret_state_rejects_impossible_entry_count() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SECRET_MAGIC);
+        bytes.push(SECRET_STATE_VERSION);
+        bytes.extend_from_slice(&0_u64.to_be_bytes());
+        bytes.extend_from_slice(&u16::MAX.to_be_bytes());
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(SecretStateBytes::new(bytes), b"unused"),
+            Err(PrekeyError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn secret_state_revalidates_announcement_signature_id_and_lifetime() {
+        let now = 1_000_000;
+        let dir = temp_dir("secret-state-revalidation");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let make_ring = || {
+            let mut ring = PrekeyRing::default();
+            ring.current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            ).unwrap();
+            ring
+        };
+
+        let mut bad_signature = make_ring().encode_secret_state().unwrap();
+        *bad_signature.0.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(bad_signature, initialized.authority.root_spki()),
+            Err(PrekeyError::InvalidSignature)
+        ));
+
+        let mut bad_id = make_ring();
+        bad_id.entries[0].prekey_id = [7; ID_LEN];
+        bad_id.entries[0].announcement = signed_entry_announcement(
+            &bad_id.entries[0], &initialized.device, initialized.credential.as_bytes(),
+        );
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(
+                bad_id.encode_secret_state().unwrap(), initialized.authority.root_spki(),
+            ),
+            Err(PrekeyError::PrekeyMismatch)
+        ));
+
+        let mut overlong = make_ring();
+        overlong.entries[0].not_after_ms = now + PREKEY_LIFETIME_MS + 1;
+        overlong.entries[0].retain_until_ms = retention_deadline(overlong.entries[0].not_after_ms);
+        let digest = credential_digest(initialized.credential.as_bytes());
+        overlong.entries[0].prekey_id = calculate_prekey_id(
+            DECLARATION_VERSION,
+            overlong.entries[0].suite,
+            &device_id(initialized.device.spki()),
+            &digest,
+            &overlong.entries[0].public_key,
+            overlong.entries[0].not_before_ms,
+            overlong.entries[0].not_after_ms,
+        );
+        overlong.entries[0].announcement = signed_entry_announcement(
+            &overlong.entries[0], &initialized.device, initialized.credential.as_bytes(),
+        );
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(
+                overlong.encode_secret_state().unwrap(), initialized.authority.root_spki(),
+            ),
+            Err(PrekeyError::InvalidValidity)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn secret_state_rejects_a_retention_deadline_missing_the_second_skew() {
         let now = 1_000_000;
         let dir = temp_dir("secret-retention-deadline");
@@ -1312,7 +1521,7 @@ mod tests {
             .copy_from_slice(&stale_deadline.to_be_bytes());
 
         assert!(matches!(
-            PrekeyRing::decode_secret_state(encoded),
+            PrekeyRing::decode_secret_state(encoded, initialized.authority.root_spki()),
             Err(PrekeyError::Malformed)
         ));
 
@@ -1361,7 +1570,11 @@ mod tests {
             .unwrap();
         let encoded = ring.encode_secret_state().unwrap();
         assert_eq!(encoded.0.capacity(), encoded.as_bytes().len());
-        let mut restored = PrekeyRing::decode_secret_state(encoded).unwrap();
+        let mut restored = PrekeyRing::decode_secret_state(
+            encoded,
+            initialized.authority.root_spki(),
+        )
+        .unwrap();
         assert_eq!(restored.current_announcement(now), None);
 
         let rotated = restored

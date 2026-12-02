@@ -2308,7 +2308,17 @@ async fn publish_snapshot(
     let local = rt.state.lock().unwrap().mesh.live_identity.as_ref()
         .and_then(|slot| slot.read().ok().map(|id| id.clone()));
     let mut frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
-    if let Some((member, signed)) = local.and_then(|local| local.endpoint_manifest(rt, now).ok().flatten()) {
+    let endpoints = if let Some(local) = local {
+        let rt = rt.clone();
+        tokio::task::spawn_blocking(move || local.endpoint_manifest(&rt, now))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    } else {
+        None
+    };
+    if let Some((member, signed)) = endpoints {
         frame["endpoints"] = json!({"member":member, "manifest":signed});
     }
     let encoded = frame.to_string();
@@ -3001,6 +3011,86 @@ mod tests {
         super::super::commands::create(&rt.cfg, Some("root"), rt.clock.now_ms()).unwrap();
         let local = super::load_snapshot(&rt.cfg).local.unwrap();
         (rt, local, temp)
+    }
+
+    #[test]
+    fn unchanged_endpoint_manifest_is_cached_without_burning_sequence() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        let now = rt.clock.now_ms();
+        let first = local.endpoint_manifest(&rt, now).unwrap().unwrap();
+        let sequence_path = local.identity_dir().join("relay-manifest.sequence");
+        let first_sequence = std::fs::read(&sequence_path).unwrap();
+        let second = local.endpoint_manifest(&rt, now + 1).unwrap().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(std::fs::read(sequence_path).unwrap(), first_sequence);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn endpoint_manifest_cache_refreshes_before_skew_window_closes() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        let now = rt.clock.now_ms();
+        let first = local.endpoint_manifest(&rt, now).unwrap().unwrap();
+        let refreshed = local.endpoint_manifest(
+            &rt, now + crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+        ).unwrap().unwrap();
+        assert_ne!(refreshed, first);
+        assert!(crate::relay::manifest::verify(
+            local.root_spki(),
+            crate::relay::manifest::strict_base64(&refreshed.1).unwrap(),
+            crate::relay::manifest::strict_base64(&refreshed.0).unwrap(),
+            now + 2 * crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+        ).is_ok());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn endpoint_manifest_persistence_does_not_block_async_snapshot_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        up(&rt);
+        rt.state.lock().unwrap().mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        let lock_path = super::identity::sibling_lock_path(local.identity_dir(), "relay-manifest").unwrap();
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path).unwrap();
+        lock.lock().unwrap();
+        let progressed = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let (signal, ready) = tokio::sync::oneshot::channel();
+        let progress_task = {
+            let progressed = progressed.clone();
+            tokio::spawn(async move { let _ = ready.await; progressed.store(true, Ordering::SeqCst); })
+        };
+        let releaser = {
+            let progressed = progressed.clone();
+            let observed = observed.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = signal.send(());
+                std::thread::sleep(Duration::from_millis(60));
+                observed.store(progressed.load(Ordering::SeqCst), Ordering::SeqCst);
+                drop(lock);
+            })
+        };
+        let (out, _rx) = tokio::sync::mpsc::channel(2);
+        let wake = tokio::sync::Notify::new();
+        let writer = super::SocketWriter { rt: &rt, peer_id: TEST_PEER, generation: 1, out: &out, wake: &wake };
+        assert!(super::publish_snapshot(&rt, &writer, &mut String::new(), &mut 0, &mut false).await);
+        progress_task.await.unwrap();
+        releaser.join().unwrap();
+        assert!(observed.load(Ordering::SeqCst), "blocking manifest I/O stalled Tokio");
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

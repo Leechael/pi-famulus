@@ -302,12 +302,25 @@ pub(crate) fn open_with_gate(
     now_ms: u64,
     reserve: impl FnOnce() -> bool,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
-    let effective_now = prekeys.observe_and_prune(now_ms);
-    let parsed = parse_envelope(envelope)?;
+    let parsed = match parse_envelope(envelope) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            prekeys.observe_and_prune(now_ms);
+            return Err(error);
+        }
+    };
     verify_signature(&parsed, expected_recipient, sender)?;
     parsed
         .routing
         .validate_for_open(sender.credential_not_after_ms)?;
+    let (private_key, effective_now) = prekeys
+        .key_for_open_at(
+            parsed.suite,
+            &parsed.prekey_id,
+            parsed.routing.created_at_ms,
+            now_ms,
+        )
+        .map_err(map_prekey_error)?;
     sender.validate_at(effective_now)?;
     if parsed.routing.created_at_ms > effective_now.saturating_add(CLOCK_SKEW_MS) {
         return Err(EnvelopeError::CreatedInFuture);
@@ -315,9 +328,6 @@ pub(crate) fn open_with_gate(
     if effective_now > parsed.routing.expires_at_ms.saturating_add(CLOCK_SKEW_MS) {
         return Err(EnvelopeError::Expired);
     }
-    let private_key = prekeys
-        .key_for_open(parsed.suite, &parsed.prekey_id, effective_now)
-        .map_err(map_prekey_error)?;
     open_ciphertext_with_gate(parsed, private_key, reserve)
 }
 
@@ -654,6 +664,32 @@ mod tests {
                 b"secret payload",
             )
             .unwrap()
+        }
+
+        fn seal_without_prekey_time_check(&self, routing: Routing) -> EnvelopeBytes {
+            let aad = encode_routing(
+                &self.sender_device.device_id(),
+                &self.prekey.device_id(),
+                &self.prekey.prekey_id(),
+                &routing,
+            )
+            .unwrap();
+            let public_key = <Kem as KemTrait>::PublicKey::from_bytes(self.prekey.public_key())
+                .unwrap();
+            let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, Kem>(
+                &OpModeS::Base,
+                &public_key,
+                ENVELOPE_DOMAIN,
+                b"secret payload",
+                &aad,
+            )
+            .unwrap();
+            let mut unsigned = aad;
+            put_u16_bytes(&mut unsigned, enc.to_bytes().as_slice()).unwrap();
+            put_u32_bytes(&mut unsigned, &ciphertext).unwrap();
+            let signature = self.sender.device.sign(&signed_message(&unsigned)).unwrap();
+            unsigned.extend_from_slice(&signature);
+            EnvelopeBytes(unsigned)
         }
     }
 
@@ -1079,6 +1115,24 @@ mod tests {
     }
 
     #[test]
+    fn open_rejects_envelope_created_after_prekey_validity() {
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let created_at = fixture.prekey.not_after_ms() + CLOCK_SKEW_MS;
+        let envelope = fixture.seal_without_prekey_time_check(fixture.routing_at(created_at));
+
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                created_at,
+            ),
+            Err(EnvelopeError::PrekeyExpired)
+        );
+    }
+
+    #[test]
     fn seal_accepts_exact_maximum_wire_size_and_rejects_one_byte_more() {
         let fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
         let routing = fixture.routing_at(fixture.now);
@@ -1273,6 +1327,25 @@ mod tests {
             last_open_time,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn envelope_reports_selected_prekey_retention_expiry() {
+        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+        let last_seal_time = fixture.prekey.not_after_ms() + CLOCK_SKEW_MS - 1;
+        let envelope = fixture.seal_at(fixture.routing_at(last_seal_time), last_seal_time);
+        let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
+
+        assert_eq!(
+            open(
+                envelope.as_bytes(),
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                retain_until,
+            ),
+            Err(EnvelopeError::RetentionExpired)
+        );
     }
 
     #[test]

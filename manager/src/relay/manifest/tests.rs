@@ -1,5 +1,8 @@
 use super::*;
-use crate::intercom::mesh::identity::{join_local, RootAuthority};
+use crate::intercom::{
+    mesh::identity::{join_local, RootAuthority},
+    prekey::{PrekeyRing, PREKEY_LIFETIME_MS},
+};
 use crate::relay::{directory::Directory, tests::TempDir, wire::Listed};
 
 #[test]
@@ -24,7 +27,8 @@ fn relay_manifest_endpoint_requires_exact_member_signature_and_never_marks_devic
     let mut tampered = signed.clone();
     let at = tampered.windows(b"plaintext".len()).position(|w| w == b"plaintext").unwrap();
     tampered[at] = b'P';
-    assert!(directory.refresh(vec![listing(&tampered)], 2000).is_err());
+    directory.refresh(vec![listing(&tampered)], 2000).unwrap();
+    assert!(directory.resolve(&qualified, 2000).is_err());
 
     let mut wrong_owner = good.clone();
     wrong_owner.endpoint.as_mut().unwrap().address.owner = "a".repeat(64);
@@ -36,6 +40,44 @@ fn relay_manifest_endpoint_requires_exact_member_signature_and_never_marks_devic
         let signed = publisher.sign_at(2, 3000, vec![invalid], None).unwrap();
         assert!(verify(root, signed, credential.to_vec(), 2000).is_err());
     }
+}
+
+#[test]
+fn relay_manifest_rejects_endpoint_expiry_shorter_than_document() {
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", 1000, 10_000).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let owner = identity::fingerprint(mesh.device.spki());
+    let mut endpoint = endpoint_row(Address { owner, id: "webhook/alerts".into(), generation: uuid::Uuid::new_v4() }, "machine");
+    endpoint.endpoint.as_mut().unwrap().expires_at_ms = 2500;
+    let signed = sign(DOMAIN, &Document {
+        root: identity::fingerprint(root), device: identity::fingerprint(mesh.device.spki()),
+        spki: base64_encode(mesh.device.spki()), credential_hash: digest(credential), seq: 1,
+        expires_at_ms: 3000, rows: vec![endpoint], prekey_id: None, hpke: None,
+    }, &mesh.device).unwrap();
+    assert!(verify(root, signed, credential.to_vec(), 2000).is_err());
+}
+
+#[test]
+fn relay_manifest_rejects_document_outliving_its_prekey() {
+    let now = 1_000_000;
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let announcement = PrekeyRing::default().current_or_rotate(&mesh.device, credential, root, now).unwrap();
+    let key = crate::intercom::prekey::verify_announcement(root, &announcement, now).unwrap();
+    let signed = sign(DOMAIN, &Document {
+        root: identity::fingerprint(root), device: identity::fingerprint(mesh.device.spki()),
+        spki: base64_encode(mesh.device.spki()), credential_hash: digest(credential), seq: 1,
+        expires_at_ms: key.not_after_ms() + 1, rows: vec![row("pi/target")],
+        prekey_id: Some(key.prekey_id()), hpke: Some(Hpke { suite: key.suite(),
+            public_key: *key.public_key(), announcement: base64_encode(&announcement) }),
+    }, &mesh.device).unwrap();
+    assert!(verify(root, signed, credential.to_vec(), now).is_err());
 }
 
 fn row(id: &str) -> Row {
@@ -111,19 +153,16 @@ fn relay_manifest_persists_sequence_before_signing_and_refuses_rollback_after_re
     directory.pin_bare(handle.clone(), 2100).unwrap();
     assert_eq!(directory.resolve(target, 2100).unwrap(), handle);
     assert!(directory.resolve(target, 3000).is_err());
-    assert!(directory
-        .refresh(vec![listed(&second, member, target)], 3000)
-        .is_err());
+    directory.refresh(vec![listed(&second, member, target)], 3000).unwrap();
+    assert!(directory.resolve(target, 3000).is_err());
     let recover_after_expiry = publisher
         .sign_at(2000, 4000, vec![row(target)], None)
         .unwrap();
-    directory
+    assert!(directory
         .refresh(vec![listed(&recover_after_expiry, member, target)], 3000)
-        .unwrap();
+        .is_err());
     assert!(directory.resolve(target, 3000).is_err());
-    let fingerprint = format!("{target}@{}", handle.device());
-    let pinned = directory.resolve(&fingerprint, 3000).unwrap();
-    directory.pin_bare(pinned.clone(), 3000).unwrap();
+    let pinned = handle;
     let renewed = mesh
         .authority
         .renew(member, mesh.device.spki(), 3100, 10_000)
@@ -154,6 +193,107 @@ fn relay_manifest_persists_sequence_before_signing_and_refuses_rollback_after_re
     assert!(publisher
         .publish(3100, 4000, vec![row(target)], None)
         .is_err());
+}
+
+#[test]
+fn endpoint_manifest_survives_supported_peer_clock_skew() {
+    let now = 1_000_000;
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let signed = Publisher { state: &state, root, device: &mesh.device, credential }
+        .publish_endpoints(now, vec![endpoint_row(Address {
+            owner: identity::fingerprint(mesh.device.spki()), id: "webhook/alerts".into(),
+            generation: uuid::Uuid::new_v4(),
+        }, "machine")]).unwrap();
+    assert!(verify(root, signed, credential.to_vec(), now + crate::intercom::prekey::CLOCK_SKEW_MS).is_ok());
+}
+
+#[test]
+fn relay_manifest_lock_lives_beside_replaceable_identity_directory() {
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", 1000, 10_000).unwrap();
+    Publisher { state: &state, root: mesh.authority.root_spki(), device: &mesh.device,
+        credential: mesh.credential.as_bytes() }
+        .publish(1000, 3000, vec![row("pi/target")], None).unwrap();
+    assert!(!state.join("relay-manifest.lock").exists());
+    assert!(temp.0.join(".mesh-relay-manifest.lock").exists());
+}
+
+#[test]
+fn publish_e2ee_rejects_expired_prekey_without_reserving_sequence() {
+    let now = 1_000_000;
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let announcement = PrekeyRing::default().current_or_rotate(&mesh.device, credential, root, now).unwrap();
+    let expiry = crate::intercom::prekey::verify_announcement(root, &announcement, now).unwrap().not_after_ms();
+    let publisher = Publisher { state: &state, root, device: &mesh.device, credential };
+    assert!(publisher.publish_e2ee(expiry, vec![row("pi/target")], &announcement).is_err());
+    assert!(!state.join("relay-manifest.sequence").exists());
+}
+
+#[test]
+fn relay_directory_isolates_invalid_member_manifest() {
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", 1000, 10_000).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let signed = Publisher { state: &state, root, device: &mesh.device, credential }
+        .publish(1000, 3000, vec![row("pi/target")], None).unwrap();
+    let mut directory = Directory::open(root, &temp.0, vec![credential.to_vec()]).unwrap();
+    directory.refresh(vec![Listed { manifest: base64_encode(b"invalid"),
+        member: base64_encode(credential), online: vec!["pi/bad".into()] },
+        listed(&signed, credential, "pi/target")], 1000).unwrap();
+    assert!(directory.resolve("pi/target@machine", 1000).is_ok());
+}
+
+#[test]
+fn relay_directory_rejects_rollback_and_endpoint_resurrection_for_credential_lifetime() {
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", 1000, 10_000).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let publisher = Publisher { state: &state, root, device: &mesh.device, credential };
+    let target = "pi/target";
+    let endpoint_id = "webhook/alerts";
+    let owner = identity::fingerprint(mesh.device.spki());
+    let m0 = publisher.sign_at(50, 4000, vec![row(target)], None).unwrap();
+    let m1 = publisher.sign_at(100, 4000, vec![endpoint_row(Address {
+        owner: owner.clone(), id: endpoint_id.into(), generation: uuid::Uuid::new_v4(),
+    }, "machine")], None).unwrap();
+    let m2 = publisher.sign_at(200, 3000, vec![row(target)], None).unwrap();
+    let mut directory = Directory::open(root, &temp.0, vec![credential.to_vec()]).unwrap();
+    directory.refresh(vec![listed(&m2, credential, target)], 2000).unwrap();
+    assert!(directory.refresh(vec![listed(&m0, credential, target)], 3000).is_err());
+    assert!(directory.refresh(vec![Listed { manifest: base64_encode(&m1),
+        member: base64_encode(credential), online: vec![] }], 3000).is_err());
+    assert!(directory.resolve(&format!("{endpoint_id}@{owner}"), 3000).is_err());
+}
+
+#[test]
+fn relay_directory_accepts_renewed_sender_before_manifest_refresh() {
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mut mesh = RootAuthority::init(&state, "machine", 1000, 10_000).unwrap();
+    let root = mesh.authority.root_spki().to_vec();
+    let credential = mesh.credential.as_bytes().to_vec();
+    let device = identity::fingerprint(mesh.device.spki());
+    let signed = Publisher { state: &state, root: &root, device: &mesh.device, credential: &credential }
+        .publish(1000, 3000, vec![row("pi/target")], None).unwrap();
+    let mut directory = Directory::open(&root, &temp.0, vec![credential.clone()]).unwrap();
+    directory.refresh(vec![listed(&signed, &credential, "pi/target")], 1000).unwrap();
+    let renewed = mesh.authority.renew(&credential, mesh.device.spki(), 1100, 20_000).unwrap();
+    assert!(directory.accepts_sender(&device, renewed.as_bytes(), 1100));
+    assert!(directory.accepts_sender(&device, &credential, 1100));
+    assert!(!directory.accepts_sender(&"a".repeat(64), renewed.as_bytes(), 1100));
 }
 
 #[test]
@@ -190,18 +330,15 @@ fn relay_manifest_resolver_refuses_unsigned_ambiguous_and_suppressed_evidence() 
     let a_list = listed(&a_signed, a_member, target);
     let b_list = listed(&b_signed, b_member.as_bytes(), target);
     let mut directory = Directory::open(root, &temp.0, vec![a_member.to_vec()]).unwrap();
-    assert!(directory
-        .refresh(vec![listed(&a_signed, b_member.as_bytes(), target)], 1000)
-        .is_err());
+    directory.refresh(vec![listed(&a_signed, b_member.as_bytes(), target)], 1000).unwrap();
+    assert!(directory.resolve("pi/target@machine", 1000).is_err());
     assert!(directory
         .refresh(vec![listed(&a_signed, a_member, "pi/unsigned")], 1000)
         .is_err());
-    assert!(directory
-        .refresh(
-            vec![listed(&a_signed[..a_signed.len() - 64], a_member, target)],
-            1000
-        )
-        .is_err());
+    directory.refresh(
+        vec![listed(&a_signed[..a_signed.len() - 64], a_member, target)], 1000,
+    ).unwrap();
+    assert!(directory.resolve("pi/target@machine", 1000).is_err());
     directory.refresh(vec![a_list.clone()], 1000).unwrap();
     let target_a = directory.resolve("pi/target@machine", 1000).unwrap();
     directory.pin_bare(target_a.clone(), 1000).unwrap();

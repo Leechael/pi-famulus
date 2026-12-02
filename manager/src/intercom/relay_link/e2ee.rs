@@ -52,8 +52,11 @@ impl Keys {
                 if bytes.len() as u64 != metadata.len() {
                     return Err(Invalid);
                 }
-                PrekeyRing::decode_secret_state(SecretStateBytes::new(std::mem::take(&mut *bytes)))
-                    .map_err(|_| Invalid)?
+                PrekeyRing::decode_secret_state(
+                    SecretStateBytes::new(std::mem::take(&mut *bytes)),
+                    &p.root,
+                )
+                .map_err(|_| Invalid)?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => PrekeyRing::default(),
             Err(_) => return Err(Invalid),

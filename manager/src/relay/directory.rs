@@ -147,12 +147,15 @@ impl Directory {
             false
         });
         for entry in list {
-            let doc = manifest::verify(
-                &self.root,
-                manifest::strict_base64(&entry.manifest)?,
-                manifest::strict_base64(&entry.member)?,
-                now,
-            )?;
+            let Some(doc) = manifest::strict_base64(&entry.manifest)
+                .ok()
+                .zip(manifest::strict_base64(&entry.member).ok())
+                .and_then(|(signed, member)| manifest::verify(&self.root, signed, member, now).ok())
+            else {
+                // A relay can omit any member already. Treat one invalid member
+                // as omitted rather than letting it invalidate every valid route.
+                continue;
+            };
             let device = doc.evidence.owner_device_id.clone();
             let next = SequencePin::from_verified(&doc);
             if let Some(prior) = sequences.get(&device) {
@@ -161,9 +164,8 @@ impl Directory {
                         return Err(Invalid);
                     }
                     dependencies_changed.insert(device.clone());
-                } else if (now < prior.expires || next.has_endpoints || prior.has_endpoints)
-                    && (next.sequence < prior.sequence
-                        || (next.sequence == prior.sequence && next.document != prior.document))
+                } else if next.sequence < prior.sequence
+                    || (next.sequence == prior.sequence && next.document != prior.document)
                 {
                     return Err(Invalid);
                 }

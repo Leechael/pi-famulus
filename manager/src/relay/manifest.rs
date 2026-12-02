@@ -14,6 +14,8 @@ use std::{fs, path::Path};
 const DOMAIN: &[u8] = b"pi-famulus/relay/session-manifest/v1\0";
 const MAX_ROWS: usize = 4096;
 const MAX_MEMBER: usize = 16 * 1024;
+pub(crate) const ENDPOINT_MANIFEST_LIFETIME_MS: u64 = 2 * prekey::CLOCK_SKEW_MS;
+pub(crate) const ENDPOINT_MANIFEST_REFRESH_MARGIN_MS: u64 = prekey::CLOCK_SKEW_MS;
 
 #[derive(Debug)]
 pub(crate) struct Invalid;
@@ -203,7 +205,7 @@ pub(crate) fn verify(
                     && ep.address.valid()
                     && ep.machine == member.machine
                     && now < ep.expires_at_ms
-                    && ep.expires_at_ms <= doc.expires_at_ms,
+                    && ep.expires_at_ms == doc.expires_at_ms,
                 None => row.plaintext.is_none()
                     && session_id(&row.id)
                     && !row.harness.is_empty()
@@ -225,6 +227,8 @@ pub(crate) fn verify(
                 || doc.prekey_id != Some(key.prekey_id())
                 || hpke.suite != key.suite()
                 || &hpke.public_key != key.public_key()
+                || now >= key.not_after_ms()
+                || doc.expires_at_ms > key.not_after_ms()
                 || !prekey::announcement_uses(&announcement, &member.evidence.signed_bytes)
             {
                 return Err(Invalid);
@@ -275,7 +279,15 @@ impl Publisher<'_> {
         &self, now: u64, rows: Vec<Row>,
     ) -> Result<Vec<u8>, Invalid> {
         let member = member(self.root, self.credential.to_vec(), now)?;
-        self.sign_document(self.reserve(now)?, member.evidence.not_after_ms.min(now.saturating_add(15_000)), rows, None, None)
+        self.sign_document(
+            self.reserve(now)?,
+            member.evidence.not_after_ms.min(
+                now.saturating_add(ENDPOINT_MANIFEST_LIFETIME_MS),
+            ),
+            rows,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn publish_e2ee(
@@ -286,6 +298,7 @@ impl Publisher<'_> {
     ) -> Result<Vec<u8>, Invalid> {
         let key = prekey::verify_announcement(self.root, announcement, now).map_err(|_| Invalid)?;
         if key.device_id() != prekey::device_id(self.device.spki())
+            || now >= key.not_after_ms()
             || !prekey::announcement_uses(announcement, self.credential)
         {
             return Err(Invalid);
@@ -321,7 +334,7 @@ impl Publisher<'_> {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.state.join("relay-manifest.lock"))
+            .open(identity::sibling_lock_path(self.state, "relay-manifest").map_err(|_| Invalid)?)
             .map_err(|_| Invalid)?;
         lock.lock().map_err(|_| Invalid)?;
         let path = self.state.join("relay-manifest.sequence");
