@@ -22,12 +22,12 @@ pub fn require_device_encryption() -> Result<(), ActivationError> {
     Err(ActivationError::EncryptionRequired)
 }
 
-// Unreachable from the shipped command/config until M2-4b.
-#[allow(dead_code)]
+// No listener or wire admission in shipped builds until M2-4b.
+#[cfg(test)]
 mod admission;
-#[allow(dead_code)]
+#[cfg(test)]
 mod serve;
 #[cfg(test)]
 mod tests;
-#[allow(dead_code)]
+#[cfg(test)]
 mod wire;

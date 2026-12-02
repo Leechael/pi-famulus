@@ -31,6 +31,7 @@ pub struct AuthenticatedDevice {
     credential: MemberCredentialEvidence,
 }
 
+#[cfg(test)]
 impl From<super::admission::Principal> for AuthenticatedDevice {
     fn from(principal: super::admission::Principal) -> Self {
         let (tenant_id, device_id, credential) = principal.into_store_parts();
