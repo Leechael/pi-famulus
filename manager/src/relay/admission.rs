@@ -1,23 +1,33 @@
 use super::manifest::{member, strict_base64};
 use super::store::MemberCredentialEvidence;
 use super::wire::Hello;
-use crate::intercom::mesh::identity;
+use crate::intercom::mesh::{handshake::VerifiedRelayPeer, identity};
 use std::collections::HashMap;
 
-/// The Store takes this verified proof, never trust supplied by the wire.
-pub(super) struct Principal {
+/// A TLS raw-key proof bound to a currently valid Member under a configured
+/// root. This is evidence for policy, not an extensible credential format.
+///
+/// ```compile_fail
+/// use pi_famulus::relay::policy::VerifiedAdmission;
+/// let _ = VerifiedAdmission { root: String::new(), device: String::new(), member: todo!() };
+/// ```
+pub struct VerifiedAdmission {
     root: String,
     device: String,
     member: MemberCredentialEvidence,
 }
 
-impl Principal {
-    pub(super) fn key(&self) -> (String, String) {
-        (self.root.clone(), self.device.clone())
+impl VerifiedAdmission {
+    pub fn root(&self) -> &str {
+        &self.root
     }
 
-    pub(super) fn into_store_parts(self) -> (String, String, MemberCredentialEvidence) {
-        (self.root, self.device, self.member)
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    pub(super) fn into_device_parts(self) -> (String, MemberCredentialEvidence) {
+        (self.device, self.member)
     }
 }
 
@@ -49,16 +59,17 @@ impl Roots {
     pub(super) fn admit(
         &self,
         hello: Hello,
-        tls_spki: &[u8],
+        peer: &VerifiedRelayPeer,
         now: u64,
-    ) -> Result<Principal, Unauthenticated> {
+    ) -> Result<VerifiedAdmission, Unauthenticated> {
+        let tls_spki = peer.spki();
         let root = self.get(&hello.root).ok_or(Unauthenticated)?;
         let signed_bytes = strict_base64(&hello.member).map_err(|_| Unauthenticated)?;
         let member = member(root, signed_bytes, now).map_err(|_| Unauthenticated)?;
         if member.spki != tls_spki {
             return Err(Unauthenticated);
         }
-        Ok(Principal {
+        Ok(VerifiedAdmission {
             root: hello.root,
             device: identity::fingerprint(tls_spki),
             member: member.evidence,

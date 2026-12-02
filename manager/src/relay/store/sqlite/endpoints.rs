@@ -69,8 +69,6 @@ pub(super) fn maintain(
     })
 }
 
-// The reference server and its harness are test-gated together on this branch.
-#[cfg(any(test, feature = "test-clock"))]
 mod inbox {
     use super::*;
     use crate::relay::endpoint::{Binding, Claim, Item, Receipt, Verified};

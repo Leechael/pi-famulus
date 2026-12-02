@@ -3,17 +3,21 @@ use std::sync::mpsc;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::time::Instant;
 
+#[cfg(test)]
 #[derive(Default)]
 pub(in crate::relay) struct Faults {
     pub(in crate::relay) connect: Pause,
     pub(in crate::relay) ready_write: Pause,
 }
 
+#[cfg(test)]
 type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
 
+#[cfg(test)]
 #[derive(Default)]
 pub(in crate::relay) struct Pause(Mutex<Option<Barrier>>);
 
+#[cfg(test)]
 impl Pause {
     #[cfg(test)]
     pub(in crate::relay) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
@@ -43,13 +47,25 @@ impl Pause {
 pub(in crate::relay) struct RelayStore {
     db: SqliteStore,
     worker: Arc<Semaphore>,
-    pub(in crate::relay) faults: Arc<Faults>,
+    #[cfg(test)]
+    faults: Arc<Faults>,
 }
 
 impl RelayStore {
-    pub(in crate::relay) fn new(db: SqliteStore, faults: Arc<Faults>) -> Self {
+    pub(in crate::relay) fn new(db: SqliteStore, #[cfg(test)] faults: Arc<Faults>) -> Self {
         let worker = db.worker.clone();
-        Self { db, worker, faults }
+        Self {
+            db,
+            worker,
+            #[cfg(test)]
+            faults,
+        }
+    }
+
+    pub(in crate::relay) async fn drain(&self) {
+        // When the async actors have joined, only a running blocking SQLite
+        // operation can own this permit.
+        let _permit = self.worker.acquire().await;
     }
 
     pub(in crate::relay) fn sqlite(&self) -> &SqliteStore {
@@ -124,9 +140,11 @@ impl RelayStore {
     pub(in crate::relay) async fn receipt_candidate(
         &self,
         lease: &ConnectionLease,
+        root: &str,
         route: recipient_receipt::Route,
     ) -> Result<recipient_receipt::Candidate, StoreError> {
         use recipient_receipt::{Binding, Candidate};
+        let root = root.to_owned();
         let lease = lease.clone();
         let clock = self.db.clock.clone();
         self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
@@ -140,7 +158,7 @@ impl RelayStore {
             Ok(Candidate {
                 lease: lease.clone(),
                 binding: Binding {
-                    root: lease.tenant_id.clone(),
+                    root: root.clone(),
                     origin_device_id: route.origin_device_id.clone(),
                     recipient_device_id: lease.device_id.clone(),
                     to_session,
@@ -162,6 +180,7 @@ impl RelayStore {
         prepared: oneshot::Sender<mpsc::Sender<()>>,
         deadline: Instant,
     ) -> Result<ConnectionLease, StoreError> {
+        #[cfg(test)]
         if !self.faults.connect.pass().await {
             return Err(StoreError::Unavailable);
         }

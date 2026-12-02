@@ -861,7 +861,6 @@ impl PreWebSocket {
 
     /// Any input (or EOF) after the one hello, before the relay opens the
     /// application phase, ends admission. Pending consumes no decrypted byte.
-    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) async fn early_input(&mut self) {
         let _ = self.io.read(&mut [0]).await;
     }
@@ -1193,10 +1192,16 @@ async fn server_websocket_upgrade_on(
 
 const RELAY_PATH: &str = "/relay/v1";
 
-#[cfg(any(test, feature = "test-clock"))] // No production listener activation.
 pub(crate) struct RelayTls(TlsEstablished);
 
-#[cfg(any(test, feature = "test-clock"))]
+pub(crate) struct VerifiedRelayPeer(Vec<u8>);
+
+impl VerifiedRelayPeer {
+    pub(crate) fn spki(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl RelayTls {
     pub(crate) async fn accept(
         tcp: TcpStream,
@@ -1210,8 +1215,8 @@ impl RelayTls {
         Ok(Self(tls))
     }
 
-    pub(crate) fn peer_spki(&self) -> &[u8] {
-        &self.0.peer_spki
+    pub(crate) fn peer(&self) -> VerifiedRelayPeer {
+        VerifiedRelayPeer(self.0.peer_spki.clone())
     }
 
     pub(crate) async fn upgrade(self, deadline: Instant) -> Result<PreWebSocket, HandshakeError> {

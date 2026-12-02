@@ -1,10 +1,8 @@
 //! Canonical recipient receipt v1. The only path that can mint a Store receipt.
 use super::MessageStatus;
-#[cfg(any(test, feature = "test-clock"))]
 use super::{ConnectionLease, DeliveryReceipt, StoreError, VerifiedRecipientProof};
 use crate::intercom::mesh::identity::{self, DeviceIdentity};
 use crate::relay::manifest::{self, Invalid};
-#[cfg(any(test, feature = "test-clock"))]
 use crate::relay::submission::message_id;
 use serde::{Deserialize, Serialize};
 
@@ -39,13 +37,11 @@ impl From<Status> for MessageStatus {
 /// Neither field supplies authority. Store scopes the lookup to the target lease.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) struct Route {
     pub origin_device_id: String,
     pub message_id: String,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl Route {
     pub(crate) fn valid(&self) -> bool {
         manifest::fingerprint(&self.origin_device_id) && message_id(&self.message_id)
@@ -110,13 +106,11 @@ struct Document {
 
 /// A role-scoped lookup, returned only by Store. Its fields don't confer any
 /// authority until crypto succeeds and acknowledge rechecks the exact bindings.
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) struct Candidate {
     pub(crate) lease: ConnectionLease,
     pub(crate) binding: Binding,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl Candidate {
     pub(crate) fn verify(
         self,
@@ -144,9 +138,9 @@ impl Candidate {
             .verify(&member.spki, status, &signed_bytes)
             .map_err(|_| StoreError::InvalidInput)?;
         Ok(DeliveryReceipt {
-            lease: self.lease,
+            lease: self.lease.clone(),
             proof: VerifiedRecipientProof {
-                tenant_id: self.binding.root,
+                tenant_id: self.lease.tenant_id,
                 origin_device_id: self.binding.origin_device_id,
                 recipient_device_id: self.binding.recipient_device_id,
                 to_session: self.binding.to_session,
