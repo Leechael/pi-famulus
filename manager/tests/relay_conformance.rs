@@ -1,5 +1,82 @@
-#[path = "relay_conformance/go.rs"]
-mod go;
+// Reuse the spawn guard without hermetic re-exec: Go conformance needs the
+// opt-in, host toolchain, and AGENT_INTERCOM_REPO / HOME from its caller.
+#[path = "common/command.rs"]
+mod common;
+
+mod go {
+    // Keep the portable Go reference adapter byte-identical. Its
+    // std::process import resolves to this local facade; Child is still
+    // std's owned handle, so the adapter's PID and cleanup logic is unchanged.
+    mod std {
+        pub use ::std::*;
+
+        pub mod process {
+            pub use ::std::process::{id, Child, Output, Stdio};
+            use ::std::{ffi::OsStr, io, path::Path};
+
+            pub struct Command(::std::process::Command);
+
+            impl Command {
+                pub fn new(program: impl AsRef<OsStr>) -> Self {
+                    let mut command = crate::common::command(program);
+                    if let Some(path) = ::std::env::var_os("PATH") {
+                        command.env("PATH", path);
+                    } else {
+                        command.env_remove("PATH");
+                    }
+                    Self(command)
+                }
+
+                pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+                    self.0.arg(arg);
+                    self
+                }
+
+                pub fn args(
+                    &mut self,
+                    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+                ) -> &mut Self {
+                    self.0.args(args);
+                    self
+                }
+
+                pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+                    self.0.current_dir(dir);
+                    self
+                }
+
+                pub fn env(
+                    &mut self,
+                    key: impl AsRef<OsStr>,
+                    value: impl AsRef<OsStr>,
+                ) -> &mut Self {
+                    self.0.env(key, value);
+                    self
+                }
+
+                pub fn stdout(&mut self, output: Stdio) -> &mut Self {
+                    self.0.stdout(output);
+                    self
+                }
+
+                pub fn stderr(&mut self, output: Stdio) -> &mut Self {
+                    self.0.stderr(output);
+                    self
+                }
+
+                pub fn spawn(&mut self) -> io::Result<Child> {
+                    self.0.spawn()
+                }
+
+                pub fn output(&mut self) -> io::Result<Output> {
+                    self.0.output()
+                }
+            }
+        }
+    }
+
+    include!("relay_conformance/go.rs");
+}
 #[path = "relay_conformance/suite.rs"]
 mod suite;
 
