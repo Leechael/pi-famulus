@@ -365,7 +365,6 @@ impl FirstSeenLock {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        identity::private_dir(dir).map_err(|_| HandshakeError::Io)?;
         let path = identity::sibling_lock_path(dir, FIRST_SEEN_LOCK_KIND)
             .map_err(|_| HandshakeError::Io)?;
         let file = std::fs::OpenOptions::new()
@@ -394,12 +393,13 @@ impl Drop for FirstSeenLock {
 }
 
 #[cfg(not(unix))]
-struct FirstSeenLock(std::fs::File);
+struct FirstSeenLock {
+    _file: std::fs::File,
+}
 
 #[cfg(not(unix))]
 impl FirstSeenLock {
     fn acquire(dir: &Path) -> Result<Self, HandshakeError> {
-        identity::private_dir(dir).map_err(|_| HandshakeError::Io)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -412,7 +412,7 @@ impl FirstSeenLock {
             .map_err(|_| HandshakeError::Io)?;
         // Blocking exclusive lock, released when the handle closes.
         file.lock().map_err(|_| HandshakeError::Io)?;
-        Ok(Self(file))
+        Ok(Self { _file: file })
     }
 }
 
@@ -1182,7 +1182,12 @@ fn check_first_seen(
     verified: &identity::VerifiedMember,
     now_ms: u64,
 ) -> Result<(), HandshakeError> {
-    let _lock = FirstSeenLock::acquire(dir)?;
+    let _first_seen_lock = FirstSeenLock::acquire(dir)?;
+    // Serialize the identity-directory access with leave as well as other handshakes.
+    let _registry_lock = identity::RegistryLock::acquire(dir).map_err(|_| HandshakeError::Io)?;
+    if !dir.is_dir() {
+        return Err(HandshakeError::Io);
+    }
     let path = dir.join(FIRST_SEEN_FILE);
     let mut state = match std::fs::read(&path) {
         Ok(bytes) => {
@@ -3005,8 +3010,35 @@ mod tests {
     }
 
     #[test]
+    fn first_seen_cannot_recreate_the_mesh_after_leave_wins() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let mut root = RootAuthority::load(pair.root.identity_dir()).unwrap();
+        let invite = root.create_invite(now_ms, 60_000, Vec::new()).unwrap();
+        let dir = TempDir::new("first-seen-after-leave");
+        let first = join_local(dir.path(), invite.expose_secret(), "first", now_ms).unwrap();
+        let verified = identity::verify(
+            root.root_spki(),
+            Some(first.credential.as_bytes()),
+            first.device.spki(),
+            now_ms,
+        )
+        .unwrap();
+
+        // Authentication completed in memory; leave wins before first-seen I/O.
+        let path = pair.member.identity_dir();
+        let lock = identity::RegistryLock::acquire(path).unwrap();
+        identity::forget_mesh(path, &lock).unwrap();
+        drop(lock);
+        let result = check_first_seen(path, &verified, now_ms);
+        assert!(!path.exists(), "first-seen resurrected the removed mesh directory");
+        assert_eq!(result, Err(HandshakeError::Io));
+    }
+
+    #[test]
     fn concurrent_first_presentations_cannot_both_claim_one_invite() {
         let dir = TempDir::new("concurrent-first-cache");
+        std::fs::create_dir(dir.path()).unwrap();
         let pair = MemberPair::new(1_000_000);
         let invite_id = [7u8; 16];
         let first_a = identity::VerifiedMember {
