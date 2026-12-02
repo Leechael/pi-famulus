@@ -1,5 +1,9 @@
 use super::*;
-use crate::intercom::{self, cli, localrpc};
+use crate::intercom::{
+    self, cli,
+    ingress::{Proven, Reservation, Semantics},
+    localrpc,
+};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -620,7 +624,7 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
     };
     let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
-    assert_eq!(rt.inject_replay(verified, &label, &frame).await, replay::InjectionOutcome::ProvenNoWrite);
+    assert_eq!(rt.inject_replay(verified, &label, &frame).await, replay::InjectionOutcome::RetryableNoWrite);
     rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
     let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
     let observe = async {
@@ -643,6 +647,24 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     route_dir.refresh(vec![listed_manifest(&dir, &receiver, &ann, other).unwrap()], NOW).unwrap();
     let other_target = route_dir.resolve(&format!("{other}@{recv_fp}"), NOW).unwrap();
     let (lanes, mut lane_failures) = relay_lanes(&rt, &handle);
+    let full = crate::intercom::delivery::Lanes::new(
+        crate::intercom::delivery::LaneCaps {
+            workers: 1,
+            per_key: 1,
+            keys: 1,
+            budget: 1,
+            max_items: 0,
+        },
+        |_| 1,
+        Arc::new(|_: Deliver| Box::pin(async {})),
+        Arc::new(|_| {}),
+    );
+    assert!(enqueue_relay_delivery(
+        &full,
+        make_delivery(&sender, "lane-full", &pinned)
+    )
+    .is_err());
+    full.shutdown().await;
     assert!(lanes.push(TARGET, make_delivery(&sender, "first-lane-item", &pinned)).is_ok());
     let first = next(&mut rx).await;
     assert!(lanes.push(TARGET, make_delivery(&sender, "second-lane-item", &pinned)).is_ok());
@@ -678,10 +700,10 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
     };
     assert!(lanes.push(TARGET, retryable.clone()).is_ok());
-    assert!(tokio::time::timeout(LIMIT, lane_failures.recv())
+    let failed = tokio::time::timeout(LIMIT, lane_failures.recv())
         .await
-        .unwrap()
-        .is_some());
+        .unwrap();
+    assert!(relay_delivery_failed(failed).is_err());
     rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
     assert!(lanes.push(TARGET, retryable).is_ok());
     let retried = next(&mut rx).await;
@@ -694,6 +716,105 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
             .is_err(),
         "settled retry remained replayable"
     );
+
+    // A direct/relay semantic conflict is terminal for this message only.
+    // Its refused proof must not retire the healthy relay connection.
+    let conflict_id = "terminal-digest-conflict";
+    let conflict_key = Key {
+        root: identity::fingerprint(&receiver.root),
+        origin: sender_fp.clone(),
+        id: conflict_id.into(),
+    };
+    let conflict_semantics = Semantics {
+        target: TARGET,
+        from: SOURCE,
+        reply_to: SOURCE,
+        mode: "prompting",
+        body: "different direct body",
+        lifetime: Lifetime {
+            created_at_ms: NOW,
+            expires_at_ms: envelope::VerifiedDevice::verify(&sender.root, &sender.credential, NOW)
+                .unwrap()
+                .not_after_ms(),
+        },
+    };
+    let Reservation::New(conflict_attempt) = rt
+        .with_ingress(|db| {
+            db.reserve(
+                conflict_key,
+                &conflict_semantics,
+                PathTaken::Direct {
+                    generation: 1,
+                    epoch: "test-direct-epoch".into(),
+                },
+                NOW,
+            )
+        })
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("failed to seed direct conflict")
+    };
+    rt.with_ingress(|db| db.finish(&conflict_attempt, Ok(Proven::Delivered)))
+        .unwrap()
+        .unwrap();
+    let conflict_delivery = make_delivery(&sender, conflict_id, &pinned);
+    let (verified_conflict, _, conflict_frame, _) =
+        e2ee::validate(&rt, &handle, &keys, &conflict_delivery)
+            .await
+            .unwrap();
+    assert!(verified_conflict.lifetime.boundary().is_some());
+    let actual_semantics = Semantics {
+        target: str_field(&conflict_frame, "session_id"),
+        from: str_field(&conflict_frame, "from"),
+        reply_to: str_field(&conflict_frame, "reply_to"),
+        mode: str_field(&conflict_frame, "from_mode"),
+        body: str_field(&conflict_frame, "body"),
+        lifetime: verified_conflict.lifetime,
+    };
+    assert_eq!(
+        rt.with_ingress(|db| {
+            db.reserve(
+                verified_conflict.key.clone(),
+                &actual_semantics,
+                verified_conflict.path.clone(),
+                NOW,
+            )
+        })
+        .unwrap()
+        .unwrap(),
+        Reservation::Conflict
+    );
+    rt.with_ingress(|db| db.release_open(&verified_conflict.key))
+        .unwrap()
+        .unwrap();
+    let (conflict_lanes, mut conflict_failures) = relay_lanes(&rt, &handle);
+    assert!(conflict_lanes.push(TARGET, conflict_delivery).is_ok());
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let refused = rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1 AND status='refused')",
+                    [conflict_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap();
+            if refused {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), conflict_failures.recv())
+            .await
+            .is_err(),
+        "terminal digest conflict tore down the relay delivery worker"
+    );
+    conflict_lanes.shutdown().await;
 
     let exact_routing = make_delivery(&sender, "outer-mismatch", &pinned);
     let exact_routing_wire = serde_json::to_vec(&exact_routing).unwrap();
@@ -769,23 +890,33 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         }
     };
     rt.state.lock().unwrap().sessions.insert(SOURCE.into(), local_sender);
-    let (collision_verified, _, collision_frame, local_collision) =
-        e2ee::validate(&rt, &handle, &keys, &collision_delivery).await.unwrap();
-    assert!(local_collision);
-    rt.settle_replay_rejection(
-        &collision_verified,
-        str_field(&collision_frame, "session_id"),
-        "refused",
-    )
-    .await;
-    assert!(rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
-        .unwrap()
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id='local-origin-collision' AND status='refused')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap());
+    let (collision_lanes, mut collision_failures) = relay_lanes(&rt, &handle);
+    assert!(collision_lanes.push(TARGET, collision_delivery).is_ok());
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let refused = rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id='local-origin-collision' AND status='refused')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap();
+            if refused {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), collision_failures.recv())
+            .await
+            .is_err(),
+        "terminal collision tore down the relay delivery worker"
+    );
+    collision_lanes.shutdown().await;
     rt.state.lock().unwrap().sessions.remove(SOURCE);
     let (third_link, _third) = install_mesh(&rt, third.device.spki(), &third.root, "third", SOURCE);
     let (_, _, _, local_collision) = e2ee::validate(

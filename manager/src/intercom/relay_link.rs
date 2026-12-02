@@ -320,20 +320,10 @@ async fn drive(
                     None => break,
                 },
                 push = client.next_push() => match push? {
-                    Push::Deliver(deliver) => {
-                        let target = deliver.routing.to_session.clone();
-                        if let Err(deliver) = deliveries.push(&target, deliver) {
-                            log_relay_rejection(&deliver, "delivery lane full; reconnecting to release claim");
-                            return Err(Invalid);
-                        }
-                    }
+                    Push::Deliver(deliver) => enqueue_relay_delivery(&deliveries, deliver)?,
                     Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
                 },
-                failed = delivery_failed.recv() => {
-                    if failed.is_some() {
-                        return Err(Invalid);
-                    }
-                }
+                failed = delivery_failed.recv() => relay_delivery_failed(failed)?,
                 done = posts.join_next(), if !posts.is_empty() => {
                     let (claim, finish) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
                     let (receipt, unknown) = finish.parts();
@@ -422,6 +412,24 @@ fn log_relay_rejection(deliver: &crate::relay::wire::Deliver, reason: &str) {
     );
 }
 
+fn enqueue_relay_delivery(
+    deliveries: &super::delivery::Lanes<crate::relay::wire::Deliver>,
+    deliver: crate::relay::wire::Deliver,
+) -> Result<(), Invalid> {
+    let target = deliver.routing.to_session.clone();
+    deliveries.push(&target, deliver).map_err(|deliver| {
+        log_relay_rejection(&deliver, "delivery lane full; reconnecting to release claim");
+        Invalid
+    })
+}
+
+fn relay_delivery_failed(failed: Option<()>) -> Result<(), Invalid> {
+    // A closed notifier means its lane workers disappeared with the same
+    // connection generation; either case requires claim release by reconnect.
+    let _ = failed;
+    Err(Invalid)
+}
+
 fn relay_lanes(
     rt: &Shared,
     handle: &Handle,
@@ -460,7 +468,7 @@ fn relay_lanes(
                             )
                             .await;
                         } else if rt.inject_replay(verified, &label, &frame).await
-                            == replay::InjectionOutcome::ProvenNoWrite
+                            == replay::InjectionOutcome::RetryableNoWrite
                         {
                             log_relay_rejection(
                                 &deliver,
@@ -504,8 +512,20 @@ async fn observed_now(rt: &Shared) -> Result<u64, Invalid> {
 }
 
 impl Handle {
+    fn peer_permission(
+        &self,
+        rt: &Runtime,
+        spki: &[u8],
+    ) -> Result<bool, identity::IdentityError> {
+        identity::RootAuthority::relay_peer_permission(
+            &rt.cfg.state_dir.join("mesh"),
+            &self.config.root,
+            spki,
+        )
+    }
+
     fn permits_peer(&self, rt: &Runtime, spki: &[u8]) -> bool {
-        identity::RootAuthority::permits_relay_peer(&rt.cfg.state_dir.join("mesh"), &self.config.root, spki)
+        self.peer_permission(rt, spki).unwrap_or(false)
     }
 
     fn resolve_target(&self, rt: &Runtime, query: &str, now: u64) -> Result<Option<Target>, &'static str> {

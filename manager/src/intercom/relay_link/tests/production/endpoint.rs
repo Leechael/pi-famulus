@@ -138,17 +138,60 @@ async fn root_revocation_rejects_unexpired_plaintext_delivery_and_ingress() {
         .unwrap()
         .contains(&delivery_binding.endpoint));
     assert!(crate::intercom::relay_link::endpoint::verify_ingress(&rt, &signed_ingress).is_ok());
+
+    let claim = protocol::Claim {
+        origin: sender_fp.clone(),
+        message_id: "revoked-plaintext-delivery".into(),
+        nonce: uuid::Uuid::new_v4(),
+    };
+    let mut inactive = handle.clone();
+    inactive.identity_stamp = identity::mesh_stamp(&cfg.state_dir.join("inactive-identity"));
+    assert!(!inactive.active_config(&rt));
+    assert!(matches!(
+        crate::intercom::relay_link::endpoint::deliver(
+            &rt,
+            &inactive,
+            &claim,
+            submission.clone(),
+            NOW + 1000,
+        )
+        .await
+        .unwrap(),
+        crate::intercom::relay_link::endpoint::Finish::Release
+    ));
+
+    let registry = cfg.state_dir.join("mesh/mesh-registry.json");
+    let registry_backup = cfg.state_dir.join("mesh/mesh-registry.backup");
+    std::fs::rename(&registry, &registry_backup).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    let mut transient = handle.clone();
+    transient.identity_stamp = identity::mesh_stamp(&cfg.state_dir);
+    assert!(transient.active_config(&rt));
+    assert!(matches!(
+        crate::intercom::relay_link::endpoint::deliver(
+            &rt,
+            &transient,
+            &claim,
+            submission.clone(),
+            NOW + 1000,
+        )
+        .await
+        .unwrap(),
+        crate::intercom::relay_link::endpoint::Finish::Release
+    ));
+    std::fs::remove_dir(&registry).unwrap();
+    std::fs::rename(&registry_backup, &registry).unwrap();
+
     f.mesh.authority.revoke(sender.device.spki()).unwrap();
-    assert!(!handle.permits_peer(&rt, sender.device.spki()));
+    let mut revoked = handle.clone();
+    revoked.identity_stamp = identity::mesh_stamp(&cfg.state_dir);
+    assert!(revoked.active_config(&rt));
+    assert!(!revoked.permits_peer(&rt, sender.device.spki()));
 
     let finish = crate::intercom::relay_link::endpoint::deliver(
         &rt,
-        &handle,
-        &protocol::Claim {
-            origin: sender_fp,
-            message_id: "revoked-plaintext-delivery".into(),
-            nonce: uuid::Uuid::new_v4(),
-        },
+        &revoked,
+        &claim,
         submission,
         NOW + 1000,
     )
