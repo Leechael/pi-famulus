@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 use super::store::SessionAdvertisement;
 use super::endpoint::{self, Address};
 use super::store::{ManifestEvidence, MemberCredentialEvidence};
@@ -139,7 +139,7 @@ impl Verified {
         &self.document.rows
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) fn into_store_parts(self) -> (ManifestEvidence, Vec<SessionAdvertisement>) {
         let rows = self
             .document

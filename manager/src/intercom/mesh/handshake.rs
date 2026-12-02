@@ -822,7 +822,7 @@ impl PreWebSocket {
 
     /// Any input (or EOF) after the one hello, before the relay opens the
     /// application phase, ends admission. Pending consumes no decrypted byte.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) async fn early_input(&mut self) {
         let _ = self.io.read(&mut [0]).await;
     }
@@ -1154,10 +1154,10 @@ async fn server_websocket_upgrade_on(
 
 const RELAY_PATH: &str = "/relay/v1";
 
-#[cfg(test)] // The listener has no production activation until 4b.
+#[cfg(any(test, feature = "test-clock"))] // No production listener activation.
 pub(crate) struct RelayTls(TlsEstablished);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl RelayTls {
     pub(crate) async fn accept(
         tcp: TcpStream,

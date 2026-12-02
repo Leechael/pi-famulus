@@ -30,7 +30,7 @@ pub struct AuthenticatedDevice {
     credential: MemberCredentialEvidence,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl From<super::admission::Principal> for AuthenticatedDevice {
     fn from(principal: super::admission::Principal) -> Self {
         let (tenant_id, device_id, credential) = principal.into_store_parts();
@@ -151,7 +151,7 @@ impl fmt::Debug for ManifestEvidence {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl From<super::manifest::Verified> for VerifiedManifest {
     fn from(verified: super::manifest::Verified) -> Self {
         let endpoints = verified.rows().iter().filter_map(|row| row.endpoint.clone()).collect();
@@ -184,7 +184,7 @@ pub struct VerifiedEnvelopeSender {
     credential: MemberCredentialEvidence,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl From<super::submission::VerifiedSender> for VerifiedEnvelopeSender {
     fn from(verified: super::submission::VerifiedSender) -> Self {
         let (tenant_id, device_id, credential) = verified.into_store_parts();
