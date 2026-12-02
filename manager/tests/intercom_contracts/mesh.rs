@@ -454,22 +454,31 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     leaf.start();
     wait_peer_state(&root, "connected");
     wait_peer_state(&leaf, "connected");
-    let mut root_peer = root.plugin("root-session", "idle");
     let mut leaf_peer = leaf.plugin("leaf-session", "idle");
     wait_member(&leaf);
-    let MeshIdentity::Ready(before) = load_mesh(&leaf.root.join("state/mesh")) else {
-        panic!("leaf identity missing");
-    };
+    let before = ready_mesh(&leaf);
     assert_eq!(before.kind, CredentialKind::Member);
-    let jump = 7 * 86_400_000 + 5 * 60_000 + 2_000;
-    super::common::clock_request(
-        &root.root.join("manager"),
-        json!({"type":"clock_advance","ms":jump}),
-    );
+    let clock_status = |fixture: &Fixture| {
+        super::common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}))
+            ["now_ms"].as_u64().unwrap()
+    };
+    assert!(clock_status(&leaf) < before.not_after, "member must still be valid when root stops");
+    root.stop();
+    assert!(TcpStream::connect(&addr_root).is_err(), "root listener is still up");
+    wait_peer_state(&leaf, "backoff");
+
+    let restart_ms = before.not_after + 5 * 60_000 + 2_000;
+    let jump = restart_ms.checked_sub(clock_status(&leaf)).unwrap();
     super::common::clock_request(
         &leaf.root.join("manager"),
         json!({"type":"clock_advance","ms":jump}),
     );
+    assert_eq!(clock_status(&leaf), restart_ms);
+    assert_eq!(ready_mesh(&leaf).presentation.as_bytes(), before.presentation.as_bytes(),
+        "leaf unexpectedly renewed while the root was stopped");
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
+    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())]);
+    let mut root_peer = root.plugin("root-session", "idle");
     let deadline = leaf.deadline(Duration::from_secs(10));
     loop {
         if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
@@ -2933,7 +2942,7 @@ fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect
     let unknown = leaf.run(&["send", "pi/root-session", "gone"]);
     let err = String::from_utf8_lossy(&unknown.stderr);
     assert!(
-        err.contains("unknown session") || !unknown.status.success(),
+        err.contains("unknown session") && !unknown.status.success(),
         "bare id after peer down: stdout={} stderr={err}",
         String::from_utf8_lossy(&unknown.stdout)
     );
@@ -4164,9 +4173,27 @@ fn disabling_messaging_closes_listener_and_links() {
     );
     leaf.start();
     wait_peer_state(&leaf, "connected");
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+
+    let config_path = root.root.join("client.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(&config_path, format!("enabled = false\n{config}")).unwrap();
+    // Daemon-owned settings do not hot-reload. Restart on the same address
+    // and check that config keeps the bridge down while the manager is up.
     root.stop();
-    assert!(TcpStream::connect(&addr).is_err());
+    let config = fs::read_to_string(&config_path).unwrap()
+        .replace("listen = '127.0.0.1:0'", &format!("listen = '{addr}'"));
+    fs::write(&config_path, config).unwrap();
+    root.spawn_serve(&[], &[]);
+    let mut manager = manager_status_connection(&root);
+    let status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+    assert_eq!(status["messaging"]["connected_peers"], 0, "{status}");
+    let response = manager.request(json!({"type":"intercom","op":{"op":"list"}}));
+    assert_eq!(response["error"]["code"], "E_INTERCOM_DISABLED", "{response}");
+    assert!(TcpStream::connect(&addr).is_err(), "disabled bridge reopened its listener");
     wait_peer_state_for(&leaf, "backoff", Duration::from_secs(15));
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
 }
 
 #[test]
