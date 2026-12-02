@@ -228,7 +228,7 @@ impl<'a> SessionTarget<'a> {
         self.label.is_some()
     }
     pub(super) fn requires_exact_id(self, relay: bool) -> bool {
-        self.is_qualified() || relay && valid_intercom_id(self.id)
+        self.is_qualified() || relay
     }
     pub(super) fn exact_row(self, rows: &[Value]) -> Result<Option<&Value>, String> {
         let mut matches = rows.iter().filter(|row| {

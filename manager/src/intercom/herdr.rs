@@ -346,7 +346,7 @@ async fn resolve_target(
     relay: bool,
 ) -> Result<(Value, Option<super::link::LinkId>), String> {
     if !target.requires_exact_id(relay) {
-        return rt.resolve_with_link(target.token).await;
+        return rt.resolve_directory_target(target.token, None).await;
     }
     // Qualified targets must come from an exact directory row with its
     // accepted route. The general resolver can synthesize an offline row or
@@ -776,10 +776,16 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
         None
     } else if qualified {
         Some(resolve_target(rt, session_target, false).await?)
-    } else if !machine.is_empty() {
-        rt.resolve_directory_target(requested, Some(machine)).await.ok()
     } else {
-        rt.resolve_with_link(requested).await.ok()
+        let scope = (!machine.is_empty()).then_some(machine);
+        let row = rt.resolve_directory_target(requested, scope).await;
+        if requested.contains('@') {
+            // A name containing '@' may be in the directory, but is not an
+            // offline address. Do not synthesize a row or forward it raw.
+            Some(row?)
+        } else {
+            row.ok()
+        }
     };
     let target = resolved.as_ref().map_or(requested, |(row, _)| str_field(row, "id"));
     let owner = resolved
