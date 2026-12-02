@@ -106,6 +106,8 @@ pub(super) struct Ledger {
     db: Connection,
     digest_key: hmac::Key,
     pub(super) receipt_dirty: bool,
+    #[cfg(test)]
+    fail_next_finish: bool,
     // One recovery writer per manager state directory, including across exec.
     _owner: OwnerLock,
 }
@@ -211,6 +213,8 @@ impl Ledger {
             Some(Self {
                 db,
                 receipt_dirty: false,
+                #[cfg(test)]
+                fail_next_finish: false,
                 digest_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
                 _owner: owner,
             })
@@ -249,9 +253,14 @@ impl Ledger {
         };
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
+        tx.execute(
+            "DELETE FROM relay_open WHERE root=?1 AND origin=?2 AND id=?3 AND boundary<?4",
+            params![key.root, key.origin, key.id, now as i64],
+        )
+        .map_err(|_| Unavailable)?;
         let permitted = now <= boundary
             && lifetime.created_at_ms <= now.saturating_add(CLOCK_SKEW_MS)
-            && origin_has_room(&tx, key)?;
+            && origin_has_room(&tx, key, now)?;
         let reserved = permitted
             && tx
                 .execute(
@@ -287,15 +296,26 @@ impl Ledger {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
         let args = params![key.root, key.origin, key.id];
-        let prior: Option<(Vec<u8>, i64)> = tx
+        let mut prior: Option<(Vec<u8>, i64, i64)> = tx
             .query_row(
-                "SELECT digest,state FROM ingress WHERE root=?1 AND origin=?2 AND id=?3",
+                "SELECT digest,state,boundary FROM ingress WHERE root=?1 AND origin=?2 AND id=?3",
                 args,
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|_| Unavailable)?;
-        let result = if let Some((old, state)) = prior.filter(|_| now <= boundary) {
+        if prior
+            .as_ref()
+            .is_some_and(|(_, _, stored_boundary)| *stored_boundary < now as i64)
+        {
+            tx.execute(
+                "DELETE FROM ingress WHERE root=?1 AND origin=?2 AND id=?3 AND boundary<?4",
+                params![key.root, key.origin, key.id, now as i64],
+            )
+            .map_err(|_| Unavailable)?;
+            prior = None;
+        }
+        let result = if let Some((old, state, _)) = prior.filter(|_| now <= boundary) {
             if old == digest.as_ref() {
                 if state == 0 {
                     Reservation::InFlight
@@ -314,7 +334,7 @@ impl Ledger {
         {
             Reservation::Expired
         } else {
-            if !origin_has_room(&tx, &key)? {
+            if !origin_has_room(&tx, &key, now)? {
                 Reservation::Capacity
             } else {
                 let attempt = Attempt {
@@ -350,11 +370,20 @@ impl Ledger {
 
     // A read racing the local write can independently prove injection. Never
     // release or downgrade that row, even if the write's waiter later fails.
+    #[cfg(test)]
+    pub(super) fn fail_next_finish(&mut self) {
+        self.fail_next_finish = true;
+    }
+
     pub(super) fn finish(
         &mut self,
         a: &Attempt,
         result: Result<Proven, bool>,
     ) -> Result<Option<Proven>, Unavailable> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_finish) {
+            return Err(Unavailable);
+        }
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let local = [&a.local_id];
         match result {
@@ -413,7 +442,7 @@ impl Ledger {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
         // Reporter has already been authenticated at the local Pi/native seam.
-        let attempt = tx.query_row("UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,3) RETURNING root,origin,id,path,boundary", params![id,reporter,now as i64], |r| {
+        let attempt = tx.query_row("UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,1,3) RETURNING root,origin,id,path,boundary", params![id,reporter,now as i64], |r| {
             let path: String = r.get(3)?;
             let path = serde_json::from_str(&path).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
             Ok(Attempt { key: Key {root:r.get(0)?, origin:r.get(1)?, id:r.get(2)?}, path, target:reporter.to_owned(), local_id:id.to_owned(), boundary:r.get::<_,i64>(4)? as u64 })
@@ -481,6 +510,7 @@ impl Ledger {
         let rank = match status {
             "delivered" => 1,
             "read" => 2,
+            "refused" => 3,
             _ => return Ok(false),
         };
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
@@ -600,7 +630,7 @@ fn queue(
     else {
         return Ok(false);
     };
-    if !matches!(status, "delivered" | "read") {
+    if !matches!(status, "delivered" | "read" | "refused") {
         return Ok(false);
     }
     let route = serde_json::to_string(&(key, target, path)).map_err(|_| Unavailable)?;
@@ -628,12 +658,12 @@ fn queue(
     Ok(true)
 }
 
-fn origin_has_room(tx: &Transaction<'_>, key: &Key) -> Result<bool, Unavailable> {
+fn origin_has_room(tx: &Transaction<'_>, key: &Key, now: u64) -> Result<bool, Unavailable> {
     tx.query_row(
         "SELECT count(*), coalesce(max(id=?3),0) FROM (
-            SELECT id FROM ingress WHERE root=?1 AND origin=?2
-            UNION SELECT id FROM relay_open WHERE root=?1 AND origin=?2)",
-        params![key.root, key.origin, key.id],
+            SELECT id FROM ingress WHERE root=?1 AND origin=?2 AND boundary>=?4
+            UNION SELECT id FROM relay_open WHERE root=?1 AND origin=?2 AND boundary>=?4)",
+        params![key.root, key.origin, key.id, now as i64],
         |r| Ok(r.get::<_, i64>(1)? != 0 || r.get::<_, i64>(0)? < PER_ORIGIN),
     )
     .map_err(|_| Unavailable)

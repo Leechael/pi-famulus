@@ -271,6 +271,31 @@ async fn relay_delivery_recipient_receipts_and_sender_backfill() {
             "duplicate delivery on same lease"
         );
 
+        let (expected_refused, _) = submit(
+            &fixture,
+            &mut tx,
+            &sender.device,
+            member.as_bytes(),
+            "refused",
+        )
+        .await;
+        let refused_delivery = delivery(&fixture, &mut rx).await;
+        let refused = acknowledge(
+            &mut rx,
+            &refused_delivery.binding(root),
+            recipient,
+            Status::Refused,
+        )
+        .await;
+        expect_receipt(
+            &mut tx,
+            &expected_refused,
+            recipient,
+            Status::Refused,
+            &refused,
+        )
+        .await;
+
         let (expected, _) = submit(
             &fixture,
             &mut tx,

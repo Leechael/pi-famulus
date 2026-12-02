@@ -97,13 +97,12 @@ impl Runtime {
             Ingress::Local(request) => {
                 use ring::hmac;
                 let ep = local(&self.cfg, &request.endpoint).ok_or(refused)?;
-                let check = b"pi-famulus/local-endpoint-ingress/v1";
-                let supplied = hmac::Key::new(hmac::HMAC_SHA256, request.secret.as_bytes());
-                let configured = hmac::Key::new(hmac::HMAC_SHA256, ep.secret.as_bytes());
+                let check =
+                    hmac::Key::new(hmac::HMAC_SHA256, b"pi-famulus/local-endpoint-ingress/v1");
+                let configured = hmac::sign(&check, ep.secret.as_bytes());
                 if ep.secret.is_empty()
                     || request.secret.len() > 4096
-                    || hmac::verify(&configured, check, hmac::sign(&supplied, check).as_ref())
-                        .is_err()
+                    || hmac::verify(&check, request.secret.as_bytes(), configured.as_ref()).is_err()
                     || !super::device_session_id(&request.to)
                     || request.body.len() > endpoint::MAX_BODY
                 {

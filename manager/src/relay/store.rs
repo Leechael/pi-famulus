@@ -280,7 +280,7 @@ impl MessageStatus {
     }
 
     pub(crate) fn requires_recipient_proof(self) -> bool {
-        matches!(self, Self::Delivered | Self::Read)
+        matches!(self, Self::Delivered | Self::Read | Self::Refused)
     }
 
     pub(crate) fn permits(self, next: Self) -> bool {

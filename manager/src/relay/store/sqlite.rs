@@ -1364,8 +1364,10 @@ impl Store for SqliteStore {
             if current == proof.status {
                 return Ok(());
             }
-            // Expiry is relay-local; a matching recipient proof can supersede it.
-            let supersedes_expiry = current == MessageStatus::Expired;
+            // A positive recipient observation can supersede relay-local
+            // expiry. A refusal cannot revive an already expired message.
+            let supersedes_expiry = current == MessageStatus::Expired
+                && matches!(proof.status, MessageStatus::Delivered | MessageStatus::Read);
             if !current.permits(proof.status) && !supersedes_expiry {
                 return Err(StoreError::InvalidTransition);
             }

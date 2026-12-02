@@ -365,6 +365,7 @@ impl Socket {
         let status = match status {
             "delivered" => Status::Delivered,
             "read" => Status::Read,
+            "refused" => Status::Refused,
             _ => panic!("unexpected conformance receipt status: {status}"),
         };
         // An unauthorized actor cannot make a recipient proof. Still send an

@@ -152,6 +152,99 @@ fn preopen_tombstone_cap_is_per_origin_and_persists_through_inclusive_boundary()
 }
 
 #[test]
+fn expired_rows_beyond_gc_batch_do_not_block_reused_ids_or_live_capacity() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let now = 2_000_000_u64;
+    let stale_boundary = i64::try_from(now - 1).unwrap();
+    let path = serde_json::to_string(&PathTaken::Direct {
+        generation: 1,
+        epoch: "epoch".into(),
+    })
+    .unwrap();
+    let tx = db.db.transaction().unwrap();
+    for n in 0..PER_ORIGIN {
+        tx.execute(
+            "INSERT INTO ingress VALUES ('root','origin',?1,'pi/target',X'00',1,2,?2,?3,?4,0)",
+            params![
+                format!("stale-{n}"),
+                stale_boundary,
+                path,
+                format!("remote-{n}")
+            ],
+        )
+        .unwrap();
+    }
+    // Put the reused ids after the first GC batch so bounded collection cannot
+    // accidentally make the test pass.
+    for n in 0..=GC_BATCH {
+        tx.execute(
+            "INSERT INTO relay_open VALUES ('root','relay-origin',?1,?2)",
+            params![format!("open-{n}"), stale_boundary],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let lifetime = Lifetime {
+        created_at_ms: now,
+        expires_at_ms: now + 100,
+    };
+    let semantics = Semantics {
+        target: "pi/target",
+        from: "pi/origin",
+        reply_to: "pi/origin",
+        mode: "prompting",
+        body: "fresh",
+        lifetime,
+    };
+    let fresh = Key {
+        root: "root".into(),
+        origin: "origin".into(),
+        id: "fresh".into(),
+    };
+    assert!(matches!(
+        db.reserve(
+            fresh,
+            &semantics,
+            PathTaken::Direct {
+                generation: 2,
+                epoch: "new".into(),
+            },
+            now,
+        )
+        .unwrap(),
+        Reservation::New(_)
+    ));
+
+    let reused = Key {
+        root: "root".into(),
+        origin: "origin".into(),
+        id: format!("stale-{}", PER_ORIGIN - 1),
+    };
+    assert!(matches!(
+        db.reserve(
+            reused,
+            &semantics,
+            PathTaken::Direct {
+                generation: 2,
+                epoch: "new".into(),
+            },
+            now,
+        )
+        .unwrap(),
+        Reservation::New(_)
+    ));
+
+    let open = Key {
+        root: "root".into(),
+        origin: "relay-origin".into(),
+        id: format!("open-{GC_BATCH}"),
+    };
+    assert!(db.reserve_open(&open, lifetime, now).unwrap());
+}
+
+#[test]
 fn ingress_ledger_reopen_conflict_and_inclusive_expiry() {
     let dir = crate::relay::tests::TempDir::new();
     let mut db = Ledger::open(&dir.0).unwrap();
@@ -216,17 +309,25 @@ fn ingress_ledger_reopen_conflict_and_inclusive_expiry() {
         origin: "other".into(),
         ..key.clone()
     };
-    assert!(matches!(
-        db.reserve(other.clone(), &semantic, direct, 1_000_001)
-            .unwrap(),
-        Reservation::New(_)
-    ));
+    let Reservation::New(uncertain) = db
+        .reserve(other.clone(), &semantic, direct, 1_000_001)
+        .unwrap()
+    else {
+        panic!("expected independent origin reservation")
+    };
+    let uncertain_local_id = uncertain.local_id.clone();
     drop(db);
     let mut db = Ledger::open(&dir.0).unwrap();
+    assert!(
+        db.read(&uncertain_local_id, "pi/target", 1_000_001)
+            .unwrap()
+            .is_some(),
+        "read must recover a state=1 delivery after reopen"
+    );
     assert_eq!(
         db.reserve(other, &semantic, relay.clone(), 1_000_001)
             .unwrap(),
-        Reservation::Existing(None)
+        Reservation::Existing(Some(Proven::Read))
     );
     for now in [1_000_002, boundary - 1, boundary] {
         assert_eq!(

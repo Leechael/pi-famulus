@@ -16,6 +16,7 @@ const MAX_PROOF: usize = 12 * 1024;
 pub(crate) enum Status {
     Delivered,
     Read,
+    Refused,
 }
 
 impl Status {
@@ -29,6 +30,7 @@ impl From<Status> for MessageStatus {
         match status {
             Status::Delivered => Self::Delivered,
             Status::Read => Self::Read,
+            Status::Refused => Self::Refused,
         }
     }
 }

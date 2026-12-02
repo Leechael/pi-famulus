@@ -272,8 +272,10 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .request(json!({"op":"send","to":TARGET,"body":MARKER,"from_mode":"prompting"}))
         .await;
     assert!(bare["error"].is_string());
+    // CLI, MCP, and extension callers omit from_mode. The relay path must
+    // normalize that public default before sealing the envelope.
     let sent = tx
-        .request(json!({"op":"send","to":qualified,"body":MARKER,"from_mode":"prompting"}))
+        .request(json!({"op":"send","to":qualified,"body":MARKER}))
         .await;
     assert_eq!(sent["status"], "queued", "{sent}");
     assert_eq!(sent["authority"], "relay");
@@ -355,6 +357,76 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .map(|e| e["status"].clone())
         .collect::<Vec<_>>();
     assert_eq!(receipts, vec![json!("delivered"), json!("read")]);
+
+    // A CLI send has no live origin session. Force it through the relay so
+    // verified recipient receipts, rather than the direct mesh path, own its
+    // durable message-status projection.
+    recipient.shutdown().await;
+    drop(rx);
+    wait_row(
+        &f,
+        "SELECT online=0 FROM devices WHERE device_id=?1",
+        &fingerprint,
+    )
+    .await;
+    let cli_sent = sender
+        .runtime
+        .send("", &qualified, "ledger-only CLI", "", "")
+        .await
+        .unwrap();
+    assert_eq!(cli_sent["status"], "queued", "{cli_sent}");
+    let cli_mid = cli_sent["message_id"].as_str().unwrap();
+    let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
+    let mut rx = Plugin::connect(&recv_cfg, TARGET).await;
+    let cli_delivery = rx
+        .until(|v| v["type"] == "deliver" && v["body"] == "ledger-only CLI")
+        .await;
+    wait_projection(&sender.runtime, cli_mid, "delivered").await;
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if tx
+                .request(json!({"op":"message_status","message_id":cli_mid}))
+                .await["status"]
+                == "delivered"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("CLI relay status stayed queued after a verified delivered receipt");
+    let read = rx
+        .request(json!({"op":"receipt","status":"read","message_id":cli_delivery["message_id"]}))
+        .await;
+    assert_eq!(read["ok"], true, "{read}");
+    wait_projection(&sender.runtime, cli_mid, "read").await;
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if tx
+                .request(json!({"op":"message_status","message_id":cli_mid}))
+                .await["status"]
+                == "read"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("CLI relay status stayed delivered after a verified read receipt");
+    assert!(sender
+        .runtime
+        .state
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .any(|event| {
+            event["kind"] == "receipt"
+                && event["message_id"] == cli_mid
+                && event["status"] == "read"
+        }));
     recipient.shutdown().await;
     sender.shutdown().await;
     std::fs::remove_dir(recv_cfg.sock.parent().unwrap()).unwrap();
@@ -522,14 +594,14 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     // A definitive local refusal must leave the exact queued ciphertext usable.
     let retry = serde_json::to_vec(&make_delivery(&sender, "temporarily-absent", &pinned)).unwrap();
     let copy = || serde_json::from_slice::<Deliver>(&retry).unwrap();
-    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
     let session = rt.state.lock().unwrap().sessions.remove(TARGET).unwrap();
     assert_eq!(
         rt.inject_replay(verified, &label, &frame).await,
         replay::InjectionOutcome::ProvenNoWrite
     );
     rt.state.lock().unwrap().sessions.insert(TARGET.into(), session);
-    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
     let observe = async {
         let push = next(&mut rx).await;
         assert_eq!(push.value["body"], MARKER);
@@ -547,10 +619,10 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         let mut state = rt.state.lock().unwrap();
         std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
     };
-    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
     assert_eq!(rt.inject_replay(verified, &label, &frame).await, replay::InjectionOutcome::ProvenNoWrite);
     rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
-    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
     let observe = async {
         let push = next(&mut rx).await;
         push.written.unwrap().send(Err("writer failed after dequeue".into())).unwrap();
@@ -647,7 +719,7 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     assert!(!exact_wire
         .windows(MARKER.len())
         .any(|b| b == MARKER.as_bytes()));
-    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &exact).await.unwrap();
+    let (_, _, frame, _) = e2ee::validate(&rt, &handle, &keys, &exact).await.unwrap();
     assert_eq!(
         frame["body"], MARKER,
         "untrusted relay time cannot prune the ring"
@@ -665,11 +737,23 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let old_ann = PrekeyRing::default()
         .current_or_rotate(&sender.device, &sender.credential, &sender.root, NOW)
         .unwrap();
+    let third_ann = PrekeyRing::default()
+        .current_or_rotate(&third.device, &third.credential, &third.root, NOW)
+        .unwrap();
     handle.directory.lock().unwrap().refresh(
-        vec![listed_manifest(&source_dir, &sender, &old_ann, SOURCE).unwrap()], NOW,
+        vec![
+            listed_manifest(&source_dir, &sender, &old_ann, SOURCE).unwrap(),
+            listed_manifest(
+                &third_cfg.state_dir.join("mesh"),
+                &third,
+                &third_ann,
+                SOURCE,
+            )
+            .unwrap(),
+        ],
+        NOW,
     ).unwrap();
-    let redelivery = make_delivery(&newer, "collision-redelivery", &pinned);
-    let redelivery_wire = serde_json::to_vec(&redelivery).unwrap();
+    let collision_delivery = make_delivery(&newer, "local-origin-collision", &pinned);
     let collision = json!({"id":SOURCE,"harness":"pi"});
     let local_sender = {
         let state = rt.state.lock().unwrap();
@@ -685,10 +769,34 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         }
     };
     rt.state.lock().unwrap().sessions.insert(SOURCE.into(), local_sender);
-    assert!(e2ee::validate(&rt, &handle, &keys, &redelivery).await.is_err());
+    let (collision_verified, _, collision_frame, local_collision) =
+        e2ee::validate(&rt, &handle, &keys, &collision_delivery).await.unwrap();
+    assert!(local_collision);
+    rt.settle_replay_rejection(
+        &collision_verified,
+        str_field(&collision_frame, "session_id"),
+        "refused",
+    )
+    .await;
+    assert!(rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id='local-origin-collision' AND status='refused')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
     rt.state.lock().unwrap().sessions.remove(SOURCE);
     let (third_link, _third) = install_mesh(&rt, third.device.spki(), &third.root, "third", SOURCE);
-    assert!(e2ee::validate(&rt, &handle, &keys, &redelivery).await.is_err());
+    let (_, _, _, local_collision) = e2ee::validate(
+        &rt,
+        &handle,
+        &keys,
+        &make_delivery(&newer, "malicious-directory-collision", &pinned),
+    )
+    .await
+    .unwrap();
+    assert!(!local_collision, "another peer's directory listing silenced the authenticated sender");
     rt.state.lock().unwrap().links.get_mut(third_link).connection.directory.clear();
     let newer_ann = PrekeyRing::default()
         .current_or_rotate(&newer.device, &newer.credential, &newer.root, NOW)
@@ -702,9 +810,12 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
             NOW,
         )
         .unwrap();
-    let redeliver = || serde_json::from_slice::<Deliver>(&redelivery_wire).unwrap();
-    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &redeliver()).await.unwrap();
+    let rekeyed = make_delivery(&newer, "rekeyed-same-session", &pinned);
+    let rekeyed_wire = serde_json::to_vec(&rekeyed).unwrap();
+    let redeliver = || serde_json::from_slice::<Deliver>(&rekeyed_wire).unwrap();
+    let (_, _, frame, local_collision) = e2ee::validate(&rt, &handle, &keys, &redeliver()).await.unwrap();
     assert_eq!(frame["body"], MARKER);
+    assert!(!local_collision, "renewed credential with the same session id was rejected");
     assert!(e2ee::validate(&rt, &handle, &keys, &redeliver()).await.is_err());
     assert!(e2ee::validate(
         &rt,

@@ -446,9 +446,21 @@ fn relay_lanes(
                     Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone()),
                 };
                 match validated {
-                    Ok((verified, label, frame)) => {
-                        if rt.inject_replay(verified, &label, &frame).await == replay::InjectionOutcome::ProvenNoWrite {
-                            log_relay_rejection(&deliver, "local injection did not write; reconnecting to release claim");
+                    Ok((verified, label, frame, local_origin_collision)) => {
+                        if local_origin_collision {
+                            rt.settle_replay_rejection(
+                                &verified,
+                                str_field(&frame, "session_id"),
+                                "refused",
+                            )
+                            .await;
+                        } else if rt.inject_replay(verified, &label, &frame).await
+                            == replay::InjectionOutcome::ProvenNoWrite
+                        {
+                            log_relay_rejection(
+                                &deliver,
+                                "local injection did not write; reconnecting to release claim",
+                            );
                             let _ = failed.try_send(());
                         }
                     }
@@ -602,7 +614,7 @@ fn validate_fixture(
     h: &Handle,
     fixture_key: &[u8; 32],
     deliver: crate::relay::wire::Deliver,
-) -> Result<(Verified, String, Value), Invalid> {
+) -> Result<(Verified, String, Value, bool), Invalid> {
     let target = deliver.routing.to_session.clone();
     if !replay::valid_device_session(&target) {
         return Err(Invalid);
@@ -643,6 +655,7 @@ fn validate_fixture(
         verified,
         member.machine,
         json!({"session_id":target,"from":from,"reply_to":reply,"from_mode":r.from_mode,"body":body}),
+        false,
     ))
 }
 
@@ -685,19 +698,46 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
                 &binding.to_session,
                 &r.status,
             );
-            let route_matches = rt
-                .state
-                .lock()
-                .unwrap()
-                .messages
-                .get(&r.message_id)
-                .is_some_and(|d| d.outbound_link.is_none() && d.target == binding.to_session);
-            if route_matches {
-                let _ = tokio::time::timeout(
-                    BUDGET,
-                    rt.receipt(&r.message_id, &binding.to_session, &r.status),
-                )
-                .await;
+            let route = {
+                let state = rt.state.lock().unwrap();
+                state
+                    .messages
+                    .get(&r.message_id)
+                    .filter(|delivery| {
+                        delivery.outbound_link.is_none() && delivery.target == binding.to_session
+                    })
+                    .map(|delivery| (state.active(&r.message_id), delivery.token.clone()))
+            };
+            if let Some((active, token)) = route {
+                if active {
+                    let _ = tokio::time::timeout(
+                        BUDGET,
+                        rt.receipt(&r.message_id, &binding.to_session, &r.status),
+                    )
+                    .await;
+                } else {
+                    // CLI and Codex origins have no receipt push session. The
+                    // verified recipient proof still advances their status.
+                    let advanced = if let Some(delivery) = rt
+                        .state
+                        .lock()
+                        .unwrap()
+                        .messages
+                        .get_mut(&r.message_id)
+                        .filter(|delivery| {
+                            Arc::ptr_eq(&delivery.token, &token)
+                                && delivery.outbound_link.is_none()
+                                && delivery.target == binding.to_session
+                        }) {
+                        delivery.consider(&r.status, true, rt.clock.now_ms());
+                        true
+                    } else {
+                        false
+                    };
+                    if advanced {
+                        rt.record("receipt", &r.message_id, &binding.to_session, &r.status);
+                    }
+                }
             }
         }
         _ => {}
@@ -712,7 +752,7 @@ pub(super) fn queue_receipt(
     boundary: u64,
     status: &str,
 ) {
-    if !matches!(status, "delivered" | "read") {
+    if !matches!(status, "delivered" | "read" | "refused") {
         return;
     }
     let _ = rt.with_ingress(|ledger| {
@@ -752,10 +792,10 @@ async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u6
         else {
             return Err(Invalid);
         };
-        let status = if receipt.status == "read" {
-            Status::Read
-        } else {
-            Status::Delivered
+        let status = match receipt.status.as_str() {
+            "read" => Status::Read,
+            "refused" => Status::Refused,
+            _ => Status::Delivered,
         };
         let binding = Binding {
             root: key.root.clone(),

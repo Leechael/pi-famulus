@@ -111,6 +111,11 @@ impl<T: Send + 'static> Lanes<T> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn add_worker_permit(&self) {
+        self.inner.permits.add_permits(1);
+    }
+
     /// Returns the item back when its lane, the lane table, the byte budget
     /// or the global item cap is full.
     pub(super) fn push(&self, key: &str, item: T) -> Result<(), T> {

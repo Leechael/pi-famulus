@@ -382,13 +382,6 @@ impl Directory {
             .is_ok_and(|member| identity::fingerprint(&member.spki) == device)
     }
 
-    pub(crate) fn session_conflicts(&self, origin: &str, session: &str, now: u64) -> bool {
-        let now = now.max(self.seen_time);
-        self.visible.iter().chain(&self.cached).any(|(device, entry)| {
-            device != origin && entry.signed.contains(session)
-                && self.sequences.get(device).is_some_and(|pin| now < pin.expires)
-        })
-    }
 
     fn observe(&mut self, now: u64) -> u64 {
         self.seen_time = self.seen_time.max(now);

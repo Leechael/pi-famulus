@@ -51,6 +51,9 @@ pub(in crate::intercom) fn verify_ingress(
     let now = e2ee::local_now(rt)?;
     let p = &h.config;
     let (route, member) = request.verify(&p.root, p.device.spki(), now)?;
+    if !h.permits_peer(rt, &member.spki) {
+        return Err(Invalid);
+    }
     let mut directory = h.directory.lock().unwrap();
     let ep = &route.endpoint;
     if !directory.accepts_sender(&ep.owner, &member.evidence.signed_bytes, now) {
@@ -308,7 +311,7 @@ impl Finish {
     }
 }
 
-async fn deliver(
+pub(super) async fn deliver(
     rt: &Runtime,
     h: &Handle,
     claim: &Claim,
@@ -317,32 +320,56 @@ async fn deliver(
 ) -> Result<Finish, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
-    if !h.active_config(rt) || rt.cfg.remote_messages == "refuse" || now >= deadline {
-        return Err(Invalid);
-    }
-    let verified = submission.verify(&p.root, now)?;
+    // Store admitted this signed body while the claim was live. If its
+    // dispatch deadline elapsed in flight, verify at the final live instant
+    // so the owner can attest the permanent drop instead of releasing FIFO.
+    let verify_at = if now >= deadline {
+        deadline.saturating_sub(1)
+    } else {
+        now
+    };
+    let verified = submission.verify(&p.root, verify_at)?;
     let b = verified.binding();
     let r = verified.route();
     if b.origin != claim.origin
         || b.message_id != claim.message_id
         || b.endpoint.owner != identity::fingerprint(p.device.spki())
+    {
+        return Err(Invalid);
+    }
+    let permanent_rejection = !h.active_config(rt)
+        || rt.cfg.remote_messages == "refuse"
+        || now >= deadline
+        || !h.permits_peer(rt, &verified.member().spki)
         || !h.directory.lock().unwrap().accepts_sender(
             &b.origin,
             &verified.member().evidence.signed_bytes,
             now,
         )
-        || !endpoints::relay_addresses(rt, p.device.spki())?.contains(&b.endpoint)
-    {
-        return Err(Invalid);
+        || !endpoints::relay_addresses(rt, p.device.spki())?.contains(&b.endpoint);
+    if permanent_rejection {
+        return Ok(Finish::Proven(Box::new(Receipt::sign(
+            b,
+            Status::Dropped,
+            &p.device,
+            &p.credential,
+        )?)));
     }
-    let endpoint_cfg = endpoints::local(&rt.cfg, &b.endpoint.id).ok_or(Invalid)?;
+    let Some(endpoint_cfg) = endpoints::local(&rt.cfg, &b.endpoint.id) else {
+        return Ok(Finish::Proven(Box::new(Receipt::sign(
+            b,
+            Status::Dropped,
+            &p.device,
+            &p.credential,
+        )?)));
+    };
     let post = rt
         .with_ingress(|db| db.reserve_endpoint_post(&b, r.expires_at_ms, now))
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
     let outcome = match post {
         Post::Recorded(status) => status,
-        Post::Conflict => return Err(Invalid),
+        Post::Conflict => Status::Dropped,
         // A previous process may have made the HTTP request. The result is
         // not known. Never replay it or attest a terminal HTTP result.
         Post::Uncertain => return Ok(Finish::Unknown),

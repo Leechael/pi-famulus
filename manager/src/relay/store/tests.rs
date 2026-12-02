@@ -2785,6 +2785,54 @@ async fn sqlite_store_bounds_gc_batches_and_retains_cutoff_equality() {
 }
 
 #[tokio::test]
+async fn sqlite_store_accepts_signed_refusal_for_a_live_delivery() {
+    let path = TestPath::new("signed-refusal");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+
+    let submitted = store
+        .submit(&sender, message("refused-live", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &submitted).await;
+    assert!(matches!(
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .as_slice(),
+        [Outbound::Delivery(_)]
+    ));
+    store
+        .acknowledge(
+            &recipient,
+            receipt_fixture(
+                &recipient,
+                "refused-live",
+                MessageStatus::Refused,
+                b"opaque",
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
+        [Outbound::Receipt(ReceiptAttempt {
+            status: MessageStatus::Refused,
+            proof: Some(_),
+            ..
+        })]
+    ));
+}
+
+#[tokio::test]
 async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
     let path = TestPath::new("terminal-expiry-race");
     let clock = clock_at(1_000);
