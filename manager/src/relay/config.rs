@@ -1,7 +1,7 @@
 //! Fail-closed startup of the standalone relay.
 use super::{
     policy::{EnrolledTenants, InNetwork, MemberAuthenticator, RelayPolicy},
-    serve::{Limits, RelayServer},
+    serve::{Limits, Options, RelayServer},
 };
 use crate::intercom::mesh::identity;
 use rustls::{pki_types::PrivatePkcs8KeyDer, sign::CertifiedKey, SignatureAlgorithm};
@@ -66,6 +66,8 @@ struct Config {
     tls_key: PathBuf,
     roots: Vec<Enrollment>,
     limits: Limits,
+    #[serde(default)]
+    plaintext_endpoints: bool,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +104,7 @@ fn read_file(path: &Path, max: u64, private: bool) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn canonical_sqlite(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn canonical_sqlite(path: &Path) -> io::Result<PathBuf> {
     let invalid = || io::Error::other("invalid relay database path");
     let filename = path.file_name().ok_or_else(invalid)?;
     if filename == ":memory:" {
@@ -126,6 +128,39 @@ fn canonical_sqlite(path: &Path) -> io::Result<PathBuf> {
         }
         Err(_) => Err(invalid()),
     }
+}
+
+// Prepare the database before SQLite can create a file with its default mode.
+#[cfg(unix)]
+pub(super) fn secure_sqlite(path: &Path) -> io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let invalid = || io::Error::new(io::ErrorKind::PermissionDenied, "expected a private relay database and parent directory");
+    // SAFETY: geteuid takes no arguments and cannot invalidate memory.
+    let uid = unsafe { libc::geteuid() };
+    let private = |metadata: &fs::Metadata| metadata.uid() == uid && metadata.mode() & 0o077 == 0;
+    let parent = path.parent().ok_or_else(invalid)?;
+    let metadata = parent.metadata().map_err(|_| invalid())?;
+    if !metadata.is_dir() || !private(&metadata) {
+        return Err(invalid());
+    }
+
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(invalid()),
+    }
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        match fs::symlink_metadata(name) {
+            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 && private(&metadata) => {}
+            Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(())
 }
 
 pub async fn serve_from_config(path: &Path) -> Result<(), String> {
@@ -159,9 +194,9 @@ async fn serve(path: &Path) -> io::Result<()> {
     }
 
     let key = RelayIdentity::load(&base.join(config.tls_key))?;
-    let db = canonical_sqlite(&base.join(config.sqlite))?;
     let policy = RelayPolicy::new(MemberAuthenticator, InNetwork, tenants);
-    let server = RelayServer::prepare(&key, roots, policy, &db, config.limits).await?;
+    let options = Options { limits: config.limits, plaintext_endpoints: config.plaintext_endpoints };
+    let server = RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
     let stop = stop_signal()?;
     let listener = TcpListener::bind(config.bind).await?;
     // Machine-readable readiness contains only the socket and public SPKI pin.

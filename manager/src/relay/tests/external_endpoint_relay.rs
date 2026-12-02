@@ -107,7 +107,7 @@ async fn endpoint_relay_child() {
         (crate::relay::admission::Roots::new(vec![root]).unwrap(), policy),
         store,
         clock,
-        Observer::default(),
+        (Observer::default(), serve::Options { plaintext_endpoints: true, ..Default::default() }),
         stopped,
     )
     .await

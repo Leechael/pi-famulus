@@ -116,6 +116,23 @@ impl Fixture {
         Z: super::policy::Authorizer,
         T: super::policy::TenantResolver,
     {
+        Self::start_with_options(temp, mesh, roots, policy, serve::Options {
+            plaintext_endpoints: true, ..Default::default()
+        }).await
+    }
+
+    async fn start_with_options<A, Z, T>(
+        temp: TempDir,
+        mesh: InitializedMesh,
+        roots: Vec<Vec<u8>>,
+        policy: super::policy::RelayPolicy<A, Z, T>,
+        options: serve::Options,
+    ) -> Self
+    where
+        A: super::policy::Authenticator,
+        Z: super::policy::Authorizer,
+        T: super::policy::TenantResolver,
+    {
         let relay = independent_relay_key();
         let pin = identity::mesh_id(relay.cert[0].as_ref());
         assert_ne!(pin, identity::mesh_id(mesh.device.spki()));
@@ -139,12 +156,15 @@ impl Fixture {
             (super::admission::Roots::new(roots).unwrap(), policy),
             store,
             clock.clone(),
-            Observer {
-                events: Some(obs),
-                faults: faults.clone(),
-                request_gate: request_gate.clone(),
-                write_gate: write_gate.clone(),
-            },
+            (
+                Observer {
+                    events: Some(obs),
+                    faults: faults.clone(),
+                    request_gate: request_gate.clone(),
+                    write_gate: write_gate.clone(),
+                },
+                options,
+            ),
             stopped,
         ));
         Self {
