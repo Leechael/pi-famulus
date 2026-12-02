@@ -3,7 +3,7 @@ use super::store::{Policy, sqlite::SqliteStore};
 use crate::clock::Clock;
 use crate::intercom::mesh::{
     handshake::{HandshakeError, MeshStream, base64_encode, dial_relay_socket},
-    identity::{self, DeviceIdentity, InitializedMesh, RootAuthority},
+    identity::{self, DeviceIdentity, InitializedMesh, RootAuthority, join_local},
 };
 use futures_util::{SinkExt, StreamExt};
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
@@ -60,7 +60,7 @@ struct Fixture {
     addr: SocketAddr,
     pin: [u8; 32],
     mesh: InitializedMesh,
-    _temp: TempDir,
+    temp: TempDir,
 }
 
 impl Fixture {
@@ -98,7 +98,7 @@ impl Fixture {
             addr,
             pin,
             mesh,
-            _temp: temp,
+            temp,
         }
     }
 
@@ -136,9 +136,21 @@ impl Fixture {
         ws
     }
 
-    async fn stop(self) {
+    fn lease_rows(&self) -> i64 {
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM devices", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    async fn stop(mut self) -> Vec<Phase> {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
+        let mut remaining = Vec::new();
+        while let Some(phase) = self.events.recv().await {
+            remaining.push(phase);
+        }
+        remaining
     }
 }
 
@@ -156,6 +168,96 @@ async fn reply(ws: &mut MeshStream) -> Value {
         panic!("expected relay text reply, got {frame:?}");
     };
     serde_json::from_str(&reply).unwrap()
+}
+
+async fn generic_close(ws: &mut MeshStream, code: u16, reason: &str) {
+    let frame = ws.next().await;
+    let Some(Ok(Message::Close(Some(close)))) = frame else {
+        panic!("expected generic relay close, got {frame:?}");
+    };
+    assert_eq!(u16::from(close.code), code);
+    assert_eq!(close.reason, reason);
+    assert!(ws.next().await.is_none_or(|result| result.is_err()));
+}
+
+#[tokio::test]
+async fn relay_refuses_unbound_or_out_of_interval_members_before_store() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let root = fixture.root();
+        let foreign =
+            RootAuthority::init(&fixture.temp.0.join("foreign"), "foreign", NOW, VALIDITY).unwrap();
+        let invite = fixture
+            .mesh
+            .authority
+            .create_invite(NOW, VALIDITY, vec![])
+            .unwrap();
+        let first = join_local(
+            &fixture.temp.0.join("first"),
+            invite.expose_secret(),
+            "delegated",
+            NOW,
+        )
+        .unwrap();
+        let spki = fixture.mesh.device.spki();
+        let expired = fixture
+            .mesh
+            .authority
+            .issue_for(spki, NOW - VALIDITY, VALIDITY)
+            .unwrap();
+        let future = fixture
+            .mesh
+            .authority
+            .issue_for(spki, NOW + 1, VALIDITY)
+            .unwrap();
+        // Both are within the mesh skew, so it is the relay gate that must refuse.
+        for member in [&expired, &future] {
+            identity::verify(
+                fixture.mesh.authority.root_spki(),
+                Some(member.as_bytes()),
+                spki,
+                NOW,
+            )
+            .unwrap();
+        }
+        for (device, presentation) in [
+            (
+                &foreign.device,
+                hello(
+                    &identity::fingerprint(foreign.authority.root_spki()),
+                    foreign.credential.as_bytes(),
+                ),
+            ),
+            (&foreign.device, hello(&root, foreign.credential.as_bytes())),
+            (
+                &foreign.device,
+                hello(&root, fixture.mesh.credential.as_bytes()),
+            ),
+            (&first.device, hello(&root, first.credential.as_bytes())),
+            (&fixture.mesh.device, hello(&root, expired.as_bytes())),
+            (&fixture.mesh.device, hello(&root, future.as_bytes())),
+            (
+                &fixture.mesh.device,
+                json!({"type":"relay_hello","v":1,"root":root,"member":"%%secret-path%%"}),
+            ),
+            (
+                &fixture.mesh.device,
+                json!({"type":"relay_hello","v":1,"root":root}),
+            ),
+        ] {
+            let mut socket = fixture.dial(device, fixture.pin).await.unwrap();
+            socket.send(text(presentation)).await.unwrap();
+            generic_close(&mut socket, 1008, "unauthenticated").await;
+            assert_eq!(fixture.lease_rows(), 0);
+        }
+        assert_eq!(
+            fixture.stop().await,
+            [Phase::TlsProof; 8],
+            "a refused presentation advanced past TLS proof"
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
