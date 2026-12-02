@@ -5,7 +5,7 @@ use super::{
 };
 use crate::clock::Clock;
 use crate::intercom::mesh::handshake::{PreWebSocket, RelayTls, rpk_server_config};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use rustls::sign::CertifiedKey;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +69,10 @@ pub(super) async fn run(
                 let spki = tls.peer_spki().to_vec();
                 let mut socket = tls.upgrade(deadline).await.ok()?;
                 let frame = timeout_at(deadline, socket.next()).await.ok()?.ok()?;
+                if socket.early_input().now_or_never().is_some() {
+                    let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+                    return None;
+                }
                 let principal = Hello::decode(frame)
                     .and_then(|hello| roots.admit(hello, &spki, clock.now_ms()).ok());
                 let Some(principal) = principal else {
@@ -98,6 +102,10 @@ pub(super) async fn run(
             _ = &mut stop => true,
             _ = async {
                 let write_deadline = deadline.min(Instant::now() + WRITE_TIME);
+                if socket.early_input().now_or_never().is_some() {
+                    let _ = timeout_at(write_deadline, socket.send(wire::protocol_close())).await;
+                    return;
+                }
                 if !write_ready(&mut socket, Ready::frame(&lease), &observer, write_deadline).await {
                     return;
                 }

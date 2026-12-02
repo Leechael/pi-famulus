@@ -290,6 +290,40 @@ async fn relay_tls_pin_and_membership_gate_before_application() {
 }
 
 #[tokio::test]
+async fn relay_rejects_operations_before_ready_including_pipelined_frames() {
+    timeout(TEST_LIMIT, async {
+        let fixture = Fixture::start().await;
+        for op in ["list", "send", "receipt"] {
+            let request = text(json!({"type":op, "id":"pre-ready"}));
+            let mut socket = fixture
+                .dial(&fixture.mesh.device, fixture.pin)
+                .await
+                .unwrap();
+            socket.send(request.clone()).await.unwrap();
+            generic_close(&mut socket, 1008, "unauthenticated").await;
+            let mut socket = fixture
+                .dial(&fixture.mesh.device, fixture.pin)
+                .await
+                .unwrap();
+            socket
+                .feed(text(hello(
+                    &fixture.root(),
+                    fixture.mesh.credential.as_bytes(),
+                )))
+                .await
+                .unwrap();
+            socket.feed(request).await.unwrap();
+            socket.flush().await.unwrap();
+            generic_close(&mut socket, 1002, "protocol error").await;
+            assert_eq!(fixture.lease_rows(), 0);
+        }
+        assert_eq!(fixture.stop().await, [Phase::TlsProof; 6]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_errors_are_correlated_only_for_valid_authenticated_requests() {
     timeout(TEST_LIMIT, async {
         let fixture = Fixture::start().await;
