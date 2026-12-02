@@ -149,6 +149,10 @@ impl MessageStatus {
         )
     }
 
+    pub(crate) fn requires_recipient_proof(self) -> bool {
+        !matches!(self, Self::Queued | Self::Accepted | Self::Expired)
+    }
+
     pub(crate) fn permits(self, next: Self) -> bool {
         if self == next {
             return true;
@@ -175,6 +179,7 @@ pub struct SubmitOutcome {
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeliveryAttempt {
     pub message_id: MessageId,
+    pub origin_device_id: DeviceId,
     pub to_session: SessionId,
     pub from_session: Option<SessionId>,
     pub reply_to: Option<String>,
@@ -201,6 +206,7 @@ impl fmt::Debug for DeliveryAttempt {
 pub struct ReceiptAttempt {
     pub message_id: MessageId,
     pub status: MessageStatus,
+    pub proof: Option<RecipientProof>,
     pub token: OutboundToken,
 }
 
@@ -210,17 +216,42 @@ pub enum Outbound {
     Receipt(ReceiptAttempt),
 }
 
+/// Only the receipt verifier may mint this input, after checking the recipient's
+/// signature against the sealed-to identity. The verifier belongs in a child
+/// module of this interface; there is deliberately no unchecked constructor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryReceipt {
+    lease: ConnectionLease,
+    proof: RecipientProof,
+}
+
+/// Durable evidence for the origin to verify independently. This is not a
+/// capability and cannot be converted back into an acknowledgement.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecipientProof {
+    pub tenant_id: TenantId,
     pub message_id: MessageId,
+    pub origin_device_id: DeviceId,
+    pub recipient_device_id: DeviceId,
+    pub to_session: SessionId,
     pub status: MessageStatus,
+    /// SHA-256 of the exact submitted opaque envelope bytes.
+    pub envelope_commitment: [u8; 32],
+    pub signed_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for RecipientProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecipientProof").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OutboundToken {
     pub(crate) kind: TokenKind,
-    pub(crate) tenant_id: TenantId,
-    pub(crate) message_id: MessageId,
+    tenant_id: TenantId,
+    origin_device_id: DeviceId,
+    message_id: MessageId,
     pub(crate) event_id: Option<i64>,
     pub(crate) event_status: Option<MessageStatus>,
     pub(crate) generation: u64,
