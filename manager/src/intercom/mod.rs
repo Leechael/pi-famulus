@@ -172,7 +172,7 @@ impl State {
         let Some(link) = self.links.try_get(id) else {
             return false;
         };
-        if link.mesh_configured || !link.control_outbox.is_empty() {
+        if !link.mesh_configured.is_empty() || !link.control_outbox.is_empty() {
             return true;
         }
         self.subscriptions.values().any(|record| {

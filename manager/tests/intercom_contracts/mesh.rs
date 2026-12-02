@@ -995,6 +995,48 @@ fn wait_root_handshake_log(root: &Fixture, expected: &str) {
     }
 }
 
+#[test]
+fn mesh_rekey_at_configured_address_retires_old_route() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap();
+    drop(bind);
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr.to_string());
+    root.start();
+    wait_peer_state(&root, "connected-outbound");
+    let mut caller = root.plugin("caller", "idle");
+    assert!(caller.ok(json!({"op":"status","machine":"leaf"}))["report"].is_object());
+    let old = fingerprint(ready_mesh(&leaf).device.spki());
+
+    leaf.stop();
+    wait_peer_state(&root, "disconnected");
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let new = fingerprint(ready_mesh(&leaf).device.spki());
+    assert_ne!(new, old);
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr.to_string());
+    wait_peer_state(&root, "connected-outbound");
+
+    let reply = caller.call(json!({"op":"status","machine":"leaf"}));
+    assert!(reply["ok"] == true, "replacement must uniquely route by name: {reply}");
+    assert!(caller.ok(json!({"op":"status","machine":new}))["report"].is_object());
+    let retired = caller.call(json!({"op":"status","machine":old}));
+    assert!(retired.to_string().contains("unknown machine"), "{retired}");
+    let mesh = daemon_status(&root)["mesh"].clone();
+    assert_eq!(mesh["liveGenerations"], 1, "{mesh}");
+    assert_eq!(mesh["liveSockets"], 1, "{mesh}");
+    assert_eq!(mesh["meshLinks"], 1, "{mesh}");
+}
+
 /// Regression: an identity-stamp restart must tear down active link state, not only its TCP task.
 #[test]
 fn mesh_revoking_an_active_device_closes_its_socket() {

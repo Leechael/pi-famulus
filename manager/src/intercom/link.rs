@@ -63,6 +63,19 @@ impl Links {
             .count()
     }
 
+    /// Move the configured address off any older authenticated identity.
+    /// Return links that lost their last configured address.
+    pub(super) fn claim_mesh_address(&mut self, id: LinkId, address: String) -> Vec<LinkId> {
+        let mut displaced = Vec::new();
+        for (&other, link) in &mut self.0 {
+            if other != id && link.mesh_configured.remove(&address) && link.mesh_configured.is_empty() {
+                displaced.push(other);
+            }
+        }
+        self.insert(id).mesh_configured.insert(address);
+        displaced
+    }
+
     pub(super) fn mesh_identity_rows(&self) -> Vec<(LinkId, String, String)> {
         self.0
             .iter()
@@ -131,7 +144,7 @@ pub(super) struct LinkState {
     pub(super) mesh_raw_name: String,
     pub(super) mesh_fingerprint: String,
     pub(super) mesh_peer_spki: Vec<u8>,
-    pub(super) mesh_configured: bool,
+    pub(super) mesh_configured: HashSet<String>,
 }
 
 #[derive(Default)]
