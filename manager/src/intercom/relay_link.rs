@@ -337,9 +337,14 @@ async fn drive(
                 done = posts.join_next(), if !posts.is_empty() => {
                     let (claim, finish) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
                     let (receipt, unknown) = finish.parts();
-                    let _ = call(&mut client, Request::EndpointFinish {
-                        v: VERSION, id: rpc_id(), claim, receipt, unknown,
-                    }).await?;
+                    if !matches!(
+                        call(&mut client, Request::EndpointFinish {
+                            v: VERSION, id: rpc_id(), claim, receipt, unknown,
+                        }).await?,
+                        Outcome::EndpointFinished {}
+                    ) {
+                        return Err(Invalid);
+                    }
                 }
                 _ = endpoint_poll.tick(), if matches!(&handle.crypto, Crypto::Hpke(_)) => {
                     endpoint::poll_receipt(&rt, &handle, &mut client).await?;

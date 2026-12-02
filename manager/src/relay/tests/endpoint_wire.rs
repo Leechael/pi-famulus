@@ -66,6 +66,35 @@ async fn publish(
     ));
 }
 
+async fn unpublish(
+    f: &Fixture,
+    client: &mut Client,
+    host: &identity::JoinedMesh,
+    cred: &[u8],
+    label: &str,
+) {
+    let doc = Publisher {
+        state: &f.temp.0.join(label),
+        root: f.mesh.authority.root_spki(),
+        device: &host.device,
+        credential: cred,
+    }
+    .publish(NOW, NOW + 30_000, Vec::new(), None)
+    .unwrap();
+    assert!(matches!(
+        client
+            .call(Request::Snapshot {
+                v: VERSION,
+                id: id(),
+                member: base64_encode(cred),
+                manifest: base64_encode(&doc),
+            })
+            .await
+            .unwrap(),
+        Outcome::Snapshot { .. }
+    ));
+}
+
 async fn send(client: &mut Client, submission: Submission) -> Outcome {
     client
         .call(Request::PlaintextEndpointSubmit {
@@ -184,10 +213,24 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
         claim(&mut pa).await.is_none(),
         "cannot skip a claimed FIFO head"
     );
-    assert!(
-        matches!(pb.call(Request::EndpointFinish {v:VERSION,id:id(),claim:current.claim.clone(),receipt:None,unknown:false}).await.unwrap(),
-        Outcome::Error {code,..} if code=="not_found")
-    );
+    assert!(pb
+        .call(Request::EndpointFinish {
+            v: VERSION,
+            id: id(),
+            claim: current.claim.clone(),
+            receipt: None,
+            unknown: false,
+        })
+        .await
+        .is_err());
+    assert!(pb
+        .call(Request::List {
+            v: VERSION,
+            id: id(),
+        })
+        .await
+        .is_err(), "failed endpoint finish did not retire the client");
+    pb = member(&f, &b, cb.as_bytes()).await;
     // A same-origin replay is idempotent; a different origin has its own ID scope.
     assert!(matches!(
         send(
@@ -210,18 +253,41 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
     let mut replacement = member(&f, &a, ca.as_bytes()).await;
     let replacement_claim = claim(&mut replacement).await.unwrap().claim;
     assert_ne!(current.claim.nonce, replacement_claim.nonce);
-    assert!(
-        matches!(replacement.call(Request::EndpointFinish{v:VERSION,id:id(),claim:current.claim,receipt:None,unknown:false})
-        .await.unwrap(), Outcome::Error {code,..} if code=="not_found")
-    );
+    assert!(replacement
+        .call(Request::EndpointFinish {
+            v: VERSION,
+            id: id(),
+            claim: current.claim,
+            receipt: None,
+            unknown: false,
+        })
+        .await
+        .is_err());
+    assert!(replacement
+        .call(Request::List {
+            v: VERSION,
+            id: id(),
+        })
+        .await
+        .is_err(), "stale endpoint finish did not retire the client");
+    replacement = member(&f, &a, ca.as_bytes()).await;
+    let replacement_claim = claim(&mut replacement).await.unwrap().claim;
     let binding = first.verify(root, NOW).unwrap().binding();
     let receipt = Receipt::sign(binding, Status::Delivered, &a.device, ca.as_bytes()).unwrap();
     let mut forged = receipt.clone();
     forged.member = base64_encode(cb.as_bytes());
-    assert!(
-        matches!(replacement.call(Request::EndpointFinish{v:VERSION,id:id(),claim:replacement_claim.clone(),receipt:Some(forged),unknown:false})
-        .await.unwrap(), Outcome::Error{code,..} if code=="invalid_argument")
-    );
+    assert!(replacement
+        .call(Request::EndpointFinish {
+            v: VERSION,
+            id: id(),
+            claim: replacement_claim,
+            receipt: Some(forged),
+            unknown: false,
+        })
+        .await
+        .is_err());
+    replacement = member(&f, &a, ca.as_bytes()).await;
+    let replacement_claim = claim(&mut replacement).await.unwrap().claim;
     assert!(matches!(
         replacement
             .call(Request::EndpointFinish {
@@ -275,6 +341,157 @@ async fn endpoint_store_fences_claims_keeps_fifo_and_scopes_dedup() {
         Outcome::EndpointState {
             live: false,
             receipt: None,
+            unknown: false,
+        }
+    ));
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn endpoint_signed_finish_after_dispatch_deadline_settles_and_advances_fifo() {
+    let mut f = Fixture::start().await;
+    let (owner, owner_credential) = delivery_wire::add_member(&mut f, "late-owner");
+    let (sender, sender_credential) = delivery_wire::add_member(&mut f, "late-sender");
+    let address = ad(&owner);
+    let (mut host, mut origin) = (
+        member(&f, &owner, owner_credential.as_bytes()).await,
+        member(&f, &sender, sender_credential.as_bytes()).await,
+    );
+    publish(
+        &f,
+        &mut host,
+        &owner,
+        owner_credential.as_bytes(),
+        &address,
+        "late-owner",
+    )
+    .await;
+
+    let root = f.mesh.authority.root_spki();
+    let submission = |message_id: &str, body: &str, expires_at_ms| {
+        Submission::sign(
+            root,
+            &sender.device,
+            sender_credential.as_bytes(),
+            Route {
+                endpoint: address.clone(),
+                message_id: message_id.into(),
+                from: None,
+                created_at_ms: NOW,
+                expires_at_ms,
+            },
+            body.into(),
+        )
+        .unwrap()
+    };
+    let first = submission("late-first", "first", NOW + 1_000);
+    let second = submission("late-second", "second", NOW + 5_000);
+    let third = submission("late-third", "third", NOW + 10_000);
+    assert!(matches!(send(&mut origin, first.clone()).await, Outcome::EndpointQueued { .. }));
+    assert!(matches!(send(&mut origin, second).await, Outcome::EndpointQueued { .. }));
+    assert!(matches!(send(&mut origin, third).await, Outcome::EndpointQueued { .. }));
+    let item = claim(&mut host).await.unwrap();
+    assert_eq!(item.submission.body, "first");
+    let receipt = Receipt::sign(
+        first.verify(root, NOW).unwrap().binding(),
+        Status::Delivered,
+        &owner.device,
+        owner_credential.as_bytes(),
+    )
+    .unwrap();
+    unpublish(
+        &f,
+        &mut host,
+        &owner,
+        owner_credential.as_bytes(),
+        "late-owner",
+    )
+    .await;
+
+    f.clock.manual().unwrap().advance(1_001);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert!(matches!(
+        host.call(Request::EndpointFinish {
+            v: VERSION,
+            id: id(),
+            claim: item.claim,
+            receipt: Some(receipt),
+            unknown: false,
+        })
+        .await
+        .unwrap(),
+        Outcome::EndpointFinished {}
+    ));
+    publish(
+        &f,
+        &mut host,
+        &owner,
+        owner_credential.as_bytes(),
+        &address,
+        "late-owner",
+    )
+    .await;
+    let second = claim(&mut host).await.unwrap();
+    assert_eq!(second.submission.body, "second");
+    unpublish(
+        &f,
+        &mut host,
+        &owner,
+        owner_credential.as_bytes(),
+        "late-owner",
+    )
+    .await;
+    f.clock.manual().unwrap().advance(4_000);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert!(matches!(
+        host.call(Request::EndpointFinish {
+            v: VERSION,
+            id: id(),
+            claim: second.claim,
+            receipt: None,
+            unknown: true,
+        })
+        .await
+        .unwrap(),
+        Outcome::EndpointFinished {}
+    ));
+    assert!(matches!(
+        origin
+            .call(Request::EndpointStatus {
+                v: VERSION,
+                id: id(),
+                message_id: "late-second".into(),
+            })
+            .await
+            .unwrap(),
+        Outcome::EndpointState {
+            live: false,
+            receipt: None,
+            unknown: true,
+        }
+    ));
+    publish(
+        &f,
+        &mut host,
+        &owner,
+        owner_credential.as_bytes(),
+        &address,
+        "late-owner",
+    )
+    .await;
+    assert_eq!(claim(&mut host).await.unwrap().submission.body, "third");
+    assert!(matches!(
+        origin
+            .call(Request::EndpointStatus {
+                v: VERSION,
+                id: id(),
+                message_id: "late-first".into(),
+            })
+            .await
+            .unwrap(),
+        Outcome::EndpointState {
+            live: false,
+            receipt: Some(_),
             unknown: false,
         }
     ));

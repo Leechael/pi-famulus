@@ -187,20 +187,22 @@ impl Client {
             self.pushes.push_back((push, bytes));
             self.push_bytes += bytes;
         };
+        let expected = matches!(
+            (&request, &reply.outcome),
+            (Request::List { .. }, Outcome::List { .. })
+                | (Request::Snapshot { .. }, Outcome::Snapshot { .. })
+                | (Request::Send { .. }, Outcome::Accepted { .. })
+                | (Request::Receipt { .. }, Outcome::ReceiptAck { .. })
+                | (Request::PlaintextEndpointSubmit { .. }, Outcome::EndpointQueued { .. })
+                | (Request::EndpointClaim { .. }, Outcome::EndpointClaimed { .. })
+                | (Request::EndpointFinish { .. }, Outcome::EndpointFinished {})
+                | (Request::EndpointStatus { .. }, Outcome::EndpointState { .. })
+        );
+        let accepted_error = matches!(&reply.outcome, Outcome::Error { .. })
+            && !matches!(&request, Request::EndpointFinish { .. });
         if !reply.rpc_reply
             || reply.id != request.id()
-            || !matches!(
-                (&request, &reply.outcome),
-                (_, Outcome::Error { .. })
-                    | (Request::List { .. }, Outcome::List { .. })
-                    | (Request::Snapshot { .. }, Outcome::Snapshot { .. })
-                    | (Request::Send { .. }, Outcome::Accepted { .. })
-                    | (Request::Receipt { .. }, Outcome::ReceiptAck { .. })
-                    | (Request::PlaintextEndpointSubmit { .. }, Outcome::EndpointQueued { .. })
-                    | (Request::EndpointClaim { .. }, Outcome::EndpointClaimed { .. })
-                    | (Request::EndpointFinish { .. }, Outcome::EndpointFinished {})
-                    | (Request::EndpointStatus { .. }, Outcome::EndpointState { .. })
-            )
+            || !(accepted_error || expected)
             || matches!(&reply.outcome, Outcome::Accepted { status, .. } if !matches!(status.as_str(), "queued" | "accepted"))
         {
             return Err(Invalid);
