@@ -103,8 +103,10 @@ pub struct DirectoryEntry {
     pub metadata_json: String,
 }
 
-/// A snapshot minted only by the manifest verifier after checking the signature
-/// and projecting these exact sessions from the signed bytes. No raw constructor.
+/// A snapshot minted only by the future 4b manifest verifier after checking
+/// the signature and projecting exact sessions from the signed bytes. The
+/// signer credential must byte-equal the lease credential and the signed
+/// expiry must not exceed its not_after. Store rechecks both. No raw constructor.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedManifest {
     evidence: ManifestEvidence,
@@ -151,13 +153,23 @@ pub struct SnapshotResult {
     pub conflicts: Vec<SessionId>,
 }
 
+/// The future 4b verifier mints this evidence only after verifying the exact
+/// envelope credential against the tenant root and envelope signer device.
+/// It is not derived from the currently admitted lease credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedEnvelopeSender {
+    tenant_id: TenantId,
+    device_id: DeviceId,
+    credential: MemberCredentialEvidence,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewMessage {
     pub id: MessageId,
     // The caller verifies these values against the signed outer envelope.
     pub signed_sender_device_id: DeviceId,
     /// Exact verified envelope signer credential, independent of the active lease credential.
-    pub sender_credential: MemberCredentialEvidence,
+    pub envelope_sender: VerifiedEnvelopeSender,
     pub expected_recipient_device_id: DeviceId,
     pub signed_created_at_ms: u64,
     pub signed_expires_at_ms: u64,
@@ -267,6 +279,8 @@ pub struct DeliveryAttempt {
     pub origin_device_id: DeviceId,
     pub recipient_device_id: DeviceId,
     pub sender_credential: MemberCredentialEvidence,
+    /// The trusted Store admission time, distinct from signed creation.
+    pub store_created_at_ms: u64,
     pub signed_created_at_ms: u64,
     pub signed_expires_at_ms: u64,
     pub dispatch_deadline_ms: u64,
@@ -296,7 +310,7 @@ impl fmt::Debug for DeliveryAttempt {
 pub struct ReceiptAttempt {
     pub message_id: MessageId,
     pub status: MessageStatus,
-    pub proof: Option<RecipientProof>,
+    pub proof: Option<StoredRecipientProof>,
     pub token: OutboundToken,
 }
 
@@ -309,16 +323,32 @@ pub enum Outbound {
 /// Only the receipt verifier may mint this input, after checking the recipient's
 /// signature against the sealed-to identity. The verifier belongs in a child
 /// module of this interface; there is deliberately no unchecked constructor.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryReceipt {
     lease: ConnectionLease,
-    proof: RecipientProof,
+    proof: VerifiedRecipientProof,
+}
+
+impl fmt::Debug for DeliveryReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryReceipt").finish_non_exhaustive()
+    }
+}
+
+struct VerifiedRecipientProof {
+    tenant_id: TenantId,
+    message_id: MessageId,
+    origin_device_id: DeviceId,
+    recipient_device_id: DeviceId,
+    to_session: SessionId,
+    status: MessageStatus,
+    envelope_commitment: [u8; 32],
+    signed_bytes: Vec<u8>,
 }
 
 /// Durable evidence for the origin to verify independently. This is not a
 /// capability and cannot be converted back into an acknowledgement.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RecipientProof {
+pub struct StoredRecipientProof {
     pub tenant_id: TenantId,
     pub message_id: MessageId,
     pub origin_device_id: DeviceId,
@@ -330,9 +360,10 @@ pub struct RecipientProof {
     pub signed_bytes: Vec<u8>,
 }
 
-impl fmt::Debug for RecipientProof {
+impl fmt::Debug for StoredRecipientProof {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecipientProof").finish_non_exhaustive()
+        f.debug_struct("StoredRecipientProof")
+            .finish_non_exhaustive()
     }
 }
 
@@ -382,6 +413,7 @@ pub struct Policy {
     pub max_payload_bytes: usize,
     pub max_snapshot_bytes: usize,
     pub max_snapshot_rows: usize,
+    // deferred: tenant-wide quotas | impact: combined valid device snapshots can exceed the list cap | trigger: M3 hosted quotas
     pub max_list_bytes: usize,
     pub max_list_rows: usize,
 }
@@ -395,8 +427,8 @@ impl Default for Policy {
             max_payload_bytes: 1024 * 1024,
             max_snapshot_bytes: 1024 * 1024,
             max_snapshot_rows: 4096,
-            max_list_bytes: 1024 * 1024,
-            max_list_rows: 4096,
+            max_list_bytes: 8 * 1024 * 1024,
+            max_list_rows: 8 * 4096,
         }
     }
 }

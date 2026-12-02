@@ -36,7 +36,7 @@ pub(super) const GC_SQL: &str = "DELETE FROM messages WHERE rowid IN (
        SELECT rowid FROM messages
        WHERE status IN ('delivered','read','refused','denied','dropped','expired')
          AND updated_at_ms < ?1
-         AND (status != 'expired' OR receipt_deadline_ms < ?3)
+         AND receipt_deadline_ms < ?3
        ORDER BY updated_at_ms, tenant_id, message_id, origin_device_id LIMIT ?2
      )";
 const SESSION_BACKLOG_SQL: &str = concat!(
@@ -78,6 +78,23 @@ pub struct SqliteStore {
     clock: Clock,
     policy: Policy,
     retry_busy: bool,
+    #[cfg(test)]
+    list_work: Arc<Mutex<ListWork>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ListWork {
+    pub preflight_rows: i64,
+    pub decoded_rows: usize,
+    pub decoded_bytes: usize,
+}
+
+#[cfg(test)]
+fn record_list_decode(work: &Mutex<ListWork>, bytes: usize) {
+    let mut work = work.lock().unwrap();
+    work.decoded_rows += 1;
+    work.decoded_bytes += bytes;
 }
 
 impl SqliteStore {
@@ -86,6 +103,7 @@ impl SqliteStore {
         clock: Clock,
         policy: Policy,
     ) -> Result<Self, StoreError> {
+        validate_policy(&policy)?;
         let path = canonical_database_path(path.as_ref())?;
         let opened = tokio::task::spawn_blocking(move || open_database(&path))
             .await
@@ -95,6 +113,8 @@ impl SqliteStore {
             clock,
             policy,
             retry_busy: true,
+            #[cfg(test)]
+            list_work: Arc::default(),
         })
     }
 
@@ -105,6 +125,7 @@ impl SqliteStore {
         policy: Policy,
     ) -> Result<Self, StoreError> {
         let path = canonical_database_path(path.as_ref())?;
+        validate_policy(&policy)?;
         let opened = tokio::task::spawn_blocking(move || open_unlocked_database_for_test(&path))
             .await
             .map_err(|_| StoreError::Unavailable)??;
@@ -113,7 +134,13 @@ impl SqliteStore {
             clock,
             policy,
             retry_busy: false,
+            list_work: Arc::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_work(&self) -> ListWork {
+        *self.list_work.lock().unwrap()
     }
 
     async fn run<T, F>(&self, operation: F) -> Result<T, StoreError>
@@ -134,6 +161,19 @@ impl SqliteStore {
         .await
         .map_err(|_| StoreError::Unavailable)?
     }
+}
+
+fn validate_policy(policy: &Policy) -> Result<(), StoreError> {
+    let minimum = policy
+        .queue_ttl
+        .checked_add(Duration::from_millis(2 * CLOCK_SKEW_MS))
+        .ok_or(StoreError::InvalidInput)?;
+    if policy.terminal_retention < minimum
+        || i64::try_from(policy.terminal_retention.as_millis()).is_err()
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok(())
 }
 
 fn run_with_busy_retry<T, F>(connection: &mut Connection, operation: F) -> Result<T, StoreError>
@@ -307,38 +347,31 @@ fn timed_transaction<T>(
     clock: &Clock,
     operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    let tx = db
+    // Own a separate commit: refusal of the business operation must not erase
+    // an observed horizon. The caller's serialized, bounded busy retry covers
+    // both transactions and resamples the trusted local clock on retry.
+    let time_tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(map_sql_error)?;
     let measured = checked_i64(clock.now_ms())?;
-    let floor = store_time_floor(&tx)?;
-    let now = floor.max(measured);
-    if now > floor {
-        tx.execute(
-            "UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1",
-            [now],
-        )
-        .map_err(map_sql_error)?;
-    }
-    // The business operation is atomic independently of observing time. In
-    // particular an ACK refused at the horizon must not reopen after rollback.
-    tx.execute_batch("SAVEPOINT store_operation")
-        .map_err(map_sql_error)?;
-    let result = operation(&tx, now);
-    if matches!(
-        result,
-        Err(StoreError::Busy | StoreError::Unavailable | StoreError::Corrupt)
-    ) {
-        return result;
-    }
-    if result.is_err() {
-        tx.execute_batch("ROLLBACK TO store_operation")
+    let floor = store_time_floor(&time_tx)?;
+    if measured > floor {
+        time_tx
+            .execute(
+                "UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1",
+                [measured],
+            )
             .map_err(map_sql_error)?;
     }
-    tx.execute_batch("RELEASE store_operation")
+    time_tx.commit().map_err(map_sql_error)?;
+
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(map_sql_error)?;
+    let now = store_time_floor(&tx)?;
+    let result = operation(&tx, now)?;
     tx.commit().map_err(map_sql_error)?;
-    result
+    Ok(result)
 }
 
 fn store_time_floor(tx: &Transaction<'_>) -> Result<i64, StoreError> {
@@ -705,7 +738,8 @@ impl Store for SqliteStore {
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
             verify_lease(transaction, &lease)?;
             if evidence.tenant_id != lease.tenant_id || evidence.owner_device_id != lease.device_id
-                || now >= expiry
+                || evidence.signer_credential != lease.credential
+                || expiry > not_after || now >= expiry
             {
                 return Err(StoreError::InvalidInput);
             }
@@ -787,6 +821,8 @@ impl Store for SqliteStore {
         let clock = self.clock.clone();
         let row_limit = sqlite_limit(self.policy.max_list_rows).min(i64::MAX - 1);
         let byte_limit = sqlite_limit(self.policy.max_list_bytes);
+        #[cfg(test)]
+        let list_work = self.list_work.clone();
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
             verify_lease(transaction, &lease)?;
 
@@ -809,6 +845,8 @@ impl Store for SqliteStore {
                  ) FROM visible",
                 params![lease.tenant_id, now, row_limit + 1], |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(map_sql_error)?;
+            #[cfg(test)]
+            { *list_work.lock().unwrap() = ListWork { preflight_rows: rows, ..ListWork::default() }; }
             if rows > row_limit || bytes > byte_limit {
                 return Err(StoreError::ListOverflow);
             }
@@ -821,8 +859,12 @@ impl Store for SqliteStore {
                      WHERE s.tenant_id = ?1 AND s.online = 1 AND m.signed_expires_at_ms > ?2 ORDER BY s.session_id",
                 ).map_err(map_sql_error)?;
                 let rows = statement.query_map(params![lease.tenant_id, now], |row| {
-                    Ok(DirectoryEntry { id: row.get(0)?, owner_device_id: row.get(1)?, name: row.get(2)?,
-                        harness: row.get(3)?, metadata_json: row.get(4)? })
+                    let item = DirectoryEntry { id: row.get(0)?, owner_device_id: row.get(1)?, name: row.get(2)?,
+                        harness: row.get(3)?, metadata_json: row.get(4)? };
+                    #[cfg(test)]
+                    record_list_decode(&list_work, item.id.len() + item.owner_device_id.len()
+                        + item.name.as_ref().map_or(0, String::len) + item.harness.len() + item.metadata_json.len());
+                    Ok(item)
                 }).map_err(map_sql_error)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_sql_error)?
             };
@@ -836,7 +878,7 @@ impl Store for SqliteStore {
                      ORDER BY m.device_id",
                 ).map_err(map_sql_error)?;
                 let rows = statement.query_map(params![lease.tenant_id, now], |row| {
-                    Ok(ManifestEvidence {
+                    let item = ManifestEvidence {
                         tenant_id: row.get(0)?,
                         owner_device_id: row.get(1)?,
                         sequence: u64::from_be_bytes(row.get(2)?),
@@ -847,7 +889,11 @@ impl Store for SqliteStore {
                             not_before_ms: row_u64(row, 6)?,
                             not_after_ms: row_u64(row, 7)?,
                         },
-                    })
+                    };
+                    #[cfg(test)]
+                    record_list_decode(&list_work, item.tenant_id.len() + item.owner_device_id.len()
+                        + item.signed_bytes.len() + item.signer_credential.signed_bytes.len() + 32);
+                    Ok(item)
                 }).map_err(map_sql_error)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_sql_error)?
             };
@@ -893,10 +939,13 @@ impl Store for SqliteStore {
             if message.signed_sender_device_id != lease.device_id {
                 return Err(StoreError::InvalidInput);
             }
-            let not_before = checked_i64(message.sender_credential.not_before_ms)?;
-            let not_after = checked_i64(message.sender_credential.not_after_ms)?;
-            if not_before >= not_after || message.sender_credential.signed_bytes.is_empty()
-                || message.sender_credential.signed_bytes.len() > 16 * 1024
+            let envelope_sender = &message.envelope_sender;
+            let credential = &envelope_sender.credential;
+            let not_before = checked_i64(credential.not_before_ms)?;
+            let not_after = checked_i64(credential.not_after_ms)?;
+            if envelope_sender.tenant_id != lease.tenant_id || envelope_sender.device_id != lease.device_id
+                || not_before >= not_after || credential.signed_bytes.is_empty()
+                || credential.signed_bytes.len() > 16 * 1024
             {
                 return Err(StoreError::InvalidInput);
             }
@@ -904,9 +953,14 @@ impl Store for SqliteStore {
             let creation_deadline = signed_created.checked_add(checked_i64(QUEUE_TTL_MS)?)
                 .and_then(|bound| bound.checked_add(skew)).ok_or(StoreError::InvalidInput)?;
             let credential_deadline = not_after.checked_add(skew).ok_or(StoreError::InvalidInput)?;
-            if signed_created > signed_expiry || signed_expiry > creation_deadline
+            let latest_creation = now.checked_add(skew).ok_or(StoreError::InvalidInput)?;
+            let credential_start = not_before.saturating_sub(skew);
+            if now < credential_start || now >= credential_deadline {
+                return Err(StoreError::CredentialExpired);
+            }
+            if signed_created > latest_creation || signed_created > signed_expiry || signed_expiry > creation_deadline
                 || signed_expiry > credential_deadline
-                || signed_created < not_before.saturating_sub(skew)
+                || signed_created < credential_start
                 || signed_created >= credential_deadline
             {
                 return Err(StoreError::InvalidInput);
@@ -926,7 +980,7 @@ impl Store for SqliteStore {
                     params![lease.tenant_id, message.id, lease.device_id, message.to_session,
                         message.expected_recipient_device_id, message.from_session, message.reply_to,
                         message.from_mode, message.payload, signed_created, signed_expiry,
-                        not_before, not_after, message.sender_credential.signed_bytes],
+                        not_before, not_after, credential.signed_bytes],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
@@ -1002,7 +1056,7 @@ impl Store for SqliteStore {
                     "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms,\n                       sender_not_before_ms, sender_credential, signed_created_at_ms, signed_expires_at_ms, receipt_deadline_ms, envelope_commitment)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                     params![lease.tenant_id, message.id, lease.device_id, message.to_session, to_device_id,
                         message.from_session, message.reply_to, message.from_mode, message.payload,
-                        status.as_str(), not_after, now, expires_at, not_before, message.sender_credential.signed_bytes,
+                        status.as_str(), not_after, now, expires_at, not_before, credential.signed_bytes,
                         signed_created, signed_expiry, receipt_deadline, &Sha256::digest(&message.payload)[..]],
                 )
                 .map_err(map_sql_error)?;
@@ -1045,7 +1099,7 @@ impl Store for SqliteStore {
                             "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status, messages.origin_device_id,
                                 messages.to_device_id, messages.sender_not_before_ms, messages.sender_not_after_ms,
                                 messages.sender_credential, messages.signed_created_at_ms, messages.signed_expires_at_ms,
-                                messages.expires_at_ms\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
+                                messages.expires_at_ms, messages.created_at_ms\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
                             undelivered_statuses!(),
                             " AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
                         ),
@@ -1068,6 +1122,7 @@ impl Store for SqliteStore {
                             signed_created_at_ms: row_u64(row, 12)?,
                             signed_expires_at_ms: row_u64(row, 13)?,
                             dispatch_deadline_ms: row_u64(row, 14)?,
+                            store_created_at_ms: row_u64(row, 15)?,
                             to_session: row.get(1)?,
                             from_session: row.get(2)?,
                             reply_to: row.get(3)?,
@@ -1158,7 +1213,7 @@ impl Store for SqliteStore {
                 for (event_id, message_id, status, signed_bytes, recipient_device_id, to_session, commitment) in receipts {
                     let status = MessageStatus::parse(&status)?;
                     let proof = match (signed_bytes, commitment) {
-                        (Some(signed_bytes), Some(commitment)) if status.requires_recipient_proof() => Some(RecipientProof {
+                        (Some(signed_bytes), Some(commitment)) if status.requires_recipient_proof() => Some(StoredRecipientProof {
                             tenant_id: lease.tenant_id.clone(),
                             message_id: message_id.clone(),
                             origin_device_id: lease.device_id.clone(),
