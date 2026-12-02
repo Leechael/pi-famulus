@@ -29,8 +29,12 @@ pub struct Cli {
 
 #[derive(usage::Subcommands)]
 pub enum RelayAction {
-    /// Reserved: this build does not embed a relay server.
-    Serve,
+    /// Run a standalone pinned-TLS relay (does not start the manager).
+    Serve {
+        /// Required relay JSON configuration file.
+        #[usage(long)]
+        config: PathBuf,
+    },
 }
 
 #[derive(usage::Subcommands)]

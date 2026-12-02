@@ -30,15 +30,10 @@ pub struct AuthenticatedDevice {
     credential: MemberCredentialEvidence,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
-impl From<super::admission::Principal> for AuthenticatedDevice {
-    fn from(principal: super::admission::Principal) -> Self {
-        let (tenant_id, device_id, credential) = principal.into_store_parts();
-        Self {
-            tenant_id,
-            device_id,
-            credential,
-        }
+impl super::admission::VerifiedAdmission {
+    pub(super) fn into_device(self, tenant_id: TenantId) -> AuthenticatedDevice {
+        let (device_id, credential) = self.into_device_parts();
+        AuthenticatedDevice { tenant_id, device_id, credential }
     }
 }
 
@@ -151,12 +146,12 @@ impl fmt::Debug for ManifestEvidence {
     }
 }
 
-#[cfg(any(test, feature = "test-clock"))]
-impl From<super::manifest::Verified> for VerifiedManifest {
-    fn from(verified: super::manifest::Verified) -> Self {
-        let endpoints = verified.rows().iter().filter_map(|row| row.endpoint.clone()).collect();
-        let (evidence, sessions) = verified.into_store_parts();
-        Self { evidence, sessions, endpoints }
+impl super::manifest::Verified {
+    pub(super) fn for_tenant(self, tenant: &str) -> VerifiedManifest {
+        let endpoints = self.rows().iter().filter_map(|row| row.endpoint.clone()).collect();
+        let (mut evidence, sessions) = self.into_store_parts();
+        evidence.tenant_id = tenant.into();
+        VerifiedManifest { evidence, sessions, endpoints }
     }
 }
 
@@ -184,7 +179,6 @@ pub struct VerifiedEnvelopeSender {
     credential: MemberCredentialEvidence,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl From<super::submission::VerifiedSender> for VerifiedEnvelopeSender {
     fn from(verified: super::submission::VerifiedSender) -> Self {
         let (tenant_id, device_id, credential) = verified.into_store_parts();

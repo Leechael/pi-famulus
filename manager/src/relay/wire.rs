@@ -1,20 +1,15 @@
-#[cfg(any(test, feature = "test-clock"))]
 use super::store::{
     ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt, StoreError,
 };
 use super::{endpoint, submission::{Routing, Submission}};
-#[cfg(any(test, feature = "test-clock"))]
 use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, feature = "test-clock"))]
 use std::collections::HashMap;
 use std::io::{self, Write};
-#[cfg(any(test, feature = "test-clock"))]
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) const VERSION: u8 = 1;
-#[cfg(any(test, feature = "test-clock"))]
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_FRAME: usize = 1024 * 1024;
 
@@ -82,7 +77,6 @@ impl Request {
         }
     }
 
-    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
             return None;
@@ -116,8 +110,7 @@ pub(crate) struct Listed {
     pub online: Vec<String>,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
-pub(crate) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
+pub(crate) fn list(snapshot: DirectorySnapshot, visible: impl Fn(&str) -> bool) -> Vec<Listed> {
     let mut online: HashMap<_, Vec<_>> = HashMap::new();
     for row in snapshot.sessions {
         online.entry(row.owner_device_id).or_default().push(row.id);
@@ -125,6 +118,7 @@ pub(crate) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
     snapshot
         .manifests
         .into_iter()
+        .filter(|evidence| visible(&evidence.owner_device_id))
         .map(|evidence| Listed {
             manifest: base64_encode(&evidence.signed_bytes),
             member: base64_encode(&evidence.signer_credential.signed_bytes),
@@ -172,7 +166,6 @@ pub(crate) enum Outcome {
     },
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
     use StoreError::*;
     let (code, message) = match error {
@@ -192,7 +185,6 @@ pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome>
 }
 
 #[derive(Serialize)]
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) struct Reply<'a> {
     pub id: &'a str,
     pub rpc_reply: bool,
@@ -238,7 +230,6 @@ pub(crate) struct Deliver {
     pub opaque: String,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl From<&DeliveryAttempt> for Push {
     fn from(attempt: &DeliveryAttempt) -> Self {
         Self::Deliver(Deliver {
@@ -277,7 +268,6 @@ pub(crate) struct ReceiptPush {
     pub proof: Option<String>,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl TryFrom<&ReceiptAttempt> for Push {
     type Error = StoreError;
 
@@ -304,7 +294,6 @@ impl TryFrom<&ReceiptAttempt> for Push {
     }
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) fn unauthenticated_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Policy,
@@ -312,7 +301,6 @@ pub(crate) fn unauthenticated_close() -> Message {
     }))
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) fn protocol_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Protocol,
@@ -322,7 +310,6 @@ pub(crate) fn protocol_close() -> Message {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) struct Hello {
     #[serde(rename = "type")]
     kind: HelloKind,
@@ -332,13 +319,11 @@ pub(crate) struct Hello {
 }
 
 #[derive(Deserialize)]
-#[cfg(any(test, feature = "test-clock"))]
 enum HelloKind {
     #[serde(rename = "relay_hello")]
     RelayHello,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl Hello {
     pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
@@ -353,7 +338,6 @@ impl Hello {
 }
 
 #[derive(Serialize)]
-#[cfg(any(test, feature = "test-clock"))]
 pub(crate) struct Ready<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -362,13 +346,12 @@ pub(crate) struct Ready<'a> {
     device: &'a str,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
 impl Ready<'_> {
-    pub(crate) fn frame(lease: &ConnectionLease) -> Message {
+    pub(crate) fn frame(root: &str, lease: &ConnectionLease) -> Message {
         let ready = Ready {
             kind: "relay_ready",
             v: VERSION,
-            root: lease.tenant_id(),
+            root,
             device: lease.device_id(),
         };
         Message::Text(

@@ -1,6 +1,5 @@
 //! pi-famulus — process management daemon for pi-famulus.
-//! Single binary: `daemon` runs the manager; every other subcommand is a
-//! socket client (design doc §3.5).
+//! `daemon` runs the manager; `relay serve` runs a separate relay process.
 
 use pi_famulus::*;
 use cli::{Cli, Sub};
@@ -55,10 +54,8 @@ async fn async_main() {
     };
     let code = match cli.cmd {
         Sub::Relay {
-            action: cli::RelayAction::Serve,
-        } => {
-            run_client(async { Err("this build does not embed a relay server; configure an external relay".into()) }).await
-        }
+            action: cli::RelayAction::Serve { config },
+        } => run_client(relay::serve_from_config(&config)).await,
         Sub::Intercom { options, action } => {
             run_client(intercom::cli::run(home, options, action)).await
         }

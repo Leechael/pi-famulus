@@ -746,7 +746,6 @@ fn delivery_token(
     }
 }
 
-#[cfg(any(test, feature = "test-clock"))] // Only the in-process relay may use the prepared connect handoff before 4b.
 pub(in crate::relay) mod relay_connect;
 
 fn connect_bounds(

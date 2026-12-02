@@ -3,6 +3,7 @@ use super::serve::{self, Gate, Observer, Phase};
 pub(crate) mod delivery_wire;
 mod directory_wire;
 mod endpoint_wire;
+mod policy_wire;
 #[cfg(unix)]
 pub(crate) mod external_endpoint_relay;
 use super::store::{
@@ -89,8 +90,32 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn start() -> Self {
+        let (temp, mesh) = Self::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = super::policy::EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        Self::start_with(temp, mesh, vec![root], super::policy::RelayPolicy::new(
+            super::policy::MemberAuthenticator, super::policy::InNetwork, tenants,
+        )).await
+    }
+
+    fn mesh() -> (TempDir, InitializedMesh) {
         let temp = TempDir::new();
         let mesh = RootAuthority::init(&temp.0.join("mesh"), "machine", NOW, VALIDITY).unwrap();
+        (temp, mesh)
+    }
+
+    async fn start_with<A, Z, T>(
+        temp: TempDir,
+        mesh: InitializedMesh,
+        roots: Vec<Vec<u8>>,
+        policy: super::policy::RelayPolicy<A, Z, T>,
+    ) -> Self
+    where
+        A: super::policy::Authenticator,
+        Z: super::policy::Authorizer,
+        T: super::policy::TenantResolver,
+    {
         let relay = independent_relay_key();
         let pin = identity::mesh_id(relay.cert[0].as_ref());
         assert_ne!(pin, identity::mesh_id(mesh.device.spki()));
@@ -111,11 +136,11 @@ impl Fixture {
         let task = tokio::spawn(serve::run(
             listener,
             relay,
-            vec![mesh.authority.root_spki().to_vec()],
+            (super::admission::Roots::new(roots).unwrap(), policy),
             store,
             clock.clone(),
             Observer {
-                events: obs,
+                events: Some(obs),
                 faults: faults.clone(),
                 request_gate: request_gate.clone(),
                 write_gate: write_gate.clone(),

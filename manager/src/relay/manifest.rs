@@ -1,7 +1,5 @@
-#[cfg(any(test, feature = "test-clock"))]
-use super::store::SessionAdvertisement;
 use super::endpoint::{self, Address};
-use super::store::{ManifestEvidence, MemberCredentialEvidence};
+use super::store::{ManifestEvidence, MemberCredentialEvidence, SessionAdvertisement};
 use crate::intercom::mesh::{
     handshake::{base64_decode, base64_encode},
     identity::{self, CredentialKind, DeviceIdentity},
@@ -141,7 +139,6 @@ impl Verified {
         &self.document.rows
     }
 
-    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) fn into_store_parts(self) -> (ManifestEvidence, Vec<SessionAdvertisement>) {
         let rows = self
             .document

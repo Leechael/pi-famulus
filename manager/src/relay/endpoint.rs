@@ -157,7 +157,7 @@ impl Submission {
 }
 
 impl Verified {
-    pub(crate) fn tenant(&self) -> &str {
+    pub(crate) fn root(&self) -> &str {
         &self.auth.root
     }
     pub(crate) fn origin(&self) -> &str {
@@ -177,7 +177,7 @@ impl Verified {
         // Compact canonical authorization includes the body digest, exact
         // endpoint generation, creation/expiry and all sender semantics.
         Binding {
-            root: self.tenant().into(),
+            root: self.root().into(),
             endpoint: self.route().endpoint.clone(),
             origin: self.origin().into(),
             message_id: self.route().message_id.clone(),

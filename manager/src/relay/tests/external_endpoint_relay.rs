@@ -89,8 +89,12 @@ async fn endpoint_relay_child() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = relay_key(std::fs::read(dir.join("relay.key")).unwrap());
     let root = std::fs::read(dir.join("root.spki")).unwrap();
+    let mut tenants = crate::relay::policy::EnrolledTenants::default();
+    tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+    let policy = crate::relay::policy::RelayPolicy::new(
+        crate::relay::policy::MemberAuthenticator, crate::relay::policy::InNetwork, tenants,
+    );
     let (stop, stopped) = oneshot::channel();
-    let (events, _unused) = mpsc::channel(32);
     let task = tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let _ = std::io::stdin().read(&mut [0]);
@@ -100,15 +104,10 @@ async fn endpoint_relay_child() {
     serve::run(
         listener,
         key,
-        vec![root],
+        (crate::relay::admission::Roots::new(vec![root]).unwrap(), policy),
         store,
         clock,
-        Observer {
-            events,
-            faults: Arc::new(Faults::default()),
-            request_gate: Arc::default(),
-            write_gate: Arc::default(),
-        },
+        Observer::default(),
         stopped,
     )
     .await
