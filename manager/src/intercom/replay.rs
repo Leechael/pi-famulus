@@ -1,4 +1,4 @@
-//! Verified direct and fixture relay traffic converge here after provenance checks.
+//! Verified direct and encrypted relay traffic converge here after provenance checks.
 use super::{
     delivery::{Lanes, MeshDelivery},
     ingress::{Attempt, Key, Ledger, Lifetime, PathTaken, Proven, Reservation, Semantics},
@@ -14,11 +14,10 @@ pub(super) struct Ingress {
     pub(super) ledger: Option<Ledger>,
     epoch: uuid::Uuid,
     changed: std::sync::Arc<tokio::sync::Notify>,
-    #[cfg(test)]
-    pub(super) relay: Option<super::relay_link::Handle>,
+    pub(super) relay_status: super::relay_link::LinkStatus,
+    pub(super) relay:  Option<super::relay_link::Handle>,
     #[cfg(test)]
     pub(super) relay_admitting: bool,
-    #[cfg(test)]
     pub(super) relay_generation: u64,
 }
 
@@ -103,7 +102,6 @@ impl Runtime {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer.send(json!({"type":"receipt","from":target,"message_id":key.id,"status":status}).into())).await;
                 }
             }
-            #[cfg(test)]
             PathTaken::Relay { .. } => {
                 super::relay_link::queue_receipt(self, key, target, path, _boundary, status)
             }

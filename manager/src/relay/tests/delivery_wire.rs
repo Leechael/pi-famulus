@@ -1,8 +1,8 @@
 use super::*;
 use crate::intercom::mesh::identity::{CredentialBytes, JoinedMesh};
 use crate::relay::{
-    fixture_client::{Client, ValidatedDelivery},
-    fixture_send::{Routing, Submission},
+    client::{Client, ValidatedDelivery},
+    submission::{Routing, Submission},
     manifest::{self, Publisher, Row},
     store::recipient_receipt::{Binding, Status},
     wire::{Authority, Outcome, Push, Request, VERSION},

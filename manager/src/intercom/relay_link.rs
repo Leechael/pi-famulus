@@ -1,4 +1,6 @@
-//! Manager adapter for the pre-4b relay fixture protocol. No production dialer.
+//! Generation-fenced manager relay link. Application content always uses HPKE.
+mod e2ee;
+mod supervisor;
 use super::{
     ingress::{Key, Lifetime, PathTaken},
     link::LinkId,
@@ -8,24 +10,27 @@ use super::{
     str_field, Runtime, Shared,
 };
 use crate::intercom::mesh::handshake::base64_encode;
+#[cfg(test)]
+use crate::relay::client::ValidatedDelivery;
 use crate::relay::{
+    client::Client,
     directory::{Directory, Target},
-    fixture_client::{Client, ValidatedDelivery},
-    fixture_send::{Routing, Submission},
     manifest::{self, Invalid, Publisher},
     store::recipient_receipt::{Binding, Status},
+    submission::{Routing, Submission},
     wire::{Authority, Outcome, Push, Request, VERSION},
 };
+#[cfg(test)]
 use ring::{
     aead,
     rand::{SecureRandom, SystemRandom},
 };
 use serde_json::{json, Value};
 use std::{
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub(super) use supervisor::{start, LinkStatus};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[cfg(test)]
@@ -34,19 +39,34 @@ mod tests;
 const BUDGET: Duration = Duration::from_secs(5);
 type Response = Result<Value, &'static str>;
 
+#[cfg(test)]
 pub(crate) struct Peer {
-    pub(crate) addr: SocketAddr,
+    pub(crate) addr: std::net::SocketAddr,
     pub(crate) pin: [u8; 32],
     pub(crate) root: Vec<u8>,
-    pub(crate) device: DeviceIdentity,
+    pub(crate) device: Arc<DeviceIdentity>,
     pub(crate) credential: Vec<u8>,
     // A harness-provisioned shared fixture key, not a production key agreement.
     pub(crate) fixture_key: [u8; 32],
 }
 
+struct LinkConfig {
+    root: Vec<u8>,
+    device: Arc<DeviceIdentity>,
+    credential: Vec<u8>,
+}
+
+#[derive(Clone)]
+enum Crypto {
+    Hpke(Arc<e2ee::Keys>),
+    #[cfg(test)]
+    Fixture([u8; 32]),
+}
+
 #[derive(Clone)]
 pub(super) struct Handle {
-    config: Arc<Peer>,
+    config: Arc<LinkConfig>,
+    crypto: Crypto,
     directory: Arc<Mutex<Directory>>,
     identity_stamp: identity::MeshStamp,
     scope: String,
@@ -55,21 +75,24 @@ pub(super) struct Handle {
 }
 
 enum Command {
+    #[cfg(test)]
     Refresh(oneshot::Sender<Result<(), Invalid>>),
     Send {
-        target: Target,
+        target: Box<Target>,
         routing: Box<Routing>,
         body: String,
         result: oneshot::Sender<Response>,
     },
 }
 
+#[cfg(test)]
 pub(crate) struct Running {
     handle: Handle,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(test)]
 impl Running {
     pub(crate) async fn refresh(&self) -> Result<(), Invalid> {
         let (tx, rx) = oneshot::channel();
@@ -89,6 +112,7 @@ impl Running {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Invalid> {
     let dir = rt.cfg.state_dir.join("mesh");
     let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
@@ -102,7 +126,12 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
         identity::fingerprint(&peer.root),
         identity::fingerprint(peer.device.spki())
     );
-    let config = peer;
+    let crypto = Crypto::Fixture(peer.fixture_key);
+    let config = Arc::new(LinkConfig {
+        root: peer.root.clone(),
+        device: peer.device.clone(),
+        credential: peer.credential.clone(),
+    });
     let handle = {
         let mut state = rt.state.lock().unwrap();
         let ingress = &mut state.incoming.replay;
@@ -115,6 +144,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
             scope,
             generation: ingress.relay_generation,
             config,
+            crypto,
             directory: Arc::new(Mutex::new(directory)),
             identity_stamp: stamp,
             commands,
@@ -129,7 +159,8 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
     }
     let admission = Admitting(rt);
     let p = &handle.config;
-    let mut client = Client::connect(p.addr, p.pin, &p.root, &p.device, &p.credential).await?;
+    let mut client =
+        Client::connect(peer.addr, peer.pin, &p.root, &p.device, &p.credential).await?;
     let snapshot = snapshot(rt, &handle).await;
     if !matches!(
         call(&mut client, snapshot?).await?,
@@ -149,9 +180,9 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
 }
 
 async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
-    let now = rt.clock.now_ms();
+    let now = e2ee::local_now(rt)?;
     let p = &handle.config;
-    let member = manifest::member(&p.root, p.credential.clone(), now)?;
+    manifest::member(&p.root, p.credential.clone(), now)?;
     let rows = rt
         .directory_with_routes()
         .await
@@ -165,13 +196,30 @@ async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
             cwd: row["cwd"].as_str().map(str::to_owned),
         })
         .collect();
-    let manifest = Publisher {
+    let publisher = Publisher {
         state: &rt.cfg.state_dir.join("mesh"),
         root: &p.root,
         device: &p.device,
         credential: &p.credential,
+    };
+    if !handle.active_config(rt) {
+        return Err(Invalid);
     }
-    .publish(now, member.evidence.not_after_ms, rows, None)?;
+    let manifest = match &handle.crypto {
+        Crypto::Hpke(keys) => {
+            let announcement = keys.publish(p, now)?;
+            publisher.publish_e2ee(now, rows, &announcement)?
+        }
+        #[cfg(test)]
+        Crypto::Fixture(_) => publisher.publish(
+            now,
+            manifest::member(&p.root, p.credential.clone(), now)?
+                .evidence
+                .not_after_ms,
+            rows,
+            None,
+        )?,
+    };
     Ok(Request::Snapshot {
         v: VERSION,
         id: rpc_id(),
@@ -187,6 +235,9 @@ async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid>
 }
 
 async fn list(rt: &Runtime, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    if !handle.active_config(rt) {
+        return Err(Invalid);
+    }
     let Outcome::List { manifests } = call(
         client,
         Request::List {
@@ -198,11 +249,8 @@ async fn list(rt: &Runtime, handle: &Handle, client: &mut Client) -> Result<(), 
     else {
         return Err(Invalid);
     };
-    handle
-        .directory
-        .lock()
-        .unwrap()
-        .refresh(manifests, rt.clock.now_ms())
+    let now = e2ee::local_now(rt)?;
+    handle.directory.lock().unwrap().refresh(manifests, now)
 }
 
 async fn drive(
@@ -215,6 +263,8 @@ async fn drive(
     let mut maintenance = tokio::time::interval(Duration::from_millis(100));
     let mut refresh = tokio::time::interval(Duration::from_secs(3));
     refresh.tick().await;
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deliveries = tokio::task::JoinSet::new();
     let mut stop = rt.stop.subscribe();
     let mut closing = rt.closing.subscribe();
@@ -228,6 +278,7 @@ async fn drive(
             }
             tokio::select! {
                 item = inbox.recv() => match item {
+                    #[cfg(test)]
                     Some(Command::Refresh(reply)) => {
                         let result = list(&rt, &handle, &mut client).await;
                         let lost = result.is_err();
@@ -236,7 +287,7 @@ async fn drive(
                     }
                     Some(Command::Send {target,routing,body,result}) => {
                         if !result.is_closed() {
-                            let ans = submit(&rt,&handle,&mut client,target,*routing,&body).await;
+                            let ans = submit(&rt,&handle,&mut client,*target,*routing,&body).await;
                             let _ = result.send(ans?);
                         }
                     }
@@ -244,7 +295,12 @@ async fn drive(
                 },
                 push = client.next_push(), if deliveries.len() < 16 => match push? {
                     Push::Deliver(deliver) => {
-                        if let Ok((verified, label, frame)) = validate(&rt, &handle, deliver) {
+                        let validated = match &handle.crypto {
+                            Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, deliver),
+                            #[cfg(test)]
+                            Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver),
+                        };
+                        if let Ok((verified, label, frame)) = validated {
                             let rt = rt.clone();
                             deliveries.spawn(async move { rt.inject_replay(verified, &label, &frame).await; });
                         }
@@ -253,9 +309,14 @@ async fn drive(
                 },
                 _ = deliveries.join_next(), if !deliveries.is_empty() => {},
                 _ = maintenance.tick() => flush(&rt,&handle,&mut client).await?,
-                _ = refresh.tick() => list(&rt,&handle,&mut client).await?,
+                _ = refresh.tick() => {
+                    if matches!(&handle.crypto, Crypto::Hpke(_)) {
+                        publish(&rt, &handle, &mut client).await?;
+                    }
+                    list(&rt,&handle,&mut client).await?;
+                },
                 _ = changed.notified() => {
-                    if !matches!(call(&mut client,snapshot(&rt,&handle).await?).await?, Outcome::Snapshot { .. }) { return Err(Invalid); }
+                    publish(&rt, &handle, &mut client).await?;
                     changed = rt.state.lock().unwrap().mesh.wake.clone();
                 }
             }
@@ -265,6 +326,7 @@ async fn drive(
     tokio::select! { biased; _ = stopped.changed() => {}, _ = stop.changed() => {}, _ = closing.changed() => {}, _ = run => {} }
     drop(client);
     drop(inbox);
+    deliveries.shutdown().await;
     let mut state = rt.state.lock().unwrap();
     if state
         .incoming
@@ -274,6 +336,17 @@ async fn drive(
         .is_some_and(|h| h.generation == handle.generation)
     {
         state.incoming.replay.relay = None;
+    }
+}
+
+async fn publish(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    if matches!(
+        call(client, snapshot(rt, h).await?).await?,
+        Outcome::Snapshot { .. }
+    ) {
+        Ok(())
+    } else {
+        Err(Invalid)
     }
 }
 
@@ -294,17 +367,34 @@ async fn submit(
     body: &str,
 ) -> Result<Response, Invalid> {
     let p = &h.config;
-    if !h.active_config(rt)
-        || !h
-            .directory
-            .lock()
-            .unwrap()
-            .still_pinned(&target, rt.clock.now_ms())
-    {
+    let now = e2ee::local_now(rt)?;
+    if !h.active_config(rt) || !h.directory.lock().unwrap().still_pinned(&target, now) {
         return Ok(Err("verified relay route expired or changed"));
     }
-    let boxed = fixture_seal(&p.fixture_key, body.as_bytes())?;
-    let sub = Submission::sign(&p.root, &p.device, &p.credential, routing.clone(), &boxed)?;
+    let sub = match &h.crypto {
+        Crypto::Hpke(_) => {
+            let Ok(boxed) = e2ee::seal(p, &target, &routing, body, now) else {
+                return Ok(Err(
+                    "EncryptionRequired: no usable verified recipient prekey or invalid envelope",
+                ));
+            };
+            Submission::sign(
+                &p.root,
+                &p.device,
+                &p.credential,
+                routing.clone(),
+                boxed.as_bytes(),
+            )
+        }
+        #[cfg(test)]
+        Crypto::Fixture(key) => {
+            let boxed = fixture_seal(key, body.as_bytes())?;
+            Submission::sign(&p.root, &p.device, &p.credential, routing.clone(), &boxed)
+        }
+    };
+    let Ok(sub) = sub else {
+        return Ok(Err("relay envelope exceeds frame budget"));
+    };
     let envelope = manifest::strict_base64(&sub.opaque)?;
     let binding = Binding {
         root: identity::fingerprint(&p.root),
@@ -315,7 +405,13 @@ async fn submit(
         envelope_commitment: manifest::digest(&envelope),
     };
     rt.with_ingress(|ledger| {
-        ledger.submit(&h.scope, &binding, target.spki(), routing.expires_at_ms)
+        ledger.submit(
+            &h.scope,
+            &binding,
+            target.spki(),
+            routing.expires_at_ms,
+            &envelope,
+        )
     })
     .map_err(|_| Invalid)?
     .map_err(|_| Invalid)?;
@@ -334,16 +430,25 @@ async fn submit(
         } if message_id == routing.message_id => {
             Ok(Ok(json!({"message_id":message_id,"status":status})))
         }
-        Outcome::Error { code, message } => Ok(Ok(
-            json!({"message_id":routing.message_id,"error":message,"status":code}),
-        )),
+        Outcome::Error { code, .. } => {
+            let code = match code.as_str() {
+                "not_found" => "not_found",
+                "invalid_argument" => "invalid_argument",
+                _ => "unavailable",
+            };
+            Ok(Ok(
+                json!({"message_id":routing.message_id,"error":"relay refused submission","status":code}),
+            ))
+        }
         _ => Err(Invalid),
     }
 }
 
-fn validate(
+#[cfg(test)]
+fn validate_fixture(
     rt: &Runtime,
     h: &Handle,
+    fixture_key: &[u8; 32],
     deliver: crate::relay::wire::Deliver,
 ) -> Result<(Verified, String, Value), Invalid> {
     let target = deliver.routing.to_session.clone();
@@ -364,7 +469,7 @@ fn validate(
     {
         return Err(Invalid);
     }
-    let body = fixture_open(&p.fixture_key, d.fixture_bytes)?;
+    let body = fixture_open(fixture_key, d.fixture_bytes)?;
     let verified = Verified {
         key: Key {
             root: binding.root,
@@ -390,6 +495,9 @@ fn validate(
 }
 
 async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
+    if !h.active_config(rt) {
+        return;
+    }
     let Ok(Ok(Some((binding, spki)))) =
         rt.with_ingress(|db| db.submission(&h.scope, &r.message_id, rt.clock.now_ms()))
     else {
@@ -408,20 +516,31 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
             if manifest::strict_base64(&proof)
                 .is_ok_and(|proof| binding.verify(&spki, &r.status, &proof).is_ok()) =>
         {
+            if !matches!(
+                rt.with_ingress(|db| db.settle_submission(
+                    &h.scope,
+                    &r.message_id,
+                    &r.status,
+                    rt.clock.now_ms()
+                )),
+                Ok(Ok(true))
+            ) {
+                return;
+            }
+            rt.record(
+                "relay_receipt",
+                &r.message_id,
+                &binding.to_session,
+                &r.status,
+            );
             let route_matches = rt
                 .state
                 .lock()
                 .unwrap()
                 .messages
                 .get(&r.message_id)
-                .is_some_and(|d| d.outbound_link.is_none() && d.remote_native);
+                .is_some_and(|d| d.outbound_link.is_none() && d.target == binding.to_session);
             if route_matches {
-                rt.record(
-                    "relay_receipt",
-                    &r.message_id,
-                    &binding.to_session,
-                    &r.status,
-                );
                 let _ = tokio::time::timeout(
                     BUDGET,
                     rt.receipt(&r.message_id, &binding.to_session, &r.status),
@@ -455,6 +574,9 @@ async fn flush(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), Inva
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
     for receipt in items {
+        if !h.active_config(rt) {
+            return Err(Invalid);
+        }
         let (
             key,
             target,
@@ -532,7 +654,11 @@ pub(super) async fn send(
                 .unwrap()
                 .resolve(&format!("{session}@{device}"), rt.clock.now_ms())
                 .ok();
-            (session.to_owned(), device, Some(id), pinned)
+            let pinned = pinned?;
+            if !pinned_usable(&h, &pinned, rt.clock.now_ms()) {
+                return None;
+            }
+            (session.to_owned(), device, Some(id), Some(pinned))
         }
         Err(_) => {
             let target = h
@@ -595,7 +721,7 @@ async fn send_resolved(
             rt.native.check_remote_source(origin)?;
         }
     }
-    let now = rt.clock.now_ms();
+    let now = e2ee::local_now(rt).map_err(|_| "relay replay state unavailable")?;
     let credential = manifest::member(&h.config.root, h.config.credential.clone(), now)
         .map_err(|_| "relay membership unavailable")?;
     let expires = now
@@ -659,10 +785,12 @@ async fn send_resolved(
             if state.incoming.replay.relay.as_ref().is_none_or(|live| live.generation != h.generation || live.scope != h.scope) { return Err("relay link unavailable"); }
             // Only after a certified no-write may receipts for this business
             // record become relay-eligible. No provisional direct settlement.
-            state.messages.get_mut(&mid).ok_or("delivery route expired")?.outbound_link = None;
+            if !state.messages.contains_key(&mid) { return Err("delivery route expired"); }
+            state.track_relay_origin(&mid, origin)?;
+            state.messages.get_mut(&mid).unwrap().outbound_link = None;
         }
         let (tx,rx) = oneshot::channel();
-        h.commands.try_send(Command::Send {target,routing:Box::new(routing),body:body.to_owned(),result:tx}).map_err(|_| "relay queue unavailable")?;
+        h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),result:tx}).map_err(|_| "relay queue unavailable")?;
         tokio::time::timeout(BUDGET,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
     }.await;
     if let Ok(value) = &response {
@@ -672,6 +800,14 @@ async fn send_resolved(
         }
     }
     response.map_err(str::to_owned)
+}
+
+fn pinned_usable(h: &Handle, target: &Target, now: u64) -> bool {
+    match &h.crypto {
+        Crypto::Hpke(_) => target.prekey().is_some_and(|key| now < key.not_after_ms()),
+        #[cfg(test)]
+        Crypto::Fixture(_) => true,
+    }
 }
 
 pub(super) fn merge(rt: &Runtime, rows: &mut Vec<Value>) {
@@ -722,6 +858,7 @@ fn rpc_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+#[cfg(test)]
 fn fixture_seal(key: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, Invalid> {
     let key = aead::LessSafeKey::new(
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).map_err(|_| Invalid)?,
@@ -740,6 +877,7 @@ fn fixture_seal(key: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, Invalid> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn fixture_open(key: &[u8; 32], mut data: Vec<u8>) -> Result<String, Invalid> {
     let key = aead::LessSafeKey::new(
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).map_err(|_| Invalid)?,

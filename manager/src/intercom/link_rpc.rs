@@ -341,14 +341,12 @@ pub(super) async fn call_on(
     result
 }
 
-#[cfg(test)]
 pub(super) enum DirectAttempt {
     NoWrite,
     Reply(Value),
     Failed { status: &'static str, error: &'static str },
 }
 
-#[cfg(test)]
 pub(super) async fn device_attempt(
     rt: &Runtime, link_id: LinkId, root: &str, selected: Option<u64>, mut request: Value,
 ) -> DirectAttempt {
@@ -358,6 +356,9 @@ pub(super) async fn device_attempt(
     let id = uuid::Uuid::new_v4().to_string();
     request["id"] = json!(id);
     if request.to_string().len() > MAX_FRAME { return unavailable("encoded send frame exceeds limit"); }
+    #[cfg(not(test))]
+    let LinkId::Mesh(peer) = link_id;
+    #[cfg(test)]
     let LinkId::Mesh(peer) = link_id else { return unavailable("invalid direct route"); };
     let (tx, rx) = oneshot::channel();
     let (loss, mut certificate) = oneshot::channel();

@@ -1,8 +1,8 @@
 use super::*;
 use crate::relay::{
     directory::Directory,
-    fixture_client::Client,
-    fixture_send::{Routing, Submission},
+    client::Client,
+    submission::{Routing, Submission},
     manifest::{Publisher, Row},
     wire::{Listed, Outcome, Request, VERSION},
 };

@@ -5,11 +5,14 @@ use crate::{
         config::Config, engine, mesh::transport::handle_mesh_send, Push as LocalPush, Session,
     },
     relay::{
-        fixture_send::Submission,
+        submission::Submission,
         tests::{delivery_wire::add_member, Fixture, NOW},
     },
 };
 use std::path::Path;
+
+#[cfg(unix)]
+mod production;
 
 const TARGET: &str = "pi/target";
 const SOURCE: &str = "pi/sender";
@@ -135,7 +138,7 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
             addr: fixture.addr,
             pin: fixture.pin,
             root: root.clone(),
-            device,
+            device: Arc::new(device),
             credential,
             fixture_key: FIXTURE_KEY,
         })
@@ -250,7 +253,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
             addr: f.addr,
             pin: f.pin,
             root: root.clone(),
-            device: b.device,
+            device: Arc::new(b.device),
             credential: bm.as_bytes().to_vec(),
             fixture_key: FIXTURE_KEY,
         }),

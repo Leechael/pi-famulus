@@ -1,22 +1,20 @@
-use super::{
-    fixture_send::{Routing, Submission},
-    store::{
-        ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt,
-        StoreError,
-    },
+#[cfg(test)]
+use super::store::{
+    ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt, StoreError,
 };
+use super::submission::{Routing, Submission};
+#[cfg(test)]
 use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    io::{self, Write},
-};
-use tokio_tungstenite::tungstenite::{
-    protocol::{frame::coding::CloseCode, CloseFrame},
-    Message,
-};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::io::{self, Write};
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) const VERSION: u8 = 1;
+#[cfg(test)]
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_FRAME: usize = 1024 * 1024;
 
@@ -58,6 +56,7 @@ impl Request {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
             return None;
@@ -87,6 +86,7 @@ pub(crate) struct Listed {
     pub online: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
     let mut online: HashMap<_, Vec<_>> = HashMap::new();
     for row in snapshot.sessions {
@@ -128,6 +128,7 @@ pub(crate) enum Outcome {
     },
 }
 
+#[cfg(test)]
 pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
     use StoreError::*;
     let (code, message) = match error {
@@ -147,6 +148,7 @@ pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome>
 }
 
 #[derive(Serialize)]
+#[cfg(test)]
 pub(crate) struct Reply<'a> {
     pub id: &'a str,
     pub rpc_reply: bool,
@@ -191,6 +193,7 @@ pub(crate) struct Deliver {
     pub opaque: String,
 }
 
+#[cfg(test)]
 impl From<&DeliveryAttempt> for Push {
     fn from(attempt: &DeliveryAttempt) -> Self {
         Self::Deliver(Deliver {
@@ -229,6 +232,7 @@ pub(crate) struct ReceiptPush {
     pub proof: Option<String>,
 }
 
+#[cfg(test)]
 impl TryFrom<&ReceiptAttempt> for Push {
     type Error = StoreError;
 
@@ -252,6 +256,7 @@ impl TryFrom<&ReceiptAttempt> for Push {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn unauthenticated_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Policy,
@@ -259,6 +264,7 @@ pub(crate) fn unauthenticated_close() -> Message {
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn protocol_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Protocol,
@@ -268,6 +274,7 @@ pub(crate) fn protocol_close() -> Message {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(test)]
 pub(crate) struct Hello {
     #[serde(rename = "type")]
     kind: HelloKind,
@@ -277,11 +284,13 @@ pub(crate) struct Hello {
 }
 
 #[derive(Deserialize)]
+#[cfg(test)]
 enum HelloKind {
     #[serde(rename = "relay_hello")]
     RelayHello,
 }
 
+#[cfg(test)]
 impl Hello {
     pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
@@ -296,6 +305,7 @@ impl Hello {
 }
 
 #[derive(Serialize)]
+#[cfg(test)]
 pub(crate) struct Ready<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -304,6 +314,7 @@ pub(crate) struct Ready<'a> {
     device: &'a str,
 }
 
+#[cfg(test)]
 impl Ready<'_> {
     pub(crate) fn frame(lease: &ConnectionLease) -> Message {
         let ready = Ready {

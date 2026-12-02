@@ -37,7 +37,6 @@ pub(super) enum PathTaken {
         generation: u64,
         epoch: String,
     },
-    #[cfg(test)]
     Relay {
         scope: String,
         generation: u64,
@@ -142,8 +141,24 @@ impl Ledger {
                     tx.execute("INSERT INTO meta VALUES (1, 0, ?1)", [secret.as_slice()])
                         .ok()?;
                 }
-                1 => {}
+                1 | 2 => {}
                 _ => return None,
+            }
+            if tx
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0))
+                .ok()?
+                == 1
+            {
+                tx.execute_batch(
+                    "CREATE TABLE relay_open (
+                    root TEXT NOT NULL, origin TEXT NOT NULL, id TEXT NOT NULL,
+                    boundary INTEGER NOT NULL, PRIMARY KEY(root,origin,id));
+                    CREATE INDEX relay_open_expiration ON relay_open(boundary);
+                    ALTER TABLE relay_submission ADD COLUMN envelope BLOB;
+                    ALTER TABLE relay_submission ADD COLUMN proof_state INTEGER NOT NULL DEFAULT 0;
+                    PRAGMA user_version=2;",
+                )
+                .ok()?;
             }
             let secret: Vec<u8> = tx
                 .query_row("SELECT secret FROM meta WHERE id=1", [], |r| r.get(0))
@@ -163,6 +178,41 @@ impl Ledger {
         inner().ok_or(Unavailable)
     }
 
+    pub(super) fn floor(&mut self, now: u64) -> Result<u64, Unavailable> {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let floor = advance(&tx, now)?;
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(floor)
+    }
+
+    // Authenticated attempts get one durable open opportunity. Even a crash
+    // before HPKE completes consumes the attempt; it cannot become an oracle.
+    pub(super) fn reserve_open(
+        &mut self,
+        key: &Key,
+        lifetime: Lifetime,
+        now: u64,
+    ) -> Result<bool, Unavailable> {
+        let Some(boundary) = lifetime.boundary() else {
+            return Ok(false);
+        };
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        let permitted = now <= boundary
+            && lifetime.created_at_ms <= now.saturating_add(CLOCK_SKEW_MS)
+            && origin_has_room(&tx, key)?;
+        let reserved = permitted
+            && tx
+                .execute(
+                    "INSERT OR IGNORE INTO relay_open VALUES (?1,?2,?3,?4)",
+                    params![key.root, key.origin, key.id, boundary as i64],
+                )
+                .map_err(|_| Unavailable)?
+                == 1;
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(reserved)
+    }
+
     pub(super) fn reserve(
         &mut self,
         key: Key,
@@ -173,7 +223,7 @@ impl Ledger {
         let Some(boundary) = semantic.lifetime.boundary() else {
             return Ok(Reservation::Expired);
         };
-        let bytes = serde_json::to_vec(semantic).map_err(|_| Unavailable)?;
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(semantic).map_err(|_| Unavailable)?);
         let digest = hmac::sign(&self.digest_key, &bytes);
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
@@ -205,14 +255,7 @@ impl Ledger {
         {
             Reservation::Expired
         } else {
-            let count: i64 = tx
-                .query_row(
-                    "SELECT count(*) FROM ingress WHERE root=?1 AND origin=?2",
-                    params![key.root, key.origin],
-                    |r| r.get(0),
-                )
-                .map_err(|_| Unavailable)?;
-            if count >= PER_ORIGIN {
+            if !origin_has_room(&tx, &key)? {
                 Reservation::Capacity
             } else {
                 let attempt = Attempt {
@@ -274,7 +317,6 @@ impl Ledger {
             })
             .optional()
             .map_err(|_| Unavailable)?;
-        #[cfg(test)]
         if let Some(status @ (3 | 4)) = proved {
             queue(
                 &tx,
@@ -302,44 +344,43 @@ impl Ledger {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
         // Reporter has already been authenticated at the local Pi/native seam.
-        let attempt = tx.query_row("UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state<>4 RETURNING root,origin,id,path,boundary", params![id,reporter,now as i64], |r| {
+        let attempt = tx.query_row("UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,3) RETURNING root,origin,id,path,boundary", params![id,reporter,now as i64], |r| {
             let path: String = r.get(3)?;
             let path = serde_json::from_str(&path).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
             Ok(Attempt { key: Key {root:r.get(0)?, origin:r.get(1)?, id:r.get(2)?}, path, target:reporter.to_owned(), local_id:id.to_owned(), boundary:r.get::<_,i64>(4)? as u64 })
         }).optional().map_err(|_| Unavailable)?;
-        #[cfg(test)]
         if let Some(a) = &attempt {
             queue(&tx, &a.key, &a.target, &a.path, a.boundary, "read")?;
         }
         tx.commit().map_err(|_| Unavailable)?;
         Ok(attempt)
     }
-    #[cfg(test)]
     pub(super) fn submit(
         &mut self,
         scope: &str,
         binding: &crate::relay::store::recipient_receipt::Binding,
         spki: &[u8],
         expires: u64,
+        envelope: &[u8],
     ) -> Result<(), Unavailable> {
         let bytes = serde_json::to_vec(binding).map_err(|_| Unavailable)?;
         let boundary = expires.checked_add(CLOCK_SKEW_MS).ok_or(Unavailable)?;
         self.db
             .execute(
-                "INSERT INTO relay_submission VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO relay_submission (scope,id,binding,spki,boundary,envelope) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![
                     scope,
                     binding.message_id,
                     bytes,
                     spki,
-                    i64::try_from(boundary).map_err(|_| Unavailable)?
+                    i64::try_from(boundary).map_err(|_| Unavailable)?,
+                    envelope,
                 ],
             )
             .map_err(|_| Unavailable)?;
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn submission(
         &mut self,
         scope: &str,
@@ -349,7 +390,7 @@ impl Ledger {
     {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
-        let value = tx.query_row("SELECT binding,spki FROM relay_submission WHERE scope=?1 AND id=?2 AND boundary>=?3",params![scope,id,now as i64], |r| {
+        let value = tx.query_row("SELECT binding,spki FROM relay_submission WHERE scope=?1 AND id=?2 AND boundary>=?3 AND envelope IS NOT NULL",params![scope,id,now as i64], |r| {
             let binding: Vec<u8> = r.get(0)?;
             let binding = serde_json::from_slice(&binding).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Blob,e.into()))?;
             Ok((binding,r.get(1)?))
@@ -358,7 +399,29 @@ impl Ledger {
         Ok(value)
     }
 
-    #[cfg(test)]
+    pub(super) fn settle_submission(
+        &mut self,
+        scope: &str,
+        id: &str,
+        status: &str,
+        now: u64,
+    ) -> Result<bool, Unavailable> {
+        let rank = match status {
+            "delivered" => 1,
+            "read" => 2,
+            _ => return Ok(false),
+        };
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        let changed = tx.execute(
+            "UPDATE relay_submission SET proof_state=?1 WHERE scope=?2 AND id=?3 AND boundary>=?4
+                AND proof_state<?1 AND envelope IS NOT NULL",
+            params![rank,scope,id,now as i64],
+        ).map_err(|_| Unavailable)? == 1;
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(changed)
+    }
+
     pub(super) fn queue(
         &mut self,
         key: &Key,
@@ -375,7 +438,6 @@ impl Ledger {
         tx.commit().map_err(|_| Unavailable)
     }
 
-    #[cfg(test)]
     pub(super) fn receipts(
         &mut self,
         scope: &str,
@@ -407,7 +469,6 @@ impl Ledger {
         Ok(values)
     }
 
-    #[cfg(test)]
     pub(super) fn ack(&mut self, scope: &str, receipt: &PendingReceipt) -> Result<(), Unavailable> {
         let route = serde_json::to_string(&receipt.route).map_err(|_| Unavailable)?;
         self.db
@@ -420,14 +481,12 @@ impl Ledger {
     }
 }
 
-#[cfg(test)]
 pub(super) struct PendingReceipt {
     pub(super) seq: i64,
     pub(super) route: (Key, String, PathTaken),
     pub(super) status: String,
 }
 
-#[cfg(test)]
 fn queue(
     tx: &Transaction<'_>,
     key: &Key,
@@ -466,6 +525,17 @@ fn queue(
     Ok(())
 }
 
+fn origin_has_room(tx: &Transaction<'_>, key: &Key) -> Result<bool, Unavailable> {
+    tx.query_row(
+        "SELECT count(*), coalesce(max(id=?3),0) FROM (
+            SELECT id FROM ingress WHERE root=?1 AND origin=?2
+            UNION SELECT id FROM relay_open WHERE root=?1 AND origin=?2)",
+        params![key.root, key.origin, key.id],
+        |r| Ok(r.get::<_, i64>(1)? != 0 || r.get::<_, i64>(0)? < PER_ORIGIN),
+    )
+    .map_err(|_| Unavailable)
+}
+
 fn advance(tx: &Transaction<'_>, now: u64) -> Result<u64, Unavailable> {
     let now = i64::try_from(now).map_err(|_| Unavailable)?;
     let floor: i64 = tx
@@ -476,10 +546,9 @@ fn advance(tx: &Transaction<'_>, now: u64) -> Result<u64, Unavailable> {
         )
         .map_err(|_| Unavailable)?;
     tx.execute("DELETE FROM ingress WHERE rowid IN (SELECT rowid FROM ingress WHERE state<>0 AND boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor, GC_BATCH]).map_err(|_| Unavailable)?;
-    #[cfg(test)]
     tx.execute("DELETE FROM receipt_outbox WHERE seq IN (SELECT seq FROM receipt_outbox WHERE boundary<?1 ORDER BY seq LIMIT ?2)", params![floor,GC_BATCH]).map_err(|_| Unavailable)?;
-    #[cfg(test)]
     tx.execute("DELETE FROM relay_submission WHERE rowid IN (SELECT rowid FROM relay_submission WHERE boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor,GC_BATCH]).map_err(|_| Unavailable)?;
+    tx.execute("DELETE FROM relay_open WHERE rowid IN (SELECT rowid FROM relay_open WHERE boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor, GC_BATCH]).map_err(|_| Unavailable)?;
     u64::try_from(floor).map_err(|_| Unavailable)
 }
 

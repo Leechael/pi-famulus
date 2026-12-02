@@ -1,0 +1,277 @@
+use super::{
+    drive, e2ee, list, publish, Client, Crypto, Directory, Handle, Invalid, LinkConfig, Shared,
+};
+use crate::{
+    intercom::{
+        config::RelaySection,
+        mesh::identity::{self, MeshIdentity},
+    },
+    relay::{client::DialError, manifest},
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::intercom) struct LinkStatus {
+    state: &'static str,
+    reason: &'static str,
+    retry_at: Option<u64>,
+}
+
+impl LinkStatus {
+    pub(in crate::intercom) fn report(self) -> Value {
+        json!({"status":self.state,"reason":self.reason,"retryAt":self.retry_at})
+    }
+}
+
+fn status(rt: &Shared, state: &'static str, reason: &'static str, delay: Option<Duration>) {
+    rt.state.lock().unwrap().incoming.replay.relay_status = LinkStatus {
+        state,
+        reason,
+        retry_at: delay.map(|d| rt.clock.now_ms().saturating_add(d.as_millis() as u64)),
+    };
+}
+
+pub(in crate::intercom) fn start(rt: &Shared) -> Option<tokio::task::JoinHandle<()>> {
+    let relay = rt.cfg.relay.as_ref()?;
+    let RelaySection::Valid(relay) = relay else {
+        status(
+            rt,
+            "disabled",
+            "InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin",
+            None,
+        );
+        return None;
+    };
+    let (url, pin) = relay.endpoint()?;
+    if rt.cfg.local_only {
+        status(rt, "disabled", "local_only", None);
+        return None;
+    }
+    status(rt, "starting", "waiting for mesh Member identity", None);
+    let rt = rt.clone();
+    Some(tokio::spawn(async move {
+        let mut closing = rt.closing.subscribe();
+        if !*closing.borrow() {
+            // Do not cancel an active generation from here: drive owns its
+            // writer and explicitly joins all in-flight ingress tasks.
+            supervise(&rt, &url, pin, &mut closing).await;
+        }
+        status(&rt, "stopped", "", None);
+    }))
+}
+
+async fn supervise(
+    rt: &Shared,
+    url: &reqwest::Url,
+    pin: [u8; 32],
+    closing: &mut watch::Receiver<bool>,
+) {
+    const SHORT: Duration = Duration::from_secs(1);
+    let dir = rt.cfg.state_dir.join("mesh");
+    let mut backoff = SHORT;
+    let mut last_stamp = None;
+    let mut failures = 0u32;
+    while !*closing.borrow() {
+        let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
+        if last_stamp.as_ref() != Some(&stamp) {
+            last_stamp = Some(stamp.clone());
+            backoff = SHORT;
+            failures = 0;
+        }
+        let reconnect = rt.state.lock().unwrap().mesh.reconnect_epoch;
+        let attempt = open(rt, &dir, &stamp, url, pin);
+        let result = tokio::select! {
+            biased;
+            _ = closing.changed() => break,
+            result = attempt => result,
+        };
+        let (state, reason, delay) = match result {
+            Ok((handle, client, inbox)) => {
+                if !handle.active_config(rt) {
+                    continue;
+                }
+                rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
+                status(rt, "connected", "", None);
+                let (_running, stopped) = watch::channel(false);
+                let connected = Instant::now();
+                // The sender is retained across drive; its loss is not a stop.
+                drive(rt.clone(), handle, client, inbox, stopped).await;
+                if *closing.borrow() {
+                    break;
+                }
+                if stamp != identity::mesh_stamp(&rt.cfg.state_dir) {
+                    continue;
+                }
+                if connected.elapsed() >= Duration::from_secs(10) {
+                    backoff = SHORT;
+                    failures = 0;
+                }
+                failures = failures.saturating_add(1);
+                (
+                    "retrying",
+                    "relay connection lost",
+                    next_delay(&mut backoff, failures),
+                )
+            }
+            Err(Failure::Local(reason)) => ("disabled", reason, SHORT),
+            Err(Failure::Renewal) => (
+                "retrying",
+                "mesh Member expired; waiting for renewal",
+                SHORT,
+            ),
+            Err(Failure::Dial(DialError::Pin)) => (
+                "retrying",
+                "relay SPKI pin mismatch",
+                Duration::from_secs(300),
+            ),
+            Err(Failure::Dial(DialError::Admission)) => (
+                "retrying",
+                "relay refused mesh Member admission",
+                Duration::from_secs(300),
+            ),
+            Err(Failure::Dial(DialError::Transport) | Failure::Protocol) => {
+                failures = failures.saturating_add(1);
+                (
+                    "retrying",
+                    "relay connection or protocol unavailable",
+                    next_delay(&mut backoff, failures),
+                )
+            }
+        };
+        status(rt, state, reason, Some(delay));
+        let until = Instant::now() + delay;
+        loop {
+            if *closing.borrow() {
+                return;
+            }
+            if identity::mesh_stamp(&rt.cfg.state_dir) != stamp
+                || rt.state.lock().unwrap().mesh.reconnect_epoch != reconnect
+            {
+                break;
+            }
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            tokio::select! {
+                _ = closing.changed() => return,
+                _ = tokio::time::sleep((until - now).min(SHORT)) => {},
+            }
+        }
+    }
+}
+
+fn next_delay(backoff: &mut Duration, failures: u32) -> Duration {
+    let max = Duration::from_secs(if failures < 5 { 20 } else { 60 });
+    let delay = (*backoff).min(max);
+    *backoff = (*backoff * 2).min(Duration::from_secs(60));
+    delay
+}
+
+enum Failure {
+    Local(&'static str),
+    Renewal,
+    Dial(DialError),
+    Protocol,
+}
+
+async fn open(
+    rt: &Shared,
+    dir: &std::path::Path,
+    stamp: &identity::MeshStamp,
+    url: &reqwest::Url,
+    pin: [u8; 32],
+) -> Result<(Handle, Client, mpsc::Receiver<super::Command>), Failure> {
+    let loaded = match identity::load_mesh(dir) {
+        MeshIdentity::Ready(loaded) => loaded,
+        MeshIdentity::Absent => {
+            return Err(Failure::Local("mesh identity missing; enroll this device"))
+        }
+        MeshIdentity::Corrupt(_) => {
+            return Err(Failure::Local(
+                "mesh identity unreadable; repair enrollment",
+            ))
+        }
+    };
+    if loaded.kind != identity::CredentialKind::Member {
+        return Err(Failure::Local("root-signed mesh Member required"));
+    }
+    let now =
+        e2ee::local_now(rt).map_err(|_| Failure::Local("private ingress ledger unavailable"))?;
+    if now >= loaded.not_after {
+        return Err(Failure::Renewal);
+    }
+    let config = Arc::new(LinkConfig {
+        root: loaded.root_spki,
+        device: Arc::new(loaded.device),
+        credential: loaded.presentation.as_bytes().to_vec(),
+    });
+    let member = manifest::member(&config.root, config.credential.clone(), now)
+        .map_err(|_| Failure::Local("mesh Member invalid or not yet current"))?;
+    if member.spki != config.device.spki() {
+        return Err(Failure::Local("mesh Member key mismatch"));
+    }
+    let scope = format!(
+        "{}@{}/{}/{}",
+        super::base64_encode(&pin),
+        url,
+        identity::fingerprint(&config.root),
+        identity::fingerprint(config.device.spki())
+    );
+    let keys = e2ee::Keys::load(dir, &config)
+        .map_err(|_| Failure::Local("private relay prekey state unavailable"))?;
+    // On a partial restore, the greatest persisted local floor still wins.
+    let now = rt
+        .with_ingress(|db| db.floor(keys.observed_now(now)))
+        .map_err(|_| Failure::Local("private ingress ledger unavailable"))?
+        .map_err(|_| Failure::Local("private ingress ledger unavailable"))?;
+    if now >= loaded.not_after {
+        return Err(Failure::Renewal);
+    }
+    keys.publish(&config, now)
+        .map_err(|_| Failure::Local("cannot persist relay prekeys"))?;
+    let directory = Directory::open(
+        &config.root,
+        dir,
+        identity::load_issued(dir).into_values().collect(),
+    )
+    .map_err(|_| Failure::Local("verified relay directory state unavailable"))?;
+    let (commands, inbox) = mpsc::channel(8);
+    let generation = {
+        let mut state = rt.state.lock().unwrap();
+        let replay = &mut state.incoming.replay;
+        replay.relay_generation = replay
+            .relay_generation
+            .checked_add(1)
+            .ok_or(Failure::Protocol)?;
+        replay.relay_generation
+    };
+    let handle = Handle {
+        config,
+        crypto: Crypto::Hpke(Arc::new(keys)),
+        directory: Arc::new(Mutex::new(directory)),
+        identity_stamp: stamp.clone(),
+        scope,
+        generation,
+        commands,
+    };
+    status(rt, "connecting", "authenticating pinned relay", None);
+    let p = &handle.config;
+    let mut client = Client::dial(url, pin, &p.root, &p.device, &p.credential)
+        .await
+        .map_err(Failure::Dial)?;
+    let result = async {
+        publish(rt, &handle, &mut client).await?;
+        list(rt, &handle, &mut client).await
+    };
+    result.await.map_err(|_: Invalid| Failure::Protocol)?;
+    Ok((handle, client, inbox))
+}

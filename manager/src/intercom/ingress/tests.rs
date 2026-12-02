@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn preopen_tombstone_cap_is_per_origin_and_persists_through_inclusive_boundary() {
+    let dir = crate::relay::tests::TempDir::new();
+    let key = Key {
+        root: "root".into(),
+        origin: "at-cap".into(),
+        id: "first".into(),
+    };
+    let lifetime = Lifetime {
+        created_at_ms: 1_000_000,
+        expires_at_ms: 1_000_000 + QUEUE_TTL_MS,
+    };
+    let boundary = lifetime.boundary().unwrap();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    assert!(db
+        .reserve_open(&key, lifetime, lifetime.created_at_ms)
+        .unwrap());
+    // Seed the other slots transactionally to exercise the real SQLite
+    // per-origin accounting without 4,095 independent fsyncs.
+    db.db
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i+1<?4)
+         INSERT INTO relay_open SELECT ?1, ?2, CAST(i AS TEXT), ?3 FROM n",
+            params![key.root, key.origin, boundary as i64, PER_ORIGIN],
+        )
+        .unwrap();
+    drop(db);
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let at_cap = Key {
+        id: "overflow".into(),
+        ..key.clone()
+    };
+    let other = Key {
+        origin: "another-origin".into(),
+        ..at_cap.clone()
+    };
+    for now in [boundary - 1, boundary] {
+        assert!(!db.reserve_open(&key, lifetime, now).unwrap());
+        assert!(!db.reserve_open(&at_cap, lifetime, now).unwrap());
+    }
+    assert!(db.reserve_open(&other, lifetime, boundary).unwrap());
+    assert!(!db.reserve_open(&key, lifetime, boundary + 1).unwrap());
+    drop(db);
+    let mut db = Ledger::open(&dir.0).unwrap();
+    assert!(!db
+        .reserve_open(&key, lifetime, lifetime.created_at_ms)
+        .unwrap());
+}
+
+#[test]
 fn ingress_ledger_reopen_conflict_and_inclusive_expiry() {
     let dir = crate::relay::tests::TempDir::new();
     let mut db = Ledger::open(&dir.0).unwrap();

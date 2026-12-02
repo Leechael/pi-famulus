@@ -39,11 +39,19 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
+    pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
+        if !self.valid() {
+            return None;
+        }
+        Some((reqwest::Url::parse(&self.url).ok()?, hex_decode(&self.key).ok()?.try_into().ok()?))
+    }
+
     fn valid(&self) -> bool {
         super::mesh::identity::is_fingerprint(&self.key)
             && reqwest::Url::parse(&self.url).is_ok_and(|url| {
                 url.scheme() == "wss"
                     && url.host_str().is_some()
+                    && url.port_or_known_default().is_some_and(|port| port != 0)
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.path() == "/relay/v1"
@@ -308,13 +316,6 @@ pub fn write_json(
 }
 
 impl Config {
-    pub(super) fn relay_activation(&self) -> Result<(), crate::relay::ActivationError> {
-        match &self.relay {
-            None => Ok(()),
-            Some(RelaySection::Valid(_)) => crate::relay::require_device_encryption(),
-            Some(RelaySection::Invalid(_)) => Err(crate::relay::ActivationError::InvalidRelayConfig),
-        }
-    }
 
     pub fn leftover_relay_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();

@@ -57,10 +57,7 @@ async fn async_main() {
         Sub::Relay {
             action: cli::RelayAction::Serve,
         } => {
-            run_client(async {
-                relay::require_device_encryption().map_err(|error| error.to_string())
-            })
-            .await
+            run_client(async { Err("this build does not embed a relay server; configure an external relay".into()) }).await
         }
         Sub::Intercom { options, action } => {
             run_client(intercom::cli::run(home, options, action)).await

@@ -1,0 +1,516 @@
+use super::*;
+use crate::intercom::{self, cli, localrpc};
+use std::os::unix::fs::PermissionsExt;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+
+const MARKER: &str = "relay-e2ee-plain-marker-cf621-e943";
+const LIMIT: Duration = Duration::from_secs(10);
+
+struct Plugin(BufReader<UnixStream>);
+
+impl Plugin {
+    async fn connect(cfg: &Config, session: &str) -> Self {
+        let mut p = Self(BufReader::new(
+            UnixStream::connect(&cfg.sock).await.unwrap(),
+        ));
+        let res = p
+            .request(json!({"op":"register","session":{"id":session,"caps":["read_receipts"]}}))
+            .await;
+        assert_eq!(res["ok"], true, "{res}");
+        p
+    }
+
+    async fn request(&mut self, mut req: Value) -> Value {
+        let id = rpc_id();
+        req["id"] = json!(id);
+        self.0
+            .get_mut()
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        self.until(|v| v["id"] == id).await
+    }
+
+    async fn until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let mut line = String::new();
+                assert_ne!(self.0.read_line(&mut line).await.unwrap(), 0);
+                let v = serde_json::from_str(&line).unwrap();
+                if matches(&v) {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("plugin frame not received")
+    }
+}
+
+fn manager_config(f: &mut Fixture, name: &str, pin: [u8; 32]) -> (Config, String) {
+    let (joined, member) = add_member(f, name);
+    let state = f.temp.0.join(format!("{name}-state"));
+    let mesh = state.join("mesh");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::rename(f.temp.0.join(name), &mesh).unwrap();
+    identity::install_own_member(
+        &mesh,
+        &joined.root_spki,
+        joined.device.spki(),
+        member.as_bytes(),
+        NOW,
+        0,
+    )
+    .unwrap();
+    // Darwin has a short sockaddr_un. Keep the socket name separate from the
+    // longer test state path without touching any shared manager socket.
+    let sockdir = std::env::temp_dir().join(format!("m2-{}", &rpc_id()[..8]));
+    let socket = sockdir.join("s.sock");
+    let endpoint = format!("wss://{}/relay/v1", f.addr);
+    let key = pin.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    std::fs::write(state.join("config.json"), json!({"messaging":{"enabled":true,"sock":socket,"stateDir":state,"relay":{"url":endpoint,"key":key}}}).to_string()).unwrap();
+    let cfg = Config::load(&state, &cli::Options::without_overrides()).unwrap();
+    (cfg, identity::fingerprint(joined.device.spki()))
+}
+
+fn clock() -> Clock {
+    let clock = Clock::manual_for_test();
+    clock.resume_at(NOW);
+    clock
+}
+
+async fn relay_status(cfg: &Config, predicate: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let v = localrpc::call_raw(cfg, json!({"op":"status"}))
+                .await
+                .unwrap();
+            if predicate(&v["report"]["relay"]) {
+                return v["report"]["relay"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("relay status not observed")
+}
+
+fn row(f: &Fixture, sql: &str, id: &str) -> bool {
+    Database::open(&f.db)
+        .unwrap()
+        .query_row(sql, [id], |r| r.get(0))
+        .unwrap()
+}
+
+type Database = rusqlite::Connection;
+
+async fn wait_row(f: &Fixture, sql: &str, id: &str) {
+    tokio::time::timeout(LIMIT, async {
+        while !row(f, sql, id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn wait_projection(rt: &Runtime, mid: &str, status: &str) {
+    tokio::time::timeout(LIMIT, async {
+        while !rt.state.lock().unwrap().events.iter().any(|e| {
+            e["kind"] == "relay_receipt" && e["message_id"] == mid && e["status"] == status
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("sender did not record verified {status} proof"));
+}
+
+#[tokio::test]
+async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signed_receipts() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (sender_cfg, _) = manager_config(&mut f, "sender", pin);
+    let (recv_cfg, fingerprint) = manager_config(&mut f, "receiver", pin);
+    let sender = intercom::start(sender_cfg.clone(), clock()).await.unwrap();
+    let mut tx = Plugin::connect(&sender_cfg, SOURCE).await;
+    let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
+    let rx = Plugin::connect(&recv_cfg, TARGET).await;
+    let qualified = format!("{TARGET}@{fingerprint}");
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let rows = tx.request(json!({"op":"list"})).await;
+            if rows["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == TARGET && r["machine_id"] == fingerprint)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mesh = recv_cfg.state_dir.join("mesh");
+    let key_path = std::fs::read_dir(&mesh)
+        .unwrap()
+        .map(|x| x.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("relay-prekeys-")
+        })
+        .unwrap();
+    assert_eq!(
+        key_path.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    recipient.shutdown().await;
+    drop(rx);
+    wait_row(
+        &f,
+        "SELECT online=0 FROM devices WHERE device_id=?1",
+        &fingerprint,
+    )
+    .await;
+    let bare = tx
+        .request(json!({"op":"send","to":TARGET,"body":MARKER,"from_mode":"prompting"}))
+        .await;
+    assert!(bare["error"].is_string());
+    let sent = tx
+        .request(json!({"op":"send","to":qualified,"body":MARKER,"from_mode":"prompting"}))
+        .await;
+    assert_eq!(sent["status"], "queued", "{sent}");
+    let mid = sent["message_id"].as_str().unwrap();
+    let opaque: Vec<u8> = Database::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT payload FROM messages WHERE message_id=?1",
+            [mid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!opaque.windows(MARKER.len()).any(|b| b == MARKER.as_bytes()));
+    assert_eq!(status(&f, mid).as_deref(), Some("queued"));
+    let identity::MeshIdentity::Ready(old) = identity::load_mesh(&mesh) else {
+        panic!("recipient identity unavailable")
+    };
+    let renewed = f
+        .mesh
+        .authority
+        .renew(old.presentation.as_bytes(), old.device.spki(), NOW, 200_000)
+        .unwrap();
+    identity::install_own_member(
+        &mesh,
+        &old.root_spki,
+        old.device.spki(),
+        renewed.as_bytes(),
+        NOW,
+        old.not_after,
+    )
+    .unwrap();
+    let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
+    let mut rx = Plugin::connect(&recv_cfg, TARGET).await;
+    let delivery = rx.until(|v| v["type"] == "deliver").await;
+    assert_eq!(delivery["body"], MARKER);
+    assert_eq!(delivery["from"], SOURCE);
+    wait_status(&f, mid, "delivered").await;
+    wait_projection(&sender.runtime, mid, "delivered").await;
+    let r = rx
+        .request(json!({"op":"receipt","status":"read","message_id":delivery["message_id"]}))
+        .await;
+    assert_eq!(r["ok"], true);
+    wait_status(&f, mid, "read").await;
+    wait_projection(&sender.runtime, mid, "read").await;
+    let read = tx
+        .until(|v| v["type"] == "receipt" && v["message_id"] == mid && v["status"] == "read")
+        .await;
+    assert_eq!(read["from"], TARGET);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(300),
+        rx.until(|v| v["type"] == "deliver")
+    )
+    .await
+    .is_err());
+    let receipts = sender
+        .runtime
+        .state
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e["kind"] == "relay_receipt" && e["message_id"] == mid)
+        .map(|e| e["status"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(receipts, vec![json!("delivered"), json!("read")]);
+    recipient.shutdown().await;
+    sender.shutdown().await;
+    std::fs::remove_dir(recv_cfg.sock.parent().unwrap()).unwrap();
+    std::fs::remove_dir(sender_cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn production_relay_wrong_pin_sends_no_member_credential() {
+    let mut f = Fixture::start().await;
+    let mut wrong = f.pin;
+    wrong[0] ^= 1;
+    let (cfg, fp) = manager_config(&mut f, "bad-pin", wrong);
+    let running = intercom::start(cfg.clone(), clock()).await.unwrap();
+    let status = relay_status(&cfg, |r| r["status"] == "retrying").await;
+    assert_eq!(status["reason"], "relay SPKI pin mismatch");
+    assert!(!row(
+        &f,
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id=?1)",
+        &fp
+    ));
+    running.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    let phases = f.stop().await;
+    assert_eq!(
+        format!("{phases:?}"),
+        "[ConnectionEnded]",
+        "relay got TLS/Member proof"
+    );
+}
+
+fn link_config(cfg: &Config) -> Arc<LinkConfig> {
+    let identity::MeshIdentity::Ready(loaded) = identity::load_mesh(&cfg.state_dir.join("mesh"))
+    else {
+        panic!("identity missing")
+    };
+    Arc::new(LinkConfig {
+        root: loaded.root_spki,
+        device: Arc::new(loaded.device),
+        credential: loaded.presentation.as_bytes().to_vec(),
+    })
+}
+
+fn make_handle(cfg: &Config, config: Arc<LinkConfig>, keys: Arc<e2ee::Keys>) -> Handle {
+    Handle {
+        identity_stamp: identity::mesh_stamp(&cfg.state_dir),
+        directory: Arc::new(Mutex::new(
+            Directory::open(&config.root, &cfg.state_dir.join("mesh"), vec![]).unwrap(),
+        )),
+        config,
+        crypto: Crypto::Hpke(keys),
+        scope: "production-test".into(),
+        generation: 1,
+        commands: mpsc::channel(1).0,
+    }
+}
+
+fn listed_manifest(
+    state: &Path,
+    p: &LinkConfig,
+    announcement: &[u8],
+    session: &str,
+) -> Result<crate::relay::wire::Listed, Invalid> {
+    let manifest = Publisher {
+        state,
+        root: &p.root,
+        device: &p.device,
+        credential: &p.credential,
+    }
+    .publish_e2ee(
+        NOW,
+        vec![manifest::Row {
+            id: session.into(),
+            harness: "pi".into(),
+            name: None,
+            cwd: None,
+        }],
+        announcement,
+    )?;
+    Ok(crate::relay::wire::Listed {
+        manifest: base64_encode(&manifest),
+        member: base64_encode(&p.credential),
+        online: vec![session.into()],
+    })
+}
+
+#[tokio::test]
+async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_replays() {
+    use crate::intercom::{envelope, prekey::PrekeyRing};
+    use crate::relay::wire::Deliver;
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (source, sender_fp) = manager_config(&mut f, "auth-sender", pin);
+    let (target, recv_fp) = manager_config(&mut f, "auth-recipient", pin);
+    let sender = link_config(&source);
+    let receiver = link_config(&target);
+    let dir = target.state_dir.join("mesh");
+    let source_dir = source.state_dir.join("mesh");
+    let keys = Arc::new(e2ee::Keys::load(&dir, &receiver).unwrap());
+    let ann = keys.publish(&receiver, NOW).unwrap();
+    let other_ann = PrekeyRing::default()
+        .current_or_rotate(&sender.device, &sender.credential, &sender.root, NOW)
+        .unwrap();
+    assert!(listed_manifest(&dir, &receiver, &other_ann, TARGET).is_err());
+    let qualified = format!("{TARGET}@{recv_fp}");
+    let mut route_dir = Directory::open(&sender.root, &source_dir, vec![]).unwrap();
+    let listed = listed_manifest(&dir, &receiver, &ann, TARGET).unwrap();
+    let mut substituted = listed.clone();
+    substituted.member = base64_encode(&sender.credential);
+    assert!(route_dir.refresh(vec![substituted], NOW).is_err());
+    route_dir.refresh(vec![listed], NOW).unwrap();
+    let pinned = route_dir.resolve(&qualified, NOW).unwrap();
+    let mut absent = PrekeyRing::default();
+    let absent = absent
+        .current_or_rotate(&receiver.device, &receiver.credential, &receiver.root, NOW)
+        .unwrap();
+    route_dir
+        .refresh(
+            vec![listed_manifest(&dir, &receiver, &absent, TARGET).unwrap()],
+            NOW,
+        )
+        .unwrap();
+    let unretained = route_dir.resolve(&qualified, NOW).unwrap();
+    assert!(!route_dir.still_pinned(&pinned, NOW));
+    let handle = make_handle(&target, receiver.clone(), keys.clone());
+    let make_delivery = |id: &str, target: &Target| {
+        let sender_cred =
+            envelope::VerifiedDevice::verify(&sender.root, &sender.credential, NOW).unwrap();
+        let routing = Routing {
+            message_id: id.into(),
+            expected_recipient_device_id: recv_fp.clone(),
+            to_session: TARGET.into(),
+            from_session: Some(SOURCE.into()),
+            reply_to: Some(SOURCE.into()),
+            from_mode: "prompting".into(),
+            created_at_ms: NOW,
+            expires_at_ms: sender_cred.not_after_ms(),
+        };
+        let bytes = e2ee::seal(&sender, target, &routing, MARKER, NOW).unwrap();
+        let sub = Submission::sign(
+            &sender.root,
+            &sender.device,
+            &sender.credential,
+            routing.clone(),
+            bytes.as_bytes(),
+        )
+        .unwrap();
+        Deliver {
+            origin_device_id: sender_fp.clone(),
+            member: sub.member,
+            opaque: sub.opaque,
+            routing,
+            dispatch_deadline_ms: u64::MAX,
+        }
+    };
+    let (rt, _rx) = manager(&target.state_dir, TARGET);
+    let mut mismatch = make_delivery("outer-mismatch", &pinned);
+    mismatch.routing.to_session = "pi/wrong".into();
+    assert!(e2ee::validate(&rt, &handle, &keys, mismatch).is_err());
+    assert!(e2ee::validate(
+        &rt,
+        &handle,
+        &keys,
+        make_delivery("outer-mismatch", &pinned)
+    )
+    .is_err());
+    assert!(e2ee::validate(
+        &rt,
+        &handle,
+        &keys,
+        make_delivery("not-retained", &unretained)
+    )
+    .is_err());
+    let exact = make_delivery("once", &pinned);
+    let exact_wire = serde_json::to_vec(&exact).unwrap();
+    assert!(!exact_wire
+        .windows(MARKER.len())
+        .any(|b| b == MARKER.as_bytes()));
+    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, exact).unwrap();
+    assert_eq!(
+        frame["body"], MARKER,
+        "untrusted relay time cannot prune the ring"
+    );
+    let renewed = f
+        .mesh
+        .authority
+        .renew(&sender.credential, sender.device.spki(), NOW, 200_000)
+        .unwrap();
+    let newer = LinkConfig {
+        root: sender.root.clone(),
+        device: sender.device.clone(),
+        credential: renewed.as_bytes().to_vec(),
+    };
+    let newer_ann = PrekeyRing::default()
+        .current_or_rotate(&newer.device, &newer.credential, &newer.root, NOW)
+        .unwrap();
+    handle
+        .directory
+        .lock()
+        .unwrap()
+        .refresh(
+            vec![listed_manifest(&source_dir, &newer, &newer_ann, SOURCE).unwrap()],
+            NOW,
+        )
+        .unwrap();
+    assert!(e2ee::validate(
+        &rt,
+        &handle,
+        &keys,
+        make_delivery("stale-credential", &pinned)
+    )
+    .is_err());
+    drop(rt);
+    drop(handle);
+    let (reopened, _rx) = manager(&target.state_dir, TARGET);
+    let keys = Arc::new(e2ee::Keys::load(&dir, &receiver).unwrap());
+    let handle = make_handle(&target, receiver, keys.clone());
+    // An omitted sender cannot undo a previously verified renewal.
+    handle
+        .directory
+        .lock()
+        .unwrap()
+        .refresh(vec![], NOW)
+        .unwrap();
+    assert!(e2ee::validate(
+        &reopened,
+        &handle,
+        &keys,
+        make_delivery("stale-after-reopen", &pinned)
+    )
+    .is_err());
+    assert!(e2ee::validate(
+        &reopened,
+        &handle,
+        &keys,
+        serde_json::from_slice(&exact_wire).unwrap()
+    )
+    .is_err());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn production_expired_member_waits_for_renewal_on_short_backoff() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, fp) = manager_config(&mut f, "expired", pin);
+    let expiry = match identity::load_mesh(&cfg.state_dir.join("mesh")) {
+        identity::MeshIdentity::Ready(loaded) => loaded.not_after,
+        _ => panic!("identity missing"),
+    };
+    let clock = clock();
+    clock.resume_at(expiry);
+    let running = intercom::start(cfg.clone(), clock).await.unwrap();
+    let status = relay_status(&cfg, |r| r["status"] == "retrying").await;
+    assert_eq!(status["reason"], "mesh Member expired; waiting for renewal");
+    assert_eq!(status["retryAt"], expiry + 1000);
+    assert!(!row(
+        &f,
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id=?1)",
+        &fp
+    ));
+    running.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    assert!(f.stop().await.is_empty());
+}

@@ -1,8 +1,11 @@
-use super::store::{ManifestEvidence, MemberCredentialEvidence, SessionAdvertisement};
+#[cfg(test)]
+use super::store::SessionAdvertisement;
+use super::store::{ManifestEvidence, MemberCredentialEvidence};
 use crate::intercom::mesh::{
     handshake::{base64_decode, base64_encode},
     identity::{self, CredentialKind, DeviceIdentity},
 };
+use crate::intercom::prekey::{self, VerifiedPrekey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -35,6 +38,16 @@ struct Document {
     expires_at_ms: u64,
     rows: Vec<Row>,
     prekey_id: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hpke: Option<Hpke>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hpke {
+    suite: u16,
+    public_key: [u8; 32],
+    announcement: String,
 }
 
 pub(crate) struct Member {
@@ -113,6 +126,7 @@ pub(crate) struct Verified {
     pub machine: String,
     pub spki: Vec<u8>,
     pub evidence: ManifestEvidence,
+    pub prekey: Option<VerifiedPrekey>,
 }
 
 impl Verified {
@@ -120,6 +134,7 @@ impl Verified {
         &self.document.rows
     }
 
+    #[cfg(test)]
     pub(crate) fn into_store_parts(self) -> (ManifestEvidence, Vec<SessionAdvertisement>) {
         let rows = self
             .document
@@ -181,7 +196,25 @@ pub(crate) fn verify(
     {
         return Err(Invalid);
     }
+    let prekey = doc
+        .hpke
+        .as_ref()
+        .map(|hpke| {
+            let announcement = strict_base64(&hpke.announcement)?;
+            let key = prekey::verify_announcement(root, &announcement, now).map_err(|_| Invalid)?;
+            if key.device_id() != prekey::device_id(&member.spki)
+                || doc.prekey_id != Some(key.prekey_id())
+                || hpke.suite != key.suite()
+                || &hpke.public_key != key.public_key()
+                || !prekey::announcement_uses(&announcement, &member.evidence.signed_bytes)
+            {
+                return Err(Invalid);
+            }
+            Ok(key)
+        })
+        .transpose()?;
     Ok(Verified {
+        prekey,
         evidence: ManifestEvidence {
             tenant_id: doc.root.clone(),
             owner_device_id: doc.device.clone(),
@@ -204,6 +237,32 @@ pub(crate) struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
+    pub(crate) fn publish_e2ee(
+        &self,
+        now: u64,
+        rows: Vec<Row>,
+        announcement: &[u8],
+    ) -> Result<Vec<u8>, Invalid> {
+        let key = prekey::verify_announcement(self.root, announcement, now).map_err(|_| Invalid)?;
+        if key.device_id() != prekey::device_id(self.device.spki())
+            || !prekey::announcement_uses(announcement, self.credential)
+        {
+            return Err(Invalid);
+        }
+        self.sign_document(
+            self.reserve(now)?,
+            key.not_after_ms(),
+            rows,
+            Some(key.prekey_id()),
+            Some(Hpke {
+                suite: key.suite(),
+                public_key: *key.public_key(),
+                announcement: base64_encode(announcement),
+            }),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish(
         &self,
         now: u64,
@@ -211,6 +270,10 @@ impl Publisher<'_> {
         rows: Vec<Row>,
         prekey: Option<[u8; 32]>,
     ) -> Result<Vec<u8>, Invalid> {
+        self.sign_at(self.reserve(now)?, expires, rows, prekey)
+    }
+
+    fn reserve(&self, now: u64) -> Result<u64, Invalid> {
         // Use one owner-local state directory per identity. The separate lock
         // survives atomic replacement; failed persistence never reaches sign.
         let lock = fs::OpenOptions::new()
@@ -228,17 +291,27 @@ impl Publisher<'_> {
         };
         let seq = now.max(prior.checked_add(1).ok_or(Invalid)?);
         identity::private_write(&path, &seq.to_be_bytes()).map_err(|_| Invalid)?;
-        self.sign_at(seq, expires, rows, prekey)
+        Ok(seq)
     }
 
-    // Kept private: bypassing reserve/persist is permitted only by the
-    // manifest module's negative fixtures, not the client publishing seam.
+    #[cfg(test)]
     fn sign_at(
+        &self,
+        seq: u64,
+        expires: u64,
+        rows: Vec<Row>,
+        prekey_id: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>, Invalid> {
+        self.sign_document(seq, expires, rows, prekey_id, None)
+    }
+
+    fn sign_document(
         &self,
         seq: u64,
         expires: u64,
         mut rows: Vec<Row>,
         prekey_id: Option<[u8; 32]>,
+        hpke: Option<Hpke>,
     ) -> Result<Vec<u8>, Invalid> {
         rows.sort_by(|a, b| a.id.cmp(&b.id));
         sign(
@@ -252,6 +325,7 @@ impl Publisher<'_> {
                 expires_at_ms: expires,
                 rows,
                 prekey_id,
+                hpke,
             },
             self.device,
         )

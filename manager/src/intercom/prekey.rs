@@ -546,6 +546,10 @@ fn verify_local_credential(
     })
 }
 
+pub(crate) fn announcement_uses(announcement: &[u8], credential: &[u8]) -> bool {
+    parse_announcement(announcement).is_ok_and(|(embedded, _)| embedded == credential)
+}
+
 pub(crate) fn verify_announcement(
     trusted_root_spki: &[u8],
     announcement: &[u8],

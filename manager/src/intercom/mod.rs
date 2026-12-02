@@ -24,7 +24,6 @@ pub mod port;
 mod engine;
 pub(crate) mod prekey;
 mod replay;
-#[cfg(test)]
 pub(crate) mod relay_link;
 mod service;
 mod tls;
@@ -396,9 +395,6 @@ impl Runtime {
 }
 pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Running, String> {
     cfg.validate()?;
-    if let Err(error) = cfg.relay_activation() {
-        eprintln!("intercom: relay disabled: {error}");
-    }
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
     let mesh_cfg = mesh::transport::mesh_configured(&cfg);
@@ -523,6 +519,9 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             mesh::transport::supervise(rt).await;
         }));
     }
+    if let Some(task) = relay_link::start(&runtime) {
+        running.tasks.push(task);
+    }
     Ok(running)
 }
 impl Runtime {
@@ -610,13 +609,8 @@ impl Runtime {
         (rows, routes)
     }
     pub async fn directory(&self) -> Vec<Value> {
-        let rows = self.directory_with_routes().await.0;
-        #[cfg(test)]
-        let rows = {
-            let mut rows = rows;
-            relay_link::merge(self, &mut rows);
-            rows
-        };
+        let mut rows = self.directory_with_routes().await.0;
+        relay_link::merge(self, &mut rows);
         rows
     }
     pub fn local_agent(&self, row: &Value) -> bool {
@@ -765,7 +759,6 @@ impl Runtime {
         mode: &str,
     ) -> Result<Value, String> {
         let origin = if from.is_empty() { reply } else { from };
-        #[cfg(test)]
         if let Some(result) = relay_link::send(self, origin, to, body, mode).await {
             return result;
         }
@@ -1110,8 +1103,8 @@ impl Runtime {
         if mesh::transport::mesh_configured(&self.cfg) {
             report["mesh"] = self.state.lock().unwrap().mesh.report();
         }
-        if let Err(error) = self.cfg.relay_activation() {
-            report["relay"] = json!({"status":"disabled","reason":error.to_string()});
+        if self.cfg.relay.is_some() {
+            report["relay"] = self.state.lock().unwrap().incoming.replay.relay_status.report();
         }
         let leftover = self.cfg.leftover_relay_keys();
         if !leftover.is_empty() {
@@ -1583,7 +1576,7 @@ mod tests {
         let url = format!("wss://{}/relay/v1", dial_probe.local_addr().unwrap());
         let key = "a".repeat(64);
         for (relay, reason) in [
-            (json!({"url":url,"key":key}), "EncryptionRequired"),
+            (json!({"url":url,"key":key}), "mesh identity missing"),
             (json!({"url":url}), "InvalidRelayConfig"),
             (json!({"url":url,"key":key,"kee":key}), "InvalidRelayConfig"),
             (json!({"url":url,"key":12}), "InvalidRelayConfig"),
@@ -1596,7 +1589,13 @@ mod tests {
             }}).to_string()).unwrap();
             let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
             let running = start(cfg, crate::clock::Clock::default()).await.unwrap();
-            let status = running.runtime.status_report().await;
+            let status = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let report = running.runtime.status_report().await;
+                    if report["relay"]["status"] == "disabled" { break report; }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
             assert_eq!(status["daemon"], "running");
             assert_eq!(status["relay"]["status"], "disabled");
             assert!(status["relay"]["reason"].as_str().unwrap().starts_with(reason));

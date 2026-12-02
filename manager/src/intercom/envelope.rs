@@ -206,7 +206,7 @@ impl std::fmt::Debug for EnvelopeBytes {
 #[derive(PartialEq, Eq)]
 pub(crate) struct OpenedEnvelope {
     pub(crate) routing: Routing,
-    pub(crate) plaintext: Vec<u8>,
+    pub(crate) plaintext: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl std::fmt::Debug for OpenedEnvelope {
@@ -292,18 +292,7 @@ pub(crate) fn open(
 ) -> Result<OpenedEnvelope, EnvelopeError> {
     let effective_now = prekeys.observe_and_prune(now_ms);
     let parsed = parse_envelope(envelope)?;
-    if parsed.recipient_device_id != expected_recipient {
-        return Err(EnvelopeError::WrongRecipient);
-    }
-    if parsed.sender_device_key_id != sender.device_id {
-        return Err(EnvelopeError::SenderKeyMismatch);
-    }
-    identity::verify_device_signature(
-        &sender.spki,
-        &signed_message(parsed.unsigned),
-        parsed.signature,
-    )
-    .map_err(|_| EnvelopeError::InvalidSignature)?;
+    verify_signature(&parsed, expected_recipient, sender)?;
     parsed
         .routing
         .validate_for_open(sender.credential_not_after_ms)?;
@@ -343,8 +332,34 @@ fn open_ciphertext(
     .map_err(|_| EnvelopeError::OpenFailed)?;
     Ok(OpenedEnvelope {
         routing: parsed.routing,
-        plaintext,
+        plaintext: zeroize::Zeroizing::new(plaintext),
     })
+}
+
+// Only authenticated routing is exposed to the durable pre-open gate.
+pub(crate) fn authenticate(
+    bytes: &[u8],
+    recipient: [u8; ID_LEN],
+    sender: &VerifiedDevice,
+) -> Result<Routing, EnvelopeError> {
+    let parsed = parse_envelope(bytes)?;
+    verify_signature(&parsed, recipient, sender)?;
+    Ok(parsed.routing)
+}
+
+fn verify_signature(
+    parsed: &ParsedEnvelope<'_>,
+    expected_recipient: [u8; ID_LEN],
+    sender: &VerifiedDevice,
+) -> Result<(), EnvelopeError> {
+    if parsed.recipient_device_id != expected_recipient {
+        return Err(EnvelopeError::WrongRecipient);
+    }
+    if parsed.sender_device_key_id != sender.device_id {
+        return Err(EnvelopeError::SenderKeyMismatch);
+    }
+    identity::verify_device_signature(&sender.spki, &signed_message(parsed.unsigned), parsed.signature)
+        .map_err(|_| EnvelopeError::InvalidSignature)
 }
 
 fn map_prekey_error(error: PrekeyError) -> EnvelopeError {
@@ -691,7 +706,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(opened.routing, routing);
-        assert_eq!(opened.plaintext, b"secret payload");
+        assert_eq!(opened.plaintext.as_slice(), b"secret payload");
         assert_eq!(opened.routing.created_at_ms, fixture.now);
         assert_eq!(
             opened.routing.expires_at_ms,
@@ -1300,7 +1315,7 @@ mod tests {
             fixture.now + PREKEY_LIFETIME_MS,
         )
         .unwrap();
-        assert_eq!(opened.plaintext, b"secret payload");
+        assert_eq!(opened.plaintext.as_slice(), b"secret payload");
     }
 
     fn hex(text: &str) -> Vec<u8> {

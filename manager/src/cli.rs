@@ -29,7 +29,7 @@ pub struct Cli {
 
 #[derive(usage::Subcommands)]
 pub enum RelayAction {
-    /// Serve the pinned device relay (disabled until envelope wiring is available).
+    /// Reserved: this build does not embed a relay server.
     Serve,
 }
 
@@ -69,7 +69,7 @@ pub enum Sub {
         #[usage(subcommand)]
         action: crate::intercom::cli::Command,
     },
-    /// Device messaging relay (not yet enabled).
+    /// External device messaging relay.
     Relay {
         #[usage(subcommand)]
         action: RelayAction,

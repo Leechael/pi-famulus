@@ -746,6 +746,16 @@ impl State {
             self.history.insert(id.into());
         }
     }
+    pub(super) fn track_relay_origin(&mut self, id: &str, origin: &str) -> Result<(), &'static str> {
+        if origin.starts_with("pi/") && !self.pending_remote.contains(id) {
+            if self.pending_remote.len() >= ROUTE_LIMIT {
+                return Err("receipt tracking capacity reached");
+            }
+            self.pending_remote.insert(id.into());
+        }
+        Ok(())
+    }
+
     pub fn active(&self, id: &str) -> bool {
         self.pending_local.contains(id) || self.pending_remote.contains(id)
     }
