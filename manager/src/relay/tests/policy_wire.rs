@@ -425,7 +425,9 @@ async fn policy_delivery_denials_release_claims_without_cross_tenant_delivery_or
         let Outcome::EndpointClaimed { item: Some(item) } = ca.call(claim()).await.unwrap() else { panic!("expected endpoint item") };
         let binding = item.submission.verify(&ra, NOW).unwrap().binding();
         let proof = endpoint::Receipt::sign(binding, endpoint::Status::Delivered, &a.device, member).unwrap();
-        let ack = || Request::EndpointFinish { v: VERSION, id: id(), claim: item.claim.clone(), receipt: Some(proof.clone()) };
+        let ack = || Request::EndpointFinish {
+            v: VERSION, id: id(), claim: item.claim.clone(), receipt: Some(proof.clone()), unknown: false,
+        };
         assert!(matches!(cb.call(ack()).await.unwrap(), Outcome::Error { code, .. } if code == "not_found"));
         assert!(matches!(ca.call(ack()).await.unwrap(), Outcome::EndpointFinished { .. }));
         let Outcome::Error { code, message } = cb.call(status()).await.unwrap() else { panic!("cross-tenant receipt leaked") };
@@ -512,7 +514,7 @@ async fn policy_custom_tenants_isolate_directory_send_and_inbox() {
         let binding = item.submission.verify(&ra, NOW).unwrap().binding();
         let receipt = endpoint::Receipt::sign(binding, endpoint::Status::Delivered, &a.device, member).unwrap();
         assert!(matches!(ca.call(Request::EndpointFinish {
-            v: VERSION, id: id(), claim: item.claim, receipt: Some(receipt),
+            v: VERSION, id: id(), claim: item.claim, receipt: Some(receipt), unknown: false,
         }).await.unwrap(), Outcome::EndpointFinished {}));
         f.stop().await;
     }).await.unwrap();
