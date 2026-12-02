@@ -12,7 +12,35 @@ const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
 const GLOBAL_MAINTENANCE_INDEXES: &str =
     include_str!("migrations/002_global_maintenance_indexes.sql");
 const BUSY_BACKOFFS_MS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
-const MAINTENANCE_BATCH_SIZE: usize = 64;
+const MAINTENANCE_BATCH_SIZE: i64 = 64;
+
+// Keep these literal predicates in sync with the partial indexes in the migrations.
+// Bound status parameters would prevent SQLite from matching those indexes.
+macro_rules! undelivered_statuses {
+    () => {
+        "('queued','accepted','held','unknown')"
+    };
+}
+
+pub(super) const EXPIRY_SQL: &str = concat!(
+    "SELECT tenant_id, message_id FROM messages
+     WHERE status IN ",
+    undelivered_statuses!(),
+    " AND expires_at_ms <= ?1
+     ORDER BY expires_at_ms, created_at_ms, tenant_id, message_id LIMIT ?2",
+);
+pub(super) const GC_SQL: &str = "DELETE FROM messages WHERE rowid IN (
+       SELECT rowid FROM messages
+       WHERE status IN ('delivered','read','refused','denied','dropped','expired')
+         AND updated_at_ms < ?1
+       ORDER BY updated_at_ms, tenant_id, message_id LIMIT ?2
+     )";
+const SESSION_BACKLOG_SQL: &str = concat!(
+    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2
+     AND status IN ",
+    undelivered_statuses!(),
+    " AND expires_at_ms > ?3",
+);
 
 struct ProcessLock {
     _file: File,
@@ -141,11 +169,7 @@ fn open_database(path: &Path) -> Result<Inner, StoreError> {
     connection
         .busy_timeout(Duration::ZERO)
         .map_err(map_sql_error)?;
-    connection
-        .execute_batch(
-            "PRAGMA foreign_keys = ON;\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;",
-        )
-        .map_err(map_sql_error)?;
+    configure_database(&connection)?;
     migrate(&mut connection)?;
     recover(&mut connection)?;
     Ok(Inner {
@@ -160,15 +184,26 @@ fn open_unlocked_database_for_test(path: &Path) -> Result<Inner, StoreError> {
     connection
         .busy_timeout(Duration::from_secs(2))
         .map_err(map_sql_error)?;
-    connection
-        .execute_batch(
-            "PRAGMA foreign_keys = ON;\nPRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;",
-        )
-        .map_err(map_sql_error)?;
+    configure_database(&connection)?;
     Ok(Inner {
         connection: Mutex::new(connection),
         _lock: None,
     })
+}
+
+fn configure_database(connection: &Connection) -> Result<(), StoreError> {
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(map_sql_error)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(map_sql_error)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::Unavailable);
+    }
+    connection
+        .execute_batch("PRAGMA synchronous = FULL;")
+        .map_err(map_sql_error)
 }
 
 fn lock_path(path: &Path) -> PathBuf {
@@ -298,6 +333,10 @@ fn checked_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::InvalidInput)
 }
 
+fn sqlite_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 fn validate_text(value: &str) -> Result<(), StoreError> {
     if value.is_empty() || value.len() > 4096 || value.contains('\0') {
         Err(StoreError::InvalidInput)
@@ -335,8 +374,11 @@ fn mark_expired(
 ) -> Result<bool, StoreError> {
     let changed = transaction
         .execute(
-            "UPDATE messages SET status = 'expired', updated_at_ms = ?3,\n               delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n             WHERE tenant_id = ?1 AND message_id = ?2 AND expires_at_ms <= ?3\n               AND status IN ('queued','accepted','held','unknown')",
-            params![tenant_id, message_id, now],
+            concat!(
+                "UPDATE messages SET status = ?4, updated_at_ms = ?3,\n               delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n             WHERE tenant_id = ?1 AND message_id = ?2 AND expires_at_ms <= ?3\n               AND status IN ",
+                undelivered_statuses!(),
+            ),
+            params![tenant_id, message_id, now, MessageStatus::Expired.as_str()],
         )
         .map_err(map_sql_error)?;
     if changed == 0 {
@@ -344,8 +386,8 @@ fn mark_expired(
     }
     transaction
         .execute(
-            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n             VALUES (?1, ?2, 'expired', NULL, '{}', ?3)",
-            params![tenant_id, message_id, now],
+            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n             VALUES (?1, ?2, ?4, NULL, '{}', ?3)",
+            params![tenant_id, message_id, now, MessageStatus::Expired.as_str()],
         )
         .map_err(map_sql_error)?;
     Ok(true)
@@ -363,13 +405,9 @@ fn expire_message_if_due(
 fn expire_due(transaction: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
     let mut due = Vec::new();
     {
-        let mut statement = transaction
-            .prepare(
-                "SELECT tenant_id, message_id FROM messages\n                 WHERE status IN ('queued','accepted','held','unknown') AND expires_at_ms <= ?1\n                 ORDER BY expires_at_ms, created_at_ms, tenant_id, message_id LIMIT ?2",
-            )
-            .map_err(map_sql_error)?;
+        let mut statement = transaction.prepare(EXPIRY_SQL).map_err(map_sql_error)?;
         let rows = statement
-            .query_map(params![now, MAINTENANCE_BATCH_SIZE as i64], |row| {
+            .query_map(params![now, MAINTENANCE_BATCH_SIZE], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(map_sql_error)?;
@@ -427,13 +465,13 @@ impl Store for SqliteStore {
                 .map_err(map_sql_error)?;
             transaction
                 .execute(
-                    "INSERT OR IGNORE INTO tenants(id, created_at_ms) VALUES (?1, ?2)",
+                    "INSERT INTO tenants(id, created_at_ms) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
                     params![device.tenant_id, now],
                 )
                 .map_err(map_sql_error)?;
             transaction
                 .execute(
-                    "INSERT OR IGNORE INTO devices(tenant_id, device_id, credential_not_after_ms, online, last_seen_at_ms)\n                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    "INSERT INTO devices(tenant_id, device_id, credential_not_after_ms, online, last_seen_at_ms)\n                     VALUES (?1, ?2, ?3, 0, ?4) ON CONFLICT (tenant_id, device_id) DO NOTHING",
                     params![device.tenant_id, device.device_id, not_after, now],
                 )
                 .map_err(map_sql_error)?;
@@ -777,7 +815,7 @@ impl Store for SqliteStore {
             let (to_device_id, target_online) = target.ok_or(StoreError::NotFound)?;
             let count: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown') AND expires_at_ms > ?3",
+                    SESSION_BACKLOG_SQL,
                     params![lease.tenant_id, message.to_session, now],
                     |row| row.get(0),
                 )
@@ -798,7 +836,7 @@ impl Store for SqliteStore {
             }
             let backlog: i64 = transaction
                 .query_row(
-                    "SELECT COUNT(*) FROM messages WHERE tenant_id = ?1 AND to_session_id = ?2\n                     AND status IN ('queued','accepted','held','unknown') AND expires_at_ms > ?3",
+                    SESSION_BACKLOG_SQL,
                     params![lease.tenant_id, message.to_session, now],
                     |row| row.get(0),
                 )
@@ -856,11 +894,15 @@ impl Store for SqliteStore {
             {
                 let mut statement = transaction
                     .prepare(
-                        "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ('queued','accepted','held','unknown') AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id LIMIT ?4",
+                        concat!(
+                            "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
+                            undelivered_statuses!(),
+                            " AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id LIMIT ?4",
+                        ),
                     )
                     .map_err(map_sql_error)?;
                 let rows = statement
-                    .query_map(params![lease.tenant_id, lease.device_id, now, limit as i64], |row| {
+                    .query_map(params![lease.tenant_id, lease.device_id, now, sqlite_limit(limit)], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
                     })
                     .map_err(map_sql_error)?;
@@ -875,7 +917,11 @@ impl Store for SqliteStore {
                 }
                 let blocked: i64 = transaction
                     .query_row(
-                        "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ('queued','accepted','held','unknown') AND earlier.expires_at_ms > ?5\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
+                        concat!(
+                            "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ",
+                            undelivered_statuses!(),
+                            " AND earlier.expires_at_ms > ?5\n                           AND (earlier.created_at_ms < current.created_at_ms\n                             OR (earlier.created_at_ms = current.created_at_ms AND earlier.message_id < current.message_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
+                        ),
                         params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), now],
                         |row| row.get(0),
                     )
@@ -887,14 +933,14 @@ impl Store for SqliteStore {
                 if status == MessageStatus::Queued {
                     transaction
                         .execute(
-                            "UPDATE messages SET status = 'accepted', updated_at_ms = ?3 WHERE tenant_id = ?1 AND message_id = ?2",
-                            params![lease.tenant_id, message_id, now],
+                            "UPDATE messages SET status = ?4, updated_at_ms = ?3 WHERE tenant_id = ?1 AND message_id = ?2",
+                            params![lease.tenant_id, message_id, now, MessageStatus::Accepted.as_str()],
                         )
                         .map_err(map_sql_error)?;
                     transaction
                         .execute(
-                            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n                             VALUES (?1, ?2, 'accepted', NULL, '{}', ?3)",
-                            params![lease.tenant_id, message_id, now],
+                            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms)\n                             VALUES (?1, ?2, ?4, NULL, '{}', ?3)",
+                            params![lease.tenant_id, message_id, now, MessageStatus::Accepted.as_str()],
                         )
                         .map_err(map_sql_error)?;
                 }
@@ -923,11 +969,15 @@ impl Store for SqliteStore {
                 {
                     let mut statement = transaction
                         .prepare(
-                            "SELECT events.id, events.message_id, events.status\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ('queued','accepted','held','unknown') AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id\n                                   AND next.id > messages.receipt_cursor_event_id)\n                             ORDER BY events.id LIMIT ?3",
+                            concat!(
+                                "SELECT events.id, events.message_id, events.status\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
+                                undelivered_statuses!(),
+                                " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id\n                                   AND next.id > messages.receipt_cursor_event_id)\n                             ORDER BY events.id LIMIT ?3",
+                            ),
                         )
                         .map_err(map_sql_error)?;
                     let rows = statement
-                        .query_map(params![lease.tenant_id, lease.device_id, remaining as i64, now], |row| {
+                        .query_map(params![lease.tenant_id, lease.device_id, sqlite_limit(remaining), now], |row| {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
                         })
                         .map_err(map_sql_error)?;
@@ -1099,14 +1149,32 @@ impl Store for SqliteStore {
             let expired = expire_due(&transaction, now)?;
             let cutoff = now.saturating_sub(retention);
             let collected = transaction
-                .execute(
-                    "DELETE FROM messages WHERE rowid IN (\n                       SELECT rowid FROM messages\n                       WHERE status IN ('delivered','read','refused','denied','dropped','expired')\n                         AND updated_at_ms < ?1\n                       ORDER BY updated_at_ms, tenant_id, message_id LIMIT ?2\n                     )",
-                    params![cutoff, MAINTENANCE_BATCH_SIZE as i64],
-                )
+                .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE])
                 .map_err(map_sql_error)?;
             transaction.commit().map_err(map_sql_error)?;
             Ok(MaintenanceResult { expired, collected })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_store_rejects_database_that_cannot_enter_wal_mode() {
+        // SQLite accepts the PRAGMA on an in-memory database but returns "memory", not "wal".
+        let connection = Connection::open_in_memory().unwrap();
+        assert_eq!(
+            configure_database(&connection),
+            Err(StoreError::Unavailable)
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sqlite_limit_saturates_without_wrapping_to_a_negative_limit() {
+        assert_eq!(sqlite_limit(usize::MAX), i64::MAX);
     }
 }
