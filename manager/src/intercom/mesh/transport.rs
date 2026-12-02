@@ -1588,7 +1588,13 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
         let device = local.device_spki().to_vec();
         move || {
             write_membership_under_gate(&rt, &dir, || {
-                let current = rt.state.lock().unwrap().mesh.local_not_after.unwrap_or(0);
+                let state = rt.state.lock().unwrap();
+                let current = if state.mesh.local_kind.as_deref() == Some("first") {
+                    0
+                } else {
+                    state.mesh.local_not_after.unwrap_or(0)
+                };
+                drop(state);
                 install_own_member(&dir, &root, &device, &bytes, now, current)
             })
         }
@@ -3476,6 +3482,34 @@ mod tests {
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
         assert_ne!(mesh_dir_stamp(dir), previous);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn member_replaces_first_even_when_it_expires_earlier() {
+        for validity in [60_000, 3_600_000, 7_200_000] {
+            let (root_rt, root, temp) = root_runtime();
+            let peer = first_member(&root_rt, &temp);
+            let now = root_rt.clock.now_ms();
+            let mut authority = super::RootAuthority::load(root.identity_dir()).unwrap();
+            let member = authority.admit_first(
+                peer.presentation.as_bytes(), peer.device.spki(), now, validity,
+            ).unwrap();
+            let mut rt = runtime();
+            Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.join("peer");
+            let first = super::load_snapshot(&rt.cfg);
+            {
+                let mut state = rt.state.lock().unwrap();
+                state.mesh.local_kind = Some("first".into());
+                state.mesh.local_not_after = first.not_after;
+                state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(first.local.unwrap())));
+            }
+            let frame = super::json!({"v":1,"credential":super::base64_encode(member.as_bytes())});
+            super::handle_own_credential(&rt, &frame).await;
+            let snapshot = super::load_snapshot(&rt.cfg);
+            assert_eq!(snapshot.kind, Some(super::CredentialKind::Member), "validity {validity}");
+            assert_eq!(snapshot.not_after, Some(now + validity));
+            std::fs::remove_dir_all(temp).unwrap();
+        }
     }
 
     #[tokio::test]
