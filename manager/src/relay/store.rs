@@ -168,6 +168,7 @@ pub struct SubmitOutcome {
     pub message_id: MessageId,
     pub status: MessageStatus,
     pub deduplicated: bool,
+    /// Only for a new submission; dedup never reserves or borrows backfill.
     pub initial_receipt_token: Option<OutboundToken>,
 }
 
@@ -221,6 +222,7 @@ pub struct OutboundToken {
     pub(crate) tenant_id: TenantId,
     pub(crate) message_id: MessageId,
     pub(crate) event_id: Option<i64>,
+    pub(crate) event_status: Option<MessageStatus>,
     pub(crate) generation: u64,
     pub(crate) nonce: [u8; 16],
 }
@@ -232,6 +234,7 @@ impl fmt::Debug for OutboundToken {
             .field("tenant_id", &self.tenant_id)
             .field("message_id", &self.message_id)
             .field("event_id", &self.event_id)
+            .field("event_status", &self.event_status)
             .field("generation", &self.generation)
             .field("nonce", &"<redacted>")
             .finish()

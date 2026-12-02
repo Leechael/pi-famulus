@@ -1,6 +1,6 @@
 use super::*;
 use crate::clock::Clock;
-use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OptionalExtension, Transaction};
+use rusqlite::{Connection, Error as SqlError, ErrorCode, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -422,12 +422,18 @@ fn expire_due(transaction: &Transaction<'_>, now: i64) -> Result<usize, StoreErr
     Ok(expired)
 }
 
-fn receipt_token(lease: &ConnectionLease, message_id: String, event_id: i64) -> OutboundToken {
+fn receipt_token(
+    lease: &ConnectionLease,
+    message_id: String,
+    event_id: i64,
+    status: MessageStatus,
+) -> OutboundToken {
     OutboundToken {
         kind: TokenKind::Receipt,
         tenant_id: lease.tenant_id.clone(),
         message_id,
         event_id: Some(event_id),
+        event_status: Some(status),
         generation: lease.generation,
         nonce: lease.nonce,
     }
@@ -439,6 +445,7 @@ fn delivery_token(lease: &ConnectionLease, message_id: String) -> OutboundToken 
         tenant_id: lease.tenant_id.clone(),
         message_id,
         event_id: None,
+        event_status: None,
         generation: lease.generation,
         nonce: lease.nonce,
     }
@@ -748,46 +755,13 @@ impl Store for SqliteStore {
                     return Err(StoreError::MessageConflict);
                 }
                 let status = MessageStatus::parse(&status)?;
-                let cursor: i64 = transaction
-                    .query_row(
-                        "SELECT receipt_cursor_event_id FROM messages WHERE tenant_id = ?1 AND message_id = ?2",
-                        params![lease.tenant_id, message.id],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sql_error)?;
-                let next: Option<(i64, Option<i64>, Option<Vec<u8>>)> = transaction
-                    .query_row(
-                        "SELECT id, receipt_claim_generation, receipt_claim_nonce FROM message_events\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND id > ?3 ORDER BY id LIMIT 1",
-                        params![lease.tenant_id, message.id, cursor],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(map_sql_error)?;
-                let initial_receipt_token = if let Some((event_id, generation, nonce)) = next {
-                    let own_claim = generation == Some(checked_i64(lease.generation)?)
-                        && nonce.as_deref() == Some(lease.nonce.as_slice());
-                    if generation.is_none() {
-                        transaction
-                            .execute(
-                                "UPDATE message_events SET receipt_claim_generation = ?4, receipt_claim_nonce = ?5\n                                 WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3 AND receipt_claim_generation IS NULL",
-                                params![lease.tenant_id, message.id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
-                            )
-                            .map_err(map_sql_error)?;
-                    }
-                    if generation.is_none() || own_claim {
-                        Some(receipt_token(&lease, message.id.clone(), event_id))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                // Dedup reports current state, not a write of any event.
                 transaction.commit().map_err(map_sql_error)?;
                 return Ok(SubmitOutcome {
                     message_id: message.id.clone(),
                     status,
                     deduplicated: true,
-                    initial_receipt_token,
+                    initial_receipt_token: None,
                 });
             }
 
@@ -867,7 +841,7 @@ impl Store for SqliteStore {
                 message_id: message.id.clone(),
                 status,
                 deduplicated: false,
-                initial_receipt_token: Some(receipt_token(&lease, message.id.clone(), event_id)),
+                initial_receipt_token: Some(receipt_token(&lease, message.id.clone(), event_id, status)),
             })
         })
         .await
@@ -996,7 +970,7 @@ impl Store for SqliteStore {
                         outbound.push(Outbound::Receipt(ReceiptAttempt {
                             message_id: message_id.clone(),
                             status: MessageStatus::parse(&status)?,
-                            token: receipt_token(&lease, message_id, event_id),
+                            token: receipt_token(&lease, message_id, event_id, MessageStatus::parse(&status)?),
                         }));
                     }
                 }
@@ -1036,6 +1010,7 @@ impl Store for SqliteStore {
                 }
                 TokenKind::Receipt => {
                     let event_id = token.event_id.ok_or(StoreError::InvalidInput)?;
+                    let event_status = token.event_status.ok_or(StoreError::InvalidInput)?;
                     let cursor: Option<i64> = transaction
                         .query_row(
                             "SELECT receipt_cursor_event_id FROM messages\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3",
@@ -1058,8 +1033,8 @@ impl Store for SqliteStore {
                         }
                         let claimed: Option<i64> = transaction
                             .query_row(
-                                "SELECT 1 FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3\n                                   AND receipt_claim_generation = ?4 AND receipt_claim_nonce = ?5",
-                                params![lease.tenant_id, token.message_id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+                                "SELECT 1 FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3\n                                   AND receipt_claim_generation = ?4 AND receipt_claim_nonce = ?5 AND status = ?6",
+                                params![lease.tenant_id, token.message_id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), event_status.as_str()],
                                 |row| row.get(0),
                             )
                             .optional()
