@@ -1614,9 +1614,20 @@ mod tests {
     #[cfg(unix)] // The local intercom listener is Unix-only.
     #[tokio::test]
     async fn relay_config_stays_disabled_without_blocking_local_startup() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
         let id = uuid::Uuid::new_v4().simple().to_string();
         let root = std::env::temp_dir().join(format!("rc-{}", &id[..8]));
-        std::fs::create_dir(&root).unwrap();
+        let socket_dir = root.join("run");
+        for directory in [&root, &socket_dir] {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).create(directory).unwrap();
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let socket = socket_dir.join("bridge.sock");
         let dial_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("wss://{}/relay/v1", dial_probe.local_addr().unwrap());
         let key = "a".repeat(64);
@@ -1630,7 +1641,7 @@ mod tests {
             (json!([url, key]), "InvalidRelayConfig"),
         ] {
             std::fs::write(root.join("config.json"), json!({"messaging":{
-                "enabled":true, "relay":relay, "sock":root.join("bridge.sock")
+                "enabled":true, "relay":relay, "sock":socket
             }}).to_string()).unwrap();
             let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
             let running = tokio::time::timeout(Duration::from_secs(2), start(cfg, crate::clock::Clock::default()))

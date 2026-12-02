@@ -282,6 +282,35 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         &owner,
     )
     .await;
+    let qualified_hook = format!("{HOOK}@{owner}");
+    let stale_origin = "codex/stale-endpoint-origin";
+    let stale = Plugin::connect(&sender_cfg, stale_origin).await;
+    drop(stale);
+    tokio::time::timeout(LIMIT, async {
+        while sender
+            .runtime
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(stale_origin)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stale endpoint origin did not disconnect");
+    for origin in ["pi/spoofed-endpoint-origin", stale_origin] {
+        let error = sender
+            .runtime
+            .send(origin, &qualified_hook, "forged origin", "", "")
+            .await
+            .expect_err("plaintext relay endpoint accepted a non-live origin");
+        assert!(
+            error == "invalid local sender" || error.contains("unknown session"),
+            "origin={origin}: {error}"
+        );
+    }
     let private = format!("webhook/private@{owner}");
     for unqualified in ["alerts", HOOK, "aler", "webhook/ale@hook-owner", &private] {
         let response = tx
@@ -296,7 +325,7 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     assert_eq!(retired["status"], "queued", "{retired}");
     let retired_mid = retired["message_id"].as_str().unwrap().to_owned();
     let sent = tx
-        .request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":BODY}))
+        .request(json!({"op":"send","to":qualified_hook,"body":BODY}))
         .await;
     assert_eq!(sent["status"], "queued", "{sent}");
     assert_eq!(sent["authority"], "relay", "{sent}");
@@ -413,6 +442,37 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         .await["unverified_source"],
         true
     );
+    // Model a crash after the durable reservation but before the local write
+    // outcome was projected. The authenticated target may still report its
+    // late read after restart; no other session may claim it.
+    Database::open(owner_cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE endpoint_ingress SET status='unknown' WHERE id=?1",
+            [ingress["message_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    hosting.shutdown().await;
+    drop(rx);
+    let hosting = intercom::start(owner_cfg.clone(), clock()).await.unwrap();
+    let mut wrong_reader = Plugin::connect(&owner_cfg, SOURCE).await;
+    let wrong = wrong_reader
+        .request(json!({"op":"receipt","status":"read","message_id":delivered["message_id"]}))
+        .await;
+    assert_eq!(wrong["ok"], true, "{wrong}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        localrpc::call_raw(
+            &owner_cfg,
+            json!({"op":"message_status","message_id":delivered["message_id"]}),
+        )
+        .await
+        .unwrap()["status"],
+        "unknown",
+        "mismatched reader advanced endpoint ingress"
+    );
+    drop(wrong_reader);
+    let mut rx = Plugin::connect(&owner_cfg, TARGET).await;
     let read = rx
         .request(json!({"op":"receipt","status":"read","message_id":delivered["message_id"]}))
         .await;
@@ -421,7 +481,7 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         wait_status(&owner_cfg, ingress["message_id"].as_str().unwrap(), "read").await
             ["unverified_source"],
         true,
-        "endpoint ingress durable projection did not advance to read"
+        "endpoint ingress durable projection did not advance to read after restart"
     );
 
     let authorized = localrpc::call_raw(

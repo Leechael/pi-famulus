@@ -158,7 +158,7 @@ impl Ledger {
                     tx.execute("INSERT INTO meta VALUES (1, 0, ?1)", [secret.as_slice()])
                         .ok()?;
                 }
-                1..=5 => {}
+                1..=6 => {}
                 _ => return None,
             }
             if tx
@@ -201,6 +201,7 @@ impl Ledger {
                     UPDATE endpoint_post SET outcome=NULL WHERE outcome='dropped';
                     PRAGMA user_version=5;").ok()?;
             }
+            endpoint::migrate(&tx).ok()?;
             let secret: Vec<u8> = tx
                 .query_row("SELECT secret FROM meta WHERE id=1", [], |r| r.get(0))
                 .ok()?;

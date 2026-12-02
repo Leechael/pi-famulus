@@ -104,8 +104,9 @@ pub(super) async fn send(
         return Err("plaintext endpoint body exceeds 64 KiB".into());
     }
     if !origin.is_empty() {
-        if !replay::valid_device_session(origin) {
-            return Err("invalid plaintext endpoint origin".into());
+        let (row, route) = rt.resolve_with_link(origin).await?;
+        if route.is_some() || !rt.local_agent(&row) || str_field(&row, "id") != origin {
+            return Err("invalid local sender".into());
         }
         if origin.starts_with("claude/") {
             rt.native.check_remote_source(origin)?;

@@ -178,7 +178,7 @@ async fn manual_clock_collects_endpoint_tables_and_reports_only_the_persisted_ju
     let db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
     db.execute_batch("INSERT INTO endpoint_post VALUES ('root','owner','origin','one',X'00',1000001,NULL);
         INSERT INTO endpoint_submission VALUES ('scope','two','session','binding',1000001,'delivered',1000000);
-        INSERT INTO endpoint_ingress VALUES ('three','source',1000001,'delivered',1000000);").unwrap();
+        INSERT INTO endpoint_ingress VALUES ('three','source',1000001,'delivered',1000000,'pi/target');").unwrap();
     let delta = 2 * crate::intercom::prekey::QUEUE_TTL_MS;
     clock.manual().unwrap().advance(delta);
     bridge.runtime.collect_ingress_for_test_clock().await.unwrap();
