@@ -600,7 +600,9 @@ pub fn leave(
         return Err("refusing to forget the mesh root without --forget-root".into());
     }
     match load_mesh(&dir) {
-        MeshIdentity::Absent if !force || !dir.try_exists().map_err(|error| error.to_string())? => {
+        MeshIdentity::Absent
+            if !force || !dir.try_exists().map_err(|error| error.to_string())? =>
+        {
             return Err("not in a mesh".into());
         }
         MeshIdentity::Corrupt(_) if !force => {
@@ -999,11 +1001,17 @@ mod tests {
         let stray = dir.join("orphaned.tmp");
         std::fs::write(&stray, b"stray").unwrap();
 
-        assert_eq!(leave(&cfg, true, false, false).unwrap_err(), "not in a mesh");
+        assert_eq!(
+            leave(&cfg, true, false, false).unwrap_err(),
+            "not in a mesh"
+        );
         assert!(stray.exists());
         assert_eq!(leave(&cfg, true, false, true).unwrap().stdout, "left mesh");
         assert!(!dir.exists());
-        assert_eq!(leave(&cfg, true, false, false).unwrap_err(), "not in a mesh");
+        assert_eq!(
+            leave(&cfg, true, false, false).unwrap_err(),
+            "not in a mesh"
+        );
         assert!(!dir.exists());
         std::fs::remove_dir_all(home).unwrap();
     }
