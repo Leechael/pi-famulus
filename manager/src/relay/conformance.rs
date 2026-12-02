@@ -405,12 +405,13 @@ impl Socket {
                     identity::fingerprint(peer.device.spki())
                 );
                 let sender = VerifiedDevice::verify(&peer.root, &member, now).unwrap();
-                let opened = envelope::open(
+                let opened = envelope::open_with_gate(
                     bytes,
                     prekey::device_id(peer.device.spki()),
                     &sender,
                     &mut peer.keys.lock().unwrap(),
                     now,
+                    || true,
                 )
                 .expect("decrypt relay delivery");
                 assert_eq!(opened.routing.message_id, routing.message_id);

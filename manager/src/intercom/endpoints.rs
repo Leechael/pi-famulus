@@ -27,7 +27,7 @@ pub(super) fn addresses(rt: &Runtime, spki: &[u8]) -> Result<Vec<Address>, Inval
     let mut configs = BTreeMap::new();
     for ep in &rt.cfg.endpoints {
         let id = format!("webhook/{}", ep.name);
-        if ep.relay_plaintext && local(&rt.cfg, &id).is_some() {
+        if local(&rt.cfg, &id).is_some() {
             configs.insert(id, serde_json::to_vec(ep).map_err(|_| Invalid)?);
         }
     }
@@ -37,8 +37,24 @@ pub(super) fn addresses(rt: &Runtime, spki: &[u8]) -> Result<Vec<Address>, Inval
         .map_err(|_| Invalid)
 }
 
+pub(super) fn relay_addresses(rt: &Runtime, spki: &[u8]) -> Result<Vec<Address>, Invalid> {
+    Ok(addresses(rt, spki)?
+        .into_iter()
+        .filter(|address| {
+            local(&rt.cfg, &address.id).is_some_and(|endpoint| endpoint.relay_plaintext)
+        })
+        .collect())
+}
+
 pub(super) fn rows(rt: &Runtime, spki: &[u8], machine: &str) -> Result<Vec<Row>, Invalid> {
     Ok(addresses(rt, spki)?
+        .into_iter()
+        .map(|a| manifest::endpoint_row(a, machine))
+        .collect())
+}
+
+pub(super) fn relay_rows(rt: &Runtime, spki: &[u8], machine: &str) -> Result<Vec<Row>, Invalid> {
+    Ok(relay_addresses(rt, spki)?
         .into_iter()
         .map(|a| manifest::endpoint_row(a, machine))
         .collect())
