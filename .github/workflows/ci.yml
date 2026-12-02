@@ -219,11 +219,10 @@ jobs:
           // likely cause so the remedy (re-run failed jobs) is obvious.
           for (const [name, run] of Object.entries(wanted)) {
             const expected = run ? 'success' : 'skipped';
-            const actual = results[name]?.result;
-            const hint = actual === 'cancelled'
+            const hint = results[name]?.result === 'cancelled'
               ? ' (got cancelled: if a macOS job shows "not acquired by Runner", GitHub had no hosted runner for it; re-run failed jobs)'
               : '';
-            assert.equal(actual, expected, `${name} must be ${expected}${hint}`);
+            assert.equal(results[name]?.result, expected, `${name} must be ${expected}${hint}`);
           }
           NODE
 

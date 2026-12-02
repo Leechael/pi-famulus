@@ -373,7 +373,9 @@ test('required extension check gates every CI family and does not prolong cancel
   }
 });
 
-test('PR checks use Intel macOS throughout; main, dispatches and releases keep ARM64', async () => {
+// clippy lints macOS on Intel for every event: the manager has no target_arch
+// cfg, and hosted ARM64 jobs are sometimes never acquired by a runner.
+test('PR checks use Intel macOS throughout; main, dispatches and releases keep ARM64 runtime lanes', async () => {
   const { matrix } = await import('./native-matrix.mjs');
   const ci = read('.github/workflows/ci.yml');
   const native = read('.github/workflows/native-packages.yml');
@@ -403,14 +405,16 @@ test('PR checks use Intel macOS throughout; main, dispatches and releases keep A
       assert.deepEqual(ran, pr ? ['linux-x64', 'darwin-x64', 'win32-x64'] : platforms, `${event} (${typeof delivered})`);
     }
     const mac = pr ? 'macos-15-intel' : 'macos-15';
-    assert.deepEqual(runners('clippy', event), ['ubuntu-24.04', mac, 'windows-latest'], `clippy ${event}`);
+    assert.deepEqual(runners('clippy', event), ['ubuntu-24.04', 'macos-15-intel', 'windows-latest'], `clippy ${event}`);
     assert.deepEqual(runners('e2e', event), [mac, 'ubuntu-latest', ...(pr ? [] : ['ubuntu-24.04-arm']), 'windows-latest'], `e2e ${event}`);
   }
   assert.doesNotMatch(job(native, 'root-package'), /needs:|matrix/);
 });
 
+// Keyed on the run, not the commit, so a push and a publish of one sha do not
+// queue behind each other.
 test('hosted macOS jobs share one concurrency slot per run', () => {
-  const slot = "format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha)";
+  const slot = "format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.run_id)";
   const ci = read('.github/workflows/ci.yml');
   const native = read('.github/workflows/native-packages.yml');
   for (const [workflow, name] of [[ci, 'clippy'], [ci, 'e2e'], [native, 'manager-tests'], [native, 'native']]) {
