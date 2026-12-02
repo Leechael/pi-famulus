@@ -49,8 +49,7 @@ pub(super) fn maintain(
         .map_err(map_sql_error)?;
     let submissions = tx
         .execute(
-            "UPDATE endpoint_inbox SET submission = NULL, claim_generation = NULL,
-        claim_connection = NULL, claim_nonce = NULL WHERE position IN
+            "UPDATE endpoint_inbox SET submission = NULL WHERE position IN
         (SELECT position FROM endpoint_inbox WHERE expires_at_ms <= ?1 AND submission IS NOT NULL
          ORDER BY expires_at_ms LIMIT ?2)",
             params![now, MAINTENANCE_BATCH_SIZE],
@@ -205,16 +204,13 @@ mod inbox {
             }
             self.endpoint_transaction(lease, move |tx, lease, now| {
                 let (position, endpoint_id, generation, commitment): (i64, String, String, Vec<u8>) = tx.query_row(
-                    "SELECT i.position, i.endpoint_id, i.endpoint_generation, i.commitment
-                     FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
-                       AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
-                       AND e.endpoint_generation=i.endpoint_generation
-                     JOIN device_manifests m ON m.tenant_id=e.tenant_id AND m.device_id=e.owner_device_id
-                     WHERE i.tenant_id=?1 AND i.owner_device_id=?2 AND i.origin_device_id=?3 AND m.signer_credential=?9
-                        AND i.message_id=?4 AND i.claim_generation=?5 AND i.claim_connection=?6
-                        AND i.claim_nonce=?7 AND i.expires_at_ms>?8 AND e.expires_at_ms>?8",
+                    "SELECT position, endpoint_id, endpoint_generation, commitment
+                     FROM endpoint_inbox
+                     WHERE tenant_id=?1 AND owner_device_id=?2 AND origin_device_id=?3
+                        AND message_id=?4 AND claim_generation=?5 AND claim_connection=?6
+                        AND claim_nonce=?7",
                     params![lease.tenant_id, lease.device_id, claim.origin, claim.message_id,
-                        checked_i64(lease.generation)?, &lease.nonce[..], claim.nonce.to_string(), now, lease.credential.signed_bytes],
+                        checked_i64(lease.generation)?, &lease.nonce[..], claim.nonce.to_string()],
                     |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
                 ).optional().map_err(map_sql_error)?.ok_or(StoreError::NotFound)?;
                 let receipt = receipt.as_ref().map(|receipt| {
@@ -230,7 +226,7 @@ mod inbox {
                     serde_json::to_string(receipt).map_err(|_| StoreError::InvalidInput)
                 }).transpose()?;
                 tx.execute("UPDATE endpoint_inbox SET submission=CASE WHEN ?2 IS NULL AND NOT ?3 THEN submission ELSE NULL END,
-                    receipt=?2, claim_generation=NULL, claim_connection=NULL, claim_nonce=NULL WHERE position=?1",
+                    receipt=?2, unknown=?3, claim_generation=NULL, claim_connection=NULL, claim_nonce=NULL WHERE position=?1",
                     params![position, receipt, unknown]).map_err(map_sql_error)?;
                 Ok(())
             }).await
@@ -247,8 +243,7 @@ mod inbox {
             self.endpoint_transaction(lease, move |tx, lease, now| {
                 let (live, receipt, unknown): (bool, Option<String>, bool) = tx
                     .query_row(
-                        "SELECT expires_at_ms>?4, receipt,
-                            expires_at_ms>?4 AND submission IS NULL AND receipt IS NULL
+                        "SELECT expires_at_ms>?4, receipt, unknown != 0
                         FROM endpoint_inbox WHERE tenant_id=?1
                      AND origin_device_id=?2 AND message_id=?3",
                         params![lease.tenant_id, lease.device_id, message_id, now],

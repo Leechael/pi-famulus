@@ -11,7 +11,8 @@ use std::time::Duration;
 
 mod endpoints;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
+const ENDPOINT_UNKNOWN: &str = include_str!("migrations/006_endpoint_unknown.sql");
 const STORE_HARDENING: &str = include_str!("migrations/005_store_hardening.sql");
 const ENDPOINTS: &str = include_str!("migrations/004_endpoint_inbox.sql");
 const ORIGIN_SCOPED_MESSAGES: &str = include_str!("migrations/003_origin_scoped_messages.sql");
@@ -44,23 +45,26 @@ fn open_private_file(path: &Path) -> Result<File, StoreError> {
     options.open(path).map_err(|_| StoreError::Unavailable)
 }
 
+#[cfg(unix)]
 fn harden_database_sidecars(path: &Path) -> Result<(), StoreError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
-            match std::fs::metadata(&sidecar) {
-                Ok(metadata) if metadata.is_file() => {
-                    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
-                        .map_err(|_| StoreError::Unavailable)?;
-                }
-                Ok(_) => return Err(StoreError::Unavailable),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(StoreError::Unavailable),
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
+        match std::fs::metadata(&sidecar) {
+            Ok(metadata) if metadata.is_file() => {
+                std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| StoreError::Unavailable)?;
             }
+            Ok(_) => return Err(StoreError::Unavailable),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(StoreError::Unavailable),
         }
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn harden_database_sidecars(_: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
@@ -259,6 +263,7 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
         Some(parent) => parent.to_path_buf(),
         None => std::env::current_dir().map_err(|_| StoreError::Unavailable)?,
     };
+    #[cfg(unix)]
     let parent_existed = parent.exists();
     std::fs::create_dir_all(&parent).map_err(|_| StoreError::Unavailable)?;
     #[cfg(unix)]
@@ -437,31 +442,62 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             .map_err(map_migration_error)?;
             tx.commit().map_err(map_migration_error)
         })?;
+        current = 5;
+    }
+    if current < 6 {
+        run_with_busy_retry(connection, |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            tx.execute_batch(ENDPOINT_UNKNOWN)
+                .map_err(map_migration_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (6, ?1)",
+                [crate::proto::now_ms() as i64],
+            )
+            .map_err(map_migration_error)?;
+            tx.commit().map_err(map_migration_error)
+        })?;
     }
     Ok(())
 }
 
+fn advance_store_time_floor(
+    tx: &Transaction<'_>,
+    measured: i64,
+) -> Result<i64, StoreError> {
+    let floor = store_time_floor(tx)?;
+    let now = measured.max(floor);
+    if now > floor {
+        tx.execute(
+            "UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1",
+            [now],
+        )
+        .map_err(map_sql_error)?;
+    }
+    Ok(now)
+}
+
 /// Persist only a trusted local time sample, including on a domain refusal.
-fn persist_store_time(db: &mut Connection, clock: &Clock) -> Result<i64, StoreError> {
+fn persist_store_time_at_least(
+    db: &mut Connection,
+    clock: &Clock,
+    observed: i64,
+) -> Result<i64, StoreError> {
     // Own a separate commit: refusal of the business operation must not erase
     // an observed horizon. The caller's serialized, bounded busy retry covers
     // both transactions and resamples the trusted local clock on retry.
     let time_tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(map_sql_error)?;
-    let measured = checked_i64(clock.now_ms())?;
-    let floor = store_time_floor(&time_tx)?;
-    let now = measured.max(floor);
-    if now > floor {
-        time_tx
-            .execute(
-                "UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1",
-                [now],
-            )
-            .map_err(map_sql_error)?;
-    }
+    let measured = checked_i64(clock.now_ms())?.max(observed);
+    let now = advance_store_time_floor(&time_tx, measured)?;
     time_tx.commit().map_err(map_sql_error)?;
     Ok(now)
+}
+
+fn persist_store_time(db: &mut Connection, clock: &Clock) -> Result<i64, StoreError> {
+    persist_store_time_at_least(db, clock, 0)
 }
 
 fn timed_transaction<T>(
@@ -788,37 +824,36 @@ fn connect_device(
 fn disconnect_device(
     db: &mut Connection,
     lease: &ConnectionLease,
-    now: i64,
+    clock: &Clock,
 ) -> Result<(), StoreError> {
-    let transaction = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(map_sql_error)?;
-    verify_lease(&transaction, lease)?;
-    transaction
-        .execute(
-            "UPDATE sessions SET online = 0, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND owner_device_id = ?2",
-            params![lease.tenant_id, lease.device_id, now],
-        )
-        .map_err(map_sql_error)?;
-    transaction
-        .execute(
-            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL\n                       AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4",
-            params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
-        )
-        .map_err(map_sql_error)?;
-    transaction
-        .execute(
-            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND receipt_claim_generation IS NOT NULL\n                       AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4 AND origin_device_id = ?2",
-            params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
-        )
-        .map_err(map_sql_error)?;
-    transaction
-        .execute(
-            "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND device_id = ?2",
-            params![lease.tenant_id, lease.device_id, now],
-        )
-        .map_err(map_sql_error)?;
-    transaction.commit().map_err(map_sql_error)
+    timed_transaction(db, clock, |transaction, now| {
+        verify_lease(transaction, lease)?;
+        transaction
+            .execute(
+                "UPDATE sessions SET online = 0, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND owner_device_id = ?2",
+                params![lease.tenant_id, lease.device_id, now],
+            )
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL\n                       AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4",
+                params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+            )
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND receipt_claim_generation IS NOT NULL\n                       AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4 AND origin_device_id = ?2",
+                params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+            )
+            .map_err(map_sql_error)?;
+        transaction
+            .execute(
+                "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND device_id = ?2",
+                params![lease.tenant_id, lease.device_id, now],
+            )
+            .map_err(map_sql_error)?;
+        Ok(())
+    })
 }
 
 #[allow(async_fn_in_trait)]
@@ -840,8 +875,8 @@ impl Store for SqliteStore {
 
     async fn disconnect(&self, connection: &ConnectionLease) -> Result<(), StoreError> {
         let lease = connection.clone();
-        let now = checked_i64(self.clock.now_ms())?;
-        self.run(move |db| disconnect_device(db, &lease, now)).await
+        let clock = self.clock.clone();
+        self.run(move |db| disconnect_device(db, &lease, &clock)).await
     }
 
     async fn replace_sessions(

@@ -209,9 +209,13 @@ impl RelayStore {
                 if Instant::now() >= deadline {
                     return Err(StoreError::Unavailable);
                 }
-                if checked_i64(clock.now_ms())? >= bounds.1 {
+                let post_grant = checked_i64(clock.now_ms())?.max(now);
+                if post_grant >= bounds.1 {
+                    drop(tx);
+                    persist_store_time_at_least(db, &clock, post_grant)?;
                     return Err(StoreError::CredentialExpired);
                 }
+                advance_store_time_floor(&tx, post_grant)?;
                 tx.commit().map_err(map_sql_error)?;
                 Ok(lease)
             });
@@ -219,7 +223,7 @@ impl RelayStore {
             if report.send(result).is_err() || delivery.blocking_recv().is_err() {
                 let Some(lease) = undelivered else { return };
                 let _ = run_with_busy_retry(&mut db, |db| {
-                    disconnect_device(db, &lease, checked_i64(clock.now_ms())?)
+                    disconnect_device(db, &lease, &clock)
                 });
             }
         });
@@ -231,7 +235,7 @@ impl RelayStore {
     pub(in crate::relay) async fn disconnect(
         &self,
         lease: &ConnectionLease,
-        deadline: Instant,
+        operation_time: std::time::Duration,
     ) -> Result<(), StoreError> {
         let permit = self
             .worker
@@ -241,15 +245,16 @@ impl RelayStore {
             .map_err(|_| StoreError::Unavailable)?;
         let inner = self.db.inner.clone();
         let lease = lease.clone();
-        let now = checked_i64(self.db.clock.now_ms())?;
+        let clock = self.db.clock.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let deadline = Instant::now() + operation_time;
             let mut db = inner.connection.lock().map_err(|_| StoreError::Corrupt)?;
             run_with_busy_retry(&mut db, |db| {
                 if Instant::now() >= deadline {
                     return Err(StoreError::Unavailable);
                 }
-                disconnect_device(db, &lease, now)
+                disconnect_device(db, &lease, &clock)
             })
         })
         .await
@@ -302,6 +307,20 @@ mod tests {
         }
     }
 
+    async fn reopen(path: &TestPath, clock: &Clock) -> SqliteStore {
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match SqliteStore::open(&path.0, clock.clone(), Policy::default()).await {
+                    Ok(store) => break store,
+                    Err(StoreError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => panic!("reopen failed: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("prior Store worker retained the process lock")
+    }
+
     #[tokio::test]
     async fn refused_prepared_connect_commits_trusted_time_floor() {
         let path = TestPath::new("refused-time-floor");
@@ -331,6 +350,222 @@ mod tests {
                 .unwrap(),
             2_000
         );
+    }
+
+    #[tokio::test]
+    async fn post_grant_expiry_persists_trusted_time_across_rollback_and_reopen() {
+        let path = TestPath::new("post-grant-expiry-floor");
+        let clock = clock_at(1_000);
+        let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let store = RelayStore::new(db, Arc::new(Faults::default()));
+        let (prepared, grant) = oneshot::channel();
+        let result = {
+            let connecting = store.connect(
+                device(1_500),
+                ConnectionId("expired-after-grant".into()),
+                prepared,
+                Instant::now() + Duration::from_secs(1),
+            );
+            tokio::pin!(connecting);
+            let commit = tokio::select! {
+                commit = grant => commit.unwrap(),
+                result = &mut connecting => panic!("connect ended before grant: {result:?}"),
+            };
+            clock.resume_at(2_000);
+            commit.send(()).unwrap();
+            connecting.await
+        };
+        assert_eq!(result, Err(StoreError::CredentialExpired));
+        drop(store);
+
+        clock.resume_at(1_000);
+        let reopened = reopen(&path, &clock).await;
+        assert_eq!(
+            Store::connect(
+                &reopened,
+                device(1_500),
+                ConnectionId("must-stay-expired".into()),
+            )
+            .await,
+            Err(StoreError::CredentialExpired)
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_committed_connect_cleanup_persists_trusted_time() {
+        let path = TestPath::new("abandoned-connect-time-floor");
+        let clock = clock_at(1_000);
+        let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let store = RelayStore::new(db, Arc::new(Faults::default()));
+        let (prepared, grant) = oneshot::channel();
+        let mut connecting = Box::pin(store.connect(
+            device(10_000),
+            ConnectionId("abandoned".into()),
+            prepared,
+            Instant::now() + Duration::from_secs(1),
+        ));
+        let commit = tokio::select! {
+            commit = grant => commit.unwrap(),
+            result = &mut connecting => panic!("connect ended before grant: {result:?}"),
+        };
+        commit.send(()).unwrap();
+        let connection = rusqlite::Connection::open(&path.0).unwrap();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let online = connection
+                    .query_row("SELECT online FROM devices", [], |row| row.get::<_, i64>(0))
+                    .unwrap_or(0);
+                if online == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connect never committed");
+        clock.resume_at(20_000);
+        drop(connecting);
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let state = connection.query_row(
+                    "SELECT d.online, t.floor_ms FROM devices d CROSS JOIN trusted_store_time t",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                );
+                if matches!(state, Ok((0, floor)) if floor >= 20_000) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned connect cleanup did not persist its time sample");
+        drop(connection);
+        drop(store);
+
+        clock.resume_at(1_000);
+        let reopened = reopen(&path, &clock).await;
+        assert_eq!(
+            Store::connect(
+                &reopened,
+                device(10_000),
+                ConnectionId("must-stay-expired".into()),
+            )
+            .await,
+            Err(StoreError::CredentialExpired)
+        );
+    }
+
+    #[tokio::test]
+    async fn store_disconnect_persists_trusted_time_across_rollback_and_reopen() {
+        let path = TestPath::new("store-disconnect-time-floor");
+        let clock = clock_at(1_000);
+        let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let lease = Store::connect(
+            &db,
+            device(1_500),
+            ConnectionId("connected".into()),
+        )
+        .await
+        .unwrap();
+        clock.resume_at(2_000);
+        Store::disconnect(&db, &lease).await.unwrap();
+        drop(db);
+
+        clock.resume_at(1_000);
+        let reopened = reopen(&path, &clock).await;
+        assert_eq!(
+            Store::connect(
+                &reopened,
+                device(1_500),
+                ConnectionId("must-stay-expired".into()),
+            )
+            .await,
+            Err(StoreError::CredentialExpired)
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_disconnect_persists_trusted_time_across_rollback_and_reopen() {
+        let path = TestPath::new("disconnect-time-floor");
+        let clock = clock_at(1_000);
+        let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let lease = Store::connect(
+            &db,
+            device(1_500),
+            ConnectionId("connected".into()),
+        )
+        .await
+        .unwrap();
+        let store = RelayStore::new(db, Arc::new(Faults::default()));
+        clock.resume_at(2_000);
+        store
+            .disconnect(&lease, Duration::from_secs(1))
+            .await
+            .unwrap();
+        drop(store);
+
+        clock.resume_at(1_000);
+        let reopened = reopen(&path, &clock).await;
+        assert_eq!(
+            Store::connect(
+                &reopened,
+                device(1_500),
+                ConnectionId("must-stay-expired".into()),
+            )
+            .await,
+            Err(StoreError::CredentialExpired)
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_waits_for_shared_worker_before_starting_cleanup_window() {
+        let path = TestPath::new("disconnect-worker-delay");
+        let db = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+            .await
+            .unwrap();
+        let lease = Store::connect(
+            &db,
+            device(10_000),
+            ConnectionId("connected".into()),
+        )
+        .await
+        .unwrap();
+        let store = RelayStore::new(db, Arc::new(Faults::default()));
+        let shared = store.db.clone();
+        let (started, waiting) = oneshot::channel();
+        let started = Arc::new(Mutex::new(Some(started)));
+        let blocker = tokio::spawn(async move {
+            shared
+                .run(move |_| {
+                    if let Some(started) = started.lock().unwrap().take() {
+                        let _ = started.send(());
+                    }
+                    std::thread::sleep(Duration::from_millis(2_100));
+                    Ok(())
+                })
+                .await
+        });
+        waiting.await.unwrap();
+
+        let began = Instant::now();
+        assert_eq!(
+            store.disconnect(&lease, Duration::from_millis(250)).await,
+            Ok(())
+        );
+        assert!(
+            began.elapsed() >= Duration::from_secs(2),
+            "disconnect did not actually wait behind the shared worker"
+        );
+        blocker.await.unwrap().unwrap();
     }
 
     #[tokio::test]

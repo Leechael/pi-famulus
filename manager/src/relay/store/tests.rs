@@ -1094,7 +1094,7 @@ async fn sqlite_store_retries_busy_startup_migration() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 #[tokio::test]
@@ -1314,7 +1314,8 @@ async fn sqlite_store_v5_migration_normalizes_legacy_nonproof_events() {
         )
         .unwrap();
     connection
-        .execute("DELETE FROM schema_migrations WHERE version=5", [])
+        .execute_batch("ALTER TABLE endpoint_inbox DROP COLUMN unknown;
+            DELETE FROM schema_migrations WHERE version>=5;")
         .unwrap();
     drop(connection);
 
@@ -1338,8 +1339,40 @@ async fn sqlite_store_v5_migration_normalizes_legacy_nonproof_events() {
                 0
             ))
             .unwrap(),
-        5
+        6
     );
+}
+
+#[tokio::test]
+async fn sqlite_store_v6_migration_materializes_live_explicit_endpoint_unknown() {
+    let path = TestPath::new("v6-endpoint-unknown-migration");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute_batch("ALTER TABLE endpoint_inbox DROP COLUMN unknown;
+            DELETE FROM schema_migrations WHERE version=6;
+            INSERT INTO endpoint_inbox(tenant_id,owner_device_id,endpoint_id,endpoint_generation,
+                origin_device_id,message_id,commitment,submission,expires_at_ms,receipt)
+            VALUES ('tenant','owner','webhook/hook','00000000-0000-0000-0000-000000000001',
+                'origin','legacy-unknown',zeroblob(32),NULL,2000,NULL);")
+        .unwrap();
+    drop(connection);
+
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    assert!(connection
+        .query_row(
+            "SELECT unknown != 0 FROM endpoint_inbox WHERE message_id='legacy-unknown'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
 }
 
 #[tokio::test]
@@ -1381,7 +1414,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (6, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (7, 0)",
             [],
         )
         .unwrap();
@@ -2366,7 +2399,7 @@ async fn sqlite_store_upgrades_empty_legacy_schema() {
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
 }
 
@@ -3283,7 +3316,6 @@ async fn sqlite_store_partial_snapshot_preserves_foreign_owner() {
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 #[tokio::test]
 async fn sqlite_store_creates_private_directory_and_database_files() {
     use std::os::unix::fs::PermissionsExt;
@@ -3315,6 +3347,7 @@ async fn sqlite_store_creates_private_directory_and_database_files() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sqlite_store_process_lock_canonicalizes_nonexistent_parent_alias() {
     use std::os::unix::fs::symlink;

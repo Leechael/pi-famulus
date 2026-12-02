@@ -394,10 +394,12 @@ impl Relay {
         lease: &ConnectionLease,
         shutdown: &watch::Receiver<Option<Instant>>,
     ) {
-        let by = shutdown
-            .borrow()
-            .unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
-        let _ = timeout_at(by, self.store.disconnect(lease, by)).await;
+        let shutdown_deadline = *shutdown.borrow();
+        if let Some(by) = shutdown_deadline {
+            let _ = timeout_at(by, self.store.disconnect(lease, CLEANUP_TIME)).await;
+        } else {
+            let _ = self.store.disconnect(lease, CLEANUP_TIME).await;
+        }
     }
 
     async fn expire_at(&self, expires: u64) {
