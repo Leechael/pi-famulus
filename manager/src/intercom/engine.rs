@@ -14,8 +14,10 @@ pub(super) use super::delivery::{delivery_lanes, deliver_target, send_receipt, L
 pub(super) use super::link_rpc::{
     call, call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link, park_controls,
     send_on, snapshot_rows, snapshot_rows_with_webhooks, spawn_remote_op, status_from_call_error,
-    take_parked_controls, REMOTE_OP_TASKS,
+    REMOTE_OP_TASKS,
 };
+#[cfg(test)]
+use super::link_rpc::take_parked_controls;
 
 pub(crate) const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);
