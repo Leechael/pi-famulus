@@ -9,7 +9,7 @@ use crate::intercom::frame::MAX_FRAME;
 use crate::intercom::link::LinkId;
 use crate::intercom::engine::{self, BACKOFF_MIN};
 use crate::intercom::{str_field, Shared, State};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -1037,7 +1037,7 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
         Ok(established) => {
             let peer_id = mesh_id(&established.admitted.peer_spki);
             if local_expired(rt) {
-                receive_renewal_credential(rt, established).await;
+                receive_renewal_credential(rt, established.stream).await;
                 return DialOutcome::Lost { peer_id };
             }
             match admit(rt, &local, established, Some(peer.address.clone()), false, work).await {
@@ -1390,7 +1390,8 @@ async fn send_renewal_credential(
     rt: &Shared,
     local: &Arc<LocalIdentity>,
     admitted: &super::handshake::Admitted,
-    stream: &mut MeshStream,
+    stream: &mut (impl Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+                  + Sink<Message> + Unpin),
 ) {
     let now = rt.clock.now_ms();
     let issued = tokio::task::spawn_blocking({
@@ -1424,39 +1425,25 @@ async fn send_renewal_credential(
         futures_util::SinkExt::send(stream, Message::Text(frame.to_string().into())),
     )
     .await;
-    match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
-        Ok(Some(Ok(Message::Text(text))))
-            if serde_json::from_str::<Value>(&text)
-                .ok()
-                .is_some_and(|value| str_field(&value, "type") != "credential") =>
-        {
-            let _ = stream
-                .send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::Protocol,
-                    reason: "protocol error".into(),
-                })))
-                .await;
-            return;
-        }
-        Ok(Some(Ok(Message::Binary(_)))) => {
-            let _ = stream
-                .send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::Protocol,
-                    reason: "protocol error".into(),
-                })))
-                .await;
-            return;
-        }
-        _ => {}
+    let protocol_error = match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .is_some_and(|value| str_field(&value, "type") != "credential"),
+        Ok(Some(Ok(Message::Binary(_)))) => true,
+        _ => false,
+    };
+    if protocol_error {
+        close_stream(stream, CloseCode::Protocol, "protocol error").await;
+    } else {
+        close_replaced(stream).await;
     }
-    close_replaced(stream).await;
 }
 
 async fn receive_renewal_credential(
     rt: &Shared,
-    established: super::handshake::Established,
+    mut stream: impl Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Sink<Message> + Unpin,
 ) {
-    let mut stream = established.stream;
     let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1468,12 +1455,15 @@ async fn receive_renewal_credential(
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     break;
                 };
-                if str_field(&value, "type") == "credential" {
-                    handle_own_credential(rt, &value).await;
-                    break;
-                }
-                if !matches!(str_field(&value, "type"), "" | "credential") {
-                    break;
+                match str_field(&value, "type") {
+                    "credential" => {
+                        handle_own_credential(rt, &value).await;
+                        break;
+                    }
+                    // Clock skew can make the root admit us as a normal
+                    // member and publish a snapshot before the renewal.
+                    "snapshot" | "" => {}
+                    _ => break,
                 }
             }
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {}
@@ -2795,10 +2785,14 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     state.mesh.wake.notify_waiters();
 }
 
-async fn close_replaced(stream: &mut MeshStream) {
+async fn close_replaced(stream: &mut (impl Sink<Message> + Unpin)) {
+    close_stream(stream, CloseCode::Normal, "replaced").await;
+}
+
+async fn close_stream(stream: &mut (impl Sink<Message> + Unpin), code: CloseCode, reason: &'static str) {
     let _ = tokio::time::timeout(
         WRITE_TIMEOUT,
-        stream.close(Some(CloseFrame { code: CloseCode::Normal, reason: "replaced".into() })),
+        stream.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))),
     ).await;
 }
 
@@ -3331,6 +3325,103 @@ mod tests {
             panic!("peer credential missing");
         };
         *loaded
+    }
+
+    // An in-process socket boundary: read queued frames and optionally stall
+    // while flushing a Close after successful credential text writes.
+    #[derive(Default)]
+    struct RenewalSocket {
+        incoming: std::collections::VecDeque<super::Message>,
+        sent: Vec<super::Message>,
+        stall_close: bool,
+    }
+
+    impl futures_util::Stream for RenewalSocket {
+        type Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>;
+        fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(self.incoming.pop_front().map(Ok))
+        }
+    }
+
+    impl futures_util::Sink<super::Message> for RenewalSocket {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: std::pin::Pin<&mut Self>, frame: super::Message) -> Result<(), Self::Error> {
+            self.sent.push(frame);
+            Ok(())
+        }
+
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.stall_close && self.sent.last().is_some_and(super::Message::is_close) {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_protocol_close_respects_write_timeout() {
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let spki = peer.device.spki();
+        let credential = super::RootAuthority::load(local.identity_dir()).unwrap()
+            .admit_first(peer.presentation.as_bytes(), spki, rt.clock.now_ms(), 60_000).unwrap();
+        let admitted = super::super::handshake::Admitted {
+            peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::Member,
+            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
+            renewal_only: true, presented: credential.as_bytes().to_vec(),
+        };
+        for bad_frame in [super::Message::Binary(vec![1].into()), text(super::json!({"type":"send"}))] {
+            let mut socket = RenewalSocket { incoming: [bad_frame].into(), stall_close: true, ..Default::default() };
+            let finished = tokio::time::timeout(
+                super::WRITE_TIMEOUT + Duration::from_secs(1),
+                super::send_renewal_credential(&rt, &local, &admitted, &mut socket),
+            ).await;
+            assert_eq!(socket.sent.len(), 2, "expected only credential and Close");
+            assert!(socket.sent[0].to_text().unwrap().contains("credential"));
+            assert!(matches!(&socket.sent[1], super::Message::Close(Some(frame)) if frame.code == super::CloseCode::Protocol));
+            assert!(finished.is_ok(), "protocol Close blocked past WRITE_TIMEOUT");
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn renewal_receive_tolerates_snapshot_before_credential() {
+        let (root_rt, root, temp) = root_runtime();
+        let peer = first_member(&root_rt, &temp);
+        let first_not_after = peer.not_after;
+        let credential = super::RootAuthority::load(root.identity_dir()).unwrap()
+            .admit_first(peer.presentation.as_bytes(), peer.device.spki(), root_rt.clock.now_ms(),
+                super::DEFAULT_MEMBER_VALIDITY_MS).unwrap();
+        let member = super::LocalIdentity::from_loaded(peer);
+        let dir = member.identity_dir().to_path_buf();
+        let rt = runtime();
+        rt.state.lock().unwrap().mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(member)));
+        let mut socket = RenewalSocket {
+            incoming: [
+                text(super::json!({"type":"snapshot","sessions":[{"id":"pi/ignored"}]})),
+                text(super::json!({"type":"credential","v":1,"credential":super::base64_encode(credential.as_bytes())})),
+            ].into(),
+            ..Default::default()
+        };
+        super::receive_renewal_credential(&rt, &mut socket).await;
+        let super::MeshIdentity::Ready(stored) = super::load_mesh(&dir) else {
+            panic!("peer identity disappeared");
+        };
+        assert_eq!(stored.kind, super::CredentialKind::Member, "snapshot prevented renewal");
+        assert!(stored.not_after > first_not_after);
+        assert_eq!(stored.presentation.as_bytes(), credential.as_bytes());
+        assert!(matches!(&socket.sent[..], [super::Message::Close(Some(frame))] if frame.code == super::CloseCode::Normal));
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test]
