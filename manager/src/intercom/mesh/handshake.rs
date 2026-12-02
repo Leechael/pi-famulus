@@ -1344,15 +1344,21 @@ fn check_root_admission(
     if local.root_authority.is_none() {
         return Ok(());
     }
-    RootAuthority::check_peer(&local.identity_dir, &local.root_spki, peer, renewal_only, now_ms)
-        .map_err(|error| match error {
-            identity::IdentityError::Revoked => HandshakeError::Revoked,
-            identity::IdentityError::InviteUsed => HandshakeError::InviteReused,
-            identity::IdentityError::InviteExpired | identity::IdentityError::UnknownMember => {
-                HandshakeError::NotAMember(VerifyError::Expired)
-            }
-            _ => HandshakeError::Io,
-        })
+    RootAuthority::check_peer(
+        &local.identity_dir,
+        &local.root_spki,
+        peer,
+        renewal_only,
+        now_ms,
+    )
+    .map_err(|error| match error {
+        identity::IdentityError::Revoked => HandshakeError::Revoked,
+        identity::IdentityError::InviteUsed => HandshakeError::InviteReused,
+        identity::IdentityError::InviteExpired | identity::IdentityError::UnknownMember => {
+            HandshakeError::NotAMember(VerifyError::Expired)
+        }
+        _ => HandshakeError::Io,
+    })
 }
 
 async fn recheck_root_admission(
@@ -1365,7 +1371,9 @@ async fn recheck_root_admission(
     if local.root_authority.is_none() {
         return Ok(());
     }
-    let check = tokio::task::spawn_blocking(move || check_root_admission(&local, &peer, renewal_only, now_ms));
+    let check = tokio::task::spawn_blocking(move || {
+        check_root_admission(&local, &peer, renewal_only, now_ms)
+    });
     timeout_at(deadline, check)
         .await
         .map_err(|_| HandshakeError::Timeout)?
@@ -2616,10 +2624,16 @@ mod tests {
 
         let (listener, dialer) =
             handshake_results(pair.root.clone(), peer.clone(), now_ms + 1).await;
-        assert_eq!(listener.map(|connection| connection.admitted.kind), Ok(CredentialKind::First));
+        assert_eq!(
+            listener.map(|connection| connection.admitted.kind),
+            Ok(CredentialKind::First)
+        );
         assert!(dialer.is_ok());
         let (listener, dialer) = handshake_results(peer, pair.root, now_ms + 2).await;
-        assert_eq!(dialer.map(|connection| connection.admitted.kind), Ok(CredentialKind::First));
+        assert_eq!(
+            dialer.map(|connection| connection.admitted.kind),
+            Ok(CredentialKind::First)
+        );
         assert!(listener.is_ok());
     }
 
@@ -2637,7 +2651,8 @@ mod tests {
         let first = join_local(first_dir.path(), invite.expose_secret(), "first", now_ms).unwrap();
         let error = if used {
             let other_dir = TempDir::new("original-redeemer");
-            let other = join_local(other_dir.path(), invite.expose_secret(), "original", now_ms).unwrap();
+            let other =
+                join_local(other_dir.path(), invite.expose_secret(), "original", now_ms).unwrap();
             authority
                 .admit_first(
                     other.credential.as_bytes(),
@@ -3031,7 +3046,10 @@ mod tests {
         identity::forget_mesh(path, &lock).unwrap();
         drop(lock);
         let result = check_first_seen(path, &verified, now_ms);
-        assert!(!path.exists(), "first-seen resurrected the removed mesh directory");
+        assert!(
+            !path.exists(),
+            "first-seen resurrected the removed mesh directory"
+        );
         assert_eq!(result, Err(HandshakeError::Io));
     }
 

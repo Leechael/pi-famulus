@@ -312,7 +312,11 @@ impl Registry {
     ) -> Result<Option<CredentialBytes>, IdentityError> {
         self.check_device(&peer.spki)?;
         self.check_device(root_spki)?;
-        self.check_device(peer.invite_delegate_spki.as_deref().ok_or(IdentityError::Malformed)?)?;
+        self.check_device(
+            peer.invite_delegate_spki
+                .as_deref()
+                .ok_or(IdentityError::Malformed)?,
+        )?;
         let id = hex_encode(&peer.invite_id.ok_or(IdentityError::Malformed)?);
         if self
             .revoked_invites
@@ -322,7 +326,10 @@ impl Registry {
             return Err(IdentityError::Revoked);
         }
         if let Some(redemption) = self.redemptions.get(&id) {
-            if !redemption.spki.eq_ignore_ascii_case(&hex_encode(&peer.spki)) {
+            if !redemption
+                .spki
+                .eq_ignore_ascii_case(&hex_encode(&peer.spki))
+            {
                 return Err(IdentityError::InviteUsed);
             }
             let credential = hex_decode(&redemption.credential).ok_or(IdentityError::Malformed)?;
@@ -709,7 +716,8 @@ impl RootAuthority {
             return Err(IdentityError::WrongMesh);
         }
         if peer.kind == CredentialKind::First {
-            root.registry.check_first_redemption(trusted_root, peer, now_ms)?;
+            root.registry
+                .check_first_redemption(trusted_root, peer, now_ms)?;
         } else {
             root.registry.check_device(&peer.spki)?;
         }
@@ -794,7 +802,10 @@ impl RootAuthority {
         let invite_id = hex_encode(&verified.invite_id.ok_or(IdentityError::Malformed)?);
         let _lock = RegistryLock::acquire(&self.dir)?;
         self.reload_registry()?;
-        if let Some(credential) = self.registry.check_first_redemption(&self.spki, &verified, now_ms)? {
+        if let Some(credential) = self
+            .registry
+            .check_first_redemption(&self.spki, &verified, now_ms)?
+        {
             return Ok(credential);
         }
         let spki = hex_encode(&verified.spki);
@@ -816,7 +827,10 @@ impl RootAuthority {
         self.registry.used_invites.push(invite_id.clone());
         self.registry.redemptions.insert(
             invite_id,
-            InviteRedemption { spki, credential: hex_encode(credential.as_bytes()) },
+            InviteRedemption {
+                spki,
+                credential: hex_encode(credential.as_bytes()),
+            },
         );
         self.persist_registry()?;
         Ok(credential)
@@ -2218,9 +2232,31 @@ fn private_dir(path: &Path) -> Result<(), IdentityError> {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomicWriteFailure {
+    BeforeRename,
+    AfterRename,
+}
+
+#[cfg(test)]
 thread_local! {
+    static TEST_ATOMIC_WRITE_FAILURE: std::cell::RefCell<Option<(PathBuf, AtomicWriteFailure)>> = const { std::cell::RefCell::new(None) };
     static TEST_COMMIT_FAILURE_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_LAST_CREATED_MODE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn atomic_write_fault(path: &Path, phase: AtomicWriteFailure) -> Result<(), IdentityError> {
+    TEST_ATOMIC_WRITE_FAILURE.with_borrow_mut(|fault| {
+        if fault
+            .as_ref()
+            .is_some_and(|(target, when)| target == path && *when == phase)
+        {
+            fault.take();
+            return Err(IdentityError::Io);
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -2364,10 +2400,17 @@ pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityErr
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
     }
-    if std::fs::rename(&tmp, path).is_err() {
+    let publish = || {
+        #[cfg(test)]
+        atomic_write_fault(path, AtomicWriteFailure::BeforeRename)?;
+        std::fs::rename(&tmp, path).map_err(|_| IdentityError::Io)
+    };
+    if let Err(error) = publish() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(IdentityError::Io);
+        return Err(error);
     }
+    #[cfg(test)]
+    atomic_write_fault(path, AtomicWriteFailure::AfterRename)?;
     sync_directory(dir)
 }
 
@@ -2431,8 +2474,13 @@ mod tests {
         );
         std::fs::create_dir(&parent).unwrap();
         let lock = RegistryLock::acquire(&dir).unwrap();
-        assert!(sibling_lock_path(&dir, REGISTRY_LOCK_KIND).unwrap().is_file());
-        assert!(!dir.exists(), "taking a registry lock created the mesh directory");
+        assert!(sibling_lock_path(&dir, REGISTRY_LOCK_KIND)
+            .unwrap()
+            .is_file());
+        assert!(
+            !dir.exists(),
+            "taking a registry lock created the mesh directory"
+        );
         drop(lock);
         std::fs::remove_dir_all(&parent).unwrap();
     }
@@ -2889,7 +2937,12 @@ mod tests {
         let first_dir = temp_dir("retry-first");
         let first = join_local(&first_dir, invite.expose_secret(), "first", now).unwrap();
         let issued = root
-            .admit_first(first.credential.as_bytes(), first.device.spki(), now, 100_000)
+            .admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now,
+                100_000,
+            )
             .unwrap();
         let registry = std::fs::read(root_dir.join(REGISTRY_FILE)).unwrap();
 
@@ -2904,7 +2957,10 @@ mod tests {
                 200_000,
             )
             .unwrap();
-        assert_eq!(retried.as_bytes(), issued.as_bytes());
+        assert!(
+            retried.as_bytes() == issued.as_bytes(),
+            "retry changed the signed Member credential"
+        );
         let verified = verify(
             root.root_spki(),
             Some(retried.as_bytes()),
@@ -2913,7 +2969,136 @@ mod tests {
         )
         .unwrap();
         assert_eq!(verified.not_after, now + 100_000);
-        assert_eq!(std::fs::read(root_dir.join(REGISTRY_FILE)).unwrap(), registry);
+        assert_eq!(
+            std::fs::read(root_dir.join(REGISTRY_FILE)).unwrap(),
+            registry
+        );
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(first_dir).unwrap();
+    }
+
+    #[test]
+    fn first_redemption_retry_refuses_legacy_use_without_a_device_binding() {
+        let now = 20_000_000;
+        let root_dir = temp_dir("legacy-redemption-root");
+        let first_dir = temp_dir("legacy-redemption-first");
+        let mut root = RootAuthority::init(&root_dir, "founder", now, 100_000)
+            .unwrap()
+            .authority;
+        let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
+        let first = join_local(&first_dir, invite.expose_secret(), "first", now).unwrap();
+        root.admit_first(
+            first.credential.as_bytes(),
+            first.device.spki(),
+            now,
+            100_000,
+        )
+        .unwrap();
+        let path = root_dir.join(REGISTRY_FILE);
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("redemptions")
+            .unwrap();
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut root = RootAuthority::load(&root_dir).unwrap();
+        assert_eq!(
+            root.admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now + 1,
+                100_000
+            )
+            .unwrap_err(),
+            IdentityError::InviteUsed,
+        );
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(first_dir).unwrap();
+    }
+
+    #[test]
+    fn first_redemption_registry_publish_contains_both_use_and_the_issued_member() {
+        let now = 20_000_000;
+        let root_dir = temp_dir("atomic-redemption-root");
+        let first_dir = temp_dir("atomic-redemption-first");
+        let mut root = RootAuthority::init(&root_dir, "founder", now, 100_000)
+            .unwrap()
+            .authority;
+        let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
+        let first = join_local(&first_dir, invite.expose_secret(), "first", now).unwrap();
+        let registry_path = root_dir.join(REGISTRY_FILE);
+        let initial_registry = std::fs::read(&registry_path).unwrap();
+
+        // Until the one registry rename, neither redemption nor issuance is visible.
+        TEST_ATOMIC_WRITE_FAILURE.set(Some((
+            registry_path.clone(),
+            AtomicWriteFailure::BeforeRename,
+        )));
+        assert_eq!(
+            root.admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now,
+                10_000
+            )
+            .unwrap_err(),
+            IdentityError::Io
+        );
+        assert!(TEST_ATOMIC_WRITE_FAILURE.take().is_none());
+        assert_eq!(std::fs::read(&registry_path).unwrap(), initial_registry);
+
+        // Simulate losing the result immediately after the registry rename.
+        let mut root = RootAuthority::load(&root_dir).unwrap();
+        TEST_ATOMIC_WRITE_FAILURE.set(Some((
+            registry_path.clone(),
+            AtomicWriteFailure::AfterRename,
+        )));
+        assert_eq!(
+            root.admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now,
+                10_000
+            )
+            .unwrap_err(),
+            IdentityError::Io
+        );
+        assert!(TEST_ATOMIC_WRITE_FAILURE.take().is_none());
+        let published_registry = std::fs::read(&registry_path).unwrap();
+        assert_ne!(published_registry, initial_registry);
+
+        let mut root = RootAuthority::load(&root_dir).unwrap();
+        let retry_at = now + 1_000;
+        let member = root
+            .admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                retry_at,
+                100_000,
+            )
+            .unwrap();
+        let (_, statement) = parse_member_bundle(member.as_bytes()).unwrap();
+        let payload = parse_member(&statement.payload).unwrap();
+        assert_eq!(
+            (payload.not_before, payload.not_after, payload.serial),
+            (now, now + 10_000, 2)
+        );
+        assert_eq!(std::fs::read(&registry_path).unwrap(), published_registry);
+        assert_eq!(
+            root.admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now + 10_000 + SKEW_MS,
+                100_000
+            )
+            .unwrap_err(),
+            IdentityError::InviteExpired
+        );
+        assert_eq!(std::fs::read(&registry_path).unwrap(), published_registry);
+
         std::fs::remove_dir_all(root_dir).unwrap();
         std::fs::remove_dir_all(first_dir).unwrap();
     }
@@ -2931,11 +3116,21 @@ mod tests {
             let first = join_local(&first_dir, invite.expose_secret(), "first", now).unwrap();
             let second_dir = temp_dir("retry-other-device");
             let second = join_local(&second_dir, invite.expose_secret(), "second", now).unwrap();
-            root.admit_first(first.credential.as_bytes(), first.device.spki(), now, 100_000)
-                .unwrap();
+            root.admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now,
+                100_000,
+            )
+            .unwrap();
             assert_eq!(
-                root.admit_first(second.credential.as_bytes(), second.device.spki(), now, 100_000)
-                    .unwrap_err(),
+                root.admit_first(
+                    second.credential.as_bytes(),
+                    second.device.spki(),
+                    now,
+                    100_000
+                )
+                .unwrap_err(),
                 IdentityError::InviteUsed
             );
             match revoked {
@@ -2946,14 +3141,33 @@ mod tests {
                     let delegation = parse_delegation(&invite.delegation.payload).unwrap();
                     root.revoke(&delegation.delegate_spki).unwrap();
                 }
-                "root" => root.revoke(&root.root_spki().to_vec()).unwrap(),
+                "root" => root
+                    .revoke_fingerprint(&fingerprint(root.root_spki()))
+                    .unwrap(),
                 _ => unreachable!(),
             }
             assert_eq!(
-                root.admit_first(first.credential.as_bytes(), first.device.spki(), now + 1, 100_000)
-                    .unwrap_err(),
+                root.admit_first(
+                    first.credential.as_bytes(),
+                    first.device.spki(),
+                    now + 1,
+                    100_000
+                )
+                .unwrap_err(),
                 IdentityError::Revoked,
                 "{revoked} revocation",
+            );
+            let verified = verify(
+                root.root_spki(),
+                Some(first.credential.as_bytes()),
+                first.device.spki(),
+                now + 1,
+            )
+            .unwrap();
+            assert_eq!(
+                RootAuthority::check_peer(&root_dir, root.root_spki(), &verified, false, now + 1),
+                Err(IdentityError::Revoked),
+                "{revoked} revocation in the handshake admission gate",
             );
             std::fs::remove_dir_all(first_dir).unwrap();
             std::fs::remove_dir_all(second_dir).unwrap();
@@ -3142,7 +3356,10 @@ mod tests {
         drop(lock);
         assert!(!dir.exists());
         assert!(mesh.authority.revoke(mesh.device.spki()).is_err());
-        assert!(!dir.exists(), "stale writer resurrected the removed mesh directory");
+        assert!(
+            !dir.exists(),
+            "stale writer resurrected the removed mesh directory"
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -3336,6 +3553,78 @@ mod tests {
         ] {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn root_restore_rolls_back_each_failed_write_to_an_existing_member() {
+        let now = 1_000_000;
+        let source = temp_dir("restore-write-failure-source");
+        let target = temp_dir("restore-write-failure-target");
+        let mut root = RootAuthority::init(&source, "founder", now, 86_400_000)
+            .unwrap()
+            .authority;
+        let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
+        let member = join_local(&target, invite.expose_secret(), "existing", now).unwrap();
+        let backup = root.export_root("backup passphrase").unwrap();
+        let snapshot = || {
+            let mut files: Vec<_> = std::fs::read_dir(&target)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let original = snapshot();
+
+        for file in [REGISTRY_FILE, MEMBERSHIP_FILE, ROOT_KEY_FILE] {
+            // Return I/O failure after publication, as if syncing the directory failed.
+            TEST_ATOMIC_WRITE_FAILURE
+                .set(Some((target.join(file), AtomicWriteFailure::AfterRename)));
+            assert_eq!(
+                restore_root(
+                    &target,
+                    &backup,
+                    "backup passphrase",
+                    "ignored",
+                    now,
+                    86_400_000
+                )
+                .unwrap_err(),
+                IdentityError::Io,
+            );
+            assert!(
+                TEST_ATOMIC_WRITE_FAILURE.take().is_none(),
+                "never reached {file}"
+            );
+            assert_eq!(snapshot(), original, "restore did not roll back {file}");
+            let MeshIdentity::Ready(loaded) = load_mesh(&target) else {
+                panic!("failed restore damaged the existing identity");
+            };
+            assert_eq!(loaded.device.spki(), member.device.spki());
+            assert!(loaded.root.is_none());
+            assert_eq!(loaded.kind, CredentialKind::First);
+        }
+
+        restore_root(
+            &target,
+            &backup,
+            "backup passphrase",
+            "ignored",
+            now,
+            86_400_000,
+        )
+        .unwrap();
+        let MeshIdentity::Ready(loaded) = load_mesh(&target) else {
+            panic!("unfaulted restore did not install the root identity");
+        };
+        assert!(loaded.root.is_some());
+        assert_eq!(loaded.kind, CredentialKind::Member);
+        assert_eq!(loaded.device.spki(), member.device.spki());
+        std::fs::remove_dir_all(source).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 
     #[test]
