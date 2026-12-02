@@ -52,6 +52,7 @@ pub(super) fn sibling_lock_path(dir: &Path, kind: &str) -> Result<PathBuf, Ident
 pub struct MeshStamp {
     membership: Option<(u64, u64)>,
     registry: Option<(u64, u64)>,
+    root_key: Option<(u64, u64)>,
 }
 
 pub fn mesh_stamp(state_dir: &Path) -> MeshStamp {
@@ -62,19 +63,17 @@ pub fn mesh_dir_stamp(dir: &Path) -> MeshStamp {
     MeshStamp {
         membership: file_stamp(&dir.join(MEMBERSHIP_FILE)),
         registry: file_stamp(&dir.join(REGISTRY_FILE)),
+        root_key: file_stamp(&dir.join(ROOT_KEY_FILE)),
     }
 }
 
-/// True when `after` is this process's registry write: registry still present
-/// and membership was not replaced by someone else.
+/// Own writes must not hide a concurrent change to any other identity file.
 pub fn own_registry_write(before: &MeshStamp, after: &MeshStamp) -> bool {
-    after.registry.is_some() && before.membership == after.membership
+    after.registry.is_some() && before.membership == after.membership && before.root_key == after.root_key
 }
 
-/// True when `after` is this process's membership write: membership still
-/// present and registry was not replaced by someone else.
 pub fn own_membership_write(before: &MeshStamp, after: &MeshStamp) -> bool {
-    after.membership.is_some() && before.registry == after.registry
+    after.membership.is_some() && before.registry == after.registry && before.root_key == after.root_key
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, u64)> {
@@ -1465,8 +1464,13 @@ pub fn restore_root(
             let root_path = dir.join(ROOT_KEY_FILE);
             let registry_path = dir.join(REGISTRY_FILE);
             let membership_path = dir.join(MEMBERSHIP_FILE);
-            if registry_path.try_exists().map_err(|_| IdentityError::Io)? {
-                return Err(IdentityError::CorruptLocalIdentity);
+            // A registry without the last-published root key is an
+            // interrupted restore. Validate the surviving device/trust above
+            // and overwrite the incomplete publication from the backup.
+            match std::fs::symlink_metadata(&root_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(IdentityError::Io),
+                Ok(_) => return Err(IdentityError::CorruptLocalIdentity),
             }
             let mut authority = RootAuthority {
                 dir: dir.to_path_buf(),
@@ -3651,6 +3655,38 @@ mod tests {
         assert_eq!(loaded.device.spki(), member.device.spki());
         std::fs::remove_dir_all(source).unwrap();
         std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn root_restore_repairs_an_interrupted_publication_but_refuses_an_intact_other_mesh() {
+        let now = 1_000_000;
+        let source = temp_dir("restore-interrupted-source");
+        let target = temp_dir("restore-interrupted-target");
+        let foreign = temp_dir("restore-foreign");
+        let root = RootAuthority::init(&source, "root", now, 86_400_000).unwrap().authority;
+        let other = RootAuthority::init(&foreign, "other", now, 86_400_000).unwrap().authority;
+        let backup = root.export_root("backup passphrase").unwrap();
+        let other_backup = other.export_root("backup passphrase").unwrap();
+        let restore = |backup| restore_root(&target, backup, "backup passphrase", "ignored", now, 86_400_000);
+        let mut root = root;
+        let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
+        let device = join_local(&target, invite.expose_secret(), "leaf", now).unwrap().device;
+        restore(&backup).unwrap();
+
+        assert_eq!(restore(&other_backup).unwrap_err(), IdentityError::WrongMesh);
+        // Registry and refreshed Member reached disk; the last-published
+        // root marker did not. The original device and trust files survived.
+        std::fs::remove_file(target.join(ROOT_KEY_FILE)).unwrap();
+        assert_eq!(restore(&other_backup).unwrap_err(), IdentityError::WrongMesh);
+        restore(&backup).unwrap();
+        let MeshIdentity::Ready(loaded) = load_mesh(&target) else { panic!("restore did not recover") };
+        assert!(loaded.root.is_some());
+        assert_eq!(loaded.kind, CredentialKind::Member);
+        assert_eq!(loaded.device.spki(), device.spki());
+
+        for dir in [source, target, foreign] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
