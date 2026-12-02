@@ -1,6 +1,7 @@
 use super::admission::{Principal, Roots};
 use super::manifest;
 use super::store::{
+    recipient_receipt::Route,
     sqlite::{
         relay_connect::{Faults, RelayStore},
         SqliteStore,
@@ -31,10 +32,11 @@ const LIVENESS_TIME: Duration = Duration::from_secs(60);
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
-const POLL_TIME: Duration = Duration::from_millis(100);
+const POLL_TIME: Duration = Duration::from_millis(250);
 const RPC_TIME: Duration = Duration::from_secs(15);
 const MAINTENANCE_TIME: Duration = Duration::from_secs(1);
 const PUSH_BUDGET_MIB: usize = 64;
+const RECEIPT_BUDGET_MIB: usize = 4;
 // Opaque Store row + encoded projection + staging in the single WS writer.
 const PUSH_SLOT_MIB: u32 = 3;
 
@@ -80,7 +82,8 @@ struct Relay {
     seen_time: AtomicU64,
     observer: Observer,
     admitted: Arc<Semaphore>,
-    push_budget: Semaphore,
+    delivery_budget: Semaphore,
+    receipt_budget: Semaphore,
     wake: watch::Sender<()>,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
@@ -104,7 +107,8 @@ pub(super) async fn run(
         seen_time: AtomicU64::new(0),
         observer,
         admitted: Arc::new(Semaphore::new(ADMITTED_LIMIT)),
-        push_budget: Semaphore::new(PUSH_BUDGET_MIB),
+        delivery_budget: Semaphore::new(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB),
+        receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
         wake: watch::channel(()).0,
         actors: SyncMutex::new(HashMap::new()),
     });
@@ -435,7 +439,7 @@ impl Relay {
                     continue;
                 }
                 _ = tokio::time::sleep_until(poll_at) => {
-                    if !self.push_delivery(&mut socket, lease, slot, generation).await {
+                    if !self.push_outbound(&mut socket, lease, slot, generation).await {
                         return;
                     }
                     poll_at = Instant::now() + POLL_TIME;
@@ -443,7 +447,7 @@ impl Relay {
                 }
                 frame = socket.next() => frame,
                 _ = wake.changed() => {
-                    if !self.push_delivery(&mut socket, lease, slot, generation).await {
+                    if !self.push_outbound(&mut socket, lease, slot, generation).await {
                         return;
                     }
                     continue;
@@ -480,7 +484,6 @@ impl Relay {
                     // Timeout/cancellation may race a commit. Close instead of
                     // reporting a rejection we cannot prove.
                     let mut initial_receipt = None;
-                    let should_wake = !matches!(&request, Request::List { .. });
                     let Ok(Some(outcome)) = tokio::time::timeout(
                         RPC_TIME,
                         self.dispatch(request, lease, &mut initial_receipt),
@@ -489,6 +492,12 @@ impl Relay {
                     else {
                         return;
                     };
+                    let should_wake = matches!(
+                        &outcome,
+                        Outcome::Snapshot { .. }
+                            | Outcome::Accepted { .. }
+                            | Outcome::ReceiptAck { .. }
+                    );
                     let Some(reply) = wire::frame(&Reply {
                         id: &id,
                         rpc_reply: true,
@@ -532,41 +541,69 @@ impl Relay {
             }
         }
     }
-    async fn push_delivery(
+    async fn push_outbound(
         &self,
         socket: &mut MeshStream,
         lease: &ConnectionLease,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
     ) -> bool {
-        // Reserve one frame of staging before claiming; no background write
-        // queue, and no socket wait inside a Store transaction.
-        let Ok(_capacity) = self.push_budget.try_acquire_many(PUSH_SLOT_MIB) else {
-            return true;
+        // Receipt-only claim first: dense delivery streams never consume its
+        // allowance or jump ahead of the oldest eligible receipt.
+        self.push_one(socket, lease, slot, generation, true).await
+            && self.push_one(socket, lease, slot, generation, false).await
+    }
+
+    async fn push_one(
+        &self,
+        socket: &mut MeshStream,
+        lease: &ConnectionLease,
+        slot: &PrincipalSlot,
+        generation: &ConnectionId,
+        receipt: bool,
+    ) -> bool {
+        // Reserve staging before claiming; no queue or socket wait in SQLite.
+        let capacity = if receipt {
+            self.receipt_budget.try_acquire()
+        } else {
+            self.delivery_budget.try_acquire_many(PUSH_SLOT_MIB)
         };
-        let attempt = match tokio::time::timeout(RPC_TIME, self.store.claim_delivery(lease)).await {
-            Ok(Ok(Some(Outbound::Delivery(attempt)))) => attempt,
+        let Ok(_capacity) = capacity else { return true };
+        let claim = async {
+            if receipt {
+                self.store.claim_receipt(lease).await
+            } else {
+                self.store.claim_delivery(lease).await
+            }
+        };
+        let (push, token, deadline) = match tokio::time::timeout(RPC_TIME, claim).await {
+            Ok(Ok(Some(Outbound::Delivery(attempt)))) => (
+                wire::Push::from(&attempt),
+                attempt.token,
+                attempt.dispatch_deadline_ms,
+            ),
+            Ok(Ok(Some(Outbound::Receipt(attempt)))) => {
+                let Ok(push) = wire::Push::try_from(&attempt) else {
+                    return false;
+                };
+                (push, attempt.token, u64::MAX)
+            }
             Ok(Ok(None)) | Ok(Err(StoreError::Busy)) => return true,
             _ => return false,
         };
-        let Some(frame) = wire::frame(&wire::Push::from(&attempt)) else {
+        let Some(frame) = wire::frame(&push) else {
             return false;
         };
+        drop(push);
         {
             let current = slot.lock().await;
             if current.as_ref().is_none_or(|actor| &actor.id != generation)
                 || !matches!(
-                    tokio::time::timeout(
-                        RPC_TIME,
-                        self.store.authorize_delivery(lease, &attempt.token)
-                    )
-                    .await,
+                    tokio::time::timeout(RPC_TIME, self.store.authorize_outbound(lease, &token))
+                        .await,
                     Ok(Ok(true))
                 )
-                || self.now()
-                    >= attempt
-                        .dispatch_deadline_ms
-                        .min(lease.credential().not_after_ms)
+                || self.now() >= deadline.min(lease.credential().not_after_ms)
                 || !write(socket, frame).await
             {
                 // Fenced disconnect clears any still-owned claim; a replacement
@@ -574,7 +611,7 @@ impl Relay {
                 return false;
             }
         }
-        self.confirm(lease, attempt.token).await
+        self.confirm(lease, token).await
     }
 
     async fn confirm(&self, lease: &ConnectionLease, token: OutboundToken) -> bool {
@@ -621,6 +658,36 @@ impl Relay {
                         applied: result.applied,
                         conflicts: result.conflicts,
                     }),
+                    Err(err) => wire::error(err, INVALID),
+                }
+            }
+            Request::Receipt {
+                origin_device_id,
+                message_id,
+                status,
+                proof,
+                ..
+            } => {
+                const INVALID: &str = "invalid receipt";
+                let route = Route {
+                    origin_device_id,
+                    message_id: message_id.clone(),
+                };
+                if !route.valid() {
+                    return wire::error(StoreError::NotFound, INVALID);
+                }
+                // Role-scoped lookup first: a bystander learns nothing about
+                // proof correctness or even whether the message exists.
+                let candidate = match self.store.receipt_candidate(lease, route).await {
+                    Ok(candidate) => candidate,
+                    Err(err) => return wire::error(err, INVALID),
+                };
+                let receipt = match candidate.verify(root, &status, &proof, self.now()) {
+                    Ok(receipt) => receipt,
+                    Err(err) => return wire::error(err, INVALID),
+                };
+                match store.acknowledge(lease, receipt).await {
+                    Ok(()) => Some(Outcome::ReceiptAck { message_id, status }),
                     Err(err) => wire::error(err, INVALID),
                 }
             }

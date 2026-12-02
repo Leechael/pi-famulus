@@ -155,7 +155,7 @@ fn receipt_fixture(
     }
 }
 
-// Only this test module can stand in for the not-yet-built verifier.
+// This Store test module stands in for the wire signature verifier.
 fn reverify_fixture(input: &DeliveryReceipt, lease: &ConnectionLease) -> DeliveryReceipt {
     let proof = &input.proof;
     DeliveryReceipt {

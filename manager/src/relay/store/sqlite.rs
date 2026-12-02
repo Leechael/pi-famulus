@@ -1131,7 +1131,7 @@ impl Store for SqliteStore {
         connection: &ConnectionLease,
         limit: usize,
     ) -> Result<Vec<Outbound>, StoreError> {
-        self.claim(connection, limit, limit).await
+        self.claim(connection, limit, limit, false).await
     }
 
     async fn confirm_outbound(
@@ -1161,7 +1161,7 @@ impl Store for SqliteStore {
                         )
                         .map_err(map_sql_error)?;
                 }
-                TokenKind::Receipt => {
+                kind => {
                     let event_id = token.event_id.ok_or(StoreError::InvalidInput)?;
                     let event_status = token.event_status.ok_or(StoreError::InvalidInput)?;
                     let cursor: Option<(i64, bool)> = transaction
@@ -1177,9 +1177,10 @@ impl Store for SqliteStore {
                         let next: i64 = transaction
                             .query_row(
                                 "SELECT id FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id > ?3 AND origin_device_id = ?4
-                                 AND NOT (status = 'expired' AND ?5 AND receipt_claim_generation IS NULL)
+                                 AND NOT (receipt_claim_generation IS NULL AND ((status = 'expired' AND ?5)
+                                   OR (status = 'accepted' AND ?6)))
                                  ORDER BY id LIMIT 1",
-                                params![lease.tenant_id, token.message_id, cursor, lease.device_id, proof_supersedes_expiry],
+                                params![lease.tenant_id, token.message_id, cursor, lease.device_id, proof_supersedes_expiry, kind == TokenKind::ReceiptPush],
                                 |row| row.get(0),
                             )
                             .map_err(map_sql_error)?;
@@ -1227,6 +1228,9 @@ impl Store for SqliteStore {
         let max_proof_bytes = self.policy.max_payload_bytes;
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
             verify_lease(transaction, &lease)?;
+            if now >= checked_i64(lease.credential.not_after_ms)? {
+                return Err(StoreError::CredentialExpired);
+            }
             let proof = &receipt.proof;
             // The verified signed origin only selects a candidate. The stored row
             // and recipient role determine authority, never a request routing field.
@@ -1251,7 +1255,7 @@ impl Store for SqliteStore {
             {
                 return Err(StoreError::InvalidInput);
             }
-            if !proof.status.requires_recipient_proof() {
+            if !proof.status.requires_recipient_proof() || now > receipt_deadline {
                 return Err(StoreError::InvalidTransition);
             }
             expire_due(transaction, now)?;
@@ -1270,9 +1274,7 @@ impl Store for SqliteStore {
                 return Ok(());
             }
             // Expiry is relay-local; a matching recipient proof can supersede it.
-            let supersedes_expiry = current == MessageStatus::Expired
-                && matches!(proof.status, MessageStatus::Delivered | MessageStatus::Read)
-                && now <= receipt_deadline;
+            let supersedes_expiry = current == MessageStatus::Expired;
             if !current.permits(proof.status) && !supersedes_expiry {
                 return Err(StoreError::InvalidTransition);
             }
@@ -1318,6 +1320,7 @@ impl SqliteStore {
         connection: &ConnectionLease,
         delivery_limit: usize,
         total_limit: usize,
+        pushes_only: bool,
     ) -> Result<Vec<Outbound>, StoreError> {
         if delivery_limit == 0 && total_limit == 0 {
             return Ok(Vec::new());
@@ -1427,13 +1430,14 @@ impl SqliteStore {
                                     CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
                                 undelivered_statuses!(),
                                 " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id AND next.origin_device_id = events.origin_device_id\n                                   AND next.id > messages.receipt_cursor_event_id
-                                   AND NOT (next.status = 'expired' AND messages.status IN ('delivered','read')
-                                     AND next.receipt_claim_generation IS NULL))\n                             ORDER BY events.id LIMIT ?3",
+                                   AND NOT (next.receipt_claim_generation IS NULL AND
+                                     ((next.status = 'expired' AND messages.status IN ('delivered','read'))
+                                      OR (next.status = 'accepted' AND ?5))))\n                             ORDER BY events.id LIMIT ?3",
                             ),
                         )
                         .map_err(map_sql_error)?;
                     let rows = statement
-                        .query_map(params![lease.tenant_id, lease.device_id, sqlite_limit(remaining), now], |row| {
+                        .query_map(params![lease.tenant_id, lease.device_id, sqlite_limit(remaining), now, pushes_only], |row| {
                             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
                                 row.get::<_, Option<Vec<u8>>>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
                                 row.get::<_, Option<Vec<u8>>>(6)?))
@@ -1466,12 +1470,11 @@ impl SqliteStore {
                         )
                         .map_err(map_sql_error)?;
                     if changed == 1 {
-                        outbound.push(Outbound::Receipt(ReceiptAttempt {
-                            message_id: message_id.clone(),
-                            status,
-                            proof,
-                            token: receipt_token(&lease, message_id, event_id, status),
-                        }));
+                        let mut token = receipt_token(&lease, message_id.clone(), event_id, status);
+                        if pushes_only {
+                            token.kind = TokenKind::ReceiptPush;
+                        }
+                        outbound.push(Outbound::Receipt(ReceiptAttempt { message_id, status, proof, token }));
                     }
                 }
             }
