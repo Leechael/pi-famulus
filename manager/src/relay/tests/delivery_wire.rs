@@ -305,6 +305,108 @@ async fn relay_delivery_recipient_receipts_and_sender_backfill() {
 }
 
 #[tokio::test]
+async fn cancelled_relay_call_poison_closes_the_sequential_client() {
+    timeout(TEST_LIMIT, async {
+        let fixture = Fixture::start().await;
+        let mut client = connect(
+            &fixture,
+            &fixture.mesh.device,
+            fixture.mesh.credential.as_bytes(),
+        )
+        .await;
+        let publisher = Publisher {
+            state: &fixture.temp.0.join("mesh"),
+            root: fixture.mesh.authority.root_spki(),
+            device: &fixture.mesh.device,
+            credential: fixture.mesh.credential.as_bytes(),
+        };
+        let manifest = publisher
+            .publish(NOW, NOW + 20_000, Vec::new(), None)
+            .unwrap();
+        let request = Request::Snapshot {
+            v: VERSION,
+            id: request_id(),
+            member: base64_encode(fixture.mesh.credential.as_bytes()),
+            manifest: base64_encode(&manifest),
+        };
+        let (arrived, release) = fixture.request_gate.arm();
+        {
+            let mut call = Box::pin(client.call(request));
+            tokio::select! {
+                _ = &mut call => panic!("gated call unexpectedly completed"),
+                result = arrived => result.unwrap(),
+            }
+        }
+        assert!(
+            matches!(
+                timeout(
+                    Duration::from_millis(75),
+                    client.call(Request::List {
+                        v: VERSION,
+                        id: request_id(),
+                    }),
+                )
+                .await,
+                Ok(Err(_))
+            ),
+            "cancelled call allowed another request onto the sequential stream"
+        );
+        drop(client);
+        drop(release);
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_call_buffers_more_than_four_small_pushes_before_its_reply() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let (sender, member) = add_member(&mut fixture, "sender");
+        let mut tx = connect(&fixture, &sender.device, member.as_bytes()).await;
+        let mut rx = connect(
+            &fixture,
+            &fixture.mesh.device,
+            fixture.mesh.credential.as_bytes(),
+        )
+        .await;
+        publish_pair(
+            &fixture,
+            &mut tx,
+            &mut rx,
+            &sender.device,
+            member.as_bytes(),
+        )
+        .await;
+        for id in ["push-1", "push-2", "push-3", "push-4", "push-5"] {
+            submit(&fixture, &mut tx, &sender.device, member.as_bytes(), id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+        assert!(matches!(
+            rx.call(Request::List {
+                v: VERSION,
+                id: request_id(),
+            })
+            .await
+            .unwrap(),
+            Outcome::List { .. }
+        ));
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let Push::Deliver(delivery) = rx.next_push().await.unwrap() else {
+                panic!("expected buffered delivery")
+            };
+            ids.push(delivery.routing.message_id);
+        }
+        assert_eq!(ids, ["push-1", "push-2", "push-3", "push-4", "push-5"]);
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_bystander_cannot_settle_or_receive_receipt() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;

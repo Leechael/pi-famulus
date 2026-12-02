@@ -82,6 +82,10 @@ impl Listener {
             Observer {
                 events: mpsc::channel(1).0,
                 faults: Arc::default(),
+                #[cfg(test)]
+                request_gate: Arc::default(),
+                #[cfg(test)]
+                write_gate: Arc::default(),
             },
             stopped,
         ));

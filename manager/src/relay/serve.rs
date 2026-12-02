@@ -52,9 +52,39 @@ pub(crate) enum Phase {
     ConnectionEnded,
 }
 
+#[cfg(test)]
+type GateBarrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Gate(SyncMutex<Option<GateBarrier>>);
+
+#[cfg(test)]
+impl Gate {
+    pub(crate) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (arrived, waiting) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        assert!(self.0.lock().unwrap().replace((arrived, released)).is_none());
+        (waiting, release)
+    }
+
+    async fn pass(&self) -> bool {
+        let barrier = self.0.lock().unwrap().take();
+        if let Some((arrived, release)) = barrier {
+            let _ = arrived.send(());
+            return release.await.unwrap_or(false);
+        }
+        true
+    }
+}
+
 pub(super) struct Observer {
     pub(super) events: mpsc::Sender<Phase>,
     pub(super) faults: Arc<Faults>,
+    #[cfg(test)]
+    pub(super) request_gate: Arc<Gate>,
+    #[cfg(test)]
+    pub(super) write_gate: Arc<Gate>,
 }
 
 impl Observer {
@@ -67,7 +97,7 @@ type PrincipalKey = (String, String);
 
 struct ActorSlot {
     id: ConnectionId,
-    retire: oneshot::Sender<()>,
+    retire: watch::Sender<bool>,
     capacity: OwnedSemaphorePermit,
 }
 
@@ -83,7 +113,6 @@ struct Relay {
     admitted: Arc<Semaphore>,
     delivery_budget: Semaphore,
     receipt_budget: Semaphore,
-    wake: watch::Sender<()>,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
 }
@@ -108,7 +137,6 @@ pub(super) async fn run(
         admitted: Arc::new(Semaphore::new(ADMITTED_LIMIT)),
         delivery_budget: Semaphore::new(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB),
         receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
-        wake: watch::channel(()).0,
         actors: SyncMutex::new(HashMap::new()),
     });
     let handshakes = Arc::new(Semaphore::new(HANDSHAKE_LIMIT));
@@ -127,11 +155,7 @@ pub(super) async fn run(
                 tokio::select! {
                     biased;
                     _ = stopping.changed() => return,
-                    result = relay.store.sqlite().maintain() => {
-                        if result.is_ok_and(|result| result.expired > 0) {
-                            relay.wake.send_replace(());
-                        }
-                    }
+                    _ = relay.store.sqlite().maintain() => {}
                 }
             }
         });
@@ -283,9 +307,9 @@ impl Relay {
             self.discard_lease(&lease, &shutdown).await;
             return;
         }
-        let (retire, mut retired) = oneshot::channel();
+        let (retire, mut retired) = watch::channel(false);
         let capacity = if let Some(old) = actor.take() {
-            let _ = old.retire.send(());
+            old.retire.send_replace(true);
             old.capacity
         } else {
             new_capacity.expect("new principal owns capacity")
@@ -299,12 +323,13 @@ impl Relay {
         self.observer.emit(Phase::ActorPublished);
         drop(handshake);
         let socket = socket.into_established().await;
+        let request_retired = retired.clone();
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
-            _ = &mut retired => {},
+            _ = retired.changed() => {},
             _ = self.expire_at(expires) => {},
-            _ = self.requests(socket, &lease, &slot, &id) => {},
+            _ = self.requests(socket, &lease, &slot, &id, request_retired) => {},
         }
         self.disconnect(&slot, id, lease, shutdown).await;
     }
@@ -429,8 +454,8 @@ impl Relay {
         lease: &ConnectionLease,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
+        mut retired: watch::Receiver<bool>,
     ) {
-        let mut wake = self.wake.subscribe();
         let mut poll_at = Instant::now() + POLL_TIME;
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
@@ -449,19 +474,13 @@ impl Relay {
                     continue;
                 }
                 _ = tokio::time::sleep_until(poll_at) => {
-                    if !self.push_outbound(&mut socket, lease, slot, generation).await {
+                    if !self.push_outbound(&mut socket, lease, slot, generation, &mut retired).await {
                         return;
                     }
                     poll_at = Instant::now() + POLL_TIME;
                     continue;
                 }
                 frame = socket.next() => frame,
-                _ = wake.changed() => {
-                    if !self.push_outbound(&mut socket, lease, slot, generation).await {
-                        return;
-                    }
-                    continue;
-                }
             };
             if self.now() >= expires {
                 return;
@@ -491,6 +510,10 @@ impl Relay {
                         return;
                     };
                     let id = request.id().to_owned();
+                    #[cfg(test)]
+                    if !self.observer.request_gate.pass().await {
+                        return;
+                    }
                     // Timeout/cancellation may race a commit. Close instead of
                     // reporting a rejection we cannot prove.
                     let mut initial_receipt = None;
@@ -502,12 +525,6 @@ impl Relay {
                     else {
                         return;
                     };
-                    let should_wake = matches!(
-                        &outcome,
-                        Outcome::Snapshot { .. }
-                            | Outcome::Accepted { .. }
-                            | Outcome::ReceiptAck { .. }
-                    );
                     let Some(reply) = wire::frame(&Reply {
                         id: &id,
                         rpc_reply: true,
@@ -523,14 +540,11 @@ impl Relay {
                     }) else {
                         return;
                     };
+                    if !self.generation_current(slot, generation).await
+                        || self.now() >= expires
+                        || !self.established_write(&mut socket, reply, &mut retired).await
                     {
-                        let current = slot.lock().await;
-                        if current.as_ref().is_none_or(|actor| &actor.id != generation)
-                            || self.now() >= expires
-                            || !write(&mut socket, reply).await
-                        {
-                            return;
-                        }
+                        return;
                     }
                     if let Some(token) = initial_receipt {
                         // Only the actual initial event reserved by a fresh send
@@ -538,9 +552,6 @@ impl Relay {
                         if !self.confirm(lease, token).await {
                             return;
                         }
-                    }
-                    if should_wake {
-                        self.wake.send_replace(());
                     }
                 }
                 Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
@@ -557,11 +568,12 @@ impl Relay {
         lease: &ConnectionLease,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
+        retired: &mut watch::Receiver<bool>,
     ) -> bool {
         // Receipt-only claim first: dense delivery streams never consume its
         // allowance or jump ahead of the oldest eligible receipt.
-        self.push_one(socket, lease, slot, generation, true).await
-            && self.push_one(socket, lease, slot, generation, false).await
+        self.push_one(socket, lease, slot, generation, retired, true).await
+            && self.push_one(socket, lease, slot, generation, retired, false).await
     }
 
     async fn push_one(
@@ -570,6 +582,7 @@ impl Relay {
         lease: &ConnectionLease,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
+        retired: &mut watch::Receiver<bool>,
         receipt: bool,
     ) -> bool {
         // Reserve staging before claiming; no queue or socket wait in SQLite.
@@ -605,23 +618,48 @@ impl Relay {
             return false;
         };
         drop(push);
+        if !matches!(
+            tokio::time::timeout(RPC_TIME, self.store.authorize_outbound(lease, &token)).await,
+            Ok(Ok(true))
+        ) || self.now() >= deadline.min(lease.credential().not_after_ms)
+            || !self.generation_current(slot, generation).await
+            || !self.established_write(socket, frame, retired).await
         {
-            let current = slot.lock().await;
-            if current.as_ref().is_none_or(|actor| &actor.id != generation)
-                || !matches!(
-                    tokio::time::timeout(RPC_TIME, self.store.authorize_outbound(lease, &token))
-                        .await,
-                    Ok(Ok(true))
-                )
-                || self.now() >= deadline.min(lease.credential().not_after_ms)
-                || !write(socket, frame).await
-            {
-                // Fenced disconnect clears any still-owned claim; a replacement
-                // that already won does its own cleanup at connect.
-                return false;
-            }
+            // Fenced disconnect clears any still-owned claim; a replacement
+            // that already won does its own cleanup at connect.
+            return false;
         }
         self.confirm(lease, token).await
+    }
+
+    async fn generation_current(
+        &self,
+        slot: &PrincipalSlot,
+        generation: &ConnectionId,
+    ) -> bool {
+        slot.lock()
+            .await
+            .as_ref()
+            .is_some_and(|actor| &actor.id == generation)
+    }
+
+    async fn established_write(
+        &self,
+        socket: &mut MeshStream,
+        frame: Message,
+        retired: &mut watch::Receiver<bool>,
+    ) -> bool {
+        tokio::select! {
+            biased;
+            _ = retired.changed() => false,
+            result = async {
+                #[cfg(test)]
+                if !self.observer.write_gate.pass().await {
+                    return false;
+                }
+                write(socket, frame).await
+            } => result,
+        }
     }
 
     async fn confirm(&self, lease: &ConnectionLease, token: OutboundToken) -> bool {

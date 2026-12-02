@@ -63,6 +63,8 @@ impl Fixture {
             task,
             events,
             faults: Arc::new(Faults::default()),
+            request_gate: Arc::default(),
+            write_gate: Arc::default(),
             db,
             clock,
             addr,
@@ -104,6 +106,8 @@ async fn endpoint_relay_child() {
         Observer {
             events,
             faults: Arc::new(Faults::default()),
+            request_gate: Arc::default(),
+            write_gate: Arc::default(),
         },
         stopped,
     )

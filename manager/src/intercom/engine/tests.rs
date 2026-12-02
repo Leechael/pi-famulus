@@ -540,6 +540,70 @@ async fn delivery_lanes_keep_per_target_order_and_cap_concurrency() {
 }
 
 #[tokio::test]
+async fn delivery_lane_shutdown_waits_for_the_in_flight_item_without_starting_the_queue() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    let finished = Arc::new(AtomicUsize::new(0));
+    let abandoned = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let lanes = Lanes::new(
+        LaneCaps {
+            workers: 1,
+            per_key: 4,
+            keys: 4,
+            budget: usize::MAX,
+            max_items: usize::MAX,
+        },
+        |_| 1,
+        {
+            let (finished, started_tx, release_rx) =
+                (finished.clone(), started_tx.clone(), release_rx.clone());
+            Arc::new(move |item: String| {
+                let (finished, started_tx, release_rx) =
+                    (finished.clone(), started_tx.clone(), release_rx.clone());
+                Box::pin(async move {
+                    if let Some(started) = started_tx.lock().unwrap().take() {
+                        let _ = started.send(());
+                    }
+                    if item == "active" {
+                        if let Some(release) = release_rx.lock().await.take() {
+                            let _ = release.await;
+                        }
+                    }
+                    finished.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        },
+        {
+            let abandoned = abandoned.clone();
+            Arc::new(move |items| abandoned.lock().unwrap().extend(items))
+        },
+    );
+    lanes.push("pi/a", "active".into()).unwrap();
+    lanes.push("pi/a", "queued".into()).unwrap();
+    started_rx.await.unwrap();
+    let mut shutdown = tokio::spawn(lanes.shutdown());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut shutdown)
+            .await
+            .is_err(),
+        "shutdown cancelled its in-flight delivery"
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    assert_eq!(*abandoned.lock().unwrap(), ["queued"]);
+}
+
+#[tokio::test]
 async fn delivery_lanes_cap_bytes_survive_a_panicking_item_and_abort_on_drop() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
