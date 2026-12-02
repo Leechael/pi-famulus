@@ -1234,6 +1234,7 @@ async fn admit(
                 let link = state.links.insert(id);
                 link.connection.generation = generation;
                 link.connection.peer_not_after = not_after;
+                link.connection.mesh_root = fingerprint(local.root_spki());
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
                 link.mesh_peer_spki = peer_spki.clone();
@@ -2528,7 +2529,7 @@ fn restamp_mesh_labels(state: &mut State) {
     }
 }
 
-async fn handle_mesh_send(
+pub(in crate::intercom) async fn handle_mesh_send(
     rt: &Shared,
     id: LinkId,
     generation: u64,
@@ -2597,7 +2598,11 @@ async fn handle_mesh_send(
     if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
         return error("protocol", &message);
     }
-    // Only an exact local webhook ID may opt into a plaintext hop.
+    // MD4 frames are device-only, and never enter the legacy id-only cache.
+    if v.get("created_at_ms").is_some() || v.get("expires_at_ms").is_some() {
+        return super::super::replay::direct(rt, id, generation, v, deliveries);
+    }
+
     if to.strip_prefix("webhook/").is_some_and(|name| rt.cfg.endpoints.iter().any(|ep| ep.name == name)) {
         if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
             return error("refused", &message);
@@ -2640,6 +2645,7 @@ async fn handle_mesh_send(
     if deliveries.push(&session_id, engine::MeshDelivery {
         from_link: id,
         peer_label: label,
+        replay: None,
         frame: deliver,
         webhook_ack: None,
     }).is_err() {

@@ -21,6 +21,7 @@ pub struct InjectionDedup {
     order: VecDeque<String>,
     inflight: HashMap<String, Inflight>,
     sources: HashMap<String, InjectionSource>,
+    pub(super) replay: super::replay::Ingress,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InjectionSource {
@@ -202,6 +203,20 @@ impl super::Runtime {
             .await
     }
 
+    // Input already reserved in the durable device ledger. The local wire id
+    // is reservation-specific; never consult the legacy business-id cache.
+    pub(super) async fn inject_replay_local(&self, target: &serde_json::Value, frame: serde_json::Value, mode: &str) -> Result<String, String> {
+        use super::str_field;
+        if *self.closing.borrow() || *self.stop.borrow() {
+            return Err("intercom is shutting down".into());
+        }
+        match str_field(target, "harness") {
+            "pi" => self.push(str_field(target, "id"), frame).await.map(|_| "delivered".into()),
+            "claude" | "codex" => self.native.send(target, str_field(&frame, "reply_to"), str_field(&frame, "body"), mode, str_field(&frame, "message_id"), None).await,
+            _ => Err("unsupported session harness".into()),
+        }
+    }
+
     async fn inject_with_source(
         &self,
         source: InjectionSource,
@@ -299,6 +314,9 @@ impl super::Runtime {
     ) {
         let mid = super::str_field(frame, "orig_msg_id");
         let reporter = super::str_field(source, "id");
+        if self.replay_receipt(mid, reporter, super::str_field(frame, "status")).await {
+            return;
+        }
         let status = if super::str_field(frame, "status") == "expired"
             && super::str_field(frame, "status_detail") == "refused"
         {
@@ -376,6 +394,9 @@ impl super::Runtime {
         }
     }
     pub(super) async fn local_receipt(&self, mid: &str, reporter: &str, status: &str) {
+        if self.replay_receipt(mid, reporter, status).await {
+            return;
+        }
         let (route, reply_link) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());

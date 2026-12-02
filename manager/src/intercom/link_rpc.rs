@@ -341,6 +341,67 @@ pub(super) async fn call_on(
     result
 }
 
+#[cfg(test)]
+pub(super) enum DirectAttempt {
+    NoWrite,
+    Reply(Value),
+    Failed { status: &'static str, error: &'static str },
+}
+
+#[cfg(test)]
+pub(super) async fn device_attempt(
+    rt: &Runtime, link_id: LinkId, root: &str, selected: Option<u64>, mut request: Value,
+) -> DirectAttempt {
+    use DirectAttempt::*;
+    let unavailable = |error| Failed { status: "unavailable", error };
+    let unknown = || Failed { status: "unknown", error: "direct send outcome unknown" };
+    let id = uuid::Uuid::new_v4().to_string();
+    request["id"] = json!(id);
+    if request.to_string().len() > MAX_FRAME { return unavailable("encoded send frame exceeds limit"); }
+    let LinkId::Mesh(peer) = link_id else { return unavailable("invalid direct route"); };
+    let (tx, rx) = oneshot::channel();
+    let (loss, mut certificate) = oneshot::channel();
+    let generation = {
+        let mut state = rt.state.lock().unwrap();
+        if *rt.stop.borrow() || *rt.closing.borrow() { return unavailable("intercom is shutting down"); }
+        let up = state.mesh.peer_up(&peer);
+        let Some(connection) = state.links.try_get_mut(link_id).map(|link| &mut link.connection) else { return NoWrite; };
+        let Some(writer) = connection.writer.as_ref().filter(|_| up) else { return NoWrite; };
+        if connection.mesh_root != root { return unavailable("direct route root mismatch"); }
+        let generation = connection.generation;
+        match selected {
+            None => return unavailable("direct route changed before admission"),
+            Some(expected) if expected != generation => return NoWrite,
+            Some(_) => {},
+        }
+        match writer.try_send(request.into()) {
+            Ok(()) => {},
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return unavailable("direct queue full"),
+            // A closed inlet is not itself a fence; wait for the generation
+            // owner to certify loss just as for a packet waiting in the inbox.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {},
+        }
+        connection.pending.insert((generation, id.clone()), tx);
+        connection.prewrite_loss.insert((generation, id.clone()), loss);
+        generation
+    };
+    let _pending = PendingCall { runtime: rt, link_id, generation, id };
+    let mut stop = rt.stop.subscribe();
+    let mut closing = rt.closing.subscribe();
+    if *stop.borrow() || *closing.borrow() { return unavailable("intercom is shutting down"); }
+    tokio::select! {
+        biased;
+        _ = stop.changed() => unavailable("intercom is shutting down"),
+        _ = closing.changed() => unavailable("intercom is shutting down"),
+        result = rx => match result {
+            Ok(_) if certificate.try_recv().is_ok() => NoWrite,
+            Ok(reply) => Reply(reply),
+            Err(_) => unknown(),
+        },
+        _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => unknown(),
+    }
+}
+
 pub(super) const REMOTE_OP_TASKS: usize = 64;
 
 pub(super) fn spawn_remote_op(

@@ -1,0 +1,508 @@
+//! Device ingress authority, independent of delivery history and legacy dedup.
+use super::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+const PER_ORIGIN: i64 = 4096;
+const GC_BATCH: i64 = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Lifetime {
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl Lifetime {
+    pub(super) fn boundary(self) -> Option<u64> {
+        let cap = self
+            .created_at_ms
+            .checked_add(QUEUE_TTL_MS)?
+            .checked_add(CLOCK_SKEW_MS)?;
+        let end = self.expires_at_ms.checked_add(CLOCK_SKEW_MS)?;
+        (self.created_at_ms <= self.expires_at_ms
+            && self.expires_at_ms <= cap
+            && end <= i64::MAX as u64)
+            .then_some(end)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) enum PathTaken {
+    Direct {
+        generation: u64,
+        epoch: String,
+    },
+    #[cfg(test)]
+    Relay {
+        scope: String,
+        generation: u64,
+        recipient: String,
+        commitment: [u8; 32],
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Key {
+    pub root: String,
+    pub origin: String,
+    pub id: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct Semantics<'a> {
+    pub target: &'a str,
+    pub from: &'a str,
+    pub reply_to: &'a str,
+    pub mode: &'a str,
+    pub body: &'a str,
+    pub lifetime: Lifetime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Attempt {
+    pub key: Key,
+    pub target: String,
+    pub local_id: String,
+    pub path: PathTaken,
+    pub boundary: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Proven {
+    Delivered,
+    Read,
+}
+
+impl Proven {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Read => "read",
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Reservation {
+    New(Box<Attempt>),
+    Existing(Option<Proven>),
+    InFlight,
+    Conflict,
+    Expired,
+    Capacity,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Unavailable;
+
+pub(super) struct Ledger {
+    db: Connection,
+    digest_key: hmac::Key,
+    // One recovery writer per manager state directory, including across exec.
+    _owner: fs::File,
+}
+
+impl Ledger {
+    pub(super) fn open(dir: &Path) -> Result<Self, Unavailable> {
+        let inner = || -> Option<Self> {
+            let path = dir.join("device-ingress.sqlite3");
+            let owner = private_file(&dir.join("device-ingress.lock")).ok()?;
+            owner.try_lock().ok()?;
+            private_file(&path).ok()?;
+            let mut db = Connection::open(path).ok()?;
+            db.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")
+                .ok()?;
+            let tx = db.transaction().ok()?;
+            match tx
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .ok()?
+            {
+                0 => {
+                    let mut secret = [0u8; 32];
+                    SystemRandom::new().fill(&mut secret).ok()?;
+                    tx.execute_batch("CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id=1), floor INTEGER NOT NULL, secret BLOB NOT NULL);
+                        CREATE TABLE ingress (
+                          root TEXT NOT NULL, origin TEXT NOT NULL, id TEXT NOT NULL,
+                          target TEXT NOT NULL, digest BLOB NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, boundary INTEGER NOT NULL,
+                          path TEXT NOT NULL, local_id TEXT NOT NULL UNIQUE,
+                          state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 4),
+                          PRIMARY KEY(root, origin, id));
+                        CREATE TABLE relay_submission (scope TEXT NOT NULL,id TEXT NOT NULL,binding BLOB NOT NULL,spki BLOB NOT NULL,boundary INTEGER NOT NULL,PRIMARY KEY(scope,id));
+                        CREATE TABLE receipt_outbox (
+                          seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, origin TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL,
+                          commitment BLOB NOT NULL, route TEXT NOT NULL, boundary INTEGER NOT NULL,
+                          UNIQUE(scope,origin,id,status,commitment));
+                        CREATE INDEX expiration ON ingress (boundary) WHERE state <> 0;
+                        PRAGMA user_version=1;").ok()?;
+                    tx.execute("INSERT INTO meta VALUES (1, 0, ?1)", [secret.as_slice()])
+                        .ok()?;
+                }
+                1 => {}
+                _ => return None,
+            }
+            let secret: Vec<u8> = tx
+                .query_row("SELECT secret FROM meta WHERE id=1", [], |r| r.get(0))
+                .ok()?;
+            if secret.len() != 32 {
+                return None;
+            }
+            tx.execute("UPDATE ingress SET state=1 WHERE state=0", [])
+                .ok()?;
+            tx.commit().ok()?;
+            Some(Self {
+                db,
+                digest_key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+                _owner: owner,
+            })
+        };
+        inner().ok_or(Unavailable)
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        key: Key,
+        semantic: &Semantics<'_>,
+        path: PathTaken,
+        now: u64,
+    ) -> Result<Reservation, Unavailable> {
+        let Some(boundary) = semantic.lifetime.boundary() else {
+            return Ok(Reservation::Expired);
+        };
+        let bytes = serde_json::to_vec(semantic).map_err(|_| Unavailable)?;
+        let digest = hmac::sign(&self.digest_key, &bytes);
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        let args = params![key.root, key.origin, key.id];
+        let prior: Option<(Vec<u8>, i64)> = tx
+            .query_row(
+                "SELECT digest,state FROM ingress WHERE root=?1 AND origin=?2 AND id=?3",
+                args,
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| Unavailable)?;
+        let result = if let Some((old, state)) = prior.filter(|_| now <= boundary) {
+            if old == digest.as_ref() {
+                if state == 0 {
+                    Reservation::InFlight
+                } else {
+                    Reservation::Existing(match state {
+                        3 => Some(Proven::Delivered),
+                        4 => Some(Proven::Read),
+                        _ => None,
+                    })
+                }
+            } else {
+                Reservation::Conflict
+            }
+        } else if now > boundary
+            || semantic.lifetime.created_at_ms > now.saturating_add(CLOCK_SKEW_MS)
+        {
+            Reservation::Expired
+        } else {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM ingress WHERE root=?1 AND origin=?2",
+                    params![key.root, key.origin],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Unavailable)?;
+            if count >= PER_ORIGIN {
+                Reservation::Capacity
+            } else {
+                let attempt = Attempt {
+                    key,
+                    path,
+                    target: semantic.target.to_owned(),
+                    local_id: format!("remote-{}", uuid::Uuid::new_v4()),
+                    boundary,
+                };
+                let path = serde_json::to_string(&attempt.path).map_err(|_| Unavailable)?;
+                tx.execute(
+                    "INSERT INTO ingress VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)",
+                    params![
+                        attempt.key.root,
+                        attempt.key.origin,
+                        attempt.key.id,
+                        attempt.target,
+                        digest.as_ref(),
+                        semantic.lifetime.created_at_ms as i64,
+                        semantic.lifetime.expires_at_ms as i64,
+                        attempt.boundary as i64,
+                        path,
+                        attempt.local_id
+                    ],
+                )
+                .map_err(|_| Unavailable)?;
+                Reservation::New(Box::new(attempt))
+            }
+        };
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(result)
+    }
+
+    // A read racing the local write can independently prove injection. Never
+    // release or downgrade that row, even if the write's waiter later fails.
+    pub(super) fn finish(
+        &mut self,
+        a: &Attempt,
+        result: Result<Proven, bool>,
+    ) -> Result<Option<Proven>, Unavailable> {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let local = [&a.local_id];
+        match result {
+            Err(false) => tx.execute("DELETE FROM ingress WHERE local_id=?1 AND state=0", local),
+            Err(true) => tx.execute(
+                "UPDATE ingress SET state=1 WHERE local_id=?1 AND state=0",
+                local,
+            ),
+            Ok(Proven::Delivered) => tx.execute(
+                "UPDATE ingress SET state=3 WHERE local_id=?1 AND state<3",
+                local,
+            ),
+            Ok(Proven::Read) => tx.execute("UPDATE ingress SET state=4 WHERE local_id=?1", local),
+        }
+        .map_err(|_| Unavailable)?;
+        let proved = tx
+            .query_row("SELECT state FROM ingress WHERE local_id=?1", local, |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(|_| Unavailable)?;
+        #[cfg(test)]
+        if let Some(status @ (3 | 4)) = proved {
+            queue(
+                &tx,
+                &a.key,
+                &a.target,
+                &a.path,
+                a.boundary,
+                if status == 4 { "read" } else { "delivered" },
+            )?;
+        }
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(match proved {
+            Some(3) => Some(Proven::Delivered),
+            Some(4) => Some(Proven::Read),
+            _ => None,
+        })
+    }
+
+    pub(super) fn read(
+        &mut self,
+        id: &str,
+        reporter: &str,
+        now: u64,
+    ) -> Result<Option<Attempt>, Unavailable> {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        // Reporter has already been authenticated at the local Pi/native seam.
+        let attempt = tx.query_row("UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state<>4 RETURNING root,origin,id,path,boundary", params![id,reporter,now as i64], |r| {
+            let path: String = r.get(3)?;
+            let path = serde_json::from_str(&path).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
+            Ok(Attempt { key: Key {root:r.get(0)?, origin:r.get(1)?, id:r.get(2)?}, path, target:reporter.to_owned(), local_id:id.to_owned(), boundary:r.get::<_,i64>(4)? as u64 })
+        }).optional().map_err(|_| Unavailable)?;
+        #[cfg(test)]
+        if let Some(a) = &attempt {
+            queue(&tx, &a.key, &a.target, &a.path, a.boundary, "read")?;
+        }
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(attempt)
+    }
+    #[cfg(test)]
+    pub(super) fn submit(
+        &mut self,
+        scope: &str,
+        binding: &crate::relay::store::recipient_receipt::Binding,
+        spki: &[u8],
+        expires: u64,
+    ) -> Result<(), Unavailable> {
+        let bytes = serde_json::to_vec(binding).map_err(|_| Unavailable)?;
+        let boundary = expires.checked_add(CLOCK_SKEW_MS).ok_or(Unavailable)?;
+        self.db
+            .execute(
+                "INSERT INTO relay_submission VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    scope,
+                    binding.message_id,
+                    bytes,
+                    spki,
+                    i64::try_from(boundary).map_err(|_| Unavailable)?
+                ],
+            )
+            .map_err(|_| Unavailable)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn submission(
+        &mut self,
+        scope: &str,
+        id: &str,
+        now: u64,
+    ) -> Result<Option<(crate::relay::store::recipient_receipt::Binding, Vec<u8>)>, Unavailable>
+    {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        let value = tx.query_row("SELECT binding,spki FROM relay_submission WHERE scope=?1 AND id=?2 AND boundary>=?3",params![scope,id,now as i64], |r| {
+            let binding: Vec<u8> = r.get(0)?;
+            let binding = serde_json::from_slice(&binding).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Blob,e.into()))?;
+            Ok((binding,r.get(1)?))
+        }).optional().map_err(|_| Unavailable)?;
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(value)
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue(
+        &mut self,
+        key: &Key,
+        target: &str,
+        path: &PathTaken,
+        boundary: u64,
+        status: &str,
+        now: u64,
+    ) -> Result<(), Unavailable> {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        if advance(&tx, now)? <= boundary {
+            queue(&tx, key, target, path, boundary, status)?;
+        }
+        tx.commit().map_err(|_| Unavailable)
+    }
+
+    #[cfg(test)]
+    pub(super) fn receipts(
+        &mut self,
+        scope: &str,
+        now: u64,
+    ) -> Result<Vec<PendingReceipt>, Unavailable> {
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        let now = advance(&tx, now)?;
+        let mut stmt = tx.prepare("SELECT seq,route,status FROM receipt_outbox WHERE scope=?1 AND boundary>=?2 ORDER BY seq LIMIT 4").map_err(|_| Unavailable)?;
+        let values = stmt
+            .query_map(params![scope, now as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| Unavailable)?
+            .map(|r| {
+                let (seq, route, status) = r.map_err(|_| Unavailable)?;
+                Ok(PendingReceipt {
+                    seq,
+                    route: serde_json::from_str(&route).map_err(|_| Unavailable)?,
+                    status,
+                })
+            })
+            .collect::<Result<Vec<_>, Unavailable>>()?;
+        drop(stmt);
+        tx.commit().map_err(|_| Unavailable)?;
+        Ok(values)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ack(&mut self, scope: &str, receipt: &PendingReceipt) -> Result<(), Unavailable> {
+        let route = serde_json::to_string(&receipt.route).map_err(|_| Unavailable)?;
+        self.db
+            .execute(
+                "DELETE FROM receipt_outbox WHERE seq=?1 AND scope=?2 AND route=?3 AND status=?4",
+                params![receipt.seq, scope, route, receipt.status],
+            )
+            .map_err(|_| Unavailable)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) struct PendingReceipt {
+    pub(super) seq: i64,
+    pub(super) route: (Key, String, PathTaken),
+    pub(super) status: String,
+}
+
+#[cfg(test)]
+fn queue(
+    tx: &Transaction<'_>,
+    key: &Key,
+    target: &str,
+    path: &PathTaken,
+    boundary: u64,
+    status: &str,
+) -> Result<(), Unavailable> {
+    let PathTaken::Relay {
+        scope, commitment, ..
+    } = path
+    else {
+        return Ok(());
+    };
+    if !matches!(status, "delivered" | "read") {
+        return Ok(());
+    }
+    let route = serde_json::to_string(&(key, target, path)).map_err(|_| Unavailable)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO receipt_outbox VALUES (NULL,?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            scope,
+            key.origin,
+            key.id,
+            status,
+            commitment.as_slice(),
+            route,
+            boundary as i64
+        ],
+    )
+    .map_err(|_| Unavailable)?;
+    let dropped = tx.execute("DELETE FROM receipt_outbox WHERE seq IN (SELECT seq FROM receipt_outbox ORDER BY seq DESC LIMIT -1 OFFSET 1024)", []).map_err(|_| Unavailable)?;
+    if dropped != 0 {
+        eprintln!("intercom: durable relay receipt outbox full; oldest receipt evicted");
+    }
+    Ok(())
+}
+
+fn advance(tx: &Transaction<'_>, now: u64) -> Result<u64, Unavailable> {
+    let now = i64::try_from(now).map_err(|_| Unavailable)?;
+    let floor: i64 = tx
+        .query_row(
+            "UPDATE meta SET floor=max(floor, ?1) WHERE id=1 RETURNING floor",
+            [now],
+            |r| r.get(0),
+        )
+        .map_err(|_| Unavailable)?;
+    tx.execute("DELETE FROM ingress WHERE rowid IN (SELECT rowid FROM ingress WHERE state<>0 AND boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor, GC_BATCH]).map_err(|_| Unavailable)?;
+    #[cfg(test)]
+    tx.execute("DELETE FROM receipt_outbox WHERE seq IN (SELECT seq FROM receipt_outbox WHERE boundary<?1 ORDER BY seq LIMIT ?2)", params![floor,GC_BATCH]).map_err(|_| Unavailable)?;
+    #[cfg(test)]
+    tx.execute("DELETE FROM relay_submission WHERE rowid IN (SELECT rowid FROM relay_submission WHERE boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor,GC_BATCH]).map_err(|_| Unavailable)?;
+    u64::try_from(floor).map_err(|_| Unavailable)
+}
+
+pub(super) fn private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "ingress state must be private",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
+}
+
+#[cfg(test)]
+mod tests;

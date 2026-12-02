@@ -1,0 +1,290 @@
+//! Verified direct and fixture relay traffic converge here after provenance checks.
+use super::{
+    delivery::{Lanes, MeshDelivery},
+    ingress::{Attempt, Key, Ledger, Lifetime, PathTaken, Proven, Reservation, Semantics},
+    link::LinkId,
+    str_field, Runtime, Shared,
+};
+use serde_json::{json, Value};
+
+pub(super) const LOCAL_PREFIX: &str = "remote-";
+
+#[derive(Default)]
+pub(super) struct Ingress {
+    pub(super) ledger: Option<Ledger>,
+    epoch: uuid::Uuid,
+    changed: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub(super) relay: Option<super::relay_link::Handle>,
+    #[cfg(test)]
+    pub(super) relay_admitting: bool,
+    #[cfg(test)]
+    pub(super) relay_generation: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct Verified {
+    pub key: Key,
+    pub path: PathTaken,
+    pub lifetime: Lifetime,
+}
+
+impl Runtime {
+    pub(super) fn with_ingress<T>(
+        &self,
+        f: impl FnOnce(&mut Ledger) -> T,
+    ) -> Result<T, super::ingress::Unavailable> {
+        let mut state = self.state.lock().unwrap();
+        let ingress = &mut state.incoming.replay;
+        if ingress.ledger.is_none() {
+            ingress.ledger = Some(Ledger::open(&self.cfg.state_dir.join("mesh"))?);
+            ingress.epoch = uuid::Uuid::new_v4();
+        }
+        Ok(f(ingress.ledger.as_mut().unwrap()))
+    }
+
+    pub(super) async fn replay_receipt(
+        &self,
+        local_id: &str,
+        reporter: &str,
+        status: &str,
+    ) -> bool {
+        if !local_id
+            .strip_prefix(LOCAL_PREFIX)
+            .is_some_and(|x| uuid::Uuid::parse_str(x).is_ok())
+        {
+            return false;
+        }
+        if status == "read" {
+            if let Ok(Ok(Some(attempt))) =
+                self.with_ingress(|ledger| ledger.read(local_id, reporter, self.clock.now_ms()))
+            {
+                self.emit_replay_receipt(
+                    &attempt.key,
+                    &attempt.target,
+                    &attempt.path,
+                    attempt.boundary,
+                    Proven::Read.as_str(),
+                )
+                .await;
+            }
+        }
+        true
+    }
+
+    async fn emit_replay_receipt(
+        &self,
+        key: &Key,
+        target: &str,
+        path: &PathTaken,
+        _boundary: u64,
+        status: &str,
+    ) {
+        match path {
+            PathTaken::Direct { generation, epoch } => {
+                let writer = {
+                    let state = self.state.lock().unwrap();
+                    if state.incoming.replay.epoch.to_string() != *epoch {
+                        return;
+                    }
+                    state
+                        .links
+                        .mesh_identity_rows()
+                        .into_iter()
+                        .find(|(_, _, fp)| fp == &key.origin)
+                        .and_then(|(link, _, _)| state.links.try_get(link))
+                        .filter(|link| {
+                            link.connection.mesh_root == key.root
+                                && link.connection.generation == *generation
+                        })
+                        .and_then(|link| link.connection.writer.clone())
+                };
+                if let Some(writer) = writer {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer.send(json!({"type":"receipt","from":target,"message_id":key.id,"status":status}).into())).await;
+                }
+            }
+            #[cfg(test)]
+            PathTaken::Relay { .. } => {
+                super::relay_link::queue_receipt(self, key, target, path, _boundary, status)
+            }
+        }
+    }
+
+    pub(super) async fn inject_replay(&self, verified: Verified, label: &str, frame: &Value) {
+        let target = str_field(frame, "session_id");
+        let Ok((row, None)) = self.resolve_with_link(target).await else {
+            return;
+        };
+        if !self.local_agent(&row)
+            || str_field(&row, "id") != target
+            || self.cfg.remote_messages == "refuse"
+        {
+            return;
+        }
+        let semantics = Semantics {
+            target,
+            from: str_field(frame, "from"),
+            reply_to: str_field(frame, "reply_to"),
+            mode: str_field(frame, "from_mode"),
+            body: str_field(frame, "body"),
+            lifetime: verified.lifetime,
+        };
+        let changed = self.state.lock().unwrap().incoming.replay.changed.clone();
+        let reserve = async {
+            loop {
+                let next = changed.notified();
+                tokio::pin!(next);
+                next.as_mut().enable();
+                let result = self.with_ingress(|ledger| {
+                    ledger.reserve(
+                        verified.key.clone(),
+                        &semantics,
+                        verified.path.clone(),
+                        self.clock.now_ms(),
+                    )
+                });
+                if !matches!(result, Ok(Ok(Reservation::InFlight))) {
+                    return result;
+                }
+                next.await;
+            }
+        };
+        let reservation = tokio::time::timeout(std::time::Duration::from_secs(5), reserve).await;
+        let status = match reservation.unwrap_or(Ok(Ok(Reservation::InFlight))) {
+            Ok(Ok(Reservation::New(attempt))) => {
+                let mut guard = Guard {
+                    rt: self,
+                    attempt: Some(attempt),
+                };
+                let attempt = guard.attempt.as_ref().unwrap();
+                let local_frame = json!({"type":"deliver","session_id":target,
+                    "from":if semantics.from.is_empty() {label} else {semantics.from}, "machine_id": label,
+                    "body":semantics.body,"reply_to":semantics.reply_to,"message_id":attempt.local_id});
+                let result = self
+                    .inject_replay_local(&row, local_frame, semantics.mode)
+                    .await;
+                let result = match result.as_deref() {
+                    Ok("read") => Ok(Proven::Read),
+                    Ok("delivered") => Ok(Proven::Delivered),
+                    // Native/port adapters may not know whether they wrote.
+                    _ => Err(true),
+                };
+                self.with_ingress(|ledger| ledger.finish(guard.attempt.as_ref().unwrap(), result))
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                    .inspect(|_| {
+                        guard.attempt.take();
+                    })
+                    .map_or("unknown", Proven::as_str)
+            }
+            Ok(Ok(Reservation::Existing(Some(status)))) => status.as_str(),
+            Ok(Ok(Reservation::Existing(None) | Reservation::InFlight)) => "unknown",
+            Ok(Ok(Reservation::Conflict)) => "refused",
+            _ => "dropped",
+        };
+        if let Some(boundary) = verified.lifetime.boundary() {
+            self.emit_replay_receipt(&verified.key, target, &verified.path, boundary, status)
+                .await;
+        }
+    }
+}
+
+// Cancelling after durable reservation never implicitly releases it.
+struct Guard<'a> {
+    rt: &'a Runtime,
+    attempt: Option<Box<Attempt>>,
+}
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.attempt {
+            let _ = self
+                .rt
+                .with_ingress(|ledger| ledger.finish(attempt, Err(true)));
+        }
+        self.rt
+            .state
+            .lock()
+            .unwrap()
+            .incoming
+            .replay
+            .changed
+            .notify_waiters();
+    }
+}
+
+pub(super) fn direct(
+    rt: &Shared,
+    id: LinkId,
+    generation: u64,
+    frame: &Value,
+    lanes: &Lanes<MeshDelivery>,
+) -> Value {
+    let req_id = &frame["id"];
+    let error = |code, message| json!({"type":"error","id":req_id,"rpc_reply":true,"code":code,"message":message});
+    let Ok(lifetime) = serde_json::from_value::<Lifetime>(
+        json!({"created_at_ms":frame["created_at_ms"],"expires_at_ms":frame["expires_at_ms"]}),
+    ) else {
+        return error("protocol", "invalid device message lifetime");
+    };
+    let mid = str_field(frame, "message_id");
+    let target = str_field(frame, "to");
+    if lifetime.boundary().is_none()
+        || !valid_device_session(target)
+        || !frame["body"].is_string()
+        || mid.is_empty()
+        || mid.len() > 128
+        || !mid.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return error("protocol", "invalid device message");
+    }
+    // Recover ledger before any replay-capable work can reach local injection.
+    if rt.with_ingress(|_| ()).is_err() {
+        return error("unavailable", "ingress ledger unavailable");
+    }
+    let (key, epoch, label) = {
+        let state = rt.state.lock().unwrap();
+        let Some(link) = state.links.try_get(id).filter(|link| {
+            link.connection.generation == generation
+                && link.connection.writer.is_some()
+                && !link.mesh_fingerprint.is_empty()
+                && !link.connection.mesh_root.is_empty()
+        }) else {
+            return error("unavailable", "originating link changed");
+        };
+        (
+            Key {
+                root: link.connection.mesh_root.clone(),
+                origin: link.mesh_fingerprint.clone(),
+                id: mid.into(),
+            },
+            state.incoming.replay.epoch.to_string(),
+            link.mesh_label.clone(),
+        )
+    };
+    let origin = str_field(frame, "reply_to");
+    let replay = Verified {
+        key,
+        lifetime,
+        path: PathTaken::Direct { generation, epoch },
+    };
+    let work = MeshDelivery {
+        from_link: id,
+        peer_label: label,
+        replay: Some(replay),
+        frame: json!({
+            "session_id":target,"body":frame["body"],"from":origin,"reply_to":origin,"from_mode":frame["from_mode"],"message_id":mid,
+        }),
+    };
+    if lanes.push(target, work).is_err() {
+        return error("unavailable", "delivery queue full");
+    }
+    json!({"type":"send","id":req_id,"rpc_reply":true,"message_id":mid,"status":"accepted"})
+}
+
+pub(super) fn valid_device_session(id: &str) -> bool {
+    super::valid_intercom_id(id)
+        && ["pi/", "claude/", "codex/"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+}
