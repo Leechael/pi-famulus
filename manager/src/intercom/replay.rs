@@ -48,6 +48,7 @@ pub(super) struct Verified {
 pub(super) enum InjectionOutcome {
     Written(Proven),
     ProvenNoWrite,
+    RetryableNoWrite,
     Uncertain,
 }
 
@@ -266,7 +267,7 @@ impl Runtime {
                     .await;
                 let settlement = match result {
                     Written(proof) => Ok(proof),
-                    ProvenNoWrite => Err(false),
+                    ProvenNoWrite | RetryableNoWrite => Err(false),
                     Uncertain => Err(true),
                 };
                 let attempt = guard.attempt.take().unwrap();
@@ -275,8 +276,9 @@ impl Runtime {
                         match (proof, result) {
                             (Some(proof), _) => (Written(proof), proof.as_str()),
                             (None, ProvenNoWrite) if matches!(verified.path, PathTaken::Relay { .. }) => {
-                                // No terminal relay receipt: the queued delivery may retry.
-                                return ProvenNoWrite;
+                                // No terminal relay receipt: reconnect so the relay releases
+                                // this claim and may retry the exact queued delivery.
+                                return RetryableNoWrite;
                             }
                             (None, ProvenNoWrite) => (ProvenNoWrite, "dropped"),
                             _ => (Uncertain, "unknown"),

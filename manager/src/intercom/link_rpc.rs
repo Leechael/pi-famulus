@@ -153,7 +153,7 @@ pub(super) async fn send_on(
     mid: &str,
     fence: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Value, String> {
-    let (generation, connected) = {
+    let (generation, connected, plaintext_endpoint) = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(link_id) else {
             drop(state);
@@ -171,6 +171,11 @@ pub(super) async fn send_on(
         (
             link.connection.generation,
             link.connection.writer.is_some() && state.mesh.peer_up(&peer_id),
+            state
+                .messages
+                .get(mid)
+                .and_then(|delivery| delivery.target_endpoint.as_ref())
+                .is_some_and(super::plaintext_target),
         )
     };
     if !connected {
@@ -179,8 +184,14 @@ pub(super) async fn send_on(
             json!({"message_id":mid,"status":"unavailable","error":"not connected to peer"}),
         );
     }
-    let request = json!({"type":"send","to":target,"body":body,"reply_to":origin,
+    let mut request = json!({"type":"send","to":target,"body":body,"reply_to":origin,
         "from_mode":mode,"message_id":mid});
+    if !plaintext_endpoint {
+        let created_at_ms = rt.clock.now_ms();
+        request["created_at_ms"] = json!(created_at_ms);
+        request["expires_at_ms"] =
+            json!(created_at_ms.saturating_add(super::prekey::QUEUE_TTL_MS));
+    }
     // Leave headroom for the request id call_on adds.
     if request.to_string().len() + 64 > MAX_FRAME {
         rt.state.lock().unwrap().forget_delivery(mid);

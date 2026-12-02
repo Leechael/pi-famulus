@@ -2644,11 +2644,13 @@ pub(in crate::intercom) async fn handle_mesh_send(
     if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
         return error("protocol", &message);
     }
-    // MD4 frames are device-only, and never enter the legacy id-only cache.
+    // MD4 device frames never enter the legacy id-only cache. A partial
+    // lifetime is passed to the strict parser so it is rejected uniformly.
     if v.get("created_at_ms").is_some() || v.get("expires_at_ms").is_some() {
         return super::super::replay::direct(rt, id, generation, v, deliveries).await;
     }
-
+    // Plaintext endpoint routing predates MD4 and has its own durable POST
+    // journal. Device sessions must not fall back to M1's volatile dedup.
     if crate::intercom::endpoints::local(&rt.cfg, to).is_some() {
         if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
             return error("refused", &message);
@@ -2674,37 +2676,7 @@ pub(in crate::intercom) async fn handle_mesh_send(
             "last_hop": "unencrypted"
         });
     }
-    let session_id = match rt.resolve_with_link(to).await {
-        Ok((row, None)) if !super::super::plaintext_target(&row) => str_field(&row, "id").to_string(),
-        Ok(_) => return error("unknown_session", &format!("unknown session {to}")),
-        Err(message) if message.starts_with("ambiguous") => return error("ambiguous", &message),
-        Err(message) => return error("unknown_session", &message),
-    };
-    let deliver = json!({
-        "type": "deliver",
-        "session_id": session_id,
-        "from": reply_to,
-        "body": v["body"],
-        "reply_to": reply_to,
-        "from_mode": str_field(v, "from_mode"),
-        "message_id": mid
-    });
-    if deliveries.push(&session_id, engine::MeshDelivery {
-        from_link: id,
-        peer_label: label,
-        replay: None,
-        frame: deliver,
-        webhook_ack: None,
-    }).is_err() {
-        return error("unavailable", "delivery queue full");
-    }
-    json!({
-        "type": "send",
-        "id": req_id,
-        "rpc_reply": true,
-        "message_id": mid,
-        "status": "accepted"
-    })
+    error("protocol", "device message lifetime required")
 }
 
 async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
@@ -3350,7 +3322,15 @@ mod tests {
         let (inbound, rx) = tokio::sync::mpsc::channel(2);
         let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
         let (task, mut out) = drive_test_socket(&rt, local, work.clone(), stream);
-        inbound.send(text(json!({"type":"send","id":"rpc","message_id":"mid","to":"pi/target","body":"accepted while blocked"}))).await.unwrap();
+        {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.get_mut(TEST_LINK);
+            link.mesh_fingerprint = "authenticated-peer".into();
+            link.connection.mesh_root = "authenticated-root".into();
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        }
+        inbound.send(text(json!({"type":"send","id":"rpc","message_id":"mid","to":"pi/target","body":"accepted while blocked",
+            "created_at_ms":rt.clock.now_ms(),"expires_at_ms":rt.clock.now_ms()+1000}))).await.unwrap();
         let ack = socket_text_until(&mut out, |v| v["id"] == "rpc").await;
         assert_eq!(ack["status"], "accepted", "{ack}");
         inbound.send(Message::Close(None)).await.unwrap();
@@ -3359,7 +3339,7 @@ mod tests {
         assert_eq!(plugin.recv().await.unwrap().value["type"], "blocked");
         let delivery = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
         assert_eq!(delivery.value["type"], "deliver");
-        assert_eq!(delivery.value["message_id"], "mid");
+        assert!(super::str_field(&delivery.value, "message_id").starts_with("remote-"));
         assert_eq!(delivery.value["body"], "accepted while blocked");
         delivery.written.unwrap().send(Ok(())).unwrap();
         drop(work);
@@ -3960,7 +3940,7 @@ mod tests {
         let send = async |from| {
             super::handle_mesh_send(&rt, TEST_LINK, 1, &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}), &work.deliveries, &mut None).await
         };
-        assert_eq!(send("pi/unique").await["status"], "accepted");
+        assert_eq!(send("pi/unique").await["code"], "protocol");
         let mut refused = Vec::new();
         for forbidden in ["pi/other", "pi/shared", "pi/local"] {
             refused.push(send(forbidden).await["code"].clone());

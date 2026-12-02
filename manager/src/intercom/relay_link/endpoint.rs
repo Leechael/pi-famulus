@@ -338,10 +338,16 @@ pub(super) async fn deliver(
     {
         return Err(Invalid);
     }
-    let permanent_rejection = !h.active_config(rt)
-        || rt.cfg.remote_messages == "refuse"
+    if !h.active_config(rt) {
+        return Ok(Finish::Release);
+    }
+    let permitted = match h.peer_permission(rt, &verified.member().spki) {
+        Ok(permitted) => permitted,
+        Err(_) => return Ok(Finish::Release),
+    };
+    let permanent_rejection = rt.cfg.remote_messages == "refuse"
         || now >= deadline
-        || !h.permits_peer(rt, &verified.member().spki)
+        || !permitted
         || !h.directory.lock().unwrap().accepts_sender(
             &b.origin,
             &verified.member().evidence.signed_bytes,

@@ -69,6 +69,47 @@ fn install_mesh(
     (id, rx)
 }
 
+fn relay_delivery(mid: &str) -> crate::relay::wire::Deliver {
+    crate::relay::wire::Deliver {
+        origin_device_id: "origin".into(),
+        member: String::new(),
+        opaque: String::new(),
+        routing: Routing {
+            message_id: mid.into(),
+            expected_recipient_device_id: "recipient".into(),
+            to_session: TARGET.into(),
+            from_session: Some(SOURCE.into()),
+            reply_to: Some(SOURCE.into()),
+            from_mode: "prompting".into(),
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 1000,
+        },
+        dispatch_deadline_ms: NOW + 1000,
+    }
+}
+
+#[test]
+fn relay_lane_full_requests_connection_teardown() {
+    let lanes = crate::intercom::delivery::Lanes::new(
+        crate::intercom::delivery::LaneCaps {
+            workers: 1,
+            per_key: 1,
+            keys: 1,
+            budget: 1,
+            max_items: 0,
+        },
+        |_| 1,
+        Arc::new(|_: crate::relay::wire::Deliver| Box::pin(async {})),
+        Arc::new(|_| {}),
+    );
+    assert!(enqueue_relay_delivery(&lanes, relay_delivery("lane-full")).is_err());
+}
+
+#[test]
+fn relay_delivery_failure_requests_connection_teardown() {
+    assert!(relay_delivery_failed(Some(())).is_err());
+}
+
 #[tokio::test]
 async fn relay_post_drain_waits_for_an_in_flight_side_effect() {
     use std::sync::{
@@ -171,6 +212,38 @@ async fn closed_direct_inlet_is_immediate_no_write() {
     )
     .await;
     assert!(matches!(result, DirectAttempt::NoWrite));
+}
+
+#[tokio::test]
+async fn direct_mesh_missing_lifetime_never_reaches_m1_dedup() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&dir.0, TARGET);
+    let root = [9; 32];
+    let (link, mut receipts) = install_mesh(&rt, &[10; 32], &root, "peer", SOURCE);
+    let lanes = engine::delivery_lanes(&rt);
+    rt.state
+        .lock()
+        .unwrap()
+        .remember_injection("missing-lifetime", TARGET, None);
+    let mut gate = None;
+    let frames = [
+        json!({"type":"send","id":"missing-both","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"original"}),
+        json!({"type":"send","id":"missing-expiry","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"original","created_at_ms":NOW}),
+        json!({"type":"send","id":"missing-created","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"original","expires_at_ms":NOW+1000}),
+        json!({"type":"send","id":"conflict","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"conflicting replay"}),
+    ];
+    for frame in frames {
+        let response = handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await;
+        assert_eq!(response["code"], "protocol", "{response}");
+        assert!(gate.is_none());
+    }
+    assert!(plugin.try_recv().is_err(), "missing lifetime reached the local writer");
+    assert!(receipts.try_recv().is_err(), "missing lifetime reached M1 receipt handling");
+    lanes.shutdown().await;
 }
 
 #[tokio::test]
