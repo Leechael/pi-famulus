@@ -26,8 +26,15 @@ fn preopen_tombstone_cap_is_per_origin_and_persists_through_inclusive_boundary()
             params![key.root, key.origin, boundary as i64, PER_ORIGIN],
         )
         .unwrap();
+    // Regression: a forked child can hold a copy of the owner's file
+    // description until exec. Dup pins that window without a real child.
+    #[cfg(unix)]
+    let inherited_owner = db._owner.0.try_clone().unwrap();
     drop(db);
-    let mut db = Ledger::open(&dir.0).unwrap();
+    let mut db = Ledger::open(&dir.0).expect("reopen while the previous owner's fd is inherited");
+    #[cfg(unix)]
+    drop(inherited_owner);
+    assert!(Ledger::open(&dir.0).is_err(), "a live ledger is exclusive");
     let at_cap = Key {
         id: "overflow".into(),
         ..key.clone()
@@ -36,14 +43,26 @@ fn preopen_tombstone_cap_is_per_origin_and_persists_through_inclusive_boundary()
         origin: "another-origin".into(),
         ..at_cap.clone()
     };
+    let origin_count = |db: &Ledger| {
+        db.db
+            .query_row(
+                "SELECT count(*) FROM relay_open WHERE root=?1 AND origin=?2",
+                params![key.root, key.origin],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
     for now in [boundary - 1, boundary] {
         assert!(!db.reserve_open(&key, lifetime, now).unwrap());
         assert!(!db.reserve_open(&at_cap, lifetime, now).unwrap());
+        assert_eq!(origin_count(&db), PER_ORIGIN);
     }
     assert!(db.reserve_open(&other, lifetime, boundary).unwrap());
     assert!(!db.reserve_open(&key, lifetime, boundary + 1).unwrap());
+    assert!(origin_count(&db) < PER_ORIGIN, "GC starts at boundary + 1");
     drop(db);
     let mut db = Ledger::open(&dir.0).unwrap();
+    assert_eq!(db.floor(lifetime.created_at_ms).unwrap(), boundary + 1);
     assert!(!db
         .reserve_open(&key, lifetime, lifetime.created_at_ms)
         .unwrap());
