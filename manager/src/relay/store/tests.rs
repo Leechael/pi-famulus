@@ -1,6 +1,7 @@
 use super::sqlite::SqliteStore;
 use super::*;
 use crate::clock::Clock;
+use crate::intercom::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
 use std::path::PathBuf;
 
 struct TestPath(PathBuf);
@@ -66,7 +67,11 @@ fn device(tenant: &str, device: &str, not_after_ms: u64) -> AuthenticatedDevice 
     AuthenticatedDevice {
         tenant_id: tenant.into(),
         device_id: device.into(),
-        credential_not_after_ms: not_after_ms,
+        credential: MemberCredentialEvidence {
+            not_before_ms: 0,
+            not_after_ms,
+            signed_bytes: format!("{tenant}/{device}/{not_after_ms}").into_bytes(),
+        },
     }
 }
 
@@ -92,6 +97,39 @@ async fn connect(
         )
         .await
         .unwrap()
+}
+
+fn manifest_fixture(
+    lease: &ConnectionLease,
+    sequence: u64,
+    sessions: Vec<SessionAdvertisement>,
+) -> VerifiedManifest {
+    VerifiedManifest {
+        evidence: ManifestEvidence {
+            tenant_id: lease.tenant_id().into(),
+            owner_device_id: lease.device_id().into(),
+            sequence,
+            signed_expires_at_ms: 10_000_000_000,
+            signed_bytes: sequence.to_be_bytes().to_vec(),
+            signer_credential: lease.credential().clone(),
+        },
+        sessions,
+    }
+}
+
+async fn publish(
+    store: &SqliteStore,
+    lease: &ConnectionLease,
+    sessions: Vec<SessionAdvertisement>,
+) -> Result<SnapshotResult, StoreError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    store
+        .replace_sessions(
+            lease,
+            manifest_fixture(lease, SEQUENCE.fetch_add(1, Ordering::Relaxed), sessions),
+        )
+        .await
 }
 
 fn receipt_fixture(
@@ -133,6 +171,10 @@ fn receipt_for_attempt(
 fn message(id: &str, to: &str, payload: &[u8]) -> NewMessage {
     NewMessage {
         id: id.into(),
+        signed_sender_device_id: "sender".into(),
+        expected_recipient_device_id: "recipient".into(),
+        signed_created_at_ms: 1_000,
+        signed_expires_at_ms: 1_000 + QUEUE_TTL_MS + CLOCK_SKEW_MS,
         to_session: to.into(),
         from_session: None,
         reply_to: None,
@@ -166,20 +208,22 @@ fn store_debug_output_redacts_payloads_and_nonces() {
     let lease = ConnectionLease {
         tenant_id: "tenant".into(),
         device_id: "device".into(),
+        credential: device("tenant", "device", 10_000).credential,
         generation: 7,
         nonce,
     };
-    let new_message = NewMessage {
-        id: "message".into(),
-        to_session: "pi/target".into(),
-        from_session: None,
-        reply_to: None,
-        from_mode: "session".into(),
-        payload: payload.clone(),
-    };
+    let new_message = message("message", "pi/target", &payload);
     let delivery = DeliveryAttempt {
         message_id: "message".into(),
         origin_device_id: "sender".into(),
+        recipient_device_id: "recipient".into(),
+        sender_credential: MemberCredentialEvidence {
+            signed_bytes: payload.clone(),
+            ..device("tenant", "sender", 10_000).credential
+        },
+        signed_created_at_ms: 1_000,
+        signed_expires_at_ms: 2_000,
+        dispatch_deadline_ms: 1_500,
         to_session: "pi/target".into(),
         from_session: None,
         reply_to: None,
@@ -208,8 +252,7 @@ async fn sqlite_store_queues_offline_and_replays_on_reconnect() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
@@ -222,8 +265,7 @@ async fn sqlite_store_queues_offline_and_replays_on_reconnect() {
     confirm_submit(&store, &sender, &outcome).await;
 
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let claimed = store.claim_outbound(&recipient, 10).await.unwrap();
@@ -243,8 +285,7 @@ async fn sqlite_store_backfills_delivered_receipt_after_sender_reconnect() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender-1").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -289,8 +330,7 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
@@ -302,8 +342,7 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
 
     clock.manual().unwrap().advance(7 * 24 * 60 * 60 * 1_000);
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     assert!(
@@ -338,13 +377,18 @@ async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
     let outcome = store
-        .submit(&sender, message("expires", "pi/recipient", b"opaque"))
+        .submit(
+            &sender,
+            NewMessage {
+                signed_expires_at_ms: 2_000,
+                ..message("expires", "pi/recipient", b"opaque")
+            },
+        )
         .await
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
@@ -375,14 +419,19 @@ async fn sqlite_store_rejects_submit_at_sender_expiry_equality() {
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     clock.manual().unwrap().advance(500);
     assert_eq!(
         store
-            .submit(&sender, message("at-boundary", "pi/recipient", b"opaque"))
+            .submit(
+                &sender,
+                NewMessage {
+                    signed_expires_at_ms: 2_000,
+                    ..message("at-boundary", "pi/recipient", b"opaque")
+                }
+            )
             .await,
         Err(StoreError::CredentialExpired)
     );
@@ -396,8 +445,7 @@ async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
@@ -422,8 +470,7 @@ async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
         Err(StoreError::Capacity)
     );
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let first = store.claim_outbound(&recipient, 1).await.unwrap();
@@ -442,8 +489,7 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
@@ -475,8 +521,7 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let claimed = store.claim_outbound(&recipient, 4).await.unwrap();
@@ -505,8 +550,7 @@ async fn sqlite_store_dedups_identical_retry_and_rejects_conflicting_retry() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let first = store
@@ -537,17 +581,21 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
     let recipient = connect(&store, "tenant-a", "recipient", "recipient").await;
     let bystander = connect(&store, "tenant-a", "bystander", "bystander").await;
     let intruder = connect(&store, "tenant-b", "intruder", "intruder").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    store
-        .replace_sessions(&bystander, vec![session("pi/bystander")])
+    publish(&store, &bystander, vec![session("pi/bystander")])
         .await
         .unwrap();
     assert_eq!(
         store
-            .submit(&intruder, message("foreign", "pi/recipient", b"bad"))
+            .submit(
+                &intruder,
+                NewMessage {
+                    signed_sender_device_id: "intruder".into(),
+                    ..message("foreign", "pi/recipient", b"bad")
+                }
+            )
             .await,
         Err(StoreError::NotFound)
     );
@@ -604,8 +652,7 @@ async fn sqlite_store_bystander_cannot_claim_another_origins_receipt() {
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
     let bystander = connect(&store, "tenant", "bystander", "bystander").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -658,8 +705,7 @@ async fn sqlite_store_retries_whole_transaction_after_busy() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
@@ -696,13 +742,13 @@ async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(
-            &recipient,
-            vec![session("pi/recipient"), session("pi/probe")],
-        )
-        .await
-        .unwrap();
+    publish(
+        &store,
+        &recipient,
+        vec![session("pi/recipient"), session("pi/probe")],
+    )
+    .await
+    .unwrap();
     store.disconnect(&recipient).await.unwrap();
     drop(store);
 
@@ -722,7 +768,13 @@ async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
         let sender = sender.clone();
         tokio::spawn(async move {
             store
-                .submit(&sender, message("immediate-probe", "pi/probe", b"opaque"))
+                .submit(
+                    &sender,
+                    NewMessage {
+                        expected_recipient_device_id: "recipient".into(),
+                        ..message("immediate-probe", "pi/probe", b"opaque")
+                    },
+                )
                 .await
         })
     };
@@ -772,8 +824,7 @@ async fn sqlite_store_requeues_claimed_delivery_after_reopen() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -795,8 +846,7 @@ async fn sqlite_store_requeues_claimed_delivery_after_reopen() {
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     assert!(matches!(
@@ -814,8 +864,7 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender-1").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -889,8 +938,7 @@ async fn sqlite_store_retries_busy_startup_recovery() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -957,19 +1005,21 @@ async fn sqlite_store_global_maintenance_queries_use_global_indexes() {
         .unwrap();
     drop(store);
     let connection = rusqlite::Connection::open(&path.0).unwrap();
-    let explain = |sql: &str| {
+    let explain = |sql: &str, params: &[i64]| {
         let sql = format!("EXPLAIN QUERY PLAN {sql}");
         let mut statement = connection.prepare(&sql).unwrap();
         statement
-            .query_map([1_000, 64], |row| row.get::<_, String>(3))
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .map(Result::unwrap)
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let expiry = explain(super::sqlite::EXPIRY_SQL);
+    let expiry = explain(super::sqlite::EXPIRY_SQL, &[1_000, 64]);
     assert!(expiry.contains("messages_expiry"), "{expiry}");
-    let gc = explain(super::sqlite::GC_SQL);
+    let gc = explain(super::sqlite::GC_SQL, &[1_000, 64, 1_000]);
     assert!(gc.contains("messages_gc"), "{gc}");
 }
 
@@ -1031,8 +1081,7 @@ async fn sqlite_store_reserves_submit_receipt_and_enforces_cursor_order() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -1085,8 +1134,7 @@ async fn sqlite_store_dedup_does_not_borrow_same_lease_backfill_token() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender-1").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
@@ -1096,8 +1144,7 @@ async fn sqlite_store_dedup_does_not_borrow_same_lease_backfill_token() {
     store.disconnect(&sender).await.unwrap();
     let sender = connect(&store, "tenant", "sender", "sender-2").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     assert_eq!(store.claim_outbound(&recipient, 1).await.unwrap().len(), 1);
@@ -1139,8 +1186,7 @@ async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let outcome = store
@@ -1156,7 +1202,7 @@ async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
             .as_slice(),
         [Outbound::Delivery(_)]
     ));
-    store.replace_sessions(&recipient, vec![]).await.unwrap();
+    publish(&store, &recipient, vec![]).await.unwrap();
     assert!(
         store
             .claim_outbound(&recipient, 1)
@@ -1165,8 +1211,7 @@ async fn sqlite_store_snapshot_omit_and_readd_releases_delivery_claim() {
             .is_empty(),
         "an omitted target session remained dispatchable"
     );
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     assert!(matches!(
@@ -1190,13 +1235,18 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
     let outcome = store
-        .submit(&sender, message("renewal", "pi/recipient", b"opaque"))
+        .submit(
+            &sender,
+            NewMessage {
+                signed_expires_at_ms: 2_000,
+                ..message("renewal", "pi/recipient", b"opaque")
+            },
+        )
         .await
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
@@ -1219,6 +1269,402 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
 }
 
 #[tokio::test]
+async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_metadata() {
+    let path = TestPath::new("pin-provenance");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let original = sender.credential().clone();
+    publish(&store, &sender, vec![session("pi/sender")])
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let stale = connect(&store, "tenant", "stale", "stale").await;
+    let mut request = message("pin", "pi/recipient", b"opaque evidence");
+    request.expected_recipient_device_id = stale.device_id().into();
+    request.signed_expires_at_ms = 9_000;
+    request.from_session = Some("pi/sender".into());
+    request.reply_to = Some("pi/return".into());
+    // Both calls compete for a formerly absent session: neither order may route
+    // a stale handle to the device that wins ownership.
+    let (published, submit) = tokio::join!(
+        publish(&store, &recipient, vec![session("pi/recipient")]),
+        store.submit(&sender, request.clone()),
+    );
+    assert_eq!(published.unwrap().applied, ["pi/recipient"]);
+    assert_eq!(submit, Err(StoreError::NotFound));
+    assert_eq!(
+        store.submit(&sender, request.clone()).await,
+        Err(StoreError::NotFound)
+    );
+    request.expected_recipient_device_id = recipient.device_id().into();
+    store.disconnect(&recipient).await.unwrap();
+    let accepted = store.submit(&sender, request.clone()).await.unwrap();
+    assert_eq!(accepted.status, MessageStatus::Queued);
+    let mut different = request.clone();
+    different.expected_recipient_device_id = stale.device_id().into();
+    assert_eq!(
+        store.submit(&sender, different).await,
+        Err(StoreError::MessageConflict)
+    );
+    let mut different = request.clone();
+    different.signed_expires_at_ms += 1;
+    assert_eq!(
+        store.submit(&sender, different).await,
+        Err(StoreError::MessageConflict)
+    );
+    let mut different = request.clone();
+    different.signed_created_at_ms -= 1;
+    assert_eq!(
+        store.submit(&sender, different).await,
+        Err(StoreError::MessageConflict)
+    );
+    let renewed = store
+        .connect(
+            device("tenant", "sender", 20_000_000_000),
+            ConnectionId("renewed".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.submit(&renewed, request.clone()).await,
+        Err(StoreError::MessageConflict)
+    );
+    drop(store);
+
+    let store = SqliteStore::open(&path.0, clock_at(8_999), Policy::default())
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "reopened").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let delivered = store.claim_outbound(&recipient, 1).await.unwrap();
+    let [Outbound::Delivery(attempt)] = delivered.as_slice() else {
+        panic!("expected one delivery")
+    };
+    assert_eq!(attempt.message_id, request.id);
+    assert_eq!(attempt.origin_device_id, "sender");
+    assert_eq!(attempt.recipient_device_id, "recipient");
+    assert_eq!(attempt.sender_credential, original);
+    assert_eq!(attempt.signed_created_at_ms, 1_000);
+    assert_eq!(attempt.signed_expires_at_ms, 9_000);
+    assert_eq!(attempt.dispatch_deadline_ms, 9_000);
+    assert_eq!(attempt.to_session, request.to_session);
+    assert_eq!(attempt.from_session, request.from_session);
+    assert_eq!(attempt.reply_to, request.reply_to);
+    assert_eq!(attempt.from_mode, request.from_mode);
+    assert_eq!(attempt.payload, request.payload);
+    drop(store);
+
+    let store = SqliteStore::open(&path.0, clock_at(9_000), Policy::default())
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "at-deadline").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_outbound(&recipient, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
+    let path = TestPath::new("signed-bounds");
+    let now = 1_000_000;
+    let clock = clock_at(now);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let mut auth = device("tenant", "sender", 2_000_000_000);
+    auth.credential.not_before_ms = now - 100;
+    let sender = store
+        .connect(auth, ConnectionId("sender".into()))
+        .await
+        .unwrap();
+    let request = |created, expiry| NewMessage {
+        signed_created_at_ms: created,
+        signed_expires_at_ms: expiry,
+        ..message("signed-bounds", "pi/recipient", b"opaque")
+    };
+    let check = |req, expected| async {
+        assert_eq!(store.submit(&sender, req).await, Err(expected));
+    };
+    check(request(now + 2, now + 1), StoreError::InvalidInput).await;
+    check(
+        request(now, now + QUEUE_TTL_MS + CLOCK_SKEW_MS + 1),
+        StoreError::InvalidInput,
+    )
+    .await;
+    check(
+        request(now - 101 - CLOCK_SKEW_MS, now + 1),
+        StoreError::InvalidInput,
+    )
+    .await;
+    check(request(now - 100, now), StoreError::CredentialExpired).await;
+    check(
+        NewMessage {
+            signed_sender_device_id: "other".into(),
+            ..request(now, now + 1)
+        },
+        StoreError::InvalidInput,
+    )
+    .await;
+    let limit = i64::MAX as u64;
+    let sender = store
+        .connect(
+            device("tenant", "sender", limit - CLOCK_SKEW_MS),
+            ConnectionId("large".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .submit(
+                &sender,
+                request(limit - QUEUE_TTL_MS + 1, limit - CLOCK_SKEW_MS)
+            )
+            .await,
+        Err(StoreError::InvalidInput),
+        "created + TTL overflow"
+    );
+    assert_eq!(
+        store
+            .submit(
+                &sender,
+                request(limit - QUEUE_TTL_MS, limit - CLOCK_SKEW_MS)
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    );
+    assert_eq!(
+        store
+            .submit(
+                &sender,
+                request(limit - QUEUE_TTL_MS - CLOCK_SKEW_MS, limit)
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    );
+    let sender = store
+        .connect(
+            device("tenant", "sender", limit),
+            ConnectionId("overflow".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.submit(&sender, request(now, now + 1)).await,
+        Err(StoreError::InvalidInput)
+    );
+    let sender = store
+        .connect(
+            device("tenant", "sender", now + 100),
+            ConnectionId("short".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .submit(&sender, request(now, now + 100 + CLOCK_SKEW_MS + 1))
+            .await,
+        Err(StoreError::InvalidInput)
+    );
+    assert_eq!(
+        store
+            .submit(
+                &sender,
+                request(now + 100 + CLOCK_SKEW_MS, now + 100 + CLOCK_SKEW_MS)
+            )
+            .await,
+        Err(StoreError::InvalidInput),
+        "created at credential's exclusive upper bound"
+    );
+    assert!(
+        store
+            .submit(&sender, request(now, now + 100 + CLOCK_SKEW_MS))
+            .await
+            .is_ok()
+    );
+    let batch = store.claim_outbound(&recipient, 1).await.unwrap();
+    let [Outbound::Delivery(attempt)] = batch.as_slice() else {
+        panic!("expected one delivery")
+    };
+    assert_eq!(attempt.dispatch_deadline_ms, now + 100);
+    assert_eq!(attempt.signed_expires_at_ms, now + 100 + CLOCK_SKEW_MS);
+    clock.manual().unwrap().advance(100);
+    let mut new = request(now, now + 101);
+    new.id = "current-time".into();
+    assert_eq!(
+        store.submit(&sender, new).await,
+        Err(StoreError::CredentialExpired)
+    );
+    assert_eq!(
+        store
+            .submit(&sender, request(now, now + 100 + CLOCK_SKEW_MS))
+            .await,
+        Err(StoreError::CredentialExpired)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equality() {
+    let path = TestPath::new("late-proof");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let bystander = connect(&store, "tenant", "bystander", "bystander").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    for (id, expiry) in [("late", 2_000), ("past", 1_999), ("in-flight", 2_000)] {
+        let request = NewMessage {
+            signed_expires_at_ms: expiry,
+            ..message(id, "pi/recipient", b"opaque")
+        };
+        let outcome = store.submit(&sender, request).await.unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    let deliveries = store.claim_outbound(&recipient, 3).await.unwrap();
+    // Claiming the queued rows added Accepted events; clear them before testing expiry.
+    for outbound in store.claim_outbound(&sender, 3).await.unwrap() {
+        let Outbound::Receipt(receipt) = outbound else {
+            panic!("expected receipt")
+        };
+        assert_eq!(receipt.status, MessageStatus::Accepted);
+        store
+            .confirm_outbound(&sender, receipt.token)
+            .await
+            .unwrap();
+    }
+    assert_eq!(deliveries.len(), 3);
+    clock.manual().unwrap().advance(1_000);
+    assert_eq!(store.maintain().await.unwrap().expired, 3);
+    let Outbound::Receipt(expired) = store
+        .claim_outbound(&sender, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!("expected receipt")
+    };
+    assert_eq!(expired.message_id, "past");
+    assert_eq!(expired.status, MessageStatus::Expired);
+    store
+        .confirm_outbound(&sender, expired.token)
+        .await
+        .unwrap();
+    let Outbound::Receipt(in_flight) = store
+        .claim_outbound(&sender, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!("expected expiry")
+    };
+    assert_eq!(in_flight.message_id, "in-flight");
+    clock.manual().unwrap().advance(CLOCK_SKEW_MS);
+
+    let late = receipt_fixture(&recipient, "late", MessageStatus::Delivered, b"opaque");
+    assert_eq!(
+        store.acknowledge(&bystander, late.clone()).await,
+        Err(StoreError::NotFound)
+    );
+    let mut bad = late.clone();
+    bad.proof.envelope_commitment[0] ^= 1;
+    assert_eq!(
+        store.acknowledge(&recipient, bad).await,
+        Err(StoreError::InvalidInput)
+    );
+    let mut bad = late.clone();
+    bad.proof.to_session = "pi/wrong".into();
+    assert_eq!(
+        store.acknowledge(&recipient, bad).await,
+        Err(StoreError::InvalidInput)
+    );
+    let mut bad = late.clone();
+    bad.proof.origin_device_id = "bystander".into();
+    assert_eq!(
+        store.acknowledge(&recipient, bad).await,
+        Err(StoreError::NotFound)
+    );
+    let mut bad = late.clone();
+    bad.proof.recipient_device_id = "bystander".into();
+    assert_eq!(
+        store.acknowledge(&recipient, bad).await,
+        Err(StoreError::InvalidInput)
+    );
+    assert_eq!(
+        store
+            .acknowledge(
+                &recipient,
+                receipt_fixture(&recipient, "past", MessageStatus::Delivered, b"opaque")
+            )
+            .await,
+        Err(StoreError::InvalidTransition)
+    );
+    store.acknowledge(&recipient, late.clone()).await.unwrap();
+    let read = receipt_fixture(&recipient, "in-flight", MessageStatus::Read, b"opaque");
+    store.acknowledge(&recipient, read.clone()).await.unwrap();
+
+    // An expiry already handed to the writer keeps its exact event token.
+    store
+        .confirm_outbound(&sender, in_flight.token)
+        .await
+        .unwrap();
+    let attempts = store.claim_outbound(&sender, 2).await.unwrap();
+    let [
+        Outbound::Receipt(delivered),
+        Outbound::Receipt(read_attempt),
+    ] = attempts.as_slice()
+    else {
+        panic!("expected proven delivery and read")
+    };
+    assert_eq!(delivered.proof.as_ref(), Some(&late.proof));
+    assert_eq!(read_attempt.proof.as_ref(), Some(&read.proof));
+    drop(store);
+
+    let store = SqliteStore::open(&path.0, clock, Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender-reopened").await;
+    let replay = store.claim_outbound(&sender, 2).await.unwrap();
+    let [
+        Outbound::Receipt(delivered),
+        Outbound::Receipt(read_attempt),
+    ] = replay.as_slice()
+    else {
+        panic!("expected proof backfill")
+    };
+    assert_eq!(delivered.proof.as_ref(), Some(&late.proof));
+    assert_eq!(read_attempt.proof.as_ref(), Some(&read.proof));
+    store
+        .confirm_outbound(&sender, delivered.token.clone())
+        .await
+        .unwrap();
+    store
+        .confirm_outbound(&sender, read_attempt.token.clone())
+        .await
+        .unwrap();
+    assert!(store.claim_outbound(&sender, 2).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
     let path = TestPath::new("origin-key");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
@@ -1227,8 +1673,7 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
     let first = connect(&store, "tenant", "sender", "sender").await;
     let second = connect(&store, "tenant", "z-second", "second").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let a = store
@@ -1236,15 +1681,73 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
         .await
         .unwrap();
     let b = store
-        .submit(&second, message("same", "pi/recipient", b"second"))
+        .submit(
+            &second,
+            NewMessage {
+                signed_sender_device_id: second.device_id().into(),
+                ..message("same", "pi/recipient", b"second")
+            },
+        )
         .await
         .unwrap();
     assert!(!a.deduplicated && !b.deduplicated);
     confirm_submit(&store, &first, &a).await;
     confirm_submit(&store, &second, &b).await;
+    let batch = store.claim_outbound(&recipient, 2).await.unwrap();
+    let [Outbound::Delivery(a), Outbound::Delivery(b)] = batch.as_slice() else {
+        panic!("expected two deliveries")
+    };
+    assert_eq!(a.payload, b"first");
+    assert_eq!(b.payload, b"second");
+    let proof_a = receipt_for_attempt(&recipient, a, MessageStatus::Delivered);
+    let proof_b = receipt_for_attempt(&recipient, b, MessageStatus::Delivered);
+    let mut swapped = proof_a.clone();
+    swapped.proof.origin_device_id = proof_b.proof.origin_device_id.clone();
+    assert_eq!(
+        store.acknowledge(&recipient, swapped).await,
+        Err(StoreError::InvalidInput)
+    );
+    let renewed = store
+        .connect(
+            device("tenant", "recipient", 20_000_000_000),
+            ConnectionId("renewed".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.acknowledge(&renewed, proof_a.clone()).await,
+        Err(StoreError::StaleConnection)
+    );
+    let mut verified_a = proof_a;
+    verified_a.lease = renewed.clone();
+    store
+        .acknowledge(&renewed, verified_a.clone())
+        .await
+        .unwrap();
+    let mut verified_b = proof_b;
+    verified_b.lease = renewed.clone();
+    store
+        .acknowledge(&renewed, verified_b.clone())
+        .await
+        .unwrap();
+
+    let for_a = store.claim_outbound(&first, 1).await.unwrap();
+    let for_b = store.claim_outbound(&second, 1).await.unwrap();
     assert!(
-        matches!(store.claim_outbound(&recipient, 2).await.unwrap().as_slice(),
-        [Outbound::Delivery(a), Outbound::Delivery(b)] if a.payload == b"first" && b.payload == b"second")
+        matches!(for_a.as_slice(), [Outbound::Receipt(a)] if a.proof.as_ref() == Some(&verified_a.proof))
+    );
+    // B was queued by A's older row. It must receive its own Accepted before Delivered.
+    let [Outbound::Receipt(accepted)] = for_b.as_slice() else {
+        panic!("expected origin B's acceptance")
+    };
+    assert_eq!(accepted.status, MessageStatus::Accepted);
+    store
+        .confirm_outbound(&second, accepted.token.clone())
+        .await
+        .unwrap();
+    let for_b = store.claim_outbound(&second, 1).await.unwrap();
+    assert!(
+        matches!(for_b.as_slice(), [Outbound::Receipt(b)] if b.proof.as_ref() == Some(&verified_b.proof))
     );
 }
 
@@ -1304,7 +1807,14 @@ async fn sqlite_store_upgrades_empty_legacy_schema() {
         .await
         .unwrap();
     let lease = connect(&store, "tenant", "recipient", "recipient").await;
-    assert!(store.list_sessions(&lease).await.unwrap().is_empty());
+    assert!(
+        store
+            .list_sessions(&lease)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
     drop(store);
     let db = rusqlite::Connection::open(&path.0).unwrap();
     assert_eq!(
@@ -1325,12 +1835,10 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
     let a_recipient = connect(&store, "tenant-a", "recipient", "a-recipient").await;
     let b_sender = connect(&store, "tenant-b", "sender", "b-sender").await;
     let b_recipient = connect(&store, "tenant-b", "recipient", "b-recipient").await;
-    store
-        .replace_sessions(&a_recipient, vec![session("pi/shared")])
+    publish(&store, &a_recipient, vec![session("pi/shared")])
         .await
         .unwrap();
-    store
-        .replace_sessions(&b_recipient, vec![session("pi/shared")])
+    publish(&store, &b_recipient, vec![session("pi/shared")])
         .await
         .unwrap();
     store
@@ -1367,7 +1875,7 @@ async fn sqlite_store_transitions_expiry_in_exact_bounded_batches() {
     let sessions = (0..130)
         .map(|index| session(&format!("pi/recipient-{index:03}")))
         .collect();
-    store.replace_sessions(&recipient, sessions).await.unwrap();
+    publish(&store, &recipient, sessions).await.unwrap();
     for index in 0..130 {
         let outcome = store
             .submit(
@@ -1424,7 +1932,7 @@ async fn sqlite_store_unswept_due_rows_do_not_affect_reads_or_dedup() {
         .map(|index| session(&format!("pi/filler-{index:03}")))
         .collect();
     sessions.push(session("pi/target"));
-    store.replace_sessions(&recipient, sessions).await.unwrap();
+    publish(&store, &recipient, sessions).await.unwrap();
     for index in 0..330 {
         let outcome = store
             .submit(
@@ -1506,7 +2014,7 @@ async fn sqlite_store_bounds_gc_batches_and_retains_cutoff_equality() {
     let sessions = (0..70)
         .map(|index| session(&format!("pi/recipient-{index:02}")))
         .collect();
-    store.replace_sessions(&recipient, sessions).await.unwrap();
+    publish(&store, &recipient, sessions).await.unwrap();
     for index in 0..70 {
         let outcome = store
             .submit(
@@ -1556,13 +2064,18 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    store
-        .replace_sessions(&recipient, vec![session("pi/recipient")])
+    publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
 
     let expires = store
-        .submit(&sender, message("expiry-wins", "pi/recipient", b"opaque"))
+        .submit(
+            &sender,
+            NewMessage {
+                signed_expires_at_ms: 1_500,
+                ..message("expiry-wins", "pi/recipient", b"opaque")
+            },
+        )
         .await
         .unwrap();
     confirm_submit(&store, &sender, &expires).await;
@@ -1574,7 +2087,7 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
             .as_slice(),
         [Outbound::Delivery(_)]
     ));
-    clock.manual().unwrap().advance(500);
+    clock.manual().unwrap().advance(500 + CLOCK_SKEW_MS + 1);
     assert_eq!(
         store
             .acknowledge(
@@ -1633,6 +2146,163 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
 }
 
 #[tokio::test]
+async fn sqlite_store_manifest_sequence_and_evidence_are_atomic_across_reopen() {
+    let path = TestPath::new("manifest-evidence");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let owner = connect(&store, "tenant", "owner", "owner").await;
+    let other = connect(&store, "tenant", "other", "other").await;
+    publish(&store, &other, vec![session("pi/occupied")])
+        .await
+        .unwrap();
+    let mut signed = manifest_fixture(
+        &owner,
+        u64::MAX - 1,
+        vec![session("pi/owned"), session("pi/occupied")],
+    );
+    signed.evidence.signed_expires_at_ms = 2_000;
+    signed.evidence.signed_bytes = vec![190, 239, 0, 91];
+    signed.evidence.signer_credential.signed_bytes = vec![190, 239, 190, 239];
+    assert_eq!(
+        store
+            .replace_sessions(&owner, signed.clone())
+            .await
+            .unwrap(),
+        SnapshotResult {
+            applied: vec!["pi/owned".into()],
+            conflicts: vec!["pi/occupied".into()]
+        }
+    );
+    let before = store.list_sessions(&other).await.unwrap();
+    assert!(before.manifests.contains(&signed.evidence));
+    assert_eq!(
+        before
+            .sessions
+            .iter()
+            .find(|s| s.id == "pi/occupied")
+            .unwrap()
+            .owner_device_id,
+        "other"
+    );
+    let mut equivocation = signed.clone();
+    equivocation.evidence.signed_bytes[0] ^= 0x10;
+    equivocation.sessions = vec![session("pi/forged")];
+    assert_eq!(
+        store.replace_sessions(&owner, equivocation).await,
+        Err(StoreError::ManifestConflict)
+    );
+    assert_eq!(store.list_sessions(&other).await.unwrap(), before);
+    assert_eq!(
+        store.replace_sessions(&other, signed.clone()).await,
+        Err(StoreError::InvalidInput)
+    );
+    drop(store);
+
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let owner = connect(&store, "tenant", "owner", "owner-2").await;
+    let mut rollback = signed.clone();
+    rollback.evidence.sequence -= 1;
+    assert_eq!(
+        store.replace_sessions(&owner, rollback).await,
+        Err(StoreError::ManifestConflict)
+    );
+    assert!(
+        store
+            .list_sessions(&owner)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    store
+        .replace_sessions(&owner, signed.clone())
+        .await
+        .unwrap();
+    let after = store.list_sessions(&owner).await.unwrap();
+    assert_eq!(after.manifests, [signed.evidence]);
+    assert_eq!(
+        after
+            .sessions
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["pi/owned"]
+    );
+    clock.manual().unwrap().advance(1_000);
+    assert_eq!(
+        store.list_sessions(&owner).await.unwrap(),
+        DirectorySnapshot {
+            sessions: vec![],
+            manifests: vec![]
+        }
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_list_overflow_is_typed_and_never_partial() {
+    let path = TestPath::new("list-bound");
+    let store = SqliteStore::open(
+        &path.0,
+        clock_at(1_000),
+        Policy {
+            max_list_rows: 2,
+            max_list_bytes: 300,
+            ..Policy::default()
+        },
+    )
+    .await
+    .unwrap();
+    let device = connect(&store, "tenant", "device", "device").await;
+    let other = connect(&store, "tenant", "other", "other").await;
+    publish(&store, &device, vec![session("a"), session("b")])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_sessions(&device).await.unwrap().sessions.len(),
+        2
+    );
+    publish(&store, &other, vec![session("c")]).await.unwrap();
+    assert_eq!(
+        store.list_sessions(&device).await,
+        Err(StoreError::ListOverflow)
+    );
+    store.disconnect(&other).await.unwrap();
+    assert_eq!(
+        store.list_sessions(&device).await.unwrap().sessions.len(),
+        2
+    );
+
+    let mut large = manifest_fixture(&device, u64::MAX, vec![session("d")]);
+    large.evidence.signed_bytes = vec![0xaa; 300];
+    store.replace_sessions(&device, large).await.unwrap();
+    assert_eq!(
+        store.list_sessions(&device).await,
+        Err(StoreError::ListOverflow)
+    );
+
+    // Count actual UTF-8 bytes (not code points) even without large signed evidence.
+    let other = connect(&store, "tenant", "other", "other-2").await;
+    store.disconnect(&device).await.unwrap();
+    let unicode = SessionAdvertisement {
+        metadata_json: "💠".repeat(100),
+        ..session("e")
+    };
+    publish(&store, &other, vec![unicode]).await.unwrap();
+    assert_eq!(
+        store.list_sessions(&other).await,
+        Err(StoreError::ListOverflow)
+    );
+    publish(&store, &other, vec![session("e")]).await.unwrap();
+    let list = store.list_sessions(&other).await.unwrap();
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].id, "e");
+}
+
+#[tokio::test]
 async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them() {
     let path = TestPath::new("snapshot");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
@@ -1641,8 +2311,7 @@ async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them()
     let observer = connect(&store, "tenant", "observer", "observer-1").await;
     let target = connect(&store, "tenant", "target", "target-1").await;
 
-    store
-        .replace_sessions(&target, vec![session("pi/old")])
+    publish(&store, &target, vec![session("pi/old")])
         .await
         .unwrap();
     assert_eq!(
@@ -1650,13 +2319,13 @@ async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them()
             .list_sessions(&observer)
             .await
             .unwrap()
+            .sessions
             .into_iter()
             .map(|entry| entry.id)
             .collect::<Vec<_>>(),
         vec!["pi/old"]
     );
-    store
-        .replace_sessions(&target, vec![session("pi/new")])
+    publish(&store, &target, vec![session("pi/new")])
         .await
         .unwrap();
     assert_eq!(
@@ -1664,13 +2333,21 @@ async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them()
             .list_sessions(&observer)
             .await
             .unwrap()
+            .sessions
             .into_iter()
             .map(|entry| entry.id)
             .collect::<Vec<_>>(),
         vec!["pi/new"]
     );
     store.disconnect(&target).await.unwrap();
-    assert!(store.list_sessions(&observer).await.unwrap().is_empty());
+    assert!(
+        store
+            .list_sessions(&observer)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1681,13 +2358,11 @@ async fn sqlite_store_replaced_connection_becomes_stale() {
         .unwrap();
     let observer = connect(&store, "tenant", "observer", "observer").await;
     let old = connect(&store, "tenant", "target", "reused-id").await;
-    store
-        .replace_sessions(&old, vec![session("pi/target")])
+    publish(&store, &old, vec![session("pi/target")])
         .await
         .unwrap();
     let current = connect(&store, "tenant", "target", "reused-id").await;
-    store
-        .replace_sessions(&current, vec![session("pi/target")])
+    publish(&store, &current, vec![session("pi/target")])
         .await
         .unwrap();
 
@@ -1696,7 +2371,7 @@ async fn sqlite_store_replaced_connection_becomes_stale() {
         Err(StoreError::StaleConnection)
     );
     assert_eq!(
-        store.replace_sessions(&old, vec![]).await,
+        publish(&store, &old, vec![]).await,
         Err(StoreError::StaleConnection)
     );
     assert_eq!(
@@ -1704,6 +2379,7 @@ async fn sqlite_store_replaced_connection_becomes_stale() {
             .list_sessions(&observer)
             .await
             .unwrap()
+            .sessions
             .into_iter()
             .map(|entry| entry.id)
             .collect::<Vec<_>>(),
@@ -1719,18 +2395,20 @@ async fn sqlite_store_partial_snapshot_preserves_foreign_owner() {
         .unwrap();
     let first = connect(&store, "tenant", "first", "first").await;
     let second = connect(&store, "tenant", "second", "second").await;
-    store
-        .replace_sessions(&first, vec![session("pi/owned")])
+    publish(&store, &first, vec![session("pi/owned")])
         .await
         .unwrap();
 
-    let result = store
-        .replace_sessions(&second, vec![session("pi/owned"), session("pi/valid")])
-        .await
-        .unwrap();
+    let result = publish(
+        &store,
+        &second,
+        vec![session("pi/owned"), session("pi/valid")],
+    )
+    .await
+    .unwrap();
     assert_eq!(result.applied, vec!["pi/valid"]);
     assert_eq!(result.conflicts, vec!["pi/owned"]);
-    let rows = store.list_sessions(&first).await.unwrap();
+    let rows = store.list_sessions(&first).await.unwrap().sessions;
     assert_eq!(
         rows.into_iter()
             .map(|entry| (entry.id, entry.owner_device_id))

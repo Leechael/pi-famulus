@@ -1,5 +1,6 @@
 use super::*;
 use crate::clock::Clock;
+use crate::intercom::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
 use rusqlite::{Connection, Error as SqlError, ErrorCode, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -35,6 +36,7 @@ pub(super) const GC_SQL: &str = "DELETE FROM messages WHERE rowid IN (
        SELECT rowid FROM messages
        WHERE status IN ('delivered','read','refused','denied','dropped','expired')
          AND updated_at_ms < ?1
+         AND (status != 'expired' OR receipt_deadline_ms < ?3)
        ORDER BY updated_at_ms, tenant_id, message_id, origin_device_id LIMIT ?2
      )";
 const SESSION_BACKLOG_SQL: &str = concat!(
@@ -259,23 +261,6 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
         })?;
         current = 1;
     }
-    if current == 1 {
-        run_with_busy_retry(connection, |connection| {
-            let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_migration_error)?;
-            transaction
-                .execute_batch(GLOBAL_MAINTENANCE_INDEXES)
-                .map_err(map_migration_error)?;
-            transaction
-                .execute(
-                    "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
-                    params![2, crate::proto::now_ms() as i64],
-                )
-                .map_err(map_migration_error)?;
-            transaction.commit().map_err(map_migration_error)
-        })?;
-    }
     // Historical schemas never recorded signed provenance.
     if current <= 2 {
         run_with_busy_retry(connection, |connection| {
@@ -293,6 +278,15 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
                 .map_err(map_migration_error)?;
             if populated {
                 return Err(StoreError::Migration);
+            }
+            if current == 1 {
+                tx.execute_batch(GLOBAL_MAINTENANCE_INDEXES)
+                    .map_err(map_migration_error)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (2, ?1)",
+                    params![crate::proto::now_ms() as i64],
+                )
+                .map_err(map_migration_error)?;
             }
             tx.execute_batch(ORIGIN_SCOPED_MESSAGES)
                 .map_err(map_migration_error)?;
@@ -361,6 +355,11 @@ fn map_sql_error(error: SqlError) -> StoreError {
 
 fn checked_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::InvalidInput)
+}
+
+fn row_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| SqlError::IntegralValueOutOfRange(index, value))
 }
 
 fn sqlite_limit(limit: usize) -> i64 {
@@ -499,15 +498,23 @@ impl Store for SqliteStore {
         validate_text(&device.tenant_id)?;
         validate_text(&device.device_id)?;
         validate_text(&connection_id.0)?;
-        let now = checked_i64(self.clock.now_ms())?;
-        let not_after = checked_i64(device.credential_not_after_ms)?;
-        if now >= not_after {
-            return Err(StoreError::CredentialExpired);
+        let clock = self.clock.clone();
+        let not_before = checked_i64(device.credential.not_before_ms)?;
+        let not_after = checked_i64(device.credential.not_after_ms)?;
+        if device.credential.signed_bytes.is_empty()
+            || device.credential.signed_bytes.len() > 16 * 1024
+            || not_before >= not_after
+        {
+            return Err(StoreError::InvalidInput);
         }
         self.run(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sql_error)?;
+            let now = checked_i64(clock.now_ms())?;
+            if now < not_before || now >= not_after {
+                return Err(StoreError::CredentialExpired);
+            }
             transaction
                 .execute(
                     "INSERT INTO tenants(id, created_at_ms) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
@@ -565,6 +572,7 @@ impl Store for SqliteStore {
             Ok(ConnectionLease {
                 tenant_id: device.tenant_id.clone(),
                 device_id: device.device_id.clone(),
+                credential: device.credential.clone(),
                 generation: generation as u64,
                 nonce,
             })
@@ -612,14 +620,29 @@ impl Store for SqliteStore {
     async fn replace_sessions(
         &self,
         connection: &ConnectionLease,
-        sessions: Vec<SessionAdvertisement>,
+        manifest: VerifiedManifest,
     ) -> Result<SnapshotResult, StoreError> {
-        let mut bytes = 0usize;
+        let VerifiedManifest { evidence, sessions } = manifest;
+        let expiry = checked_i64(evidence.signed_expires_at_ms)?;
+        let not_before = checked_i64(evidence.signer_credential.not_before_ms)?;
+        let not_after = checked_i64(evidence.signer_credential.not_after_ms)?;
+        if sessions.len() > self.policy.max_snapshot_rows
+            || evidence.signed_bytes.is_empty()
+            || evidence.signer_credential.signed_bytes.is_empty()
+            || not_before >= not_after
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut bytes = evidence
+            .signed_bytes
+            .len()
+            .checked_add(evidence.signer_credential.signed_bytes.len())
+            .ok_or(StoreError::InvalidInput)?;
         let mut unique = HashSet::new();
         for session in &sessions {
             validate_text(&session.id)?;
             validate_text(&session.harness)?;
-            if !unique.insert(session.id.clone()) {
+            if !unique.insert(session.id.as_str()) {
                 return Err(StoreError::InvalidInput);
             }
             bytes = bytes
@@ -633,33 +656,45 @@ impl Store for SqliteStore {
             return Err(StoreError::InvalidInput);
         }
         let lease = connection.clone();
-        let now = checked_i64(self.clock.now_ms())?;
+        let clock = self.clock.clone();
         self.run(move |database| {
             let transaction = database
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
-            let advertised: HashSet<&str> = sessions.iter().map(|item| item.id.as_str()).collect();
-            let mut owned = Vec::new();
+            let now = checked_i64(clock.now_ms())?;
+            if evidence.tenant_id != lease.tenant_id || evidence.owner_device_id != lease.device_id
+                || now >= expiry
             {
-                let mut statement = transaction
-                    .prepare("SELECT session_id FROM sessions WHERE tenant_id = ?1 AND owner_device_id = ?2")
-                    .map_err(map_sql_error)?;
-                let rows = statement
-                    .query_map(params![lease.tenant_id, lease.device_id], |row| row.get::<_, String>(0))
-                    .map_err(map_sql_error)?;
-                for row in rows {
-                    owned.push(row.map_err(map_sql_error)?);
+                return Err(StoreError::InvalidInput);
+            }
+            let sequence = evidence.sequence.to_be_bytes();
+            let prior: Option<(Vec<u8>, bool)> = transaction.query_row(
+                "SELECT sequence, (signed_expires_at_ms = ?3 AND signed_bytes = ?4
+                     AND signer_credential = ?5 AND signer_not_before_ms = ?6 AND signer_not_after_ms = ?7)
+                 FROM device_manifests WHERE tenant_id = ?1 AND device_id = ?2",
+                params![lease.tenant_id, lease.device_id, expiry, evidence.signed_bytes,
+                    evidence.signer_credential.signed_bytes, not_before, not_after],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(map_sql_error)?;
+            if let Some((prior_sequence, identical)) = prior {
+                let prior_sequence: [u8; 8] = prior_sequence.try_into().map_err(|_| StoreError::Corrupt)?;
+                if sequence < prior_sequence || (sequence == prior_sequence && !identical) {
+                    return Err(StoreError::ManifestConflict);
                 }
             }
-            for omitted in owned.iter().filter(|id| !advertised.contains(id.as_str())) {
-                transaction
-                    .execute(
-                        "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                         WHERE tenant_id = ?1 AND to_session_id = ?2",
-                        params![lease.tenant_id, omitted],
-                    )
-                    .map_err(map_sql_error)?;
-            }
+            transaction.execute(
+                "INSERT INTO device_manifests(tenant_id, device_id, sequence, signed_expires_at_ms,
+                    signed_bytes, signer_credential, signer_not_before_ms, signer_not_after_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(tenant_id, device_id) DO UPDATE SET
+                    sequence = excluded.sequence, signed_expires_at_ms = excluded.signed_expires_at_ms,
+                    signed_bytes = excluded.signed_bytes, signer_credential = excluded.signer_credential,
+                    signer_not_before_ms = excluded.signer_not_before_ms,
+                    signer_not_after_ms = excluded.signer_not_after_ms",
+                params![lease.tenant_id, lease.device_id, sequence.as_slice(), expiry, evidence.signed_bytes,
+                    evidence.signer_credential.signed_bytes, not_before, not_after],
+            ).map_err(map_sql_error)?;
             transaction
                 .execute(
                     "UPDATE sessions SET online = 0, last_seen_at_ms = ?3 WHERE tenant_id = ?1 AND owner_device_id = ?2",
@@ -688,6 +723,14 @@ impl Store for SqliteStore {
                     .map_err(map_sql_error)?;
                 result.applied.push(session.id.clone());
             }
+            transaction.execute(
+                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL,
+                    delivery_written_at_ms = NULL
+                 WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM sessions s WHERE s.tenant_id = messages.tenant_id
+                     AND s.session_id = messages.to_session_id AND s.owner_device_id = ?2 AND s.online = 0)",
+                params![lease.tenant_id, lease.device_id],
+            ).map_err(map_sql_error)?;
             result.applied.sort();
             result.conflicts.sort();
             transaction.commit().map_err(map_sql_error)?;
@@ -699,38 +742,81 @@ impl Store for SqliteStore {
     async fn list_sessions(
         &self,
         connection: &ConnectionLease,
-    ) -> Result<Vec<DirectoryEntry>, StoreError> {
+    ) -> Result<DirectorySnapshot, StoreError> {
         let lease = connection.clone();
+        let clock = self.clock.clone();
+        let row_limit = sqlite_limit(self.policy.max_list_rows).min(i64::MAX - 1);
+        let byte_limit = sqlite_limit(self.policy.max_list_bytes);
         self.run(move |database| {
             let transaction = database
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
-            let result = {
-                let mut statement = transaction
-                    .prepare(
-                        "SELECT session_id, owner_device_id, name, harness, metadata_json\n                         FROM sessions WHERE tenant_id = ?1 AND online = 1 ORDER BY session_id",
-                    )
-                    .map_err(map_sql_error)?;
-                let rows = statement
-                    .query_map(params![lease.tenant_id], |row| {
-                        Ok(DirectoryEntry {
-                            id: row.get(0)?,
-                            owner_device_id: row.get(1)?,
-                            name: row.get(2)?,
-                            harness: row.get(3)?,
-                            metadata_json: row.get(4)?,
-                        })
+            let now = checked_i64(clock.now_ms())?;
+
+            // Only lengths and bounded owner ids enter this preflight; Rust never
+            // reads a row of evidence or directory metadata until both caps pass.
+            let (rows, bytes): (i64, i64) = transaction.query_row(
+                "WITH visible AS MATERIALIZED (
+                    SELECT s.owner_device_id, octet_length(s.session_id) + octet_length(s.owner_device_id)
+                        + COALESCE(octet_length(s.name), 0) + octet_length(s.harness)
+                        + octet_length(s.metadata_json) AS bytes
+                    FROM sessions s JOIN device_manifests m
+                      ON m.tenant_id = s.tenant_id AND m.device_id = s.owner_device_id
+                    WHERE s.tenant_id = ?1 AND s.online = 1 AND m.signed_expires_at_ms > ?2 LIMIT ?3
+                 )
+                 SELECT COUNT(*), COALESCE(SUM(visible.bytes), 0) + (
+                    SELECT COALESCE(SUM(octet_length(m.signed_bytes) + octet_length(m.signer_credential)
+                        + octet_length(m.tenant_id) + octet_length(m.device_id) + 32), 0)
+                    FROM (SELECT DISTINCT owner_device_id FROM visible) v JOIN device_manifests m
+                      ON m.tenant_id = ?1 AND m.device_id = v.owner_device_id
+                 ) FROM visible",
+                params![lease.tenant_id, now, row_limit + 1], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(map_sql_error)?;
+            if rows > row_limit || bytes > byte_limit {
+                return Err(StoreError::ListOverflow);
+            }
+
+            let sessions = {
+                let mut statement = transaction.prepare(
+                    "SELECT s.session_id, s.owner_device_id, s.name, s.harness, s.metadata_json
+                     FROM sessions s JOIN device_manifests m
+                       ON m.tenant_id = s.tenant_id AND m.device_id = s.owner_device_id
+                     WHERE s.tenant_id = ?1 AND s.online = 1 AND m.signed_expires_at_ms > ?2 ORDER BY s.session_id",
+                ).map_err(map_sql_error)?;
+                let rows = statement.query_map(params![lease.tenant_id, now], |row| {
+                    Ok(DirectoryEntry { id: row.get(0)?, owner_device_id: row.get(1)?, name: row.get(2)?,
+                        harness: row.get(3)?, metadata_json: row.get(4)? })
+                }).map_err(map_sql_error)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_sql_error)?
+            };
+            let manifests = {
+                let mut statement = transaction.prepare(
+                    "SELECT m.tenant_id, m.device_id, m.sequence, m.signed_expires_at_ms,
+                        m.signed_bytes, m.signer_credential, m.signer_not_before_ms, m.signer_not_after_ms
+                     FROM device_manifests m WHERE m.tenant_id = ?1 AND m.signed_expires_at_ms > ?2
+                       AND EXISTS(SELECT 1 FROM sessions s WHERE s.tenant_id = m.tenant_id
+                         AND s.owner_device_id = m.device_id AND s.online = 1)
+                     ORDER BY m.device_id",
+                ).map_err(map_sql_error)?;
+                let rows = statement.query_map(params![lease.tenant_id, now], |row| {
+                    Ok(ManifestEvidence {
+                        tenant_id: row.get(0)?,
+                        owner_device_id: row.get(1)?,
+                        sequence: u64::from_be_bytes(row.get(2)?),
+                        signed_expires_at_ms: row_u64(row, 3)?,
+                        signed_bytes: row.get(4)?,
+                        signer_credential: MemberCredentialEvidence {
+                            signed_bytes: row.get(5)?,
+                            not_before_ms: row_u64(row, 6)?,
+                            not_after_ms: row_u64(row, 7)?,
+                        },
                     })
-                    .map_err(map_sql_error)?;
-                let mut result = Vec::new();
-                for row in rows {
-                    result.push(row.map_err(map_sql_error)?);
-                }
-                result
+                }).map_err(map_sql_error)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_sql_error)?
             };
             transaction.commit().map_err(map_sql_error)?;
-            Ok(result)
+            Ok(DirectorySnapshot { sessions, manifests })
         })
         .await
     }
@@ -742,6 +828,8 @@ impl Store for SqliteStore {
     ) -> Result<SubmitOutcome, StoreError> {
         validate_text(&message.id)?;
         validate_text(&message.to_session)?;
+        validate_text(&message.expected_recipient_device_id)?;
+        validate_text(&message.signed_sender_device_id)?;
         validate_text(&message.from_mode)?;
         if let Some(value) = &message.from_session {
             validate_text(value)?;
@@ -753,8 +841,11 @@ impl Store for SqliteStore {
             return Err(StoreError::InvalidInput);
         }
         let lease = connection.clone();
-        let now = checked_i64(self.clock.now_ms())?;
-        let ttl_ms = checked_i64(self.policy.queue_ttl.as_millis() as u64)?;
+        let clock = self.clock.clone();
+        let ttl_ms = i64::try_from(self.policy.queue_ttl.as_millis())
+            .map_err(|_| StoreError::InvalidInput)?;
+        let signed_created = checked_i64(message.signed_created_at_ms)?;
+        let signed_expiry = checked_i64(message.signed_expires_at_ms)?;
         let cap =
             i64::try_from(self.policy.per_session_cap).map_err(|_| StoreError::InvalidInput)?;
         self.run(move |database| {
@@ -762,34 +853,48 @@ impl Store for SqliteStore {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
+            let now = checked_i64(clock.now_ms())?;
+            let not_before = checked_i64(lease.credential.not_before_ms)?;
+            let not_after = checked_i64(lease.credential.not_after_ms)?;
+            if now < not_before || now >= not_after {
+                return Err(StoreError::CredentialExpired);
+            }
+            if message.signed_sender_device_id != lease.device_id {
+                return Err(StoreError::InvalidInput);
+            }
+            let skew = checked_i64(CLOCK_SKEW_MS)?;
+            let creation_deadline = signed_created.checked_add(checked_i64(QUEUE_TTL_MS)?)
+                .and_then(|bound| bound.checked_add(skew)).ok_or(StoreError::InvalidInput)?;
+            let credential_deadline = not_after.checked_add(skew).ok_or(StoreError::InvalidInput)?;
+            if signed_created > signed_expiry || signed_expiry > creation_deadline
+                || signed_expiry > credential_deadline
+                || signed_created < not_before.saturating_sub(skew)
+                || signed_created >= credential_deadline
+            {
+                return Err(StoreError::InvalidInput);
+            }
+            // Ensure the later proof-grace boundary is representable as well.
+            let receipt_deadline = signed_expiry.checked_add(skew).ok_or(StoreError::InvalidInput)?;
             expire_due(&transaction, now)?;
             mark_expired(&transaction, &lease.tenant_id, &message.id, &lease.device_id, now)?;
 
-            type Existing = (
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                String,
-                Vec<u8>,
-                String,
-            );
-            let existing: Option<Existing> = transaction
+            let existing: Option<(String, bool)> = transaction
                 .query_row(
-                    "SELECT origin_device_id, to_session_id, from_session, reply_to, from_mode, payload, status\n                     FROM messages WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3",
-                    params![lease.tenant_id, message.id, lease.device_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+                    "SELECT status, (to_session_id = ?4 AND to_device_id = ?5 AND from_session IS ?6
+                        AND reply_to IS ?7 AND from_mode = ?8 AND payload = ?9 AND signed_created_at_ms = ?10
+                        AND signed_expires_at_ms = ?11 AND sender_not_before_ms = ?12
+                        AND sender_not_after_ms = ?13 AND sender_credential = ?14)
+                     FROM messages WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3",
+                    params![lease.tenant_id, message.id, lease.device_id, message.to_session,
+                        message.expected_recipient_device_id, message.from_session, message.reply_to,
+                        message.from_mode, message.payload, signed_created, signed_expiry,
+                        not_before, not_after, lease.credential.signed_bytes],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(map_sql_error)?;
-            if let Some((origin, to_session, from_session, reply_to, from_mode, payload, status)) = existing {
-                if origin != lease.device_id
-                    || to_session != message.to_session
-                    || from_session != message.from_session
-                    || reply_to != message.reply_to
-                    || from_mode != message.from_mode
-                    || payload != message.payload
-                {
+            if let Some((status, identical)) = existing {
+                if !identical {
                     return Err(StoreError::MessageConflict);
                 }
                 let status = MessageStatus::parse(&status)?;
@@ -825,6 +930,9 @@ impl Store for SqliteStore {
                 .optional()
                 .map_err(map_sql_error)?;
             let (to_device_id, target_online) = target.ok_or(StoreError::NotFound)?;
+            if to_device_id != message.expected_recipient_device_id {
+                return Err(StoreError::NotFound);
+            }
             let count: i64 = transaction
                 .query_row(
                     SESSION_BACKLOG_SQL,
@@ -835,14 +943,8 @@ impl Store for SqliteStore {
             if count >= cap {
                 return Err(StoreError::Capacity);
             }
-            let sender_not_after: i64 = transaction
-                .query_row(
-                    "SELECT credential_not_after_ms FROM devices WHERE tenant_id = ?1 AND device_id = ?2",
-                    params![lease.tenant_id, lease.device_id],
-                    |row| row.get(0),
-                )
-                .map_err(map_sql_error)?;
-            let expires_at = now.checked_add(ttl_ms).ok_or(StoreError::InvalidInput)?.min(sender_not_after);
+            let expires_at = now.checked_add(ttl_ms).ok_or(StoreError::InvalidInput)?
+                .min(not_after).min(signed_expiry);
             if now >= expires_at {
                 return Err(StoreError::CredentialExpired);
             }
@@ -860,10 +962,11 @@ impl Store for SqliteStore {
             };
             transaction
                 .execute(
-                    "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
+                    "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms,\n                       sender_not_before_ms, sender_credential, signed_created_at_ms, signed_expires_at_ms, receipt_deadline_ms, envelope_commitment)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                     params![lease.tenant_id, message.id, lease.device_id, message.to_session, to_device_id,
                         message.from_session, message.reply_to, message.from_mode, message.payload,
-                        status.as_str(), sender_not_after, now, expires_at],
+                        status.as_str(), not_after, now, expires_at, not_before, lease.credential.signed_bytes,
+                        signed_created, signed_expiry, receipt_deadline, &Sha256::digest(&message.payload)[..]],
                 )
                 .map_err(map_sql_error)?;
             transaction
@@ -894,20 +997,23 @@ impl Store for SqliteStore {
             return Ok(Vec::new());
         }
         let lease = connection.clone();
-        let now = checked_i64(self.clock.now_ms())?;
+        let clock = self.clock.clone();
         self.run(move |database| {
             let transaction = database
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sql_error)?;
             verify_lease(&transaction, &lease)?;
+            let now = checked_i64(clock.now_ms())?;
             expire_due(&transaction, now)?;
-            type Candidate = (String, String, Option<String>, Option<String>, String, Vec<u8>, String, String);
-            let mut candidates: Vec<Candidate> = Vec::new();
+            let mut candidates = Vec::new();
             {
                 let mut statement = transaction
                     .prepare(
                         concat!(
-                            "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status, messages.origin_device_id\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
+                            "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status, messages.origin_device_id,
+                                messages.to_device_id, messages.sender_not_before_ms, messages.sender_not_after_ms,
+                                messages.sender_credential, messages.signed_created_at_ms, messages.signed_expires_at_ms,
+                                messages.expires_at_ms\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
                             undelivered_statuses!(),
                             " AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
                         ),
@@ -915,7 +1021,28 @@ impl Store for SqliteStore {
                     .map_err(map_sql_error)?;
                 let rows = statement
                     .query_map(params![lease.tenant_id, lease.device_id, now, sqlite_limit(limit)], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+                        let message_id: String = row.get(0)?;
+                        let origin_device_id: String = row.get(7)?;
+                        let token = delivery_token(&lease, message_id.clone(), origin_device_id.clone());
+                        Ok((DeliveryAttempt {
+                            message_id,
+                            origin_device_id,
+                            recipient_device_id: row.get(8)?,
+                            sender_credential: MemberCredentialEvidence {
+                                not_before_ms: row_u64(row, 9)?,
+                                not_after_ms: row_u64(row, 10)?,
+                                signed_bytes: row.get(11)?,
+                            },
+                            signed_created_at_ms: row_u64(row, 12)?,
+                            signed_expires_at_ms: row_u64(row, 13)?,
+                            dispatch_deadline_ms: row_u64(row, 14)?,
+                            to_session: row.get(1)?,
+                            from_session: row.get(2)?,
+                            reply_to: row.get(3)?,
+                            from_mode: row.get(4)?,
+                            payload: row.get(5)?,
+                            token,
+                        }, row.get::<_, String>(6)?))
                     })
                     .map_err(map_sql_error)?;
                 for row in rows {
@@ -923,7 +1050,9 @@ impl Store for SqliteStore {
                 }
             }
             let mut outbound = Vec::new();
-            for (message_id, to_session, from_session, reply_to, from_mode, payload, status_text, origin_device_id) in candidates {
+            for (attempt, status_text) in candidates {
+                let message_id = &attempt.message_id;
+                let origin_device_id = &attempt.origin_device_id;
                 if outbound.len() >= limit {
                     break;
                 }
@@ -963,17 +1092,7 @@ impl Store for SqliteStore {
                     )
                     .map_err(map_sql_error)?;
                 if changed == 1 {
-                    let token = delivery_token(&lease, message_id.clone(), origin_device_id.clone());
-                    outbound.push(Outbound::Delivery(DeliveryAttempt {
-                        message_id,
-                        origin_device_id,
-                        to_session,
-                        from_session,
-                        reply_to,
-                        from_mode,
-                        payload,
-                        token,
-                    }));
+                    outbound.push(Outbound::Delivery(attempt));
                 }
             }
             if outbound.len() < limit {
@@ -985,9 +1104,11 @@ impl Store for SqliteStore {
                             concat!(
                                 "SELECT events.id, events.message_id, events.status, events.recipient_proof,
                                     messages.to_device_id, messages.to_session_id,
-                                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.payload END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
+                                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
                                 undelivered_statuses!(),
-                                " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id AND next.origin_device_id = events.origin_device_id\n                                   AND next.id > messages.receipt_cursor_event_id)\n                             ORDER BY events.id LIMIT ?3",
+                                " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id AND next.origin_device_id = events.origin_device_id\n                                   AND next.id > messages.receipt_cursor_event_id
+                                   AND NOT (next.status = 'expired' AND messages.status IN ('delivered','read')
+                                     AND next.receipt_claim_generation IS NULL))\n                             ORDER BY events.id LIMIT ?3",
                             ),
                         )
                         .map_err(map_sql_error)?;
@@ -1002,17 +1123,17 @@ impl Store for SqliteStore {
                         receipts.push(row.map_err(map_sql_error)?);
                     }
                 }
-                for (event_id, message_id, status, signed_bytes, recipient_device_id, to_session, payload) in receipts {
+                for (event_id, message_id, status, signed_bytes, recipient_device_id, to_session, commitment) in receipts {
                     let status = MessageStatus::parse(&status)?;
-                    let proof = match (signed_bytes, payload) {
-                        (Some(signed_bytes), Some(payload)) => Some(RecipientProof {
+                    let proof = match (signed_bytes, commitment) {
+                        (Some(signed_bytes), Some(commitment)) if status.requires_recipient_proof() => Some(RecipientProof {
                             tenant_id: lease.tenant_id.clone(),
                             message_id: message_id.clone(),
                             origin_device_id: lease.device_id.clone(),
                             recipient_device_id,
                             to_session,
                             status,
-                            envelope_commitment: Sha256::digest(&payload).into(),
+                            envelope_commitment: commitment.try_into().map_err(|_| StoreError::Corrupt)?,
                             signed_bytes,
                         }),
                         (None, None) if !status.requires_recipient_proof() => None,
@@ -1070,20 +1191,22 @@ impl Store for SqliteStore {
                 TokenKind::Receipt => {
                     let event_id = token.event_id.ok_or(StoreError::InvalidInput)?;
                     let event_status = token.event_status.ok_or(StoreError::InvalidInput)?;
-                    let cursor: Option<i64> = transaction
+                    let cursor: Option<(i64, bool)> = transaction
                         .query_row(
-                            "SELECT receipt_cursor_event_id FROM messages\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3",
+                            "SELECT receipt_cursor_event_id, status IN ('delivered','read') FROM messages\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3",
                             params![lease.tenant_id, token.message_id, lease.device_id],
-                            |row| row.get(0),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()
                         .map_err(map_sql_error)?;
-                    let cursor = cursor.ok_or(StoreError::NotFound)?;
+                    let (cursor, proof_supersedes_expiry) = cursor.ok_or(StoreError::NotFound)?;
                     if cursor < event_id {
                         let next: i64 = transaction
                             .query_row(
-                                "SELECT id FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id > ?3 AND origin_device_id = ?4 ORDER BY id LIMIT 1",
-                                params![lease.tenant_id, token.message_id, cursor, lease.device_id],
+                                "SELECT id FROM message_events WHERE tenant_id = ?1 AND message_id = ?2 AND id > ?3 AND origin_device_id = ?4
+                                 AND NOT (status = 'expired' AND ?5 AND receipt_claim_generation IS NULL)
+                                 ORDER BY id LIMIT 1",
+                                params![lease.tenant_id, token.message_id, cursor, lease.device_id, proof_supersedes_expiry],
                                 |row| row.get(0),
                             )
                             .map_err(map_sql_error)?;
@@ -1138,24 +1261,24 @@ impl Store for SqliteStore {
             let proof = &receipt.proof;
             // The verified signed origin only selects a candidate. The stored row
             // and recipient role determine authority, never a request routing field.
-            type ReceiptRow = (String, String, Vec<u8>);
+            type ReceiptRow = (String, String, Vec<u8>, i64);
             let current: Option<ReceiptRow> = transaction
                 .query_row(
-                    "SELECT to_device_id, to_session_id, payload FROM messages
+                    "SELECT to_device_id, to_session_id, envelope_commitment, receipt_deadline_ms FROM messages
                      WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3 AND to_device_id = ?4",
                     params![lease.tenant_id, proof.message_id, proof.origin_device_id, lease.device_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
                 .map_err(map_sql_error)?;
-            let (target_device, target_session, payload) = current.ok_or(StoreError::NotFound)?;
+            let (target_device, target_session, commitment, receipt_deadline) = current.ok_or(StoreError::NotFound)?;
             if receipt.lease != lease {
                 return Err(StoreError::StaleConnection);
             }
             if proof.tenant_id != lease.tenant_id || proof.recipient_device_id != target_device
                 || proof.to_session != target_session || proof.signed_bytes.is_empty()
                 || proof.signed_bytes.len() > max_proof_bytes
-                || proof.envelope_commitment != <[u8; 32]>::from(Sha256::digest(&payload))
+                || proof.envelope_commitment.as_slice() != commitment
             {
                 return Err(StoreError::InvalidInput);
             }
@@ -1178,7 +1301,11 @@ impl Store for SqliteStore {
                 transaction.commit().map_err(map_sql_error)?;
                 return Ok(());
             }
-            if !current.permits(proof.status) {
+            // Expiry is relay-local; a matching recipient proof can supersede it.
+            let supersedes_expiry = current == MessageStatus::Expired
+                && matches!(proof.status, MessageStatus::Delivered | MessageStatus::Read)
+                && now <= receipt_deadline;
+            if !current.permits(proof.status) && !supersedes_expiry {
                 return Err(StoreError::InvalidTransition);
             }
             transaction.execute(
@@ -1198,16 +1325,18 @@ impl Store for SqliteStore {
     }
 
     async fn maintain(&self) -> Result<MaintenanceResult, StoreError> {
-        let now = checked_i64(self.clock.now_ms())?;
-        let retention = checked_i64(self.policy.terminal_retention.as_millis() as u64)?;
+        let clock = self.clock.clone();
+        let retention = i64::try_from(self.policy.terminal_retention.as_millis())
+            .map_err(|_| StoreError::InvalidInput)?;
         self.run(move |database| {
             let transaction = database
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_sql_error)?;
+            let now = checked_i64(clock.now_ms())?;
             let expired = expire_due(&transaction, now)?;
             let cutoff = now.saturating_sub(retention);
             let collected = transaction
-                .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE])
+                .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE, now])
                 .map_err(map_sql_error)?;
             transaction.commit().map_err(map_sql_error)?;
             Ok(MaintenanceResult { expired, collected })

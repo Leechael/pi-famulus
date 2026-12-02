@@ -1,3 +1,16 @@
+//! Durable relay state; no transport, signature verification, or HPKE opening.
+//!
+//! Admission, manifest, and receipt verifier implementations may mint the
+//! private inputs from child modules; returned evidence is not authority.
+//! The wire integration must bound encoded frames separately from the Store's
+//! raw directory budget, enforce credential time and recheck delivery deadlines
+//! at writer handoff. Dedup's status is informational, not a recipient proof.
+//!
+//! Later gates: A1 receiver-side time and per-origin replay limits; A4 pinned
+//! name resolution; A5 client sequence persistence and pin lifecycle; A6
+//! receiver-side origin comparison; A7 renewal-aware reconnect. None are
+//! implemented by this Store interface.
+
 use std::fmt;
 use std::time::Duration;
 
@@ -13,9 +26,27 @@ pub type SessionId = String;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedDevice {
-    pub tenant_id: TenantId,
-    pub device_id: DeviceId,
-    pub credential_not_after_ms: u64,
+    tenant_id: TenantId,
+    device_id: DeviceId,
+    credential: MemberCredentialEvidence,
+}
+
+/// Exact Member presentation and bounds. Evidence alone does not authenticate
+/// a connection; only the admission verifier can make an AuthenticatedDevice.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MemberCredentialEvidence {
+    pub not_before_ms: u64,
+    pub not_after_ms: u64,
+    pub signed_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for MemberCredentialEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemberCredentialEvidence")
+            .field("not_before_ms", &self.not_before_ms)
+            .field("not_after_ms", &self.not_after_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +56,7 @@ pub struct ConnectionId(pub String);
 pub struct ConnectionLease {
     tenant_id: TenantId,
     device_id: DeviceId,
+    credential: MemberCredentialEvidence,
     generation: u64,
     nonce: [u8; 16],
 }
@@ -48,6 +80,10 @@ impl ConnectionLease {
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
+
+    pub fn credential(&self) -> &MemberCredentialEvidence {
+        &self.credential
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +103,48 @@ pub struct DirectoryEntry {
     pub metadata_json: String,
 }
 
+/// A snapshot minted only by the manifest verifier after checking the signature
+/// and projecting these exact sessions from the signed bytes. No raw constructor.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedManifest {
+    evidence: ManifestEvidence,
+    sessions: Vec<SessionAdvertisement>,
+}
+
+impl fmt::Debug for VerifiedManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedManifest")
+            .field("evidence", &self.evidence)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManifestEvidence {
+    pub tenant_id: TenantId,
+    pub owner_device_id: DeviceId,
+    pub sequence: u64,
+    pub signed_expires_at_ms: u64,
+    pub signed_bytes: Vec<u8>,
+    pub signer_credential: MemberCredentialEvidence,
+}
+
+impl fmt::Debug for ManifestEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestEvidence")
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Exact signed evidence, plus the Store's advisory online rows. Conflict rows
+/// are excluded from sessions, not edited out of the signed manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectorySnapshot {
+    pub sessions: Vec<DirectoryEntry>,
+    pub manifests: Vec<ManifestEvidence>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotResult {
     pub applied: Vec<SessionId>,
@@ -76,6 +154,11 @@ pub struct SnapshotResult {
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewMessage {
     pub id: MessageId,
+    // The caller verifies these values against the signed outer envelope.
+    pub signed_sender_device_id: DeviceId,
+    pub expected_recipient_device_id: DeviceId,
+    pub signed_created_at_ms: u64,
+    pub signed_expires_at_ms: u64,
     pub to_session: SessionId,
     pub from_session: Option<SessionId>,
     pub reply_to: Option<String>,
@@ -180,6 +263,11 @@ pub struct SubmitOutcome {
 pub struct DeliveryAttempt {
     pub message_id: MessageId,
     pub origin_device_id: DeviceId,
+    pub recipient_device_id: DeviceId,
+    pub sender_credential: MemberCredentialEvidence,
+    pub signed_created_at_ms: u64,
+    pub signed_expires_at_ms: u64,
+    pub dispatch_deadline_ms: u64,
     pub to_session: SessionId,
     pub from_session: Option<SessionId>,
     pub reply_to: Option<String>,
@@ -291,6 +379,9 @@ pub struct Policy {
     pub per_session_cap: usize,
     pub max_payload_bytes: usize,
     pub max_snapshot_bytes: usize,
+    pub max_snapshot_rows: usize,
+    pub max_list_bytes: usize,
+    pub max_list_rows: usize,
 }
 
 impl Default for Policy {
@@ -301,6 +392,9 @@ impl Default for Policy {
             per_session_cap: 1000,
             max_payload_bytes: 1024 * 1024,
             max_snapshot_bytes: 1024 * 1024,
+            max_snapshot_rows: 4096,
+            max_list_bytes: 1024 * 1024,
+            max_list_rows: 4096,
         }
     }
 }
@@ -313,6 +407,8 @@ pub enum StoreError {
     NotFound,
     MessageConflict,
     Capacity,
+    ListOverflow,
+    ManifestConflict,
     InvalidTransition,
     Busy,
     Unavailable,
@@ -340,12 +436,12 @@ pub trait Store: Send + Sync {
     async fn replace_sessions(
         &self,
         connection: &ConnectionLease,
-        sessions: Vec<SessionAdvertisement>,
+        manifest: VerifiedManifest,
     ) -> Result<SnapshotResult, StoreError>;
     async fn list_sessions(
         &self,
         connection: &ConnectionLease,
-    ) -> Result<Vec<DirectoryEntry>, StoreError>;
+    ) -> Result<DirectorySnapshot, StoreError>;
     async fn submit(
         &self,
         connection: &ConnectionLease,
