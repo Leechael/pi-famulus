@@ -543,6 +543,12 @@ impl Runtime {
         }
     }
     async fn directory_with_routes(&self) -> (Vec<Value>, HashMap<(String, String), link::LinkId>) {
+        self.directory_for_machine(None).await
+    }
+    async fn directory_for_machine(
+        &self,
+        machine: Option<&str>,
+    ) -> (Vec<Value>, HashMap<(String, String), link::LinkId>) {
         let (mut rows, routed): (Vec<Value>, Vec<(link::LinkId, Value)>) = {
             let s = self.state.lock().unwrap();
             (
@@ -565,6 +571,16 @@ impl Runtime {
         herdr::overlay(self, &mut rows).await;
         for ep in &self.cfg.endpoints {
             rows.push(json!({"id":format!("webhook/{}",ep.name),"name":ep.name,"harness":"webhook","status":"idle","cwd":"","plaintext":true}));
+        }
+        if let Some(machine) = machine {
+            // Scope before the merge: a local ID can shadow a peer's row in
+            // the ordinary directory, but not in that peer's namespace.
+            if machine == self.machine {
+                remote.clear();
+            } else {
+                rows.clear();
+                remote.retain(|row| str_field(row, "machine_id") == machine);
+            }
         }
         merge_remote(&mut rows, remote, &self.machine);
         let s = self.state.lock().unwrap();
@@ -596,7 +612,14 @@ impl Runtime {
         if let Some((id, label)) = split_id_label(to) {
             return self.resolve_id_at_label(id, label).await;
         }
-        let (rows, routes) = self.directory_with_routes().await;
+        self.resolve_directory_target(to, None).await
+    }
+    async fn resolve_directory_target(
+        &self,
+        to: &str,
+        machine: Option<&str>,
+    ) -> Result<(Value, Option<link::LinkId>), String> {
+        let (rows, routes) = self.directory_for_machine(machine).await;
         let matches: Vec<_> = rows
             .iter()
             .filter(|v| str_field(v, "id") == to)
