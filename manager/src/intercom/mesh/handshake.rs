@@ -1307,7 +1307,7 @@ async fn verify_peer(
     let storage_local = local.clone();
     let storage_verified = verified.clone();
     let storage = tokio::task::spawn_blocking(move || -> Result<(), HandshakeError> {
-        check_root_admission(&storage_local, &storage_verified, renewal_only)?;
+        check_root_admission(&storage_local, &storage_verified, renewal_only, now_ms)?;
         if renewal_only {
             return Ok(());
         }
@@ -1334,33 +1334,33 @@ fn check_root_admission(
     local: &LocalIdentity,
     peer: &identity::VerifiedMember,
     renewal_only: bool,
+    now_ms: u64,
 ) -> Result<(), HandshakeError> {
     if local.root_authority.is_none() {
         return Ok(());
     }
-    RootAuthority::check_peer(&local.identity_dir, &local.root_spki, peer, renewal_only).map_err(
-        |error| match error {
+    RootAuthority::check_peer(&local.identity_dir, &local.root_spki, peer, renewal_only, now_ms)
+        .map_err(|error| match error {
             identity::IdentityError::Revoked => HandshakeError::Revoked,
             identity::IdentityError::InviteUsed => HandshakeError::InviteReused,
-            identity::IdentityError::UnknownMember => {
+            identity::IdentityError::InviteExpired | identity::IdentityError::UnknownMember => {
                 HandshakeError::NotAMember(VerifyError::Expired)
             }
             _ => HandshakeError::Io,
-        },
-    )
+        })
 }
 
 async fn recheck_root_admission(
     local: Arc<LocalIdentity>,
     peer: identity::VerifiedMember,
     renewal_only: bool,
+    now_ms: u64,
     deadline: Instant,
 ) -> Result<(), HandshakeError> {
     if local.root_authority.is_none() {
         return Ok(());
     }
-    let check =
-        tokio::task::spawn_blocking(move || check_root_admission(&local, &peer, renewal_only));
+    let check = tokio::task::spawn_blocking(move || check_root_admission(&local, &peer, renewal_only, now_ms));
     timeout_at(deadline, check)
         .await
         .map_err(|_| HandshakeError::Timeout)?
@@ -1452,7 +1452,7 @@ pub async fn dial(
         return Err(HandshakeError::Tls);
     }
     if let Err(error) =
-        recheck_root_admission(local, verified, admitted.renewal_only, deadline).await
+        recheck_root_admission(local, verified, admitted.renewal_only, now_ms, deadline).await
     {
         close_for(&mut stream, error, deadline).await;
         return Err(error);
@@ -1523,7 +1523,7 @@ async fn accept_timed(
         return Err(error);
     }
     if let Err(error) =
-        recheck_root_admission(local, verified, admitted.renewal_only, deadline).await
+        recheck_root_admission(local, verified, admitted.renewal_only, now_ms, deadline).await
     {
         close_for(&mut stream, error, deadline).await;
         return Err(error);
@@ -2585,6 +2585,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_allows_a_lost_member_credential_retry_without_a_local_first_seen_entry() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let mut authority = RootAuthority::load(pair.root.identity_dir()).unwrap();
+        let invite = authority.create_invite(now_ms, 60_000, Vec::new()).unwrap();
+        let first_dir = TempDir::new("lost-member");
+        let first = join_local(first_dir.path(), invite.expose_secret(), "first", now_ms).unwrap();
+        authority
+            .admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                now_ms,
+                86_400_000,
+            )
+            .unwrap();
+        let peer = Arc::new(LocalIdentity::new(
+            Arc::new(first.device),
+            pair.root.root_spki().to_vec(),
+            first.credential.as_bytes().to_vec(),
+            "first".into(),
+            first_dir.path().to_path_buf(),
+            None,
+        ));
+
+        let (listener, dialer) =
+            handshake_results(pair.root.clone(), peer.clone(), now_ms + 1).await;
+        assert_eq!(listener.map(|connection| connection.admitted.kind), Ok(CredentialKind::First));
+        assert!(dialer.is_ok());
+        let (listener, dialer) = handshake_results(peer, pair.root, now_ms + 2).await;
+        assert_eq!(dialer.map(|connection| connection.admitted.kind), Ok(CredentialKind::First));
+        assert!(listener.is_ok());
+    }
+
+    #[tokio::test]
     async fn root_refuses_a_used_first_invite_without_a_local_first_seen_entry() {
         assert_root_refuses_first_invite(true).await;
     }
@@ -2597,10 +2631,12 @@ mod tests {
         let first_dir = TempDir::new("refused-first");
         let first = join_local(first_dir.path(), invite.expose_secret(), "first", now_ms).unwrap();
         let error = if used {
+            let other_dir = TempDir::new("original-redeemer");
+            let other = join_local(other_dir.path(), invite.expose_secret(), "original", now_ms).unwrap();
             authority
                 .admit_first(
-                    first.credential.as_bytes(),
-                    first.device.spki(),
+                    other.credential.as_bytes(),
+                    other.device.spki(),
                     now_ms,
                     86_400_000,
                 )
@@ -2980,6 +3016,7 @@ mod tests {
             kind: CredentialKind::First,
             invite_id: Some(invite_id),
             invite_not_after: Some(2_000_000),
+            invite_delegate_spki: None,
         };
         let first_b = identity::VerifiedMember {
             spki: pair.member.device_spki().to_vec(),
@@ -2988,6 +3025,7 @@ mod tests {
             kind: CredentialKind::First,
             invite_id: Some(invite_id),
             invite_not_after: Some(2_000_000),
+            invite_delegate_spki: None,
         };
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let results = std::thread::scope(|scope| {
@@ -3437,6 +3475,7 @@ mod tests {
             kind: CredentialKind::First,
             invite_id: Some([9u8; 16]),
             invite_not_after: Some(456),
+            invite_delegate_spki: None,
         };
         let verified_debug = format!("{verified:?}");
         assert!(!verified_debug.contains("presentation-byte-marker"));

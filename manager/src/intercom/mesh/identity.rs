@@ -102,6 +102,7 @@ pub struct VerifiedMember {
     pub kind: CredentialKind,
     pub invite_id: Option<[u8; 16]>,
     pub invite_not_after: Option<u64>,
+    pub(super) invite_delegate_spki: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for VerifiedMember {
@@ -274,6 +275,8 @@ struct Registry {
     revoked: Vec<String>,
     used_invites: Vec<String>,
     #[serde(default)]
+    redemptions: std::collections::BTreeMap<String, InviteRedemption>,
+    #[serde(default)]
     issued_invites: Vec<IssuedInvite>,
     #[serde(default)]
     revoked_invites: Vec<String>,
@@ -301,8 +304,16 @@ impl Registry {
         Ok(())
     }
 
-    fn check_invite(&self, invite_id: &[u8; 16]) -> Result<(), IdentityError> {
-        let id = hex_encode(invite_id);
+    fn check_first_redemption(
+        &self,
+        root_spki: &[u8],
+        peer: &VerifiedMember,
+        now_ms: u64,
+    ) -> Result<Option<CredentialBytes>, IdentityError> {
+        self.check_device(&peer.spki)?;
+        self.check_device(root_spki)?;
+        self.check_device(peer.invite_delegate_spki.as_deref().ok_or(IdentityError::Malformed)?)?;
+        let id = hex_encode(&peer.invite_id.ok_or(IdentityError::Malformed)?);
         if self
             .revoked_invites
             .iter()
@@ -310,6 +321,20 @@ impl Registry {
         {
             return Err(IdentityError::Revoked);
         }
+        if let Some(redemption) = self.redemptions.get(&id) {
+            if !redemption.spki.eq_ignore_ascii_case(&hex_encode(&peer.spki)) {
+                return Err(IdentityError::InviteUsed);
+            }
+            let credential = hex_decode(&redemption.credential).ok_or(IdentityError::Malformed)?;
+            match verify(root_spki, Some(&credential), &peer.spki, now_ms) {
+                Ok(member) if member.kind == CredentialKind::Member => {
+                    return Ok(Some(CredentialBytes(credential)));
+                }
+                Err(VerifyError::Expired) => return Err(IdentityError::InviteExpired),
+                _ => return Err(IdentityError::Malformed),
+            }
+        }
+        // Old registries/backups record use without a binding. Fail closed.
         if self
             .used_invites
             .iter()
@@ -317,8 +342,14 @@ impl Registry {
         {
             return Err(IdentityError::InviteUsed);
         }
-        Ok(())
+        Ok(None)
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct InviteRedemption {
+    spki: String,
+    credential: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -621,6 +652,7 @@ impl RootAuthority {
             }],
             revoked: Vec::new(),
             used_invites: Vec::new(),
+            redemptions: Default::default(),
             issued_invites: Vec::new(),
             revoked_invites: Vec::new(),
         };
@@ -669,16 +701,17 @@ impl RootAuthority {
         trusted_root: &[u8],
         peer: &VerifiedMember,
         known_member_required: bool,
+        now_ms: u64,
     ) -> Result<(), IdentityError> {
         let _lock = RegistryLock::acquire(dir)?;
         let root = Self::load(dir)?;
         if root.spki != trusted_root {
             return Err(IdentityError::WrongMesh);
         }
-        root.registry.check_device(&peer.spki)?;
         if peer.kind == CredentialKind::First {
-            root.registry
-                .check_invite(&peer.invite_id.ok_or(IdentityError::Malformed)?)?;
+            root.registry.check_first_redemption(trusted_root, peer, now_ms)?;
+        } else {
+            root.registry.check_device(&peer.spki)?;
         }
         if known_member_required
             && !root
@@ -758,13 +791,13 @@ impl RootAuthority {
         if verified.kind != CredentialKind::First {
             return Err(IdentityError::DelegationMisuse);
         }
-        let invite_id = verified.invite_id.ok_or(IdentityError::Malformed)?;
+        let invite_id = hex_encode(&verified.invite_id.ok_or(IdentityError::Malformed)?);
         let _lock = RegistryLock::acquire(&self.dir)?;
         self.reload_registry()?;
-        self.registry.check_device(&verified.spki)?;
-        self.registry.check_invite(&invite_id)?;
+        if let Some(credential) = self.registry.check_first_redemption(&self.spki, &verified, now_ms)? {
+            return Ok(credential);
+        }
         let spki = hex_encode(&verified.spki);
-        self.registry.used_invites.push(hex_encode(&invite_id));
         if let Some(member) = self
             .registry
             .members
@@ -774,11 +807,17 @@ impl RootAuthority {
             member.name = verified.name.clone();
         } else {
             self.registry.members.push(RegistryMember {
-                spki,
+                spki: spki.clone(),
                 name: verified.name.clone(),
             });
         }
         let credential = self.issue_member(&verified.spki, &verified.name, now_ms, validity_ms)?;
+        // Publish use and the exact outcome in the same atomic registry write.
+        self.registry.used_invites.push(invite_id.clone());
+        self.registry.redemptions.insert(
+            invite_id,
+            InviteRedemption { spki, credential: hex_encode(credential.as_bytes()) },
+        );
         self.persist_registry()?;
         Ok(credential)
     }
@@ -1484,6 +1523,7 @@ pub fn verify(
                 kind: CredentialKind::Member,
                 invite_id: None,
                 invite_not_after: None,
+                invite_delegate_spki: None,
             })
         }
         Some(FIRST_BUNDLE_KIND) => verify_first(trusted_root_spki, bytes, tls_spki, now_ms),
@@ -1521,6 +1561,7 @@ pub fn verify_member_ignore_expiry(
         kind: CredentialKind::Member,
         invite_id: None,
         invite_not_after: None,
+        invite_delegate_spki: None,
     })
 }
 
@@ -1604,6 +1645,7 @@ fn verify_first(
         kind: CredentialKind::First,
         invite_id: Some(first.invite_id),
         invite_not_after: Some(delegation.not_after),
+        invite_delegate_spki: Some(delegation.delegate_spki),
     })
 }
 
@@ -2836,6 +2878,89 @@ mod tests {
         assert!(!renewal_due(initialized.credential.as_bytes(), midpoint).unwrap());
         assert!(renewal_due(initialized.credential.as_bytes(), midpoint + 1).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_redemption_retry_preserves_the_original_member_without_mutating_registry() {
+        let now = 20_000_000;
+        let root_dir = temp_dir("retry-root");
+        let mut root = RootAuthority::init(&root_dir, "founder", now, 100_000)
+            .unwrap()
+            .authority;
+        let invite = root.create_invite(now, 50_000, Vec::new()).unwrap();
+        let first_dir = temp_dir("retry-first");
+        let first = join_local(&first_dir, invite.expose_secret(), "first", now).unwrap();
+        let issued = root
+            .admit_first(first.credential.as_bytes(), first.device.spki(), now, 100_000)
+            .unwrap();
+        let registry = std::fs::read(root_dir.join(REGISTRY_FILE)).unwrap();
+
+        // Simulate a process restart and a peer that never installed the Member.
+        let mut root = RootAuthority::load(&root_dir).unwrap();
+        let retry_at = now + 5_000;
+        let retried = root
+            .admit_first(
+                first.credential.as_bytes(),
+                first.device.spki(),
+                retry_at,
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(retried.as_bytes(), issued.as_bytes());
+        let verified = verify(
+            root.root_spki(),
+            Some(retried.as_bytes()),
+            first.device.spki(),
+            retry_at,
+        )
+        .unwrap();
+        assert_eq!(verified.not_after, now + 100_000);
+        assert_eq!(std::fs::read(root_dir.join(REGISTRY_FILE)).unwrap(), registry);
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(first_dir).unwrap();
+    }
+
+    #[test]
+    fn first_redemption_retry_refuses_other_devices_and_post_redemption_revocations() {
+        let now = 20_000_000;
+        let root_dir = temp_dir("retry-revoked-root");
+        let mut root = RootAuthority::init(&root_dir, "founder", now, 100_000)
+            .unwrap()
+            .authority;
+        for revoked in ["device", "invite", "delegate", "root"] {
+            let invite = root.create_invite(now, 50_000, Vec::new()).unwrap();
+            let first_dir = temp_dir("retry-revoked-first");
+            let first = join_local(&first_dir, invite.expose_secret(), "first", now).unwrap();
+            let second_dir = temp_dir("retry-other-device");
+            let second = join_local(&second_dir, invite.expose_secret(), "second", now).unwrap();
+            root.admit_first(first.credential.as_bytes(), first.device.spki(), now, 100_000)
+                .unwrap();
+            assert_eq!(
+                root.admit_first(second.credential.as_bytes(), second.device.spki(), now, 100_000)
+                    .unwrap_err(),
+                IdentityError::InviteUsed
+            );
+            match revoked {
+                "device" => root.revoke(first.device.spki()).unwrap(),
+                "invite" => root.revoke_invite(&root.last_invite_id().unwrap()).unwrap(),
+                "delegate" => {
+                    let invite = parse_invite(invite.expose_secret()).unwrap();
+                    let delegation = parse_delegation(&invite.delegation.payload).unwrap();
+                    root.revoke(&delegation.delegate_spki).unwrap();
+                }
+                "root" => root.revoke(&root.root_spki().to_vec()).unwrap(),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                root.admit_first(first.credential.as_bytes(), first.device.spki(), now + 1, 100_000)
+                    .unwrap_err(),
+                IdentityError::Revoked,
+                "{revoked} revocation",
+            );
+            std::fs::remove_dir_all(first_dir).unwrap();
+            std::fs::remove_dir_all(second_dir).unwrap();
+        }
+        std::fs::remove_dir_all(root_dir).unwrap();
     }
 
     #[test]
