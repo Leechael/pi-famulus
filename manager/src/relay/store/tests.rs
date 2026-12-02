@@ -25,6 +25,37 @@ impl Drop for TestPath {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_fds_for_path(path: &std::path::Path) -> usize {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|target| target == canonical))
+        .count()
+}
+
+#[cfg(target_os = "macos")]
+fn open_fds_for_path(path: &std::path::Path) -> usize {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let canonical = std::fs::canonicalize(path).unwrap();
+    std::fs::read_dir("/dev/fd")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|fd| {
+            let mut buffer = [0_u8; libc::PATH_MAX as usize];
+            // SAFETY: F_GETPATH writes at most PATH_MAX bytes to this live buffer.
+            let result = unsafe { libc::fcntl(*fd, libc::F_GETPATH, buffer.as_mut_ptr()) };
+            result == 0
+                && CStr::from_bytes_until_nul(&buffer)
+                    .is_ok_and(|target| target.to_bytes() == canonical.as_os_str().as_bytes())
+        })
+        .count()
+}
+
 fn clock_at(now_ms: u64) -> Clock {
     let clock = Clock::manual_for_test();
     clock.resume_at(now_ms);
@@ -83,7 +114,9 @@ async fn confirm_submit(store: &SqliteStore, lease: &ConnectionLease, outcome: &
 #[test]
 fn store_debug_output_redacts_payloads_and_nonces() {
     let payload = vec![222, 173, 190, 239, 17, 34];
-    let nonce = [71, 83, 101, 99, 114, 101, 116, 78, 111, 110, 99, 101, 33, 33, 33, 33];
+    let nonce = [
+        71, 83, 101, 99, 114, 101, 116, 78, 111, 110, 99, 101, 33, 33, 33, 33,
+    ];
     let token = OutboundToken {
         kind: TokenKind::Delivery,
         tenant_id: "tenant".into(),
@@ -290,6 +323,34 @@ async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
 }
 
 #[tokio::test]
+async fn sqlite_store_rejects_submit_at_sender_expiry_equality() {
+    let path = TestPath::new("credential-expiry-equality");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = store
+        .connect(
+            device("tenant", "sender", 1_500),
+            ConnectionId("sender".into()),
+        )
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    clock.manual().unwrap().advance(500);
+    assert_eq!(
+        store
+            .submit(&sender, message("at-boundary", "pi/recipient", b"opaque"))
+            .await,
+        Err(StoreError::CredentialExpired)
+    );
+}
+
+#[tokio::test]
 async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
     let path = TestPath::new("cap");
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
@@ -335,7 +396,7 @@ async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
 }
 
 #[tokio::test]
-async fn sqlite_store_preserves_fifo_with_reverse_lexical_ids() {
+async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
     let path = TestPath::new("fifo");
     let clock = clock_at(1_000);
     let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
@@ -349,12 +410,30 @@ async fn sqlite_store_preserves_fifo_with_reverse_lexical_ids() {
         .unwrap();
     store.disconnect(&recipient).await.unwrap();
     store
-        .submit(&sender, message("z-first", "pi/recipient", b"first"))
+        .submit(&sender, message("zz-older", "pi/recipient", b"oldest"))
         .await
         .unwrap();
     clock.manual().unwrap().advance(1);
+    // Same creation time: message ID, not insertion order, breaks the tie.
     store
-        .submit(&sender, message("a-second", "pi/recipient", b"second"))
+        .submit(
+            &sender,
+            message("m-inserted-first", "pi/recipient", b"middle"),
+        )
+        .await
+        .unwrap();
+    store
+        .submit(
+            &sender,
+            message("z-inserted-second", "pi/recipient", b"last"),
+        )
+        .await
+        .unwrap();
+    store
+        .submit(
+            &sender,
+            message("a-inserted-third", "pi/recipient", b"first"),
+        )
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
@@ -362,7 +441,7 @@ async fn sqlite_store_preserves_fifo_with_reverse_lexical_ids() {
         .replace_sessions(&recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    let claimed = store.claim_outbound(&recipient, 2).await.unwrap();
+    let claimed = store.claim_outbound(&recipient, 4).await.unwrap();
     assert_eq!(
         claimed
             .into_iter()
@@ -371,7 +450,12 @@ async fn sqlite_store_preserves_fifo_with_reverse_lexical_ids() {
                 Outbound::Receipt(_) => panic!("unexpected receipt"),
             })
             .collect::<Vec<_>>(),
-        vec!["z-first", "a-second"]
+        vec![
+            "zz-older",
+            "a-inserted-third",
+            "m-inserted-first",
+            "z-inserted-second",
+        ]
     );
 }
 
@@ -469,6 +553,57 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
             .unwrap()
             .as_slice(),
         [Outbound::Delivery(_)]
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_store_bystander_cannot_claim_another_origins_receipt() {
+    let path = TestPath::new("bystander-receipt");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let bystander = connect(&store, "tenant", "bystander", "bystander").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(
+            &sender,
+            message("receipt-isolated", "pi/recipient", b"opaque"),
+        )
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    let delivery = store.claim_outbound(&recipient, 1).await.unwrap();
+    let Outbound::Delivery(delivery) = delivery.into_iter().next().unwrap() else {
+        panic!("expected delivery")
+    };
+    store
+        .acknowledge(
+            &recipient,
+            DeliveryReceipt {
+                message_id: delivery.message_id,
+                status: MessageStatus::Delivered,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(store
+        .claim_outbound(&bystander, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        store.claim_outbound(&sender, 10).await.unwrap().as_slice(),
+        [Outbound::Receipt(ReceiptAttempt {
+            message_id,
+            status: MessageStatus::Delivered,
+            ..
+        })] if message_id == "receipt-isolated"
     ));
 }
 
@@ -1473,22 +1608,18 @@ async fn sqlite_store_process_lock_covers_symlink_alias() {
 #[tokio::test]
 async fn sqlite_store_repeated_open_drop_releases_lock_resources() {
     let path = TestPath::new("lock-resources");
-    #[cfg(unix)]
-    let before = std::fs::read_dir("/dev/fd").unwrap().count();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let lock_path = path.0.with_extension("sqlite3.lock");
+    // Keep the sidecar in place: unlinking would hide leaks and change the lock inode.
     for _ in 0..32 {
         let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
             .await
             .unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(open_fds_for_path(&lock_path), 1, "live lock descriptor");
         drop(store);
-        std::fs::remove_file(format!("{}.lock", path.0.display())).unwrap();
-    }
-    #[cfg(unix)]
-    {
-        let after = std::fs::read_dir("/dev/fd").unwrap().count();
-        assert!(
-            after <= before + 2,
-            "lock opens leaked {before} -> {after} fds"
-        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(open_fds_for_path(&lock_path), 0, "leaked lock descriptor");
     }
 }
 
