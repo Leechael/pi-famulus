@@ -69,6 +69,38 @@ fn install_mesh(
     (id, rx)
 }
 
+#[tokio::test]
+async fn relay_post_drain_waits_for_an_in_flight_side_effect() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let finished = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut posts = tokio::task::JoinSet::new();
+    let task_finished = finished.clone();
+    posts.spawn(async move {
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        task_finished.store(true, Ordering::SeqCst);
+    });
+    started_rx.await.unwrap();
+    let mut drain = tokio::spawn(async move { drain_posts(&mut posts).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut drain)
+            .await
+            .is_err(),
+        "post drain aborted the in-flight side effect"
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), drain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(finished.load(Ordering::SeqCst));
+}
+
 async fn next(rx: &mut mpsc::Receiver<LocalPush>) -> LocalPush {
     tokio::time::timeout(BUDGET, rx.recv())
         .await

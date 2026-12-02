@@ -9,7 +9,8 @@ type Runner<T> =
     std::sync::Arc<dyn Fn(T) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 /// Per-key FIFO lanes: one worker per busy key keeps that key's items in
 /// arrival order, a shared semaphore caps how many keys run at once, and a
-/// byte budget caps what all lanes hold. Dropping the lanes aborts workers.
+/// byte budget caps what all lanes hold. Dropping the lanes aborts workers;
+/// `shutdown` instead lets each in-flight item settle and abandons its queue.
 pub(super) struct Lanes<T> {
     pub(super) inner: std::sync::Arc<LanesInner<T>>,
     workers: std::sync::Mutex<tokio::task::JoinSet<()>>,
@@ -24,6 +25,7 @@ pub(super) struct LanesInner<T> {
     size: fn(&T) -> usize,
     run: Runner<T>,
     abandon: Abandon<T>,
+    closing: std::sync::atomic::AtomicBool,
 }
 pub(super) struct LaneQueues<T> {
     pub(super) lanes: std::collections::HashMap<String, std::collections::VecDeque<T>>,
@@ -84,21 +86,43 @@ impl<T: Send + 'static> Lanes<T> {
                 size,
                 run,
                 abandon,
+                closing: std::sync::atomic::AtomicBool::new(false),
             }),
             workers: Default::default(),
         }
     }
     pub(super) async fn shutdown(self) {
-        // Wait for in-flight guards to settle before another relay generation
-        // can start. Drop alone requests cancellation without joining it.
-        self.workers.into_inner().unwrap().shutdown().await;
+        use std::sync::atomic::Ordering;
+        // Closing the permit pool wakes workers that have not started an item.
+        // A worker already running keeps its owned permit, settles that item,
+        // then exits and hands its remaining lane to `abandon`.
+        self.inner.closing.store(true, Ordering::Release);
+        self.inner.permits.close();
+        let mut workers = self.workers.into_inner().unwrap();
+        if tokio::time::timeout(std::time::Duration::from_secs(11), async {
+            while workers.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            // Preserve side-effecting work even if a boundary regresses and
+            // exceeds its own timeout; detachment bounds reconnect teardown.
+            workers.detach_all();
+        }
     }
 
     /// Returns the item back when its lane, the lane table, the byte budget
     /// or the global item cap is full.
     pub(super) fn push(&self, key: &str, item: T) -> Result<(), T> {
+        use std::sync::atomic::Ordering;
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(item);
+        }
         let size = (self.inner.size)(&item);
         let mut queues = self.inner.queues.lock().unwrap();
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(item);
+        }
         if queues.bytes.saturating_add(size) > self.inner.budget {
             return Err(item);
         }

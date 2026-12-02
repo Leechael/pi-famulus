@@ -26,9 +26,17 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+const PUSH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+type BufferedPush = (Push, usize);
+
 pub(crate) struct Client {
     socket: MeshStream,
-    pushes: VecDeque<Push>,
+    pushes: VecDeque<BufferedPush>,
+    push_bytes: usize,
+    // Set before the request write and cleared only by its correlated reply.
+    // Cancelling `call` therefore poisons this sequential stream.
+    in_flight: bool,
 }
 
 #[cfg(test)]
@@ -132,12 +140,21 @@ impl Client {
             struct Ready { #[serde(rename = "type")] kind: String, v: u8, root: String, device: String }
             let Ready { kind, v, root: admitted_root, device: admitted_device } = read(&mut ws).await.map_err(|_| DialError::Admission)?;
             if kind != "relay_ready" || v != VERSION || admitted_root != root || admitted_device != identity::fingerprint(device.spki()) { return Err(DialError::Admission); }
-            Ok(Self { socket: ws, pushes: VecDeque::new() })
+            Ok(Self {
+                socket: ws,
+                pushes: VecDeque::new(),
+                push_bytes: 0,
+                in_flight: false,
+            })
         }).await.map_err(|_| DialError::Transport)?
     }
 
     pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
-        if let Some(push) = self.pushes.pop_front() {
+        if self.in_flight {
+            return Err(Invalid);
+        }
+        if let Some((push, bytes)) = self.pushes.pop_front() {
+            self.push_bytes = self.push_bytes.saturating_sub(bytes);
             return Ok(push);
         }
         read(&mut self.socket).await
@@ -151,20 +168,24 @@ impl Client {
             #[serde(flatten)]
             outcome: Outcome,
         }
-        self.socket
-            .send(wire::frame(&request).ok_or(Invalid)?)
-            .await
-            .map_err(|_| Invalid)?;
+        if self.in_flight {
+            return Err(Invalid);
+        }
+        let frame = wire::frame(&request).ok_or(Invalid)?;
+        self.in_flight = true;
+        self.socket.send(frame).await.map_err(|_| Invalid)?;
         let reply: Reply = loop {
             let raw = text(&mut self.socket).await?;
             if let Ok(reply) = serde_json::from_str::<Reply>(&raw) {
                 break reply;
             }
-            if self.pushes.len() == 4 {
+            let bytes = raw.len();
+            if self.push_bytes.saturating_add(bytes) > PUSH_QUEUE_BYTES {
                 return Err(Invalid);
             }
-            self.pushes
-                .push_back(serde_json::from_str(&raw).map_err(|_| Invalid)?);
+            let push = serde_json::from_str(&raw).map_err(|_| Invalid)?;
+            self.pushes.push_back((push, bytes));
+            self.push_bytes += bytes;
         };
         if !reply.rpc_reply
             || reply.id != request.id()
@@ -191,6 +212,7 @@ impl Client {
                 return Err(Invalid);
             }
         }
+        self.in_flight = false;
         Ok(reply.outcome)
     }
 

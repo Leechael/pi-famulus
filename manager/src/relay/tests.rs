@@ -1,4 +1,4 @@
-use super::serve::{self, Observer, Phase};
+use super::serve::{self, Gate, Observer, Phase};
 
 pub(crate) mod delivery_wire;
 mod directory_wire;
@@ -70,6 +70,8 @@ pub(crate) struct Fixture {
     task: JoinHandle<std::io::Result<()>>,
     events: mpsc::Receiver<Phase>,
     faults: Arc<Faults>,
+    pub(crate) request_gate: Arc<Gate>,
+    pub(crate) write_gate: Arc<Gate>,
     pub(crate) db: PathBuf,
     clock: Clock,
     pub(crate) addr: SocketAddr,
@@ -97,6 +99,8 @@ impl Fixture {
         let (stop, stopped) = oneshot::channel();
         let (obs, events) = mpsc::channel(64);
         let faults = Arc::new(Faults::default());
+        let request_gate = Arc::new(Gate::default());
+        let write_gate = Arc::new(Gate::default());
         let task = tokio::spawn(serve::run(
             listener,
             relay,
@@ -106,6 +110,8 @@ impl Fixture {
             Observer {
                 events: obs,
                 faults: faults.clone(),
+                request_gate: request_gate.clone(),
+                write_gate: write_gate.clone(),
             },
             stopped,
         ));
@@ -114,6 +120,8 @@ impl Fixture {
             task,
             events,
             faults,
+            request_gate,
+            write_gate,
             db,
             clock,
             addr,
@@ -671,6 +679,43 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
     })
     .await
     .expect("replacement or shutdown did not complete");
+}
+
+#[tokio::test]
+async fn relay_replacement_preempts_an_incumbent_stalled_in_reply_write() {
+    timeout(TEST_LIMIT, async {
+        let fixture = Fixture::start().await;
+        let mut incumbent = fixture.admit().await;
+        let (writing, _release) = fixture.write_gate.arm();
+        incumbent
+            .send(text(json!({"type":"list","v":1,"id":"stalled-reply"})))
+            .await
+            .unwrap();
+        writing.await.unwrap();
+
+        let mut replacement = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        replacement
+            .send(text(hello(
+                &fixture.root(),
+                fixture.mesh.credential.as_bytes(),
+            )))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(1), reply(&mut replacement))
+            .await
+            .expect("replacement waited behind the incumbent socket write");
+        assert_eq!(ready["type"], "relay_ready");
+        assert!(incumbent
+            .next()
+            .await
+            .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

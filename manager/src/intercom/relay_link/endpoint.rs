@@ -169,19 +169,15 @@ pub(super) async fn submit(
             submission,
         },
     )
-    .await
+    .await?
     {
-        Ok(Outcome::EndpointQueued { message_id, .. }) if message_id == mid => "queued",
-        Ok(Outcome::Error { code, .. }) => match code.as_str() {
+        Outcome::EndpointQueued { message_id, .. } if message_id == mid => "queued",
+        Outcome::Error { code, .. } => match code.as_str() {
             "not_found" => "not_found",
             "invalid_argument" => "invalid_argument",
             _ => "unavailable",
         },
-        _ => {
-            return Ok(Ok(
-                json!({"message_id":mid,"status":"unknown","authority":"relay","last_hop":LAST_HOP}),
-            ))
-        }
+        _ => return Err(Invalid),
     };
     rt.with_ingress(|db| db.update_endpoint(&h.scope, &mid, Some(status), now))
         .map_err(|_| Invalid)?

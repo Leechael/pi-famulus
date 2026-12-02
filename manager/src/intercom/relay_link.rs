@@ -282,7 +282,7 @@ async fn drive(
     refresh.tick().await;
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let deliveries = relay_lanes(&rt, &handle);
+    let (deliveries, mut delivery_failed) = relay_lanes(&rt, &handle);
     let mut posts = tokio::task::JoinSet::<(_, endpoint::Finish)>::new();
     let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
     endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -323,11 +323,17 @@ async fn drive(
                     Push::Deliver(deliver) => {
                         let target = deliver.routing.to_session.clone();
                         if let Err(deliver) = deliveries.push(&target, deliver) {
-                            log_relay_rejection(&deliver, "delivery lane full");
+                            log_relay_rejection(&deliver, "delivery lane full; reconnecting to release claim");
+                            return Err(Invalid);
                         }
                     }
                     Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
                 },
+                failed = delivery_failed.recv() => {
+                    if failed.is_some() {
+                        return Err(Invalid);
+                    }
+                }
                 done = posts.join_next(), if !posts.is_empty() => {
                     let (claim, finish) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
                     let (receipt, unknown) = finish.parts();
@@ -364,8 +370,6 @@ async fn drive(
     };
     tokio::select! { biased; _ = stopped.changed() => {}, _ = stop.changed() => {}, _ = closing.changed() => {}, _ = run => {} }
     drop(inbox);
-    deliveries.shutdown().await;
-    posts.shutdown().await;
     // A lost or unfinished RPC leaves unsent rows in SQLite for reconnect.
     if *stop.borrow() || *closing.borrow() {
         let _ = tokio::time::timeout(
@@ -373,7 +377,11 @@ async fn drive(
             flush(&rt, &handle, &mut client),
         ).await;
     }
+    // Release server-side delivery claims before waiting for local side
+    // effects to settle. The supervisor reconnects only after this drain.
     drop(client);
+    deliveries.shutdown().await;
+    drain_posts(&mut posts).await;
     let mut state = rt.state.lock().unwrap();
     if state
         .incoming
@@ -383,6 +391,19 @@ async fn drive(
         .is_some_and(|h| h.generation == handle.generation)
     {
         state.incoming.replay.relay = None;
+    }
+}
+
+async fn drain_posts<T: 'static>(posts: &mut tokio::task::JoinSet<T>) {
+    if tokio::time::timeout(Duration::from_secs(11), async {
+        while posts.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        // HTTP requests own a 10s timeout. If that boundary regresses, keep
+        // the side effect alive without holding reconnect teardown forever.
+        posts.detach_all();
     }
 }
 
@@ -396,14 +417,22 @@ fn log_relay_rejection(deliver: &crate::relay::wire::Deliver, reason: &str) {
     );
 }
 
-fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::relay::wire::Deliver> {
+fn relay_lanes(
+    rt: &Shared,
+    handle: &Handle,
+) -> (
+    super::delivery::Lanes<crate::relay::wire::Deliver>,
+    mpsc::Receiver<()>,
+) {
     let rt = rt.clone();
     let handle = handle.clone();
-    super::delivery::session_lanes(
+    let (failed, failures) = mpsc::channel(1);
+    let lanes = super::delivery::session_lanes(
         |deliver| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
         Arc::new(move |deliver| {
             let rt = rt.clone();
             let handle = handle.clone();
+            let failed = failed.clone();
             Box::pin(async move {
                 // No reservation until a worker takes the item. Full or
                 // abandoned queues leave relay ciphertext eligible to retry.
@@ -419,7 +448,8 @@ fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::re
                 match validated {
                     Ok((verified, label, frame)) => {
                         if rt.inject_replay(verified, &label, &frame).await == replay::InjectionOutcome::ProvenNoWrite {
-                            log_relay_rejection(&deliver, "local injection did not write");
+                            log_relay_rejection(&deliver, "local injection did not write; reconnecting to release claim");
+                            let _ = failed.try_send(());
                         }
                     }
                     Err(_) => log_relay_rejection(&deliver, "validation or replay gate"),
@@ -427,7 +457,8 @@ fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::re
             })
         }),
         Arc::new(|_| {}),
-    )
+    );
+    (lanes, failures)
 }
 
 async fn publish(rt: &Shared, h: &Handle, client: &mut Client) -> Result<(), Invalid> {

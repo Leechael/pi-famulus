@@ -569,7 +569,7 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     });
     route_dir.refresh(vec![listed_manifest(&dir, &receiver, &ann, other).unwrap()], NOW).unwrap();
     let other_target = route_dir.resolve(&format!("{other}@{recv_fp}"), NOW).unwrap();
-    let lanes = relay_lanes(&rt, &handle);
+    let (lanes, mut lane_failures) = relay_lanes(&rt, &handle);
     assert!(lanes.push(TARGET, make_delivery(&sender, "first-lane-item", &pinned)).is_ok());
     let first = next(&mut rx).await;
     assert!(lanes.push(TARGET, make_delivery(&sender, "second-lane-item", &pinned)).is_ok());
@@ -593,7 +593,34 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
             tokio::task::yield_now().await;
         }
     }).await.unwrap();
+
+    // A definitive local no-write must make the live relay generation retire
+    // so its server-side claim can be released. The exact delivery remains
+    // reusable and does not overtake earlier work in its target lane.
+    let retryable = make_delivery(&sender, "lane-no-write", &pinned);
+    let (dead, dead_rx) = mpsc::channel(1);
+    drop(dead_rx);
+    let live = {
+        let mut state = rt.state.lock().unwrap();
+        std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
+    };
+    assert!(lanes.push(TARGET, retryable.clone()).is_ok());
+    assert!(tokio::time::timeout(LIMIT, lane_failures.recv())
+        .await
+        .unwrap()
+        .is_some());
+    rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
+    assert!(lanes.push(TARGET, retryable).is_ok());
+    let retried = next(&mut rx).await;
+    assert_eq!(retried.value["body"], MARKER);
+    retried.written.unwrap().send(Ok(())).unwrap();
     lanes.shutdown().await;
+    assert!(
+        e2ee::validate(&rt, &handle, &keys, &make_delivery(&sender, "lane-no-write", &pinned))
+            .await
+            .is_err(),
+        "settled retry remained replayable"
+    );
 
     let exact_routing = make_delivery(&sender, "outer-mismatch", &pinned);
     let exact_routing_wire = serde_json::to_vec(&exact_routing).unwrap();
