@@ -3,6 +3,7 @@ use super::*;
 use crate::clock::Clock;
 use crate::intercom::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
 use std::path::PathBuf;
+use std::time::Duration;
 
 struct TestPath(PathBuf);
 
@@ -109,7 +110,7 @@ fn manifest_fixture(
             tenant_id: lease.tenant_id().into(),
             owner_device_id: lease.device_id().into(),
             sequence,
-            signed_expires_at_ms: 10_000_000_000,
+            signed_expires_at_ms: lease.credential().not_after_ms,
             signed_bytes: sequence.to_be_bytes().to_vec(),
             signer_credential: lease.credential().clone(),
         },
@@ -141,7 +142,7 @@ fn receipt_fixture(
     use sha2::{Digest, Sha256};
     DeliveryReceipt {
         lease: lease.clone(),
-        proof: RecipientProof {
+        proof: VerifiedRecipientProof {
             tenant_id: lease.tenant_id().into(),
             message_id: id.into(),
             origin_device_id: "sender".into(),
@@ -151,6 +152,38 @@ fn receipt_fixture(
             envelope_commitment: Sha256::digest(payload).into(),
             signed_bytes: vec![91, 173, 240],
         },
+    }
+}
+
+// Only this test module can stand in for the not-yet-built verifier.
+fn reverify_fixture(input: &DeliveryReceipt, lease: &ConnectionLease) -> DeliveryReceipt {
+    let proof = &input.proof;
+    DeliveryReceipt {
+        lease: lease.clone(),
+        proof: VerifiedRecipientProof {
+            tenant_id: proof.tenant_id.clone(),
+            message_id: proof.message_id.clone(),
+            origin_device_id: proof.origin_device_id.clone(),
+            recipient_device_id: proof.recipient_device_id.clone(),
+            to_session: proof.to_session.clone(),
+            status: proof.status,
+            envelope_commitment: proof.envelope_commitment,
+            signed_bytes: proof.signed_bytes.clone(),
+        },
+    }
+}
+
+fn stored_proof_fixture(input: &DeliveryReceipt) -> StoredRecipientProof {
+    let proof = &input.proof;
+    StoredRecipientProof {
+        tenant_id: proof.tenant_id.clone(),
+        message_id: proof.message_id.clone(),
+        origin_device_id: proof.origin_device_id.clone(),
+        recipient_device_id: proof.recipient_device_id.clone(),
+        to_session: proof.to_session.clone(),
+        status: proof.status,
+        envelope_commitment: proof.envelope_commitment,
+        signed_bytes: proof.signed_bytes.clone(),
     }
 }
 
@@ -168,11 +201,23 @@ fn receipt_for_attempt(
     receipt
 }
 
+fn envelope_sender_fixture(lease: &ConnectionLease) -> VerifiedEnvelopeSender {
+    VerifiedEnvelopeSender {
+        tenant_id: lease.tenant_id().into(),
+        device_id: lease.device_id().into(),
+        credential: lease.credential().clone(),
+    }
+}
+
 fn message(id: &str, to: &str, payload: &[u8]) -> NewMessage {
     NewMessage {
         id: id.into(),
         signed_sender_device_id: "sender".into(),
-        sender_credential: device("tenant", "sender", 10_000_000_000).credential,
+        envelope_sender: VerifiedEnvelopeSender {
+            tenant_id: "tenant".into(),
+            device_id: "sender".into(),
+            credential: device("tenant", "sender", 10_000_000_000).credential,
+        },
         expected_recipient_device_id: "recipient".into(),
         signed_created_at_ms: 1_000,
         signed_expires_at_ms: 1_000 + QUEUE_TTL_MS + CLOCK_SKEW_MS,
@@ -225,6 +270,7 @@ fn store_debug_output_redacts_payloads_and_nonces() {
         signed_created_at_ms: 1_000,
         signed_expires_at_ms: 2_000,
         dispatch_deadline_ms: 1_500,
+        store_created_at_ms: 1_000,
         to_session: "pi/target".into(),
         from_session: None,
         reply_to: None,
@@ -387,7 +433,7 @@ async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
             &sender,
             NewMessage {
                 signed_expires_at_ms: 2_000,
-                sender_credential: sender.credential().clone(),
+                envelope_sender: envelope_sender_fixture(&sender),
                 ..message("expires", "pi/recipient", b"opaque")
             },
         )
@@ -431,7 +477,7 @@ async fn sqlite_store_rejects_submit_at_sender_expiry_equality() {
                 &sender,
                 NewMessage {
                     signed_expires_at_ms: 2_000,
-                    sender_credential: sender.credential().clone(),
+                    envelope_sender: envelope_sender_fixture(&sender),
                     ..message("at-boundary", "pi/recipient", b"opaque")
                 }
             )
@@ -596,6 +642,7 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
                 &intruder,
                 NewMessage {
                     signed_sender_device_id: "intruder".into(),
+                    envelope_sender: envelope_sender_fixture(&intruder),
                     ..message("foreign", "pi/recipient", b"bad")
                 }
             )
@@ -603,13 +650,20 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
         Err(StoreError::NotFound)
     );
     let mut spoofed = message("spoof", "pi/recipient", b"bad");
+    spoofed.envelope_sender = envelope_sender_fixture(&sender);
     spoofed.from_session = Some("pi/bystander".into());
     assert_eq!(
         store.submit(&sender, spoofed).await,
         Err(StoreError::NotFound)
     );
     let outcome = store
-        .submit(&sender, message("legit", "pi/recipient", b"good"))
+        .submit(
+            &sender,
+            NewMessage {
+                envelope_sender: envelope_sender_fixture(&sender),
+                ..message("legit", "pi/recipient", b"good")
+            },
+        )
         .await
         .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
@@ -910,7 +964,7 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
 #[tokio::test]
 async fn sqlite_store_retries_busy_startup_migration() {
     let path = TestPath::new("busy-migration");
-    version_two_fixture(&path, false);
+    legacy_schema_fixture(&path, 2, false);
     let competitor = rusqlite::Connection::open(&path.0).unwrap();
     competitor
         .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
@@ -1247,7 +1301,7 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
             &sender,
             NewMessage {
                 signed_expires_at_ms: 2_000,
-                sender_credential: sender.credential().clone(),
+                envelope_sender: envelope_sender_fixture(&sender),
                 ..message("renewal", "pi/recipient", b"opaque")
             },
         )
@@ -1279,7 +1333,7 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
         .await
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
-    let original = device("tenant", "sender", 8_999 + CLOCK_SKEW_MS).credential;
+    let original = device("tenant", "sender", 8_000).credential;
     assert_ne!(sender.credential(), &original);
     publish(&store, &sender, vec![session("pi/sender")])
         .await
@@ -1288,7 +1342,8 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
     let stale = connect(&store, "tenant", "stale", "stale").await;
     let mut request = message("pin", "pi/recipient", b"opaque evidence");
     request.expected_recipient_device_id = stale.device_id().into();
-    request.sender_credential = original.clone();
+    request.envelope_sender.credential = original.clone();
+    request.signed_created_at_ms = 900;
     request.signed_expires_at_ms = 9_000;
     request.from_session = Some("pi/sender".into());
     request.reply_to = Some("pi/return".into());
@@ -1363,14 +1418,18 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
         Err(StoreError::MessageConflict)
     );
     let mut changed_credential = request.clone();
-    changed_credential.sender_credential.signed_bytes.push(0);
+    changed_credential
+        .envelope_sender
+        .credential
+        .signed_bytes
+        .push(0);
     assert_eq!(
         store.submit(&renewed, changed_credential).await,
         Err(StoreError::MessageConflict)
     );
     drop(store);
 
-    let store = SqliteStore::open(&path.0, clock_at(8_999), Policy::default())
+    let store = SqliteStore::open(&path.0, clock_at(7_999), Policy::default())
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "reopened").await;
@@ -1390,9 +1449,10 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
     assert_eq!(attempt.origin_device_id, "sender");
     assert_eq!(attempt.recipient_device_id, "recipient");
     assert_eq!(attempt.sender_credential, original);
-    assert_eq!(attempt.signed_created_at_ms, 1_000);
+    assert_eq!(attempt.store_created_at_ms, 1_000);
+    assert_eq!(attempt.signed_created_at_ms, 900);
     assert_eq!(attempt.signed_expires_at_ms, 9_000);
-    assert_eq!(attempt.dispatch_deadline_ms, 9_000);
+    assert_eq!(attempt.dispatch_deadline_ms, 8_000);
     assert_eq!(attempt.to_session, request.to_session);
     assert_eq!(attempt.from_session, request.from_session);
     assert_eq!(attempt.reply_to, request.reply_to);
@@ -1400,7 +1460,7 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
     assert_eq!(attempt.payload, request.payload);
     drop(store);
 
-    let store = SqliteStore::open(&path.0, clock_at(9_000), Policy::default())
+    let store = SqliteStore::open(&path.0, clock_at(8_000), Policy::default())
         .await
         .unwrap();
     let recipient = connect(&store, "tenant", "recipient", "at-deadline").await;
@@ -1435,7 +1495,7 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         .await
         .unwrap();
     let request = |sender: &ConnectionLease, created, expiry| NewMessage {
-        sender_credential: sender.credential().clone(),
+        envelope_sender: envelope_sender_fixture(sender),
         signed_created_at_ms: created,
         signed_expires_at_ms: expiry,
         ..message("signed-bounds", "pi/recipient", b"opaque")
@@ -1674,7 +1734,11 @@ async fn sqlite_store_rejected_late_proof_closes_window_across_rollback_and_reop
 async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equality() {
     let path = TestPath::new("late-proof");
     let clock = clock_at(1_000);
-    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+    let policy = Policy {
+        queue_ttl: Duration::from_millis(500),
+        ..Policy::default()
+    };
+    let store = SqliteStore::open(&path.0, clock.clone(), policy.clone())
         .await
         .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
@@ -1683,7 +1747,11 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
     publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    for (id, expiry) in [("late", 2_000), ("past", 1_999), ("in-flight", 2_000)] {
+    for (id, expiry) in [
+        ("02-late", 2_000),
+        ("00-past", 1_999),
+        ("01-in-flight", 2_000),
+    ] {
         let request = NewMessage {
             signed_expires_at_ms: expiry,
             ..message(id, "pi/recipient", b"opaque")
@@ -1704,6 +1772,13 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
             .unwrap();
     }
     assert_eq!(deliveries.len(), 3);
+    for attempt in &deliveries {
+        let Outbound::Delivery(attempt) = attempt else {
+            panic!("expected delivery")
+        };
+        assert_eq!(attempt.dispatch_deadline_ms, 1_500);
+        assert!(attempt.signed_expires_at_ms > attempt.dispatch_deadline_ms);
+    }
     clock.manual().unwrap().advance(1_000);
     assert_eq!(store.maintain().await.unwrap().expired, 3);
     let Outbound::Receipt(expired) = store
@@ -1715,7 +1790,7 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
     else {
         panic!("expected receipt")
     };
-    assert_eq!(expired.message_id, "past");
+    assert_eq!(expired.message_id, "00-past");
     assert_eq!(expired.status, MessageStatus::Expired);
     store
         .confirm_outbound(&sender, expired.token)
@@ -1730,33 +1805,35 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
     else {
         panic!("expected expiry")
     };
-    assert_eq!(in_flight.message_id, "in-flight");
+    assert_eq!(in_flight.message_id, "01-in-flight");
     clock.manual().unwrap().advance(CLOCK_SKEW_MS);
 
-    let late = receipt_fixture(&recipient, "late", MessageStatus::Delivered, b"opaque");
+    let late = receipt_fixture(&recipient, "02-late", MessageStatus::Delivered, b"opaque");
     assert_eq!(
-        store.acknowledge(&bystander, late.clone()).await,
+        store
+            .acknowledge(&bystander, reverify_fixture(&late, &recipient))
+            .await,
         Err(StoreError::NotFound)
     );
-    let mut bad = late.clone();
+    let mut bad = reverify_fixture(&late, &recipient);
     bad.proof.envelope_commitment[0] ^= 1;
     assert_eq!(
         store.acknowledge(&recipient, bad).await,
         Err(StoreError::InvalidInput)
     );
-    let mut bad = late.clone();
+    let mut bad = reverify_fixture(&late, &recipient);
     bad.proof.to_session = "pi/wrong".into();
     assert_eq!(
         store.acknowledge(&recipient, bad).await,
         Err(StoreError::InvalidInput)
     );
-    let mut bad = late.clone();
+    let mut bad = reverify_fixture(&late, &recipient);
     bad.proof.origin_device_id = "bystander".into();
     assert_eq!(
         store.acknowledge(&recipient, bad).await,
         Err(StoreError::NotFound)
     );
-    let mut bad = late.clone();
+    let mut bad = reverify_fixture(&late, &recipient);
     bad.proof.recipient_device_id = "bystander".into();
     assert_eq!(
         store.acknowledge(&recipient, bad).await,
@@ -1766,14 +1843,20 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
         store
             .acknowledge(
                 &recipient,
-                receipt_fixture(&recipient, "past", MessageStatus::Delivered, b"opaque")
+                receipt_fixture(&recipient, "00-past", MessageStatus::Delivered, b"opaque")
             )
             .await,
         Err(StoreError::InvalidTransition)
     );
-    store.acknowledge(&recipient, late.clone()).await.unwrap();
-    let read = receipt_fixture(&recipient, "in-flight", MessageStatus::Read, b"opaque");
-    store.acknowledge(&recipient, read.clone()).await.unwrap();
+    store
+        .acknowledge(&recipient, reverify_fixture(&late, &recipient))
+        .await
+        .unwrap();
+    let read = receipt_fixture(&recipient, "01-in-flight", MessageStatus::Read, b"opaque");
+    store
+        .acknowledge(&recipient, reverify_fixture(&read, &recipient))
+        .await
+        .unwrap();
 
     // An expiry already handed to the writer keeps its exact event token.
     store
@@ -1788,13 +1871,14 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
     else {
         panic!("expected proven delivery and read")
     };
-    assert_eq!(delivered.proof.as_ref(), Some(&late.proof));
-    assert_eq!(read_attempt.proof.as_ref(), Some(&read.proof));
+    assert_eq!(delivered.proof.as_ref(), Some(&stored_proof_fixture(&late)));
+    assert_eq!(
+        read_attempt.proof.as_ref(),
+        Some(&stored_proof_fixture(&read))
+    );
     drop(store);
 
-    let store = SqliteStore::open(&path.0, clock, Policy::default())
-        .await
-        .unwrap();
+    let store = SqliteStore::open(&path.0, clock, policy).await.unwrap();
     let sender = connect(&store, "tenant", "sender", "sender-reopened").await;
     let replay = store.claim_outbound(&sender, 2).await.unwrap();
     let [
@@ -1804,8 +1888,11 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
     else {
         panic!("expected proof backfill")
     };
-    assert_eq!(delivered.proof.as_ref(), Some(&late.proof));
-    assert_eq!(read_attempt.proof.as_ref(), Some(&read.proof));
+    assert_eq!(delivered.proof.as_ref(), Some(&stored_proof_fixture(&late)));
+    assert_eq!(
+        read_attempt.proof.as_ref(),
+        Some(&stored_proof_fixture(&read))
+    );
     store
         .confirm_outbound(&sender, delivered.token.clone())
         .await
@@ -1838,7 +1925,7 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
             &second,
             NewMessage {
                 signed_sender_device_id: second.device_id().into(),
-                sender_credential: second.credential().clone(),
+                envelope_sender: envelope_sender_fixture(&second),
                 ..message("same", "pi/recipient", b"second")
             },
         )
@@ -1855,7 +1942,7 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
     assert_eq!(b.payload, b"second");
     let proof_a = receipt_for_attempt(&recipient, a, MessageStatus::Delivered);
     let proof_b = receipt_for_attempt(&recipient, b, MessageStatus::Delivered);
-    let mut swapped = proof_a.clone();
+    let mut swapped = reverify_fixture(&proof_a, &recipient);
     swapped.proof.origin_device_id = proof_b.proof.origin_device_id.clone();
     assert_eq!(
         store.acknowledge(&recipient, swapped).await,
@@ -1869,26 +1956,24 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
         .await
         .unwrap();
     assert_eq!(
-        store.acknowledge(&renewed, proof_a.clone()).await,
+        store
+            .acknowledge(&renewed, reverify_fixture(&proof_a, &recipient))
+            .await,
         Err(StoreError::StaleConnection)
     );
-    let mut verified_a = proof_a;
-    verified_a.lease = renewed.clone();
     store
-        .acknowledge(&renewed, verified_a.clone())
+        .acknowledge(&renewed, reverify_fixture(&proof_a, &renewed))
         .await
         .unwrap();
-    let mut verified_b = proof_b;
-    verified_b.lease = renewed.clone();
     store
-        .acknowledge(&renewed, verified_b.clone())
+        .acknowledge(&renewed, reverify_fixture(&proof_b, &renewed))
         .await
         .unwrap();
 
     let for_a = store.claim_outbound(&first, 1).await.unwrap();
     let for_b = store.claim_outbound(&second, 1).await.unwrap();
     assert!(
-        matches!(for_a.as_slice(), [Outbound::Receipt(a)] if a.proof.as_ref() == Some(&verified_a.proof))
+        matches!(for_a.as_slice(), [Outbound::Receipt(a)] if a.proof.as_ref() == Some(&stored_proof_fixture(&proof_a)))
     );
     // B was queued by A's older row. It must receive its own Accepted before Delivered.
     let [Outbound::Receipt(accepted)] = for_b.as_slice() else {
@@ -1901,20 +1986,24 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
         .unwrap();
     let for_b = store.claim_outbound(&second, 1).await.unwrap();
     assert!(
-        matches!(for_b.as_slice(), [Outbound::Receipt(b)] if b.proof.as_ref() == Some(&verified_b.proof))
+        matches!(for_b.as_slice(), [Outbound::Receipt(b)] if b.proof.as_ref() == Some(&stored_proof_fixture(&proof_b)))
     );
 }
 
-fn version_two_fixture(path: &TestPath, populated: bool) {
+fn legacy_schema_fixture(path: &TestPath, version: i64, populated: bool) {
     let db = rusqlite::Connection::open(&path.0).unwrap();
     db.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
-        INSERT INTO schema_migrations VALUES (1, 0), (2, 0);").unwrap();
+        INSERT INTO schema_migrations VALUES (1, 0);").unwrap();
     db.execute_batch(include_str!("migrations/001_initial.sql"))
         .unwrap();
-    db.execute_batch(include_str!(
-        "migrations/002_global_maintenance_indexes.sql"
-    ))
-    .unwrap();
+    if version == 2 {
+        db.execute_batch(include_str!(
+            "migrations/002_global_maintenance_indexes.sql"
+        ))
+        .unwrap();
+        db.execute("INSERT INTO schema_migrations VALUES (2, 0)", [])
+            .unwrap();
+    }
     if populated {
         db.execute_batch("INSERT INTO tenants VALUES ('t', 0);
             INSERT INTO devices(tenant_id, device_id, credential_not_after_ms, last_seen_at_ms) VALUES ('t', 'd', 5000, 0);
@@ -1926,9 +2015,18 @@ fn version_two_fixture(path: &TestPath, populated: bool) {
 }
 
 #[tokio::test]
+async fn sqlite_store_refuses_populated_schema_v1_without_touching_its_rows() {
+    populated_legacy_schema_is_refused(1).await;
+}
+
+#[tokio::test]
 async fn sqlite_store_refuses_populated_legacy_schema_without_touching_its_rows() {
+    populated_legacy_schema_is_refused(2).await;
+}
+
+async fn populated_legacy_schema_is_refused(version: i64) {
     let path = TestPath::new("old-populated");
-    version_two_fixture(&path, true);
+    legacy_schema_fixture(&path, version, true);
     assert!(matches!(
         SqliteStore::open(&path.0, clock_at(1_000), Policy::default()).await,
         Err(StoreError::Migration)
@@ -1938,7 +2036,7 @@ async fn sqlite_store_refuses_populated_legacy_schema_without_touching_its_rows(
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        2
+        version
     );
     assert_eq!(
         db.query_row("SELECT online FROM sessions", [], |r| r.get::<_, i64>(0))
@@ -1956,7 +2054,7 @@ async fn sqlite_store_refuses_populated_legacy_schema_without_touching_its_rows(
 #[tokio::test]
 async fn sqlite_store_upgrades_empty_legacy_schema() {
     let path = TestPath::new("old-empty");
-    version_two_fixture(&path, false);
+    legacy_schema_fixture(&path, 2, false);
     let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
         .await
         .unwrap();
@@ -1996,11 +2094,23 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
         .await
         .unwrap();
     store
-        .submit(&a_sender, message("shared-id", "pi/shared", b"tenant-a"))
+        .submit(
+            &a_sender,
+            NewMessage {
+                envelope_sender: envelope_sender_fixture(&a_sender),
+                ..message("shared-id", "pi/shared", b"tenant-a")
+            },
+        )
         .await
         .unwrap();
     store
-        .submit(&b_sender, message("shared-id", "pi/shared", b"tenant-b"))
+        .submit(
+            &b_sender,
+            NewMessage {
+                envelope_sender: envelope_sender_fixture(&b_sender),
+                ..message("shared-id", "pi/shared", b"tenant-b")
+            },
+        )
         .await
         .unwrap();
     let a = store.claim_outbound(&a_recipient, 1).await.unwrap();
@@ -2153,13 +2263,145 @@ async fn sqlite_store_unswept_due_rows_do_not_affect_reads_or_dedup() {
 }
 
 #[tokio::test]
+async fn sqlite_store_requires_retention_to_cover_queue_and_double_skew() {
+    let path = TestPath::new("short-retention");
+    let ttl = 500;
+    let minimum = ttl + 2 * CLOCK_SKEW_MS;
+    let make_policy = |retention| Policy {
+        queue_ttl: Duration::from_millis(ttl),
+        terminal_retention: Duration::from_millis(retention),
+        ..Policy::default()
+    };
+    assert!(matches!(
+        SqliteStore::open(&path.0, clock_at(1_000), make_policy(minimum - 1)).await,
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(!path.0.exists());
+    assert!(
+        SqliteStore::open(&path.0, clock_at(1_000), make_policy(minimum))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_rechecks_original_envelope_sender_bindings_and_validity() {
+    let path = TestPath::new("envelope-signer");
+    let clock = clock_at(1_000_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let now = clock.now_ms();
+    let mut req = NewMessage {
+        signed_created_at_ms: now,
+        signed_expires_at_ms: now + 100,
+        ..message("credential-bound", "pi/recipient", b"opaque")
+    };
+    let mut wrong = req.clone();
+    wrong.envelope_sender.tenant_id = "other-root".into();
+    assert_eq!(
+        store.submit(&sender, wrong).await,
+        Err(StoreError::InvalidInput)
+    );
+    let mut wrong = req.clone();
+    wrong.envelope_sender.device_id = "other-signer".into();
+    assert_eq!(
+        store.submit(&sender, wrong).await,
+        Err(StoreError::InvalidInput)
+    );
+
+    req.envelope_sender.credential.not_before_ms = now + CLOCK_SKEW_MS + 1;
+    req.signed_created_at_ms = now + 1;
+    assert_eq!(
+        store.submit(&sender, req.clone()).await,
+        Err(StoreError::CredentialExpired)
+    );
+    req.signed_created_at_ms = now;
+    req.envelope_sender.credential.not_before_ms = now + CLOCK_SKEW_MS;
+    req.envelope_sender.credential.not_after_ms = now + CLOCK_SKEW_MS + 100;
+    store.submit(&sender, req.clone()).await.unwrap();
+    let deadline = req.envelope_sender.credential.not_after_ms + CLOCK_SKEW_MS;
+    clock.resume_at(deadline - 1);
+    assert!(
+        store
+            .submit(&sender, req.clone())
+            .await
+            .unwrap()
+            .deduplicated
+    );
+    clock.resume_at(deadline);
+    assert_eq!(
+        store.submit(&sender, req).await,
+        Err(StoreError::CredentialExpired)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_rejects_creation_past_trusted_clock_skew() {
+    let path = TestPath::new("future-creation");
+    let now = 1_000;
+    let store = SqliteStore::open(&path.0, clock_at(now), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let mut request = message("future", "pi/recipient", b"opaque");
+    request.signed_created_at_ms = now + CLOCK_SKEW_MS + 1;
+    assert_eq!(
+        store.submit(&sender, request.clone()).await,
+        Err(StoreError::InvalidInput)
+    );
+    request.signed_created_at_ms -= 1;
+    assert!(!store.submit(&sender, request).await.unwrap().deduplicated);
+}
+
+#[tokio::test]
+async fn sqlite_store_rejects_trusted_now_skew_overflow() {
+    let path = TestPath::new("future-creation-overflow");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = store
+        .connect(
+            device("tenant", "sender", i64::MAX as u64),
+            ConnectionId("sender".into()),
+        )
+        .await
+        .unwrap();
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let mut request = message("duplicate-at-overflow", "pi/recipient", b"opaque");
+    request.envelope_sender.credential =
+        device("tenant", "sender", i64::MAX as u64 - CLOCK_SKEW_MS).credential;
+    store.submit(&sender, request.clone()).await.unwrap();
+    clock.resume_at(i64::MAX as u64 - 1);
+    assert_eq!(
+        store.submit(&sender, request).await,
+        Err(StoreError::InvalidInput)
+    );
+}
+
+#[tokio::test]
 async fn sqlite_store_bounds_gc_batches_and_retains_cutoff_equality() {
     let path = TestPath::new("bounded-gc");
     let clock = clock_at(1_000);
     let policy = Policy {
-        terminal_retention: std::time::Duration::from_millis(500),
+        queue_ttl: Duration::from_millis(500),
+        terminal_retention: Duration::from_millis(500 + 2 * CLOCK_SKEW_MS),
         ..Policy::default()
     };
+    let retention = policy.terminal_retention.as_millis() as u64;
     let store = SqliteStore::open(&path.0, clock.clone(), policy)
         .await
         .unwrap();
@@ -2197,11 +2439,38 @@ async fn sqlite_store_bounds_gc_batches_and_retains_cutoff_equality() {
             .await
             .unwrap();
     }
-    clock.manual().unwrap().advance(500);
+    clock.manual().unwrap().advance(retention);
     assert_eq!(store.maintain().await.unwrap().collected, 0);
+    clock.manual().unwrap().advance(1);
+    assert_eq!(
+        store.maintain().await.unwrap().collected,
+        0,
+        "retention alone cannot collect a signed tombstone"
+    );
+    assert_eq!(
+        store
+            .submit(
+                &sender,
+                message("message-00", "pi/recipient-00", b"changed")
+            )
+            .await,
+        Err(StoreError::MessageConflict)
+    );
+    clock.resume_at(1_000 + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS);
+    assert_eq!(
+        store.maintain().await.unwrap().collected,
+        0,
+        "receipt deadline is inclusive"
+    );
     clock.manual().unwrap().advance(1);
     assert_eq!(store.maintain().await.unwrap().collected, 64);
     assert_eq!(store.maintain().await.unwrap().collected, 6);
+    let reused = NewMessage {
+        signed_created_at_ms: clock.now_ms(),
+        signed_expires_at_ms: clock.now_ms() + 100,
+        ..message("message-00", "pi/recipient-00", b"changed")
+    };
+    assert!(!store.submit(&sender, reused).await.unwrap().deduplicated);
 }
 
 #[tokio::test]
@@ -2209,8 +2478,8 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
     let path = TestPath::new("terminal-expiry-race");
     let clock = clock_at(1_000);
     let policy = Policy {
-        queue_ttl: std::time::Duration::from_millis(500),
-        terminal_retention: std::time::Duration::from_millis(500),
+        queue_ttl: Duration::from_millis(500),
+        terminal_retention: Duration::from_millis(500 + 2 * CLOCK_SKEW_MS),
         ..Policy::default()
     };
     let store = SqliteStore::open(&path.0, clock.clone(), policy)
@@ -2285,17 +2554,59 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
         )
         .await
         .unwrap();
-    clock.manual().unwrap().advance(500);
+    clock.manual().unwrap().advance(500 + 2 * CLOCK_SKEW_MS);
     let maintenance = store.maintain().await.unwrap();
     assert_eq!(maintenance.expired, 0);
     assert_eq!(maintenance.collected, 0);
     clock.manual().unwrap().advance(1);
-    assert_eq!(store.maintain().await.unwrap().collected, 2);
-    assert!(
+    assert_eq!(store.maintain().await.unwrap().collected, 1);
+    assert_eq!(
         store
             .submit(&sender, message("ack-wins", "pi/recipient", b"replacement"))
+            .await,
+        Err(StoreError::MessageConflict)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_manifest_requires_exact_lease_credential_and_limits_expiry() {
+    let path = TestPath::new("manifest-credential");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let lease = connect(&store, "tenant", "device", "device").await;
+    let signed = manifest_fixture(&lease, 1, vec![session("pi/owned")]);
+    let mut wrong = signed.clone();
+    wrong.evidence.signer_credential.signed_bytes.push(1);
+    assert_eq!(
+        store.replace_sessions(&lease, wrong).await,
+        Err(StoreError::InvalidInput)
+    );
+    let mut overlong = signed.clone();
+    overlong.evidence.signed_expires_at_ms += 1;
+    assert_eq!(
+        store.replace_sessions(&lease, overlong).await,
+        Err(StoreError::InvalidInput)
+    );
+    assert!(
+        store
+            .list_sessions(&lease)
             .await
-            .is_ok()
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .replace_sessions(&lease, signed.clone())
+            .await
+            .unwrap()
+            .applied,
+        ["pi/owned"]
+    );
+    assert_eq!(
+        store.list_sessions(&lease).await.unwrap().manifests,
+        [signed.evidence]
     );
 }
 
@@ -2318,7 +2629,6 @@ async fn sqlite_store_manifest_sequence_and_evidence_are_atomic_across_reopen() 
     );
     signed.evidence.signed_expires_at_ms = 2_000;
     signed.evidence.signed_bytes = vec![190, 239, 0, 91];
-    signed.evidence.signer_credential.signed_bytes = vec![190, 239, 190, 239];
     assert_eq!(
         store
             .replace_sessions(&owner, signed.clone())
@@ -2419,10 +2729,24 @@ async fn sqlite_store_list_overflow_is_typed_and_never_partial() {
         store.list_sessions(&device).await.unwrap().sessions.len(),
         2
     );
-    publish(&store, &other, vec![session("c")]).await.unwrap();
+    publish(
+        &store,
+        &other,
+        vec![session("c"), session("f"), session("g")],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         store.list_sessions(&device).await,
         Err(StoreError::ListOverflow)
+    );
+    assert_eq!(
+        store.list_work(),
+        super::sqlite::ListWork {
+            preflight_rows: 3,
+            decoded_rows: 0,
+            decoded_bytes: 0
+        }
     );
     store.disconnect(&other).await.unwrap();
     assert_eq!(
@@ -2436,6 +2760,14 @@ async fn sqlite_store_list_overflow_is_typed_and_never_partial() {
     assert_eq!(
         store.list_sessions(&device).await,
         Err(StoreError::ListOverflow)
+    );
+    assert_eq!(
+        store.list_work(),
+        super::sqlite::ListWork {
+            preflight_rows: 1,
+            decoded_rows: 0,
+            decoded_bytes: 0
+        }
     );
 
     // Count actual UTF-8 bytes (not code points) even without large signed evidence.
@@ -2454,6 +2786,19 @@ async fn sqlite_store_list_overflow_is_typed_and_never_partial() {
     let list = store.list_sessions(&other).await.unwrap();
     assert_eq!(list.sessions.len(), 1);
     assert_eq!(list.sessions[0].id, "e");
+    assert_eq!(
+        store.list_work().decoded_rows,
+        2,
+        "the probe must count the successful row and manifest"
+    );
+    assert!(store.list_work().decoded_bytes > 0);
+}
+
+#[test]
+fn store_default_list_budget_has_room_for_multiple_maximal_snapshots() {
+    let policy = Policy::default();
+    assert_eq!(policy.max_list_rows, 8 * policy.max_snapshot_rows);
+    assert_eq!(policy.max_list_bytes, 8 * policy.max_snapshot_bytes);
 }
 
 #[tokio::test]
