@@ -1245,7 +1245,9 @@ fn mesh_idle_subscribe_notifies_when_the_peer_session_is_idle() {
     leaf.let_pass(500);
     wait_listed(&leaf, "pi/root-session");
     wait_member(&leaf);
-    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    let wrong = watcher.call(json!({"op":"subscribe_idle","to":"pi/root-session@root"}));
+    assert_ne!(wrong["ok"], true, "wrong label admitted a watch: {wrong}");
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session@rooty"}));
     assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
     let id = subscribed["subscription_id"].as_str().unwrap().to_string();
     target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);

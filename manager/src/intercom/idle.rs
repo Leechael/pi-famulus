@@ -206,17 +206,60 @@ fn cancel_record(
         terminal(records, id, "unavailable", now).unwrap_or(record),
     ))
 }
-fn target_row(rows: &[Value], target: &str) -> Result<Value, String> {
-    if let Some(row) = rows.iter().find(|row| str_field(row, "id") == target) {
+/// A session reference as seen by the caller. A qualifier is the exact
+/// directory owner (a mesh link label for a remote row), not a name filter.
+#[derive(Clone, Copy)]
+pub(super) struct SessionTarget<'a> {
+    pub(super) token: &'a str,
+    pub(super) id: &'a str,
+    label: Option<&'a str>,
+}
+impl<'a> SessionTarget<'a> {
+    pub(super) fn parse(token: &'a str) -> Self {
+        // Split only a qualified session ID; names may contain '@', and a
+        // machine label can itself be a full machine ID (name@host).
+        let (id, label) = token
+            .split_once('@')
+            .filter(|(id, _)| valid_intercom_id(id))
+            .map_or((token, None), |(id, label)| (id, Some(label)));
+        Self { token, id, label }
+    }
+    pub(super) fn is_qualified(self) -> bool {
+        self.label.is_some()
+    }
+    pub(super) fn requires_exact_id(self, relay: bool) -> bool {
+        self.is_qualified() || relay && valid_intercom_id(self.id)
+    }
+    pub(super) fn exact_row(self, rows: &[Value]) -> Result<Option<&Value>, String> {
+        let mut matches = rows.iter().filter(|row| {
+            !self.id.is_empty()
+                && str_field(row, "id") == self.id
+                && self.label.is_none_or(|label| {
+                    !label.is_empty() && str_field(row, "machine_id") == label
+                })
+        });
+        let row = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("target {:?} is ambiguous", self.token));
+        }
+        Ok(row)
+    }
+}
+fn target_row(rows: &[Value], token: &str, relay: bool) -> Result<Value, String> {
+    let target = SessionTarget::parse(token);
+    if let Some(row) = target.exact_row(rows)? {
         return Ok(row.clone());
     }
-    let mut matches = rows.iter().filter(|row| str_field(row, "name") == target);
-    let row = matches
-        .next()
-        .cloned()
-        .ok_or_else(|| format!("unknown idle target {target:?}"))?;
-    if matches.any(|other| other["id"] != row["id"]) {
-        return Err(format!("target {target:?} is ambiguous"));
+    let unknown = || format!("unknown idle target {token:?}");
+    // A caller-qualified ID (or a canonical ID received from a peer) must
+    // never pick a different session by name.
+    if target.requires_exact_id(relay) {
+        return Err(unknown());
+    }
+    let mut matches = rows.iter().filter(|row| str_field(row, "name") == token);
+    let row = matches.next().cloned().ok_or_else(unknown)?;
+    if matches.next().is_some() {
+        return Err(format!("target {token:?} is ambiguous"));
     }
     Ok(row)
 }
@@ -274,7 +317,7 @@ impl Runtime {
             return Err("idle subscription id must be a UUID".into());
         }
         let (rows, routes) = self.directory_with_routes().await;
-        let row = target_row(&rows, target)?;
+        let row = target_row(&rows, target, !relay_origin.is_empty())?;
         let target = str_field(&row, "id").to_string();
         let origin = rows
             .iter()
@@ -1202,21 +1245,57 @@ mod tests {
             json!({"id":"pi/actual","name":"other"}),
             json!({"id":"pi/other","name":"pi/actual"}),
         ];
-        assert_eq!(target_row(&rows, "pi/actual").unwrap()["id"], "pi/actual");
+        assert_eq!(
+            target_row(&rows, "pi/actual", false).unwrap()["id"],
+            "pi/actual"
+        );
         let rows = vec![
             json!({"id":"pi/actual","name":"actual"}),
             json!({"id":"pi/other","name":"pi/actual"}),
         ];
-        assert_eq!(target_row(&rows, "pi/actual").unwrap()["id"], "pi/actual");
+        assert_eq!(
+            target_row(&rows, "pi/actual", false).unwrap()["id"],
+            "pi/actual"
+        );
     }
     #[test]
     fn target_resolution_accepts_exact_slash_names_but_not_partial_names() {
         let rows = vec![json!({"id":"pi/actual","name":"project/target"})];
         assert_eq!(
-            target_row(&rows, "project/target").unwrap()["id"],
+            target_row(&rows, "project/target", false).unwrap()["id"],
             "pi/actual"
         );
-        assert!(target_row(&rows, "project").is_err());
+        assert!(target_row(&rows, "project", false).is_err());
+    }
+    #[test]
+    fn target_resolution_accepts_at_sign_in_a_bare_name() {
+        let rows = vec![json!({"id":"pi/actual","name":"project@team"})];
+        assert_eq!(
+            target_row(&rows, "project@team", false).unwrap()["id"],
+            "pi/actual"
+        );
+    }
+    #[test]
+    fn qualified_target_requires_an_exact_session_id_and_machine_label() {
+        let rows = vec![
+            json!({"id":"pi/actual","machine_id":"office@host"}),
+            json!({"id":"pi/actual","machine_id":"other"}),
+            json!({"id":"pi/decoy","name":"pi/actual@wrong","machine_id":"office@host"}),
+        ];
+        let row = target_row(&rows, "pi/actual@office@host", false).unwrap();
+        assert_eq!(row["id"], "pi/actual");
+        assert_eq!(row["machine_id"], "office@host");
+        for target in ["pi/actual@wrong", "pi/actual@office", "pi/act@office@host"] {
+            assert!(target_row(&rows, target, false).is_err(), "resolved {target}");
+        }
+        assert!(target_row(&rows, "pi/actual", false)
+            .unwrap_err()
+            .contains("ambiguous"));
+    }
+    #[test]
+    fn relayed_target_id_never_falls_back_to_a_name() {
+        let rows = vec![json!({"id":"pi/other","name":"pi/missing"})];
+        assert!(target_row(&rows, "pi/missing", true).is_err());
     }
     #[test]
     fn expired_remote_watch_releases_its_target_child() {
