@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -15,7 +17,6 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 const BIN: &str = env!("CARGO_BIN_EXE_pi-famulus");
@@ -63,7 +64,7 @@ impl Setup {
     }
 
     fn spawn(&self) -> tokio::process::Child {
-        let mut command = Command::new(BIN);
+        let mut command = tokio::process::Command::from(common::command(BIN));
         command
             .args(["relay", "serve", "--config"])
             .arg(self.dir.join("relay.json"))
