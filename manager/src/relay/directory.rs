@@ -20,6 +20,8 @@ struct SequencePin {
     document: [u8; 32],
     credential: [u8; 32],
     not_after: u64,
+    #[serde(default)]
+    has_endpoints: bool,
 }
 
 impl SequencePin {
@@ -31,6 +33,7 @@ impl SequencePin {
             document: manifest::digest(&e.signed_bytes),
             credential: manifest::digest(&e.signer_credential.signed_bytes),
             not_after: e.signer_credential.not_after_ms,
+            has_endpoints: doc.rows().iter().any(|row| row.endpoint.is_some()),
         }
     }
 }
@@ -56,6 +59,7 @@ pub(crate) struct Target {
     expires: u64,
     spki: Vec<u8>,
     prekey: Option<VerifiedPrekey>,
+    endpoint: Option<super::endpoint::Advertisement>,
 }
 
 impl Target {
@@ -70,6 +74,10 @@ impl Target {
     }
     pub(crate) fn prekey(&self) -> Option<&VerifiedPrekey> {
         self.prekey.as_ref()
+    }
+
+    pub(crate) fn endpoint(&self) -> Option<&super::endpoint::Advertisement> {
+        self.endpoint.as_ref()
     }
 
     pub(crate) fn belongs_to(&self, root: &[u8]) -> bool {
@@ -153,7 +161,7 @@ impl Directory {
                         return Err(Invalid);
                     }
                     dependencies_changed.insert(device.clone());
-                } else if now < prior.expires
+                } else if (now < prior.expires || next.has_endpoints || prior.has_endpoints)
                     && (next.sequence < prior.sequence
                         || (next.sequence == prior.sequence && next.document != prior.document))
                 {
@@ -228,7 +236,8 @@ impl Directory {
                 .cloned()
                 .ok_or(Invalid);
         };
-        if !manifest::session_id(session) {
+        let is_endpoint = super::endpoint::valid_id(session);
+        if !is_endpoint && !manifest::session_id(session) {
             return Err(Invalid);
         }
         let device =
@@ -265,16 +274,22 @@ impl Directory {
         let entry = self
             .visible
             .get(&device)
-            .or_else(|| self.cached.get(&device))
+            .or_else(|| (!is_endpoint).then(|| self.cached.get(&device)).flatten())
             .ok_or(Invalid)?;
         let pin = self.sequences.get(&device).ok_or(Invalid)?;
+        let endpoint = entry.rows.iter().find(|row| row.id == session)
+            .and_then(|row| row.endpoint.clone())
+            .filter(|ep| now < ep.expires_at_ms);
+        if is_endpoint && endpoint.is_none() {
+            return Err(Invalid);
+        }
         let offline_pin = manifest::fingerprint(selector)
             && entry.signed.contains(session)
             && entry
                 .prekey
                 .as_ref()
                 .is_some_and(|key| now < key.not_after_ms());
-        if now >= pin.expires || !(live(&device, session) || offline_pin) {
+        if now >= pin.expires || !(is_endpoint || live(&device, session) || offline_pin) {
             return Err(Invalid);
         }
         Ok(Target {
@@ -284,7 +299,8 @@ impl Directory {
             credential: pin.credential,
             expires: pin.expires,
             spki: entry.spki.clone(),
-            prekey: entry.prekey.clone(),
+            prekey: if is_endpoint { None } else { entry.prekey.clone() },
+            endpoint,
         })
     }
 
@@ -292,6 +308,7 @@ impl Directory {
     pub(crate) fn pin_bare(&mut self, verified_handle: Target, now: u64) -> Result<(), Invalid> {
         let now = self.observe(now);
         if !verified_handle.belongs_to(&self.root)
+            || verified_handle.endpoint().is_some()
             || now >= verified_handle.expires
             || self
                 .sequences
@@ -325,7 +342,8 @@ impl Directory {
             .flat_map(|(device, e)| {
                 e.rows
                     .iter()
-                    .filter(|row| e.online.contains(&row.id))
+                    .filter(move |row| row.endpoint.as_ref()
+                        .map_or_else(|| e.online.contains(&row.id), |ep| now < ep.expires_at_ms))
                     .map(|row| (device.clone(), e.name.clone(), row.clone()))
             })
             .collect()
@@ -333,6 +351,13 @@ impl Directory {
 
     pub(crate) fn still_pinned(&mut self, target: &Target, now: u64) -> bool {
         let now = self.observe(now);
+        if let Some(ep) = target.endpoint() {
+            return target.belongs_to(&self.root) && now < ep.expires_at_ms
+                && self.sequences.get(target.device()).is_some_and(|pin| pin.credential == target.credential)
+                && self.visible.get(target.device()).is_some_and(|entry| entry.rows.iter().any(|row|
+                    row.endpoint.as_ref().is_some_and(|current|
+                        current.address == ep.address && current.machine == ep.machine && now < current.expires_at_ms)));
+        }
         target.belongs_to(&self.root)
             && now < target.expires
             && self

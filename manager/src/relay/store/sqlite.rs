@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SCHEMA_VERSION: i64 = 3;
+mod endpoints;
+
+const SCHEMA_VERSION: i64 = 4;
+const ENDPOINTS: &str = include_str!("migrations/004_endpoint_inbox.sql");
 const ORIGIN_SCOPED_MESSAGES: &str = include_str!("migrations/003_origin_scoped_messages.sql");
 const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
 const GLOBAL_MAINTENANCE_INDEXES: &str =
@@ -350,9 +353,19 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
                 .map_err(map_migration_error)?;
             tx.execute(
                 "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
-                params![SCHEMA_VERSION, crate::proto::now_ms() as i64],
+                params![3, crate::proto::now_ms() as i64],
             )
             .map_err(map_migration_error)?;
+            tx.commit().map_err(map_migration_error)
+        })?;
+    }
+    if current < 4 {
+        run_with_busy_retry(connection, |connection| {
+            let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            tx.execute_batch(ENDPOINTS).map_err(map_migration_error)?;
+            tx.execute("INSERT INTO schema_migrations VALUES (4, ?1)", [crate::proto::now_ms() as i64])
+                .map_err(map_migration_error)?;
             tx.commit().map_err(map_migration_error)
         })?;
     }
@@ -746,11 +759,11 @@ impl Store for SqliteStore {
         connection: &ConnectionLease,
         manifest: VerifiedManifest,
     ) -> Result<SnapshotResult, StoreError> {
-        let VerifiedManifest { evidence, sessions } = manifest;
+        let VerifiedManifest { evidence, sessions, endpoints } = manifest;
         let expiry = checked_i64(evidence.signed_expires_at_ms)?;
         let not_before = checked_i64(evidence.signer_credential.not_before_ms)?;
         let not_after = checked_i64(evidence.signer_credential.not_after_ms)?;
-        if sessions.len() > self.policy.max_snapshot_rows
+        if sessions.len().saturating_add(endpoints.len()) > self.policy.max_snapshot_rows
             || evidence.signed_bytes.is_empty()
             || evidence.signer_credential.signed_bytes.is_empty()
             || not_before >= not_after
@@ -823,6 +836,7 @@ impl Store for SqliteStore {
                 )
                 .map_err(map_sql_error)?;
             let mut result = SnapshotResult::default();
+            endpoints::replace(transaction, &lease, &endpoints, &mut result)?;
             for session in &sessions {
                 let owner: Option<String> = transaction
                     .query_row(
@@ -881,7 +895,10 @@ impl Store for SqliteStore {
                         + octet_length(s.metadata_json) AS bytes
                     FROM sessions s JOIN device_manifests m
                       ON m.tenant_id = s.tenant_id AND m.device_id = s.owner_device_id
-                    WHERE s.tenant_id = ?1 AND s.online = 1 AND m.signed_expires_at_ms > ?2 LIMIT ?3
+                    WHERE s.tenant_id = ?1 AND s.online = 1 AND m.signed_expires_at_ms > ?2
+                    UNION ALL SELECT e.owner_device_id, octet_length(e.endpoint_id)
+                    FROM endpoint_directory e WHERE e.tenant_id = ?1 AND e.expires_at_ms > ?2
+                    LIMIT ?3
                  )
                  SELECT COUNT(*), COALESCE(SUM(visible.bytes), 0) + (
                     SELECT COALESCE(SUM(octet_length(m.signed_bytes) + octet_length(m.signer_credential)
@@ -919,8 +936,10 @@ impl Store for SqliteStore {
                     "SELECT m.tenant_id, m.device_id, m.sequence, m.signed_expires_at_ms,
                         m.signed_bytes, m.signer_credential, m.signer_not_before_ms, m.signer_not_after_ms
                      FROM device_manifests m WHERE m.tenant_id = ?1 AND m.signed_expires_at_ms > ?2
-                       AND EXISTS(SELECT 1 FROM sessions s WHERE s.tenant_id = m.tenant_id
+                       AND (EXISTS(SELECT 1 FROM sessions s WHERE s.tenant_id = m.tenant_id
                          AND s.owner_device_id = m.device_id AND s.online = 1)
+                         OR EXISTS(SELECT 1 FROM endpoint_directory e WHERE e.tenant_id = m.tenant_id
+                         AND e.owner_device_id = m.device_id AND e.expires_at_ms > ?2))
                      ORDER BY m.device_id",
                 ).map_err(map_sql_error)?;
                 let rows = statement.query_map(params![lease.tenant_id, now], |row| {
@@ -1302,6 +1321,7 @@ impl Store for SqliteStore {
             timed_transaction(database, &clock, |transaction, now| {
                 let expired = expire_due(transaction, now)?;
                 let cutoff = now.saturating_sub(retention);
+                endpoints::maintain(transaction, now, cutoff)?;
                 let collected = transaction
                     .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE, now])
                     .map_err(map_sql_error)?;

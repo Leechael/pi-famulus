@@ -272,6 +272,9 @@ impl super::Runtime {
             }
         };
         let origin = super::str_field(&frame, "reply_to");
+        let marked_body = (frame["unverified_source"] == true).then(|| format!(
+            "[Unverified endpoint source: {}]\n{}",
+            super::str_field(&frame, "from"), super::str_field(&frame, "body")));
         let result = match super::str_field(target, "harness") {
             "pi" => if pinned {
                 self.push_native_snapshot(target, frame.clone(), fence)
@@ -285,7 +288,7 @@ impl super::Runtime {
                     .send(
                         target,
                         origin,
-                        super::str_field(&frame, "body"),
+                        marked_body.as_deref().unwrap_or_else(|| super::str_field(&frame, "body")),
                         mode,
                         mid,
                         fence,

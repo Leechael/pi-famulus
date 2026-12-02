@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::store::SessionAdvertisement;
+use super::endpoint::{self, Address};
 use super::store::{ManifestEvidence, MemberCredentialEvidence};
 use crate::intercom::mesh::{
     handshake::{base64_decode, base64_encode},
@@ -25,6 +26,10 @@ pub(crate) struct Row {
     pub harness: String,
     // Whitelist public row fields; private/local metadata has no wire slot.
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plaintext: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<endpoint::Advertisement>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,6 +145,7 @@ impl Verified {
             .document
             .rows
             .into_iter()
+            .filter(|row| row.endpoint.is_none())
             .map(|row| SessionAdvertisement {
                 id: row.id,
                 name: row.name,
@@ -187,11 +193,24 @@ pub(crate) fn verify(
         || doc.rows.len() > MAX_ROWS
         || !doc.rows.windows(2).all(|rows| rows[0].id < rows[1].id)
         || !doc.rows.iter().all(|row| {
-            session_id(&row.id)
-                && !row.harness.is_empty()
-                && row.harness != "webhook"
-                && row.harness.len() <= 4096
-                && !row.harness.chars().any(char::is_control)
+            match &row.endpoint {
+                Some(ep) => row.plaintext == Some(true)
+                    && row.harness == "webhook"
+                    && row.cwd.is_none()
+                    && row.name.as_deref() == row.id.strip_prefix("webhook/")
+                    && ep.address.id == row.id
+                    && ep.address.owner == doc.device
+                    && ep.address.valid()
+                    && ep.machine == member.machine
+                    && now < ep.expires_at_ms
+                    && ep.expires_at_ms <= doc.expires_at_ms,
+                None => row.plaintext.is_none()
+                    && session_id(&row.id)
+                    && !row.harness.is_empty()
+                    && row.harness != "webhook"
+                    && row.harness.len() <= 4096
+                    && !row.harness.chars().any(char::is_control),
+            }
         })
     {
         return Err(Invalid);
@@ -236,7 +255,29 @@ pub(crate) struct Publisher<'a> {
     pub credential: &'a [u8],
 }
 
+pub(crate) fn endpoint_row(address: Address, machine: &str) -> Row {
+    Row {
+        name: address.id.strip_prefix("webhook/").map(str::to_owned),
+        id: address.id.clone(),
+        harness: "webhook".into(),
+        cwd: None,
+        plaintext: Some(true),
+        endpoint: Some(endpoint::Advertisement {
+            address,
+            machine: machine.to_owned(),
+            expires_at_ms: 0, // set and signed with the snapshot's exact expiry
+        }),
+    }
+}
+
 impl Publisher<'_> {
+    pub(crate) fn publish_endpoints(
+        &self, now: u64, rows: Vec<Row>,
+    ) -> Result<Vec<u8>, Invalid> {
+        let member = member(self.root, self.credential.to_vec(), now)?;
+        self.sign_document(self.reserve(now)?, member.evidence.not_after_ms.min(now.saturating_add(15_000)), rows, None, None)
+    }
+
     pub(crate) fn publish_e2ee(
         &self,
         now: u64,
@@ -313,6 +354,11 @@ impl Publisher<'_> {
         prekey_id: Option<[u8; 32]>,
         hpke: Option<Hpke>,
     ) -> Result<Vec<u8>, Invalid> {
+        for row in &mut rows {
+            if let Some(endpoint) = &mut row.endpoint {
+                endpoint.expires_at_ms = expires;
+            }
+        }
         rows.sort_by(|a, b| a.id.cmp(&b.id));
         sign(
             DOMAIN,

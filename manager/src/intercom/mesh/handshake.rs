@@ -121,6 +121,22 @@ impl LocalIdentity {
         ))
     }
 
+    pub(super) fn endpoint_manifest(
+        &self, rt: &crate::intercom::Runtime, now: u64,
+    ) -> Result<Option<(String, String)>, crate::relay::manifest::Invalid> {
+        if rt.cfg.endpoints.is_empty() {
+            return Ok(None);
+        }
+        let rows = crate::intercom::endpoints::rows(rt, self.device_spki(), &self.name)?;
+        let signed = crate::relay::manifest::Publisher {
+            state: self.identity_dir(),
+            root: self.root_spki(),
+            device: &self.device,
+            credential: &self.presentation,
+        }.publish_endpoints(now, rows)?;
+        Ok(Some((base64_encode(&self.presentation), base64_encode(&signed))))
+    }
+
     pub fn identity_dir(&self) -> &Path {
         &self.identity_dir
     }

@@ -510,6 +510,12 @@ impl Port {
                 Ok(json!({}))
             }
             "message_status" => {
+                if let Some((status, updated, inbound)) = self.rt.endpoint_message_status(str_field(req, "message_id")) {
+                    let mut output = json!({"message_id":req["message_id"],"status":status,"updated_at":updated,
+                        "last_hop":crate::relay::endpoint::LAST_HOP});
+                    if inbound { output["unverified_source"] = json!(true); }
+                    return Ok(output);
+                }
                 let mut s = self.rt.state.lock().unwrap();
                 s.prune_deliveries(self.rt.clock.now_ms());
                 if !s.history.contains(str_field(req, "message_id")) {
@@ -519,7 +525,9 @@ impl Port {
                     .messages
                     .get(str_field(req, "message_id"))
                     .ok_or("unknown message id")?;
-                Ok(json!({"message_id":req["message_id"],"status":d.status,"updated_at":d.updated_at}))
+                let mut output = json!({"message_id":req["message_id"],"status":d.status,"updated_at":d.updated_at});
+                super::Runtime::add_message_provenance(d, &mut output);
+                Ok(output)
             }
             "session_name" => {
                 let row = self.rt.resolve(str_field(req, "to")).await?;

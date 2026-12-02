@@ -475,7 +475,7 @@ impl Runtime {
                 // watcher; the authenticated relay validates this snapshot.
                 // Rows cross to the relay, so internal fields (`_`-prefixed
                 // routing state and the host-only pid) must be stripped first.
-                let sessions = super::engine::snapshot_rows_with_webhooks(self, self.directory().await);
+                let sessions = super::engine::snapshot_rows(self.directory().await);
                 let link_id = remote_link.ok_or("remote target has no link provenance")?;
                 let (writer, generation) = {
                     let state = self.state.lock().unwrap();

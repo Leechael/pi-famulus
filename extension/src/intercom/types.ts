@@ -33,6 +33,7 @@ export interface IntercomFrame {
   reply_to?: string;
   message_id?: string;
   last_hop?: string;
+  unverified_source?: boolean;
   status?: string;
   subscription_id?: string;
   sessions?: SessionRow[];

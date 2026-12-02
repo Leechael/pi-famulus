@@ -1602,7 +1602,7 @@ fn mesh_idle_policy_refuses_before_any_subscription_bytes() {
 }
 
 #[test]
-fn mesh_webhook_row_without_plaintext_marker_is_dropped() {
+fn mesh_webhook_row_with_unsigned_plaintext_marker_is_dropped() {
     let mut root = Fixture::new();
     let leaf = Fixture::new();
     provision_root(&root, "rooty");
@@ -1615,7 +1615,7 @@ fn mesh_webhook_row_without_plaintext_marker_is_dropped() {
     rt.block_on(async {
         established
             .send_text(
-                r#"{"type":"snapshot","sessions":[{"id":"webhook/hook","name":"hook","harness":"webhook","status":"idle"}]}"#,
+                r#"{"type":"snapshot","sessions":[{"id":"webhook/hook","name":"hook","harness":"webhook","status":"idle","plaintext":true}]}"#,
             )
             .await
             .unwrap();
@@ -1701,7 +1701,7 @@ fn mesh_send_to_peer_webhook_posts_on_the_host_and_marks_last_hop() {
     let mut sender = leaf.plugin("sender", "idle");
     let sent = sender.ok(json!({
         "op": "send",
-        "to": "webhook/hook",
+        "to": "webhook/hook@rooty",
         "body": "from-leaf",
         "url": "http://127.0.0.1:1/evil",
         "secret": "attacker"

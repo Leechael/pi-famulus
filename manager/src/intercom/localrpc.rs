@@ -143,7 +143,17 @@ async fn connection(rt: Shared, stream: tokio::net::UnixStream) {
             }
         };
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let result = tokio::select! {biased;_=stop.changed()=>break,_=disconnected.changed()=>break,_=closing.changed()=>continue,result=port.handle(&req)=>result};
+        let result = tokio::select! {biased;_=stop.changed()=>break,_=disconnected.changed()=>break,_=closing.changed()=>continue,result=async {
+            if super::str_field(&req, "op") != "endpoint_ingress" {
+                return port.handle(&req).await;
+            }
+            let mut payload = req.clone();
+            let fields = payload.as_object_mut().expect("request object");
+            fields.remove("op");
+            fields.remove("id");
+            let ingress = serde_json::from_value(payload).map_err(|_| "invalid endpoint ingress")?;
+            rt.endpoint_ingress(ingress).await
+        }=>result};
         let mut response = match result {
             Ok(mut v) => {
                 if super::str_field(&v, "error").is_empty() {

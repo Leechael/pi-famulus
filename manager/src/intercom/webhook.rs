@@ -9,11 +9,7 @@ pub(super) async fn webhook(
     body: &str,
     mid: &str,
 ) -> Result<String, String> {
-    let ep = c
-        .endpoints
-        .iter()
-        .find(|v| format!("webhook/{}", v.name) == target)
-        .ok_or("unknown endpoint")?;
+    let ep = super::endpoints::local(c, target).ok_or("unknown endpoint")?;
     post_webhook(
         c, &ep.url, &ep.secret, &ep.auth, &ep.name, origin, body, mid,
     )
@@ -91,6 +87,25 @@ pub(super) async fn post_webhook_message(
     message: &WebhookMessage<'_>,
     clock: &crate::clock::Clock,
 ) -> Result<String, String> {
+    post(endpoint, message, clock, 3).await
+}
+
+/// The relay inbox owns redelivery. A claimed item gets one HTTP attempt;
+/// retrying an ambiguous transport failure could repeat the external effect.
+pub(super) async fn post_claimed_webhook(
+    endpoint: &super::config::Endpoint,
+    message: &WebhookMessage<'_>,
+    clock: &crate::clock::Clock,
+) -> Result<String, String> {
+    post(endpoint, message, clock, 1).await
+}
+
+async fn post(
+    endpoint: &super::config::Endpoint,
+    message: &WebhookMessage<'_>,
+    clock: &crate::clock::Clock,
+    attempts: usize,
+) -> Result<String, String> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     super::config::webhook_url_allowed(&endpoint.url, &endpoint.secret)
@@ -140,7 +155,7 @@ pub(super) async fn post_webhook_message(
         .build()
         .map_err(|e| format!("endpoint {}: {e}", endpoint.name))?;
     let mut error = String::new();
-    for attempt in 0..3 {
+    for attempt in 0..attempts {
         if attempt > 0 {
             clock
                 .sleep(

@@ -122,6 +122,7 @@ pub struct DirectoryEntry {
 pub struct VerifiedManifest {
     evidence: ManifestEvidence,
     sessions: Vec<SessionAdvertisement>,
+    endpoints: Vec<super::endpoint::Advertisement>,
 }
 
 impl fmt::Debug for VerifiedManifest {
@@ -153,8 +154,9 @@ impl fmt::Debug for ManifestEvidence {
 #[cfg(test)]
 impl From<super::manifest::Verified> for VerifiedManifest {
     fn from(verified: super::manifest::Verified) -> Self {
+        let endpoints = verified.rows().iter().filter_map(|row| row.endpoint.clone()).collect();
         let (evidence, sessions) = verified.into_store_parts();
-        Self { evidence, sessions }
+        Self { evidence, sessions, endpoints }
     }
 }
 

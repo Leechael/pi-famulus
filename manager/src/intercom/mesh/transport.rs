@@ -2303,8 +2303,14 @@ async fn publish_snapshot(
             .collect()
     };
     sessions.extend(rt.native.list().await);
-    let rows = engine::snapshot_rows_with_webhooks(rt, sessions);
-    let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
+    let rows = engine::snapshot_rows(sessions);
+    let now = rt.clock.now_ms();
+    let local = rt.state.lock().unwrap().mesh.live_identity.as_ref()
+        .and_then(|slot| slot.read().ok().map(|id| id.clone()));
+    let mut frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
+    if let Some((member, signed)) = local.and_then(|local| local.endpoint_manifest(rt, now).ok().flatten()) {
+        frame["endpoints"] = json!({"member":member, "manifest":signed});
+    }
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
         if !*oversize_logged {
@@ -2313,7 +2319,6 @@ async fn publish_snapshot(
         }
         return true;
     }
-    let now = rt.clock.now_ms();
     if encoded == *last && now.saturating_sub(*last_ms) < SNAPSHOT_REFRESH_MS {
         return true;
     }
@@ -2480,9 +2485,29 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
         return;
     }
     let label = link.mesh_label.clone();
+    let fingerprint = link.mesh_fingerprint.clone();
+    let now = rt.clock.now_ms();
+    let root = state.mesh.live_identity.as_ref().and_then(|slot|
+        slot.read().ok().map(|local| local.root_spki().to_vec()));
+    let signed_endpoints = root.and_then(|root| {
+        use crate::relay::manifest;
+        let bytes = manifest::strict_base64(v["endpoints"]["manifest"].as_str()?).ok()?;
+        let doc = manifest::verify(&root, bytes,
+            manifest::strict_base64(v["endpoints"]["member"].as_str()?).ok()?, now).ok()?;
+        if doc.spki != link.mesh_peer_spki || doc.evidence.signer_credential.not_after_ms != link.connection.peer_not_after {
+            return None;
+        }
+        let seq = doc.evidence.sequence;
+        let digest = manifest::digest(&doc.evidence.signed_bytes);
+        if link.connection.endpoint_snapshot.is_some_and(|(prior, hash)|
+            seq < prior || (seq == prior && digest != hash)) {
+            return None;
+        }
+        Some((seq, digest, doc))
+    });
     let local = state.sessions.keys().cloned().collect::<Vec<_>>();
     let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
-    let filtered: Vec<Value> = sessions
+    let mut filtered: Vec<Value> = sessions
         .into_iter()
         .filter_map(|mut row| {
             if let Some(fields) = row.as_object_mut() {
@@ -2492,12 +2517,8 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
             if sid.is_empty() || !crate::intercom::valid_intercom_id(sid) {
                 return None;
             }
-            let webhook = sid.starts_with("webhook/");
-            if webhook {
-                if str_field(&row, "harness") != "webhook" || row["plaintext"] != true {
-                    return None;
-                }
-            } else if local.iter().any(|id| id == sid) {
+            if sid.starts_with("webhook/") || row["harness"] == "webhook" || row.get("plaintext").is_some()
+                || local.iter().any(|id| id == sid) {
                 return None;
             }
             row["machine_id"] = json!(label);
@@ -2506,6 +2527,21 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
         })
         .collect();
     if let Some(link) = state.links.try_get_mut(id) {
+        if v.get("endpoints").is_none() && link.connection.endpoint_snapshot.is_some() {
+            // Idle subscription can publish a session-only snapshot. It
+            // cannot revoke or extend the last signed endpoint snapshot.
+            filtered.extend(link.connection.directory.iter().filter(|row|
+                row["plaintext"] == true && row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| now < end)).cloned());
+        }
+        if let Some((seq, hash, doc)) = signed_endpoints {
+            link.connection.endpoint_snapshot = Some((seq, hash));
+            filtered.extend(doc.rows().iter().filter_map(|row| {
+                let endpoint = row.endpoint.as_ref()?;
+                Some(json!({"id":row.id,"name":row.name,"harness":"webhook","plaintext":true,
+                    "owner_device":fingerprint,"endpoint_generation":endpoint.address.generation,
+                    "endpoint_expires_at_ms":endpoint.expires_at_ms}))
+            }));
+        }
         link.connection.directory = filtered;
     }
     restamp_mesh_labels(&mut state);
@@ -2603,7 +2639,7 @@ pub(in crate::intercom) async fn handle_mesh_send(
         return super::super::replay::direct(rt, id, generation, v, deliveries);
     }
 
-    if to.strip_prefix("webhook/").is_some_and(|name| rt.cfg.endpoints.iter().any(|ep| ep.name == name)) {
+    if crate::intercom::endpoints::local(&rt.cfg, to).is_some() {
         if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
             return error("refused", &message);
         }
@@ -2611,6 +2647,7 @@ pub(in crate::intercom) async fn handle_mesh_send(
         let delivery = engine::MeshDelivery {
             from_link: id,
             peer_label: label,
+            replay: None,
             frame: json!({"to":to,"message_id":mid,"body":v["body"]}),
             webhook_ack: Some(webhook_ack),
         };

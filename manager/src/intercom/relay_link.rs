@@ -1,5 +1,7 @@
-//! Generation-fenced manager relay link. Application content always uses HPKE.
+//! Generation-fenced relay link: HPKE for devices, separate signed webhook exception.
 mod e2ee;
+mod endpoint;
+pub(super) use endpoint::{authorize_ingress, verify_ingress};
 mod supervisor;
 use super::{
     ingress::{Key, Lifetime, PathTaken},
@@ -75,6 +77,13 @@ pub(super) struct Handle {
 }
 
 enum Command {
+    Endpoint {
+        target: Box<Target>,
+        origin: String,
+        mid: String,
+        body: String,
+        result: oneshot::Sender<Response>,
+    },
     #[cfg(test)]
     Refresh(oneshot::Sender<Result<(), Invalid>>),
     Send {
@@ -182,8 +191,8 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
 async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
     let now = e2ee::local_now(rt)?;
     let p = &handle.config;
-    manifest::member(&p.root, p.credential.clone(), now)?;
-    let rows = rt
+    let member = manifest::member(&p.root, p.credential.clone(), now)?;
+    let mut rows: Vec<_> = rt
         .directory_with_routes()
         .await
         .0
@@ -194,8 +203,11 @@ async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
             harness: str_field(&row, "harness").into(),
             name: row["name"].as_str().map(str::to_owned),
             cwd: row["cwd"].as_str().map(str::to_owned),
+            plaintext: None,
+            endpoint: None,
         })
         .collect();
+    rows.extend(super::endpoints::rows(rt, p.device.spki(), &member.machine)?);
     let publisher = Publisher {
         state: &rt.cfg.state_dir.join("mesh"),
         root: &p.root,
@@ -266,6 +278,9 @@ async fn drive(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deliveries = tokio::task::JoinSet::new();
+    let mut posts = tokio::task::JoinSet::new();
+    let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
+    endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stop = rt.stop.subscribe();
     let mut closing = rt.closing.subscribe();
     let mut changed = rt.state.lock().unwrap().mesh.wake.clone();
@@ -284,6 +299,12 @@ async fn drive(
                         let lost = result.is_err();
                         let _ = reply.send(result);
                         if lost { return Err(Invalid); }
+                    }
+                    Some(Command::Endpoint {target,origin,mid,body,result}) => {
+                        if !result.is_closed() {
+                            let ans = endpoint::submit(&rt,&handle,&mut client,*target,&origin,mid,body).await;
+                            let _ = result.send(ans?);
+                        }
                     }
                     Some(Command::Send {target,routing,body,result}) => {
                         if !result.is_closed() {
@@ -308,6 +329,18 @@ async fn drive(
                     Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
                 },
                 _ = deliveries.join_next(), if !deliveries.is_empty() => {},
+                done = posts.join_next(), if !posts.is_empty() => {
+                    let (claim, receipt) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
+                    let _ = call(&mut client, Request::EndpointFinish {
+                        v: VERSION, id: rpc_id(), claim, receipt,
+                    }).await?;
+                }
+                _ = endpoint_poll.tick(), if matches!(&handle.crypto, Crypto::Hpke(_)) => {
+                    endpoint::poll_receipt(&rt, &handle, &mut client).await?;
+                    if posts.is_empty() && !rt.cfg.endpoints.is_empty() && rt.cfg.remote_messages != "refuse" {
+                        endpoint::claim(&rt, &handle, &mut client, &mut posts).await?;
+                    }
+                }
                 _ = maintenance.tick() => flush(&rt,&handle,&mut client).await?,
                 _ = refresh.tick() => {
                     if matches!(&handle.crypto, Crypto::Hpke(_)) {
@@ -327,6 +360,7 @@ async fn drive(
     drop(client);
     drop(inbox);
     deliveries.shutdown().await;
+    posts.shutdown().await;
     let mut state = rt.state.lock().unwrap();
     if state
         .incoming
@@ -368,7 +402,7 @@ async fn submit(
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
-    if !h.active_config(rt) || !h.directory.lock().unwrap().still_pinned(&target, now) {
+    if target.endpoint().is_some() || !h.active_config(rt) || !h.directory.lock().unwrap().still_pinned(&target, now) {
         return Ok(Err("verified relay route expired or changed"));
     }
     let sub = match &h.crypto {
@@ -637,6 +671,14 @@ pub(super) async fn send(
 ) -> Option<Result<Value, String>> {
     let h = rt.state.lock().unwrap().incoming.replay.relay.clone()?;
     let direct = rt.resolve_with_link(query).await;
+    if query.starts_with("webhook/") {
+        if direct.is_ok() || !query.contains('@') {
+            return None;
+        }
+        let target = h.directory.lock().unwrap().resolve(query, rt.clock.now_ms()).ok()?;
+        target.endpoint()?;
+        return Some(endpoint::send(rt, &h, target, origin, body, mode).await);
+    }
     let root = identity::fingerprint(&h.config.root);
     let (session, device, direct_link, pinned) = match direct {
         Ok((_, None)) => return None,
@@ -842,15 +884,20 @@ pub(super) fn merge(rt: &Runtime, rows: &mut Vec<Value>) {
         .collect();
     for (device, _label, r) in handle.directory.lock().unwrap().rows(rt.clock.now_ms()) {
         if device == own
-            || local.contains(&r.id)
+            || (r.endpoint.is_none() && local.contains(&r.id))
             || mesh.contains(&(root.clone(), device.clone(), r.id.clone()))
         {
             continue;
         }
         // Relay evidence alone cannot establish machine-name uniqueness.
-        rows.push(
-            json!({"id":r.id,"machine_id":device,"name":r.name,"harness":r.harness,"cwd":r.cwd}),
-        );
+        let mut row = json!({"id":r.id,"machine_id":device,"name":r.name,"harness":r.harness,"cwd":r.cwd});
+        if let Some(ep) = r.endpoint {
+            row["plaintext"] = json!(true);
+            row["machine_name"] = json!(ep.machine);
+            row["endpoint_generation"] = json!(ep.address.generation);
+            row["endpoint_expires_at_ms"] = json!(ep.expires_at_ms);
+        }
+        rows.push(row);
     }
 }
 

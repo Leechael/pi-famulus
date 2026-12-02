@@ -175,6 +175,10 @@ impl Client {
                     | (Request::Snapshot { .. }, Outcome::Snapshot { .. })
                     | (Request::Send { .. }, Outcome::Accepted { .. })
                     | (Request::Receipt { .. }, Outcome::ReceiptAck { .. })
+                    | (Request::PlaintextEndpointSubmit { .. }, Outcome::EndpointQueued { .. })
+                    | (Request::EndpointClaim { .. }, Outcome::EndpointClaimed { .. })
+                    | (Request::EndpointFinish { .. }, Outcome::EndpointFinished {})
+                    | (Request::EndpointStatus { .. }, Outcome::EndpointState { .. })
             )
             || matches!(&reply.outcome, Outcome::Accepted { status, .. } if !matches!(status.as_str(), "queued" | "accepted"))
         {
