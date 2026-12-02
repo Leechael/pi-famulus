@@ -119,7 +119,8 @@ pub(super) fn canonical_sqlite(path: &Path) -> io::Result<PathBuf> {
             Ok(canonical)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let parent = path.parent().ok_or_else(invalid)?;
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             let parent = parent.canonicalize().map_err(|_| invalid())?;
             if !parent.is_dir() {
                 return Err(invalid());

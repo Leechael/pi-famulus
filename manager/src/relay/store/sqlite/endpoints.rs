@@ -69,6 +69,14 @@ pub(super) fn maintain(
     })
 }
 
+pub(crate) struct EndpointState {
+    pub(crate) live: bool,
+    pub(crate) owner: String,
+    pub(crate) endpoint: String,
+    pub(crate) receipt: Option<crate::relay::endpoint::Receipt>,
+    pub(crate) unknown: bool,
+}
+
 mod inbox {
     use super::*;
     use crate::relay::endpoint::{Binding, Claim, Item, Receipt, Verified};
@@ -96,18 +104,20 @@ mod inbox {
         pub(crate) async fn submit_endpoint(
             &self,
             lease: &ConnectionLease,
+            root: &str,
             verified: Verified,
         ) -> Result<bool, StoreError> {
             let ttl = i64::try_from(self.policy.queue_ttl.as_millis())
                 .map_err(|_| StoreError::InvalidInput)?;
             let cap = sqlite_limit(self.policy.per_session_cap);
             let max_payload = self.policy.max_payload_bytes;
+            let root = root.to_owned();
             self.endpoint_transaction(lease, move |tx, lease, now| {
                 let binding = verified.binding();
                 let r = verified.route();
                 let ep = &binding.endpoint;
                 let generation = ep.generation.to_string();
-                if binding.root != lease.tenant_id || binding.origin != lease.device_id
+                if binding.root != root || binding.origin != lease.device_id
                     || &verified.member().evidence != lease.credential()
                     || verified.submission().body.len() > max_payload
                     || now >= checked_i64(r.expires_at_ms)?
@@ -154,12 +164,12 @@ mod inbox {
         pub(crate) async fn claim_endpoint(
             &self,
             lease: &ConnectionLease,
-        ) -> Result<Option<Item>, StoreError> {
+        ) -> Result<Option<(String, Item)>, StoreError> {
             self.endpoint_transaction(lease, |tx, lease, now| {
                 let generation = checked_i64(lease.generation)?;
-                let item: Option<(i64, String, String, String, u64)> = tx.query_row(
+                let item = tx.query_row(
                     "SELECT i.position, i.origin_device_id, i.message_id, i.submission,
-                        min(i.expires_at_ms, e.expires_at_ms)
+                        min(i.expires_at_ms, e.expires_at_ms), i.endpoint_id
                      FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
                         AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
                         AND e.endpoint_generation=i.endpoint_generation
@@ -174,15 +184,15 @@ mod inbox {
                      ORDER BY i.position LIMIT 1",
                     params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
                         lease.credential.signed_bytes],
-                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,row_u64(r, 4)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, row_u64(r, 4)?, r.get(5)?)),
                 ).optional().map_err(map_sql_error)?;
-                let Some((position, origin, message_id, submission, dispatch_deadline_ms)) = item else { return Ok(None); };
+                let Some((position, origin, message_id, submission, dispatch_deadline_ms, endpoint)) = item else { return Ok(None); };
                 let nonce = Uuid::new_v4();
                 tx.execute("UPDATE endpoint_inbox SET claim_generation=?2, claim_connection=?3, claim_nonce=?4
                     WHERE position=?1", params![position, generation, &lease.nonce[..], nonce.to_string()])
                     .map_err(map_sql_error)?;
-                Ok(Some(Item { dispatch_deadline_ms, claim: Claim { origin, message_id, nonce },
-                    submission: serde_json::from_str(&submission).map_err(|_| StoreError::Corrupt)? }))
+                Ok(Some((endpoint, Item { dispatch_deadline_ms, claim: Claim { origin, message_id, nonce },
+                    submission: serde_json::from_str(&submission).map_err(|_| StoreError::Corrupt)? })))
             }).await
         }
 
@@ -213,7 +223,7 @@ mod inbox {
                 ).optional().map_err(map_sql_error)?.ok_or(StoreError::NotFound)?;
                 let receipt = receipt.as_ref().map(|receipt| {
                     let binding = Binding {
-                        root: lease.tenant_id.clone(), origin: claim.origin.clone(), message_id: claim.message_id.clone(),
+                        root: crate::intercom::mesh::identity::fingerprint(&root), origin: claim.origin.clone(), message_id: claim.message_id.clone(),
                         endpoint: crate::relay::endpoint::Address { id: endpoint_id, owner: lease.device_id.clone(),
                             generation: generation.parse().map_err(|_| StoreError::Corrupt)? },
                         commitment: commitment.try_into().map_err(|_| StoreError::Corrupt)?,
@@ -234,29 +244,30 @@ mod inbox {
             &self,
             lease: &ConnectionLease,
             message_id: String,
-        ) -> Result<(bool, Option<Receipt>, bool), StoreError> {
+        ) -> Result<EndpointState, StoreError> {
             if !crate::relay::submission::message_id(&message_id) {
                 return Err(StoreError::InvalidInput);
             }
             self.endpoint_transaction(lease, move |tx, lease, now| {
-                let (live, receipt, unknown): (bool, Option<String>, bool) = tx
+                let (live, receipt, owner, endpoint, unknown): (bool, Option<String>, String, String, bool) = tx
                     .query_row(
-                        "SELECT expires_at_ms>?4, receipt, unknown != 0
-                        FROM endpoint_inbox WHERE tenant_id=?1
-                     AND origin_device_id=?2 AND message_id=?3",
+                        "SELECT expires_at_ms>?4, receipt, owner_device_id, endpoint_id,
+                            unknown != 0
+                         FROM endpoint_inbox WHERE tenant_id=?1
+                           AND origin_device_id=?2 AND message_id=?3",
                         params![lease.tenant_id, lease.device_id, message_id, now],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .optional()
                     .map_err(map_sql_error)?
                     .ok_or(StoreError::NotFound)?;
-                Ok((
-                    live,
-                    receipt
+                Ok(EndpointState {
+                    live, owner, endpoint,
+                    receipt: receipt
                         .map(|r| serde_json::from_str(&r).map_err(|_| StoreError::Corrupt))
                         .transpose()?,
                     unknown,
-                ))
+                })
             })
             .await
         }

@@ -347,17 +347,12 @@ pub(crate) struct Ready<'a> {
 }
 
 impl Ready<'_> {
-    pub(crate) fn frame(root: &str, lease: &ConnectionLease) -> Message {
-        let ready = Ready {
+    pub(crate) fn frame(root: &str, lease: &ConnectionLease) -> Option<Message> {
+        frame(&Ready {
             kind: "relay_ready",
             v: VERSION,
             root,
             device: lease.device_id(),
-        };
-        Message::Text(
-            serde_json::to_string(&ready)
-                .expect("relay ready is serializable")
-                .into(),
-        )
+        })
     }
 }

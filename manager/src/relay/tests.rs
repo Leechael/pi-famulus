@@ -77,6 +77,7 @@ pub(crate) struct Fixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
     events: mpsc::Receiver<Phase>,
+    accept_faults: mpsc::UnboundedSender<std::io::ErrorKind>,
     faults: Arc<Faults>,
     pub(crate) request_gate: Arc<Gate>,
     pub(crate) write_gate: Arc<Gate>,
@@ -147,6 +148,7 @@ impl Fixture {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let (obs, events) = mpsc::channel(64);
+        let (accept_faults, injected) = mpsc::unbounded_channel();
         let faults = Arc::new(Faults::default());
         let request_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
@@ -162,6 +164,7 @@ impl Fixture {
                     faults: faults.clone(),
                     request_gate: request_gate.clone(),
                     write_gate: write_gate.clone(),
+                    accept_faults: Some(tokio::sync::Mutex::new(injected)),
                 },
                 options,
             ),
@@ -171,6 +174,7 @@ impl Fixture {
             stop,
             task,
             events,
+            accept_faults,
             faults,
             request_gate,
             write_gate,
@@ -293,6 +297,60 @@ fn oversized_frame_write_accepts_only_transport_errors() {
     assert!(!transport_write_closed(&Error::Protocol(
         ProtocolError::SendAfterClosing,
     )));
+}
+
+#[tokio::test]
+async fn relay_listener_retries_accept_errors_without_stopping_peers() {
+    timeout(TEST_LIMIT, async {
+        use std::io::ErrorKind::*;
+        let mut f = Fixture::start().await;
+        let mut peer = f.admit().await;
+        for kind in [Interrupted, ConnectionAborted, OutOfMemory] {
+            f.accept_faults.send(kind).unwrap();
+            while f.events.recv().await.expect("listener stopped on transient accept error") != Phase::AcceptRetry {}
+        }
+        peer.send(text(json!({"type":"list","v":1,"id":"alive"}))).await.unwrap();
+        assert_eq!(reply(&mut peer).await["id"], "alive");
+        let _fresh = f.admit().await;
+        // A stop during accept backoff must not wait for any external socket.
+        f.accept_faults.send(Interrupted).unwrap();
+        while f.events.recv().await.unwrap() != Phase::AcceptRetry {}
+        f.stop().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_listener_isolates_a_panicking_connection_task() {
+    use crate::relay::policy::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct PanicOnce(Arc<AtomicBool>);
+    impl Authenticator for PanicOnce {
+        fn authenticate(&self, verified: &VerifiedAdmission, tenant: &str) -> Result<Option<Principal>, PolicyError> {
+            assert!(!self.0.swap(false, Ordering::Relaxed), "injected task panic");
+            MemberAuthenticator.authenticate(verified, tenant)
+        }
+    }
+
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let f = Fixture::start_with(temp, mesh, vec![root],
+            RelayPolicy::new(PanicOnce(gate.clone()), InNetwork, tenants)).await;
+        let mut peer = f.admit().await;
+        // A task-level I/O failure (EOF during TLS) must also be isolated.
+        drop(TcpStream::connect(f.addr).await.unwrap());
+        gate.store(true, Ordering::Relaxed);
+        let mut bad = f.dial(&f.mesh.device, f.pin).await.unwrap();
+        bad.send(text(hello(&f.root(), f.mesh.credential.as_bytes()))).await.unwrap();
+        assert!(bad.next().await.is_none_or(|frame| frame.is_err()));
+        peer.send(text(json!({"type":"list","v":1,"id":"alive"}))).await.unwrap();
+        assert_eq!(reply(&mut peer).await["id"], "alive");
+        let _fresh = f.admit().await;
+        f.stop().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]

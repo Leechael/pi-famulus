@@ -156,9 +156,13 @@ async fn relay_config_rejects_insecure_database_permissions() {
 #[tokio::test]
 async fn relay_serve_starts_real_sqlite_listener_and_joins_on_sigterm() {
     let fixture = Setup::new();
-    fixture.write(&fixture.config());
-    // Restart against the same on-disk DB and TLS pin after graceful shutdown.
-    for _ in 0..2 {
+    // Restart against the same DB and TLS pin, this time with an explicit opt-in.
+    for opt_in in [false, true] {
+        let mut config = fixture.config();
+        if opt_in {
+            config["plaintext_endpoints"] = json!(true);
+        }
+        fixture.write(&config);
         let mut child = fixture.spawn();
         let pid = child.id().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -181,7 +185,10 @@ async fn relay_serve_starts_real_sqlite_listener_and_joins_on_sigterm() {
 
         let db_path = fixture.dir.join("relay.sqlite");
         assert!(db_path.is_file());
-        assert_eq!(fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let db = rusqlite::Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -208,8 +215,6 @@ async fn relay_serve_starts_real_sqlite_listener_and_joins_on_sigterm() {
         let other = fixture.output().await;
         assert!(!other.status.success());
         assert!(other.stdout.is_empty());
-        fixture.write(&fixture.config());
-
         let mut plain = TcpStream::connect(addr).await.unwrap();
         plain
             .write_all(b"GET /relay/v1 HTTP/1.1\r\nAuthorization: Bearer invalid\r\n\r\n")

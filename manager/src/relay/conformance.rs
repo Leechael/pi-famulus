@@ -5,7 +5,7 @@ use super::{
     client::{Client, DialError},
     manifest::{self, Publisher, Row},
     policy::{EnrolledTenants, InNetwork, MemberAuthenticator, RelayPolicy},
-    serve::{self, Observer},
+    serve::{self, Observer, Options},
     store::{
         recipient_receipt::{Binding, Status},
         sqlite::SqliteStore,
@@ -89,7 +89,7 @@ impl Listener {
             admission,
             store,
             clock.clone(),
-            Observer::default(),
+            (Observer::default(), Options::default()),
             stopped,
         ));
         Self {
