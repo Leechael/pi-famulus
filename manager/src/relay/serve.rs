@@ -1,20 +1,23 @@
 use super::admission::{Principal, Roots};
-use super::store::{ConnectionId, ConnectionLease, Store, sqlite::SqliteStore};
+use super::store::{
+    sqlite::{relay_connect::RelayStore, SqliteStore},
+    ConnectionId, ConnectionLease,
+};
 use super::wire::{self, Hello, Ready, Request};
 use crate::clock::Clock;
-use crate::intercom::mesh::handshake::{MeshStream, PreWebSocket, RelayTls, rpk_server_config};
+use crate::intercom::mesh::handshake::{rpk_server_config, MeshStream, PreWebSocket, RelayTls};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use rustls::{ServerConfig, sign::CertifiedKey};
+use rustls::{sign::CertifiedKey, ServerConfig};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(test)]
 use tokio::sync::mpsc;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::sync::{oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
 const HANDSHAKE_TIME: Duration = Duration::from_secs(15);
@@ -30,6 +33,7 @@ const ADMITTED_LIMIT: usize = 128;
 pub(super) enum Phase {
     TlsProof,
     MemberVerified,
+    ConnectWaiting,
     ConnectCommitted,
     ReadyQueued,
     ReadyWritten,
@@ -57,7 +61,7 @@ struct ActorSlot {
 struct Relay {
     roots: Roots,
     tls: Arc<ServerConfig>,
-    store: SqliteStore,
+    store: RelayStore,
     clock: Clock,
     seen_time: AtomicU64,
     observer: Observer,
@@ -80,7 +84,7 @@ pub(super) async fn run(
         roots: Roots::new(roots).map_err(|_| std::io::Error::other("invalid relay trust roots"))?,
         tls: rpk_server_config(identity)
             .map_err(|_| std::io::Error::other("invalid relay identity"))?,
-        store,
+        store: RelayStore::new(store),
         clock,
         seen_time: AtomicU64::new(0),
         observer,
@@ -160,7 +164,31 @@ impl Relay {
             return;
         }
         let id = ConnectionId(uuid::Uuid::new_v4().to_string());
-        let Ok(lease) = self.store.connect(principal.into(), id.clone()).await else {
+        let (prepared, mut grant) = oneshot::channel();
+        let connect = self
+            .store
+            .connect(principal.into(), id.clone(), prepared, deadline);
+        tokio::pin!(connect);
+        self.observer.emit(Phase::ConnectWaiting);
+        let commit = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep_until(deadline) => return,
+            _ = socket.early_input() => {
+                // No commit grant can follow this branch.
+                let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+                return;
+            }
+            grant = &mut grant => match grant {
+                Ok(commit) => commit,
+                Err(_) => return,
+            },
+            _ = &mut connect => return,
+        };
+        if commit.send(()).is_err() {
+            return;
+        }
+        let Ok(Ok(lease)) = timeout_at(deadline, &mut connect).await else {
             return;
         };
         let key = (lease.tenant_id().to_owned(), lease.device_id().to_owned());
@@ -243,7 +271,10 @@ impl Relay {
             return;
         }
         if actors.get(&key).is_some_and(|slot| slot.id == id) {
-            let _ = self.store.disconnect(&lease).await;
+            let by = shutdown
+                .borrow()
+                .unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
+            let _ = timeout_at(by, self.store.disconnect(&lease, by)).await;
             actors.remove(&key);
         }
     }

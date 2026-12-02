@@ -1,7 +1,7 @@
 use super::*;
 use crate::clock::Clock;
 use crate::intercom::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
-use rusqlite::{Connection, Error as SqlError, ErrorCode, OptionalExtension, Transaction, params};
+use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -176,9 +176,9 @@ fn validate_policy(policy: &Policy) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn run_with_busy_retry<T, F>(connection: &mut Connection, operation: F) -> Result<T, StoreError>
+fn run_with_busy_retry<T, F>(connection: &mut Connection, mut operation: F) -> Result<T, StoreError>
 where
-    F: Fn(&mut Connection) -> Result<T, StoreError>,
+    F: FnMut(&mut Connection) -> Result<T, StoreError>,
 {
     for delay_ms in BUSY_BACKOFFS_MS {
         match operation(connection) {
@@ -571,6 +571,135 @@ fn delivery_token(
     }
 }
 
+#[cfg(test)] // Only the in-process relay may use the prepared connect handoff before 4b.
+pub(in crate::relay) mod relay_connect;
+
+fn connect_bounds(
+    device: &AuthenticatedDevice,
+    id: &ConnectionId,
+) -> Result<(i64, i64), StoreError> {
+    validate_text(&device.tenant_id)?;
+    validate_text(&device.device_id)?;
+    validate_text(&id.0)?;
+    let not_before = checked_i64(device.credential.not_before_ms)?;
+    let not_after = checked_i64(device.credential.not_after_ms)?;
+    if device.credential.signed_bytes.is_empty()
+        || device.credential.signed_bytes.len() > 16 * 1024
+        || not_before >= not_after
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok((not_before, not_after))
+}
+
+fn connect_device(
+    transaction: &Transaction<'_>,
+    now: i64,
+    device: &AuthenticatedDevice,
+    connection_id: &ConnectionId,
+    (not_before, not_after): (i64, i64),
+) -> Result<ConnectionLease, StoreError> {
+    if now < not_before || now >= not_after {
+        return Err(StoreError::CredentialExpired);
+    }
+    transaction
+        .execute(
+            "INSERT INTO tenants(id, created_at_ms) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
+            params![device.tenant_id, now],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "INSERT INTO devices(tenant_id, device_id, credential_not_after_ms, online, last_seen_at_ms)\n                     VALUES (?1, ?2, ?3, 0, ?4) ON CONFLICT (tenant_id, device_id) DO NOTHING",
+            params![device.tenant_id, device.device_id, not_after, now],
+        )
+        .map_err(map_sql_error)?;
+    let prior_generation: i64 = transaction
+        .query_row(
+            "SELECT active_generation FROM devices WHERE tenant_id = ?1 AND device_id = ?2",
+            params![device.tenant_id, device.device_id],
+            |row| row.get(0),
+        )
+        .map_err(map_sql_error)?;
+    let generation = prior_generation.checked_add(1).ok_or(StoreError::Corrupt)?;
+    let nonce = *uuid::Uuid::new_v4().as_bytes();
+    transaction
+        .execute(
+            "UPDATE sessions SET online = 0 WHERE tenant_id = ?1 AND owner_device_id = ?2",
+            params![device.tenant_id, device.device_id],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2",
+            params![device.tenant_id, device.device_id],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND origin_device_id = ?2",
+            params![device.tenant_id, device.device_id],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "UPDATE devices SET active_connection_id = ?3, active_generation = ?4, active_nonce = ?5,\n                         credential_not_after_ms = ?6, online = 1, connected_at_ms = ?7, last_seen_at_ms = ?7\n                     WHERE tenant_id = ?1 AND device_id = ?2",
+            params![
+                device.tenant_id,
+                device.device_id,
+                connection_id.0,
+                generation,
+                nonce.as_slice(),
+                not_after,
+                now
+            ],
+        )
+        .map_err(map_sql_error)?;
+    Ok(ConnectionLease {
+        tenant_id: device.tenant_id.clone(),
+        device_id: device.device_id.clone(),
+        credential: device.credential.clone(),
+        generation: generation as u64,
+        nonce,
+    })
+}
+
+fn disconnect_device(
+    db: &mut Connection,
+    lease: &ConnectionLease,
+    now: i64,
+) -> Result<(), StoreError> {
+    let transaction = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sql_error)?;
+    verify_lease(&transaction, lease)?;
+    transaction
+        .execute(
+            "UPDATE sessions SET online = 0, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND owner_device_id = ?2",
+            params![lease.tenant_id, lease.device_id, now],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4",
+            params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4\n                       AND origin_device_id = ?2",
+            params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
+        )
+        .map_err(map_sql_error)?;
+    transaction
+        .execute(
+            "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND device_id = ?2",
+            params![lease.tenant_id, lease.device_id, now],
+        )
+        .map_err(map_sql_error)?;
+    transaction.commit().map_err(map_sql_error)
+}
+
 #[allow(async_fn_in_trait)]
 impl Store for SqliteStore {
     async fn connect(
@@ -578,121 +707,20 @@ impl Store for SqliteStore {
         device: AuthenticatedDevice,
         connection_id: ConnectionId,
     ) -> Result<ConnectionLease, StoreError> {
-        validate_text(&device.tenant_id)?;
-        validate_text(&device.device_id)?;
-        validate_text(&connection_id.0)?;
+        let bounds = connect_bounds(&device, &connection_id)?;
         let clock = self.clock.clone();
-        let not_before = checked_i64(device.credential.not_before_ms)?;
-        let not_after = checked_i64(device.credential.not_after_ms)?;
-        if device.credential.signed_bytes.is_empty()
-            || device.credential.signed_bytes.len() > 16 * 1024
-            || not_before >= not_after
-        {
-            return Err(StoreError::InvalidInput);
-        }
-        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            if now < not_before || now >= not_after {
-                return Err(StoreError::CredentialExpired);
-            }
-            transaction
-                .execute(
-                    "INSERT INTO tenants(id, created_at_ms) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
-                    params![device.tenant_id, now],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "INSERT INTO devices(tenant_id, device_id, credential_not_after_ms, online, last_seen_at_ms)\n                     VALUES (?1, ?2, ?3, 0, ?4) ON CONFLICT (tenant_id, device_id) DO NOTHING",
-                    params![device.tenant_id, device.device_id, not_after, now],
-                )
-                .map_err(map_sql_error)?;
-            let prior_generation: i64 = transaction
-                .query_row(
-                    "SELECT active_generation FROM devices WHERE tenant_id = ?1 AND device_id = ?2",
-                    params![device.tenant_id, device.device_id],
-                    |row| row.get(0),
-                )
-                .map_err(map_sql_error)?;
-            let generation = prior_generation.checked_add(1).ok_or(StoreError::Corrupt)?;
-            let nonce = *uuid::Uuid::new_v4().as_bytes();
-            transaction
-                .execute(
-                    "UPDATE sessions SET online = 0 WHERE tenant_id = ?1 AND owner_device_id = ?2",
-                    params![device.tenant_id, device.device_id],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2",
-                    params![device.tenant_id, device.device_id],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND origin_device_id = ?2",
-                    params![device.tenant_id, device.device_id],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "UPDATE devices SET active_connection_id = ?3, active_generation = ?4, active_nonce = ?5,\n                         credential_not_after_ms = ?6, online = 1, connected_at_ms = ?7, last_seen_at_ms = ?7\n                     WHERE tenant_id = ?1 AND device_id = ?2",
-                    params![
-                        device.tenant_id,
-                        device.device_id,
-                        connection_id.0,
-                        generation,
-                        nonce.as_slice(),
-                        not_after,
-                        now
-                    ],
-                )
-                .map_err(map_sql_error)?;
-            Ok(ConnectionLease {
-                tenant_id: device.tenant_id.clone(),
-                device_id: device.device_id.clone(),
-                credential: device.credential.clone(),
-                generation: generation as u64,
-                nonce,
+        self.run(move |database| {
+            timed_transaction(database, &clock, |tx, now| {
+                connect_device(tx, now, &device, &connection_id, bounds)
             })
-        }))
+        })
         .await
     }
 
     async fn disconnect(&self, connection: &ConnectionLease) -> Result<(), StoreError> {
         let lease = connection.clone();
         let now = checked_i64(self.clock.now_ms())?;
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
-            transaction
-                .execute(
-                    "UPDATE sessions SET online = 0, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND owner_device_id = ?2",
-                    params![lease.tenant_id, lease.device_id, now],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4",
-                    params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4\n                       AND origin_device_id = ?2",
-                    params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
-                )
-                .map_err(map_sql_error)?;
-            transaction
-                .execute(
-                    "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL, last_seen_at_ms = ?3\n                     WHERE tenant_id = ?1 AND device_id = ?2",
-                    params![lease.tenant_id, lease.device_id, now],
-                )
-                .map_err(map_sql_error)?;
-            transaction.commit().map_err(map_sql_error)
-        })
-        .await
+        self.run(move |db| disconnect_device(db, &lease, now)).await
     }
 
     async fn replace_sessions(
