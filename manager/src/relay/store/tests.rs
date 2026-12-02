@@ -924,28 +924,18 @@ async fn sqlite_store_global_maintenance_queries_use_global_indexes() {
     drop(store);
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     let explain = |sql: &str| {
-        let mut statement = connection.prepare(sql).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut statement = connection.prepare(&sql).unwrap();
         statement
-            .query_map([], |row| row.get::<_, String>(3))
+            .query_map([1_000, 64], |row| row.get::<_, String>(3))
             .unwrap()
             .map(Result::unwrap)
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let expiry = explain(
-        "EXPLAIN QUERY PLAN SELECT tenant_id, message_id FROM messages
-         WHERE status IN ('queued','accepted','held','unknown') AND expires_at_ms <= 1000
-         ORDER BY expires_at_ms, created_at_ms, tenant_id, message_id LIMIT 64",
-    );
+    let expiry = explain(super::sqlite::EXPIRY_SQL);
     assert!(expiry.contains("messages_expiry"), "{expiry}");
-    let gc = explain(
-        "EXPLAIN QUERY PLAN DELETE FROM messages WHERE rowid IN (
-           SELECT rowid FROM messages
-           WHERE status IN ('delivered','read','refused','denied','dropped','expired')
-             AND updated_at_ms < 1000
-           ORDER BY updated_at_ms, tenant_id, message_id LIMIT 64
-         )",
-    );
+    let gc = explain(super::sqlite::GC_SQL);
     assert!(gc.contains("messages_gc"), "{gc}");
 }
 
