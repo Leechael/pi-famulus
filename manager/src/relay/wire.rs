@@ -16,13 +16,13 @@ use tokio_tungstenite::tungstenite::{
     Message,
 };
 
-pub(super) const VERSION: u8 = 1;
+pub(crate) const VERSION: u8 = 1;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 const MAX_FRAME: usize = 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Request {
+pub(crate) enum Request {
     List {
         v: u8,
         id: String,
@@ -49,7 +49,7 @@ pub(super) enum Request {
 }
 
 impl Request {
-    pub(super) fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         match self {
             Self::List { id, .. }
             | Self::Snapshot { id, .. }
@@ -58,7 +58,7 @@ impl Request {
         }
     }
 
-    pub(super) fn decode(frame: Message) -> Option<Self> {
+    pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
             return None;
         };
@@ -80,14 +80,14 @@ impl Request {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Listed {
+pub(crate) struct Listed {
     pub manifest: String,
     pub member: String,
     // Advisory negative filter; never confers authority to an unsigned row.
     pub online: Vec<String>,
 }
 
-pub(super) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
+pub(crate) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
     let mut online: HashMap<_, Vec<_>> = HashMap::new();
     for row in snapshot.sessions {
         online.entry(row.owner_device_id).or_default().push(row.id);
@@ -105,7 +105,7 @@ pub(super) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Outcome {
+pub(crate) enum Outcome {
     List {
         manifests: Vec<Listed>,
     },
@@ -128,7 +128,7 @@ pub(super) enum Outcome {
     },
 }
 
-pub(super) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
+pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
     use StoreError::*;
     let (code, message) = match error {
         StaleConnection | CredentialExpired | Corrupt | SchemaTooNew | Migration => return None,
@@ -147,7 +147,7 @@ pub(super) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome>
 }
 
 #[derive(Serialize)]
-pub(super) struct Reply<'a> {
+pub(crate) struct Reply<'a> {
     pub id: &'a str,
     pub rpc_reply: bool,
     #[serde(flatten)]
@@ -155,7 +155,7 @@ pub(super) struct Reply<'a> {
 }
 
 // No serialize-then-truncate; only complete reply documents cross the wire.
-pub(super) fn frame(value: &impl Serialize) -> Option<Message> {
+pub(crate) fn frame(value: &impl Serialize) -> Option<Message> {
     struct Bounded(Vec<u8>);
     impl Write for Bounded {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -176,14 +176,14 @@ pub(super) fn frame(value: &impl Serialize) -> Option<Message> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Push {
+pub(crate) enum Push {
     Deliver(Deliver),
     Receipt(ReceiptPush),
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Deliver {
+pub(crate) struct Deliver {
     pub origin_device_id: String,
     pub member: String,
     pub dispatch_deadline_ms: u64,
@@ -214,14 +214,14 @@ impl From<&DeliveryAttempt> for Push {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Authority {
+pub(crate) enum Authority {
     Relay,
     Recipient,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ReceiptPush {
+pub(crate) struct ReceiptPush {
     pub message_id: String,
     pub status: String,
     pub authority: Authority,
@@ -252,14 +252,14 @@ impl TryFrom<&ReceiptAttempt> for Push {
     }
 }
 
-pub(super) fn unauthenticated_close() -> Message {
+pub(crate) fn unauthenticated_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Policy,
         reason: "unauthenticated".into(),
     }))
 }
 
-pub(super) fn protocol_close() -> Message {
+pub(crate) fn protocol_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Protocol,
         reason: "protocol error".into(),
@@ -268,12 +268,12 @@ pub(super) fn protocol_close() -> Message {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Hello {
+pub(crate) struct Hello {
     #[serde(rename = "type")]
     kind: HelloKind,
     v: u8,
-    pub(super) root: String,
-    pub(super) member: String,
+    pub(crate) root: String,
+    pub(crate) member: String,
 }
 
 #[derive(Deserialize)]
@@ -283,7 +283,7 @@ enum HelloKind {
 }
 
 impl Hello {
-    pub(super) fn decode(frame: Message) -> Option<Self> {
+    pub(crate) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
             return None;
         };
@@ -296,7 +296,7 @@ impl Hello {
 }
 
 #[derive(Serialize)]
-pub(super) struct Ready<'a> {
+pub(crate) struct Ready<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     v: u8,
@@ -305,7 +305,7 @@ pub(super) struct Ready<'a> {
 }
 
 impl Ready<'_> {
-    pub(super) fn frame(lease: &ConnectionLease) -> Message {
+    pub(crate) fn frame(lease: &ConnectionLease) -> Message {
         let ready = Ready {
             kind: "relay_ready",
             v: VERSION,

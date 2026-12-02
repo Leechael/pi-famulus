@@ -26,16 +26,16 @@ pub fn require_device_encryption() -> Result<(), ActivationError> {
 #[cfg(test)]
 mod admission;
 #[cfg(test)]
-mod directory;
+pub(crate) mod directory;
 #[cfg(test)]
-mod fixture_client;
+pub(crate) mod fixture_client;
 #[cfg(test)]
-mod fixture_send;
+pub(crate) mod fixture_send;
 #[cfg(test)]
-mod manifest;
+pub(crate) mod manifest;
 #[cfg(test)]
 mod serve;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
-mod wire;
+pub(crate) mod wire;

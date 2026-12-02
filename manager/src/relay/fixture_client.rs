@@ -19,12 +19,12 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-pub(super) struct Client {
+pub(crate) struct Client {
     socket: MeshStream,
     pushes: VecDeque<Push>,
 }
 
-pub(super) struct ValidatedDelivery {
+pub(crate) struct ValidatedDelivery {
     pub routing: Routing,
     pub origin: String,
     pub member: Vec<u8>,
@@ -34,7 +34,7 @@ pub(super) struct ValidatedDelivery {
 }
 
 impl ValidatedDelivery {
-    pub(super) fn binding(&self, root: &[u8]) -> Binding {
+    pub(crate) fn binding(&self, root: &[u8]) -> Binding {
         Binding {
             root: identity::fingerprint(root),
             origin_device_id: self.origin.clone(),
@@ -45,7 +45,7 @@ impl ValidatedDelivery {
         }
     }
 
-    pub(super) fn verify(
+    pub(crate) fn verify(
         delivery: Deliver,
         root: &[u8],
         recipient: &DeviceIdentity,
@@ -75,7 +75,7 @@ impl ValidatedDelivery {
 }
 
 impl Client {
-    pub(super) async fn connect(
+    pub(crate) async fn connect(
         addr: SocketAddr,
         pin: [u8; 32],
         root: &[u8],
@@ -97,14 +97,14 @@ impl Client {
         }).await.map_err(|_| Invalid)?
     }
 
-    pub(super) async fn next_push(&mut self) -> Result<Push, Invalid> {
+    pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
         if let Some(push) = self.pushes.pop_front() {
             return Ok(push);
         }
         read(&mut self.socket).await
     }
 
-    pub(super) async fn call(&mut self, request: Request) -> Result<Outcome, Invalid> {
+    pub(crate) async fn call(&mut self, request: Request) -> Result<Outcome, Invalid> {
         #[derive(Deserialize)]
         struct Reply {
             id: String,
@@ -151,7 +151,7 @@ impl Client {
         Ok(reply.outcome)
     }
 
-    pub(super) async fn send(
+    pub(crate) async fn send(
         &mut self,
         root: &[u8],
         device: &DeviceIdentity,

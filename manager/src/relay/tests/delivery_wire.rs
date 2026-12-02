@@ -17,7 +17,7 @@ fn request_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn add_member(fixture: &mut Fixture, name: &str) -> (JoinedMesh, CredentialBytes) {
+pub(crate) fn add_member(fixture: &mut Fixture, name: &str) -> (JoinedMesh, CredentialBytes) {
     let invite = fixture
         .mesh
         .authority

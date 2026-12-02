@@ -42,7 +42,7 @@ const PUSH_SLOT_MIB: u32 = 3;
 
 /// Milestones describe transport and Store work, never application delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     TlsProof,
     MemberVerified,
     ConnectWaiting,

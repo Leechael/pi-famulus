@@ -12,13 +12,13 @@ const MAX_PROOF: usize = 12 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(in crate::relay) enum Status {
+pub(crate) enum Status {
     Delivered,
     Read,
 }
 
 impl Status {
-    pub(in crate::relay) fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         MessageStatus::from(self).as_str()
     }
 }
@@ -36,20 +36,20 @@ impl From<Status> for MessageStatus {
 /// Neither field supplies authority. Store scopes the lookup to the target lease.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::relay) struct Route {
+pub(crate) struct Route {
     pub origin_device_id: String,
     pub message_id: String,
 }
 
 impl Route {
-    pub(in crate::relay) fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         manifest::fingerprint(&self.origin_device_id) && message_id(&self.message_id)
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::relay) struct Binding {
+pub(crate) struct Binding {
     pub root: String,
     pub origin_device_id: String,
     pub recipient_device_id: String,
@@ -59,7 +59,7 @@ pub(in crate::relay) struct Binding {
 }
 
 impl Binding {
-    pub(in crate::relay) fn sign(
+    pub(crate) fn sign(
         &self,
         device: &DeviceIdentity,
         status: Status,
@@ -79,7 +79,7 @@ impl Binding {
 
     /// Also used by the fixture sender with the original sealed-to SPKI and
     /// original submission binding, not a relay-returned key or directory row.
-    pub(in crate::relay) fn verify(
+    pub(crate) fn verify(
         &self,
         spki: &[u8],
         status: &str,
@@ -105,13 +105,13 @@ struct Document {
 
 /// A role-scoped lookup, returned only by Store. Its fields don't confer any
 /// authority until crypto succeeds and acknowledge rechecks the exact bindings.
-pub(in crate::relay) struct Candidate {
-    pub(super) lease: ConnectionLease,
-    pub(super) binding: Binding,
+pub(crate) struct Candidate {
+    pub(crate) lease: ConnectionLease,
+    pub(crate) binding: Binding,
 }
 
 impl Candidate {
-    pub(in crate::relay) fn verify(
+    pub(crate) fn verify(
         self,
         root: &[u8],
         status: &str,
