@@ -1283,39 +1283,93 @@ async fn sqlite_store_event_proof_constraint_matches_status_contract() {
     }
 }
 
+// migration safety: build the deployed v4 schema from migrations 1-4 rather
+// than relabeling a database whose tables and indexes were already rebuilt by v5.
 #[tokio::test]
-async fn sqlite_store_v5_migration_normalizes_legacy_nonproof_events() {
+async fn sqlite_store_v5_migrates_a_real_v4_schema() {
     let path = TestPath::new("v5-event-migration");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
-        .await
-        .unwrap();
-    let sender = connect(&store, "tenant", "sender", "sender").await;
-    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    publish(&store, &recipient, vec![session("pi/recipient")])
-        .await
-        .unwrap();
-    let outcome = store
-        .submit(&sender, message("legacy-event", "pi/recipient", b"opaque"))
-        .await
-        .unwrap();
-    confirm_submit(&store, &sender, &outcome).await;
-    drop(store);
-
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
-        .execute_batch("PRAGMA ignore_check_constraints = ON;")
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
-                detail_json,at_ms,origin_device_id,recipient_proof)
-             VALUES ('tenant','legacy-event','held',NULL,'{}',1000,'sender',X'01')",
-            [],
+        .execute_batch(
+            "CREATE TABLE schema_migrations(
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations VALUES (1, 0);",
         )
         .unwrap();
     connection
-        .execute_batch("ALTER TABLE endpoint_inbox DROP COLUMN unknown;
-            DELETE FROM schema_migrations WHERE version>=5;")
+        .execute_batch(include_str!("migrations/001_initial.sql"))
+        .unwrap();
+    connection
+        .execute_batch(include_str!(
+            "migrations/002_global_maintenance_indexes.sql"
+        ))
+        .unwrap();
+    connection
+        .execute("INSERT INTO schema_migrations VALUES (2, 0)", [])
+        .unwrap();
+    connection
+        .execute_batch(include_str!("migrations/003_origin_scoped_messages.sql"))
+        .unwrap();
+    connection
+        .execute("INSERT INTO schema_migrations VALUES (3, 0)", [])
+        .unwrap();
+    connection
+        .execute_batch(include_str!("migrations/004_endpoint_inbox.sql"))
+        .unwrap();
+    connection
+        .execute("INSERT INTO schema_migrations VALUES (4, 0)", [])
+        .unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+        4
+    );
+
+    connection
+        .execute_batch(
+            "INSERT INTO tenants VALUES ('tenant', 0);
+             INSERT INTO devices(
+                tenant_id, device_id, credential_not_after_ms, last_seen_at_ms
+             ) VALUES
+                ('tenant', 'sender', 10000, 0),
+                ('tenant', 'recipient', 10000, 0);
+             INSERT INTO sessions(
+                tenant_id, session_id, owner_device_id, name, harness,
+                metadata_json, online, last_seen_at_ms
+             ) VALUES ('tenant', 'pi/recipient', 'recipient', NULL, 'pi', '{}', 1, 0);
+             INSERT INTO messages(
+                tenant_id, message_id, origin_device_id, to_session_id,
+                to_device_id, from_mode, payload, status, sender_not_after_ms,
+                sender_not_before_ms, sender_credential, signed_created_at_ms,
+                signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                created_at_ms, updated_at_ms, expires_at_ms
+             ) VALUES (
+                'tenant', 'legacy-event', 'sender', 'pi/recipient', 'recipient',
+                'session', X'41', 'held', 10000, 0, X'01', 1000, 5000, 5000,
+                zeroblob(32), 1000, 1000, 5000
+             );
+             PRAGMA ignore_check_constraints = ON;
+             INSERT INTO message_events(
+                tenant_id, message_id, status, actor_device_id, detail_json,
+                at_ms, origin_device_id, recipient_proof
+             ) VALUES (
+                'tenant', 'legacy-event', 'held', NULL, '{}', 1000, 'sender', X'01'
+             );
+             PRAGMA ignore_check_constraints = OFF;
+             INSERT INTO endpoint_inbox(
+                position, tenant_id, owner_device_id, endpoint_id,
+                endpoint_generation, origin_device_id, message_id, commitment,
+                submission, expires_at_ms
+             ) VALUES (
+                1, 'tenant', 'recipient', 'ep', 'generation', 'sender',
+                'endpoint-message', zeroblob(32), '{}', 5000
+             );",
+        )
         .unwrap();
     drop(connection);
 
@@ -1323,6 +1377,7 @@ async fn sqlite_store_v5_migration_normalizes_legacy_nonproof_events() {
         .await
         .unwrap();
     drop(store);
+
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     assert!(connection
         .query_row(
@@ -1332,12 +1387,68 @@ async fn sqlite_store_v5_migration_normalizes_legacy_nonproof_events() {
             |row| row.get::<_, bool>(0),
         )
         .unwrap());
+    assert!(connection
+        .execute(
+            "INSERT INTO message_events(
+                tenant_id,message_id,status,actor_device_id,detail_json,at_ms,
+                origin_device_id,recipient_proof
+             ) VALUES ('tenant','legacy-event','held',NULL,'{}',1000,'sender',X'01')",
+            [],
+        )
+        .is_err());
+    assert!(connection
+        .execute(
+            "INSERT INTO message_events(
+                tenant_id,message_id,status,actor_device_id,detail_json,at_ms,
+                origin_device_id,recipient_proof
+             ) VALUES ('tenant','legacy-event','refused',NULL,'{}',1000,'sender',NULL)",
+            [],
+        )
+        .is_err());
+    connection
+        .execute(
+            "INSERT INTO message_events(
+                tenant_id,message_id,status,actor_device_id,detail_json,at_ms,
+                origin_device_id,recipient_proof
+             ) VALUES ('tenant','legacy-event','refused',NULL,'{}',1000,'sender',X'01')",
+            [],
+        )
+        .unwrap();
+
+    for (name, predicate) in [
+        (
+            "message_events_by_message",
+            "message_events(tenant_id,origin_device_id,message_id,id)",
+        ),
+        (
+            "message_events_active_receipt_claim",
+            "wherereceipt_claim_generationisnotnull",
+        ),
+        (
+            "message_events_unclaimed_receipt",
+            "wherereceipt_claim_generationisnull",
+        ),
+        (
+            "messages_active_delivery_claim",
+            "wheredelivery_claim_generationisnotnull",
+        ),
+        ("endpoint_inbox_expiry_live", "wheresubmissionisnotnull"),
+    ] {
+        let sql: String = connection
+            .query_row(
+                "SELECT lower(replace(replace(sql, char(10), ''), ' ', ''))
+                 FROM sqlite_master WHERE type='index' AND name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains(predicate), "unexpected {name}: {sql}");
+    }
     assert_eq!(
         connection
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row
-                .get::<_, i64>(
-                0
-            ))
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .unwrap(),
         6
     );
