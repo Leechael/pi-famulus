@@ -53,7 +53,7 @@ impl Clock {
         Clock::default()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) fn manual_for_test() -> Clock {
         Clock {
             manual: Some(std::sync::Arc::new(manual::Manual::default())),

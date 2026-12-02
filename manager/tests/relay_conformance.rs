@@ -77,6 +77,9 @@ mod go {
 
     include!("relay_conformance/go.rs");
 }
+#[cfg(feature = "test-clock")]
+#[path = "relay_conformance/rust.rs"]
+mod rust;
 #[path = "relay_conformance/suite.rs"]
 mod suite;
 

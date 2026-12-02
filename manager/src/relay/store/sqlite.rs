@@ -90,7 +90,7 @@ pub struct SqliteStore {
     retry_busy: bool,
     #[cfg(test)]
     list_work: Arc<Mutex<ListWork>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     relay_worker: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -127,7 +127,7 @@ impl SqliteStore {
             retry_busy: true,
             #[cfg(test)]
             list_work: Arc::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-clock"))]
             relay_worker: None,
         })
     }
@@ -163,7 +163,7 @@ impl SqliteStore {
         T: Send + 'static,
         F: Fn(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-clock"))]
         let permit = match &self.relay_worker {
             Some(worker) => Some(
                 worker
@@ -177,7 +177,7 @@ impl SqliteStore {
         let inner = self.inner.clone();
         let retry_busy = self.retry_busy;
         tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-clock"))]
             let _permit = permit;
             let mut connection = inner.connection.lock().map_err(|_| StoreError::Corrupt)?;
             if retry_busy {
@@ -609,7 +609,7 @@ fn delivery_token(
     }
 }
 
-#[cfg(test)] // Only the in-process relay may use the prepared connect handoff before 4b.
+#[cfg(any(test, feature = "test-clock"))] // Only the in-process relay may use the prepared connect handoff before 4b.
 pub(in crate::relay) mod relay_connect;
 
 fn connect_bounds(

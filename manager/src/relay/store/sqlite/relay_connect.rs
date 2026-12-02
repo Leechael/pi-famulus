@@ -14,6 +14,7 @@ type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
 pub(in crate::relay) struct Pause(Mutex<Option<Barrier>>);
 
 impl Pause {
+    #[cfg(test)]
     pub(in crate::relay) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         let (arrived, waiting) = oneshot::channel();
         let (release, released) = oneshot::channel();

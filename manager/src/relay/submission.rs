@@ -2,7 +2,7 @@
 
 use super::manifest::{self, Invalid};
 use super::store::MemberCredentialEvidence;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 use super::store::{ConnectionLease, NewMessage};
 use crate::intercom::{
     mesh::{
@@ -41,14 +41,14 @@ struct Document {
     payload_hash: [u8; 32],
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 pub(crate) struct VerifiedSender {
     root: String,
     device: String,
     member: MemberCredentialEvidence,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl VerifiedSender {
     pub(crate) fn into_store_parts(self) -> (String, String, MemberCredentialEvidence) {
         (self.root, self.device, self.member)
@@ -101,7 +101,7 @@ impl Submission {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) fn verify(
         self,
         root: &[u8],
