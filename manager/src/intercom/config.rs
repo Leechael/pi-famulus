@@ -20,21 +20,52 @@ pub struct Config {
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<RelayConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "relay_section")]
+    pub relay: Option<RelaySection>,
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum RelaySection {
+    Valid(RelayConfig),
+    Invalid(serde_json::Value),
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
-    pub url: String,
-    pub key: String,
+    url: String,
+    key: String,
 }
 
-impl std::fmt::Debug for RelayConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RelayConfig(<redacted>)")
+impl RelayConfig {
+    fn valid(&self) -> bool {
+        super::mesh::identity::is_fingerprint(&self.key)
+            && reqwest::Url::parse(&self.url).is_ok_and(|url| {
+                url.scheme() == "wss"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/relay/v1"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
     }
+}
+
+impl std::fmt::Debug for RelaySection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelaySection(<redacted>)")
+    }
+}
+
+fn relay_section<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RelaySection>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    let section = match serde_json::from_value::<RelayConfig>(value.clone()) {
+        Ok(config) if value.is_object() && config.valid() => RelaySection::Valid(config),
+        _ => RelaySection::Invalid(value),
+    };
+    Ok(Some(section))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -278,10 +309,11 @@ pub fn write_json(
 
 impl Config {
     pub(super) fn relay_activation(&self) -> Result<(), crate::relay::ActivationError> {
-        if self.relay.is_some() {
-            crate::relay::require_device_encryption()?;
+        match &self.relay {
+            None => Ok(()),
+            Some(RelaySection::Valid(_)) => crate::relay::require_device_encryption(),
+            Some(RelaySection::Invalid(_)) => Err(crate::relay::ActivationError::InvalidRelayConfig),
         }
-        Ok(())
     }
 
     pub fn leftover_relay_keys(&self) -> Vec<&'static str> {
