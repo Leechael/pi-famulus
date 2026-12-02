@@ -1692,12 +1692,15 @@ fn mesh_send_to_peer_webhook_posts_on_the_host_and_marks_last_hop() {
         "url": "http://127.0.0.1:1/evil",
         "secret": "attacker"
     }));
-    assert_eq!(sent["status"], "delivered", "{sent}");
+    assert_eq!(sent["status"], "accepted", "{sent}");
     assert_eq!(sent["last_hop"], "unencrypted", "{sent}");
     let posted = rx.recv_timeout(Duration::from_secs(5)).expect("host never POSTed");
     assert!(posted.contains("from-leaf"), "{posted}");
     assert!(!posted.contains("attacker"), "{posted}");
     assert!(!posted.contains("127.0.0.1:1/evil"), "{posted}");
+    let receipt = sender.event("receipt");
+    assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
+    assert_eq!(receipt["status"], "delivered", "{receipt}");
 }
 
 #[test]
@@ -1730,7 +1733,7 @@ fn mesh_bare_webhook_name_stays_local_and_label_reaches_the_peer() {
     let local_post = leaf_rx.recv_timeout(Duration::from_secs(5)).expect("local POST");
     assert!(local_post.contains("local-hop"), "{local_post}");
     let remote = sender.ok(json!({"op":"send","to":"webhook/hook@rooty","body":"peer-hop"}));
-    assert_eq!(remote["status"], "delivered", "{remote}");
+    assert_eq!(remote["status"], "accepted", "{remote}");
     assert_eq!(remote["last_hop"], "unencrypted", "{remote}");
     let remote_post = root_rx.recv_timeout(Duration::from_secs(5)).expect("peer POST");
     assert!(remote_post.contains("peer-hop"), "{remote_post}");
@@ -2328,6 +2331,11 @@ fn mesh_webhook_frame_url_and_secret_are_ignored() {
 
 #[test]
 fn mesh_webhook_replayed_message_id_does_not_post_twice() {
+    webhook_replay_case(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "delivered");
+    webhook_replay_case(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", "dropped");
+}
+
+fn webhook_replay_case(response: &'static [u8], expected: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2337,7 +2345,7 @@ fn mesh_webhook_replayed_message_id_does_not_post_twice() {
                 let mut buf = [0u8; 8192];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(response);
             }
         }
     });
@@ -2366,13 +2374,22 @@ fn mesh_webhook_replayed_message_id_does_not_post_twice() {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let ack: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                    assert_ne!(ack["type"], "receipt", "receipt preceded its ACK: {ack}");
                     if ack["id"] == id {
-                        assert_eq!(ack["status"], "delivered", "{ack}");
+                        assert_eq!(ack["status"], "accepted", "{ack}");
                         assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
                         break;
                     }
                 }
-            }).await.expect("webhook ACK");
+                loop {
+                    let receipt: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                    if receipt["type"] == "receipt" {
+                        assert_eq!(receipt["message_id"], "same-mid", "{receipt}");
+                        assert_eq!(receipt["status"], expected, "{receipt}");
+                        break;
+                    }
+                }
+            }).await.expect("ordered webhook ACK and receipt");
         }
     });
     let first = rx.recv_timeout(Duration::from_secs(5)).expect("first POST");
@@ -2395,7 +2412,7 @@ fn mesh_webhook_in_flight_survives_link_drop() {
             let n = stream.read(&mut body).unwrap();
             posted.send((attempt, n)).unwrap();
             if attempt == 1 {
-                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(10));
             }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         }
@@ -2416,28 +2433,52 @@ fn mesh_webhook_in_flight_survives_link_drop() {
     let request = |id| json!({
         "type":"send","id":id,"message_id":"in-flight","to":"webhook/hook","body":"one POST",
     }).to_string();
-    rt.block_on(first.send_text(&request("first"))).unwrap();
+    let started = Instant::now();
+    rt.block_on(async {
+        first.send_text(&request("first")).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame: Value = serde_json::from_str(&first.read_text().await.unwrap()).unwrap();
+                assert_ne!(frame["type"], "receipt", "receipt preceded the ACK: {frame}");
+                if frame["id"] == "first" {
+                    break frame;
+                }
+            }
+        }).await.expect("accepted ACK must arrive while the HTTP response is held");
+        assert_eq!(ack["status"], "accepted", "{ack}");
+        assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
+    });
+    assert!(started.elapsed() < Duration::from_secs(15));
     let (attempt, n) = posted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(attempt, 1);
     assert!(n > 0);
     drop(first);
     wait_peer_state_for(&root, "disconnected", Duration::from_secs(5));
-    release.send(()).unwrap();
+
     let mut second = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
+    // The replacement snapshot proves its writer is published before the
+    // original POST completes. No replay is needed to receive the result.
     rt.block_on(async {
-        second.send_text(&request("second")).await.unwrap();
-        let ack = tokio::time::timeout(Duration::from_secs(5), async {
+        let snapshot: Value = serde_json::from_str(&tokio::time::timeout(
+            Duration::from_secs(3), second.read_text(),
+        ).await.unwrap().unwrap()).unwrap();
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+    });
+    release.send(()).unwrap();
+    rt.block_on(async {
+        let receipt = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let frame: Value = serde_json::from_str(&second.read_text().await.unwrap()).unwrap();
-                if frame["id"] == "second" {
+                if frame["type"] == "receipt" {
                     break frame;
                 }
             }
-        }).await.expect("no retry ACK");
-        assert_eq!(ack["status"], "delivered", "{ack}");
-        assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
+        }).await.expect("accepted work lost its final receipt after reconnect");
+        assert_eq!(receipt["message_id"], "in-flight", "{receipt}");
+        assert_eq!(receipt["from"], "webhook/hook", "{receipt}");
+        assert_eq!(receipt["status"], "delivered", "{receipt}");
     });
-    assert!(posted_rx.try_recv().is_err(), "accepted webhook posted again");
+    assert!(posted_rx.recv_timeout(Duration::from_millis(400)).is_err(), "accepted webhook posted again");
 }
 
 #[test]
