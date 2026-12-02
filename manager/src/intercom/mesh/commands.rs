@@ -1,6 +1,6 @@
 use super::identity::{
     fingerprint, forget_mesh, is_fingerprint, join_local, load_mesh, restore_root,
-    root_key_present, LoadedMesh, MeshIdentity, RootAuthority, RootBackup,
+    root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
 };
 use crate::intercom::config::Config;
 use serde_json::json;
@@ -591,18 +591,24 @@ pub fn leave(
         return Err("refusing to leave without --yes".into());
     }
     let dir = identity_dir(config);
+    if !dir.try_exists().map_err(|error| error.to_string())? {
+        return Err("not in a mesh".into());
+    }
+    let lock = RegistryLock::acquire(&dir).map_err(|error| error.to_string())?;
     let has_root = root_key_present(&dir);
     if has_root && !forget_root {
         return Err("refusing to forget the mesh root without --forget-root".into());
     }
     match load_mesh(&dir) {
-        MeshIdentity::Absent => return Err("not in a mesh".into()),
+        MeshIdentity::Absent if !force || !dir.try_exists().map_err(|error| error.to_string())? => {
+            return Err("not in a mesh".into());
+        }
         MeshIdentity::Corrupt(_) if !force => {
             return Err("corrupt mesh identity; pass --force to remove it".into());
         }
-        MeshIdentity::Ready(_) | MeshIdentity::Corrupt(_) => {}
+        MeshIdentity::Absent | MeshIdentity::Ready(_) | MeshIdentity::Corrupt(_) => {}
     }
-    forget_mesh(&dir).map_err(|error| error.to_string())?;
+    forget_mesh(&dir, &lock).map_err(|error| error.to_string())?;
     Ok(CommandOutput::line("left mesh"))
 }
 
@@ -982,6 +988,24 @@ mod tests {
         walk(dir, dir, &mut files);
         files.sort();
         files
+    }
+
+    #[test]
+    fn leave_force_removes_a_mesh_directory_with_only_stray_files() {
+        let home = temp("stray-mesh-files");
+        let cfg = config_at(&home);
+        let dir = home.join("mesh");
+        std::fs::create_dir(&dir).unwrap();
+        let stray = dir.join("orphaned.tmp");
+        std::fs::write(&stray, b"stray").unwrap();
+
+        assert_eq!(leave(&cfg, true, false, false).unwrap_err(), "not in a mesh");
+        assert!(stray.exists());
+        assert_eq!(leave(&cfg, true, false, true).unwrap().stdout, "left mesh");
+        assert!(!dir.exists());
+        assert_eq!(leave(&cfg, true, false, false).unwrap_err(), "not in a mesh");
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

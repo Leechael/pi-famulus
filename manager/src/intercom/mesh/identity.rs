@@ -372,15 +372,14 @@ pub struct RootAuthority {
 }
 
 #[cfg(unix)]
-struct RegistryLock(std::fs::File);
+pub(super) struct RegistryLock(std::fs::File);
 
 #[cfg(unix)]
 impl RegistryLock {
-    fn acquire(dir: &Path) -> Result<Self, IdentityError> {
+    pub(super) fn acquire(dir: &Path) -> Result<Self, IdentityError> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        private_dir(dir)?;
         let path = sibling_lock_path(dir, REGISTRY_LOCK_KIND)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -408,12 +407,13 @@ impl Drop for RegistryLock {
 }
 
 #[cfg(not(unix))]
-struct RegistryLock(std::fs::File);
+pub(super) struct RegistryLock {
+    _file: std::fs::File,
+}
 
 #[cfg(not(unix))]
 impl RegistryLock {
-    fn acquire(dir: &Path) -> Result<Self, IdentityError> {
-        private_dir(dir)?;
+    pub(super) fn acquire(dir: &Path) -> Result<Self, IdentityError> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -423,7 +423,7 @@ impl RegistryLock {
             .map_err(|_| IdentityError::Io)?;
         // Blocking exclusive lock, released when the handle closes.
         file.lock().map_err(|_| IdentityError::Io)?;
-        Ok(Self(file))
+        Ok(Self { _file: file })
     }
 }
 
@@ -1296,13 +1296,11 @@ pub fn install_own_member(
     if verified.kind != CredentialKind::Member || verified.not_after <= current_not_after {
         return Err(IdentityError::Malformed);
     }
-    if !dir.join(DEVICE_KEY_FILE).exists() {
+    let _lock = RegistryLock::acquire(dir)?;
+    if DeviceIdentity::load(dir)?.spki() != device_spki {
         return Err(IdentityError::Io);
     }
     private_write(&dir.join(MEMBERSHIP_FILE), presented)?;
-    if !dir.join(DEVICE_KEY_FILE).exists() {
-        return Err(IdentityError::Io);
-    }
     Ok((presented.to_vec(), verified.not_after))
 }
 
@@ -1377,19 +1375,16 @@ fn remove_issued_under_lock(
 }
 
 /// Remove the mesh identity directory atomically: rename, then delete.
-pub fn forget_mesh(dir: &Path) -> Result<(), IdentityError> {
-    if let Some(parent) = dir.parent() {
-        sweep_leaving_dirs(parent);
-    }
-    if !dir.exists() {
-        return Ok(());
-    }
+pub(super) fn forget_mesh(dir: &Path, _lock: &RegistryLock) -> Result<(), IdentityError> {
     let parent = dir.parent().ok_or(IdentityError::Io)?;
-    let _lock = RegistryLock::acquire(dir)?;
     let staging = parent.join(format!(".mesh-leaving-{}", uuid::Uuid::new_v4()));
     std::fs::rename(dir, &staging).map_err(|_| IdentityError::Io)?;
-    drop(_lock);
-    std::fs::remove_dir_all(&staging).map_err(|_| IdentityError::Io)?;
+    match std::fs::remove_dir_all(&staging) {
+        Ok(()) => {}
+        // A concurrent load may already have swept the renamed directory.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(IdentityError::Io),
+    }
     sweep_leaving_dirs(parent);
     Ok(())
 }
@@ -2204,7 +2199,7 @@ fn backup_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
-pub(super) fn private_dir(path: &Path) -> Result<(), IdentityError> {
+fn private_dir(path: &Path) -> Result<(), IdentityError> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -2288,6 +2283,7 @@ fn sync_directory(_path: &Path) -> Result<(), IdentityError> {
 fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), IdentityError> {
     let parent = dir.parent().ok_or(IdentityError::Io)?;
     std::fs::create_dir_all(parent).map_err(|_| IdentityError::Io)?;
+    let _lock = RegistryLock::acquire(dir)?;
     let target_exists = dir.try_exists().map_err(|_| IdentityError::Io)?;
     if target_exists {
         private_dir(dir)?;
@@ -2354,9 +2350,15 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
     Ok(())
 }
 
+/// Atomically write inside an existing identity directory while holding its registry lock.
 pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
     let dir = path.parent().ok_or(IdentityError::Io)?;
-    private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| IdentityError::Io)?;
+    }
     let tmp = dir.join(format!(".mesh-{}.tmp", uuid::Uuid::new_v4()));
     if let Err(error) = write_new_synced_file(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
@@ -2427,14 +2429,10 @@ mod tests {
             sibling_lock_path(&dir, REGISTRY_LOCK_KIND).unwrap(),
             sibling_lock_path(&dir, "first-seen").unwrap()
         );
+        std::fs::create_dir(&parent).unwrap();
         let lock = RegistryLock::acquire(&dir).unwrap();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let name = entry.unwrap().file_name();
-            assert!(
-                !name.to_string_lossy().ends_with(".lock"),
-                "lock file inside dir"
-            );
-        }
+        assert!(sibling_lock_path(&dir, REGISTRY_LOCK_KIND).unwrap().is_file());
+        assert!(!dir.exists(), "taking a registry lock created the mesh directory");
         drop(lock);
         std::fs::remove_dir_all(&parent).unwrap();
     }
@@ -3129,6 +3127,22 @@ mod tests {
             worker.join().unwrap();
         }
         assert!(load_issued(&dir).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_stale_registry_writer_cannot_recreate_the_mesh_after_leave_wins() {
+        let home = temp_dir("leave-before-registry-writer");
+        let dir = home.join("mesh");
+        let mut mesh = RootAuthority::init(&dir, "root", 1_000_000, 100_000).unwrap();
+        // Force the ordering: a writer retains its loaded authority, but leave
+        // finishes before the writer gets a chance to take the sidecar lock.
+        let lock = RegistryLock::acquire(&dir).unwrap();
+        forget_mesh(&dir, &lock).unwrap();
+        drop(lock);
+        assert!(!dir.exists());
+        assert!(mesh.authority.revoke(mesh.device.spki()).is_err());
+        assert!(!dir.exists(), "stale writer resurrected the removed mesh directory");
         std::fs::remove_dir_all(home).unwrap();
     }
 
