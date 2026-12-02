@@ -148,7 +148,7 @@ pub(super) async fn validate(
     h: &super::Handle,
     keys: &Keys,
     d: &Deliver,
-) -> Result<(Verified, String, Value), Invalid> {
+) -> Result<(Verified, String, Value, bool), Invalid> {
     let p = &h.config;
     let now = local_now(rt)?;
     let member = manifest::member(&p.root, manifest::strict_base64(&d.member)?, now)?;
@@ -198,24 +198,14 @@ pub(super) async fn validate(
     if !h.permits_peer(rt, &member.spki) {
         return Err(Invalid);
     }
-    if let Some(origin_session) = r.reply_to.as_deref() {
-        if rt.native.list().await.iter().any(|row| super::str_field(row, "id") == origin_session) {
-            return Err(Invalid);
-        }
-        let local_or_direct_collision = {
-            let state = rt.state.lock().unwrap();
-            state.sessions.contains_key(origin_session)
-                || state.links.routed_directory_rows().into_iter().any(|(id, row)| {
-                    super::str_field(&row, "id") == origin_session
-                        && state.links.try_get(id).is_some_and(|link| link.mesh_fingerprint != key.origin)
-                })
-        };
-        if local_or_direct_collision
-            || h.directory.lock().unwrap().session_conflicts(&key.origin, origin_session, now)
-        {
-            return Err(Invalid);
-        }
-    }
+    let local_origin_collision = if let Some(origin_session) = r.reply_to.as_deref() {
+        rt.state.lock().unwrap().sessions.contains_key(origin_session)
+            || rt.native.list().await.iter().any(|row| {
+                super::str_field(row, "id") == origin_session && rt.local_agent(row)
+            })
+    } else {
+        false
+    };
     let opened = {
         let mut ring = keys.ring.lock().unwrap();
         // Clock, GC and HPKE share the trusted durable ingress floor. No
@@ -251,5 +241,6 @@ pub(super) async fn validate(
         verified,
         member.machine,
         json!({"session_id":r.to_session,"from":authenticated.from,"reply_to":authenticated.reply_to,"from_mode":authenticated.from_mode,"body":body}),
+        local_origin_collision,
     ))
 }

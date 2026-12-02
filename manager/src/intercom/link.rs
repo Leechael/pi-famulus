@@ -187,6 +187,9 @@ impl ConnectionState {
 
     /// Complete waiters for `generation`. Unwritten → unavailable; written → unknown.
     pub(super) fn settle_generation(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.writer = None;
+        }
         let pending = std::mem::take(&mut self.pending);
         let written = std::mem::take(&mut self.written);
         for ((gen, pid), tx) in pending {
@@ -223,6 +226,9 @@ mod tests {
     #[test]
     fn settle_generation_unwritten_is_unavailable_written_is_unknown() {
         let mut connection = ConnectionState::default();
+        let (writer, _inlet) = mpsc::channel(1);
+        connection.writer = Some(writer);
+        connection.generation = 1;
         let (tx_u, mut rx_u) = oneshot::channel();
         let (tx_w, mut rx_w) = oneshot::channel();
         let (tx_keep, mut rx_keep) = oneshot::channel();
@@ -231,6 +237,10 @@ mod tests {
         connection.pending.insert((2, "keep".into()), tx_keep);
         connection.written.insert((1, "w".into()));
         connection.settle_generation(1);
+        assert!(
+            connection.writer.is_none(),
+            "retired generation kept its closed writer"
+        );
         let u = rx_u.try_recv().unwrap();
         let w = rx_w.try_recv().unwrap();
         assert_eq!(u["code"], "unavailable");

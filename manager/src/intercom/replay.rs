@@ -166,18 +166,40 @@ impl Runtime {
         }
     }
 
+    pub(super) async fn settle_replay_rejection(
+        &self,
+        verified: &Verified,
+        target: &str,
+        status: &str,
+    ) {
+        if let Some(boundary) = verified.lifetime.boundary() {
+            self.emit_replay_receipt(&verified.key, target, &verified.path, boundary, status)
+                .await;
+        }
+        if matches!(verified.path, PathTaken::Relay { .. }) {
+            let _ = self.with_ingress(|ledger| ledger.release_open(&verified.key));
+        }
+    }
+
+    async fn reject_replay(
+        &self,
+        verified: &Verified,
+        target: &str,
+        status: &str,
+    ) -> InjectionOutcome {
+        self.settle_replay_rejection(verified, target, status).await;
+        InjectionOutcome::ProvenNoWrite
+    }
+
     pub(super) async fn inject_replay(&self, verified: Verified, label: &str, frame: &Value) -> InjectionOutcome {
         use InjectionOutcome::*;
 
         let target = str_field(frame, "session_id");
-        let release = || {
-            if matches!(verified.path, PathTaken::Relay { .. }) {
-                let _ = self.with_ingress(|ledger| ledger.release_open(&verified.key));
-            }
-            ProvenNoWrite
-        };
-        if *self.closing.borrow() || *self.stop.borrow() || self.cfg.remote_messages == "refuse" {
-            return release();
+        if *self.closing.borrow() || *self.stop.borrow() {
+            return self.reject_replay(&verified, target, "dropped").await;
+        }
+        if self.cfg.remote_messages == "refuse" {
+            return self.reject_replay(&verified, target, "refused").await;
         }
         // Address the exact local session, not a matching display name or
         // a remote row. Do not await unrelated directory or overlay RPCs in
@@ -188,7 +210,7 @@ impl Runtime {
             None => self.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
         };
         let Some(row) = row.filter(|row| self.local_agent(row)) else {
-            return release();
+            return self.reject_replay(&verified, target, "dropped").await;
         };
         let semantics = Semantics {
             target,
@@ -247,9 +269,9 @@ impl Runtime {
                     ProvenNoWrite => Err(false),
                     Uncertain => Err(true),
                 };
-                match self.with_ingress(|ledger| ledger.finish(guard.attempt.as_ref().unwrap(), settlement)) {
+                let attempt = guard.attempt.take().unwrap();
+                match self.with_ingress(|ledger| ledger.finish(&attempt, settlement)) {
                     Ok(Ok(proof)) => {
-                        guard.attempt.take();
                         match (proof, result) {
                             (Some(proof), _) => (Written(proof), proof.as_str()),
                             (None, ProvenNoWrite) if matches!(verified.path, PathTaken::Relay { .. }) => {
@@ -266,7 +288,9 @@ impl Runtime {
             Ok(Ok(Reservation::Existing(Some(proof)))) => (Written(proof), proof.as_str()),
             Ok(Ok(Reservation::Existing(None) | Reservation::InFlight)) => (Uncertain, "unknown"),
             Ok(Ok(Reservation::Conflict)) => (ProvenNoWrite, "refused"),
-            Ok(Ok(Reservation::Expired | Reservation::Capacity)) => return release(),
+            Ok(Ok(Reservation::Expired | Reservation::Capacity)) => {
+                return self.reject_replay(&verified, target, "dropped").await
+            }
             _ => (Uncertain, "unknown"),
         };
         if let Some(boundary) = verified.lifetime.boundary() {
@@ -300,7 +324,7 @@ impl Drop for Guard<'_> {
     }
 }
 
-pub(super) fn direct(
+pub(super) async fn direct(
     rt: &Shared,
     id: LinkId,
     generation: u64,
@@ -324,6 +348,17 @@ pub(super) fn direct(
         || !mid.bytes().all(|b| b.is_ascii_graphic())
     {
         return error("protocol", "invalid device message");
+    }
+    if rt.cfg.remote_messages == "refuse" {
+        return error("refused", super::delivery::REMOTE_REFUSED);
+    }
+    let plugin = rt.state.lock().unwrap().sessions.get(target).map(|session| session.value.clone());
+    let row = match plugin {
+        Some(row) => Some(row),
+        None => rt.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
+    };
+    if row.as_ref().is_none_or(|row| !rt.local_agent(row)) {
+        return error("unknown_session", "unknown exact local device session");
     }
     // Once a direct-only manager falls back, stay on the M1 dedup path for
     // this daemon incarnation. Switching during recovery could inject a copy.

@@ -283,7 +283,10 @@ impl TryFrom<&ReceiptAttempt> for Push {
 
     fn try_from(attempt: &ReceiptAttempt) -> Result<Self, Self::Error> {
         let (authority, proof) = match (attempt.status, &attempt.proof) {
-            (MessageStatus::Delivered | MessageStatus::Read, Some(proof)) => (
+            (
+                MessageStatus::Delivered | MessageStatus::Read | MessageStatus::Refused,
+                Some(proof),
+            ) => (
                 Authority::Recipient,
                 Some(base64_encode(&proof.signed_bytes)),
             ),

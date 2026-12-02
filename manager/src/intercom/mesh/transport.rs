@@ -2646,7 +2646,7 @@ pub(in crate::intercom) async fn handle_mesh_send(
     }
     // MD4 frames are device-only, and never enter the legacy id-only cache.
     if v.get("created_at_ms").is_some() || v.get("expires_at_ms").is_some() {
-        return super::super::replay::direct(rt, id, generation, v, deliveries);
+        return super::super::replay::direct(rt, id, generation, v, deliveries).await;
     }
 
     if crate::intercom::endpoints::local(&rt.cfg, to).is_some() {

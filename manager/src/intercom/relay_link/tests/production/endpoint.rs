@@ -1,11 +1,172 @@
 use super::*;
-use crate::{intercom::config::Endpoint, relay::endpoint as protocol};
+use crate::{
+    intercom::{config::Endpoint, endpoints},
+    relay::endpoint as protocol,
+};
 use rusqlite::params;
 use tokio::io::AsyncReadExt;
 
 const HOOK: &str = "webhook/alerts";
+const RETIRED: &str = "webhook/retired";
 const SECRET: &str = "production-configured-test-secret";
 const BODY: &str = "plaintext only to the explicitly qualified webhook";
+
+#[tokio::test]
+async fn root_revocation_rejects_unexpired_plaintext_delivery_and_ingress() {
+    let mut f = Fixture::start().await;
+    let (joined, member) = add_member(&mut f, "revoked-endpoint-sender");
+    let sender = LinkConfig {
+        root: joined.root_spki.clone(),
+        device: Arc::new(joined.device),
+        credential: member.as_bytes().to_vec(),
+    };
+    let mut cfg = Config {
+        state_dir: f.temp.0.clone(),
+        endpoints: vec![Endpoint {
+            name: "root-hook".into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            secret: SECRET.into(),
+            auth: "hmac".into(),
+            relay_plaintext: true,
+        }],
+        ..Config::default()
+    };
+    cfg.remote_messages = "prompt".into();
+    let rt = engine::transport_runtime_on(cfg.clone(), clock());
+    let (tx, _rx) = mpsc::channel(8);
+    rt.state.lock().unwrap().sessions.insert(
+        TARGET.into(),
+        Session {
+            value: json!({"id":TARGET,"harness":"pi"}),
+            owner: 1,
+            epoch: 1,
+            tx,
+            disconnect: None,
+            caps: Default::default(),
+            idle_since: None,
+        },
+    );
+    let root = link_config(&cfg);
+    let keys = Arc::new(e2ee::Keys::load(&cfg.state_dir.join("mesh"), &root).unwrap());
+    let handle = make_handle(&cfg, root.clone(), keys);
+    let sender_fp = identity::fingerprint(sender.device.spki());
+    let sender_endpoint = protocol::Address {
+        id: "webhook/source".into(),
+        owner: sender_fp.clone(),
+        generation: uuid::Uuid::new_v4(),
+    };
+    let source_dir = f.temp.0.join("revoked-endpoint-sender");
+    let manifest = Publisher {
+        state: &source_dir,
+        root: &sender.root,
+        device: &sender.device,
+        credential: &sender.credential,
+    }
+    .publish_endpoints(
+        NOW,
+        vec![manifest::endpoint_row(
+            sender_endpoint.clone(),
+            "revoked-endpoint-sender",
+        )],
+    )
+    .unwrap();
+    handle
+        .directory
+        .lock()
+        .unwrap()
+        .refresh(
+            vec![crate::relay::wire::Listed {
+                manifest: base64_encode(&manifest),
+                member: base64_encode(&sender.credential),
+                online: vec![],
+            }],
+            NOW,
+        )
+        .unwrap();
+    rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
+
+    let local_endpoint = endpoints::relay_addresses(&rt, root.device.spki())
+        .unwrap()
+        .remove(0);
+    let route = protocol::Route {
+        endpoint: local_endpoint,
+        message_id: "revoked-plaintext-delivery".into(),
+        from: Some(SOURCE.into()),
+        created_at_ms: NOW,
+        expires_at_ms: NOW + 1000,
+    };
+    let submission = protocol::Submission::sign(
+        &sender.root,
+        &sender.device,
+        &sender.credential,
+        route,
+        "body".into(),
+    )
+    .unwrap();
+    let delivery_binding = submission
+        .clone()
+        .verify(&sender.root, NOW)
+        .unwrap()
+        .binding();
+    let signed_ingress = protocol::ingress::Signed::sign(
+        &sender.root,
+        &sender.device,
+        &sender.credential,
+        protocol::ingress::Route {
+            endpoint: sender_endpoint,
+            recipient_device: identity::fingerprint(root.device.spki()),
+            target: TARGET.into(),
+            message_id: "revoked-endpoint-ingress".into(),
+            expiry: NOW + 1000,
+        },
+        "reply".into(),
+    )
+    .unwrap();
+    assert!(
+        manifest::member(&sender.root, sender.credential.clone(), NOW)
+            .is_ok_and(|member| member.evidence.not_after_ms > NOW)
+    );
+    assert!(handle.active_config(&rt));
+    assert_ne!(rt.cfg.remote_messages, "refuse");
+    assert!(handle.permits_peer(&rt, sender.device.spki()));
+    assert!(handle.directory.lock().unwrap().accepts_sender(
+        &delivery_binding.origin,
+        &sender.credential,
+        NOW,
+    ));
+    assert!(endpoints::relay_addresses(&rt, root.device.spki())
+        .unwrap()
+        .contains(&delivery_binding.endpoint));
+    assert!(crate::intercom::relay_link::endpoint::verify_ingress(&rt, &signed_ingress).is_ok());
+    f.mesh.authority.revoke(sender.device.spki()).unwrap();
+    assert!(!handle.permits_peer(&rt, sender.device.spki()));
+
+    let finish = crate::intercom::relay_link::endpoint::deliver(
+        &rt,
+        &handle,
+        &protocol::Claim {
+            origin: sender_fp,
+            message_id: "revoked-plaintext-delivery".into(),
+            nonce: uuid::Uuid::new_v4(),
+        },
+        submission,
+        NOW + 1000,
+    )
+    .await
+    .unwrap();
+    let (receipt, unknown) = finish.parts();
+    assert!(!unknown);
+    let receipt = receipt.unwrap();
+    assert_eq!(
+        receipt
+            .verify(&delivery_binding, &sender.root, NOW)
+            .unwrap()
+            .0,
+        protocol::Status::Dropped,
+    );
+    assert!(crate::intercom::relay_link::endpoint::verify_ingress(&rt, &signed_ingress).is_err());
+    f.stop().await;
+}
 
 async fn wait_status(cfg: &Config, mid: &str, status: &str) -> Value {
     tokio::time::timeout(LIMIT, async {
@@ -83,6 +244,10 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         relay_plaintext: false,
         ..owner_cfg.endpoints[0].clone()
     });
+    owner_cfg.endpoints.push(Endpoint {
+        name: "retired".into(),
+        ..owner_cfg.endpoints[0].clone()
+    });
     let identity::MeshIdentity::Ready(owner_identity) =
         identity::load_mesh(&owner_cfg.state_dir.join("mesh"))
     else {
@@ -125,6 +290,11 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         assert!(response["error"].is_string(), "{response}");
     }
 
+    let retired = tx
+        .request(json!({"op":"send","to":format!("{RETIRED}@{owner}"),"body":"retired first"}))
+        .await;
+    assert_eq!(retired["status"], "queued", "{retired}");
+    let retired_mid = retired["message_id"].as_str().unwrap().to_owned();
     let sent = tx
         .request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":BODY}))
         .await;
@@ -145,9 +315,35 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         mid
     ));
 
+    // A durable binding conflict is a permanent rejection at the global FIFO
+    // head. It must be signed dropped so the following endpoint can advance.
+    let retired_raw = persisted_submission(&f, &retired_mid);
+    let retired_submission: protocol::Submission = serde_json::from_str(&retired_raw).unwrap();
+    let retired_binding = retired_submission
+        .verify(&owner_identity.root_spki, NOW)
+        .unwrap()
+        .binding();
+    Database::open(owner_cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+            params![
+                retired_binding.root,
+                retired_binding.endpoint.owner,
+                retired_binding.origin,
+                retired_binding.message_id,
+                vec![0_u8; 32],
+                (NOW + 100_000) as i64
+            ],
+        )
+        .unwrap();
     // Save the authentic old relay delivery, then exercise the owner journal
     // by redelivering it after both the first POST and the manager restart.
     let hosting = intercom::start(owner_cfg.clone(), clock()).await.unwrap();
+    assert_eq!(
+        wait_status(&sender_cfg, &retired_mid, "dropped").await["authority"],
+        "relay"
+    );
     let mut rx = Plugin::connect(&owner_cfg, TARGET).await;
     let (payload, headers, mut webhook) = post(&listener).await;
     assert_eq!(payload["message"]["body"], BODY);
@@ -178,6 +374,12 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     let mut wrong = allow.clone();
     wrong["secret"] = json!("wrong");
     assert!(localrpc::call_raw(&owner_cfg, wrong).await.unwrap()["error"].is_string());
+    let mut nul_padded = allow.clone();
+    nul_padded["secret"] = json!(format!("{SECRET}\0"));
+    assert!(
+        localrpc::call_raw(&owner_cfg, nul_padded).await.unwrap()["error"].is_string(),
+        "a NUL extension must not authenticate as the configured secret"
+    );
     let refused = localrpc::call_raw(
         &owner_cfg,
         json!({"op":"send","as":HOOK,"to":TARGET,"body":"spoof"}),
@@ -210,6 +412,16 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         )
         .await["unverified_source"],
         true
+    );
+    let read = rx
+        .request(json!({"op":"receipt","status":"read","message_id":delivered["message_id"]}))
+        .await;
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(
+        wait_status(&owner_cfg, ingress["message_id"].as_str().unwrap(), "read").await
+            ["unverified_source"],
+        true,
+        "endpoint ingress durable projection did not advance to read"
     );
 
     let authorized = localrpc::call_raw(

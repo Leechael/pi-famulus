@@ -408,17 +408,21 @@ impl super::Runtime {
         if self.replay_receipt(mid, reporter, status).await {
             return;
         }
-        let (route, reply_link) = {
+        let (route, reply_link, endpoint_ingress) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
-            let admitted = state
-                .messages
-                .get(mid)
-                .filter(|delivery| !delivery.origin.is_empty());
-            if admitted.is_some_and(|delivery| delivery.target != reporter) {
+            let delivery = state.messages.get(mid);
+            if delivery.is_some_and(|delivery| delivery.target != reporter) {
                 return;
             }
+            let admitted = delivery.filter(|delivery| !delivery.origin.is_empty());
             let route = admitted.is_some() && state.active(mid);
+            let endpoint_ingress = delivery.is_some_and(|delivery| {
+                delivery
+                    .origin_endpoint
+                    .as_ref()
+                    .is_some_and(|origin| origin["unverified_source"] == true)
+            });
             if status == "read" {
                 state.settle_injection_on_read(mid, reporter, false);
             }
@@ -430,8 +434,12 @@ impl super::Runtime {
                     InjectionSource::Link(link_id) => Some(*link_id),
                     InjectionSource::Unknown | InjectionSource::Local => None,
                 });
-            (route, reply_link)
+            (route, reply_link, endpoint_ingress)
         };
+        if endpoint_ingress && status == "read" {
+            let _ = self
+                .with_ingress(|db| db.settle_endpoint_ingress(mid, "read", self.clock.now_ms()));
+        }
         if route {
             self.receipt(mid, reporter, status).await;
             return;

@@ -378,9 +378,12 @@ pub(super) async fn device_attempt(
         match writer.try_send(request.into()) {
             Ok(()) => {},
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return unavailable("direct queue full"),
-            // A closed inlet is not itself a fence; wait for the generation
-            // owner to certify loss just as for a packet waiting in the inbox.
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {},
+            // The returned packet never entered the generation's writer.
+            // Clear the stale handle so later sends do not repeat this path.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                connection.writer = None;
+                return NoWrite;
+            },
         }
         connection.pending.insert((generation, id.clone()), tx);
         connection.prewrite_loss.insert((generation, id.clone()), loss);
