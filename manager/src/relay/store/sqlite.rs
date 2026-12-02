@@ -11,7 +11,8 @@ use std::time::Duration;
 
 mod endpoints;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const STORE_HARDENING: &str = include_str!("migrations/005_store_hardening.sql");
 const ENDPOINTS: &str = include_str!("migrations/004_endpoint_inbox.sql");
 const ORIGIN_SCOPED_MESSAGES: &str = include_str!("migrations/003_origin_scoped_messages.sql");
 const INITIAL_MIGRATION: &str = include_str!("migrations/001_initial.sql");
@@ -19,6 +20,49 @@ const GLOBAL_MAINTENANCE_INDEXES: &str =
     include_str!("migrations/002_global_maintenance_indexes.sql");
 const BUSY_BACKOFFS_MS: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
 const MAINTENANCE_BATCH_SIZE: i64 = 64;
+
+fn open_private_file(path: &Path) -> Result<File, StoreError> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let file = options.open(path).map_err(|_| StoreError::Unavailable)?;
+        if !file
+            .metadata()
+            .map_err(|_| StoreError::Unavailable)?
+            .is_file()
+        {
+            return Err(StoreError::Unavailable);
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| StoreError::Unavailable)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path).map_err(|_| StoreError::Unavailable)
+}
+
+fn harden_database_sidecars(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
+            match std::fs::metadata(&sidecar) {
+                Ok(metadata) if metadata.is_file() => {
+                    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                        .map_err(|_| StoreError::Unavailable)?;
+                }
+                Ok(_) => return Err(StoreError::Unavailable),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(StoreError::Unavailable),
+            }
+        }
+    }
+    Ok(())
+}
 
 // Keep these literal predicates in sync with the partial indexes in the migrations.
 // Bound status parameters would prevent SQLite from matching those indexes.
@@ -62,13 +106,7 @@ impl Drop for ProcessLock {
 
 impl ProcessLock {
     fn acquire(path: &Path) -> Result<Self, StoreError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|_| StoreError::Unavailable)?;
+        let file = open_private_file(path)?;
         file.try_lock().map_err(|error| match error {
             std::fs::TryLockError::WouldBlock => StoreError::Busy,
             std::fs::TryLockError::Error(_) => StoreError::Unavailable,
@@ -90,8 +128,7 @@ pub struct SqliteStore {
     retry_busy: bool,
     #[cfg(test)]
     list_work: Arc<Mutex<ListWork>>,
-    #[cfg(any(test, feature = "test-clock"))]
-    relay_worker: Option<Arc<tokio::sync::Semaphore>>,
+    worker: Arc<tokio::sync::Semaphore>,
 }
 
 #[cfg(test)]
@@ -127,8 +164,7 @@ impl SqliteStore {
             retry_busy: true,
             #[cfg(test)]
             list_work: Arc::default(),
-            #[cfg(any(test, feature = "test-clock"))]
-            relay_worker: None,
+            worker: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 
@@ -149,7 +185,7 @@ impl SqliteStore {
             policy,
             retry_busy: false,
             list_work: Arc::default(),
-            relay_worker: None,
+            worker: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 
@@ -163,21 +199,15 @@ impl SqliteStore {
         T: Send + 'static,
         F: Fn(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
-        #[cfg(any(test, feature = "test-clock"))]
-        let permit = match &self.relay_worker {
-            Some(worker) => Some(
-                worker
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| StoreError::Unavailable)?,
-            ),
-            None => None,
-        };
+        let permit = self
+            .worker
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
         let inner = self.inner.clone();
         let retry_busy = self.retry_busy;
         tokio::task::spawn_blocking(move || {
-            #[cfg(any(test, feature = "test-clock"))]
             let _permit = permit;
             let mut connection = inner.connection.lock().map_err(|_| StoreError::Corrupt)?;
             if retry_busy {
@@ -229,7 +259,14 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
         Some(parent) => parent.to_path_buf(),
         None => std::env::current_dir().map_err(|_| StoreError::Unavailable)?,
     };
+    let parent_existed = parent.exists();
     std::fs::create_dir_all(&parent).map_err(|_| StoreError::Unavailable)?;
+    #[cfg(unix)]
+    if !parent_existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| StoreError::Unavailable)?;
+    }
     let parent = std::fs::canonicalize(parent).map_err(|_| StoreError::Unavailable)?;
     Ok(parent.join(file_name))
 }
@@ -237,11 +274,13 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
 fn open_database(path: &Path) -> Result<Inner, StoreError> {
     let lock_path = lock_path(path);
     let process_lock = ProcessLock::acquire(&lock_path)?;
+    drop(open_private_file(path)?);
     let mut connection = Connection::open(path).map_err(map_sql_error)?;
     connection
         .busy_timeout(Duration::ZERO)
         .map_err(map_sql_error)?;
-    configure_database(&connection)?;
+    run_with_busy_retry(&mut connection, |connection| configure_database(connection))?;
+    harden_database_sidecars(path)?;
     migrate(&mut connection)?;
     recover(&mut connection)?;
     Ok(Inner {
@@ -284,25 +323,28 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
+fn migration_version(connection: &Connection) -> Result<i64, StoreError> {
     let has_migration_table: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
             [],
             |row| row.get(0),
         )
-        .map_err(map_sql_error)?;
-    let mut current = if has_migration_table {
-        connection
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| StoreError::Migration)?
-    } else {
-        0
-    };
+        .map_err(map_migration_error)?;
+    if !has_migration_table {
+        return Ok(0);
+    }
+    connection
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_migration_error)
+}
+
+fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
+    let mut current = run_with_busy_retry(connection, |connection| migration_version(connection))?;
     if current > SCHEMA_VERSION {
         return Err(StoreError::SchemaTooNew);
     }
@@ -368,11 +410,31 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     }
     if current < 4 {
         run_with_busy_retry(connection, |connection| {
-            let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_migration_error)?;
             tx.execute_batch(ENDPOINTS).map_err(map_migration_error)?;
-            tx.execute("INSERT INTO schema_migrations VALUES (4, ?1)", [crate::proto::now_ms() as i64])
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (4, ?1)",
+                [crate::proto::now_ms() as i64],
+            )
+            .map_err(map_migration_error)?;
+            tx.commit().map_err(map_migration_error)
+        })?;
+        current = 4;
+    }
+    if current < 5 {
+        run_with_busy_retry(connection, |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(map_migration_error)?;
+            tx.execute_batch(STORE_HARDENING)
+                .map_err(map_migration_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (5, ?1)",
+                [crate::proto::now_ms() as i64],
+            )
+            .map_err(map_migration_error)?;
             tx.commit().map_err(map_migration_error)
         })?;
     }
@@ -380,11 +442,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
 }
 
 /// Persist only a trusted local time sample, including on a domain refusal.
-fn timed_transaction<T>(
-    db: &mut Connection,
-    clock: &Clock,
-    operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
-) -> Result<T, StoreError> {
+fn persist_store_time(db: &mut Connection, clock: &Clock) -> Result<i64, StoreError> {
     // Own a separate commit: refusal of the business operation must not erase
     // an observed horizon. The caller's serialized, bounded busy retry covers
     // both transactions and resamples the trusted local clock on retry.
@@ -393,20 +451,28 @@ fn timed_transaction<T>(
         .map_err(map_sql_error)?;
     let measured = checked_i64(clock.now_ms())?;
     let floor = store_time_floor(&time_tx)?;
-    if measured > floor {
+    let now = measured.max(floor);
+    if now > floor {
         time_tx
             .execute(
                 "UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1",
-                [measured],
+                [now],
             )
             .map_err(map_sql_error)?;
     }
     time_tx.commit().map_err(map_sql_error)?;
+    Ok(now)
+}
 
+fn timed_transaction<T>(
+    db: &mut Connection,
+    clock: &Clock,
+    operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let now = persist_store_time(db, clock)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(map_sql_error)?;
-    let now = store_time_floor(&tx)?;
     let result = operation(&tx, now)?;
     tx.commit().map_err(map_sql_error)?;
     Ok(result)
@@ -438,13 +504,15 @@ fn recover(connection: &mut Connection) -> Result<(), StoreError> {
             .map_err(map_sql_error)?;
         transaction
             .execute(
-                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL",
+                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL
+                 WHERE delivery_claim_generation IS NOT NULL",
                 [],
             )
             .map_err(map_sql_error)?;
         transaction
             .execute(
-                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL",
+                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL
+                 WHERE receipt_claim_generation IS NOT NULL",
                 [],
             )
             .map_err(map_sql_error)?;
@@ -513,6 +581,21 @@ fn verify_lease(transaction: &Transaction<'_>, lease: &ConnectionLease) -> Resul
         Ok(())
     } else {
         Err(StoreError::StaleConnection)
+    }
+}
+
+fn verify_live_lease(
+    transaction: &Transaction<'_>,
+    lease: &ConnectionLease,
+    now: i64,
+) -> Result<(), StoreError> {
+    verify_lease(transaction, lease)?;
+    let not_before = checked_i64(lease.credential.not_before_ms)?;
+    let not_after = checked_i64(lease.credential.not_after_ms)?;
+    if now < not_before || now >= not_after {
+        Err(StoreError::CredentialExpired)
+    } else {
+        Ok(())
     }
 }
 
@@ -669,13 +752,13 @@ fn connect_device(
         .map_err(map_sql_error)?;
     transaction
         .execute(
-            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2",
+            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL",
             params![device.tenant_id, device.device_id],
         )
         .map_err(map_sql_error)?;
     transaction
         .execute(
-            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND origin_device_id = ?2",
+            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND origin_device_id = ?2 AND receipt_claim_generation IS NOT NULL",
             params![device.tenant_id, device.device_id],
         )
         .map_err(map_sql_error)?;
@@ -719,13 +802,13 @@ fn disconnect_device(
         .map_err(map_sql_error)?;
     transaction
         .execute(
-            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4",
+            "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL, delivery_written_at_ms = NULL\n                     WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL\n                       AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4",
             params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
         )
         .map_err(map_sql_error)?;
     transaction
         .execute(
-            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4\n                       AND origin_device_id = ?2",
+            "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL\n                     WHERE tenant_id = ?1 AND receipt_claim_generation IS NOT NULL\n                       AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4 AND origin_device_id = ?2",
             params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?, lease.nonce.as_slice()],
         )
         .map_err(map_sql_error)?;
@@ -802,7 +885,7 @@ impl Store for SqliteStore {
         let lease = connection.clone();
         let clock = self.clock.clone();
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            verify_lease(transaction, &lease)?;
+            verify_live_lease(transaction, &lease, now)?;
             if evidence.tenant_id != lease.tenant_id || evidence.owner_device_id != lease.device_id
                 || evidence.signer_credential != lease.credential
                 || expiry > not_after || now >= expiry
@@ -891,7 +974,7 @@ impl Store for SqliteStore {
         #[cfg(test)]
         let list_work = self.list_work.clone();
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            verify_lease(transaction, &lease)?;
+            verify_live_lease(transaction, &lease, now)?;
 
             // Only lengths and bounded owner ids enter this preflight; Rust never
             // reads a row of evidence or directory metadata until both caps pass.
@@ -1002,12 +1085,7 @@ impl Store for SqliteStore {
         let cap =
             i64::try_from(self.policy.per_session_cap).map_err(|_| StoreError::InvalidInput)?;
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            verify_lease(transaction, &lease)?;
-            let lease_not_before = checked_i64(lease.credential.not_before_ms)?;
-            let lease_not_after = checked_i64(lease.credential.not_after_ms)?;
-            if now < lease_not_before || now >= lease_not_after {
-                return Err(StoreError::CredentialExpired);
-            }
+            verify_live_lease(transaction, &lease, now)?;
             if message.signed_sender_device_id != lease.device_id {
                 return Err(StoreError::InvalidInput);
             }
@@ -1098,21 +1176,6 @@ impl Store for SqliteStore {
             if to_device_id != message.expected_recipient_device_id {
                 return Err(StoreError::NotFound);
             }
-            let count: i64 = transaction
-                .query_row(
-                    SESSION_BACKLOG_SQL,
-                    params![lease.tenant_id, message.to_session, now],
-                    |row| row.get(0),
-                )
-                .map_err(map_sql_error)?;
-            if count >= cap {
-                return Err(StoreError::Capacity);
-            }
-            let expires_at = now.checked_add(ttl_ms).ok_or(StoreError::InvalidInput)?
-                .min(not_after).min(signed_expiry);
-            if now >= expires_at {
-                return Err(StoreError::CredentialExpired);
-            }
             let backlog: i64 = transaction
                 .query_row(
                     SESSION_BACKLOG_SQL,
@@ -1120,6 +1183,14 @@ impl Store for SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(map_sql_error)?;
+            if backlog >= cap {
+                return Err(StoreError::Capacity);
+            }
+            let expires_at = now.checked_add(ttl_ms).ok_or(StoreError::InvalidInput)?
+                .min(not_after).min(signed_expiry);
+            if now >= expires_at {
+                return Err(StoreError::CredentialExpired);
+            }
             let status = if target_online != 0 && backlog == 0 {
                 MessageStatus::Accepted
             } else {
@@ -1172,12 +1243,9 @@ impl Store for SqliteStore {
         {
             return Err(StoreError::StaleConnection);
         }
-        let now = checked_i64(self.clock.now_ms())?;
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
+        let clock = self.clock.clone();
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_live_lease(transaction, &lease, now)?;
             match token.kind {
                 TokenKind::Delivery => {
                     transaction
@@ -1239,8 +1307,8 @@ impl Store for SqliteStore {
                     }
                 }
             }
-            transaction.commit().map_err(map_sql_error)
-        })
+            Ok(())
+        }))
         .await
     }
 
@@ -1253,10 +1321,7 @@ impl Store for SqliteStore {
         let clock = self.clock.clone();
         let max_proof_bytes = self.policy.max_payload_bytes;
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            verify_lease(transaction, &lease)?;
-            if now >= checked_i64(lease.credential.not_after_ms)? {
-                return Err(StoreError::CredentialExpired);
-            }
+            verify_live_lease(transaction, &lease, now)?;
             let proof = &receipt.proof;
             // The verified signed origin only selects a candidate. The stored row
             // and recipient role determine authority, never a request routing field.
@@ -1328,11 +1393,14 @@ impl Store for SqliteStore {
             timed_transaction(database, &clock, |transaction, now| {
                 let expired = expire_due(transaction, now)?;
                 let cutoff = now.saturating_sub(retention);
-                endpoints::maintain(transaction, now, cutoff)?;
+                let endpoint = endpoints::maintain(transaction, now, cutoff)?;
                 let collected = transaction
                     .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE, now])
                     .map_err(map_sql_error)?;
-                Ok(MaintenanceResult { expired, collected })
+                Ok(MaintenanceResult {
+                    expired: expired.saturating_add(endpoint.expired),
+                    collected: collected.saturating_add(endpoint.collected),
+                })
             })
         })
         .await
@@ -1355,7 +1423,7 @@ impl SqliteStore {
         let lease = connection.clone();
         let clock = self.clock.clone();
         self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            verify_lease(transaction, &lease)?;
+            verify_live_lease(transaction, &lease, now)?;
             expire_due(transaction, now)?;
             let mut candidates = Vec::new();
             if delivery_limit > 0 {
@@ -1454,7 +1522,7 @@ impl SqliteStore {
                             concat!(
                                 "SELECT events.id, events.message_id, events.status, events.recipient_proof,
                                     messages.to_device_id, messages.to_session_id,
-                                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
+                                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND events.origin_device_id = ?2\n                               AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
                                 undelivered_statuses!(),
                                 " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id AND next.origin_device_id = events.origin_device_id\n                                   AND next.id > messages.receipt_cursor_event_id
                                    AND NOT (next.receipt_claim_generation IS NULL AND

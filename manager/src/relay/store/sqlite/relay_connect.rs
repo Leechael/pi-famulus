@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::time::Instant;
 
@@ -46,9 +47,8 @@ pub(in crate::relay) struct RelayStore {
 }
 
 impl RelayStore {
-    pub(in crate::relay) fn new(mut db: SqliteStore, faults: Arc<Faults>) -> Self {
-        let worker = Arc::new(Semaphore::new(1));
-        db.relay_worker = Some(worker.clone());
+    pub(in crate::relay) fn new(db: SqliteStore, faults: Arc<Faults>) -> Self {
+        let worker = db.worker.clone();
         Self { db, worker, faults }
     }
 
@@ -83,10 +83,7 @@ impl RelayStore {
         self.db
             .run(move |db| {
                 timed_transaction(db, &clock, |tx, now| {
-                    verify_lease(tx, &lease)?;
-                    if now >= checked_i64(lease.credential.not_after_ms)? {
-                        return Err(StoreError::CredentialExpired);
-                    }
+                    verify_live_lease(tx, &lease, now)?;
                     if token.tenant_id != lease.tenant_id
                         || token.generation != lease.generation
                         || token.nonce != lease.nonce
@@ -133,10 +130,7 @@ impl RelayStore {
         let lease = lease.clone();
         let clock = self.db.clock.clone();
         self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
-            verify_lease(tx, &lease)?;
-            if now >= checked_i64(lease.credential.not_after_ms)? {
-                return Err(StoreError::CredentialExpired);
-            }
+            verify_live_lease(tx, &lease, now)?;
             let (to_session, commitment): (String, Vec<u8>) = tx.query_row(
                 "SELECT to_session_id, envelope_commitment FROM messages
                  WHERE tenant_id = ?1 AND origin_device_id = ?2 AND message_id = ?3 AND to_device_id = ?4",
@@ -165,7 +159,7 @@ impl RelayStore {
         &self,
         device: AuthenticatedDevice,
         id: ConnectionId,
-        prepared: oneshot::Sender<oneshot::Sender<()>>,
+        prepared: oneshot::Sender<mpsc::Sender<()>>,
         deadline: Instant,
     ) -> Result<ConnectionLease, StoreError> {
         if !self.faults.connect.pass().await {
@@ -197,23 +191,25 @@ impl RelayStore {
                 if sender.is_closed() || Instant::now() >= deadline {
                     return Err(StoreError::Unavailable);
                 }
+                let now = persist_store_time(db, &clock)?;
                 let tx = db
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(map_sql_error)?;
-                let now = checked_i64(clock.now_ms())?.max(store_time_floor(&tx)?);
                 let lease = connect_device(&tx, now, &device, &id, bounds)?;
-                tx.execute("UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1 AND floor_ms < ?1", [now])
-                    .map_err(map_sql_error)?;
-                let (commit, granted) = oneshot::channel();
+                let (commit, granted) = mpsc::channel();
                 prepared
                     .take()
                     .expect("one connect grant")
                     .send(commit)
                     .map_err(|_| StoreError::Unavailable)?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 granted
-                    .blocking_recv()
+                    .recv_timeout(remaining)
                     .map_err(|_| StoreError::Unavailable)?;
-                if Instant::now() >= deadline || checked_i64(clock.now_ms())? >= bounds.1 {
+                if Instant::now() >= deadline {
+                    return Err(StoreError::Unavailable);
+                }
+                if checked_i64(clock.now_ms())? >= bounds.1 {
                     return Err(StoreError::CredentialExpired);
                 }
                 tx.commit().map_err(map_sql_error)?;
@@ -258,5 +254,110 @@ impl RelayStore {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tokio::time::{timeout, Duration};
+
+    struct TestPath(PathBuf);
+
+    impl TestPath {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "pi-famulus-relay-connect-{name}-{}-{}.sqlite3",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            )))
+        }
+    }
+
+    impl Drop for TestPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}.lock", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+        }
+    }
+
+    fn clock_at(now: u64) -> Clock {
+        let clock = Clock::manual_for_test();
+        clock.resume_at(now);
+        clock
+    }
+
+    fn device(not_after_ms: u64) -> AuthenticatedDevice {
+        AuthenticatedDevice {
+            tenant_id: "tenant".into(),
+            device_id: "device".into(),
+            credential: MemberCredentialEvidence {
+                not_before_ms: 0,
+                not_after_ms,
+                signed_bytes: b"credential".to_vec(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_prepared_connect_commits_trusted_time_floor() {
+        let path = TestPath::new("refused-time-floor");
+        let clock = clock_at(2_000);
+        let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let store = RelayStore::new(db, Arc::new(Faults::default()));
+        let (prepared, _grant) = oneshot::channel();
+        assert_eq!(
+            store
+                .connect(
+                    device(1_500),
+                    ConnectionId("expired".into()),
+                    prepared,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await,
+            Err(StoreError::CredentialExpired)
+        );
+        clock.resume_at(1_000);
+        let connection = rusqlite::Connection::open(&path.0).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT floor_ms FROM trusted_store_time", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2_000
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_connect_grant_is_bounded_by_deadline() {
+        let path = TestPath::new("grant-deadline");
+        let db = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+            .await
+            .unwrap();
+        let store = RelayStore::new(db, Arc::new(Faults::default()));
+        let (prepared, grant) = oneshot::channel();
+        let connecting = store.connect(
+            device(10_000),
+            ConnectionId("connection".into()),
+            prepared,
+            Instant::now() + Duration::from_millis(50),
+        );
+        tokio::pin!(connecting);
+        let commit = tokio::select! {
+            commit = grant => commit.unwrap(),
+            result = &mut connecting => panic!("connect ended before grant: {result:?}"),
+        };
+        assert_eq!(
+            timeout(Duration::from_millis(500), &mut connecting)
+                .await
+                .expect("blocking grant receive exceeded its deadline"),
+            Err(StoreError::Unavailable)
+        );
+        drop(commit);
     }
 }

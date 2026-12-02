@@ -424,13 +424,11 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
     publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    assert!(
-        store
-            .claim_outbound(&recipient, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store
+        .claim_outbound(&recipient, 10)
+        .await
+        .unwrap()
+        .is_empty());
     let receipt = store.claim_outbound(&sender, 10).await.unwrap();
     assert!(matches!(
         receipt.as_slice(),
@@ -474,6 +472,13 @@ async fn sqlite_store_caps_expiry_at_sender_credential_not_after() {
     confirm_submit(&store, &sender, &outcome).await;
     clock.manual().unwrap().advance(500);
     store.maintain().await.unwrap();
+    let sender = store
+        .connect(
+            device("tenant", "sender", 5_000),
+            ConnectionId("sender-renewed".into()),
+        )
+        .await
+        .unwrap();
     let receipt = store.claim_outbound(&sender, 10).await.unwrap();
     assert!(matches!(
         receipt.as_slice(),
@@ -516,6 +521,63 @@ async fn sqlite_store_rejects_submit_at_sender_expiry_equality() {
             .await,
         Err(StoreError::CredentialExpired)
     );
+}
+
+#[tokio::test]
+async fn sqlite_store_rejects_directory_claim_and_confirm_after_lease_expiry() {
+    let path = TestPath::new("live-lease-expiry");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = store
+        .connect(
+            device("tenant", "sender", 1_500),
+            ConnectionId("sender".into()),
+        )
+        .await
+        .unwrap();
+    let recipient = store
+        .connect(
+            device("tenant", "recipient", 1_500),
+            ConnectionId("recipient".into()),
+        )
+        .await
+        .unwrap();
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(
+            &sender,
+            NewMessage {
+                signed_expires_at_ms: 2_000,
+                envelope_sender: envelope_sender_fixture(&sender),
+                ..message("lease-expiry", "pi/recipient", b"opaque")
+            },
+        )
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    let delivery = store.claim_outbound(&recipient, 1).await.unwrap();
+    let Outbound::Delivery(delivery) = delivery.into_iter().next().unwrap() else {
+        panic!("expected delivery")
+    };
+
+    clock.manual().unwrap().advance(500);
+    assert_eq!(
+        store.list_sessions(&sender).await,
+        Err(StoreError::CredentialExpired)
+    );
+    assert_eq!(
+        store.claim_outbound(&recipient, 1).await,
+        Err(StoreError::CredentialExpired)
+    );
+    assert_eq!(
+        store.confirm_outbound(&recipient, delivery.token).await,
+        Err(StoreError::CredentialExpired)
+    );
+    assert_eq!(store.disconnect(&recipient).await, Ok(()));
 }
 
 #[tokio::test]
@@ -708,20 +770,16 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
             .await,
         Err(StoreError::NotFound)
     );
-    assert!(
-        store
-            .claim_outbound(&bystander, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        store
-            .claim_outbound(&intruder, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store
+        .claim_outbound(&bystander, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .claim_outbound(&intruder, 10)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(matches!(
         store
             .claim_outbound(&recipient, 10)
@@ -769,13 +827,11 @@ async fn sqlite_store_bystander_cannot_claim_another_origins_receipt() {
         .await
         .unwrap();
 
-    assert!(
-        store
-            .claim_outbound(&bystander, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store
+        .claim_outbound(&bystander, 10)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(matches!(
         store.claim_outbound(&sender, 10).await.unwrap().as_slice(),
         [Outbound::Receipt(ReceiptAttempt {
@@ -994,6 +1050,28 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
 }
 
 #[tokio::test]
+async fn sqlite_store_retries_busy_database_configuration() {
+    let path = TestPath::new("busy-configuration");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let competitor = rusqlite::Connection::open(&path.0).unwrap();
+    competitor
+        .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let opening = {
+        let path = path.0.clone();
+        tokio::spawn(
+            async move { SqliteStore::open(path, clock_at(1_000), Policy::default()).await },
+        )
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    competitor.execute_batch("COMMIT").unwrap();
+    opening.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_store_retries_busy_startup_migration() {
     let path = TestPath::new("busy-migration");
     legacy_schema_fixture(&path, 2, false);
@@ -1016,7 +1094,7 @@ async fn sqlite_store_retries_busy_startup_migration() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[tokio::test]
@@ -1106,10 +1184,152 @@ async fn sqlite_store_global_maintenance_queries_use_global_indexes() {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let explain_raw = |sql: &str| explain(sql, &[]);
     let expiry = explain(super::sqlite::EXPIRY_SQL, &[1_000, 64]);
     assert!(expiry.contains("messages_expiry"), "{expiry}");
     let gc = explain(super::sqlite::GC_SQL, &[1_000, 64, 1_000]);
     assert!(gc.contains("messages_gc"), "{gc}");
+    let endpoint_expiry = explain_raw(
+        "SELECT position FROM endpoint_inbox
+         WHERE expires_at_ms <= 1000 AND submission IS NOT NULL
+         ORDER BY expires_at_ms LIMIT 64",
+    );
+    assert!(
+        endpoint_expiry.contains("endpoint_inbox_expiry_live"),
+        "{endpoint_expiry}"
+    );
+    let delivery_claims = explain_raw(
+        "SELECT message_id FROM messages
+         WHERE tenant_id='tenant' AND to_device_id='device'
+           AND delivery_claim_generation IS NOT NULL",
+    );
+    assert!(
+        delivery_claims.contains("messages_active_delivery_claim"),
+        "{delivery_claims}"
+    );
+    let receipt_claims = explain_raw(
+        "SELECT id FROM message_events
+         WHERE tenant_id='tenant' AND origin_device_id='device'
+           AND receipt_claim_generation IS NOT NULL",
+    );
+    assert!(
+        receipt_claims.contains("message_events_active_receipt_claim"),
+        "{receipt_claims}"
+    );
+    let unclaimed_receipts = explain_raw(
+        "SELECT id FROM message_events
+         WHERE tenant_id='tenant' AND origin_device_id='device'
+           AND receipt_claim_generation IS NULL ORDER BY id LIMIT 1",
+    );
+    assert!(
+        unclaimed_receipts.contains("message_events_unclaimed_receipt"),
+        "{unclaimed_receipts}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_event_proof_constraint_matches_status_contract() {
+    let path = TestPath::new("event-proof-constraint");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("constraint", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    for status in ["held", "unknown", "refused", "denied", "dropped"] {
+        connection
+            .execute(
+                "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
+                    detail_json,at_ms,origin_device_id,recipient_proof)
+                 VALUES ('tenant','constraint',?1,NULL,'{}',1000,'sender',NULL)",
+                [status],
+            )
+            .unwrap();
+    }
+    assert!(connection
+        .execute(
+            "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
+                detail_json,at_ms,origin_device_id,recipient_proof)
+             VALUES ('tenant','constraint','delivered',NULL,'{}',1000,'sender',NULL)",
+            [],
+        )
+        .is_err());
+    connection
+        .execute(
+            "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
+                detail_json,at_ms,origin_device_id,recipient_proof)
+             VALUES ('tenant','constraint','delivered',NULL,'{}',1000,'sender',X'01')",
+            [],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_store_v5_migration_normalizes_legacy_nonproof_events() {
+    let path = TestPath::new("v5-event-migration");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("legacy-event", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
+                detail_json,at_ms,origin_device_id,recipient_proof)
+             VALUES ('tenant','legacy-event','held',NULL,'{}',1000,'sender',X'01')",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM schema_migrations WHERE version=5", [])
+        .unwrap();
+    drop(connection);
+
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    drop(store);
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    assert!(connection
+        .query_row(
+            "SELECT recipient_proof IS NULL FROM message_events
+             WHERE message_id='legacy-event' AND status='held'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+    assert_eq!(
+        connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        5
+    );
 }
 
 #[tokio::test]
@@ -1151,7 +1371,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (5, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (6, 0)",
             [],
         )
         .unwrap();
@@ -1499,13 +1719,11 @@ async fn sqlite_store_submit_pins_expected_recipient_and_round_trips_signed_meta
     publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
-    assert!(
-        store
-            .claim_outbound(&recipient, 1)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store
+        .claim_outbound(&recipient, 1)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -1575,12 +1793,10 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
             .await,
         Err(StoreError::InvalidInput)
     );
-    assert!(
-        store
-            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
-            .await
-            .is_ok()
-    );
+    assert!(store
+        .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
+        .await
+        .is_ok());
     let batch = store.claim_outbound(&recipient, 1).await.unwrap();
     let [Outbound::Delivery(attempt)] = batch.as_slice() else {
         panic!("expected one delivery")
@@ -1940,10 +2156,7 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
         .await
         .unwrap();
     let attempts = store.claim_outbound(&sender, 2).await.unwrap();
-    let [
-        Outbound::Receipt(delivered),
-        Outbound::Receipt(read_attempt),
-    ] = attempts.as_slice()
+    let [Outbound::Receipt(delivered), Outbound::Receipt(read_attempt)] = attempts.as_slice()
     else {
         panic!("expected proven delivery and read")
     };
@@ -1957,11 +2170,7 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
     let store = SqliteStore::open(&path.0, clock, policy).await.unwrap();
     let sender = connect(&store, "tenant", "sender", "sender-reopened").await;
     let replay = store.claim_outbound(&sender, 2).await.unwrap();
-    let [
-        Outbound::Receipt(delivered),
-        Outbound::Receipt(read_attempt),
-    ] = replay.as_slice()
-    else {
+    let [Outbound::Receipt(delivered), Outbound::Receipt(read_attempt)] = replay.as_slice() else {
         panic!("expected proof backfill")
     };
     assert_eq!(delivered.proof.as_ref(), Some(&stored_proof_fixture(&late)));
@@ -2135,21 +2344,19 @@ async fn sqlite_store_upgrades_empty_legacy_schema() {
         .await
         .unwrap();
     let lease = connect(&store, "tenant", "recipient", "recipient").await;
-    assert!(
-        store
-            .list_sessions(&lease)
-            .await
-            .unwrap()
-            .sessions
-            .is_empty()
-    );
+    assert!(store
+        .list_sessions(&lease)
+        .await
+        .unwrap()
+        .sessions
+        .is_empty());
     drop(store);
     let db = rusqlite::Connection::open(&path.0).unwrap();
     assert_eq!(
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
 }
 
@@ -2197,6 +2404,34 @@ async fn sqlite_store_tenants_can_reuse_session_and_message_ids() {
     assert!(
         matches!(b.as_slice(), [Outbound::Delivery(DeliveryAttempt { payload, .. })] if payload == b"tenant-b")
     );
+}
+
+#[tokio::test]
+async fn sqlite_store_reports_endpoint_maintenance_batches() {
+    let path = TestPath::new("endpoint-maintenance-counts");
+    let store = SqliteStore::open(&path.0, clock_at(2_000), Policy::default())
+        .await
+        .unwrap();
+    let mut connection = rusqlite::Connection::open(&path.0).unwrap();
+    let tx = connection.transaction().unwrap();
+    for position in 1..=70_i64 {
+        tx.execute(
+            "INSERT INTO endpoint_inbox(position, tenant_id, owner_device_id, endpoint_id,
+                endpoint_generation, origin_device_id, message_id, commitment, submission, expires_at_ms)
+             VALUES (?1, 'tenant', 'owner', 'endpoint', 'generation', 'origin', ?2, ?3, '{}', 1_500)",
+            rusqlite::params![position, format!("message-{position}"), &[7_u8; 32]],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(connection);
+
+    let first = store.maintain().await.unwrap();
+    assert_eq!((first.expired, first.collected), (64, 0));
+    let second = store.maintain().await.unwrap();
+    assert_eq!((second.expired, second.collected), (6, 0));
+    let third = store.maintain().await.unwrap();
+    assert_eq!((third.expired, third.collected), (0, 0));
 }
 
 #[tokio::test]
@@ -2664,14 +2899,12 @@ async fn sqlite_store_manifest_requires_exact_lease_credential_and_limits_expiry
         store.replace_sessions(&lease, overlong).await,
         Err(StoreError::InvalidInput)
     );
-    assert!(
-        store
-            .list_sessions(&lease)
-            .await
-            .unwrap()
-            .sessions
-            .is_empty()
-    );
+    assert!(store
+        .list_sessions(&lease)
+        .await
+        .unwrap()
+        .sessions
+        .is_empty());
     assert_eq!(
         store
             .replace_sessions(&lease, signed.clone())
@@ -2750,14 +2983,12 @@ async fn sqlite_store_manifest_sequence_and_evidence_are_atomic_across_reopen() 
         store.replace_sessions(&owner, rollback).await,
         Err(StoreError::ManifestConflict)
     );
-    assert!(
-        store
-            .list_sessions(&owner)
-            .await
-            .unwrap()
-            .sessions
-            .is_empty()
-    );
+    assert!(store
+        .list_sessions(&owner)
+        .await
+        .unwrap()
+        .sessions
+        .is_empty());
     store
         .replace_sessions(&owner, signed.clone())
         .await
@@ -2915,14 +3146,12 @@ async fn sqlite_store_snapshot_replaces_visible_rows_and_disconnect_hides_them()
         vec!["pi/new"]
     );
     store.disconnect(&target).await.unwrap();
-    assert!(
-        store
-            .list_sessions(&observer)
-            .await
-            .unwrap()
-            .sessions
-            .is_empty()
-    );
+    assert!(store
+        .list_sessions(&observer)
+        .await
+        .unwrap()
+        .sessions
+        .is_empty());
 }
 
 #[tokio::test]
@@ -2996,6 +3225,38 @@ async fn sqlite_store_partial_snapshot_preserves_foreign_owner() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_store_creates_private_directory_and_database_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "pi-famulus-relay-private-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let directory = root.join("relay");
+    let path = directory.join("store.sqlite3");
+    let store = SqliteStore::open(&path, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&directory), 0o700);
+    for file in [
+        path.clone(),
+        PathBuf::from(format!("{}.lock", path.display())),
+        PathBuf::from(format!("{}-wal", path.display())),
+        PathBuf::from(format!("{}-shm", path.display())),
+    ] {
+        assert_eq!(mode(&file), 0o600, "{} was not private", file.display());
+    }
+
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn sqlite_store_process_lock_canonicalizes_nonexistent_parent_alias() {
     use std::os::unix::fs::symlink;

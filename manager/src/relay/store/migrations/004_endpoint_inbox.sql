@@ -33,3 +33,5 @@ CREATE TABLE endpoint_inbox (
 CREATE INDEX endpoint_inbox_fifo ON endpoint_inbox
     (tenant_id, owner_device_id, endpoint_id, endpoint_generation, position) WHERE submission IS NOT NULL;
 CREATE INDEX endpoint_inbox_expiry ON endpoint_inbox(expires_at_ms);
+CREATE INDEX endpoint_inbox_expiry_live ON endpoint_inbox(expires_at_ms)
+    WHERE submission IS NOT NULL;
