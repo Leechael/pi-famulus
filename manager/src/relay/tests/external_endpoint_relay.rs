@@ -62,6 +62,7 @@ impl Fixture {
             stop,
             task,
             events,
+            accept_faults: mpsc::unbounded_channel().0,
             faults: Arc::new(Faults::default()),
             request_gate: Arc::default(),
             write_gate: Arc::default(),

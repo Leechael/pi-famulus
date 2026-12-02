@@ -7,7 +7,7 @@ use std::collections::HashMap;
 /// A TLS raw-key proof bound to a currently valid Member under a configured
 /// root. This is evidence for policy, not an extensible credential format.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use pi_famulus::relay::policy::VerifiedAdmission;
 /// let _ = VerifiedAdmission { root: String::new(), device: String::new(), member: todo!() };
 /// ```

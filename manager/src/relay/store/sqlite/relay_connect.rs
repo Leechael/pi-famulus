@@ -86,6 +86,47 @@ impl RelayStore {
         Ok(self.db.claim(lease, 0, 1, true).await?.pop())
     }
 
+    /// Release an unwritten policy-denied attempt, without advancing a
+    /// receipt cursor or touching a replacement connection's claim.
+    pub(in crate::relay) async fn release_outbound(
+        &self,
+        lease: &ConnectionLease,
+        token: OutboundToken,
+    ) -> Result<(), StoreError> {
+        if token.tenant_id != lease.tenant_id
+            || token.generation != lease.generation
+            || token.nonce != lease.nonce
+        {
+            return Err(StoreError::StaleConnection);
+        }
+        let lease = lease.clone();
+        self.db.run(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_error)?;
+            verify_lease(&tx, &lease)?;
+            let generation = checked_i64(lease.generation)?;
+            match token.kind {
+                TokenKind::Delivery => tx.execute(
+                    "UPDATE messages SET delivery_claim_generation=NULL, delivery_claim_nonce=NULL
+                     WHERE tenant_id=?1 AND origin_device_id=?2 AND message_id=?3 AND to_device_id=?4
+                       AND delivery_claim_generation=?5 AND delivery_claim_nonce=?6
+                       AND delivery_written_at_ms IS NULL",
+                    params![lease.tenant_id, token.origin_device_id, token.message_id,
+                        lease.device_id, generation, &lease.nonce[..]],
+                ),
+                TokenKind::ReceiptPush if token.origin_device_id == lease.device_id => tx.execute(
+                    "UPDATE message_events SET receipt_claim_generation=NULL, receipt_claim_nonce=NULL
+                     WHERE tenant_id=?1 AND origin_device_id=?2 AND id=?3
+                       AND receipt_claim_generation=?4 AND receipt_claim_nonce=?5",
+                    params![lease.tenant_id, lease.device_id, token.event_id,
+                        generation, &lease.nonce[..]],
+                ),
+                _ => return Err(StoreError::InvalidInput),
+            }.map_err(map_sql_error)?;
+            tx.commit().map_err(map_sql_error)
+        }).await
+    }
+
     /// Recheck immediately before the actor verifies its principal generation
     /// and starts the writer.
     pub(in crate::relay) async fn authorize_outbound(

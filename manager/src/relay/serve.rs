@@ -2,8 +2,8 @@
 use super::admission::{Roots, VerifiedAdmission};
 use super::policy::{EnrolledTenants, InNetwork, MemberAuthenticator};
 use super::store::Policy as StorePolicy;
-use std::{future::Future, io, path::Path};
-use super::policy::{Action, Authenticator, Authorizer, Principal, RelayPolicy, SendMetadata, TenantResolver};
+use std::{future::Future, io::{self, Write}, panic::AssertUnwindSafe, path::Path};
+use super::policy::{Action, Authenticator, Authorizer, DeliveryKind, Principal, RelayPolicy, SendMetadata, TenantResolver};
 use super::manifest;
 use super::store::{
     recipient_receipt::Route,
@@ -34,6 +34,8 @@ const HANDSHAKE_TIME: Duration = Duration::from_secs(15);
 const WRITE_TIME: Duration = Duration::from_secs(10);
 const PING_TIME: Duration = Duration::from_secs(20);
 const LIVENESS_TIME: Duration = Duration::from_secs(60);
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(100);
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
@@ -56,6 +58,8 @@ pub(crate) enum Phase {
     ReadyWritten,
     ActorPublished,
     ConnectionEnded,
+    #[cfg(test)]
+    AcceptRetry,
 }
 
 #[cfg(test)]
@@ -94,9 +98,24 @@ pub(super) struct Observer {
     pub(super) request_gate: Arc<Gate>,
     #[cfg(test)]
     pub(super) write_gate: Arc<Gate>,
+    #[cfg(test)]
+    pub(super) accept_faults: Option<Mutex<tokio::sync::mpsc::UnboundedReceiver<io::ErrorKind>>>,
 }
 
 impl Observer {
+    async fn accept(&self, listener: &TcpListener) -> io::Result<TcpStream> {
+        #[cfg(test)]
+        if let Some(faults) = &self.accept_faults {
+            let mut faults = faults.lock().await;
+            tokio::select! {
+                biased;
+                Some(kind) = faults.recv() => return Err(kind.into()),
+                socket = listener.accept() => return socket.map(|(tcp, _)| tcp),
+            }
+        }
+        listener.accept().await.map(|(tcp, _)| tcp)
+    }
+
     fn emit(&self, _phase: Phase) {
         #[cfg(test)]
         if let Some(events) = &self.events {
@@ -249,6 +268,30 @@ pub(super) async fn run<A: Authenticator, Z: Authorizer, T: TenantResolver>(
         .await
 }
 
+fn retryable_accept(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    if matches!(error.kind(), Interrupted | WouldBlock | ConnectionAborted | ConnectionReset
+        | TimedOut | OutOfMemory | NetworkDown | NetworkUnreachable | HostUnreachable | NotConnected)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS
+        | libc::ENOMEM | libc::EPROTO | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EHOSTDOWN))
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::ENONET) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10024 | 10055)) { // WSAEMFILE / WSAENOBUFS
+        return true;
+    }
+    false
+}
+
 async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     relay: Arc<Relay<A, Z, T>>,
     listener: TcpListener,
@@ -277,17 +320,23 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
             }
         });
     }
+    let mut backoff = ACCEPT_RETRY_MIN;
+    let mut next_accept = Instant::now();
     let result = loop {
         tokio::select! {
             biased;
             _ = &mut stop => break Ok(()),
             ended = tasks.join_next(), if !tasks.is_empty() => {
                 if ended.is_some_and(|result| result.is_err()) {
-                    break Err(std::io::Error::other("relay actor failed"));
+                    let _ = writeln!(io::stderr(), "relay task failed");
                 }
             }
-            socket = listener.accept() => match socket {
-                Ok((tcp, _)) => {
+            socket = async {
+                tokio::time::sleep_until(next_accept).await;
+                relay.observer.accept(&listener).await
+            } => match socket {
+                Ok(tcp) => {
+                    backoff = ACCEPT_RETRY_MIN;
                     if let Ok(permit) = handshakes.clone().try_acquire_owned() {
                         let relay = relay.clone();
                         let shutdown = shutdown.subscribe();
@@ -296,6 +345,15 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
                             relay.observer.emit(Phase::ConnectionEnded);
                         });
                     }
+                }
+                Err(error) if retryable_accept(&error) => {
+                    if backoff == ACCEPT_RETRY_MIN {
+                        let _ = writeln!(io::stderr(), "relay accept temporarily unavailable");
+                    }
+                    next_accept = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(ACCEPT_RETRY_MAX);
+                    #[cfg(test)]
+                    relay.observer.emit(Phase::AcceptRetry);
                 }
                 Err(error) => break Err(error),
             },
@@ -310,7 +368,7 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     .await
     .is_err()
     {
-        tasks.shutdown().await;
+        tasks.abort_all();
     }
     timeout_at(deadline, relay.store.drain()).await
         .map_err(|_| io::Error::other("relay SQLite worker did not stop in time"))?;
@@ -323,15 +381,15 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         now.max(self.seen_time.fetch_max(now, Ordering::Relaxed))
     }
 
-    fn principal_slot(&self, key: PrincipalKey) -> Arc<PrincipalSlot> {
-        let mut slots = self.actors.lock().expect("relay registry poisoned");
+    fn principal_slot(&self, key: PrincipalKey) -> Option<Arc<PrincipalSlot>> {
+        let mut slots = self.actors.lock().ok()?;
         slots.retain(|_, slot| slot.strong_count() != 0);
         if let Some(existing) = slots.get(&key).and_then(Weak::upgrade) {
-            return existing;
+            return Some(existing);
         }
         let slot = Arc::new(Mutex::new(None));
         slots.insert(key, Arc::downgrade(&slot));
-        slot
+        Some(slot)
     }
 
     async fn connection(
@@ -350,7 +408,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             },
         };
         let tenant = principal.store_tenant();
-        let slot = self.principal_slot((tenant.clone(), verified.device().into()));
+        let Some(slot) = self.principal_slot((tenant.clone(), verified.device().into())) else {
+            return;
+        };
         let mut actor = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
@@ -419,13 +479,18 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         self.observer.emit(Phase::ConnectCommitted);
         let expires = lease.credential().not_after_ms;
-        let ready = self.policy.active(&principal) && tokio::select! {
-            biased;
-            _ = shutdown.changed() => false,
-            _ = self.expire_at(expires) => false,
-            ready = self.write_ready(&mut socket, &lease, &principal.root, deadline) => ready,
-        };
-        if !ready {
+        let ready = AssertUnwindSafe(async {
+            self.policy.active(&principal) && tokio::select! {
+                biased;
+                _ = shutdown.changed() => false,
+                _ = self.expire_at(expires) => false,
+                ready = self.write_ready(&mut socket, &lease, principal.root(), deadline) => ready,
+            }
+        }).catch_unwind().await;
+        if !matches!(ready, Ok(true)) {
+            if ready.is_err() {
+                let _ = writeln!(io::stderr(), "relay ready task failed");
+            }
             // Commit is irreversible. No publication and no restoration of
             // the stale incumbent; closing its retire sender fences it.
             actor.take();
@@ -434,11 +499,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return;
         }
         let (retire, mut retired) = watch::channel(false);
-        let capacity = if let Some(old) = actor.take() {
-            old.retire.send_replace(true);
-            old.capacity
-        } else {
-            new_capacity.expect("new principal owns capacity")
+        let capacity = match (actor.take(), new_capacity) {
+            (Some(old), _) => {
+                old.retire.send_replace(true);
+                old.capacity
+            }
+            (None, Some(capacity)) => capacity,
+            (None, None) => {
+                self.discard_lease(&lease, &shutdown).await;
+                return;
+            }
         };
         *actor = Some(ActorSlot {
             id: id.clone(),
@@ -448,14 +518,28 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         drop(actor);
         self.observer.emit(Phase::ActorPublished);
         drop(handshake);
-        let socket = socket.into_established().await;
         let request_retired = retired.clone();
+        let requests = AssertUnwindSafe(async {
+            let socket = socket.into_established().await;
+            self.requests(
+                socket,
+                &lease,
+                &principal,
+                &slot,
+                &id,
+                request_retired,
+            )
+            .await;
+        })
+        .catch_unwind();
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
             _ = retired.changed() => {},
             _ = self.expire_at(expires) => {},
-            _ = self.requests(socket, &lease, &principal, &slot, &id, request_retired) => {},
+            result = requests => if result.is_err() {
+                let _ = writeln!(io::stderr(), "relay connection task failed");
+            },
         }
         self.disconnect(&slot, id, lease, shutdown).await;
     }
@@ -561,7 +645,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return false;
         }
         // One staged control frame and a single FIFO writer in this actor.
-        let ready = Ready::frame(root, lease);
+        let Some(ready) = Ready::frame(root, lease) else { return false };
         self.observer.emit(Phase::ReadyQueued);
         if !matches!(
             timeout_at(deadline, async {
@@ -595,9 +679,6 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let mut live_until = Instant::now() + LIVENESS_TIME;
         let mut ping_seq = 0_u64;
         loop {
-            if !self.policy.active(principal) {
-                return;
-            }
             let frame = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(live_until) => return,
@@ -677,8 +758,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         wire::frame(&Reply {
                             id: &id,
                             rpc_reply: true,
-                            outcome: wire::error(StoreError::ListOverflow, "")
-                                .expect("correlatable"),
+                            outcome: wire::error(StoreError::ListOverflow, "")?,
                         })
                     }) else {
                         return;
@@ -735,9 +815,6 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         retired: &mut watch::Receiver<bool>,
         receipt: bool,
     ) -> bool {
-        if !self.policy.active(principal) {
-            return false;
-        }
         // Reserve staging before claiming; no queue or socket wait in SQLite.
         let capacity = if receipt {
             self.receipt_budget.try_acquire()
@@ -752,25 +829,69 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 self.store.claim_delivery(lease).await
             }
         };
-        let (push, token, deadline) = match tokio::time::timeout(RPC_TIME, claim).await {
-            Ok(Ok(Some(Outbound::Delivery(attempt)))) => (
+        let outbound = match tokio::time::timeout(RPC_TIME, claim).await {
+            Ok(Ok(Some(outbound))) => outbound,
+            Ok(Ok(None)) | Ok(Err(StoreError::Busy)) => return true,
+            _ => return false,
+        };
+        let (token, action) = match &outbound {
+            Outbound::Delivery(attempt) => (&attempt.token, Action::Deliver {
+                origin: Some(&attempt.origin_device_id),
+                target_device: lease.device_id(),
+                target: Some(&attempt.to_session),
+                message_id: &attempt.message_id,
+                kind: DeliveryKind::Device,
+            }),
+            Outbound::Receipt(attempt) => (&attempt.token, Action::Deliver {
+                origin: attempt.proof.as_ref().map(|proof| proof.recipient_device_id.as_str()),
+                target_device: lease.device_id(),
+                target: attempt.proof.as_ref().map(|proof| proof.to_session.as_str()),
+                message_id: &attempt.message_id,
+                kind: DeliveryKind::DeviceReceipt,
+            }),
+        };
+        // Keep the winning connection stable through the disclosure. Recheck
+        // the Store claim before policy; neither failure advances the cursor.
+        let current = slot.lock().await;
+        if current.as_ref().is_none_or(|actor| &actor.id != generation)
+            || !matches!(
+                tokio::time::timeout(RPC_TIME, self.store.authorize_outbound(lease, token)).await,
+                Ok(Ok(true))
+            )
+        {
+            return false;
+        }
+        // Check tenant activity only for an actual candidate, not on idle polls.
+        if !self.policy.active(principal) || !self.policy.allows(principal, action) {
+            let token = match outbound {
+                Outbound::Delivery(attempt) => attempt.token,
+                Outbound::Receipt(attempt) => attempt.token,
+            };
+            // Release instead of confirming, or disconnecting only when a row
+            // exists. A denial is indistinguishable from no eligible push.
+            return matches!(
+                tokio::time::timeout(RPC_TIME, self.store.release_outbound(lease, token)).await,
+                Ok(Ok(()))
+            );
+        }
+        let (push, token, deadline) = match outbound {
+            Outbound::Delivery(attempt) => (
                 wire::Push::from(&attempt),
                 attempt.token,
                 attempt.dispatch_deadline_ms,
             ),
-            Ok(Ok(Some(Outbound::Receipt(attempt)))) => {
+            Outbound::Receipt(attempt) => {
                 let Ok(push) = wire::Push::try_from(&attempt) else {
                     return false;
                 };
                 (push, attempt.token, u64::MAX)
             }
-            Ok(Ok(None)) | Ok(Err(StoreError::Busy)) => return true,
-            _ => return false,
         };
         let Some(frame) = wire::frame(&push) else {
             return false;
         };
         drop(push);
+        drop(current);
         if !matches!(
             tokio::time::timeout(RPC_TIME, self.store.authorize_outbound(lease, &token)).await,
             Ok(Ok(true))
@@ -835,7 +956,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if !self.policy.active(principal) {
             return None;
         }
-        let root = self.roots.get(&principal.root)?;
+        let root = self.roots.get(principal.root())?;
         let store = self.store.sqlite();
         match request {
             Request::EndpointFinish { .. } | Request::EndpointStatus { .. } if !self.plaintext_endpoints => {
@@ -897,7 +1018,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
                 // Role-scoped lookup first: a bystander learns nothing about
                 // proof correctness or even whether the message exists.
-                let candidate = match self.store.receipt_candidate(lease, &principal.root, route).await {
+                let candidate = match self.store.receipt_candidate(lease, principal.root(), route).await {
                     Ok(candidate) => candidate,
                     Err(err) => return wire::error(err, INVALID),
                 };
@@ -933,7 +1054,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     return wire::error(StoreError::NotFound, INVALID);
                 }
                 let message_id = route.message_id.clone();
-                match store.submit_endpoint(lease, &principal.root, verified).await {
+                match store.submit_endpoint(lease, principal.root(), verified).await {
                     Ok(deduplicated) => Some(Outcome::EndpointQueued { message_id, deduplicated }),
                     Err(err) => wire::error(err, INVALID),
                 }
@@ -943,7 +1064,23 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     return Some(Outcome::EndpointClaimed { item: None });
                 }
                 match store.claim_endpoint(lease).await {
-                    Ok(item) => Some(Outcome::EndpointClaimed { item: item.map(Box::new) }),
+                    Ok(Some((endpoint, item))) => {
+                        if self.policy.allows(principal, Action::Deliver {
+                            origin: Some(&item.claim.origin),
+                            target_device: lease.device_id(),
+                            target: Some(&endpoint),
+                            message_id: &item.claim.message_id,
+                            kind: DeliveryKind::Endpoint,
+                        }) {
+                            return Some(Outcome::EndpointClaimed { item: Some(Box::new(item)) });
+                        }
+                        // Same fenced release as an endpoint host declining a claim.
+                        match store.finish_endpoint(lease, item.claim, None, false, root.to_vec()).await {
+                            Ok(()) | Err(StoreError::NotFound) => Some(Outcome::EndpointClaimed { item: None }),
+                            Err(_) => None,
+                        }
+                    }
+                    Ok(None) => Some(Outcome::EndpointClaimed { item: None }),
                     Err(err) => wire::error(err, "invalid endpoint claim"),
                 }
             }
@@ -953,8 +1090,19 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     Err(err) => wire::error(err, "invalid endpoint finish"),
                 },
             Request::EndpointStatus { message_id, .. } =>
-                match store.endpoint_status(lease, message_id).await {
-                    Ok((live, receipt, unknown)) => Some(Outcome::EndpointState { live, receipt, unknown }),
+                match store.endpoint_status(lease, message_id.clone()).await {
+                    Ok(state) if self.policy.allows(principal, Action::Deliver {
+                        origin: Some(&state.owner),
+                        target_device: lease.device_id(),
+                        target: Some(&state.endpoint),
+                        message_id: &message_id,
+                        kind: DeliveryKind::EndpointReceipt,
+                    }) => Some(Outcome::EndpointState {
+                        live: state.live,
+                        receipt: state.receipt,
+                        unknown: state.unknown,
+                    }),
+                    Ok(_) => wire::error(StoreError::NotFound, ""),
                     Err(err) => wire::error(err, "invalid endpoint status"),
                 },
             Request::Send { submission, .. } => {
