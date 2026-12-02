@@ -2668,6 +2668,14 @@ fn teardown(
     teardown_with_packet(rt, id, peer_id, fp, generation, rx, None);
 }
 
+#[cfg(test)]
+thread_local! {
+    // Run contenders at the first unlock after handing controls to a winner.
+    static AFTER_CONTROL_HANDOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 fn teardown_with_packet(
     rt: &Shared,
     id: LinkId,
@@ -2687,41 +2695,33 @@ fn teardown_with_packet(
             unsent.push_back(frame.value);
         }
     }
-    let writer = {
+    {
         let mut state = rt.state.lock().unwrap();
-        let Some(link) = state.links.try_get_mut(id) else {
-            drop(state);
-            end_session(rt, id, peer_id, fp, generation);
-            return;
-        };
-        if link.connection.generation == generation {
-            link.connection.writer = None;
-            engine::park_controls(link, unsent);
-            None
-        } else {
-            engine::park_controls(link, unsent);
-            let writer = link.connection.writer.clone();
-            let parked = engine::take_parked_controls(&mut state, id);
-            Some((writer, parked))
-        }
-    };
-    if let Some((writer, parked)) = writer {
-        let mut stranded = std::collections::VecDeque::new();
-        if let Some(writer) = writer {
-            for frame in parked {
-                if !stranded.is_empty() || writer.try_send(frame.clone().into()).is_err() {
-                    stranded.push_back(frame);
-                }
+        if let Some(link) = state.links.try_get_mut(id) {
+            if link.connection.generation == generation {
+                link.connection.writer = None;
             }
-        } else {
-            stranded = parked;
-        }
-        if !stranded.is_empty() {
-            if let Some(link) = rt.state.lock().unwrap().links.try_get_mut(id) {
-                engine::park_controls(link, stranded);
+            if !unsent.is_empty() {
+                engine::park_controls(link, unsent);
+            }
+            // A winner without a writer is still draining, or has ended.
+            // Neither it nor end_session may see a temporarily empty outbox.
+            if let Some(writer) = link.connection.writer.as_ref() {
+                while let Some(frame) = link.control_outbox.pop_front() {
+                    if let Err(error) = writer.try_send(frame.into()) {
+                        link.control_outbox.push_front(error.into_inner().value);
+                        break;
+                    }
+                }
             }
         }
     }
+    #[cfg(test)]
+    AFTER_CONTROL_HANDOFF.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
     end_session(rt, id, peer_id, fp, generation);
 }
 
@@ -3583,6 +3583,91 @@ mod tests {
         let sent = tokio::time::timeout(Duration::from_secs(1), drain).await.unwrap().unwrap().unwrap();
         assert_eq!(serde_json::from_str::<super::Value>(sent.to_text().unwrap()).unwrap(), frame);
         assert!(rt.state.lock().unwrap().mesh.peer_up(&peer_id));
+    }
+
+    fn staged_control(rt: &Shared) -> super::Value {
+        up(rt);
+        let control = super::json!({"type":"idle_notice","id":"parked"});
+        rt.state.lock().unwrap().links.try_get_mut(TEST_LINK).unwrap().control_outbox.push_back(control.clone());
+        control
+    }
+
+    #[test]
+    fn superseded_teardown_preserves_controls_when_winner_ends() {
+        let rt = runtime();
+        let control = staged_control(&rt);
+        super::AFTER_CONTROL_HANDOFF.with(|hook| hook.replace(Some(Box::new({
+            let rt = rt.clone();
+            move || super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1)
+        }))));
+        let (_, mut old_rx) = tokio::sync::mpsc::channel(1);
+        teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 0, &mut old_rx);
+        let state = rt.state.lock().unwrap();
+        let link = state.links.try_get(TEST_LINK).expect("winner discarded a link with a parked control");
+        assert_eq!(link.control_outbox.front(), Some(&control));
+        assert!(!state.mesh.peer_up(&TEST_PEER));
+    }
+
+    #[tokio::test]
+    async fn superseded_teardown_preserves_controls_during_winner_startup() {
+        use std::{future::Future, task::{Context, Waker}};
+        let (rt, local, temp) = root_runtime();
+        let control = staged_control(&rt);
+        let work = new_work(&rt);
+        let (out, mut out_rx) = tokio::sync::mpsc::channel(1);
+        out.try_send(super::Message::Ping(vec![].into())).unwrap();
+        let admitted = super::super::handshake::Admitted {
+            peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
+            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
+            renewal_only: false, presented: vec![],
+        };
+        let (driver_tx, driver_rx) = tokio::sync::oneshot::channel();
+        super::AFTER_CONTROL_HANDOFF.with(|hook| hook.replace(Some(Box::new({
+            let rt = rt.clone();
+            move || {
+                let mut driver = Box::pin({
+                    let rt = rt.clone();
+                    async move {
+                        super::drive_session(
+                            rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false,
+                            &work, &out, futures_util::stream::pending(),
+                        ).await;
+                    }
+                });
+                // A full wire queue pauses the winner in the startup drain.
+                assert!(driver.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+                assert!(rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.is_none(),
+                    "winner left its startup drain before seeing the parked control");
+                assert!(driver_tx.send(tokio::spawn(driver)).is_ok());
+            }
+        }))));
+        let (_, mut old_rx) = tokio::sync::mpsc::channel(1);
+        teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 0, &mut old_rx);
+        let driver = driver_rx.await.unwrap();
+        assert!(out_rx.try_recv().unwrap().is_ping());
+        let frame = tokio::time::timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap();
+        assert_eq!(frame.unwrap(), text(control));
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn superseded_teardown_reparks_the_unsent_suffix_in_order() {
+        use super::json;
+        let rt = runtime();
+        let parked = staged_control(&rt);
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().links.try_get_mut(TEST_LINK).unwrap().connection.writer = Some(new_tx);
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::channel(1);
+        let first = json!({"type":"idle_cancel","id":"first"});
+        let second = json!({"type":"idle_cancel","id":"second"});
+        assert!(old_tx.try_send(second.clone().into()).is_ok());
+        super::teardown_with_packet(&rt, TEST_LINK, TEST_PEER, "trusted", 0, &mut old_rx, Some(first.clone().into()));
+        assert_eq!(new_rx.try_recv().unwrap().value, first);
+        assert!(new_rx.try_recv().is_err());
+        let state = rt.state.lock().unwrap();
+        assert_eq!(state.links.get(TEST_LINK).control_outbox, [second, parked]);
     }
 
     #[test]
