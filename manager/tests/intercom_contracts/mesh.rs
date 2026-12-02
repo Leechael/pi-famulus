@@ -1042,26 +1042,40 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
 fn mesh_revoking_an_active_device_closes_its_socket() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
-    connect_listed_pair(&mut root, &mut leaf);
-    wait_peer_state(&leaf, "connected");
-    let leaf_fp = fingerprint(ready_mesh(&leaf).device.spki());
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap().to_string();
+    drop(bind);
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&leaf, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    leaf.start();
+    wait_peer_state(&root, "connected-inbound");
+    let leaf_id = local_identity(&leaf);
+    let leaf_fp = fingerprint(leaf_id.device_spki());
 
     revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
 
     let deadline = root.deadline(Duration::from_secs(15));
     loop {
         let status = daemon_status(&root);
-        if status["mesh"]["liveSockets"] == 0 {
+        if status["mesh"]["liveSockets"] == 0 && status["mesh"]["listener"] == format!("listening {addr}") {
             break;
         }
         assert!(
             deadline.alive(),
-            "revoked active link retained its socket: root={status} leaf={}",
+            "revoked active link retained its socket or root did not rebind: root={status} leaf={}",
             daemon_status(&leaf)
         );
         root.tick_within(&deadline);
         leaf.tick_within(&deadline);
     }
+    assert!(dial_on(&mesh_rt(), leaf_id, &addr, 0).is_err());
+    wait_root_handshake_log(&root, "inbound handshake: Revoked");
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
 }
 
 #[test]
@@ -3430,9 +3444,20 @@ fn mesh_invalid_ack_is_protocol_error_not_unavailable_and_never_resends() {
         }
     });
     send_thread.join().expect("send RPC thread");
+    root.let_pass(500);
+    rt.block_on(assert_no_mesh_send(&mut established));
 }
 
-fn dropped_after_write_case(advance_ms: u64) -> Value {
+async fn assert_no_mesh_send(peer: &mut pi_famulus::intercom::mesh::handshake::Established) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Ok(text) = peer.read_text().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_ne!(frame["type"], "send", "unexpected resend: {frame}");
+        }
+    }).await;
+}
+
+fn dropped_after_write_case(advance_ms: u64, reconnect: bool) -> Value {
     let mut root = Fixture::new();
     let leaf = Fixture::new();
     provision_root(&root, "rooty");
@@ -3495,6 +3520,17 @@ fn dropped_after_write_case(advance_ms: u64) -> Value {
     match reply {
         Ok(value) => {
             send_thread.join().unwrap();
+            if reconnect {
+                assert_eq!(value["status"], "unknown", "{value}");
+                wait_peer_state(&root, "disconnected");
+                let mut next = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+                wait_peer_state(&root, "connected");
+                rt.block_on(next.send_text(
+                    r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"},{"id":"pi/reconnected","harness":"pi"}]}"#,
+                )).unwrap();
+                wait_listed(&root, "pi/reconnected");
+                rt.block_on(assert_no_mesh_send(&mut next));
+            }
             value
         }
         Err(_) => json!("HANG: no reply within 8s real time"),
@@ -3502,14 +3538,14 @@ fn dropped_after_write_case(advance_ms: u64) -> Value {
 }
 
 #[test]
-fn mesh_send_dropped_after_write_returns_unknown_no_advance() {
-    let reply = dropped_after_write_case(0);
+fn mesh_send_dropped_after_write_returns_unknown_and_does_not_replay_on_reconnect() {
+    let reply = dropped_after_write_case(0, true);
     assert_eq!(reply["status"], "unknown", "{reply}");
 }
 
 #[test]
 fn mesh_send_dropped_after_write_returns_unknown_after_16s() {
-    let reply = dropped_after_write_case(16_000);
+    let reply = dropped_after_write_case(16_000, false);
     assert_eq!(reply["status"], "unknown", "{reply}");
 }
 

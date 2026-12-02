@@ -1651,7 +1651,7 @@ mod tests {
             .find(|entry| entry.id == "spans-upgrade")
             .expect("an injection still writing at upgrade must be carried");
         assert_eq!(entry.target, "pi/target");
-        assert!(entry.error.is_some());
+        assert!(entry.unknown.is_some());
     }
 
     #[tokio::test]
