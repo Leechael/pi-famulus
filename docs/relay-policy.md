@@ -9,15 +9,19 @@ process. Starting the manager never starts a relay.
   "sqlite": "relay.sqlite3",
   "tls_key": "relay.pkcs8",
   "roots": [{ "root_spki": "mesh-root.spki", "tenant": "example" }],
-  "limits": { "handshakes": 64, "admitted": 128 }
+  "limits": { "handshakes": 64, "admitted": 128 },
+  "plaintext_endpoints": false
 }
 ```
 
 Paths are absolute or relative to the configuration file. The SQLite parent
 directory must exist; aliases resolve to the same canonical database and
-exclusive process lock. Use a service-owned, access-restricted directory: the
-database can hold plaintext endpoint submissions. Limits are required and can
-be lowered from the values shown. The listener uses TLS 1.3 raw public keys;
+exclusive process lock. On Unix, the relay account must own the database and
+its parent directory (normally modes `0600` and `0700`); group or other
+access is rejected, even if plaintext endpoints are disabled. New databases
+are created with mode `0600` or stricter. Secure any existing SQLite sidecar
+files to owner-only access, too. Limits are required and can be lowered from
+the values shown. The listener uses TLS 1.3 raw public keys;
 it is not an HTTP endpoint behind a TLS-terminating proxy.
 
 Provision a dedicated Ed25519 PKCS#8 DER TLS key and keep it across restarts
@@ -46,31 +50,39 @@ bearer token, an unverified header, a tenant record, or an arbitrary
 `Principal` to enter Store.
 
 - **TenantResolver** maps an already verified root to an active tenant. An
-  absent or inactive record fails closed. Enrollment adds a public-root
-  assignment; deactivation reserves the assignment but rejects further use.
-  Duplicate assignments are rejected. The default standalone relay loads
-  static enrollments on startup.
+  absent or inactive record fails closed. The standalone relay loads static
+  enrollments on startup and rejects duplicate assignments. To deactivate a
+  tenant, remove its enrollment and **restart the standalone relay**. All
+  standalone config changes require a restart; there is no live reload.
+  Removing an enrollment does not delete its stored rows.
 - **Authenticator** maps the sealed fact within that tenant to a principal.
-  The core rechecks the assigned tenant, root, role and subject. Today the
-  verified wire principal is a **Device**, including the device hosting an
-  endpoint inbox. **Endpoint** is a distinct role, not a standalone login
-  or an alternate path to device credentials.
-- **Authorizer** receives one of `List`, `Resolve`, `Send` or
-  `ClaimEndpointInbox` within the active tenant/root. The default permits
-  the verified device role; Store still enforces tenant, owner and lease
-  scope. A signed directory manifest is filtered as a unit: both list and
-  resolve must allow its device. Resolution on a manager is local to its
-  verified directory; the relay rechecks resolve and send before mutation
-  even when a client retained a handle. A denied send looks like a missing
-  route, and a denied claim looks like an empty inbox.
+  Adapters can delegate to `MemberAuthenticator` after additional checks.
+  The core rechecks the assigned tenant, root, and subject. The only wire
+  principal is a **Device**, including the device hosting an endpoint inbox.
+- **Authorizer** receives `List`, `Resolve`, `Send`, `ClaimEndpointInbox`,
+  or `Deliver` within the active tenant/root. Both `List` and `Resolve`
+  must permit the device before its signed directory manifest is disclosed.
+  The relay checks `Resolve` and `Send` for new submissions, even when a
+  client retained a route. `Deliver` separately checks disclosure to a
+  device of a message, inbox item, or delivery result. Store still enforces
+  tenant, owner, and lease scope. A denied send or endpoint status looks
+  like a missing route; a denied claim or push looks like no item.
+
+All three adapters return `Result`. An adapter error logs only the policy
+stage and does not grant access. Tenant activity is rechecked on connect,
+inbound RPCs, and when there is an outbound candidate, not on idle polls.
 
 Policy sees device fingerprints, action and routing metadata (target, message
 ID, and whether delivery is to a plaintext endpoint), not message bodies.
 The relay itself stores opaque device envelopes and cannot decrypt them.
-The signed, explicitly plaintext webhook path remains a separate exception:
-the relay can read the endpoint body even though policy does not receive it.
-Policy changes do not erase previously disclosed metadata or rewrite already
-accepted messages.
+The signed webhook path is a separate exception. `plaintext_endpoints`
+(default `false`) must be enabled to accept snapshots with endpoint rows,
+submit plaintext, or use the endpoint inbox or status RPCs. A disabled relay
+will not list old signed manifests containing endpoint rows. Hosts can still
+publish device-only snapshots and send encrypted device traffic. When enabled,
+the relay can read endpoint bodies even though policy does not receive them.
+Disabling endpoints or changing policy does not erase stored data or metadata
+that was already disclosed.
 
 Private wrappers can supply concrete adapters to the generic
 `RelayPolicy::new` and `RelayServer::prepare`; no plugin loader or hosted
