@@ -1208,6 +1208,9 @@ async fn admit(
                 settle_superseded(&mut state, existing.id);
             }
         }
+        if let Some(address) = &configured_address {
+            claim_configured_address(&mut state, id, address.clone());
+        }
         if reject {
             let live = state.mesh.arbitration.get(&peer_id).map(|row| {
                 if row.direction == Direction::Inbound {
@@ -1234,9 +1237,6 @@ async fn admit(
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
                 link.mesh_peer_spki = peer_spki.clone();
-                if configured_address.is_some() {
-                    link.mesh_configured = true;
-                }
             }
             restamp_mesh_labels(&mut state);
             state.mesh.arbitration.insert(
@@ -1291,6 +1291,30 @@ async fn admit(
 
 fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
     expected == peer_spki || (expected.len() == 32 && mesh_id(peer_spki).as_slice() == expected)
+}
+
+fn claim_configured_address(state: &mut State, id: LinkId, address: String) {
+    for old in state.links.claim_mesh_address(id, address) {
+        let peer_id = match old {
+            LinkId::Mesh(peer_id) => peer_id,
+            #[cfg(test)]
+            LinkId::Synthetic => unreachable!("only mesh links claim addresses"),
+        };
+        if state.mesh.arbitration.remove(&peer_id).is_some() {
+            settle_superseded(state, old);
+        }
+        if state.retains_mesh_link(old) {
+            // Identity-bound controls/subscriptions may need this entry,
+            // but they must not leave a stale name or fingerprint routable.
+            let link = state.links.insert(old);
+            link.mesh_raw_name.clear();
+            link.mesh_label.clear();
+        } else {
+            state.links.remove(old);
+        }
+    }
+    restamp_mesh_labels(state);
+    state.mesh.mesh_links = state.links.mesh_count();
 }
 
 fn settle_superseded(state: &mut State, id: LinkId) {
