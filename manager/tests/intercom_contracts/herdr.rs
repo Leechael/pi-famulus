@@ -981,12 +981,58 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
         ("pi/pi-pane@rooty", "leaf", "target \"pi/pi-pane@rooty\" is not on machine \"leaf\""),
         ("pi/pi-pan@rooty", "", "unknown session \"pi/pi-pan@rooty\""),
         ("pi/absent", "rooty", "unavailable: unknown session \"pi/absent\""),
+        ("missing@rooty", "", "unknown session \"missing@rooty\""),
     ] {
         let refused = cli.call(json!({"op":"agent_keys","to":to,"machine":machine,"keys":["c"]}));
         assert_eq!(refused["error"], expected, "wrong refusal: {refused}");
     }
     let refused = local.call(json!({"op":"agent_keys","to":"pi/absent","keys":["c"]}));
     assert_eq!(refused["error"], "unknown session \"pi/absent\"", "{refused}");
+    assert_no_herdr_method(&herdr, &["agent.send_keys"]);
+}
+
+#[test]
+fn mesh_wire_targets_never_fall_back_to_herdr_or_idle_names() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    herdr.set_panes(vec![
+        json!({"pane_id":"pane-one","workspace_id":"ws-one","agent":"pi","agent_session":{"agent":"pi","kind":"session_id","value":"server-id"}}),
+        json!({"pane_id":"pane-two","workspace_id":"ws-one","agent":"pi","agent_session":{"agent":"pi","kind":"session_id","value":"missing-id"}}),
+    ]);
+    mesh::provision_root(&root, "rooty");
+    mesh::join_from(&root, &leaf, "leaf");
+    mesh::configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr.path.to_str().unwrap())]);
+    let addr = mesh::wait_listening(&root);
+    let _server = register_in_pane(&root, "server-id", "server", "pane-one");
+    let _missing = register_in_pane(&root, "missing-id", "pi/missing", "pane-two");
+    let rt = mesh::mesh_rt();
+    let mut established = mesh::dial_on(&rt, mesh::local_identity(&leaf), &addr, 0).unwrap();
+    let mut wire_call = |op: &str, id: &str, target: &str| {
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), async {
+            established.send_text(&json!({"type":op,"id":id,"session_id":target,"keys":["c"],
+                "watcher":"pi/watcher","subscription_id":uuid::Uuid::new_v4().to_string()}).to_string()).await.unwrap();
+            loop {
+                let reply: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                if reply["id"] == id && reply["rpc_reply"] == true {
+                    break reply;
+                }
+            }
+        }).await.unwrap() })
+    };
+    let herdr_substring = wire_call("agent_keys", "substring", "e");
+    let herdr_name = wire_call("agent_keys", "name", "pi/missing");
+    let idle_substring = wire_call("idle_subscribe", "idle-substring", "e");
+    // Idle's local fallback is exact name matching, unlike Herdr's
+    // substring fallback. Prove neither form applies on the wire.
+    let _exact_name = register_in_pane(&root, "exact-id", "e", "");
+    root.wait_session("pi/exact-id");
+    let idle_name = wire_call("idle_subscribe", "idle-name", "e");
+    assert_eq!(herdr_substring["message"], "unknown session \"e\"", "{herdr_substring}");
+    assert_eq!(herdr_name["message"], "unknown session \"pi/missing\"", "{herdr_name}");
+    assert_eq!(idle_substring["message"], "unknown idle target \"e\"", "{idle_substring}");
+    assert_eq!(idle_name["message"], "unknown idle target \"e\"", "{idle_name}");
     assert_no_herdr_method(&herdr, &["agent.send_keys"]);
 }
 
