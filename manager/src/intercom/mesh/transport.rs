@@ -2617,16 +2617,18 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         }
         return;
     }
-    let written = tokio::time::timeout(RECEIPT_PUSH_TIMEOUT, rt.push(
-        &origin,
-        json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
-    )).await;
-    if !matches!(written, Ok(Ok(()))) {
-        log_refusal(rt, &format!("{id:?}"), "local receipt write failed; leaving status retryable");
-        return;
+    if origin.starts_with("pi/") {
+        let written = tokio::time::timeout(RECEIPT_PUSH_TIMEOUT, rt.push(
+            &origin,
+            json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
+        )).await;
+        if !matches!(written, Ok(Ok(()))) {
+            log_refusal(rt, &format!("{id:?}"), "local receipt write failed; leaving status retryable");
+            return;
+        }
     }
-    // A failed local push is not a forwarded receipt. Advance only after
-    // the write ACK, and only on the same route if it was replaced meanwhile.
+    // Pi requires a write ACK; CLI and Codex receipts are ledger-only.
+    // Advance only on the same route if it was replaced meanwhile.
     if let Some(delivery) = rt.state.lock().unwrap().messages.get_mut(mid)
         .filter(|delivery| Arc::ptr_eq(&delivery.token, &token) && delivery.outbound_link == Some(id))
     {
@@ -3131,6 +3133,32 @@ mod tests {
         });
         assert_eq!(observed, ["delivered", "read"]);
         assert_eq!(rt.state.lock().unwrap().messages["mid"].status, "read");
+    }
+
+    #[tokio::test]
+    async fn mesh_receipts_advance_without_a_plugin_for_codex_and_anonymous_senders() {
+        use super::json;
+        for origin in ["codex/thread", ""] {
+            let rt = runtime();
+            {
+                let mut state = rt.state.lock().unwrap();
+                state.admit("mid", origin, "pi/peer", true, rt.clock.now_ms()).unwrap();
+                let delivery = state.messages.get_mut("mid").unwrap();
+                assert_eq!(delivery.status, "accepted");
+                delivery.outbound_link = Some(TEST_LINK);
+            }
+            for status in ["delivered", "read"] {
+                super::handle_mesh_receipt(&rt, TEST_LINK, &json!({
+                    "message_id":"mid","from":"pi/peer","status":status
+                })).await;
+                let state = rt.state.lock().unwrap();
+                assert_eq!(state.messages["mid"].status, status, "origin={origin:?}");
+                let event = state.events.back().expect("receipt event missing");
+                assert_eq!(event["kind"], "receipt");
+                assert_eq!(event["message_id"], "mid");
+                assert_eq!(event["status"], status);
+            }
+        }
     }
 
     #[tokio::test]
