@@ -769,22 +769,23 @@ pub async fn dispatch_relay(rt: &Runtime, req: &Value) -> Result<Value, String> 
 async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
     let op = str_field(req, "op");
     let machine = str_field(req, "machine");
-    let target = str_field(req, "to");
-    let session_target = SessionTarget::parse(target);
+    let requested = str_field(req, "to");
+    let session_target = SessionTarget::parse(requested);
     let qualified = !relay && op != "workspace_close" && session_target.is_qualified();
-    let resolved = if relay || target.is_empty() || op == "workspace_close" {
+    let resolved = if relay || requested.is_empty() || op == "workspace_close" {
         None
     } else if qualified {
         Some(resolve_target(rt, session_target, false).await?)
     } else {
-        rt.resolve_with_link(target).await.ok()
+        rt.resolve_with_link(requested).await.ok()
     };
+    let target = resolved.as_ref().map_or(requested, |(row, _)| str_field(row, "id"));
     let owner = resolved
         .as_ref()
         .map(|(row, _)| str_field(row, "machine_id"))
         .unwrap_or("");
     if qualified && !machine.is_empty() && machine != owner {
-        return Err(format!("target {target:?} is not on machine {machine:?}"));
+        return Err(format!("target {requested:?} is not on machine {machine:?}"));
     }
     let remote = if machine.is_empty() || qualified {
         owner
@@ -813,7 +814,7 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
         forwarded["machine_id"] = json!(remote);
         // The qualifier belongs to this daemon's directory. The host
         // receives a canonical ID and verifies the local pane itself.
-        forwarded["session_id"] = json!(if qualified { session_target.id } else { target });
+        forwarded["session_id"] = json!(target);
         // Stamp the provenance the target checks workspace ownership against;
         // without it every legitimate cross-machine workspace op is refused.
         forwarded["origin_machine"] = json!(rt.machine);
