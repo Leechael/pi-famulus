@@ -94,6 +94,42 @@ async fn connect(
         .unwrap()
 }
 
+fn receipt_fixture(
+    lease: &ConnectionLease,
+    id: impl Into<String>,
+    status: MessageStatus,
+    payload: &[u8],
+) -> DeliveryReceipt {
+    use sha2::{Digest, Sha256};
+    DeliveryReceipt {
+        lease: lease.clone(),
+        proof: RecipientProof {
+            tenant_id: lease.tenant_id().into(),
+            message_id: id.into(),
+            origin_device_id: "sender".into(),
+            recipient_device_id: lease.device_id().into(),
+            to_session: "pi/recipient".into(),
+            status,
+            envelope_commitment: Sha256::digest(payload).into(),
+            signed_bytes: vec![91, 173, 240],
+        },
+    }
+}
+
+fn receipt_for_attempt(
+    lease: &ConnectionLease,
+    attempt: &DeliveryAttempt,
+    status: MessageStatus,
+) -> DeliveryReceipt {
+    let mut receipt = receipt_fixture(lease, &attempt.message_id, status, &attempt.payload);
+    receipt.proof.to_session.clone_from(&attempt.to_session);
+    receipt
+        .proof
+        .origin_device_id
+        .clone_from(&attempt.origin_device_id);
+    receipt
+}
+
 fn message(id: &str, to: &str, payload: &[u8]) -> NewMessage {
     NewMessage {
         id: id.into(),
@@ -120,6 +156,7 @@ fn store_debug_output_redacts_payloads_and_nonces() {
     let token = OutboundToken {
         kind: TokenKind::Delivery,
         tenant_id: "tenant".into(),
+        origin_device_id: "sender".into(),
         message_id: "message".into(),
         event_id: None,
         event_status: None,
@@ -142,6 +179,7 @@ fn store_debug_output_redacts_payloads_and_nonces() {
     };
     let delivery = DeliveryAttempt {
         message_id: "message".into(),
+        origin_device_id: "sender".into(),
         to_session: "pi/target".into(),
         from_session: None,
         reply_to: None,
@@ -227,10 +265,7 @@ async fn sqlite_store_backfills_delivered_receipt_after_sender_reconnect() {
     store
         .acknowledge(
             &recipient,
-            DeliveryReceipt {
-                message_id: "message-1".into(),
-                status: MessageStatus::Delivered,
-            },
+            receipt_fixture(&recipient, "message-1", MessageStatus::Delivered, b"opaque"),
         )
         .await
         .unwrap();
@@ -531,10 +566,7 @@ async fn sqlite_store_wrong_tenant_and_bystander_cannot_send_ack_or_receive() {
         store
             .acknowledge(
                 &bystander,
-                DeliveryReceipt {
-                    message_id: "legit".into(),
-                    status: MessageStatus::Delivered,
-                },
+                receipt_fixture(&bystander, "legit", MessageStatus::Delivered, b"good"),
             )
             .await,
         Err(StoreError::NotFound)
@@ -591,10 +623,12 @@ async fn sqlite_store_bystander_cannot_claim_another_origins_receipt() {
     store
         .acknowledge(
             &recipient,
-            DeliveryReceipt {
-                message_id: delivery.message_id,
-                status: MessageStatus::Delivered,
-            },
+            receipt_fixture(
+                &recipient,
+                delivery.message_id,
+                MessageStatus::Delivered,
+                b"opaque",
+            ),
         )
         .await
         .unwrap();
@@ -800,10 +834,7 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
     store
         .acknowledge(
             &recipient,
-            DeliveryReceipt {
-                message_id: "recover".into(),
-                status: MessageStatus::Delivered,
-            },
+            receipt_fixture(&recipient, "recover", MessageStatus::Delivered, b"opaque"),
         )
         .await
         .unwrap();
@@ -827,16 +858,10 @@ async fn sqlite_store_replays_unconfirmed_receipt_after_reopen() {
 #[tokio::test]
 async fn sqlite_store_retries_busy_startup_migration() {
     let path = TestPath::new("busy-migration");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
-        .await
-        .unwrap();
-    drop(store);
+    version_two_fixture(&path, false);
     let competitor = rusqlite::Connection::open(&path.0).unwrap();
     competitor
-        .execute("DELETE FROM schema_migrations WHERE version = 2", [])
-        .unwrap();
-    competitor
-        .execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
+        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
         .unwrap();
     let opening = {
         let path = path.0.clone();
@@ -853,7 +878,7 @@ async fn sqlite_store_retries_busy_startup_migration() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[tokio::test]
@@ -987,7 +1012,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (3, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (4, 0)",
             [],
         )
         .unwrap();
@@ -1023,10 +1048,12 @@ async fn sqlite_store_reserves_submit_receipt_and_enforces_cursor_order() {
     store
         .acknowledge(
             &recipient,
-            DeliveryReceipt {
-                message_id: delivery.message_id,
-                status: MessageStatus::Delivered,
-            },
+            receipt_fixture(
+                &recipient,
+                delivery.message_id,
+                MessageStatus::Delivered,
+                b"opaque",
+            ),
         )
         .await
         .unwrap();
@@ -1189,6 +1216,103 @@ async fn sqlite_store_credential_renewal_does_not_extend_existing_message() {
             ..
         })]
     ));
+}
+
+#[tokio::test]
+async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
+    let path = TestPath::new("origin-key");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let first = connect(&store, "tenant", "sender", "sender").await;
+    let second = connect(&store, "tenant", "z-second", "second").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    store
+        .replace_sessions(&recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let a = store
+        .submit(&first, message("same", "pi/recipient", b"first"))
+        .await
+        .unwrap();
+    let b = store
+        .submit(&second, message("same", "pi/recipient", b"second"))
+        .await
+        .unwrap();
+    assert!(!a.deduplicated && !b.deduplicated);
+    confirm_submit(&store, &first, &a).await;
+    confirm_submit(&store, &second, &b).await;
+    assert!(
+        matches!(store.claim_outbound(&recipient, 2).await.unwrap().as_slice(),
+        [Outbound::Delivery(a), Outbound::Delivery(b)] if a.payload == b"first" && b.payload == b"second")
+    );
+}
+
+fn version_two_fixture(path: &TestPath, populated: bool) {
+    let db = rusqlite::Connection::open(&path.0).unwrap();
+    db.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+        INSERT INTO schema_migrations VALUES (1, 0), (2, 0);").unwrap();
+    db.execute_batch(include_str!("migrations/001_initial.sql"))
+        .unwrap();
+    db.execute_batch(include_str!(
+        "migrations/002_global_maintenance_indexes.sql"
+    ))
+    .unwrap();
+    if populated {
+        db.execute_batch("INSERT INTO tenants VALUES ('t', 0);
+            INSERT INTO devices(tenant_id, device_id, credential_not_after_ms, last_seen_at_ms) VALUES ('t', 'd', 5000, 0);
+            INSERT INTO sessions VALUES ('t', 's', 'd', NULL, 'pi', '{}', 1, 0);").unwrap();
+        db.execute_batch("INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
+                from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms)
+            VALUES ('t', 'm', 'd', 's', 'd', 'session', X'41', 'queued', 5000, 0, 0, 5000);").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_store_refuses_populated_legacy_schema_without_touching_its_rows() {
+    let path = TestPath::new("old-populated");
+    version_two_fixture(&path, true);
+    assert!(matches!(
+        SqliteStore::open(&path.0, clock_at(1_000), Policy::default()).await,
+        Err(StoreError::Migration)
+    ));
+    let db = rusqlite::Connection::open(&path.0).unwrap();
+    assert_eq!(
+        db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT online FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT payload FROM messages", [], |r| r
+            .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        b"A"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_upgrades_empty_legacy_schema() {
+    let path = TestPath::new("old-empty");
+    version_two_fixture(&path, false);
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let lease = connect(&store, "tenant", "recipient", "recipient").await;
+    assert!(store.list_sessions(&lease).await.unwrap().is_empty());
+    drop(store);
+    let db = rusqlite::Connection::open(&path.0).unwrap();
+    assert_eq!(
+        db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -1406,10 +1530,7 @@ async fn sqlite_store_bounds_gc_batches_and_retains_cutoff_equality() {
         store
             .acknowledge(
                 &recipient,
-                DeliveryReceipt {
-                    message_id: delivery.message_id,
-                    status: MessageStatus::Delivered,
-                },
+                receipt_for_attempt(&recipient, &delivery, MessageStatus::Delivered),
             )
             .await
             .unwrap();
@@ -1458,10 +1579,12 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
         store
             .acknowledge(
                 &recipient,
-                DeliveryReceipt {
-                    message_id: "expiry-wins".into(),
-                    status: MessageStatus::Delivered,
-                },
+                receipt_fixture(
+                    &recipient,
+                    "expiry-wins",
+                    MessageStatus::Delivered,
+                    b"opaque"
+                ),
             )
             .await,
         Err(StoreError::InvalidTransition)
@@ -1486,10 +1609,12 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
     store
         .acknowledge(
             &recipient,
-            DeliveryReceipt {
-                message_id: attempt.message_id,
-                status: MessageStatus::Delivered,
-            },
+            receipt_fixture(
+                &recipient,
+                attempt.message_id,
+                MessageStatus::Delivered,
+                b"opaque",
+            ),
         )
         .await
         .unwrap();
