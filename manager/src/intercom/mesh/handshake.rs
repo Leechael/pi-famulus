@@ -1118,13 +1118,17 @@ async fn server_websocket_upgrade_on(
     let mut http = hyper::server::conn::http1::Builder::new();
     http.max_buf_size(HELLO_MAX_BYTES);
     let connection = http.serve_connection(io, service).with_upgrades();
-    let _connection = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let on_upgrade = upgrade_rx
-        .await
-        .map_err(|_| upgrade_transport_error(&tls_failed))??;
-    let upgraded = on_upgrade.await.map_err(|_| HandshakeError::Protocol)?;
+    let upgraded = async {
+        let on_upgrade = upgrade_rx
+            .await
+            .map_err(|_| upgrade_transport_error(&tls_failed))??;
+        on_upgrade.await.map_err(|_| HandshakeError::Protocol)
+    };
+    // Poll the HTTP handoff in the connection actor; cancellation drops the
+    // whole upgrade without spawning a second server task.
+    let (upgraded, ()) = tokio::try_join!(upgraded, async {
+        connection.await.map_err(|_| upgrade_transport_error(&tls_failed))
+    })?;
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
         role: PreRole::Server,
