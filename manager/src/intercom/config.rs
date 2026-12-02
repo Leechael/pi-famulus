@@ -20,6 +20,21 @@ pub struct Config {
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayConfig>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfig {
+    pub url: String,
+    pub key: String,
+}
+
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayConfig(<redacted>)")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,6 +101,7 @@ impl Default for Config {
             event_log_size: 4096,
             endpoints: Vec::new(),
             mesh: None,
+            relay: None,
         }
     }
 }
@@ -261,6 +277,13 @@ pub fn write_json(
 }
 
 impl Config {
+    pub(super) fn relay_activation(&self) -> Result<(), crate::relay::ActivationError> {
+        if self.relay.is_some() {
+            crate::relay::require_device_encryption()?;
+        }
+        Ok(())
+    }
+
     pub fn leftover_relay_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
         if !self.server.is_empty() {
