@@ -103,6 +103,19 @@ pub(crate) fn wait_peer_state(fixture: &Fixture, needle: &str) {
 }
 
 #[test]
+fn mesh_invite_cli_enforces_maximum_ttl() {
+    let fixture = Fixture::new();
+    provision_root(&fixture, "root");
+    let max = fixture.run(&["mesh", "invite", "--ttl", "24h", "--json"]);
+    assert_cli_ok(&max);
+    assert!(serde_json::from_slice::<Value>(&max.stdout).unwrap()["token"].is_string());
+    let excess = fixture.run(&["mesh", "invite", "--ttl", "86400001ms"]);
+    assert!(!excess.status.success());
+    assert!(excess.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&excess.stderr).contains("invite TTL must not exceed 24h"));
+}
+
+#[test]
 fn mesh_without_identity_does_not_enable_mesh_status() {
     let mut fixture = Fixture::new();
     let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

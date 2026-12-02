@@ -337,6 +337,9 @@ pub fn invite(
         Some(text) => parse_duration_ms(text)?,
         None => DEFAULT_INVITE_TTL_MS,
     };
+    if ttl_ms > DEFAULT_INVITE_TTL_MS {
+        return Err("invite TTL must not exceed 24h".into());
+    }
     let mut authority =
         RootAuthority::load(&identity_dir(config)).map_err(|error| error.to_string())?;
     let token = authority
@@ -675,6 +678,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn invite_ttl_is_capped_at_twenty_four_hours() {
+        let home = temp("ttl-cap");
+        let cfg = config_at(&home);
+        let now = 1_000_000;
+        create(&cfg, None, now).unwrap();
+        assert!(invite(&cfg, Some("24h"), false, now).is_ok());
+        assert_eq!(
+            invite(&cfg, Some("86400001ms"), false, now).unwrap_err(),
+            "invite TTL must not exceed 24h"
+        );
     }
 
     #[test]
