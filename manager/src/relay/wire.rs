@@ -1,6 +1,6 @@
 use super::{
-    fixture_send::Submission,
-    store::{ConnectionLease, DirectorySnapshot, StoreError},
+    fixture_send::{Routing, Submission},
+    store::{ConnectionLease, DeliveryAttempt, DirectorySnapshot, StoreError},
 };
 use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,43 @@ pub(super) fn frame(value: &impl Serialize) -> Option<Message> {
     let mut encoded = Bounded(Vec::new());
     serde_json::to_writer(&mut encoded, value).ok()?;
     Some(Message::Text(String::from_utf8(encoded.0).ok()?.into()))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Push {
+    Deliver(Deliver),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Deliver {
+    pub origin_device_id: String,
+    pub member: String,
+    pub dispatch_deadline_ms: u64,
+    pub routing: Routing,
+    pub opaque: String,
+}
+
+impl From<&DeliveryAttempt> for Push {
+    fn from(attempt: &DeliveryAttempt) -> Self {
+        Self::Deliver(Deliver {
+            origin_device_id: attempt.origin_device_id.clone(),
+            member: base64_encode(&attempt.sender_credential.signed_bytes),
+            dispatch_deadline_ms: attempt.dispatch_deadline_ms,
+            routing: Routing {
+                message_id: attempt.message_id.clone(),
+                expected_recipient_device_id: attempt.recipient_device_id.clone(),
+                to_session: attempt.to_session.clone(),
+                from_session: attempt.from_session.clone(),
+                reply_to: attempt.reply_to.clone(),
+                from_mode: attempt.from_mode.clone(),
+                created_at_ms: attempt.signed_created_at_ms,
+                expires_at_ms: attempt.signed_expires_at_ms,
+            },
+            opaque: base64_encode(&attempt.payload),
+        })
+    }
 }
 
 pub(super) fn unauthenticated_close() -> Message {

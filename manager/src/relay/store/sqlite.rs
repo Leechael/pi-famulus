@@ -1131,168 +1131,7 @@ impl Store for SqliteStore {
         connection: &ConnectionLease,
         limit: usize,
     ) -> Result<Vec<Outbound>, StoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let lease = connection.clone();
-        let clock = self.clock.clone();
-        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
-            verify_lease(transaction, &lease)?;
-            expire_due(transaction, now)?;
-            let mut candidates = Vec::new();
-            {
-                let mut statement = transaction
-                    .prepare(
-                        concat!(
-                            "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status, messages.origin_device_id,
-                                messages.to_device_id, messages.sender_not_before_ms, messages.sender_not_after_ms,
-                                messages.sender_credential, messages.signed_created_at_ms, messages.signed_expires_at_ms,
-                                messages.expires_at_ms, messages.created_at_ms\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
-                            undelivered_statuses!(),
-                            " AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
-                        ),
-                    )
-                    .map_err(map_sql_error)?;
-                let rows = statement
-                    .query_map(params![lease.tenant_id, lease.device_id, now, sqlite_limit(limit)], |row| {
-                        let message_id: String = row.get(0)?;
-                        let origin_device_id: String = row.get(7)?;
-                        let token = delivery_token(&lease, message_id.clone(), origin_device_id.clone());
-                        Ok((DeliveryAttempt {
-                            message_id,
-                            origin_device_id,
-                            recipient_device_id: row.get(8)?,
-                            sender_credential: MemberCredentialEvidence {
-                                not_before_ms: row_u64(row, 9)?,
-                                not_after_ms: row_u64(row, 10)?,
-                                signed_bytes: row.get(11)?,
-                            },
-                            signed_created_at_ms: row_u64(row, 12)?,
-                            signed_expires_at_ms: row_u64(row, 13)?,
-                            dispatch_deadline_ms: row_u64(row, 14)?,
-                            store_created_at_ms: row_u64(row, 15)?,
-                            to_session: row.get(1)?,
-                            from_session: row.get(2)?,
-                            reply_to: row.get(3)?,
-                            from_mode: row.get(4)?,
-                            payload: row.get(5)?,
-                            token,
-                        }, row.get::<_, String>(6)?))
-                    })
-                    .map_err(map_sql_error)?;
-                for row in rows {
-                    candidates.push(row.map_err(map_sql_error)?);
-                }
-            }
-            let mut outbound = Vec::new();
-            for (attempt, status_text) in candidates {
-                let message_id = &attempt.message_id;
-                let origin_device_id = &attempt.origin_device_id;
-                if outbound.len() >= limit {
-                    break;
-                }
-                let blocked: i64 = transaction
-                    .query_row(
-                        concat!(
-                            "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2 AND current.origin_device_id = ?6\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ",
-                            undelivered_statuses!(),
-                            " AND earlier.expires_at_ms > ?5\n                           AND ((earlier.created_at_ms, earlier.message_id, earlier.origin_device_id) <\n                             (current.created_at_ms, current.message_id, current.origin_device_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
-                        ),
-                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), now, origin_device_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sql_error)?;
-                if blocked != 0 {
-                    continue;
-                }
-                let status = MessageStatus::parse(&status_text)?;
-                if status == MessageStatus::Queued {
-                    transaction
-                        .execute(
-                            "UPDATE messages SET status = ?4, updated_at_ms = ?3 WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?5",
-                            params![lease.tenant_id, message_id, now, MessageStatus::Accepted.as_str(), origin_device_id],
-                        )
-                        .map_err(map_sql_error)?;
-                    transaction
-                        .execute(
-                            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms, origin_device_id)\n                             VALUES (?1, ?2, ?4, NULL, '{}', ?3, ?5)",
-                            params![lease.tenant_id, message_id, now, MessageStatus::Accepted.as_str(), origin_device_id],
-                        )
-                        .map_err(map_sql_error)?;
-                }
-                let changed = transaction
-                    .execute(
-                        "UPDATE messages SET delivery_claim_generation = ?3, delivery_claim_nonce = ?4, attempts = attempts + 1\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND delivery_claim_generation IS NULL AND origin_device_id = ?6\n                           AND EXISTS (SELECT 1 FROM sessions WHERE sessions.tenant_id = messages.tenant_id\n                             AND sessions.session_id = messages.to_session_id\n                             AND sessions.owner_device_id = ?5 AND sessions.online = 1)",
-                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), lease.device_id, origin_device_id],
-                    )
-                    .map_err(map_sql_error)?;
-                if changed == 1 {
-                    outbound.push(Outbound::Delivery(attempt));
-                }
-            }
-            if outbound.len() < limit {
-                let remaining = limit - outbound.len();
-                let mut receipts = Vec::new();
-                {
-                    let mut statement = transaction
-                        .prepare(
-                            concat!(
-                                "SELECT events.id, events.message_id, events.status, events.recipient_proof,
-                                    messages.to_device_id, messages.to_session_id,
-                                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
-                                undelivered_statuses!(),
-                                " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id AND next.origin_device_id = events.origin_device_id\n                                   AND next.id > messages.receipt_cursor_event_id
-                                   AND NOT (next.status = 'expired' AND messages.status IN ('delivered','read')
-                                     AND next.receipt_claim_generation IS NULL))\n                             ORDER BY events.id LIMIT ?3",
-                            ),
-                        )
-                        .map_err(map_sql_error)?;
-                    let rows = statement
-                        .query_map(params![lease.tenant_id, lease.device_id, sqlite_limit(remaining), now], |row| {
-                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                                row.get::<_, Option<Vec<u8>>>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
-                                row.get::<_, Option<Vec<u8>>>(6)?))
-                        })
-                        .map_err(map_sql_error)?;
-                    for row in rows {
-                        receipts.push(row.map_err(map_sql_error)?);
-                    }
-                }
-                for (event_id, message_id, status, signed_bytes, recipient_device_id, to_session, commitment) in receipts {
-                    let status = MessageStatus::parse(&status)?;
-                    let proof = match (signed_bytes, commitment) {
-                        (Some(signed_bytes), Some(commitment)) if status.requires_recipient_proof() => Some(StoredRecipientProof {
-                            tenant_id: lease.tenant_id.clone(),
-                            message_id: message_id.clone(),
-                            origin_device_id: lease.device_id.clone(),
-                            recipient_device_id,
-                            to_session,
-                            status,
-                            envelope_commitment: commitment.try_into().map_err(|_| StoreError::Corrupt)?,
-                            signed_bytes,
-                        }),
-                        (None, None) if !status.requires_recipient_proof() => None,
-                        _ => return Err(StoreError::Corrupt),
-                    };
-                    let changed = transaction
-                        .execute(
-                            "UPDATE message_events SET receipt_claim_generation = ?4, receipt_claim_nonce = ?5\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3 AND receipt_claim_generation IS NULL AND origin_device_id = ?6",
-                            params![lease.tenant_id, message_id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), lease.device_id],
-                        )
-                        .map_err(map_sql_error)?;
-                    if changed == 1 {
-                        outbound.push(Outbound::Receipt(ReceiptAttempt {
-                            message_id: message_id.clone(),
-                            status,
-                            proof,
-                            token: receipt_token(&lease, message_id, event_id, status),
-                        }));
-                    }
-                }
-            }
-            Ok(outbound)
-        }))
-        .await
+        self.claim(connection, limit, limit).await
     }
 
     async fn confirm_outbound(
@@ -1467,6 +1306,177 @@ impl Store for SqliteStore {
                 Ok(MaintenanceResult { expired, collected })
             })
         })
+        .await
+    }
+}
+
+impl SqliteStore {
+    // Delivery-only and receipt-only claims let the single relay writer give
+    // each stream a turn without parking a frame behind an older write.
+    async fn claim(
+        &self,
+        connection: &ConnectionLease,
+        delivery_limit: usize,
+        total_limit: usize,
+    ) -> Result<Vec<Outbound>, StoreError> {
+        if delivery_limit == 0 && total_limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lease = connection.clone();
+        let clock = self.clock.clone();
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_lease(transaction, &lease)?;
+            expire_due(transaction, now)?;
+            let mut candidates = Vec::new();
+            if delivery_limit > 0 {
+                let mut statement = transaction
+                    .prepare(
+                        concat!(
+                            "SELECT messages.message_id, messages.to_session_id, messages.from_session, messages.reply_to,\n                                messages.from_mode, messages.payload, messages.status, messages.origin_device_id,
+                                messages.to_device_id, messages.sender_not_before_ms, messages.sender_not_after_ms,
+                                messages.sender_credential, messages.signed_created_at_ms, messages.signed_expires_at_ms,
+                                messages.expires_at_ms, messages.created_at_ms\n                         FROM messages JOIN sessions\n                           ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id\n                         WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2\n                           AND sessions.owner_device_id = ?2 AND sessions.online = 1\n                           AND messages.status IN ",
+                            undelivered_statuses!(),
+                            " AND messages.expires_at_ms > ?3\n                           AND messages.delivery_claim_generation IS NULL\n                         ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
+                        ),
+                    )
+                    .map_err(map_sql_error)?;
+                let rows = statement
+                    .query_map(params![lease.tenant_id, lease.device_id, now, sqlite_limit(delivery_limit)], |row| {
+                        let message_id: String = row.get(0)?;
+                        let origin_device_id: String = row.get(7)?;
+                        let token = delivery_token(&lease, message_id.clone(), origin_device_id.clone());
+                        Ok((DeliveryAttempt {
+                            message_id,
+                            origin_device_id,
+                            recipient_device_id: row.get(8)?,
+                            sender_credential: MemberCredentialEvidence {
+                                not_before_ms: row_u64(row, 9)?,
+                                not_after_ms: row_u64(row, 10)?,
+                                signed_bytes: row.get(11)?,
+                            },
+                            signed_created_at_ms: row_u64(row, 12)?,
+                            signed_expires_at_ms: row_u64(row, 13)?,
+                            dispatch_deadline_ms: row_u64(row, 14)?,
+                            store_created_at_ms: row_u64(row, 15)?,
+                            to_session: row.get(1)?,
+                            from_session: row.get(2)?,
+                            reply_to: row.get(3)?,
+                            from_mode: row.get(4)?,
+                            payload: row.get(5)?,
+                            token,
+                        }, row.get::<_, String>(6)?))
+                    })
+                    .map_err(map_sql_error)?;
+                for row in rows {
+                    candidates.push(row.map_err(map_sql_error)?);
+                }
+            }
+            let mut outbound = Vec::new();
+            for (attempt, status_text) in candidates {
+                let message_id = &attempt.message_id;
+                let origin_device_id = &attempt.origin_device_id;
+                let blocked: i64 = transaction
+                    .query_row(
+                        concat!(
+                            "SELECT COUNT(*) FROM messages earlier JOIN messages current\n                           ON current.tenant_id = earlier.tenant_id AND current.message_id = ?2 AND current.origin_device_id = ?6\n                         WHERE earlier.tenant_id = ?1 AND earlier.to_session_id = current.to_session_id\n                           AND earlier.status IN ",
+                            undelivered_statuses!(),
+                            " AND earlier.expires_at_ms > ?5\n                           AND ((earlier.created_at_ms, earlier.message_id, earlier.origin_device_id) <\n                             (current.created_at_ms, current.message_id, current.origin_device_id))\n                           AND (earlier.delivery_claim_generation IS NULL OR earlier.delivery_claim_nonce IS NULL\n                             OR earlier.delivery_claim_generation != ?3 OR earlier.delivery_claim_nonce != ?4)",
+                        ),
+                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), now, origin_device_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_error)?;
+                if blocked != 0 {
+                    continue;
+                }
+                let status = MessageStatus::parse(&status_text)?;
+                if status == MessageStatus::Queued {
+                    transaction
+                        .execute(
+                            "UPDATE messages SET status = ?4, updated_at_ms = ?3 WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?5",
+                            params![lease.tenant_id, message_id, now, MessageStatus::Accepted.as_str(), origin_device_id],
+                        )
+                        .map_err(map_sql_error)?;
+                    transaction
+                        .execute(
+                            "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id, detail_json, at_ms, origin_device_id)\n                             VALUES (?1, ?2, ?4, NULL, '{}', ?3, ?5)",
+                            params![lease.tenant_id, message_id, now, MessageStatus::Accepted.as_str(), origin_device_id],
+                        )
+                        .map_err(map_sql_error)?;
+                }
+                let changed = transaction
+                    .execute(
+                        "UPDATE messages SET delivery_claim_generation = ?3, delivery_claim_nonce = ?4, attempts = attempts + 1\n                         WHERE tenant_id = ?1 AND message_id = ?2 AND delivery_claim_generation IS NULL AND origin_device_id = ?6\n                           AND EXISTS (SELECT 1 FROM sessions WHERE sessions.tenant_id = messages.tenant_id\n                             AND sessions.session_id = messages.to_session_id\n                             AND sessions.owner_device_id = ?5 AND sessions.online = 1)",
+                        params![lease.tenant_id, message_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), lease.device_id, origin_device_id],
+                    )
+                    .map_err(map_sql_error)?;
+                if changed == 1 {
+                    outbound.push(Outbound::Delivery(attempt));
+                }
+            }
+            if outbound.len() < total_limit {
+                let remaining = total_limit - outbound.len();
+                let mut receipts = Vec::new();
+                {
+                    let mut statement = transaction
+                        .prepare(
+                            concat!(
+                                "SELECT events.id, events.message_id, events.status, events.recipient_proof,
+                                    messages.to_device_id, messages.to_session_id,
+                                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END\n                             FROM message_events events JOIN messages\n                               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id AND messages.origin_device_id = events.origin_device_id\n                             WHERE events.tenant_id = ?1 AND messages.origin_device_id = ?2\n                               AND NOT (messages.status IN ",
+                                undelivered_statuses!(),
+                                " AND messages.expires_at_ms <= ?4)\n                               AND events.id > messages.receipt_cursor_event_id\n                               AND events.receipt_claim_generation IS NULL\n                               AND events.id = (SELECT MIN(next.id) FROM message_events next\n                                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id AND next.origin_device_id = events.origin_device_id\n                                   AND next.id > messages.receipt_cursor_event_id
+                                   AND NOT (next.status = 'expired' AND messages.status IN ('delivered','read')
+                                     AND next.receipt_claim_generation IS NULL))\n                             ORDER BY events.id LIMIT ?3",
+                            ),
+                        )
+                        .map_err(map_sql_error)?;
+                    let rows = statement
+                        .query_map(params![lease.tenant_id, lease.device_id, sqlite_limit(remaining), now], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                                row.get::<_, Option<Vec<u8>>>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                                row.get::<_, Option<Vec<u8>>>(6)?))
+                        })
+                        .map_err(map_sql_error)?;
+                    for row in rows {
+                        receipts.push(row.map_err(map_sql_error)?);
+                    }
+                }
+                for (event_id, message_id, status, signed_bytes, recipient_device_id, to_session, commitment) in receipts {
+                    let status = MessageStatus::parse(&status)?;
+                    let proof = match (signed_bytes, commitment) {
+                        (Some(signed_bytes), Some(commitment)) if status.requires_recipient_proof() => Some(StoredRecipientProof {
+                            tenant_id: lease.tenant_id.clone(),
+                            message_id: message_id.clone(),
+                            origin_device_id: lease.device_id.clone(),
+                            recipient_device_id,
+                            to_session,
+                            status,
+                            envelope_commitment: commitment.try_into().map_err(|_| StoreError::Corrupt)?,
+                            signed_bytes,
+                        }),
+                        (None, None) if !status.requires_recipient_proof() => None,
+                        _ => return Err(StoreError::Corrupt),
+                    };
+                    let changed = transaction
+                        .execute(
+                            "UPDATE message_events SET receipt_claim_generation = ?4, receipt_claim_nonce = ?5\n                             WHERE tenant_id = ?1 AND message_id = ?2 AND id = ?3 AND receipt_claim_generation IS NULL AND origin_device_id = ?6",
+                            params![lease.tenant_id, message_id, event_id, checked_i64(lease.generation)?, lease.nonce.as_slice(), lease.device_id],
+                        )
+                        .map_err(map_sql_error)?;
+                    if changed == 1 {
+                        outbound.push(Outbound::Receipt(ReceiptAttempt {
+                            message_id: message_id.clone(),
+                            status,
+                            proof,
+                            token: receipt_token(&lease, message_id, event_id, status),
+                        }));
+                    }
+                }
+            }
+            Ok(outbound)
+        }))
         .await
     }
 }

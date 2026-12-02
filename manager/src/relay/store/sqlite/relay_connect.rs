@@ -55,6 +55,62 @@ impl RelayStore {
         &self.db
     }
 
+    pub(in crate::relay) async fn claim_delivery(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<Option<Outbound>, StoreError> {
+        Ok(self.db.claim(lease, 1, 0).await?.pop())
+    }
+
+    /// Recheck immediately before starting the writer while the actor holds
+    /// the principal slot, so a replacement cannot commit during the write.
+    pub(in crate::relay) async fn authorize_delivery(
+        &self,
+        lease: &ConnectionLease,
+        token: &OutboundToken,
+    ) -> Result<bool, StoreError> {
+        let lease = lease.clone();
+        let token = token.clone();
+        let clock = self.db.clock.clone();
+        self.db
+            .run(move |db| {
+                timed_transaction(db, &clock, |tx, now| {
+                    verify_lease(tx, &lease)?;
+                    if now >= checked_i64(lease.credential.not_after_ms)? {
+                        return Err(StoreError::CredentialExpired);
+                    }
+                    if token.kind != TokenKind::Delivery
+                        || token.tenant_id != lease.tenant_id
+                        || token.generation != lease.generation
+                        || token.nonce != lease.nonce
+                    {
+                        return Err(StoreError::StaleConnection);
+                    }
+                    tx.query_row(
+                        "SELECT EXISTS (
+                    SELECT 1 FROM messages m JOIN sessions s
+                      ON s.tenant_id = m.tenant_id AND s.session_id = m.to_session_id
+                    WHERE m.tenant_id = ?1 AND m.message_id = ?2 AND m.origin_device_id = ?3
+                      AND m.to_device_id = ?4 AND s.owner_device_id = ?4 AND s.online = 1
+                      AND m.delivery_claim_generation = ?5 AND m.delivery_claim_nonce = ?6
+                      AND m.expires_at_ms > ?7)",
+                        params![
+                            lease.tenant_id,
+                            token.message_id,
+                            token.origin_device_id,
+                            lease.device_id,
+                            checked_i64(lease.generation)?,
+                            lease.nonce.as_slice(),
+                            now
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_error)
+                })
+            })
+            .await
+    }
+
     /// No mutation is visible until the actor grants commit. Losing the async
     /// waiter before permission rolls back, even if SQLite was already running.
     /// After permission, an abandoned committed result is disconnected by the

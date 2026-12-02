@@ -5,7 +5,7 @@ use super::store::{
         relay_connect::{Faults, RelayStore},
         SqliteStore,
     },
-    ConnectionId, ConnectionLease, MessageStatus, Store, StoreError,
+    ConnectionId, ConnectionLease, MessageStatus, Outbound, OutboundToken, Store, StoreError,
 };
 use super::wire::{self, Hello, Outcome, Ready, Reply, Request};
 use crate::clock::Clock;
@@ -31,6 +31,12 @@ const LIVENESS_TIME: Duration = Duration::from_secs(60);
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
+const POLL_TIME: Duration = Duration::from_millis(100);
+const RPC_TIME: Duration = Duration::from_secs(15);
+const MAINTENANCE_TIME: Duration = Duration::from_secs(1);
+const PUSH_BUDGET_MIB: usize = 64;
+// Opaque Store row + encoded projection + staging in the single WS writer.
+const PUSH_SLOT_MIB: u32 = 3;
 
 /// Milestones describe transport and Store work, never application delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +80,8 @@ struct Relay {
     seen_time: AtomicU64,
     observer: Observer,
     admitted: Arc<Semaphore>,
+    push_budget: Semaphore,
+    wake: watch::Sender<()>,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
 }
@@ -96,11 +104,35 @@ pub(super) async fn run(
         seen_time: AtomicU64::new(0),
         observer,
         admitted: Arc::new(Semaphore::new(ADMITTED_LIMIT)),
+        push_budget: Semaphore::new(PUSH_BUDGET_MIB),
+        wake: watch::channel(()).0,
         actors: SyncMutex::new(HashMap::new()),
     });
     let handshakes = Arc::new(Semaphore::new(HANDSHAKE_LIMIT));
     let (shutdown, _) = watch::channel(None);
     let mut tasks = JoinSet::new();
+    {
+        let relay = relay.clone();
+        let mut stopping = shutdown.subscribe();
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stopping.changed() => return,
+                    _ = tokio::time::sleep(MAINTENANCE_TIME) => {},
+                }
+                tokio::select! {
+                    biased;
+                    _ = stopping.changed() => return,
+                    result = relay.store.sqlite().maintain() => {
+                        if result.is_ok_and(|result| result.expired > 0) {
+                            relay.wake.send_replace(());
+                        }
+                    }
+                }
+            }
+        });
+    }
     let result = loop {
         tokio::select! {
             biased;
@@ -268,7 +300,7 @@ impl Relay {
             _ = shutdown.changed() => {},
             _ = &mut retired => {},
             _ = self.expire_at(expires) => {},
-            _ = self.requests(socket, &lease) => {},
+            _ = self.requests(socket, &lease, &slot, &id) => {},
         }
         self.disconnect(&slot, id, lease, shutdown).await;
     }
@@ -377,7 +409,15 @@ impl Relay {
         true
     }
 
-    async fn requests(&self, mut socket: MeshStream, lease: &ConnectionLease) {
+    async fn requests(
+        &self,
+        mut socket: MeshStream,
+        lease: &ConnectionLease,
+        slot: &PrincipalSlot,
+        generation: &ConnectionId,
+    ) {
+        let mut wake = self.wake.subscribe();
+        let mut poll_at = Instant::now() + POLL_TIME;
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
         let mut live_until = Instant::now() + LIVENESS_TIME;
@@ -394,7 +434,20 @@ impl Relay {
                     }
                     continue;
                 }
+                _ = tokio::time::sleep_until(poll_at) => {
+                    if !self.push_delivery(&mut socket, lease, slot, generation).await {
+                        return;
+                    }
+                    poll_at = Instant::now() + POLL_TIME;
+                    continue;
+                }
                 frame = socket.next() => frame,
+                _ = wake.changed() => {
+                    if !self.push_delivery(&mut socket, lease, slot, generation).await {
+                        return;
+                    }
+                    continue;
+                }
             };
             if self.now() >= expires {
                 return;
@@ -426,9 +479,11 @@ impl Relay {
                     let id = request.id().to_owned();
                     // Timeout/cancellation may race a commit. Close instead of
                     // reporting a rejection we cannot prove.
+                    let mut initial_receipt = None;
+                    let should_wake = !matches!(&request, Request::List { .. });
                     let Ok(Some(outcome)) = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        self.dispatch(request, lease),
+                        RPC_TIME,
+                        self.dispatch(request, lease, &mut initial_receipt),
                     )
                     .await
                     else {
@@ -449,8 +504,24 @@ impl Relay {
                     }) else {
                         return;
                     };
-                    if self.now() >= expires || !write(&mut socket, reply).await {
-                        return;
+                    {
+                        let current = slot.lock().await;
+                        if current.as_ref().is_none_or(|actor| &actor.id != generation)
+                            || self.now() >= expires
+                            || !write(&mut socket, reply).await
+                        {
+                            return;
+                        }
+                    }
+                    if let Some(token) = initial_receipt {
+                        // Only the actual initial event reserved by a fresh send
+                        // is covered by its admission reply. Dedup cannot confirm backfill.
+                        if !self.confirm(lease, token).await {
+                            return;
+                        }
+                    }
+                    if should_wake {
+                        self.wake.send_replace(());
                     }
                 }
                 Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
@@ -461,7 +532,65 @@ impl Relay {
             }
         }
     }
-    async fn dispatch(&self, request: Request, lease: &ConnectionLease) -> Option<Outcome> {
+    async fn push_delivery(
+        &self,
+        socket: &mut MeshStream,
+        lease: &ConnectionLease,
+        slot: &PrincipalSlot,
+        generation: &ConnectionId,
+    ) -> bool {
+        // Reserve one frame of staging before claiming; no background write
+        // queue, and no socket wait inside a Store transaction.
+        let Ok(_capacity) = self.push_budget.try_acquire_many(PUSH_SLOT_MIB) else {
+            return true;
+        };
+        let attempt = match tokio::time::timeout(RPC_TIME, self.store.claim_delivery(lease)).await {
+            Ok(Ok(Some(Outbound::Delivery(attempt)))) => attempt,
+            Ok(Ok(None)) | Ok(Err(StoreError::Busy)) => return true,
+            _ => return false,
+        };
+        let Some(frame) = wire::frame(&wire::Push::from(&attempt)) else {
+            return false;
+        };
+        {
+            let current = slot.lock().await;
+            if current.as_ref().is_none_or(|actor| &actor.id != generation)
+                || !matches!(
+                    tokio::time::timeout(
+                        RPC_TIME,
+                        self.store.authorize_delivery(lease, &attempt.token)
+                    )
+                    .await,
+                    Ok(Ok(true))
+                )
+                || self.now()
+                    >= attempt
+                        .dispatch_deadline_ms
+                        .min(lease.credential().not_after_ms)
+                || !write(socket, frame).await
+            {
+                // Fenced disconnect clears any still-owned claim; a replacement
+                // that already won does its own cleanup at connect.
+                return false;
+            }
+        }
+        self.confirm(lease, attempt.token).await
+    }
+
+    async fn confirm(&self, lease: &ConnectionLease, token: OutboundToken) -> bool {
+        matches!(
+            tokio::time::timeout(RPC_TIME, self.store.sqlite().confirm_outbound(lease, token))
+                .await,
+            Ok(Ok(()))
+        )
+    }
+
+    async fn dispatch(
+        &self,
+        request: Request,
+        lease: &ConnectionLease,
+        initial_receipt: &mut Option<OutboundToken>,
+    ) -> Option<Outcome> {
         let now = self.now();
         let root = self.roots.get(lease.tenant_id())?;
         let store = self.store.sqlite();
@@ -501,17 +630,20 @@ impl Relay {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 };
                 match store.submit(lease, message).await {
-                    Ok(result) => Some(Outcome::Accepted {
-                        message_id: result.message_id,
-                        // Only admission is asserted here, never settlement.
-                        status: if result.status == MessageStatus::Queued {
-                            "queued"
-                        } else {
-                            "accepted"
-                        }
-                        .into(),
-                        deduplicated: result.deduplicated,
-                    }),
+                    Ok(result) => {
+                        *initial_receipt = result.initial_receipt_token;
+                        Some(Outcome::Accepted {
+                            message_id: result.message_id,
+                            // Only admission is asserted here, never settlement.
+                            status: if result.status == MessageStatus::Queued {
+                                "queued"
+                            } else {
+                                "accepted"
+                            }
+                            .into(),
+                            deduplicated: result.deduplicated,
+                        })
+                    }
                     Err(err) => wire::error(err, INVALID),
                 }
             }
