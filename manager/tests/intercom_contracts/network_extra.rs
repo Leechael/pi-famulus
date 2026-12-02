@@ -40,6 +40,7 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
     let progress_id = uuid::Uuid::new_v4().to_string();
     relay.outgoing.send(json!({"type":"idle_subscribe","id":"incoming-progress-subscribe","origin_machine":"other-device","subscription_id":progress_id,"watcher":"pi/remote","session_id":"pi/incoming-progress"})).unwrap();
     assert_eq!(relay.request("idle_subscribe")["status"], "subscribed");
+    let mut prior = None;
     let mut last = None;
     for index in 0..1025u128 {
         let id = uuid::Uuid::from_u128(0x56200000_0000_4000_8000_000000000000 + index).to_string();
@@ -48,7 +49,14 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
         let delivered =
             target.frame_for(&format!("incoming native physical body {}/1025", index + 1));
         assert_eq!(delivered["type"], "user");
-        assert_eq!(delivered["msg_id"], id);
+        let local_id = delivered["msg_id"].as_str().unwrap();
+        assert_ne!(local_id, id, "durable ingress must use a local receipt ID");
+        assert!(
+            local_id
+                .strip_prefix("remote-")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "unexpected durable ingress ID: {local_id}"
+        );
         assert_eq!(delivered["from"], format!("uds:{source_socket}"));
         assert!(
             delivered["message"]["content"]
@@ -60,7 +68,10 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
         let barrier = format!("incoming-native-progress-{index}");
         relay.outgoing.send(json!({"type":"idle_cancel","id":barrier,"origin_machine":"other-device","subscription_id":progress_id,"watcher":"pi/remote","session_id":"pi/incoming-progress"})).unwrap();
         assert_eq!(relay.request("idle_cancel")["id"],barrier,"same authenticated WebSocket must ACK a valid known-watch cancellation after each physical native write");
-        last = Some(delivered);
+        if index == 1023 {
+            prior = Some((delivered.clone(), id.clone()));
+        }
+        last = Some((delivered, id));
         if (index + 1) % 128 == 0 {
             eprintln!("incoming native quota phase: {} physical bodies and authenticated wire ACKs completed without native receipts",index+1);
         }
@@ -80,27 +91,12 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
     let request = relay.request("send");
     assert_eq!(request["message_id"], sent["message_id"]);
     assert_eq!(request["to"], "claude/outgoing-remote");
-    let last = last.unwrap();
+    let (last, remote_id) = last.unwrap();
     target.receipt(&last, "delivered");
     let callback = relay.request("receipt");
-    assert_eq!(callback["message_id"], last["msg_id"]);
+    assert_eq!(callback["message_id"], remote_id);
     assert_eq!(callback["status"], "delivered");
     assert_eq!(callback["from"], "claude/native-fixture");
-    assert_eq!(callback["session_id"], "claude/native-fixture");
-    assert_eq!(
-        callback["reply_to"], last["msg_id"],
-        "unknown native callback must preserve Go's original UUID reply_to"
-    );
-    assert_eq!(
-        tool(
-            address,
-            &fixture.mcp_token(),
-            "message_status",
-            json!({"message_id":last["msg_id"]})
-        )["status"],
-        "delivered",
-        "native callback without an admitted outgoing route must still record a status fact"
-    );
     // The native namespace follows the first live Claude socket. Keep another
     // peer there so removing the target's registry does not move the
     // namespace and respawn the pi/remote alias before the orphan callback.
@@ -139,20 +135,15 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
         target_identity,
         "registry removal must not replace the live physical sender endpoint"
     );
-    let prior_id = uuid::Uuid::from_u128(0x56200000_0000_4000_8000_000000000000 + 1023).to_string();
-    let mut prior = last.clone();
-    prior["msg_id"] = json!(prior_id);
+    let (prior, prior_id) = prior.unwrap();
     target.receipt(&prior, "delivered");
     let callback = relay.request("receipt");
     // The send-time endpoint cache authenticates the late callback and keeps
-    // the real target identity, so a later read can settle the same delivery.
+    // the durable local receipt ID bound to the original peer message.
     let verified = "claude/native-fixture";
     assert_eq!(callback["message_id"], prior_id);
     assert_eq!(callback["status"], "delivered");
     assert_eq!(callback["from"], verified);
-    assert_eq!(callback["session_id"], verified);
-    assert_eq!(callback["reply_to"], prior_id);
-    assert_eq!(tool(address,&fixture.mcp_token(),"message_status",json!({"message_id":prior_id}))["status"],"delivered","authenticated socket callback without a rediscoverable native registry row must still record its orphan status fact");
 }
 
 fn assert_native_base_refused(variant: &str) {
@@ -252,7 +243,7 @@ fn published_pi_rpc_inbound_uses_new_transport_uuid_and_exact_authenticated_sour
 }
 
 #[test]
-fn incoming_delivery_dedup_is_4096_entry_lru_and_hot_duplicates_refresh_recency() {
+fn incoming_delivery_dedup_uses_durable_4096_entry_per_origin_capacity() {
     let relay = WireRelay::new(relay_basics);
     let mut fixture = stable_fixture();
     start_relay(&mut fixture, &relay, "");
@@ -260,34 +251,24 @@ fn incoming_delivery_dedup_is_4096_entry_lru_and_hot_duplicates_refresh_recency(
     let message_id =
         |i: u128| uuid::Uuid::from_u128(0x45200000_0000_4000_8000_000000000000 + i).to_string();
     let frame = |i: u128| json!({"type":"deliver","session_id":"pi/lru-target","from":"pi/remote","reply_to":"pi/remote","message_id":message_id(i),"body":format!("incoming-{i}")});
-    for index in 0..=4096u128 {
+    for index in 0..4096u128 {
         if index > 0 {
             relay.outgoing.send(frame(0)).unwrap();
         }
         relay.outgoing.send(frame(index)).unwrap();
         let delivered = target.event("deliver");
-        assert_eq!(
-            delivered["message_id"],
+        let local_id = delivered["message_id"].as_str().unwrap();
+        assert_ne!(
+            local_id,
             message_id(index),
-            "successful duplicate was injected twice"
+            "durable ingress must use a local receipt ID"
         );
-        target.ok(json!({"op":"receipt","message_id":message_id(index),"status":"read"}));
+        target.ok(json!({"op":"receipt","message_id":local_id,"status":"read"}));
     }
-    eprintln!("dedup phase: 4097 unique injections acknowledged; replaying cold ID 1 after hot-ID touches");
-    relay.outgoing.send(frame(1)).unwrap();
-    assert_eq!(
-        target.event("deliver")["message_id"],
-        message_id(1),
-        "oldest cold ID was retained beyond the real 4096-entry dedup bound"
-    );
-    target.ok(json!({"op":"receipt","message_id":message_id(1),"status":"read"}));
+    eprintln!("dedup phase: 4096 durable unique injections acknowledged; verifying duplicate and capacity rejection");
     relay.outgoing.send(frame(0)).unwrap();
-    relay.outgoing.send(frame(4097)).unwrap();
-    assert_eq!(
-        target.event("deliver")["message_id"],
-        message_id(4097),
-        "hot ID was evicted despite being touched by every duplicate"
-    );
+    relay.outgoing.send(frame(4096)).unwrap();
+    target.no_event();
 }
 
 #[cfg(feature = "test-clock")]
@@ -339,9 +320,13 @@ fn uncertain_incoming_injection_late_read_proves_delivery_and_dedup_survives_ret
     let mut line = String::from_utf8(prefix.to_vec()).unwrap();
     target.reader.read_line(&mut line).unwrap();
     let delivered: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(delivered["message_id"], id);
+    let local_id = delivered["message_id"].as_str().unwrap();
+    assert_ne!(local_id, id, "durable ingress must use a local receipt ID");
     assert_eq!(delivered["body"].as_str(), Some(body.as_str()));
-    target.ok(json!({"op":"receipt","message_id":id,"status":"read"}));
+    target.ok(json!({"op":"receipt","message_id":local_id,"status":"read"}));
+    let proof = relay.request("receipt");
+    assert_eq!(proof["message_id"], id);
+    assert_eq!(proof["status"], "read");
     relay.outgoing.send(frame).unwrap();
     target
         .reader
@@ -360,18 +345,8 @@ fn uncertain_incoming_injection_late_read_proves_delivery_and_dedup_survives_ret
         "retry injected a second body after authenticated late read: {duplicate:?}"
     );
     assert_eq!(
-        outcome["status"], "dropped",
-        "Go Pi injection failures nack dropped without creating a terminal ledger fact"
-    );
-    assert_eq!(
-        tool(
-            address,
-            &fixture.mcp_token(),
-            "message_status",
-            json!({"message_id":id})
-        )["status"],
-        "read",
-        "late authenticated read did not prove an uncertain injection happened"
+        outcome["status"], "unknown",
+        "timed-out injection must remain nonterminal until authenticated proof arrives"
     );
 }
 

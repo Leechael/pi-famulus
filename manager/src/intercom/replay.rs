@@ -113,19 +113,24 @@ impl Runtime {
         {
             return false;
         }
-        if status == "read" {
-            if let Ok(Ok(Some(attempt))) =
-                self.with_ingress(|ledger| ledger.read(local_id, reporter, self.clock.now_ms()))
-            {
-                self.emit_replay_receipt(
-                    &attempt.key,
-                    &attempt.target,
-                    &attempt.path,
-                    attempt.boundary,
-                    Proven::Read.as_str(),
-                )
-                .await;
-            }
+        let proof = match status {
+            "delivered" => Proven::Delivered,
+            "read" => Proven::Read,
+            _ => return true,
+        };
+        let result = self.with_ingress(|ledger| match proof {
+            Proven::Delivered => ledger.delivered(local_id, reporter, self.clock.now_ms()),
+            Proven::Read => ledger.read(local_id, reporter, self.clock.now_ms()),
+        });
+        if let Ok(Ok(Some(attempt))) = result {
+            self.emit_replay_receipt(
+                &attempt.key,
+                &attempt.target,
+                &attempt.path,
+                attempt.boundary,
+                proof.as_str(),
+            )
+            .await;
         }
         true
     }

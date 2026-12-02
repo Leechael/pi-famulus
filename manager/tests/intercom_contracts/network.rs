@@ -949,8 +949,25 @@ fn publish_mesh_frame(tx: &mpsc::Sender<Value>, value: Value) {
     let _ = tx.send(value);
 }
 
-fn mesh_inbound(mut frame: Value) -> Value {
+fn mesh_message_now_ms(manager_home: &std::path::Path) -> u64 {
+    #[cfg(feature = "test-clock")]
+    {
+        super::common::clock_request(manager_home, json!({"type":"clock_status"}))["now_ms"]
+            .as_u64()
+            .unwrap()
+    }
+    #[cfg(not(feature = "test-clock"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+}
+
+fn mesh_inbound(mut frame: Value, manager_home: &std::path::Path) -> Value {
     if frame["type"] == "deliver" {
+        let created_at_ms = mesh_message_now_ms(manager_home);
         json!({
             "type": "send",
             "id": uuid::Uuid::new_v4().to_string(),
@@ -958,6 +975,8 @@ fn mesh_inbound(mut frame: Value) -> Value {
             "to": frame["session_id"],
             "body": frame["body"],
             "reply_to": frame["reply_to"],
+            "created_at_ms": created_at_ms,
+            "expires_at_ms": created_at_ms + 60 * 60 * 1000,
         })
     } else {
         if frame["id"].as_str().unwrap_or("").is_empty() {
@@ -992,6 +1011,7 @@ pub(super) fn start_relay_options_env(
         .expect("mesh injector already attached");
     let request_tx = relay.request_tx.clone();
     let stop = relay.stop.clone();
+    let manager_home = fixture.root.join("manager");
     let local = super::mesh::local_identity(&leaf);
     let handler = relay.handler.clone();
     thread::spawn(move || {
@@ -1053,7 +1073,7 @@ pub(super) fn start_relay_options_env(
                     }
                     continue;
                 };
-                let text = mesh_inbound(frame).to_string();
+                let text = mesh_inbound(frame, &manager_home).to_string();
                 if established.send_text(&text).await.is_err() {
                     return;
                 }
