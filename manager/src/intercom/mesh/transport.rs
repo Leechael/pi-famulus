@@ -3484,6 +3484,38 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mesh_reload_notices_late_root_key_after_membership() {
+        let (root_rt, root, temp) = root_runtime();
+        let peer = first_member(&root_rt, &temp);
+        let authority = super::RootAuthority::load(root.identity_dir()).unwrap();
+        let backup = authority.export_root("backup passphrase").unwrap();
+        super::identity::restore_root(
+            &peer.dir, &backup, "backup passphrase", "ignored", root_rt.clock.now_ms(), 60_000,
+        ).unwrap();
+        let mut peer_rt = runtime();
+        Arc::get_mut(&mut peer_rt).unwrap().cfg.state_dir = temp.join("peer");
+        let key = peer.dir.join("mesh-root.pk8");
+        let staged = temp.join("staged-root-key");
+        std::fs::rename(&key, &staged).unwrap();
+
+        let before = super::load_snapshot(&peer_rt.cfg);
+        assert_eq!(before.kind, Some(super::CredentialKind::Member));
+        assert!(!before.is_root);
+        let mut stop = peer_rt.stop.subscribe();
+        let reload = super::wait_stamp_or_stop(&peer_rt, &mut stop, &before.stamp);
+        tokio::pin!(reload);
+        assert!(futures_util::poll!(&mut reload).is_pending());
+        std::fs::rename(&staged, &key).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut reload).await
+            .expect("root-key publication never triggered reload");
+        let after = super::load_snapshot(&peer_rt.cfg);
+        assert!(after.is_root);
+        assert!(!super::own_registry_write(&before.stamp, &after.stamp));
+        assert!(!super::own_membership_write(&before.stamp, &after.stamp));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     #[tokio::test]
     async fn member_replaces_first_even_when_it_expires_earlier() {
         for validity in [60_000, 3_600_000, 7_200_000] {
