@@ -106,7 +106,17 @@ pub(super) struct Ledger {
     db: Connection,
     digest_key: hmac::Key,
     // One recovery writer per manager state directory, including across exec.
-    _owner: fs::File,
+    _owner: OwnerLock,
+}
+
+struct OwnerLock(fs::File);
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // On Unix, a concurrent fork can retain this open file description
+        // until exec. Unlock explicitly so dropping the ledger releases it.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Ledger {
@@ -115,6 +125,7 @@ impl Ledger {
             let path = dir.join("device-ingress.sqlite3");
             let owner = private_file(&dir.join("device-ingress.lock")).ok()?;
             owner.try_lock().ok()?;
+            let owner = OwnerLock(owner);
             private_file(&path).ok()?;
             let mut db = Connection::open(path).ok()?;
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")
