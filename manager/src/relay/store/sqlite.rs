@@ -301,11 +301,61 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Persist only a trusted local time sample, including on a domain refusal.
+fn timed_transaction<T>(
+    db: &mut Connection,
+    clock: &Clock,
+    operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sql_error)?;
+    let measured = checked_i64(clock.now_ms())?;
+    let floor = store_time_floor(&tx)?;
+    let now = floor.max(measured);
+    if now > floor {
+        tx.execute(
+            "UPDATE trusted_store_time SET floor_ms = ?1 WHERE singleton = 1",
+            [now],
+        )
+        .map_err(map_sql_error)?;
+    }
+    // The business operation is atomic independently of observing time. In
+    // particular an ACK refused at the horizon must not reopen after rollback.
+    tx.execute_batch("SAVEPOINT store_operation")
+        .map_err(map_sql_error)?;
+    let result = operation(&tx, now);
+    if matches!(
+        result,
+        Err(StoreError::Busy | StoreError::Unavailable | StoreError::Corrupt)
+    ) {
+        return result;
+    }
+    if result.is_err() {
+        tx.execute_batch("ROLLBACK TO store_operation")
+            .map_err(map_sql_error)?;
+    }
+    tx.execute_batch("RELEASE store_operation")
+        .map_err(map_sql_error)?;
+    tx.commit().map_err(map_sql_error)?;
+    result
+}
+
+fn store_time_floor(tx: &Transaction<'_>) -> Result<i64, StoreError> {
+    tx.query_row(
+        "SELECT floor_ms FROM trusted_store_time WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_sql_error)
+}
+
 fn recover(connection: &mut Connection) -> Result<(), StoreError> {
     run_with_busy_retry(connection, |connection| {
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(map_sql_error)?;
+        store_time_floor(&transaction)?;
         transaction
             .execute(
                 "UPDATE devices SET active_connection_id = NULL, active_nonce = NULL, online = 0, connected_at_ms = NULL",
@@ -507,11 +557,7 @@ impl Store for SqliteStore {
         {
             return Err(StoreError::InvalidInput);
         }
-        self.run(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            let now = checked_i64(clock.now_ms())?;
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
             if now < not_before || now >= not_after {
                 return Err(StoreError::CredentialExpired);
             }
@@ -568,7 +614,6 @@ impl Store for SqliteStore {
                     ],
                 )
                 .map_err(map_sql_error)?;
-            transaction.commit().map_err(map_sql_error)?;
             Ok(ConnectionLease {
                 tenant_id: device.tenant_id.clone(),
                 device_id: device.device_id.clone(),
@@ -576,7 +621,7 @@ impl Store for SqliteStore {
                 generation: generation as u64,
                 nonce,
             })
-        })
+        }))
         .await
     }
 
@@ -657,12 +702,8 @@ impl Store for SqliteStore {
         }
         let lease = connection.clone();
         let clock = self.clock.clone();
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
-            let now = checked_i64(clock.now_ms())?;
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_lease(transaction, &lease)?;
             if evidence.tenant_id != lease.tenant_id || evidence.owner_device_id != lease.device_id
                 || now >= expiry
             {
@@ -733,9 +774,8 @@ impl Store for SqliteStore {
             ).map_err(map_sql_error)?;
             result.applied.sort();
             result.conflicts.sort();
-            transaction.commit().map_err(map_sql_error)?;
             Ok(result)
-        })
+        }))
         .await
     }
 
@@ -747,12 +787,8 @@ impl Store for SqliteStore {
         let clock = self.clock.clone();
         let row_limit = sqlite_limit(self.policy.max_list_rows).min(i64::MAX - 1);
         let byte_limit = sqlite_limit(self.policy.max_list_bytes);
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
-            let now = checked_i64(clock.now_ms())?;
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_lease(transaction, &lease)?;
 
             // Only lengths and bounded owner ids enter this preflight; Rust never
             // reads a row of evidence or directory metadata until both caps pass.
@@ -815,9 +851,8 @@ impl Store for SqliteStore {
                 }).map_err(map_sql_error)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_sql_error)?
             };
-            transaction.commit().map_err(map_sql_error)?;
             Ok(DirectorySnapshot { sessions, manifests })
-        })
+        }))
         .await
     }
 
@@ -848,12 +883,8 @@ impl Store for SqliteStore {
         let signed_expiry = checked_i64(message.signed_expires_at_ms)?;
         let cap =
             i64::try_from(self.policy.per_session_cap).map_err(|_| StoreError::InvalidInput)?;
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
-            let now = checked_i64(clock.now_ms())?;
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_lease(transaction, &lease)?;
             let lease_not_before = checked_i64(lease.credential.not_before_ms)?;
             let lease_not_after = checked_i64(lease.credential.not_after_ms)?;
             if now < lease_not_before || now >= lease_not_after {
@@ -882,8 +913,8 @@ impl Store for SqliteStore {
             }
             // Ensure the later proof-grace boundary is representable as well.
             let receipt_deadline = signed_expiry.checked_add(skew).ok_or(StoreError::InvalidInput)?;
-            expire_due(&transaction, now)?;
-            mark_expired(&transaction, &lease.tenant_id, &message.id, &lease.device_id, now)?;
+            expire_due(transaction, now)?;
+            mark_expired(transaction, &lease.tenant_id, &message.id, &lease.device_id, now)?;
 
             let existing: Option<(String, bool)> = transaction
                 .query_row(
@@ -906,7 +937,6 @@ impl Store for SqliteStore {
                 }
                 let status = MessageStatus::parse(&status)?;
                 // Dedup reports current state, not a write of any event.
-                transaction.commit().map_err(map_sql_error)?;
                 return Ok(SubmitOutcome {
                     message_id: message.id.clone(),
                     status,
@@ -984,14 +1014,13 @@ impl Store for SqliteStore {
                 )
                 .map_err(map_sql_error)?;
             let event_id = transaction.last_insert_rowid();
-            transaction.commit().map_err(map_sql_error)?;
             Ok(SubmitOutcome {
                 message_id: message.id.clone(),
                 status,
                 deduplicated: false,
                 initial_receipt_token: Some(receipt_token(&lease, message.id.clone(), event_id, status)),
             })
-        })
+        }))
         .await
     }
 
@@ -1005,13 +1034,9 @@ impl Store for SqliteStore {
         }
         let lease = connection.clone();
         let clock = self.clock.clone();
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
-            let now = checked_i64(clock.now_ms())?;
-            expire_due(&transaction, now)?;
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_lease(transaction, &lease)?;
+            expire_due(transaction, now)?;
             let mut candidates = Vec::new();
             {
                 let mut statement = transaction
@@ -1162,9 +1187,8 @@ impl Store for SqliteStore {
                     }
                 }
             }
-            transaction.commit().map_err(map_sql_error)?;
             Ok(outbound)
-        })
+        }))
         .await
     }
 
@@ -1259,12 +1283,8 @@ impl Store for SqliteStore {
         let lease = connection.clone();
         let clock = self.clock.clone();
         let max_proof_bytes = self.policy.max_payload_bytes;
-        self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&transaction, &lease)?;
-            let now = checked_i64(clock.now_ms())?;
+        self.run(move |database| timed_transaction(database, &clock, |transaction, now| {
+            verify_lease(transaction, &lease)?;
             let proof = &receipt.proof;
             // The verified signed origin only selects a candidate. The stored row
             // and recipient role determine authority, never a request routing field.
@@ -1292,8 +1312,8 @@ impl Store for SqliteStore {
             if !proof.status.requires_recipient_proof() {
                 return Err(StoreError::InvalidTransition);
             }
-            expire_due(&transaction, now)?;
-            let current = if mark_expired(&transaction, &lease.tenant_id, &proof.message_id, &proof.origin_device_id, now)? {
+            expire_due(transaction, now)?;
+            let current = if mark_expired(transaction, &lease.tenant_id, &proof.message_id, &proof.origin_device_id, now)? {
                 MessageStatus::Expired
             } else {
                 // expire_due may have just transitioned this row in its batch.
@@ -1305,7 +1325,6 @@ impl Store for SqliteStore {
                 MessageStatus::parse(&status)?
             };
             if current == proof.status {
-                transaction.commit().map_err(map_sql_error)?;
                 return Ok(());
             }
             // Expiry is relay-local; a matching recipient proof can supersede it.
@@ -1326,8 +1345,8 @@ impl Store for SqliteStore {
                  VALUES (?1, ?2, ?3, ?4, '{}', ?5, ?6, ?7)",
                 params![lease.tenant_id, proof.message_id, proof.status.as_str(), lease.device_id, now, proof.origin_device_id, proof.signed_bytes],
             ).map_err(map_sql_error)?;
-            transaction.commit().map_err(map_sql_error)
-        })
+            Ok(())
+        }))
         .await
     }
 
@@ -1336,17 +1355,14 @@ impl Store for SqliteStore {
         let retention = i64::try_from(self.policy.terminal_retention.as_millis())
             .map_err(|_| StoreError::InvalidInput)?;
         self.run(move |database| {
-            let transaction = database
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            let now = checked_i64(clock.now_ms())?;
-            let expired = expire_due(&transaction, now)?;
-            let cutoff = now.saturating_sub(retention);
-            let collected = transaction
-                .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE, now])
-                .map_err(map_sql_error)?;
-            transaction.commit().map_err(map_sql_error)?;
-            Ok(MaintenanceResult { expired, collected })
+            timed_transaction(database, &clock, |transaction, now| {
+                let expired = expire_due(transaction, now)?;
+                let cutoff = now.saturating_sub(retention);
+                let collected = transaction
+                    .execute(GC_SQL, params![cutoff, MAINTENANCE_BATCH_SIZE, now])
+                    .map_err(map_sql_error)?;
+                Ok(MaintenanceResult { expired, collected })
+            })
         })
         .await
     }

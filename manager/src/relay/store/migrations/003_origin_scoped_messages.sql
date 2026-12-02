@@ -2,6 +2,13 @@
 DROP TABLE message_events;
 DROP TABLE messages;
 
+-- Store-local trusted wall-clock floor, durable even on a domain refusal.
+CREATE TABLE trusted_store_time (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    floor_ms INTEGER NOT NULL CHECK (floor_ms >= 0)
+);
+INSERT INTO trusted_store_time VALUES (1, 0);
+
 CREATE TABLE device_manifests (
     tenant_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
