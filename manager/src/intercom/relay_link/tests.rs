@@ -165,11 +165,13 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
     let sent = send(tx_mgr.clone(), "direct body");
     let p = next(&mut a_writer).await.value;
     let mid = str_field(&p, "message_id");
+    let mut ack_gate = None;
     ack(
         &tx_mgr,
         a_link,
-        handle_mesh_send(&rx_mgr, b_link, 1, &p, &lanes).await,
+        handle_mesh_send(&rx_mgr, b_link, 1, &p, &lanes, &mut ack_gate).await,
     );
+    assert!(ack_gate.is_none());
     assert_eq!(sent.await.unwrap()["status"], "accepted");
     let local = next(&mut rx_plugin).await;
     assert_eq!(local.value["body"], "direct body");
@@ -330,10 +332,12 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
             .unwrap()
     };
     let mid = "race-mid";
+    let mut ack_gate = None;
     assert_eq!(
-        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes).await["status"],
+        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
         "accepted"
     );
+    assert!(ack_gate.is_none());
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
     let local_id = str_field(&local.value, "message_id").to_owned();
@@ -377,10 +381,12 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     assert!(futures_util::poll!(&mut first).is_pending());
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
+    let mut ack_gate = None;
     assert_eq!(
-        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes).await["status"],
+        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
         "accepted"
     );
+    assert!(ack_gate.is_none());
     local.written.unwrap().send(Ok(())).unwrap();
     first.await;
     let delivered = next(&mut direct).await.value;
