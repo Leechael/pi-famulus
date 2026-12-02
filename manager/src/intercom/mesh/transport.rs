@@ -35,6 +35,7 @@ pub const PONG_WAIT_MS: u64 = 20_000;
 const PING_INTERVAL: Duration = Duration::from_millis(PING_INTERVAL_MS);
 const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 const RECEIPT_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1784,7 +1785,7 @@ async fn session(
     drop(out_tx);
     // Best-effort close flush; never detach a writer or wait indefinitely on
     // a blocked peer. Dropping the JoinSet aborts any remaining socket write.
-    let _ = tokio::time::timeout(Duration::from_millis(100), writer.join_next()).await;
+    let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, writer.join_next()).await;
 }
 
 #[allow(clippy::too_many_arguments)] // These values bind the socket to its authenticated generation.
@@ -1914,7 +1915,7 @@ async fn drive_session(
     }
     // Slow work can outlive its socket. This notification belongs to this
     // session only; a late failure must never close a replacement generation.
-    let dispatch_failed = Arc::new(Notify::new());
+    let (dispatch_failed, mut dispatch_error) = mpsc::channel(1);
     let mut ping_deadline = rt
         .clock
         .now_ms()
@@ -1963,8 +1964,8 @@ async fn drive_session(
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
-            _ = dispatch_failed.notified() => {
-                close_protocol(out_tx);
+            Some(error) = dispatch_error.recv() => {
+                close_after_dispatch_error(out_tx, error).await;
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
@@ -2103,8 +2104,8 @@ async fn drive_session(
                                 let deliveries = work.deliveries.clone();
                                 let dispatch_failed = dispatch_failed.clone();
                                 async move {
-                                    if !dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
-                                        dispatch_failed.notify_one();
+                                    if let Err(error) = dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
+                                        let _ = dispatch_failed.try_send(error);
                                     }
                                 }
                             });
@@ -2121,17 +2122,15 @@ async fn drive_session(
                                     return;
                                 }
                             }
-                        } else if !dispatch_frame(
+                        } else if let Err(error) = dispatch_frame(
                             &rt,
                             out_tx,
                             id,
                             generation,
                             work.deliveries.as_ref(),
                             v,
-                        )
-                        .await
-                        {
-                            close_protocol(out_tx);
+                        ).await {
+                            close_after_dispatch_error(out_tx, error).await;
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         }
@@ -2157,6 +2156,26 @@ fn close_protocol(out: &mpsc::Sender<Message>) {
         code: CloseCode::Protocol,
         reason: "protocol error".into(),
     })));
+}
+
+enum DispatchError {
+    Protocol,
+    Write,
+}
+
+async fn close_after_dispatch_error(out: &mpsc::Sender<Message>, error: DispatchError) {
+    match error {
+        DispatchError::Protocol => close_protocol(out),
+        DispatchError::Write => {
+            // The queue may still be full after an RPC write times out.
+            // Give the writer a short, bounded chance to flush the Close.
+            let close = Message::Close(Some(CloseFrame {
+                code: CloseCode::Error,
+                reason: "write timeout".into(),
+            }));
+            let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, out.send(close)).await;
+        }
+    }
 }
 
 struct SocketWriter<'a> {
@@ -2304,16 +2323,17 @@ async fn dispatch_frame(
     generation: u64,
     deliveries: &engine::Lanes<engine::MeshDelivery>,
     v: Value,
-) -> bool {
+) -> Result<(), DispatchError> {
     match str_field(&v, "type") {
         "snapshot" => {
             apply_snapshot(rt, id, generation, v);
-            true
+            Ok(())
         }
         "send" => {
             let ack = handle_mesh_send(rt, id, generation, &v, deliveries).await;
             let protocol_error = ack["code"] == "protocol";
-            enqueue_write(out, Message::Text(ack.to_string().into())).await.is_ok() && !protocol_error
+            enqueue_write(out, Message::Text(ack.to_string().into())).await.map_err(|_| DispatchError::Write)?;
+            if protocol_error { Err(DispatchError::Protocol) } else { Ok(()) }
         }
         "status"
         | "workspace_list"
@@ -2325,8 +2345,8 @@ async fn dispatch_frame(
         | "agent_keys"
         | "agent_read"
         | "agent_wait" => handle_mesh_remote_op(rt, out, id, v).await,
-        "error" => true,
-        _ => false,
+        "error" => Ok(()),
+        _ => Err(DispatchError::Protocol),
     }
 }
 
@@ -2389,10 +2409,10 @@ async fn handle_mesh_remote_op(
     out: &mpsc::Sender<Message>,
     id: LinkId,
     mut v: Value,
-) -> bool {
+) -> Result<(), DispatchError> {
     let fp = mesh_peer_fingerprint(rt, id);
     if fp.is_empty() {
-        return true;
+        return Ok(());
     }
     v["origin_machine"] = json!(fp);
     let rpc_id = v["id"].clone();
@@ -2424,7 +2444,7 @@ async fn handle_mesh_remote_op(
     }
     enqueue_write(out, Message::Text(response.to_string().into()))
         .await
-        .is_ok()
+        .map_err(|_| DispatchError::Write)
 }
 
 fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
@@ -2929,11 +2949,23 @@ mod tests {
         let send = Message::Text(json!({"type":"send", "id":"send-ack", "message_id":"mid", "to":"pi/missing"}).to_string().into());
         use futures_util::StreamExt;
         let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
-        let ended = tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
-            rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, &work, &out, incoming,
-        )).await;
-        let snapshot = blocked_writer.try_recv().unwrap();
-        assert!(snapshot.to_text().unwrap().contains("snapshot"));
+        let driver = async {
+            tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
+                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, &work, &out, incoming,
+            )).await
+        };
+        let observe = async {
+            // Keep the queue full until the slow ACK has timed out, then
+            // give the session writer a chance to flush its Close frame.
+            tokio::time::sleep(super::WRITE_TIMEOUT + Duration::from_millis(20)).await;
+            let snapshot = blocked_writer.try_recv().unwrap();
+            assert!(snapshot.to_text().unwrap().contains("snapshot"));
+            tokio::time::timeout(Duration::from_millis(500), blocked_writer.recv())
+                .await.ok().flatten()
+        };
+        let (ended, close) = tokio::join!(driver, observe);
+        assert!(matches!(&close, Some(Message::Close(Some(frame))) if u16::from(frame.code) == 1011),
+            "write timeout must close with 1011 (internal error), got {close:?}");
         std::fs::remove_dir_all(temp).unwrap();
         assert!(ended.is_ok(), "the failed slow ACK left the link up");
         assert!(!rt.state.lock().unwrap().mesh.peer_up(&peer_id));
