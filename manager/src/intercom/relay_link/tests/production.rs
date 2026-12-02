@@ -403,14 +403,14 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         let routing = Routing {
             message_id: id.into(),
             expected_recipient_device_id: target.device().into(),
-            to_session: TARGET.into(),
+            to_session: target.session().into(),
             from_session: Some(from.into()),
             reply_to: Some(SOURCE.into()),
             from_mode: "prompting".into(),
             created_at_ms: NOW,
             expires_at_ms: sender_cred.not_after_ms(),
         };
-        let bytes = e2ee::seal(&sender, target, &routing, MARKER, NOW).unwrap();
+        let bytes = e2ee::seal(sender, target, &routing, MARKER, NOW).unwrap();
         let sub = Submission::sign(
             &sender.root,
             &sender.device,
@@ -448,6 +448,64 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     };
     tokio::join!(rt.inject_replay(verified, &label, &frame), observe);
     assert!(e2ee::validate(&rt, &handle, &keys, &copy()).await.is_err());
+
+    // Closing the local enqueue channel proves no write even after the
+    // durable injection reservation; an error after enqueue does not.
+    let delivery = make_delivery(&sender, "write-boundary", &pinned);
+    let (dead, dead_rx) = mpsc::channel(1);
+    drop(dead_rx);
+    let live = {
+        let mut state = rt.state.lock().unwrap();
+        std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
+    };
+    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
+    assert_eq!(rt.inject_replay(verified, &label, &frame).await, replay::InjectionOutcome::ProvenNoWrite);
+    rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
+    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
+    let observe = async {
+        let push = next(&mut rx).await;
+        push.written.unwrap().send(Err("writer failed after dequeue".into())).unwrap();
+    };
+    let (result, ()) = tokio::join!(rt.inject_replay(verified, &label, &frame), observe);
+    assert_eq!(result, replay::InjectionOutcome::Uncertain);
+    assert!(e2ee::validate(&rt, &handle, &keys, &delivery).await.is_err());
+
+    // A blocked target's second delivery cannot overtake it or prevent a
+    // different target from completing. Exercise the actual relay worker.
+    let other = "pi/unrelated";
+    let (other_tx, mut other_rx) = mpsc::channel(1);
+    rt.state.lock().unwrap().sessions.insert(other.into(), Session {
+        value: json!({"id":other,"harness":"pi"}),
+        owner: 2, epoch: 1, tx: other_tx, disconnect: None,
+        caps: Default::default(), idle_since: None,
+    });
+    route_dir.refresh(vec![listed_manifest(&dir, &receiver, &ann, other).unwrap()], NOW).unwrap();
+    let other_target = route_dir.resolve(&format!("{other}@{recv_fp}"), NOW).unwrap();
+    let lanes = relay_lanes(&rt, &handle);
+    assert!(lanes.push(TARGET, make_delivery(&sender, "first-lane-item", &pinned)).is_ok());
+    let first = next(&mut rx).await;
+    assert!(lanes.push(TARGET, make_delivery(&sender, "second-lane-item", &pinned)).is_ok());
+    assert!(lanes.push(other, make_delivery(&sender, "unrelated-lane-item", &other_target)).is_ok());
+    let unrelated = next(&mut other_rx).await;
+    assert_eq!(unrelated.value["session_id"], other);
+    unrelated.written.unwrap().send(Ok(())).unwrap();
+    assert!(rx.try_recv().is_err(), "second item overtook the pending write");
+    first.written.unwrap().send(Ok(())).unwrap();
+    let second = next(&mut rx).await;
+    assert_eq!(second.value["session_id"], TARGET);
+    second.written.unwrap().send(Ok(())).unwrap();
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let outbox = rt.with_ingress(|db| db.receipts(&handle.scope, NOW)).unwrap().unwrap();
+            if ["first-lane-item", "second-lane-item", "unrelated-lane-item"].iter().all(|mid| {
+                outbox.iter().any(|receipt| receipt.route.0.id == *mid && receipt.status == "delivered")
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    lanes.shutdown().await;
 
     let exact_routing = make_delivery(&sender, "outer-mismatch", &pinned);
     let exact_routing_wire = serde_json::to_vec(&exact_routing).unwrap();
@@ -577,8 +635,8 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         listed_manifest(&f.temp.0.join("mesh"), &root_config, &root_announcement, TARGET).unwrap(),
     ], NOW).unwrap();
     let root_query = format!("{TARGET}@{}", identity::fingerprint(root_config.device.spki()));
-    let root_target = root_handle.resolve_target(&root_rt, &root_query, NOW).unwrap();
-    assert!(root_handle.resolve_target(&root_rt, &sender_query, NOW).is_ok());
+    let root_target = root_handle.resolve_target(&root_rt, &root_query, NOW).unwrap().unwrap();
+    assert!(root_handle.resolve_target(&root_rt, &sender_query, NOW).unwrap().is_some());
     let accepted = make_delivery(&sender, "before-revocation", &root_target);
     assert!(e2ee::validate(&root_rt, &root_handle, &root_keys, &accepted).await.is_ok());
 

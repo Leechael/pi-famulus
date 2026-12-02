@@ -140,7 +140,7 @@ pub(super) async fn submit(
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
-    if !h.active_config(rt) || !h.directory.lock().unwrap().still_pinned(&target, now) {
+    if !h.active_config(rt) || !h.permits_peer(rt, target.spki()) || !h.directory.lock().unwrap().still_pinned(&target, now) {
         return Ok(Err("verified plaintext endpoint route expired or changed"));
     }
     let ep = target.endpoint().ok_or(Invalid)?;

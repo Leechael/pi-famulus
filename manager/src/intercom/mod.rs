@@ -696,6 +696,17 @@ impl Runtime {
         id: &str,
         label: &str,
     ) -> Result<(Value, Option<link::LinkId>), String> {
+        // A device-qualified reply must never fall through to a peer that
+        // happens to advertise the fingerprint as a display label, even
+        // when the relay is disconnected.
+        if !id.starts_with("webhook/") && crate::relay::manifest::fingerprint(label) {
+            let state = self.state.lock().unwrap();
+            return state.links.routed_directory_rows().into_iter().find_map(|(link, row)| {
+                (str_field(&row, "id") == id
+                    && state.links.try_get(link).is_some_and(|peer| peer.mesh_fingerprint == label))
+                    .then_some((row, Some(link)))
+            }).ok_or_else(|| format!("unknown session {id}@{label}"));
+        }
         let (rows, routes) = self.directory_with_routes().await;
         let matches: Vec<_> = rows
             .iter()

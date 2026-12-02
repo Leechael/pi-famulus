@@ -139,12 +139,17 @@ impl Runtime {
         if *self.closing.borrow() || *self.stop.borrow() || self.cfg.remote_messages == "refuse" {
             return release();
         }
-        let Ok((row, None)) = self.resolve_with_link(target).await else {
+        // Address the exact local session, not a matching display name or
+        // a remote row. Do not await unrelated directory or overlay RPCs in
+        // the gap between HPKE open and the durable injection reservation.
+        let plugin = self.state.lock().unwrap().sessions.get(target).map(|s| s.value.clone());
+        let row = match plugin {
+            Some(row) => Some(row),
+            None => self.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
+        };
+        let Some(row) = row.filter(|row| self.local_agent(row)) else {
             return release();
         };
-        if !self.local_agent(&row) || str_field(&row, "id") != target {
-            return release();
-        }
         let semantics = Semantics {
             target,
             from: str_field(frame, "from"),

@@ -353,7 +353,7 @@ async fn drive(
     tokio::select! { biased; _ = stopped.changed() => {}, _ = stop.changed() => {}, _ = closing.changed() => {}, _ = run => {} }
     drop(client);
     drop(inbox);
-    drop(deliveries);
+    deliveries.shutdown().await;
     posts.shutdown().await;
     let mut state = rt.state.lock().unwrap();
     if state
@@ -388,6 +388,10 @@ fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::re
             Box::pin(async move {
                 // No reservation until a worker takes the item. Full or
                 // abandoned queues leave relay ciphertext eligible to retry.
+                if !handle.active_config(&rt) {
+                    log_relay_rejection(&deliver, "relay configuration changed");
+                    return;
+                }
                 let validated = match &handle.crypto {
                     Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver).await,
                     #[cfg(test)]
@@ -423,9 +427,14 @@ impl Handle {
         identity::RootAuthority::permits_relay_peer(&rt.cfg.state_dir.join("mesh"), &self.config.root, spki)
     }
 
-    fn resolve_target(&self, rt: &Runtime, query: &str, now: u64) -> Result<Target, Invalid> {
-        let target = self.directory.lock().unwrap().resolve(query, now)?;
-        self.permits_peer(rt, target.spki()).then_some(target).ok_or(Invalid)
+    fn resolve_target(&self, rt: &Runtime, query: &str, now: u64) -> Result<Option<Target>, &'static str> {
+        let Ok(target) = self.directory.lock().unwrap().resolve(query, now) else {
+            return Ok(None);
+        };
+        if !self.permits_peer(rt, target.spki()) {
+            return Err("relay target revoked or local authority unavailable");
+        }
+        Ok(Some(target))
     }
 
     fn active_config(&self, rt: &Runtime) -> bool {
@@ -715,23 +724,30 @@ pub(super) async fn send(
     let h = rt.state.lock().unwrap().incoming.replay.relay.clone()?;
     // A fingerprint is an identity selector, not a direct peer's mutable
     // display label. Resolve a verified pinned route before trying its link.
-    let direct = if query.rsplit_once('@').is_some_and(|(_, selector)| manifest::fingerprint(selector)) {
-        Err("resolve pinned relay identity".into())
+    let by_fingerprint = query.rsplit_once('@').is_some_and(|(_, selector)| manifest::fingerprint(selector));
+    let direct = if by_fingerprint {
+        None
     } else {
-        rt.resolve_with_link(query).await
+        rt.resolve_with_link(query).await.ok()
     };
+    let resolve = |query: &str| h.resolve_target(rt, query, rt.clock.now_ms());
     if query.starts_with("webhook/") {
-        if direct.is_ok() || !query.contains('@') {
+        if direct.is_some() || !query.contains('@') {
             return None;
         }
-        let target = h.resolve_target(rt, query, rt.clock.now_ms()).ok()?;
+        let target = match resolve(query) {
+            Ok(Some(target)) => target,
+            Ok(None) if !by_fingerprint => return None,
+            Ok(None) => return Some(Err("unknown verified relay endpoint".into())),
+            Err(error) => return Some(Err(error.into())),
+        };
         target.endpoint()?;
         return Some(endpoint::send(rt, &h, target, origin, body, mode).await);
     }
     let root = identity::fingerprint(&h.config.root);
     let (session, device, direct_link, pinned) = match direct {
-        Ok((_, None)) => return None,
-        Ok((row, Some(id))) => {
+        Some((_, None)) => return None,
+        Some((row, Some(id))) => {
             let state = rt.state.lock().unwrap();
             let link = state.links.try_get(id)?;
             let session = str_field(&row, "id");
@@ -740,15 +756,22 @@ pub(super) async fn send(
             }
             let device = link.mesh_fingerprint.clone();
             drop(state);
-            let pinned = h.resolve_target(rt, &format!("{session}@{device}"), rt.clock.now_ms()).ok();
-            let pinned = pinned?;
+            let pinned = match resolve(&format!("{session}@{device}")) {
+                Ok(target) => target?,
+                Err(error) => return Some(Err(error.into())),
+            };
             if !pinned_usable(&h, &pinned, rt.clock.now_ms()) {
                 return None;
             }
             (session.to_owned(), device, Some(id), Some(pinned))
         }
-        Err(_) => {
-            let target = h.resolve_target(rt, query, rt.clock.now_ms()).ok()?;
+        None => {
+            let target = match resolve(query) {
+                Ok(Some(target)) => target,
+                Ok(None) if !by_fingerprint => return None,
+                Ok(None) => return Some(Err("unknown verified relay target".into())),
+                Err(error) => return Some(Err(error.into())),
+            };
             (
                 target.session().to_owned(),
                 target.device().to_owned(),
