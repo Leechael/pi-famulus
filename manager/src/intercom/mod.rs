@@ -1061,7 +1061,7 @@ impl Runtime {
             eprintln!("intercom receipt {mid} not tracked: {error}");
         }
     }
-    pub(super) async fn status_report(&self) -> Value {
+    pub(super) async fn status_report(self: &Shared) -> Value {
         let mut report = self
             .tool_status
             .get_or_init(probe_tool_status)
@@ -1160,6 +1160,15 @@ impl Runtime {
         }
         if self.cfg.relay.is_some() {
             report["relay"] = self.state.lock().unwrap().incoming.replay.relay_status.report();
+        }
+        if self.has_ingress_store() {
+            let rt = self.clone();
+            let jump = tokio::task::spawn_blocking(move || rt.ingress_forward_jump());
+            if let Ok(Ok(Some(jump @ 1..))) =
+                tokio::time::timeout(Duration::from_millis(100), jump).await
+            {
+                report["ingress_floor_forward_jump_ms"] = json!(jump);
+            }
         }
         let leftover = self.cfg.leftover_relay_keys();
         if !leftover.is_empty() {

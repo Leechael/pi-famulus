@@ -190,13 +190,7 @@ impl Runtime {
 
     pub(super) fn endpoint_message_status(&self, id: &str) -> Option<(String, u64, bool)> {
         // Don't create a mesh/ledger directory for a local-only manager.
-        if !self
-            .cfg
-            .state_dir
-            .join("mesh")
-            .join("device-ingress.sqlite3")
-            .exists()
-        {
+        if !self.has_ingress_store() {
             return None;
         }
         self.with_ingress(|db| db.endpoint_projection(id))

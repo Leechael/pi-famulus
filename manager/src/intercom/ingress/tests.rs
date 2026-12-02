@@ -47,6 +47,43 @@ fn receipt_outbox_fifo_cap_and_reconnect() {
 }
 
 #[test]
+fn receipt_outbox_migrates_old_rows_and_never_reuses_a_sequence() {
+    let dir = crate::relay::tests::TempDir::new();
+    let db = Ledger::open(&dir.0).unwrap();
+    db.db.execute_batch("DROP TABLE receipt_outbox;
+        ALTER TABLE meta DROP COLUMN forward_jump;
+        CREATE TABLE receipt_outbox (
+            seq INTEGER PRIMARY KEY, scope TEXT NOT NULL, origin TEXT NOT NULL,
+            id TEXT NOT NULL, status TEXT NOT NULL, commitment BLOB NOT NULL,
+            route TEXT NOT NULL, boundary INTEGER NOT NULL,
+            UNIQUE(scope,origin,id,status,commitment));
+        INSERT INTO endpoint_post VALUES ('root','owner','origin','id',X'00',9000,'dropped');
+        PRAGMA user_version=3;").unwrap();
+    let path = PathTaken::Relay {
+        scope: "relay".into(),
+        generation: 1,
+        recipient: "recipient".into(),
+        commitment: [7; 32],
+    };
+    let key = Key { root: "root".into(), origin: "origin".into(), id: "id".into() };
+    let route = serde_json::to_string(&(&key, "pi/target", &path)).unwrap();
+    db.db.execute("INSERT INTO receipt_outbox VALUES (13,'relay','origin','id','read',X'00',?1,9000)",
+        [route]).unwrap();
+    drop(db);
+
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let rows = db.receipts("relay", 100).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].seq, 13);
+    assert_eq!(rows[0].status, "read");
+    db.ack("relay", &rows[0]).unwrap();
+    db.queue(&key, "pi/target", &path, 9000, "read", 100).unwrap();
+    assert!(db.receipts("relay", 100).unwrap()[0].seq > 13);
+    let old_outcome: Option<String> = db.db.query_row("SELECT outcome FROM endpoint_post", [], |r| r.get(0)).unwrap();
+    assert_eq!(old_outcome, None, "old signed-dropped decisions were not proven");
+}
+
+#[test]
 fn preopen_tombstone_cap_is_per_origin_and_persists_through_inclusive_boundary() {
     let dir = crate::relay::tests::TempDir::new();
     let key = Key {

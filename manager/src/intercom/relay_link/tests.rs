@@ -224,6 +224,30 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
     let local_id = str_field(&local.value, "message_id").to_owned();
     local.written.unwrap().send(Ok(())).unwrap();
     wait_status(&fixture, mid, "delivered").await;
+    let scope = receiver.handle.scope.clone();
+    let gone = Key {
+        root: identity::fingerprint(&receiver.handle.config.root),
+        origin: identity::fingerprint(sender.handle.config.device.spki()),
+        id: rpc_id(),
+    };
+    let path = PathTaken::Relay {
+        scope: scope.clone(),
+        generation: receiver.handle.generation,
+        recipient: identity::fingerprint(receiver.handle.config.device.spki()),
+        commitment: [0; 32],
+    };
+    queue_receipt(&rx_mgr, &gone, TARGET, &path, NOW + 15_001, "delivered");
+    let db = rusqlite::Connection::open(rx_mgr.cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1)",
+                [&gone.id], |r| r.get(0)).unwrap();
+            if !present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("terminal relay error did not remove the receipt");
     receiver.stop().await;
     rx_mgr.local_receipt(&local_id, TARGET, "read").await;
     // The original ingress was relay; read is durable even when that relay
@@ -314,6 +338,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     let mesh_dir = rx_mgr.cfg.state_dir.join("mesh");
     let keys = Arc::new(e2ee::Keys::load(&mesh_dir, &receiver).unwrap());
     let handle = Handle {
+        published: Default::default(),
         config: receiver.clone(),
         crypto: Crypto::Hpke(keys.clone()),
         directory: Arc::new(Mutex::new(

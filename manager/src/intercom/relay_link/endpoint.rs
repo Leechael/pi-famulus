@@ -192,15 +192,12 @@ pub(super) async fn submit(
 }
 
 pub(super) async fn poll_receipt(
-    rt: &Runtime,
+    rt: &Shared,
     h: &Handle,
     client: &mut Client,
 ) -> Result<(), Invalid> {
-    let Some(pending) = rt
-        .with_ingress(|db| db.pending_endpoint(&h.scope))
-        .map_err(|_| Invalid)?
-        .map_err(|_| Invalid)?
-    else {
+    let scope = h.scope.clone();
+    let Some(pending) = persistence_io(rt, move |db, _| db.pending_endpoint(&scope)).await? else {
         return Ok(());
     };
     let mid = &pending.binding.message_id;
@@ -213,7 +210,7 @@ pub(super) async fn poll_receipt(
         },
     )
     .await?;
-    let now = e2ee::local_now(rt)?;
+    let now = persistence_io(rt, |db, now| db.floor(now)).await?;
     let unsigned_unknown = matches!(&result, Outcome::EndpointState { unknown: true, receipt: None, .. });
     let status = match result {
         Outcome::EndpointState {
@@ -239,9 +236,8 @@ pub(super) async fn poll_receipt(
             (now >= pending.expiry).then_some("expired")
         }
     });
-    rt.with_ingress(|db| db.update_endpoint(&h.scope, mid, projected, now))
-        .map_err(|_| Invalid)?
-        .map_err(|_| Invalid)?;
+    let (scope, mid_owned) = (h.scope.clone(), mid.clone());
+    persistence_io(rt, move |db, _| db.update_endpoint(&scope, &mid_owned, projected, now)).await?;
     if let Some(status) = status {
         let id = &pending.binding.endpoint.id;
         rt.record("endpoint_receipt", mid, id, status.as_str());

@@ -18,7 +18,7 @@ const MAX_MEMBER: usize = 16 * 1024;
 #[derive(Debug)]
 pub(crate) struct Invalid;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Row {
     pub id: String,

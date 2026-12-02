@@ -236,8 +236,6 @@ async fn open(
     if now >= loaded.not_after {
         return Err(Failure::Renewal);
     }
-    keys.publish(&config, now)
-        .map_err(|_| Failure::Local("cannot persist relay prekeys"))?;
     let directory = Directory::open(
         &config.root,
         dir,
@@ -258,6 +256,7 @@ async fn open(
         config,
         crypto: Crypto::Hpke(Arc::new(keys)),
         directory: Arc::new(Mutex::new(directory)),
+        published: Default::default(),
         identity_stamp: stamp.clone(),
         scope,
         generation,

@@ -70,10 +70,16 @@ pub(super) struct Handle {
     config: Arc<LinkConfig>,
     crypto: Crypto,
     directory: Arc<Mutex<Directory>>,
+    published: Arc<Mutex<Option<Published>>>,
     identity_stamp: identity::MeshStamp,
     scope: String,
     generation: u64,
     commands: mpsc::Sender<Command>,
+}
+
+struct Published {
+    rows: Vec<manifest::Row>,
+    expires: u64,
 }
 
 enum Command {
@@ -155,6 +161,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
             config,
             crypto,
             directory: Arc::new(Mutex::new(directory)),
+            published: Default::default(),
             identity_stamp: stamp,
             commands,
         }
@@ -170,13 +177,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
     let p = &handle.config;
     let mut client =
         Client::connect(peer.addr, peer.pin, &p.root, &p.device, &p.credential).await?;
-    let snapshot = snapshot(rt, &handle).await;
-    if !matches!(
-        call(&mut client, snapshot?).await?,
-        Outcome::Snapshot { .. }
-    ) {
-        return Err(Invalid);
-    }
+    publish(rt, &handle, &mut client).await?;
     list(rt, &handle, &mut client).await?;
     if !handle.active_config(rt) {
         return Err(Invalid);
@@ -188,11 +189,8 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
     Ok(Running { handle, stop, task })
 }
 
-async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
-    let now = e2ee::local_now(rt)?;
-    let p = &handle.config;
-    let member = manifest::member(&p.root, p.credential.clone(), now)?;
-    let mut rows: Vec<_> = rt
+async fn agent_rows(rt: &Runtime) -> Vec<manifest::Row> {
+    rt
         .directory_with_routes()
         .await
         .0
@@ -206,7 +204,13 @@ async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
             plaintext: None,
             endpoint: None,
         })
-        .collect();
+        .collect()
+}
+
+fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Result<(Request, u64), Invalid> {
+    let now = e2ee::local_now(rt)?;
+    let p = &handle.config;
+    let member = manifest::member(&p.root, p.credential.clone(), now)?;
     rows.extend(super::endpoints::rows(rt, p.device.spki(), &member.machine)?);
     let publisher = Publisher {
         state: &rt.cfg.state_dir.join("mesh"),
@@ -217,27 +221,25 @@ async fn snapshot(rt: &Runtime, handle: &Handle) -> Result<Request, Invalid> {
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
-    let manifest = match &handle.crypto {
+    let (manifest, expires) = match &handle.crypto {
         Crypto::Hpke(keys) => {
             let announcement = keys.publish(p, now)?;
-            publisher.publish_e2ee(now, rows, &announcement)?
+            let expires = super::prekey::verify_announcement(&p.root, &announcement, now)
+                .map_err(|_| Invalid)?.not_after_ms();
+            (publisher.publish_e2ee(now, rows, &announcement)?, expires)
         }
         #[cfg(test)]
-        Crypto::Fixture(_) => publisher.publish(
-            now,
-            manifest::member(&p.root, p.credential.clone(), now)?
-                .evidence
-                .not_after_ms,
-            rows,
-            None,
-        )?,
+        Crypto::Fixture(_) => {
+            let expires = member.evidence.not_after_ms;
+            (publisher.publish(now, expires, rows, None)?, expires)
+        }
     };
-    Ok(Request::Snapshot {
+    Ok((Request::Snapshot {
         v: VERSION,
         id: rpc_id(),
         member: base64_encode(&p.credential),
         manifest: base64_encode(&manifest),
-    })
+    }, expires))
 }
 
 async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
@@ -246,7 +248,7 @@ async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid>
         .map_err(|_| Invalid)?
 }
 
-async fn list(rt: &Runtime, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+async fn list(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
     if !handle.active_config(rt) {
         return Err(Invalid);
     }
@@ -261,8 +263,10 @@ async fn list(rt: &Runtime, handle: &Handle, client: &mut Client) -> Result<(), 
     else {
         return Err(Invalid);
     };
-    let now = e2ee::local_now(rt)?;
-    handle.directory.lock().unwrap().refresh(manifests, now)
+    let now = observed_now(rt).await?;
+    let directory = handle.directory.clone();
+    tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
+        .await.map_err(|_| Invalid)?
 }
 
 async fn drive(
@@ -426,15 +430,29 @@ fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::re
     )
 }
 
-async fn publish(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), Invalid> {
-    if matches!(
-        call(client, snapshot(rt, h).await?).await?,
-        Outcome::Snapshot { .. }
-    ) {
-        Ok(())
-    } else {
-        Err(Invalid)
+async fn publish(rt: &Shared, h: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    let now = observed_now(rt).await?;
+    let rows = agent_rows(rt).await;
+    // Config (including endpoint opt-ins) and credentials are immutable for
+    // this handle. A new connection forces publication; a live one needs
+    // another sequence only for different rows or an expired prekey.
+    if h.published.lock().unwrap().as_ref()
+        .is_some_and(|p| now < p.expires && p.rows == rows)
+    {
+        return Ok(());
     }
+    let (rt_owned, h_owned, snapshot_rows) = (rt.clone(), h.clone(), rows.clone());
+    let (request, expires) = tokio::task::spawn_blocking(move || snapshot(&rt_owned, &h_owned, snapshot_rows))
+        .await.map_err(|_| Invalid)??;
+    if !h.active_config(rt) || !matches!(call(client, request).await?, Outcome::Snapshot { .. }) {
+        return Err(Invalid);
+    }
+    *h.published.lock().unwrap() = Some(Published { rows, expires });
+    Ok(())
+}
+
+async fn observed_now(rt: &Shared) -> Result<u64, Invalid> {
+    persistence_io(rt, |db, now| db.observed_now(now)).await
 }
 
 impl Handle {
@@ -671,7 +689,7 @@ pub(super) fn queue_receipt(
     });
 }
 
-async fn receipt_io<T: Send + 'static>(
+async fn persistence_io<T: Send + 'static>(
     rt: &Shared,
     f: impl FnOnce(&mut super::ingress::Ledger, u64) -> Result<T, super::ingress::Unavailable>
         + Send + 'static,
@@ -686,7 +704,7 @@ async fn receipt_io<T: Send + 'static>(
 
 async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u64>, Invalid> {
     let scope = h.scope.clone();
-    let items = receipt_io(rt, move |db, now| db.receipts(&scope, now)).await?;
+    let items = persistence_io(rt, move |db, now| db.receipts(&scope, now)).await?;
     for receipt in items {
         if !h.same_identity(rt) {
             return Err(Invalid);
@@ -719,7 +737,7 @@ async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u6
         let proof = base64_encode(&binding.sign(&h.config.device, status)?);
         let (origin, mid) = (key.origin.clone(), key.id.clone());
         let scope = h.scope.clone();
-        let (live, receipt) = receipt_io(rt, move |db, now| {
+        let (live, receipt) = persistence_io(rt, move |db, now| {
             Ok((db.defer_receipt(&scope, &receipt, now)?, receipt))
         }).await?;
         if !live || !h.same_identity(rt) {
@@ -744,10 +762,10 @@ async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u6
             _ => return Err(Invalid),
         }
         let scope = h.scope.clone();
-        receipt_io(rt, move |db, _| db.ack(&scope, &receipt)).await?;
+        persistence_io(rt, move |db, _| db.ack(&scope, &receipt)).await?;
     }
     let scope = h.scope.clone();
-    receipt_io(rt, move |db, now| db.next_receipt(&scope, now)).await
+    persistence_io(rt, move |db, now| db.next_receipt(&scope, now)).await
 }
 
 // The resolved candidate carries the exact identity and current mesh generation.
