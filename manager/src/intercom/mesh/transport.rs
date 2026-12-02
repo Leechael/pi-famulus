@@ -1865,6 +1865,9 @@ async fn drive_session(
             issue_due_member(&rt, &local, &admitted, &out_tx).await;
         });
     }
+    // Slow work can outlive its socket. This notification belongs to this
+    // session only; a late failure must never close a replacement generation.
+    let dispatch_failed = Arc::new(Notify::new());
     let mut ping_deadline = rt
         .clock
         .now_ms()
@@ -1913,6 +1916,15 @@ async fn drive_session(
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
+            _ = dispatch_failed.notified() => {
+                close_protocol(out_tx);
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            }
+            _ = out_tx.closed() => {
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            }
             _ = control_worker.join_next() => {
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
@@ -2036,16 +2048,11 @@ async fn drive_session(
                                 let rt = rt.clone();
                                 let out_tx = out_tx.clone();
                                 let deliveries = work.deliveries.clone();
+                                let dispatch_failed = dispatch_failed.clone();
                                 async move {
-                                    let _ = dispatch_frame(
-                                        &rt,
-                                        &out_tx,
-                                        id,
-                                        generation,
-                                        deliveries.as_ref(),
-                                        v,
-                                    )
-                                    .await;
+                                    if !dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
+                                        dispatch_failed.notify_one();
+                                    }
                                 }
                             });
                             if !spawned && !rpc_id.is_null() && rpc_id.as_str() != Some("") {
@@ -2753,6 +2760,52 @@ mod tests {
                 mesh: Default::default(),
             }),
         })
+    }
+
+    fn root_runtime() -> (Shared, Arc<super::LocalIdentity>, std::path::PathBuf) {
+        let temp = std::env::temp_dir().join(format!("famulus-transport-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.clone();
+        super::super::commands::create(&rt.cfg, Some("root"), 0).unwrap();
+        let local = super::load_snapshot(&rt.cfg).local.unwrap();
+        (rt, local, temp)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_send_ack_timeout_tears_down_its_link() {
+        use super::{drive_session, engine, json, CredentialKind, Direction, MeshWork, Message};
+        use tokio::sync::mpsc;
+        let (rt, local, temp) = root_runtime();
+        let peer_id = [3; 32];
+        let id = LinkId::Mesh(peer_id);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.force_up(peer_id, id);
+            let connection = &mut state.links.insert(id).connection;
+            connection.generation = 1;
+            connection.peer_not_after = u64::MAX;
+        }
+        let admitted = super::super::handshake::Admitted {
+            peer_spki: vec![], peer_name: "peer".into(), kind: CredentialKind::First,
+            credential_not_after: u64::MAX, direction: Direction::Inbound,
+            renewal_only: false, presented: vec![],
+        };
+        let work = MeshWork { deliveries: Arc::new(engine::delivery_lanes(&rt)), ops: Mutex::default() };
+        // The initial snapshot fills the writer channel. Keep it full while a
+        // slow send produces an RPC reply, and leave the incoming socket open.
+        let (out, mut blocked_writer) = mpsc::channel(1);
+        let send = Message::Text(json!({"type":"send", "id":"send-ack", "message_id":"mid", "to":"pi/missing"}).to_string().into());
+        use futures_util::StreamExt;
+        let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
+        let ended = tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
+            rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, &work, &out, incoming,
+        )).await;
+        let snapshot = blocked_writer.try_recv().unwrap();
+        assert!(snapshot.to_text().unwrap().contains("snapshot"));
+        std::fs::remove_dir_all(temp).unwrap();
+        assert!(ended.is_ok(), "the failed slow ACK left the link up");
+        assert!(!rt.state.lock().unwrap().mesh.peer_up(&peer_id));
     }
 
     #[tokio::test]
