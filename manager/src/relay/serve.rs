@@ -8,7 +8,10 @@ use super::manifest;
 use super::store::{
     recipient_receipt::Route,
     sqlite::{
-        relay_connect::{DeliveryCandidate, RelayStore, DELIVERY_POLICY_PAGE},
+        endpoints::ENDPOINT_POLICY_PAGE,
+        relay_connect::{
+            DeliveryCandidate, RelayStore, DELIVERY_POLICY_PAGE, RECEIPT_POLICY_PAGE,
+        },
         SqliteStore,
     },
     ConnectionId, ConnectionLease, MessageStatus, Outbound, OutboundToken, Store, StoreError,
@@ -40,6 +43,7 @@ const CLEANUP_TIME: Duration = Duration::from_secs(2);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
 const POLL_TIME: Duration = Duration::from_millis(250);
+const DENIED_SCAN_BACKOFF: Duration = Duration::from_secs(1);
 const RPC_TIME: Duration = Duration::from_secs(15);
 const MAINTENANCE_TIME: Duration = Duration::from_secs(1);
 const PUSH_BUDGET_MIB: usize = 64;
@@ -125,6 +129,32 @@ impl Observer {
 }
 
 type PrincipalKey = (String, String);
+
+struct DeliveryPolicyScan {
+    after: Option<DeliveryCandidate>,
+    resume_at: Instant,
+}
+
+impl DeliveryPolicyScan {
+    fn new() -> Self {
+        Self { after: None, resume_at: Instant::now() }
+    }
+
+    fn completed(&mut self) {
+        self.after = None;
+        self.resume_at = Instant::now() + DENIED_SCAN_BACKOFF;
+    }
+
+    fn reset(&mut self) {
+        self.after = None;
+        self.resume_at = Instant::now();
+    }
+}
+
+struct ConnectionPushState {
+    retired: watch::Receiver<bool>,
+    delivery: DeliveryPolicyScan,
+}
 
 struct ActorSlot {
     id: ConnectionId,
@@ -671,9 +701,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         principal: &Principal,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
-        mut retired: watch::Receiver<bool>,
+        retired: watch::Receiver<bool>,
     ) {
         let mut poll_at = Instant::now() + POLL_TIME;
+        let mut push_state = ConnectionPushState {
+            retired,
+            delivery: DeliveryPolicyScan::new(),
+        };
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
         let mut live_until = Instant::now() + LIVENESS_TIME;
@@ -697,7 +731,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         principal,
                         slot,
                         generation,
-                        &mut retired,
+                        &mut push_state,
                     ).await {
                         return;
                     }
@@ -766,7 +800,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     if !self.generation_current(slot, generation).await
                         || self.now() >= expires
                         || !self.policy.active(principal)
-                        || !self.established_write(&mut socket, reply, &mut retired).await
+                        || !self.established_write(&mut socket, reply, &mut push_state.retired).await
                     {
                         return;
                     }
@@ -793,15 +827,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         principal: &Principal,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
-        retired: &mut watch::Receiver<bool>,
+        state: &mut ConnectionPushState,
     ) -> bool {
         // Receipt-only claim first: dense delivery streams never consume its
         // allowance or jump ahead of the oldest eligible receipt.
-        self.push_receipt(socket, lease, principal, slot, generation, retired)
+        self.push_receipt(socket, lease, principal, slot, generation, &mut state.retired)
             .await
-            && self
-                .push_delivery(socket, lease, principal, slot, generation, retired)
-                .await
+            && self.push_delivery(socket, lease, principal, slot, generation, state).await
     }
 
     async fn push_delivery(
@@ -811,7 +843,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         principal: &Principal,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
-        retired: &mut watch::Receiver<bool>,
+        state: &mut ConnectionPushState,
     ) -> bool {
         // Reserve staging and keep the winning connection stable before the
         // read-only policy scan. Denied candidates are skipped without claims
@@ -822,14 +854,110 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if !self.generation_current(slot, generation).await {
             return false;
         }
-        let mut after: Option<DeliveryCandidate> = None;
-        let attempt = loop {
-            let candidates = match tokio::time::timeout(
+        if Instant::now() < state.delivery.resume_at {
+            return true;
+        }
+        let candidates = match tokio::time::timeout(
+            RPC_TIME,
+            self.store.delivery_candidates(lease, state.delivery.after.clone()),
+        )
+        .await
+        {
+            Ok(Ok(candidates)) => candidates,
+            Ok(Err(StoreError::Busy)) => return true,
+            _ => return false,
+        };
+        if candidates.is_empty() {
+            state.delivery.completed();
+            return true;
+        }
+        let full_page = candidates.len() == DELIVERY_POLICY_PAGE;
+        let mut claimed = None;
+        for candidate in candidates {
+            state.delivery.after = Some(candidate.clone());
+            // Check tenant activity only for an actual candidate, not idle polls.
+            if !self.policy.active(principal) {
+                return true;
+            }
+            if !self.policy.allows(principal, Action::Deliver {
+                origin: Some(&candidate.origin_device_id),
+                target_device: lease.device_id(),
+                target: Some(&candidate.to_session),
+                message_id: &candidate.message_id,
+                kind: DeliveryKind::Device,
+            }) {
+                continue;
+            }
+            match tokio::time::timeout(
                 RPC_TIME,
-                self.store.delivery_candidates(lease, after.clone()),
+                self.store.claim_delivery(lease, candidate),
             )
             .await
             {
+                Ok(Ok(Some(Outbound::Delivery(attempt)))) => {
+                    claimed = Some(attempt);
+                    break;
+                }
+                Ok(Ok(None)) => continue,
+                Ok(Err(StoreError::Busy)) => return true,
+                _ => return false,
+            }
+        }
+        let Some(attempt) = claimed else {
+            if !full_page {
+                state.delivery.completed();
+            }
+            return true;
+        };
+        state.delivery.reset();
+        if !matches!(
+            tokio::time::timeout(
+                RPC_TIME,
+                self.store.authorize_outbound(lease, &attempt.token),
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            return false;
+        }
+        let push = wire::Push::from(&attempt);
+        let Some(frame) = wire::frame(&push) else {
+            return false;
+        };
+        drop(push);
+        if !self.generation_current(slot, generation).await
+            || self.now() >= attempt.dispatch_deadline_ms.min(lease.credential().not_after_ms)
+            || !self.policy.active(principal)
+            || !self.established_write(socket, frame, &mut state.retired).await
+        {
+            // Fenced disconnect clears any still-owned claim; a replacement
+            // that already won does its own cleanup at connect.
+            return false;
+        }
+        self.confirm(lease, attempt.token).await
+    }
+
+    async fn push_receipt(
+        &self,
+        socket: &mut MeshStream,
+        lease: &ConnectionLease,
+        principal: &Principal,
+        slot: &PrincipalSlot,
+        generation: &ConnectionId,
+        retired: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let Ok(_capacity) = self.receipt_budget.try_acquire() else {
+            return true;
+        };
+        if !self.generation_current(slot, generation).await {
+            return false;
+        }
+        let mut after_event_id = None;
+        let attempt = loop {
+            let candidates = match tokio::time::timeout(
+                RPC_TIME,
+                self.store.receipt_candidates(lease, after_event_id),
+            ).await {
                 Ok(Ok(candidates)) => candidates,
                 Ok(Err(StoreError::Busy)) => return true,
                 _ => return false,
@@ -837,30 +965,27 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             if candidates.is_empty() {
                 return true;
             }
-            let full_page = candidates.len() == DELIVERY_POLICY_PAGE;
+            let full_page = candidates.len() == RECEIPT_POLICY_PAGE;
             let mut claimed = None;
             for candidate in candidates {
-                after = Some(candidate.clone());
-                // Check tenant activity only for an actual candidate, not idle polls.
+                after_event_id = Some(candidate.event_id);
                 if !self.policy.active(principal) {
                     return true;
                 }
                 if !self.policy.allows(principal, Action::Deliver {
-                    origin: Some(&candidate.origin_device_id),
+                    origin: candidate.recipient_device_id.as_deref(),
                     target_device: lease.device_id(),
-                    target: Some(&candidate.to_session),
+                    target: candidate.to_session.as_deref(),
                     message_id: &candidate.message_id,
-                    kind: DeliveryKind::Device,
+                    kind: DeliveryKind::DeviceReceipt,
                 }) {
                     continue;
                 }
                 match tokio::time::timeout(
                     RPC_TIME,
-                    self.store.claim_delivery(lease, candidate),
-                )
-                .await
-                {
-                    Ok(Ok(Some(Outbound::Delivery(attempt)))) => {
+                    self.store.claim_receipt(lease, candidate),
+                ).await {
+                    Ok(Ok(Some(Outbound::Receipt(attempt)))) => {
                         claimed = Some(attempt);
                         break;
                     }
@@ -886,84 +1011,6 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         ) {
             return false;
         }
-        let push = wire::Push::from(&attempt);
-        let Some(frame) = wire::frame(&push) else {
-            return false;
-        };
-        drop(push);
-        if !self.generation_current(slot, generation).await
-            || self.now() >= attempt.dispatch_deadline_ms.min(lease.credential().not_after_ms)
-            || !self.policy.active(principal)
-            || !self.established_write(socket, frame, retired).await
-        {
-            // Fenced disconnect clears any still-owned claim; a replacement
-            // that already won does its own cleanup at connect.
-            return false;
-        }
-        self.confirm(lease, attempt.token).await
-    }
-
-    async fn push_receipt(
-        &self,
-        socket: &mut MeshStream,
-        lease: &ConnectionLease,
-        principal: &Principal,
-        slot: &PrincipalSlot,
-        generation: &ConnectionId,
-        retired: &mut watch::Receiver<bool>,
-    ) -> bool {
-        let Ok(_capacity) = self.receipt_budget.try_acquire() else {
-            return true;
-        };
-        let outbound = match tokio::time::timeout(RPC_TIME, self.store.claim_receipt(lease)).await {
-            Ok(Ok(Some(outbound @ Outbound::Receipt(_)))) => outbound,
-            Ok(Ok(None)) | Ok(Err(StoreError::Busy)) => return true,
-            _ => return false,
-        };
-        let Outbound::Receipt(attempt) = &outbound else {
-            return false;
-        };
-        let action = Action::Deliver {
-            origin: attempt
-                .proof
-                .as_ref()
-                .map(|proof| proof.recipient_device_id.as_str()),
-            target_device: lease.device_id(),
-            target: attempt
-                .proof
-                .as_ref()
-                .map(|proof| proof.to_session.as_str()),
-            message_id: &attempt.message_id,
-            kind: DeliveryKind::DeviceReceipt,
-        };
-        if !self.generation_current(slot, generation).await
-            || !matches!(
-                tokio::time::timeout(
-                    RPC_TIME,
-                    self.store.authorize_outbound(lease, &attempt.token),
-                )
-                .await,
-                Ok(Ok(true))
-            )
-        {
-            return false;
-        }
-        if !self.policy.active(principal) || !self.policy.allows(principal, action) {
-            let Outbound::Receipt(attempt) = outbound else {
-                return false;
-            };
-            return matches!(
-                tokio::time::timeout(
-                    RPC_TIME,
-                    self.store.release_outbound(lease, attempt.token),
-                )
-                .await,
-                Ok(Ok(()))
-            );
-        }
-        let Outbound::Receipt(attempt) = outbound else {
-            return false;
-        };
         let Ok(push) = wire::Push::try_from(&attempt) else {
             return false;
         };
@@ -971,9 +1018,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return false;
         };
         drop(push);
-        if self.now() >= lease.credential().not_after_ms
+        if !self.generation_current(slot, generation).await
+            || self.now() >= lease.credential().not_after_ms
             || !self.policy.active(principal)
-            || !self.generation_current(slot, generation).await
             || !self.established_write(socket, frame, retired).await
         {
             return false;
@@ -1137,25 +1184,38 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 if !self.plaintext_endpoints || !self.policy.allows(principal, Action::ClaimEndpointInbox) {
                     return Some(Outcome::EndpointClaimed { item: None });
                 }
-                match store.claim_endpoint(lease).await {
-                    Ok(Some((endpoint, item))) => {
-                        if self.policy.allows(principal, Action::Deliver {
-                            origin: Some(&item.claim.origin),
+                let mut after_position = None;
+                loop {
+                    let candidates = match store.endpoint_candidates(lease, after_position).await {
+                        Ok(candidates) => candidates,
+                        Err(err) => return wire::error(err, "invalid endpoint claim"),
+                    };
+                    if candidates.is_empty() {
+                        return Some(Outcome::EndpointClaimed { item: None });
+                    }
+                    let full_page = candidates.len() == ENDPOINT_POLICY_PAGE;
+                    for candidate in candidates {
+                        after_position = Some(candidate.position);
+                        if !self.policy.allows(principal, Action::Deliver {
+                            origin: Some(&candidate.origin),
                             target_device: lease.device_id(),
-                            target: Some(&endpoint),
-                            message_id: &item.claim.message_id,
+                            target: Some(&candidate.endpoint),
+                            message_id: &candidate.message_id,
                             kind: DeliveryKind::Endpoint,
                         }) {
-                            return Some(Outcome::EndpointClaimed { item: Some(Box::new(item)) });
+                            continue;
                         }
-                        // Same fenced release as an endpoint host declining a claim.
-                        match store.finish_endpoint(lease, item.claim, None, false, root.to_vec()).await {
-                            Ok(()) | Err(StoreError::NotFound) => Some(Outcome::EndpointClaimed { item: None }),
-                            Err(_) => None,
+                        match store.claim_endpoint(lease, candidate).await {
+                            Ok(Some(item)) => return Some(Outcome::EndpointClaimed {
+                                item: Some(Box::new(item)),
+                            }),
+                            Ok(None) => continue,
+                            Err(err) => return wire::error(err, "invalid endpoint claim"),
                         }
                     }
-                    Ok(None) => Some(Outcome::EndpointClaimed { item: None }),
-                    Err(err) => wire::error(err, "invalid endpoint claim"),
+                    if !full_page {
+                        return Some(Outcome::EndpointClaimed { item: None });
+                    }
                 }
             }
             Request::EndpointFinish { claim, receipt, unknown, .. } =>

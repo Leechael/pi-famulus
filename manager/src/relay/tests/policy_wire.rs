@@ -13,7 +13,7 @@ use crate::relay::{
     wire::{Outcome, Push, Request, VERSION},
 };
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Mutex as SyncMutex,
 };
 
@@ -364,6 +364,135 @@ async fn policy_deny_pair_hides_signed_manifest_and_blocks_send() {
     }).await.unwrap();
 }
 
+struct DenyFirstReceipt;
+
+impl Authorizer for DenyFirstReceipt {
+    fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
+        Ok(!matches!(action, Action::Deliver {
+            message_id: "first-denied", kind: DeliveryKind::DeviceReceipt, ..
+        }))
+    }
+}
+
+#[tokio::test]
+async fn policy_denied_receipt_head_does_not_block_allowed_receipt_or_claim_head() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, DenyFirstReceipt, tenants)).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-receipt-sender");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+
+        for message_id in ["first-denied", "second-allowed"] {
+            assert!(matches!(origin.call(device_send(
+                &root, &sender.device, credential.as_bytes(), &f.device(), message_id,
+            )).await.unwrap(), Outcome::Accepted { .. }));
+            let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
+            else { panic!("expected device delivery") };
+            let delivery = crate::relay::client::ValidatedDelivery::verify(
+                delivery, &root, &f.mesh.device, TARGET, NOW,
+            ).unwrap();
+            assert_eq!(delivery.routing.message_id, message_id);
+            let proof = delivery.binding(&root).sign(
+                &f.mesh.device,
+                crate::relay::store::recipient_receipt::Status::Delivered,
+            ).unwrap();
+            assert!(matches!(recipient.call(Request::Receipt {
+                v: VERSION,
+                id: id(),
+                message_id: message_id.into(),
+                origin_device_id: identity::fingerprint(sender.device.spki()),
+                status: "delivered".into(),
+                proof: base64_encode(&proof),
+            }).await.unwrap(), Outcome::ReceiptAck { .. }));
+        }
+
+        let Push::Receipt(receipt) = origin.next_push().await.unwrap()
+        else { panic!("expected allowed receipt") };
+        assert_eq!(receipt.message_id, "second-allowed");
+        let db = rusqlite::Connection::open(&f.db).unwrap();
+        let claimed: bool = db.query_row(
+            "SELECT receipt_claim_generation IS NOT NULL FROM message_events
+             WHERE message_id='first-denied' AND status='delivered'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!claimed, "policy-denied receipt was claimed");
+        drop(db);
+        f.stop().await;
+    }).await.unwrap();
+}
+
+struct DenyFirstEndpoint;
+
+impl Authorizer for DenyFirstEndpoint {
+    fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
+        Ok(!matches!(action, Action::Deliver {
+            message_id: "first-denied", kind: DeliveryKind::Endpoint, ..
+        }))
+    }
+}
+
+#[tokio::test]
+async fn policy_denied_endpoint_head_does_not_block_allowed_endpoint_or_claim_head() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, DenyFirstEndpoint, tenants)).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-endpoint-sender");
+        let mut owner = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        let owner_id = f.device();
+        let denied = endpoint::Address {
+            id: "webhook/denied".into(), owner: owner_id.clone(), generation: uuid::Uuid::new_v4(),
+        };
+        let allowed = endpoint::Address {
+            id: "webhook/allowed".into(), owner: owner_id, generation: uuid::Uuid::new_v4(),
+        };
+        let state = f.temp.0.join("policy-endpoint-pair");
+        std::fs::create_dir_all(&state).unwrap();
+        let doc = Publisher {
+            state: &state,
+            root: f.mesh.authority.root_spki(),
+            device: &f.mesh.device,
+            credential: f.mesh.credential.as_bytes(),
+        }.publish(NOW, NOW + 30_000, vec![
+            Row { id: TARGET.into(), name: None, harness: "pi".into(), cwd: None,
+                plaintext: None, endpoint: None },
+            manifest::endpoint_row(denied.clone(), "machine"),
+            manifest::endpoint_row(allowed.clone(), "machine"),
+        ], None).unwrap();
+        assert!(matches!(owner.call(Request::Snapshot {
+            v: VERSION, id: id(), member: base64_encode(f.mesh.credential.as_bytes()),
+            manifest: base64_encode(&doc),
+        }).await.unwrap(), Outcome::Snapshot { .. }));
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        assert!(matches!(origin.call(endpoint_send(&root, &sender.device, credential.as_bytes(), denied, "first-denied")).await.unwrap(),
+            Outcome::EndpointQueued { .. }));
+        assert!(matches!(origin.call(endpoint_send(&root, &sender.device, credential.as_bytes(), allowed, "second-allowed")).await.unwrap(),
+            Outcome::EndpointQueued { .. }));
+
+        let Outcome::EndpointClaimed { item: Some(item) } = owner.call(Request::EndpointClaim {
+            v: VERSION, id: id(),
+        }).await.unwrap() else { panic!("expected allowed endpoint item") };
+        assert_eq!(item.claim.message_id, "second-allowed");
+        let db = rusqlite::Connection::open(&f.db).unwrap();
+        let claimed: bool = db.query_row(
+            "SELECT claim_generation IS NOT NULL FROM endpoint_inbox WHERE message_id='first-denied'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!claimed, "policy-denied endpoint item was claimed");
+        drop(db);
+        f.stop().await;
+    }).await.unwrap();
+}
+
 struct DenyFirstDelivery;
 
 impl Authorizer for DenyFirstDelivery {
@@ -423,6 +552,74 @@ async fn policy_denied_queue_head_does_not_block_the_next_message_or_accept_the_
         drop(db);
         drop(origin);
         drop(recipient);
+        f.stop().await;
+    }).await.unwrap();
+}
+
+struct DynamicDeliveryGate {
+    allow: Arc<AtomicBool>,
+    checks: Arc<AtomicU64>,
+}
+
+impl Authorizer for DynamicDeliveryGate {
+    fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
+        if matches!(action, Action::Deliver { kind: DeliveryKind::Device, .. }) {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            return Ok(self.allow.load(Ordering::Relaxed));
+        }
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let allow = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicU64::new(0));
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()], RelayPolicy::new(
+            MemberAuthenticator,
+            DynamicDeliveryGate { allow: allow.clone(), checks: checks.clone() },
+            tenants,
+        )).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-backoff-sender");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        drop(recipient);
+        timeout(TEST_LIMIT, async {
+            loop {
+                let online: i64 = rusqlite::Connection::open(&f.db).unwrap().query_row(
+                    "SELECT online FROM sessions WHERE session_id = ?1", [TARGET], |row| row.get(0),
+                ).unwrap();
+                if online == 0 { break }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        for index in 0..65 {
+            let message_id = format!("denied-{index:03}");
+            assert!(matches!(origin.call(device_send(
+                &root, &sender.device, credential.as_bytes(), &f.device(), &message_id,
+            )).await.unwrap(), Outcome::Accepted { status, .. } if status == "queued"));
+        }
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        timeout(Duration::from_secs(2), async {
+            while checks.load(Ordering::Relaxed) < 65 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(checks.load(Ordering::Relaxed) <= 66,
+            "all-denied queue was rescanned every poll: {} policy checks", checks.load(Ordering::Relaxed));
+
+        allow.store(true, Ordering::Relaxed);
+        let Push::Deliver(delivery) = timeout(Duration::from_secs(3), recipient.next_push()).await.unwrap().unwrap()
+        else { panic!("expected delivery after dynamic policy allowance") };
+        assert_eq!(delivery.routing.message_id, "denied-000");
         f.stop().await;
     }).await.unwrap();
 }
@@ -491,7 +688,10 @@ async fn policy_delivery_denials_release_claims_without_cross_tenant_delivery_or
         let ack = || Request::EndpointFinish {
             v: VERSION, id: id(), claim: item.claim.clone(), receipt: Some(proof.clone()), unknown: false,
         };
-        assert!(matches!(cb.call(ack()).await.unwrap(), Outcome::Error { code, .. } if code == "not_found"));
+        assert!(cb.call(ack()).await.is_err());
+        assert!(cb.call(Request::List { v: VERSION, id: id() }).await.is_err(),
+            "failed cross-tenant endpoint finish did not retire the client");
+        cb = connect(&f, &rb, &b.device, b.credential.as_bytes()).await;
         assert!(matches!(ca.call(ack()).await.unwrap(), Outcome::EndpointFinished { .. }));
         let Outcome::Error { code, message } = cb.call(status()).await.unwrap() else { panic!("cross-tenant receipt leaked") };
         assert!(matches!(ca.call(status()).await.unwrap(), Outcome::Error { code: c, message: m } if c == code && m == message));

@@ -14,6 +14,7 @@ pub(in crate::relay) struct Faults {
 type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
 
 pub(in crate::relay) const DELIVERY_POLICY_PAGE: usize = 64;
+pub(in crate::relay) const RECEIPT_POLICY_PAGE: usize = 64;
 
 #[derive(Clone)]
 pub(in crate::relay) struct DeliveryCandidate {
@@ -21,6 +22,14 @@ pub(in crate::relay) struct DeliveryCandidate {
     pub(in crate::relay) origin_device_id: String,
     pub(in crate::relay) to_session: String,
     created_at_ms: u64,
+}
+
+#[derive(Clone)]
+pub(in crate::relay) struct ReceiptCandidate {
+    pub(in crate::relay) event_id: i64,
+    pub(in crate::relay) message_id: String,
+    pub(in crate::relay) recipient_device_id: Option<String>,
+    pub(in crate::relay) to_session: Option<String>,
 }
 
 #[cfg(test)]
@@ -97,12 +106,8 @@ impl RelayStore {
             ),
             None => (None, String::new(), String::new()),
         };
-        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
-            verify_lease(tx, &lease)?;
-            if now >= checked_i64(lease.credential.not_after_ms)? {
-                return Err(StoreError::CredentialExpired);
-            }
-            expire_due(tx, now)?;
+        self.db.run(move |db| read_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
             let mut statement = tx.prepare(concat!(
                 "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
                  FROM messages JOIN sessions
@@ -230,52 +235,128 @@ impl RelayStore {
         })).await
     }
 
+    pub(in crate::relay) async fn receipt_candidates(
+        &self,
+        lease: &ConnectionLease,
+        after_event_id: Option<i64>,
+    ) -> Result<Vec<ReceiptCandidate>, StoreError> {
+        let lease = lease.clone();
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| read_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
+            let mut statement = tx.prepare(concat!(
+                "SELECT events.id, events.message_id,
+                        CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_device_id END,
+                        CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_session_id END
+                 FROM message_events events JOIN messages
+                   ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id
+                  AND messages.origin_device_id = events.origin_device_id
+                 WHERE events.tenant_id = ?1 AND events.origin_device_id = ?2
+                   AND messages.origin_device_id = ?2
+                   AND NOT (messages.status IN ",
+                undelivered_statuses!(),
+                " AND messages.expires_at_ms <= ?3)
+                   AND events.id > messages.receipt_cursor_event_id
+                   AND events.receipt_claim_generation IS NULL
+                   AND (?4 IS NULL OR events.id > ?4)
+                   AND events.id = (SELECT MIN(next.id) FROM message_events next
+                     WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id
+                       AND next.origin_device_id = events.origin_device_id
+                       AND next.id > messages.receipt_cursor_event_id
+                       AND NOT (next.receipt_claim_generation IS NULL AND
+                         ((next.status = 'expired' AND messages.status IN ('delivered','read'))
+                          OR next.status = 'accepted')))
+                 ORDER BY events.id LIMIT ?5",
+            )).map_err(map_sql_error)?;
+            let rows = statement.query_map(
+                params![lease.tenant_id, lease.device_id, now, after_event_id,
+                    sqlite_limit(RECEIPT_POLICY_PAGE)],
+                |row| Ok(ReceiptCandidate {
+                    event_id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    recipient_device_id: row.get(2)?,
+                    to_session: row.get(3)?,
+                }),
+            ).map_err(map_sql_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
+        })).await
+    }
+
     pub(in crate::relay) async fn claim_receipt(
         &self,
         lease: &ConnectionLease,
+        candidate: ReceiptCandidate,
     ) -> Result<Option<Outbound>, StoreError> {
-        Ok(self.db.claim(lease, 0, 1, true).await?.pop())
-    }
-
-    /// Release an unwritten policy-denied attempt, without advancing a
-    /// receipt cursor or touching a replacement connection's claim.
-    pub(in crate::relay) async fn release_outbound(
-        &self,
-        lease: &ConnectionLease,
-        token: OutboundToken,
-    ) -> Result<(), StoreError> {
-        if token.tenant_id != lease.tenant_id
-            || token.generation != lease.generation
-            || token.nonce != lease.nonce
-        {
-            return Err(StoreError::StaleConnection);
-        }
         let lease = lease.clone();
-        self.db.run(move |db| {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(map_sql_error)?;
-            verify_lease(&tx, &lease)?;
-            let generation = checked_i64(lease.generation)?;
-            match token.kind {
-                TokenKind::Delivery => tx.execute(
-                    "UPDATE messages SET delivery_claim_generation=NULL, delivery_claim_nonce=NULL
-                     WHERE tenant_id=?1 AND origin_device_id=?2 AND message_id=?3 AND to_device_id=?4
-                       AND delivery_claim_generation=?5 AND delivery_claim_nonce=?6
-                       AND delivery_written_at_ms IS NULL",
-                    params![lease.tenant_id, token.origin_device_id, token.message_id,
-                        lease.device_id, generation, &lease.nonce[..]],
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
+            expire_due(tx, now)?;
+            let row = tx.query_row(
+                concat!(
+                    "SELECT events.status, events.recipient_proof, messages.to_device_id,
+                            messages.to_session_id,
+                            CASE WHEN events.recipient_proof IS NOT NULL THEN messages.envelope_commitment END
+                     FROM message_events events JOIN messages
+                       ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id
+                      AND messages.origin_device_id = events.origin_device_id
+                     WHERE events.tenant_id = ?1 AND events.origin_device_id = ?2
+                       AND events.id = ?3 AND events.message_id = ?4
+                       AND NOT (messages.status IN ",
+                    undelivered_statuses!(),
+                    " AND messages.expires_at_ms <= ?5)
+                       AND events.id > messages.receipt_cursor_event_id
+                       AND events.receipt_claim_generation IS NULL
+                       AND events.id = (SELECT MIN(next.id) FROM message_events next
+                         WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id
+                           AND next.origin_device_id = events.origin_device_id
+                           AND next.id > messages.receipt_cursor_event_id
+                           AND NOT (next.receipt_claim_generation IS NULL AND
+                             ((next.status = 'expired' AND messages.status IN ('delivered','read'))
+                              OR next.status = 'accepted')))",
                 ),
-                TokenKind::ReceiptPush if token.origin_device_id == lease.device_id => tx.execute(
-                    "UPDATE message_events SET receipt_claim_generation=NULL, receipt_claim_nonce=NULL
-                     WHERE tenant_id=?1 AND origin_device_id=?2 AND id=?3
-                       AND receipt_claim_generation=?4 AND receipt_claim_nonce=?5",
-                    params![lease.tenant_id, lease.device_id, token.event_id,
-                        generation, &lease.nonce[..]],
-                ),
-                _ => return Err(StoreError::InvalidInput),
-            }.map_err(map_sql_error)?;
-            tx.commit().map_err(map_sql_error)
-        }).await
+                params![lease.tenant_id, lease.device_id, candidate.event_id,
+                    candidate.message_id, now],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<Vec<u8>>>(4)?)),
+            ).optional().map_err(map_sql_error)?;
+            let Some((status, signed_bytes, recipient_device_id, to_session, commitment)) = row else {
+                return Ok(None);
+            };
+            let changed = tx.execute(
+                "UPDATE message_events SET receipt_claim_generation=?4, receipt_claim_nonce=?5
+                 WHERE tenant_id=?1 AND origin_device_id=?2 AND id=?3
+                   AND receipt_claim_generation IS NULL",
+                params![lease.tenant_id, lease.device_id, candidate.event_id,
+                    checked_i64(lease.generation)?, lease.nonce.as_slice()],
+            ).map_err(map_sql_error)?;
+            if changed != 1 {
+                return Ok(None);
+            }
+            let status = MessageStatus::parse(&status)?;
+            let proof = match (signed_bytes, commitment) {
+                (Some(signed_bytes), Some(commitment)) if status.requires_recipient_proof() => Some(StoredRecipientProof {
+                    tenant_id: lease.tenant_id.clone(),
+                    message_id: candidate.message_id.clone(),
+                    origin_device_id: lease.device_id.clone(),
+                    recipient_device_id,
+                    to_session,
+                    status,
+                    envelope_commitment: commitment.try_into().map_err(|_| StoreError::Corrupt)?,
+                    signed_bytes,
+                }),
+                (None, None) if !status.requires_recipient_proof() => None,
+                _ => return Err(StoreError::Corrupt),
+            };
+            let mut token = receipt_token(&lease, candidate.message_id.clone(), candidate.event_id, status);
+            token.kind = TokenKind::ReceiptPush;
+            Ok(Some(Outbound::Receipt(ReceiptAttempt {
+                message_id: candidate.message_id.clone(),
+                status,
+                proof,
+                token,
+            })))
+        })).await
     }
 
     /// Recheck immediately before the actor verifies its principal generation
