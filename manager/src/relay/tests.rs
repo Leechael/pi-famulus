@@ -57,6 +57,7 @@ struct Fixture {
     task: JoinHandle<std::io::Result<()>>,
     events: mpsc::Receiver<Phase>,
     db: PathBuf,
+    clock: Clock,
     addr: SocketAddr,
     pin: [u8; 32],
     mesh: InitializedMesh,
@@ -86,7 +87,7 @@ impl Fixture {
             relay,
             vec![mesh.authority.root_spki().to_vec()],
             store,
-            clock,
+            clock.clone(),
             Observer(obs),
             stopped,
         ));
@@ -95,6 +96,7 @@ impl Fixture {
             task,
             events,
             db,
+            clock,
             addr,
             pin,
             mesh,
@@ -321,6 +323,66 @@ async fn relay_rejects_operations_before_ready_including_pipelined_frames() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let mut loser = fixture.admit().await;
+        let renewed = fixture
+            .mesh
+            .authority
+            .issue_for(fixture.mesh.device.spki(), NOW, 2 * VALIDITY)
+            .unwrap();
+        let mut winner = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .expect("winning replacement did not upgrade while old lease was live");
+        winner
+            .send(text(hello(&fixture.root(), renewed.as_bytes())))
+            .await
+            .unwrap();
+        assert_eq!(reply(&mut winner).await["type"], "relay_ready");
+        assert!(
+            loser
+                .next()
+                .await
+                .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_))))
+        );
+        let db = rusqlite::Connection::open(&fixture.db).unwrap();
+        assert_eq!(
+            db.query_row("SELECT active_generation, online FROM devices", [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap(),
+            (2, 1)
+        );
+        fixture.clock.manual().unwrap().advance(VALIDITY);
+        winner
+            .send(text(json!({"type":"list","id":"winner"})))
+            .await
+            .unwrap();
+        assert_eq!(reply(&mut winner).await["id"], "winner");
+        fixture.clock.manual().unwrap().advance(VALIDITY);
+        assert!(
+            winner
+                .next()
+                .await
+                .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_))))
+        );
+        // An upgraded socket that never sends its hello must be joined too.
+        let mut stalled = fixture.dial(&fixture.mesh.device, fixture.pin).await.unwrap();
+        fixture.stop().await;
+        assert!(stalled.next().await.is_none_or(|frame| frame.is_err()));
+        assert_eq!(
+            db.query_row("SELECT online FROM devices", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    })
+    .await
+    .expect("replacement or shutdown did not complete");
 }
 
 #[tokio::test]

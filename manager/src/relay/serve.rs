@@ -1,23 +1,29 @@
-use super::store::{ConnectionId, Store, sqlite::SqliteStore};
-use super::{
-    admission::Roots,
-    wire::{self, Hello, Ready, Request},
-};
+use super::admission::{Principal, Roots};
+use super::store::{ConnectionId, ConnectionLease, Store, sqlite::SqliteStore};
+use super::wire::{self, Hello, Ready, Request};
 use crate::clock::Clock;
-use crate::intercom::mesh::handshake::{PreWebSocket, RelayTls, rpk_server_config};
+use crate::intercom::mesh::handshake::{MeshStream, PreWebSocket, RelayTls, rpk_server_config};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use rustls::sign::CertifiedKey;
+use rustls::{ServerConfig, sign::CertifiedKey};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 #[cfg(test)]
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 
 const HANDSHAKE_TIME: Duration = Duration::from_secs(15);
 const WRITE_TIME: Duration = Duration::from_secs(10);
+const PING_TIME: Duration = Duration::from_secs(20);
+const LIVENESS_TIME: Duration = Duration::from_secs(60);
+const CLEANUP_TIME: Duration = Duration::from_secs(2);
+const HANDSHAKE_LIMIT: usize = 64;
+const ADMITTED_LIMIT: usize = 128;
 
 /// Milestones describe transport and Store work, never application delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +46,26 @@ impl Observer {
     }
 }
 
+type PrincipalKey = (String, String);
+
+struct ActorSlot {
+    id: ConnectionId,
+    retire: oneshot::Sender<()>,
+}
+
+struct Relay {
+    roots: Roots,
+    tls: Arc<ServerConfig>,
+    store: SqliteStore,
+    clock: Clock,
+    seen_time: AtomicU64,
+    observer: Observer,
+    admitted: Arc<Semaphore>,
+    // Serializes connect, publication of the winning actor, and disconnect.
+    // No socket I/O under this lock and at most one initiated SQLite job.
+    actors: Mutex<HashMap<PrincipalKey, ActorSlot>>,
+}
+
 pub(super) async fn run(
     listener: TcpListener,
     identity: Arc<CertifiedKey>,
@@ -49,115 +75,274 @@ pub(super) async fn run(
     observer: Observer,
     mut stop: oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    let roots =
-        Roots::new(roots).map_err(|_| std::io::Error::other("invalid relay trust roots"))?;
-    let tls =
-        rpk_server_config(identity).map_err(|_| std::io::Error::other("invalid relay identity"))?;
-    loop {
-        let tcp = tokio::select! {
+    let relay = Arc::new(Relay {
+        roots: Roots::new(roots).map_err(|_| std::io::Error::other("invalid relay trust roots"))?,
+        tls: rpk_server_config(identity)
+            .map_err(|_| std::io::Error::other("invalid relay identity"))?,
+        store,
+        clock,
+        seen_time: AtomicU64::new(0),
+        observer,
+        admitted: Arc::new(Semaphore::new(ADMITTED_LIMIT)),
+        actors: Mutex::new(HashMap::new()),
+    });
+    let handshakes = Arc::new(Semaphore::new(HANDSHAKE_LIMIT));
+    let (shutdown, _) = watch::channel(None);
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        tokio::select! {
             biased;
-            _ = &mut stop => return Ok(()),
-            socket = listener.accept() => socket?.0,
-        };
+            _ = &mut stop => break Ok(()),
+            ended = tasks.join_next(), if !tasks.is_empty() => {
+                if ended.is_some_and(|result| result.is_err()) {
+                    break Err(std::io::Error::other("relay actor failed"));
+                }
+            }
+            socket = listener.accept() => match socket {
+                Ok((tcp, _)) => {
+                    if let Ok(permit) = handshakes.clone().try_acquire_owned() {
+                        tasks.spawn(relay.clone().connection(tcp, permit, shutdown.subscribe()));
+                    }
+                }
+                Err(error) => break Err(error),
+            },
+        }
+    };
+    drop(listener);
+    shutdown.send_replace(Some(Instant::now() + CLEANUP_TIME));
+    // Cancellation immediately drops network futures. Actors with initiated
+    // SQLite work drain it before exiting (aborting its waiter is not rollback).
+    while tasks.join_next().await.is_some() {}
+    result
+}
+
+impl Relay {
+    fn now(&self) -> u64 {
+        let now = self.clock.now_ms();
+        now.max(self.seen_time.fetch_max(now, Ordering::Relaxed))
+    }
+
+    async fn connection(
+        self: Arc<Self>,
+        tcp: TcpStream,
+        handshake: OwnedSemaphorePermit,
+        mut shutdown: watch::Receiver<Option<Instant>>,
+    ) {
         let deadline = Instant::now() + HANDSHAKE_TIME;
         let (mut socket, principal) = tokio::select! {
             biased;
-            _ = &mut stop => return Ok(()),
-            result = async {
-                let tls = RelayTls::accept(tcp, tls.clone(), deadline).await.ok()?;
-                observer.emit(Phase::TlsProof);
-                let spki = tls.peer_spki().to_vec();
-                let mut socket = tls.upgrade(deadline).await.ok()?;
-                let frame = timeout_at(deadline, socket.next()).await.ok()?.ok()?;
-                if socket.early_input().now_or_never().is_some() {
-                    let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
-                    return None;
-                }
-                let principal = Hello::decode(frame)
-                    .and_then(|hello| roots.admit(hello, &spki, clock.now_ms()).ok());
-                let Some(principal) = principal else {
-                    let _ = timeout_at(deadline, socket.send(wire::unauthenticated_close())).await;
-                    return None;
-                };
-                observer.emit(Phase::MemberVerified);
-                Some((socket, principal))
-            } => match result {
-                Some(admission) => admission,
-                None => continue,
+            _ = shutdown.changed() => return,
+            result = timeout_at(deadline, self.admission(tcp, deadline)) => match result {
+                Ok(Some(admission)) => admission,
+                _ => return,
             },
         };
-        // Don't drop an initiated SQLite operation: its commit could still win.
-        let Ok(lease) = store
-            .connect(
-                principal.into(),
-                ConnectionId(uuid::Uuid::new_v4().to_string()),
-            )
-            .await
-        else {
-            continue;
+        let Ok(admitted) = self.admitted.clone().try_acquire_owned() else {
+            return;
         };
-        observer.emit(Phase::ConnectCommitted);
-        let stopping = tokio::select! {
+        let mut actors = tokio::select! {
             biased;
-            _ = &mut stop => true,
-            _ = async {
-                let write_deadline = deadline.min(Instant::now() + WRITE_TIME);
-                if socket.early_input().now_or_never().is_some() {
-                    let _ = timeout_at(write_deadline, socket.send(wire::protocol_close())).await;
-                    return;
+            _ = shutdown.changed() => return,
+            result = timeout_at(deadline, self.actors.lock()) => match result {
+                Ok(registry) => registry,
+                Err(_) => return,
+            },
+        };
+        if socket.early_input().now_or_never().is_some() || Instant::now() >= deadline {
+            drop(actors);
+            let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+            return;
+        }
+        let id = ConnectionId(uuid::Uuid::new_v4().to_string());
+        let Ok(lease) = self.store.connect(principal.into(), id.clone()).await else {
+            return;
+        };
+        let key = (lease.tenant_id().to_owned(), lease.device_id().to_owned());
+        let (retire, mut retired) = oneshot::channel();
+        if let Some(old) = actors.insert(
+            key.clone(),
+            ActorSlot {
+                id: id.clone(),
+                retire,
+            },
+        ) {
+            let _ = old.retire.send(());
+        }
+        drop(actors);
+        self.observer.emit(Phase::ConnectCommitted);
+        let expires = lease.credential().not_after_ms;
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {},
+            _ = &mut retired => {},
+            _ = self.expire_at(expires) => {},
+            _ = self.session(socket, &lease, deadline, handshake) => {},
+        }
+        self.disconnect(key, id, lease, shutdown).await;
+        drop(admitted);
+    }
+
+    async fn admission(
+        &self,
+        tcp: TcpStream,
+        deadline: Instant,
+    ) -> Option<(PreWebSocket, Principal)> {
+        let tls = RelayTls::accept(tcp, self.tls.clone(), deadline)
+            .await
+            .ok()?;
+        self.observer.emit(Phase::TlsProof);
+        let spki = tls.peer_spki().to_vec();
+        let mut socket = tls.upgrade(deadline).await.ok()?;
+        let frame = socket.next().await.ok()?;
+        if socket.early_input().now_or_never().is_some() {
+            let _ = socket.send(wire::protocol_close()).await;
+            return None;
+        }
+        let principal =
+            Hello::decode(frame).and_then(|hello| self.roots.admit(hello, &spki, self.now()).ok());
+        let Some(principal) = principal else {
+            let _ = socket.send(wire::unauthenticated_close()).await;
+            return None;
+        };
+        self.observer.emit(Phase::MemberVerified);
+        Some((socket, principal))
+    }
+
+    async fn disconnect(
+        &self,
+        key: PrincipalKey,
+        id: ConnectionId,
+        lease: ConnectionLease,
+        mut shutdown: watch::Receiver<Option<Instant>>,
+    ) {
+        let stop_by = *shutdown.borrow_and_update();
+        let mut actors = if let Some(by) = stop_by {
+            let Ok(actors) = timeout_at(by, self.actors.lock()).await else {
+                return;
+            };
+            actors
+        } else {
+            tokio::select! {
+                actors = self.actors.lock() => actors,
+                _ = shutdown.changed() => {
+                    let by = shutdown.borrow().unwrap_or_else(Instant::now);
+                    let Ok(actors) = timeout_at(by, self.actors.lock()).await else { return };
+                    actors
                 }
-                if !write_ready(&mut socket, Ready::frame(&lease), &observer, write_deadline).await {
-                    return;
+            }
+        };
+        if actors.get(&key).is_some_and(|slot| slot.id == id) {
+            let _ = self.store.disconnect(&lease).await;
+            actors.remove(&key);
+        }
+    }
+
+    async fn expire_at(&self, expires: u64) {
+        loop {
+            let left = expires.saturating_sub(self.now());
+            if left == 0 {
+                return;
+            }
+            self.clock
+                .sleep(
+                    "relay-credential",
+                    Duration::from_millis(left).min(PING_TIME),
+                )
+                .await;
+        }
+    }
+
+    async fn session(
+        &self,
+        mut socket: PreWebSocket,
+        lease: &ConnectionLease,
+        deadline: Instant,
+        handshake: OwnedSemaphorePermit,
+    ) {
+        let deadline = deadline.min(Instant::now() + WRITE_TIME);
+        if Instant::now() >= deadline {
+            return;
+        }
+        if socket.early_input().now_or_never().is_some() {
+            let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+            return;
+        }
+        // One staged control frame and a single FIFO writer in this actor.
+        self.observer.emit(Phase::ReadyQueued);
+        if !matches!(
+            timeout_at(deadline, socket.send(Ready::frame(lease))).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        self.observer.emit(Phase::ReadyWritten);
+        drop(handshake);
+        let socket = socket.into_established().await;
+        self.requests(socket, lease.credential().not_after_ms).await;
+    }
+
+    async fn requests(&self, mut socket: MeshStream, expires: u64) {
+        let mut ping_at = Instant::now() + PING_TIME;
+        let mut live_until = Instant::now() + LIVENESS_TIME;
+        let mut ping_seq = 0_u64;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(live_until) => return,
+                _ = tokio::time::sleep_until(ping_at) => {
+                    ping_seq += 1;
+                    ping_at = Instant::now() + PING_TIME;
+                    if !write(&mut socket, Message::Ping(ping_seq.to_be_bytes().to_vec().into())).await {
+                        return;
+                    }
+                    continue;
                 }
-                let mut socket = socket.into_established().await;
-                while let Some(frame) = socket.next().await {
-                    let deadline = Instant::now() + WRITE_TIME;
-                    match frame {
-                        Ok(Message::Ping(_) | Message::Pong(_)) => {
-                            if !matches!(timeout_at(deadline, socket.flush()).await, Ok(Ok(()))) {
-                                return;
-                            }
-                        }
-                        Ok(Message::Close(_)) => {
-                            let _ = timeout_at(deadline, socket.flush()).await;
-                            return;
-                        }
-                        Ok(text @ Message::Text(_)) => {
-                            let Some(request) = Request::decode(text) else {
-                                let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
-                                return;
-                            };
-                            if !matches!(timeout_at(deadline, socket.send(request.unavailable())).await, Ok(Ok(()))) {
-                                return;
-                            }
-                        }
-                        Ok(Message::Binary(_) | Message::Frame(_)) => {
-                            let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
-                            return;
-                        }
-                        Err(_) => return,
+                frame = socket.next() => frame,
+            };
+            if self.now() >= expires {
+                return;
+            }
+            match frame {
+                Some(Ok(Message::Pong(bytes)))
+                    if bytes.as_ref() == ping_seq.to_be_bytes() && ping_seq != 0 =>
+                {
+                    live_until = Instant::now() + LIVENESS_TIME;
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Ping(_))) => {
+                    if !matches!(
+                        timeout_at(Instant::now() + WRITE_TIME, socket.flush()).await,
+                        Ok(Ok(()))
+                    ) {
+                        return;
                     }
                 }
-            } => false,
-        };
-        let _ = store.disconnect(&lease).await;
-        if stopping {
-            return Ok(());
+                Some(Ok(Message::Close(_))) => {
+                    let _ = timeout_at(Instant::now() + WRITE_TIME, socket.flush()).await;
+                    return;
+                }
+                Some(Ok(text @ Message::Text(_))) => {
+                    let Some(request) = Request::decode(text) else {
+                        let _ = write(&mut socket, wire::protocol_close()).await;
+                        return;
+                    };
+                    if !write(&mut socket, request.unavailable()).await {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
+                    let _ = write(&mut socket, wire::protocol_close()).await;
+                    return;
+                }
+                _ => return,
+            }
         }
     }
 }
 
-async fn write_ready(
-    socket: &mut PreWebSocket,
-    frame: Message,
-    observer: &Observer,
-    deadline: Instant,
-) -> bool {
-    // One staged control frame, written by this same actor. No second writer.
-    observer.emit(Phase::ReadyQueued);
-    if !matches!(timeout_at(deadline, socket.send(frame)).await, Ok(Ok(()))) {
-        return false;
-    }
-    observer.emit(Phase::ReadyWritten);
-    true
+async fn write(socket: &mut MeshStream, frame: Message) -> bool {
+    matches!(
+        timeout_at(Instant::now() + WRITE_TIME, socket.send(frame)).await,
+        Ok(Ok(()))
+    )
 }
