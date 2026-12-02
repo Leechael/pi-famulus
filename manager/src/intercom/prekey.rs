@@ -8,8 +8,10 @@ pub(crate) const SUITE_ID: u16 = 0x0001;
 pub(crate) const PREKEY_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const QUEUE_TTL_MS: u64 = 7 * PREKEY_LIFETIME_MS;
 pub(crate) const CLOCK_SKEW_MS: u64 = identity::SKEW_MS;
+const LEGACY_DECLARATION_VERSION: u8 = 1;
 const DECLARATION_VERSION: u8 = 2;
 const ANNOUNCEMENT_VERSION: u8 = 1;
+const LEGACY_SECRET_STATE_VERSION: u8 = 1;
 const SECRET_STATE_VERSION: u8 = 2;
 const PREKEY_DOMAIN: &[u8] = b"pi-famulus prekey v1";
 const PREKEY_ID_DOMAIN: &[u8] = b"pi-famulus prekey id v1";
@@ -457,7 +459,11 @@ impl PrekeyRing {
         if take_exact(&mut input, SECRET_MAGIC.len())? != SECRET_MAGIC {
             return Err(PrekeyError::Malformed);
         }
-        if take_u8(&mut input)? != SECRET_STATE_VERSION {
+        let state_version = take_u8(&mut input)?;
+        if !matches!(
+            state_version,
+            LEGACY_SECRET_STATE_VERSION | SECRET_STATE_VERSION
+        ) {
             return Err(PrekeyError::UnsupportedVersion);
         }
         let greatest_observed_ms = take_u64(&mut input)?;
@@ -492,7 +498,12 @@ impl PrekeyRing {
             {
                 return Err(PrekeyError::Malformed);
             }
-            let verified = verify_announcement(trusted_root_spki, &announcement, not_before_ms)?;
+            let verified = verify_persisted_announcement(
+                state_version,
+                trusted_root_spki,
+                &announcement,
+                not_before_ms,
+            )?;
             if verified.suite != suite
                 || verified.prekey_id != prekey_id
                 || verified.public_key != public_key
@@ -641,6 +652,79 @@ pub(crate) fn verify_announcement(
     })
 }
 
+fn verify_persisted_announcement(
+    state_version: u8,
+    trusted_root_spki: &[u8],
+    announcement: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedPrekey, PrekeyError> {
+    let (_, declaration) = parse_announcement(announcement)?;
+    let declaration_version = declaration.first().copied().ok_or(PrekeyError::Malformed)?;
+    match (state_version, declaration_version) {
+        (LEGACY_SECRET_STATE_VERSION, LEGACY_DECLARATION_VERSION)
+        | (SECRET_STATE_VERSION, LEGACY_DECLARATION_VERSION) => {
+            verify_legacy_announcement(trusted_root_spki, announcement, now_ms)
+        }
+        (SECRET_STATE_VERSION, DECLARATION_VERSION) => {
+            verify_announcement(trusted_root_spki, announcement, now_ms)
+        }
+        _ => Err(PrekeyError::UnsupportedVersion),
+    }
+}
+
+fn verify_legacy_announcement(
+    trusted_root_spki: &[u8],
+    announcement: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedPrekey, PrekeyError> {
+    let (credential, declaration) = parse_announcement(announcement)?;
+    let verified = identity::verify_anywhere_with_validity(trusted_root_spki, credential, now_ms)
+        .map_err(|_| PrekeyError::InvalidCredential)?;
+    if declaration.len() < SIGNATURE_LEN {
+        return Err(PrekeyError::Malformed);
+    }
+    let (core, signature) = declaration.split_at(declaration.len() - SIGNATURE_LEN);
+    let mut parsed = parse_legacy_declaration_core(core)?;
+    if device_id(verified.spki()) != parsed.device_id {
+        return Err(PrekeyError::PrekeyMismatch);
+    }
+    identity::verify_device_signature(
+        verified.spki(),
+        &signed_message(PREKEY_DOMAIN, core),
+        signature,
+    )
+    .map_err(|_| PrekeyError::InvalidSignature)?;
+    if parsed.prekey_id
+        != calculate_legacy_prekey_id(
+            parsed.suite,
+            &parsed.device_id,
+            &parsed.public_key,
+            parsed.not_before_ms,
+            parsed.not_after_ms,
+        )
+    {
+        return Err(PrekeyError::PrekeyMismatch);
+    }
+    if parsed.not_before_ms >= parsed.not_after_ms
+        || parsed.not_after_ms - parsed.not_before_ms > PREKEY_LIFETIME_MS
+        || parsed.not_after_ms > verified.not_after()
+    {
+        return Err(PrekeyError::InvalidValidity);
+    }
+    if now_ms < parsed.not_before_ms.saturating_sub(CLOCK_SKEW_MS) {
+        return Err(PrekeyError::PrekeyNotYetValid);
+    }
+    if now_ms >= parsed.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
+        return Err(PrekeyError::PrekeyExpired);
+    }
+    <Kem as KemTrait>::PublicKey::from_bytes(&parsed.public_key)
+        .map_err(|_| PrekeyError::Malformed)?;
+    parsed.credential_digest = credential_digest(credential);
+    parsed.credential_not_before_ms = verified.not_before();
+    parsed.credential_not_after_ms = verified.not_after();
+    Ok(parsed)
+}
+
 pub(crate) fn device_id(spki: &[u8]) -> [u8; ID_LEN] {
     identity::mesh_id(spki)
 }
@@ -658,6 +742,26 @@ fn credential_digest(credential: &[u8]) -> [u8; ID_LEN] {
         .as_ref()
         .try_into()
         .expect("sha256 length")
+}
+
+fn calculate_legacy_prekey_id(
+    suite: u16,
+    device_id: &[u8; ID_LEN],
+    public_key: &[u8; ID_LEN],
+    not_before_ms: u64,
+    not_after_ms: u64,
+) -> [u8; ID_LEN] {
+    let mut input = Vec::new();
+    input.extend_from_slice(PREKEY_ID_DOMAIN);
+    input.push(0);
+    input.push(LEGACY_DECLARATION_VERSION);
+    input.extend_from_slice(&suite.to_be_bytes());
+    input.extend_from_slice(device_id);
+    put_u16_bytes(&mut input, public_key).expect("fixed public key length");
+    input.extend_from_slice(&not_before_ms.to_be_bytes());
+    input.extend_from_slice(&not_after_ms.to_be_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+    digest.as_ref().try_into().expect("sha256 length")
 }
 
 fn calculate_prekey_id(
@@ -730,6 +834,38 @@ fn parse_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyError> {
         prekey_id,
         public_key,
         credential_digest,
+        not_before_ms,
+        not_after_ms,
+        credential_not_before_ms: 0,
+        credential_not_after_ms: u64::MAX,
+    })
+}
+
+fn parse_legacy_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyError> {
+    let mut input = bytes;
+    if take_u8(&mut input)? != LEGACY_DECLARATION_VERSION {
+        return Err(PrekeyError::UnsupportedVersion);
+    }
+    let suite = take_u16(&mut input)?;
+    if suite != SUITE_ID {
+        return Err(PrekeyError::UnsupportedSuite);
+    }
+    let device_id = take_array(&mut input)?;
+    let prekey_id = take_array(&mut input)?;
+    let public_key: [u8; ID_LEN] = take_u16_bytes(&mut input)?
+        .try_into()
+        .map_err(|_| PrekeyError::Malformed)?;
+    let not_before_ms = take_u64(&mut input)?;
+    let not_after_ms = take_u64(&mut input)?;
+    if !input.is_empty() {
+        return Err(PrekeyError::Malformed);
+    }
+    Ok(VerifiedPrekey {
+        suite,
+        device_id,
+        prekey_id,
+        public_key,
+        credential_digest: [0; ID_LEN],
         not_before_ms,
         not_after_ms,
         credential_not_before_ms: 0,
@@ -851,6 +987,25 @@ mod tests {
             &device.sign(&signed_message(PREKEY_DOMAIN, &declaration)).unwrap(),
         );
         encode_announcement(credential, &declaration).unwrap()
+    }
+
+    fn legacy_signed_entry_announcement(
+        entry: &PrivatePrekey,
+        device: &DeviceIdentity,
+        credential: &[u8],
+    ) -> Vec<u8> {
+        let device_id = device_id(device.spki());
+        let mut core = Vec::new();
+        core.push(LEGACY_DECLARATION_VERSION);
+        core.extend_from_slice(&entry.suite.to_be_bytes());
+        core.extend_from_slice(&device_id);
+        core.extend_from_slice(&entry.prekey_id);
+        put_u16_bytes(&mut core, &entry.public_key).unwrap();
+        core.extend_from_slice(&entry.not_before_ms.to_be_bytes());
+        core.extend_from_slice(&entry.not_after_ms.to_be_bytes());
+        let signature = device.sign(&signed_message(PREKEY_DOMAIN, &core)).unwrap();
+        core.extend_from_slice(&signature);
+        encode_announcement(credential, &core).unwrap()
     }
 
     fn hand_signed_announcement(
@@ -1420,6 +1575,99 @@ mod tests {
         .unwrap();
         assert_eq!(verified.not_before_ms, now + PREKEY_LIFETIME_MS);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // migration safety: bytes emitted by the v1 encoder at 9f9da83, not a
+    // current-state blob with only its version byte rewritten.
+    #[test]
+    fn authentic_v1_secret_state_loads_and_migrates_without_losing_retained_keys() {
+        let root_spki = include_bytes!("testdata/prekey-root-spki-v1.bin");
+        let first_id: [u8; ID_LEN] = include_bytes!("testdata/prekey-first-id-v1.bin")
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let bytes = include_bytes!("testdata/prekey-secret-state-v1.bin").to_vec();
+
+        let mut restored =
+            PrekeyRing::decode_secret_state(SecretStateBytes::new(bytes), root_spki).unwrap();
+
+        assert_eq!(restored.greatest_observed_ms, 173_800_000);
+        assert_eq!(restored.entries.len(), 2);
+        restored
+            .key_for_open(SUITE_ID, &first_id, 173_800_000)
+            .unwrap();
+        let migrated = restored.encode_secret_state().unwrap();
+        assert_eq!(
+            migrated.as_bytes()[SECRET_MAGIC.len()],
+            SECRET_STATE_VERSION
+        );
+        let migrated = PrekeyRing::decode_secret_state(migrated, root_spki).unwrap();
+        assert_eq!(migrated.entries.len(), 2);
+    }
+
+    // invariant: compatibility retains every current secret-state validation.
+    #[test]
+    fn v1_secret_state_revalidates_credentials_signatures_keys_and_lifetimes() {
+        let root_spki = include_bytes!("testdata/prekey-root-spki-v1.bin");
+        let fixture = include_bytes!("testdata/prekey-secret-state-v1.bin");
+
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(
+                SecretStateBytes::new(fixture.to_vec()),
+                b"not the fixture root",
+            ),
+            Err(PrekeyError::InvalidCredential)
+        ));
+
+        let mut bad_signature = fixture.to_vec();
+        *bad_signature.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(SecretStateBytes::new(bad_signature), root_spki),
+            Err(PrekeyError::InvalidSignature)
+        ));
+
+        let mut wrong_private_key = fixture.to_vec();
+        let private_key_offset = SECRET_STATE_HEADER_LEN + 1 + 2 + ID_LEN;
+        wrong_private_key[private_key_offset + 10] ^= 1;
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(SecretStateBytes::new(wrong_private_key), root_spki),
+            Err(PrekeyError::Malformed | PrekeyError::PrekeyMismatch)
+        ));
+
+        let now = 1_000_000;
+        let dir = temp_dir("v1-secret-overlong-lifetime");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+        ring.current_or_rotate(
+            &initialized.device,
+            initialized.credential.as_bytes(),
+            initialized.authority.root_spki(),
+            now,
+        )
+        .unwrap();
+        let entry = &mut ring.entries[0];
+        entry.not_after_ms = now + PREKEY_LIFETIME_MS + 1;
+        entry.retain_until_ms = retention_deadline(entry.not_after_ms);
+        entry.prekey_id = calculate_legacy_prekey_id(
+            entry.suite,
+            &device_id(initialized.device.spki()),
+            &entry.public_key,
+            entry.not_before_ms,
+            entry.not_after_ms,
+        );
+        entry.announcement = legacy_signed_entry_announcement(
+            entry,
+            &initialized.device,
+            initialized.credential.as_bytes(),
+        );
+        let mut overlong = ring.encode_secret_state().unwrap();
+        overlong.0[SECRET_MAGIC.len()] = LEGACY_SECRET_STATE_VERSION;
+        assert!(matches!(
+            PrekeyRing::decode_secret_state(overlong, initialized.authority.root_spki()),
+            Err(PrekeyError::InvalidValidity)
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
