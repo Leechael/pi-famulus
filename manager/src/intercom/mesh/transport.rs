@@ -3350,8 +3350,23 @@ mod tests {
         assert!(super::str_field(&delivery.value, "message_id").starts_with("remote-"));
         assert_eq!(delivery.value["body"], "accepted while blocked");
         delivery.written.unwrap().send(Ok(())).unwrap();
-        drop(work);
+        let super::MeshWork { deliveries, ops } = Arc::try_unwrap(work)
+            .unwrap_or_else(|_| panic!("socket task retained mesh work after teardown"));
+        let mut ops = ops.into_inner().unwrap();
+        while let Some(result) = ops.join_next().await {
+            result.unwrap();
+        }
+        drop(ops);
+        Arc::try_unwrap(deliveries)
+            .unwrap_or_else(|_| panic!("remote op retained delivery lanes after completion"))
+            .shutdown()
+            .await;
         drop(plugin);
+        assert_eq!(
+            Arc::strong_count(&rt),
+            1,
+            "accepted delivery work still retains the runtime at fixture cleanup"
+        );
         drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
     }
