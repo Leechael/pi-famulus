@@ -720,6 +720,7 @@ impl State {
                 reply_link,
                 outbound_link: None,
                 remote_native: remote && origin.starts_with("claude/") && reply_link.is_none(),
+                relay_authority: false,
                 target_endpoint: None,
                 origin_endpoint: None,
                 reply_endpoint: None,

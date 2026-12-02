@@ -776,7 +776,13 @@ async fn resolve_to(rt: &Shared, to: &str) -> Result<String, String> {
         return Ok(to.into());
     }
     let rows = rt.directory().await;
-    Ok(str_field(find_row(&rows, to)?, "id").into())
+    let row = find_row(&rows, to)?;
+    let id = str_field(row, "id");
+    if super::remote_target(row, &rt.machine) {
+        Ok(format!("{id}@{}", str_field(row, "machine_id")))
+    } else {
+        Ok(id.into())
+    }
 }
 /// Match an exact ID, or an exact name for non-plaintext sessions.
 fn find_row<'a>(rows: &'a [Value], to: &str) -> Result<&'a Value, String> {
@@ -1363,7 +1369,7 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
                 status => status,
             };
             let mut result = json!({"messageId":value["message_id"],"status":status});
-            for key in ["error", "last_hop"] {
+            for key in ["error", "last_hop", "authority"] {
                 if !str_field(&value, key).is_empty() {
                     result[key] = value[key].clone();
                 }
@@ -1377,7 +1383,7 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
             }
             if let Some((status, updated, inbound)) = rt.endpoint_message_status(id) {
                 let mut output = json!({"messageId":id,"status":status,"updatedAt":rfc3339(updated),
-                    "last_hop":crate::relay::endpoint::LAST_HOP});
+                    "last_hop":crate::relay::endpoint::LAST_HOP,"authority":"relay"});
                 if inbound { output["unverified_source"] = json!(true); }
                 return Ok(output);
             }
@@ -1669,6 +1675,28 @@ mod tests {
         json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"_meta":{
             META_VERSION:MODERN, META_CAPS:{}
         }}})
+    }
+
+    #[tokio::test]
+    async fn mcp_display_name_keeps_direct_peer_identity_when_ids_collide() {
+        use super::super::link::LinkId;
+        let rt = super::super::engine::transport_runtime_on(
+            super::super::Config::default(),
+            crate::clock::Clock::manual_for_test(),
+        );
+        {
+            let mut state = rt.state.lock().unwrap();
+            for (n, machine, name) in [(1, "peer-one", "other"), (2, "peer-two", "chosen")] {
+                let link = state.links.insert(LinkId::Mesh([n; 32]));
+                link.connection.directory = vec![json!({
+                    "id":"pi/same-id","machine_id":machine,"name":name,"harness":"pi"
+                })];
+            }
+        }
+        let target = resolve_to(&rt, "chosen").await.unwrap();
+        assert_eq!(target, "pi/same-id@peer-two");
+        let (_, route) = rt.resolve_with_link(&target).await.unwrap();
+        assert_eq!(route, Some(LinkId::Mesh([2; 32])));
     }
 
     #[test]

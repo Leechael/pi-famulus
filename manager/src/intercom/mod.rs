@@ -112,6 +112,7 @@ pub struct Delivery {
     reply_link: Option<link::LinkId>,
     outbound_link: Option<link::LinkId>,
     pub remote_native: bool,
+    relay_authority: bool,
     pub target_endpoint: Option<Value>,
     pub origin_endpoint: Option<Value>,
     pub reply_endpoint: Option<Value>,
@@ -1132,8 +1133,17 @@ impl Runtime {
         if !legacy.is_empty() {
             report["pi_legacy"] = json!(legacy);
         }
-        if mesh::transport::mesh_configured(&self.cfg) {
-            report["mesh"] = self.state.lock().unwrap().mesh.report();
+        {
+            let state = self.state.lock().unwrap();
+            let ingress = &state.incoming.replay;
+            if mesh::transport::mesh_configured(&self.cfg) || ingress.unavailable || ingress.direct_only_fallback {
+                report["mesh"] = state.mesh.report();
+                if ingress.direct_only_fallback {
+                    report["mesh"]["ingressError"] = json!("durable ingress unavailable; using direct-only dedup until restart");
+                } else if ingress.unavailable {
+                    report["mesh"]["ingressError"] = json!("durable ingress unavailable");
+                }
+            }
         }
         if self.cfg.relay.is_some() {
             report["relay"] = self.state.lock().unwrap().incoming.replay.relay_status.report();
