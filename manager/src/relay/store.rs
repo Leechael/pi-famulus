@@ -13,7 +13,7 @@ use std::fmt;
 use std::time::Duration;
 
 #[cfg(test)]
-pub(super) mod recipient_receipt;
+pub(crate) mod recipient_receipt;
 pub mod sqlite;
 
 #[cfg(test)]

@@ -42,30 +42,35 @@ struct Entry {
     // only a filter. A false online assertion cannot invent a membership.
     signed: HashSet<String>,
     online: HashSet<String>,
+    rows: Vec<manifest::Row>,
+    spki: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Target {
+pub(crate) struct Target {
     root: String,
     device: String,
     session: String,
     credential: [u8; 32],
     expires: u64,
+    spki: Vec<u8>,
 }
 
 impl Target {
-    pub(super) fn device(&self) -> &str {
+    pub(crate) fn device(&self) -> &str {
         &self.device
     }
-    pub(super) fn session(&self) -> &str {
+    pub(crate) fn session(&self) -> &str {
         &self.session
     }
-    pub(super) fn belongs_to(&self, root: &[u8]) -> bool {
+    pub(crate) fn spki(&self) -> &[u8] { &self.spki }
+
+    pub(crate) fn belongs_to(&self, root: &[u8]) -> bool {
         self.root == identity::fingerprint(root)
     }
 }
 
-pub(super) struct Directory {
+pub(crate) struct Directory {
     root: Vec<u8>,
     pin_path: PathBuf,
     sequences: BTreeMap<String, SequencePin>,
@@ -80,7 +85,7 @@ pub(super) struct Directory {
 impl Directory {
     /// One local writer per root/state directory; reconnects reuse this object
     /// and discard only the advisory online contribution.
-    pub(super) fn open(
+    pub(crate) fn open(
         root: &[u8],
         state: &std::path::Path,
         trusted_labels: Vec<Vec<u8>>,
@@ -108,7 +113,7 @@ impl Directory {
         })
     }
 
-    pub(super) fn refresh(&mut self, list: Vec<Listed>, now: u64) -> Result<(), Invalid> {
+    pub(crate) fn refresh(&mut self, list: Vec<Listed>, now: u64) -> Result<(), Invalid> {
         // Refuse the whole response and invalidate its routing contribution.
         // Do not let an invalid refresh preserve stale online authority.
         self.visible.clear();
@@ -156,6 +161,8 @@ impl Directory {
                 .insert(
                     device.clone(),
                     Entry {
+                        rows: doc.rows().to_vec(),
+                        spki: doc.spki,
                         name: doc.machine,
                         signed,
                         online,
@@ -182,7 +189,7 @@ impl Directory {
     }
 
     /// For a fingerprint use `session@<64 lowercase hex digits>`.
-    pub(super) fn resolve(&mut self, query: &str, now: u64) -> Result<Target, Invalid> {
+    pub(crate) fn resolve(&mut self, query: &str, now: u64) -> Result<Target, Invalid> {
         let now = self.observe(now);
         let live = |device: &str, session: &str| {
             self.sequences
@@ -241,14 +248,15 @@ impl Directory {
         let pin = self.sequences.get(&device).ok_or(Invalid)?;
         Ok(Target {
             root: identity::fingerprint(&self.root),
-            device,
+            device: device.clone(),
             session: session.into(),
             credential: pin.credential,
             expires: pin.expires,
+            spki: self.visible.get(&device).ok_or(Invalid)?.spki.clone(),
         })
     }
 
-    pub(super) fn pin_bare(&mut self, verified_handle: Target, now: u64) -> Result<(), Invalid> {
+    pub(crate) fn pin_bare(&mut self, verified_handle: Target, now: u64) -> Result<(), Invalid> {
         let now = self.observe(now);
         if !verified_handle.belongs_to(&self.root)
             || now >= verified_handle.expires
@@ -270,6 +278,21 @@ impl Directory {
         self.bare
             .insert(verified_handle.session.clone(), verified_handle);
         Ok(())
+    }
+
+    pub(crate) fn rows(&mut self, now: u64) -> Vec<(String, String, manifest::Row)> {
+        let now = self.observe(now);
+        self.visible.iter().filter(|(device, _)| self.sequences.get(*device).is_some_and(|pin| now < pin.expires))
+            .flat_map(|(device, e)| e.rows.iter().filter(|row| e.online.contains(&row.id))
+                .map(|row| (device.clone(), e.name.clone(), row.clone())))
+            .collect()
+    }
+
+    pub(crate) fn still_pinned(&mut self, target: &Target, now: u64) -> bool {
+        let now = self.observe(now);
+        target.belongs_to(&self.root) && now < target.expires && self.sequences.get(&target.device)
+            .is_some_and(|pin| now < pin.expires && pin.credential == target.credential)
+            && self.visible.get(&target.device).is_some_and(|entry| entry.signed.contains(&target.session))
     }
 
     fn observe(&mut self, now: u64) -> u64 {

@@ -18,7 +18,7 @@ const MAX_OPAQUE: usize = 640 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Routing {
+pub(crate) struct Routing {
     pub message_id: String,
     pub expected_recipient_device_id: String,
     pub to_session: String,
@@ -39,21 +39,21 @@ struct Document {
     payload_hash: [u8; 32],
 }
 
-pub(super) struct VerifiedSender {
+pub(crate) struct VerifiedSender {
     root: String,
     device: String,
     member: MemberCredentialEvidence,
 }
 
 impl VerifiedSender {
-    pub(super) fn into_store_parts(self) -> (String, String, MemberCredentialEvidence) {
+    pub(crate) fn into_store_parts(self) -> (String, String, MemberCredentialEvidence) {
         (self.root, self.device, self.member)
     }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Submission {
+pub(crate) struct Submission {
     pub member: String,
     pub opaque: String,
 }
@@ -71,7 +71,7 @@ fn unpack(opaque: &[u8]) -> Result<(&[u8], &[u8]), Invalid> {
 }
 
 impl Submission {
-    pub(super) fn sign(
+    pub(crate) fn sign(
         root: &[u8],
         device: &DeviceIdentity,
         member: &[u8],
@@ -97,7 +97,7 @@ impl Submission {
         })
     }
 
-    pub(super) fn verify(
+    pub(crate) fn verify(
         self,
         root: &[u8],
         lease: &ConnectionLease,
@@ -134,7 +134,7 @@ impl Submission {
     }
 }
 
-pub(super) fn open<'a>(
+pub(crate) fn open<'a>(
     root: &[u8],
     member: &manifest::Member,
     opaque: &'a [u8],
@@ -164,7 +164,7 @@ pub(super) fn open<'a>(
     Ok((r, body))
 }
 
-pub(super) fn message_id(id: &str) -> bool {
+pub(crate) fn message_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_graphic())
 }
 

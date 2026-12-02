@@ -12,11 +12,11 @@ const MAX_ROWS: usize = 4096;
 const MAX_MEMBER: usize = 16 * 1024;
 
 #[derive(Debug)]
-pub(super) struct Invalid;
+pub(crate) struct Invalid;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Row {
+pub(crate) struct Row {
     pub id: String,
     pub name: Option<String>,
     pub harness: String,
@@ -37,13 +37,13 @@ struct Document {
     prekey_id: Option<[u8; 32]>,
 }
 
-pub(super) struct Member {
+pub(crate) struct Member {
     pub spki: Vec<u8>,
     pub machine: String,
     pub evidence: MemberCredentialEvidence,
 }
 
-pub(super) fn member(root: &[u8], bytes: Vec<u8>, now: u64) -> Result<Member, Invalid> {
+pub(crate) fn member(root: &[u8], bytes: Vec<u8>, now: u64) -> Result<Member, Invalid> {
     if bytes.len() > MAX_MEMBER {
         return Err(Invalid);
     }
@@ -65,11 +65,11 @@ pub(super) fn member(root: &[u8], bytes: Vec<u8>, now: u64) -> Result<Member, In
     })
 }
 
-pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-pub(super) fn strict_base64(input: &str) -> Result<Vec<u8>, Invalid> {
+pub(crate) fn strict_base64(input: &str) -> Result<Vec<u8>, Invalid> {
     base64_decode(input)
         .filter(|bytes| base64_encode(bytes) == input)
         .ok_or(Invalid)
@@ -79,7 +79,7 @@ pub(super) fn strict_base64(input: &str) -> Result<Vec<u8>, Invalid> {
 // encoding (ordered fields, decimal unsigned integers, UTF-8, no maps), then
 // the raw 64-byte Ed25519 signature over domain + document. No alternate
 // encodings, trailing bytes, or unsigned optional fields are accepted.
-pub(super) fn sign<T: Serialize>(
+pub(crate) fn sign<T: Serialize>(
     domain: &[u8],
     doc: &T,
     key: &DeviceIdentity,
@@ -91,7 +91,7 @@ pub(super) fn sign<T: Serialize>(
     Ok(bytes)
 }
 
-pub(super) fn open<T: DeserializeOwned + Serialize>(
+pub(crate) fn open<T: DeserializeOwned + Serialize>(
     domain: &[u8],
     bytes: &[u8],
     spki: &[u8],
@@ -108,18 +108,19 @@ pub(super) fn open<T: DeserializeOwned + Serialize>(
     Ok(document)
 }
 
-pub(super) struct Verified {
+pub(crate) struct Verified {
     document: Document,
     pub machine: String,
+    pub spki: Vec<u8>,
     pub evidence: ManifestEvidence,
 }
 
 impl Verified {
-    pub(super) fn rows(&self) -> &[Row] {
+    pub(crate) fn rows(&self) -> &[Row] {
         &self.document.rows
     }
 
-    pub(super) fn into_store_parts(self) -> (ManifestEvidence, Vec<SessionAdvertisement>) {
+    pub(crate) fn into_store_parts(self) -> (ManifestEvidence, Vec<SessionAdvertisement>) {
         let rows = self
             .document
             .rows
@@ -138,14 +139,14 @@ impl Verified {
     }
 }
 
-pub(super) fn fingerprint(id: &str) -> bool {
+pub(crate) fn fingerprint(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn session_id(id: &str) -> bool {
+pub(crate) fn session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 4096
         && !id.chars().any(|c| c == '@' || c.is_control())
@@ -153,7 +154,7 @@ pub(super) fn session_id(id: &str) -> bool {
         && !id.starts_with('_')
 }
 
-pub(super) fn verify(
+pub(crate) fn verify(
     root: &[u8],
     signed: Vec<u8>,
     credential: Vec<u8>,
@@ -190,11 +191,12 @@ pub(super) fn verify(
             signer_credential: member.evidence,
         },
         machine: member.machine,
+        spki: member.spki,
         document: doc,
     })
 }
 
-pub(super) struct Publisher<'a> {
+pub(crate) struct Publisher<'a> {
     pub state: &'a Path,
     pub root: &'a [u8],
     pub device: &'a DeviceIdentity,
@@ -202,7 +204,7 @@ pub(super) struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
-    pub(super) fn publish(
+    pub(crate) fn publish(
         &self,
         now: u64,
         expires: u64,

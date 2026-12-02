@@ -1,6 +1,6 @@
 use super::serve::{self, Observer, Phase};
 
-mod delivery_wire;
+pub(crate) mod delivery_wire;
 mod directory_wire;
 use super::store::{
     sqlite::{relay_connect::Faults, SqliteStore},
@@ -26,14 +26,14 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
-const NOW: u64 = 1_000_000;
+pub(crate) const NOW: u64 = 1_000_000;
 const VALIDITY: u64 = 100_000;
 const TEST_LIMIT: Duration = Duration::from_secs(5);
 
-pub(super) struct TempDir(pub(super) PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("relay-auth-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
@@ -58,21 +58,21 @@ fn independent_relay_key() -> Arc<CertifiedKey> {
     ))
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
     events: mpsc::Receiver<Phase>,
     faults: Arc<Faults>,
-    db: PathBuf,
+    pub(crate) db: PathBuf,
     clock: Clock,
-    addr: SocketAddr,
-    pin: [u8; 32],
-    mesh: InitializedMesh,
-    temp: TempDir,
+    pub(crate) addr: SocketAddr,
+    pub(crate) pin: [u8; 32],
+    pub(crate) mesh: InitializedMesh,
+    pub(crate) temp: TempDir,
 }
 
 impl Fixture {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let temp = TempDir::new();
         let mesh = RootAuthority::init(&temp.0.join("mesh"), "machine", NOW, VALIDITY).unwrap();
         let relay = independent_relay_key();
@@ -164,7 +164,7 @@ impl Fixture {
         ).unwrap()
     }
 
-    async fn stop(mut self) -> Vec<Phase> {
+    pub(crate) async fn stop(mut self) -> Vec<Phase> {
         self.stop.send(()).unwrap();
         self.task.await.unwrap().unwrap();
         let mut remaining = Vec::new();
