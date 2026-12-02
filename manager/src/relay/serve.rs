@@ -40,6 +40,7 @@ pub(super) enum Phase {
     ConnectCommitted,
     ReadyQueued,
     ReadyWritten,
+    ActorPublished,
     ConnectionEnded,
 }
 
@@ -215,9 +216,36 @@ impl Relay {
         if commit.send(()).is_err() {
             return;
         }
-        let Ok(Ok(lease)) = timeout_at(deadline, &mut connect).await else {
-            return;
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.changed() => None,
+            result = timeout_at(deadline, &mut connect) => result.ok(),
         };
+        let lease = match outcome {
+            Some(Ok(lease)) => lease,
+            Some(Err(_)) => return,
+            None => {
+                // The worker may already have committed. Its abandoned
+                // result is fenced/disconnected; never advertise the old lease.
+                actor.take();
+                return;
+            }
+        };
+        self.observer.emit(Phase::ConnectCommitted);
+        let expires = lease.credential().not_after_ms;
+        let ready = tokio::select! {
+            biased;
+            _ = shutdown.changed() => false,
+            _ = self.expire_at(expires) => false,
+            ready = self.write_ready(&mut socket, &lease, deadline) => ready,
+        };
+        if !ready {
+            // Commit is irreversible. No publication and no restoration of
+            // the stale incumbent; closing its retire sender fences it.
+            actor.take();
+            self.discard_lease(&lease, &shutdown).await;
+            return;
+        }
         let (retire, mut retired) = oneshot::channel();
         let capacity = if let Some(old) = actor.take() {
             let _ = old.retire.send(());
@@ -231,14 +259,15 @@ impl Relay {
             capacity,
         });
         drop(actor);
-        self.observer.emit(Phase::ConnectCommitted);
-        let expires = lease.credential().not_after_ms;
+        self.observer.emit(Phase::ActorPublished);
+        drop(handshake);
+        let socket = socket.into_established().await;
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
             _ = &mut retired => {},
             _ = self.expire_at(expires) => {},
-            _ = self.session(socket, &lease, deadline, handshake) => {},
+            _ = self.requests(socket, expires) => {},
         }
         self.disconnect(&slot, id, lease, shutdown).await;
     }
@@ -284,8 +313,19 @@ impl Relay {
         };
         if actor.as_ref().is_some_and(|actor| actor.id == id) {
             actor.take();
-            let _ = timeout_at(by, self.store.disconnect(&lease, by)).await;
+            self.discard_lease(&lease, &shutdown).await;
         }
+    }
+
+    async fn discard_lease(
+        &self,
+        lease: &ConnectionLease,
+        shutdown: &watch::Receiver<Option<Instant>>,
+    ) {
+        let by = shutdown
+            .borrow()
+            .unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
+        let _ = timeout_at(by, self.store.disconnect(lease, by)).await;
     }
 
     async fn expire_at(&self, expires: u64) {
@@ -303,31 +343,37 @@ impl Relay {
         }
     }
 
-    async fn session(
+    async fn write_ready(
         &self,
-        mut socket: PreWebSocket,
+        socket: &mut PreWebSocket,
         lease: &ConnectionLease,
         deadline: Instant,
-        handshake: OwnedSemaphorePermit,
-    ) {
+    ) -> bool {
         let deadline = deadline.min(Instant::now() + WRITE_TIME);
         if Instant::now() >= deadline {
-            return;
+            return false;
         }
         if socket.early_input().now_or_never().is_some() {
             let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
-            return;
+            return false;
         }
         // One staged control frame and a single FIFO writer in this actor.
         let ready = Ready::frame(lease);
         self.observer.emit(Phase::ReadyQueued);
-        if !matches!(timeout_at(deadline, socket.send(ready)).await, Ok(Ok(()))) {
-            return;
+        if !matches!(
+            timeout_at(deadline, async {
+                if !self.observer.faults.ready_write.pass().await {
+                    return Err(crate::intercom::mesh::handshake::HandshakeError::Io);
+                }
+                socket.send(ready).await
+            })
+            .await,
+            Ok(Ok(()))
+        ) {
+            return false;
         }
         self.observer.emit(Phase::ReadyWritten);
-        drop(handshake);
-        let socket = socket.into_established().await;
-        self.requests(socket, lease.credential().not_after_ms).await;
+        true
     }
 
     async fn requests(&self, mut socket: MeshStream, expires: u64) {
