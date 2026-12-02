@@ -2999,6 +2999,8 @@ mod tests {
         let second = local.endpoint_manifest(&rt, now + 1).unwrap().unwrap();
         assert_eq!(second, first);
         assert_eq!(std::fs::read(sequence_path).unwrap(), first_sequence);
+        drop(local);
+        drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -3021,6 +3023,8 @@ mod tests {
             crate::relay::manifest::strict_base64(&refreshed.0).unwrap(),
             now + 2 * crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
         ).is_ok());
+        drop(local);
+        drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -3062,6 +3066,10 @@ mod tests {
         progress_task.await.unwrap();
         releaser.join().unwrap();
         assert!(observed.load(Ordering::SeqCst), "blocking manifest I/O stalled Tokio");
+        drop(out);
+        drop(_rx);
+        drop(local);
+        drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -3343,6 +3351,8 @@ mod tests {
         assert_eq!(delivery.value["body"], "accepted while blocked");
         delivery.written.unwrap().send(Ok(())).unwrap();
         drop(work);
+        drop(plugin);
+        drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
