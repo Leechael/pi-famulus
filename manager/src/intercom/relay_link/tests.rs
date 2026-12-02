@@ -240,9 +240,35 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
     fixture.stop().await;
 }
 
+#[tokio::test]
+async fn direct_only_mesh_without_durable_ingress_uses_m1_dedup_and_reports_error() {
+    let tmp = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&tmp.0, TARGET);
+    let ledger_owner = crate::intercom::ingress::Ledger::open(&tmp.0.join("mesh")).unwrap();
+    let sender = identity::RootAuthority::init(&tmp.0.join("peer"), "peer", NOW, 100_000).unwrap();
+    let (link, mut receipts) = install_mesh(&rt, sender.device.spki(), sender.authority.root_spki(), "peer", SOURCE);
+    let lanes = engine::delivery_lanes(&rt);
+    let frame = json!({"type":"send","to":TARGET,"reply_to":SOURCE,"body":"direct only",
+        "message_id":"direct-only-retry","created_at_ms":NOW,"expires_at_ms":NOW+5000});
+    let mut gate = None;
+    assert_eq!(handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"], "accepted");
+    let push = next(&mut plugin).await;
+    assert_eq!(push.value["body"], "direct only");
+    push.written.unwrap().send(Ok(())).unwrap();
+    assert_eq!(next(&mut receipts).await.value["message_id"], "direct-only-retry");
+    assert!(str_field(&rt.status_report().await["mesh"], "ingressError").contains("direct-only dedup"));
+
+    // Even if the lock becomes available, the M1 dedup record still governs
+    // retries for the rest of this daemon's lifetime.
+    drop(ledger_owner);
+    assert_eq!(handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"], "accepted");
+    assert_eq!(next(&mut receipts).await.value["status"], "delivered");
+    assert!(plugin.try_recv().is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
-    use crate::relay::{tests::TempDir, wire::Deliver};
+    use crate::relay::{manifest::Row, tests::TempDir, wire::{Deliver, Listed}};
 
     // Regression: exercise both real ingress paths below the socket. TLS and
     // relay RPC deadlines are unrelated to the reservation/receipt interleaving.
@@ -275,13 +301,21 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     let (rx_mgr, mut plugin) = manager(&dir.0.join("race-rx"), TARGET);
     let (b_link, mut direct) = install_mesh(&rx_mgr, origin.device.spki(), root, "sender", SOURCE);
     let (commands, _inbox) = mpsc::channel(8);
+    let receiver = Arc::new(LinkConfig {
+        root: root.to_vec(),
+        device: Arc::new(recipient.device),
+        credential: credential.as_bytes().to_vec(),
+    });
+    let sender = LinkConfig {
+        root: root.to_vec(),
+        device: Arc::new(origin.device),
+        credential: origin.credential.as_bytes().to_vec(),
+    };
+    let mesh_dir = rx_mgr.cfg.state_dir.join("mesh");
+    let keys = Arc::new(e2ee::Keys::load(&mesh_dir, &receiver).unwrap());
     let handle = Handle {
-        config: Arc::new(LinkConfig {
-            root: root.to_vec(),
-            device: Arc::new(recipient.device),
-            credential: credential.as_bytes().to_vec(),
-        }),
-        crypto: Crypto::Fixture(FIXTURE_KEY),
+        config: receiver.clone(),
+        crypto: Crypto::Hpke(keys.clone()),
         directory: Arc::new(Mutex::new(
             Directory::open(root, &rx_mgr.cfg.state_dir.join("mesh"), Vec::new()).unwrap(),
         )),
@@ -290,39 +324,58 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         generation: 1,
         commands,
     };
+    let announcement = keys.publish(&receiver, NOW).unwrap();
+    let manifest = Publisher {
+        state: &mesh_dir, root, device: &receiver.device, credential: &receiver.credential,
+    }
+    .publish_e2ee(NOW, vec![Row {
+        id: TARGET.into(), harness: "pi".into(), name: None, cwd: None,
+        plaintext: None, endpoint: None,
+    }], &announcement).unwrap();
+    let recipient_fp = identity::fingerprint(receiver.device.spki());
+    let target = {
+        let mut directory = handle.directory.lock().unwrap();
+        directory.refresh(vec![Listed {
+            manifest: base64_encode(&manifest),
+            member: base64_encode(&receiver.credential),
+            online: vec![TARGET.into()],
+        }], NOW).unwrap();
+        directory.resolve(&format!("{TARGET}@{recipient_fp}"), NOW).unwrap()
+    };
+    let expires = manifest::member(root, sender.credential.clone(), NOW).unwrap().evidence.not_after_ms;
     let lanes = engine::delivery_lanes(&rx_mgr);
     let body = "race body";
     let direct_frame = |mid| {
         json!({"type":"send","id":"rpc","to":TARGET,"body":body,"message_id":mid,
-               "from_mode":"bypass","created_at_ms":NOW,"expires_at_ms":NOW+5000})
+               "reply_to":SOURCE,"from_mode":"bypass","created_at_ms":NOW,"expires_at_ms":expires})
     };
     let relay_copy = |mid: &str| {
         let routing = Routing {
             message_id: mid.into(),
             expected_recipient_device_id: identity::fingerprint(handle.config.device.spki()),
             to_session: TARGET.into(),
-            from_session: None,
-            reply_to: None,
+            from_session: Some(SOURCE.into()),
+            reply_to: Some(SOURCE.into()),
             from_mode: "bypass".into(),
             created_at_ms: NOW,
-            expires_at_ms: NOW + 5000,
+            expires_at_ms: expires,
         };
+        let envelope = e2ee::seal(&sender, &target, &routing, body, NOW).unwrap();
         let submission = Submission::sign(
             root,
-            &origin.device,
-            origin.credential.as_bytes(),
+            &sender.device,
+            &sender.credential,
             routing.clone(),
-            &fixture_seal(&FIXTURE_KEY, body.as_bytes()).unwrap(),
+            envelope.as_bytes(),
         )
         .unwrap();
-        let deliver = Deliver {
-            origin_device_id: identity::fingerprint(origin.device.spki()),
+        Deliver {
+            origin_device_id: identity::fingerprint(sender.device.spki()),
             member: submission.member,
             dispatch_deadline_ms: routing.expires_at_ms,
             routing,
             opaque: submission.opaque,
-        };
-        validate_fixture(&rx_mgr, &handle, &FIXTURE_KEY, deliver).unwrap()
+        }
     };
 
     let receipts = || {
@@ -341,7 +394,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
     let local_id = str_field(&local.value, "message_id").to_owned();
-    let (verified, label, frame) = relay_copy(mid);
+    let (verified, label, frame) = e2ee::validate(&rx_mgr, &handle, &keys, &relay_copy(mid)).await.unwrap();
     let path = verified.path.clone();
     let mut duplicate = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
     assert!(
@@ -375,12 +428,14 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
 
     // Flip the winner: reserve from the relay first, then race a direct copy.
     let mid = "relay-first";
-    let (verified, label, frame) = relay_copy(mid);
+    let wire = relay_copy(mid);
+    let (verified, label, frame) = e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.unwrap();
     let path = verified.path.clone();
-    let mut first = std::pin::pin!(rx_mgr.inject_replay(verified.clone(), &label, &frame));
+    let mut first = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
     assert!(futures_util::poll!(&mut first).is_pending());
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
+    assert_eq!(local.value["reply_to"], format!("{SOURCE}@{}", wire.origin_device_id));
     let mut ack_gate = None;
     assert_eq!(
         handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
@@ -402,14 +457,13 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     assert_eq!(got.route.2, path);
     assert_eq!(got.status, "delivered");
 
-    // Acknowledge the pending relay receipt, then reopen and replay the same
-    // envelope. The result must be re-enqueued on its original relay route.
+    // An acknowledged copy cannot open again, even after ledger recovery.
     rx_mgr
         .with_ingress(|ledger| ledger.ack(&handle.scope, got))
         .unwrap()
         .unwrap();
     rx_mgr.state.lock().unwrap().incoming.replay.ledger.take();
-    rx_mgr.inject_replay(verified, &label, &frame).await;
+    assert!(e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.is_err());
     assert!(
         plugin.try_recv().is_err(),
         "reopened ledger allowed relay replay"
@@ -418,12 +472,5 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         direct.try_recv().is_err(),
         "relay replay emitted a direct receipt"
     );
-    let outbox = receipts();
-    assert_eq!(outbox.len(), 2);
-    let got = outbox
-        .iter()
-        .find(|receipt| receipt.route.0.id == mid)
-        .unwrap();
-    assert_eq!(got.route.2, path);
-    assert_eq!(got.status, "delivered");
+    assert_eq!(receipts().len(), 1, "rejected reopen must not create another receipt");
 }

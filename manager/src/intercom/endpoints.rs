@@ -205,6 +205,9 @@ impl Runtime {
     }
 
     pub(super) fn add_message_provenance(delivery: &super::Delivery, output: &mut Value) {
+        if delivery.relay_authority {
+            output["authority"] = json!("relay");
+        }
         if delivery.target_endpoint.as_ref().is_some_and(|r| {
             str_field(r, "harness") == "webhook" && endpoint::valid_id(str_field(r, "id"))
         }) {

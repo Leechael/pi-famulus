@@ -337,7 +337,11 @@ impl Native {
                 }
             });
         let mut text = format!("<cross-session-message from={}", envelope_json(&name));
-        let origin = if super::valid_intercom_id(origin) {
+        let origin = if super::valid_intercom_id(origin)
+            || super::split_id_label(origin).is_some_and(|(id, device)| {
+                super::replay::valid_device_session(id) && crate::relay::manifest::fingerprint(device)
+            })
+        {
             origin
         } else {
             ""

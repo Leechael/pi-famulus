@@ -373,23 +373,19 @@ impl Directory {
                 })
     }
 
-    // A queued sender need not still be listed. Once we have verified newer
-    // membership for this fingerprint, however, the old presentation cannot
-    // authenticate new deliveries (even when the newer manifest has expired).
+    // Renewal pins the newest directory snapshot, not the sender's queued
+    // envelopes. Any still-valid credential for the same key remains usable.
     pub(crate) fn accepts_sender(&self, device: &str, credential: &[u8], now: u64) -> bool {
-        let hash = manifest::digest(credential);
-        self.sequences
-            .get(device)
-            .is_none_or(|pin| now >= pin.not_after || pin.credential == hash)
-            && !self.trusted_labels.iter().any(|known| {
-                manifest::member(&self.root, known.clone(), now).is_ok_and(|m| {
-                    identity::fingerprint(&m.spki) == device
-                        && manifest::digest(known) != hash
-                        && manifest::member(&self.root, credential.to_vec(), now).is_ok_and(
-                            |sender| m.evidence.not_after_ms >= sender.evidence.not_after_ms,
-                        )
-                })
-            })
+        manifest::member(&self.root, credential.to_vec(), now.max(self.seen_time))
+            .is_ok_and(|member| identity::fingerprint(&member.spki) == device)
+    }
+
+    pub(crate) fn session_conflicts(&self, origin: &str, session: &str, now: u64) -> bool {
+        let now = now.max(self.seen_time);
+        self.visible.iter().chain(&self.cached).any(|(device, entry)| {
+            device != origin && entry.signed.contains(session)
+                && self.sequences.get(device).is_some_and(|pin| now < pin.expires)
+        })
     }
 
     fn observe(&mut self, now: u64) -> u64 {

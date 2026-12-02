@@ -956,6 +956,18 @@ impl RootAuthority {
         Ok(())
     }
 
+    /// Relay targets and senders already have a verified Member chain. If
+    /// this host owns the root, also honor its current revocation registry.
+    pub(in crate::intercom) fn permits_relay_peer(dir: &Path, trusted_root: &[u8], device_spki: &[u8]) -> bool {
+        match dir.join(ROOT_KEY_FILE).try_exists() {
+            Ok(false) => true,
+            Ok(true) => Self::load(dir).is_ok_and(|root| {
+                root.root_spki() == trusted_root && matches!(root.is_revoked(device_spki), Ok(false))
+            }),
+            Err(_) => false,
+        }
+    }
+
     pub fn is_revoked(&self, device_spki: &[u8]) -> Result<bool, IdentityError> {
         raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
         let _lock = RegistryLock::acquire(&self.dir)?;

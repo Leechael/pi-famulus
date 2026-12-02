@@ -140,7 +140,7 @@ pub(super) fn seal(
     .map_err(|_| Invalid)
 }
 
-pub(super) fn validate(
+pub(super) async fn validate(
     rt: &Runtime,
     h: &super::Handle,
     keys: &Keys,
@@ -166,6 +166,7 @@ pub(super) fn validate(
         || r != d.routing
         || r.expected_recipient_device_id != recipient
         || !replay::valid_device_session(&r.to_session)
+        || r.from_session != r.reply_to
         || [r.from_session.as_deref(), r.reply_to.as_deref()]
             .into_iter()
             .flatten()
@@ -190,6 +191,27 @@ pub(super) fn validate(
     let authenticated = envelope::authenticate(bytes, local_id, &sender).map_err(|_| Invalid)?;
     if authenticated != inner_route(&r, sender.not_after_ms())? {
         return Err(Invalid);
+    }
+    if !h.permits_peer(rt, &member.spki) {
+        return Err(Invalid);
+    }
+    if let Some(origin_session) = r.reply_to.as_deref() {
+        if rt.native.list().await.iter().any(|row| super::str_field(row, "id") == origin_session) {
+            return Err(Invalid);
+        }
+        let local_or_direct_collision = {
+            let state = rt.state.lock().unwrap();
+            state.sessions.contains_key(origin_session)
+                || state.links.routed_directory_rows().into_iter().any(|(id, row)| {
+                    super::str_field(&row, "id") == origin_session
+                        && state.links.try_get(id).is_some_and(|link| link.mesh_fingerprint != key.origin)
+                })
+        };
+        if local_or_direct_collision
+            || h.directory.lock().unwrap().session_conflicts(&key.origin, origin_session, now)
+        {
+            return Err(Invalid);
+        }
     }
     let opened = {
         let mut ring = keys.ring.lock().unwrap();

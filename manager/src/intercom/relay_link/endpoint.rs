@@ -187,7 +187,7 @@ pub(super) async fn submit(
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
     Ok(Ok(
-        json!({"message_id":mid,"status":status,"last_hop":LAST_HOP}),
+        json!({"message_id":mid,"status":status,"last_hop":LAST_HOP,"authority":"relay"}),
     ))
 }
 

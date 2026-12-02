@@ -135,7 +135,7 @@ async fn wait_projection(rt: &Runtime, mid: &str, status: &str) {
 async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signed_receipts() {
     let mut f = Fixture::start().await;
     let pin = f.pin;
-    let (sender_cfg, _) = manager_config(&mut f, "sender", pin);
+    let (sender_cfg, sender_fp) = manager_config(&mut f, "sender", pin);
     let (recv_cfg, fingerprint) = manager_config(&mut f, "receiver", pin);
     let sender = intercom::start(sender_cfg.clone(), clock()).await.unwrap();
     let mut tx = Plugin::connect(&sender_cfg, SOURCE).await;
@@ -189,6 +189,7 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .request(json!({"op":"send","to":qualified,"body":MARKER,"from_mode":"prompting"}))
         .await;
     assert_eq!(sent["status"], "queued", "{sent}");
+    assert_eq!(sent["authority"], "relay");
     assert!(sent.get("last_hop").is_none());
     let mid = sent["message_id"].as_str().unwrap();
     let opaque: Vec<u8> = Database::open(&f.db)
@@ -201,6 +202,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .unwrap();
     assert!(!opaque.windows(MARKER.len()).any(|b| b == MARKER.as_bytes()));
     assert_eq!(status(&f, mid).as_deref(), Some("queued"));
+    let projection = tx.request(json!({"op":"message_status","message_id":mid})).await;
+    assert_eq!(projection["status"], "queued", "{projection}");
+    assert_eq!(projection["authority"], "relay");
     let identity::MeshIdentity::Ready(old) = identity::load_mesh(&mesh) else {
         panic!("recipient identity unavailable")
     };
@@ -223,7 +227,18 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     let delivery = rx.until(|v| v["type"] == "deliver").await;
     assert_eq!(delivery["body"], MARKER);
     assert!(delivery.get("plaintext").is_none() && delivery.get("unverified_source").is_none());
-    assert_eq!(delivery["from"], SOURCE);
+    let qualified_source = format!("{SOURCE}@{sender_fp}");
+    assert_eq!(delivery["from"], qualified_source);
+    assert_eq!(delivery["reply_to"], qualified_source);
+    let answered = rx
+        .request(json!({"op":"send","to":delivery["reply_to"],"body":"actual reply"}))
+        .await;
+    assert_eq!(answered["status"], "accepted", "{answered}");
+    assert_eq!(answered["authority"], "relay");
+    let reply = tx.until(|v| v["type"] == "deliver").await;
+    assert_eq!(reply["body"], "actual reply");
+    assert_eq!(reply["reply_to"], qualified);
+
     wait_status(&f, mid, "delivered").await;
     wait_projection(&sender.runtime, mid, "delivered").await;
     let r = rx
@@ -342,13 +357,15 @@ fn listed_manifest(
 }
 
 #[tokio::test]
-async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_replays() {
+async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_revocation() {
     use crate::intercom::{envelope, prekey::PrekeyRing};
     use crate::relay::wire::Deliver;
     let mut f = Fixture::start().await;
     let pin = f.pin;
     let (source, sender_fp) = manager_config(&mut f, "auth-sender", pin);
     let (target, recv_fp) = manager_config(&mut f, "auth-recipient", pin);
+    let (third_cfg, _) = manager_config(&mut f, "third", pin);
+    let third = link_config(&third_cfg);
     let sender = link_config(&source);
     let receiver = link_config(&target);
     let dir = target.state_dir.join("mesh");
@@ -380,14 +397,14 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
     let unretained = route_dir.resolve(&qualified, NOW).unwrap();
     assert!(!route_dir.still_pinned(&pinned, NOW));
     let handle = make_handle(&target, receiver.clone(), keys.clone());
-    let make_delivery = |sender: &LinkConfig, id: &str, target: &Target| {
+    let make_delivery_from = |sender: &LinkConfig, id: &str, target: &Target, from: &str| {
         let sender_cred =
             envelope::VerifiedDevice::verify(&sender.root, &sender.credential, NOW).unwrap();
         let routing = Routing {
             message_id: id.into(),
-            expected_recipient_device_id: recv_fp.clone(),
+            expected_recipient_device_id: target.device().into(),
             to_session: TARGET.into(),
-            from_session: Some(SOURCE.into()),
+            from_session: Some(from.into()),
             reply_to: Some(SOURCE.into()),
             from_mode: "prompting".into(),
             created_at_ms: NOW,
@@ -410,51 +427,53 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
             dispatch_deadline_ms: u64::MAX,
         }
     };
+    let make_delivery = |sender: &LinkConfig, id: &str, target: &Target| make_delivery_from(sender, id, target, SOURCE);
     let (rt, mut rx) = manager(&target.state_dir, TARGET);
+    assert!(e2ee::validate(&rt, &handle, &keys, &make_delivery_from(&sender, "different-origin", &pinned, "pi/another")).await.is_err());
     // A definitive local refusal must leave the exact queued ciphertext usable.
     let retry = serde_json::to_vec(&make_delivery(&sender, "temporarily-absent", &pinned)).unwrap();
     let copy = || serde_json::from_slice::<Deliver>(&retry).unwrap();
-    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).unwrap();
+    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
     let session = rt.state.lock().unwrap().sessions.remove(TARGET).unwrap();
     assert_eq!(
         rt.inject_replay(verified, &label, &frame).await,
         replay::InjectionOutcome::ProvenNoWrite
     );
     rt.state.lock().unwrap().sessions.insert(TARGET.into(), session);
-    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).unwrap();
+    let (verified, label, frame) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
     let observe = async {
         let push = next(&mut rx).await;
         assert_eq!(push.value["body"], MARKER);
         push.written.unwrap().send(Ok(())).unwrap();
     };
     tokio::join!(rt.inject_replay(verified, &label, &frame), observe);
-    assert!(e2ee::validate(&rt, &handle, &keys, &copy()).is_err());
+    assert!(e2ee::validate(&rt, &handle, &keys, &copy()).await.is_err());
 
     let exact_routing = make_delivery(&sender, "outer-mismatch", &pinned);
     let exact_routing_wire = serde_json::to_vec(&exact_routing).unwrap();
     let mut mismatch = exact_routing;
     mismatch.routing.to_session = "pi/wrong".into();
-    assert!(e2ee::validate(&rt, &handle, &keys, &mismatch).is_err());
+    assert!(e2ee::validate(&rt, &handle, &keys, &mismatch).await.is_err());
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
         &serde_json::from_slice(&exact_routing_wire).unwrap()
-    )
+    ).await
     .is_ok(), "bad outer routing must not spend the open");
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
         &make_delivery(&sender, "not-retained", &unretained)
-    )
+    ).await
     .is_err());
     let exact = make_delivery(&sender, "once", &pinned);
     let exact_wire = serde_json::to_vec(&exact).unwrap();
     assert!(!exact_wire
         .windows(MARKER.len())
         .any(|b| b == MARKER.as_bytes()));
-    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &exact).unwrap();
+    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &exact).await.unwrap();
     assert_eq!(
         frame["body"], MARKER,
         "untrusted relay time cannot prune the ring"
@@ -475,9 +494,28 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
     handle.directory.lock().unwrap().refresh(
         vec![listed_manifest(&source_dir, &sender, &old_ann, SOURCE).unwrap()], NOW,
     ).unwrap();
-    let redelivery = make_delivery(&newer, "not-yet-listed", &pinned);
+    let redelivery = make_delivery(&newer, "collision-redelivery", &pinned);
     let redelivery_wire = serde_json::to_vec(&redelivery).unwrap();
-    assert!(e2ee::validate(&rt, &handle, &keys, &redelivery).is_err());
+    let collision = json!({"id":SOURCE,"harness":"pi"});
+    let local_sender = {
+        let state = rt.state.lock().unwrap();
+        let target = &state.sessions[TARGET];
+        Session {
+            value: collision,
+            tx: target.tx.clone(),
+            owner: target.owner,
+            epoch: target.epoch,
+            disconnect: None,
+            caps: Default::default(),
+            idle_since: None,
+        }
+    };
+    rt.state.lock().unwrap().sessions.insert(SOURCE.into(), local_sender);
+    assert!(e2ee::validate(&rt, &handle, &keys, &redelivery).await.is_err());
+    rt.state.lock().unwrap().sessions.remove(SOURCE);
+    let (third_link, _third) = install_mesh(&rt, third.device.spki(), &third.root, "third", SOURCE);
+    assert!(e2ee::validate(&rt, &handle, &keys, &redelivery).await.is_err());
+    rt.state.lock().unwrap().links.get_mut(third_link).connection.directory.clear();
     let newer_ann = PrekeyRing::default()
         .current_or_rotate(&newer.device, &newer.credential, &newer.root, NOW)
         .unwrap();
@@ -491,22 +529,22 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
         )
         .unwrap();
     let redeliver = || serde_json::from_slice::<Deliver>(&redelivery_wire).unwrap();
-    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &redeliver()).unwrap();
+    let (_, _, frame) = e2ee::validate(&rt, &handle, &keys, &redeliver()).await.unwrap();
     assert_eq!(frame["body"], MARKER);
-    assert!(e2ee::validate(&rt, &handle, &keys, &redeliver()).is_err());
+    assert!(e2ee::validate(&rt, &handle, &keys, &redeliver()).await.is_err());
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
-        &make_delivery(&sender, "stale-credential", &pinned)
-    )
-    .is_err());
+        &make_delivery(&sender, "older-credential", &pinned)
+    ).await
+    .is_ok());
     drop(rt);
     drop(handle);
     let (reopened, _rx) = manager(&target.state_dir, TARGET);
     let keys = Arc::new(e2ee::Keys::load(&dir, &receiver).unwrap());
     let handle = make_handle(&target, receiver, keys.clone());
-    // An omitted sender cannot undo a previously verified renewal.
+    // An omitted sender's older credential is still valid on its own chain.
     handle
         .directory
         .lock()
@@ -517,16 +555,37 @@ async fn production_ingress_refuses_retargeted_other_prekey_stale_and_reopened_r
         &reopened,
         &handle,
         &keys,
-        &make_delivery(&sender, "stale-after-reopen", &pinned)
-    )
-    .is_err());
+        &make_delivery(&sender, "older-after-reopen", &pinned)
+    ).await
+    .is_ok());
     assert!(e2ee::validate(
         &reopened,
         &handle,
         &keys,
         &serde_json::from_slice(&exact_wire).unwrap()
-    )
+    ).await
     .is_err());
+
+    let (root_rt, _root_rx) = manager(&f.temp.0, TARGET);
+    let root_config = link_config(&root_rt.cfg);
+    let root_keys = Arc::new(e2ee::Keys::load(&f.temp.0.join("mesh"), &root_config).unwrap());
+    let root_announcement = root_keys.publish(&root_config, NOW).unwrap();
+    let root_handle = make_handle(&root_rt.cfg, root_config.clone(), root_keys.clone());
+    let sender_query = format!("{SOURCE}@{sender_fp}");
+    root_handle.directory.lock().unwrap().refresh(vec![
+        listed_manifest(&source_dir, &newer, &newer_ann, SOURCE).unwrap(),
+        listed_manifest(&f.temp.0.join("mesh"), &root_config, &root_announcement, TARGET).unwrap(),
+    ], NOW).unwrap();
+    let root_query = format!("{TARGET}@{}", identity::fingerprint(root_config.device.spki()));
+    let root_target = root_handle.resolve_target(&root_rt, &root_query, NOW).unwrap();
+    assert!(root_handle.resolve_target(&root_rt, &sender_query, NOW).is_ok());
+    let accepted = make_delivery(&sender, "before-revocation", &root_target);
+    assert!(e2ee::validate(&root_rt, &root_handle, &root_keys, &accepted).await.is_ok());
+
+    f.mesh.authority.revoke(sender.device.spki()).unwrap();
+    assert!(root_handle.resolve_target(&root_rt, &sender_query, NOW).is_err());
+    let revoked = make_delivery(&sender, "after-revocation", &root_target);
+    assert!(e2ee::validate(&root_rt, &root_handle, &root_keys, &revoked).await.is_err());
     f.stop().await;
 }
 

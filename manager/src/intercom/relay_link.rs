@@ -389,7 +389,7 @@ fn relay_lanes(rt: &Shared, handle: &Handle) -> super::delivery::Lanes<crate::re
                 // No reservation until a worker takes the item. Full or
                 // abandoned queues leave relay ciphertext eligible to retry.
                 let validated = match &handle.crypto {
-                    Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver),
+                    Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver).await,
                     #[cfg(test)]
                     Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone()),
                 };
@@ -419,6 +419,15 @@ async fn publish(rt: &Runtime, h: &Handle, client: &mut Client) -> Result<(), In
 }
 
 impl Handle {
+    fn permits_peer(&self, rt: &Runtime, spki: &[u8]) -> bool {
+        identity::RootAuthority::permits_relay_peer(&rt.cfg.state_dir.join("mesh"), &self.config.root, spki)
+    }
+
+    fn resolve_target(&self, rt: &Runtime, query: &str, now: u64) -> Result<Target, Invalid> {
+        let target = self.directory.lock().unwrap().resolve(query, now)?;
+        self.permits_peer(rt, target.spki()).then_some(target).ok_or(Invalid)
+    }
+
     fn active_config(&self, rt: &Runtime) -> bool {
         !*rt.closing.borrow()
             && !*rt.stop.borrow()
@@ -436,7 +445,7 @@ async fn submit(
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
-    if target.endpoint().is_some() || !h.active_config(rt) || !h.directory.lock().unwrap().still_pinned(&target, now) {
+    if target.endpoint().is_some() || !h.active_config(rt) || !h.permits_peer(rt, target.spki()) || !h.directory.lock().unwrap().still_pinned(&target, now) {
         return Ok(Err("verified relay route expired or changed"));
     }
     let sub = match &h.crypto {
@@ -496,7 +505,7 @@ async fn submit(
         Outcome::Accepted {
             message_id, status, ..
         } if message_id == routing.message_id => {
-            Ok(Ok(json!({"message_id":message_id,"status":status})))
+            Ok(Ok(json!({"message_id":message_id,"status":status,"authority":"relay"})))
         }
         Outcome::Error { code, .. } => {
             let code = match code.as_str() {
@@ -704,12 +713,18 @@ pub(super) async fn send(
     mode: &str,
 ) -> Option<Result<Value, String>> {
     let h = rt.state.lock().unwrap().incoming.replay.relay.clone()?;
-    let direct = rt.resolve_with_link(query).await;
+    // A fingerprint is an identity selector, not a direct peer's mutable
+    // display label. Resolve a verified pinned route before trying its link.
+    let direct = if query.rsplit_once('@').is_some_and(|(_, selector)| manifest::fingerprint(selector)) {
+        Err("resolve pinned relay identity".into())
+    } else {
+        rt.resolve_with_link(query).await
+    };
     if query.starts_with("webhook/") {
         if direct.is_ok() || !query.contains('@') {
             return None;
         }
-        let target = h.directory.lock().unwrap().resolve(query, rt.clock.now_ms()).ok()?;
+        let target = h.resolve_target(rt, query, rt.clock.now_ms()).ok()?;
         target.endpoint()?;
         return Some(endpoint::send(rt, &h, target, origin, body, mode).await);
     }
@@ -724,12 +739,8 @@ pub(super) async fn send(
                 return None;
             }
             let device = link.mesh_fingerprint.clone();
-            let pinned = h
-                .directory
-                .lock()
-                .unwrap()
-                .resolve(&format!("{session}@{device}"), rt.clock.now_ms())
-                .ok();
+            drop(state);
+            let pinned = h.resolve_target(rt, &format!("{session}@{device}"), rt.clock.now_ms()).ok();
             let pinned = pinned?;
             if !pinned_usable(&h, &pinned, rt.clock.now_ms()) {
                 return None;
@@ -737,12 +748,7 @@ pub(super) async fn send(
             (session.to_owned(), device, Some(id), Some(pinned))
         }
         Err(_) => {
-            let target = h
-                .directory
-                .lock()
-                .unwrap()
-                .resolve(query, rt.clock.now_ms())
-                .ok()?;
+            let target = h.resolve_target(rt, query, rt.clock.now_ms()).ok()?;
             (
                 target.session().to_owned(),
                 target.device().to_owned(),
@@ -785,6 +791,9 @@ async fn send_resolved(
         return Err("relay configuration changed".into());
     }
     super::check_from_mode(mode)?;
+    // The relay wire requires an explicit mode; ordinary plugin and MCP
+    // replies omit it. Normalize before either direct or relay attempts.
+    let mode = if mode.is_empty() { "prompting" } else { mode };
     if rt.cfg.remote_messages == "refuse" {
         return Err(super::delivery::REMOTE_REFUSED.into());
     }
@@ -863,7 +872,9 @@ async fn send_resolved(
             // record become relay-eligible. No provisional direct settlement.
             if !state.messages.contains_key(&mid) { return Err("delivery route expired"); }
             state.track_relay_origin(&mid, origin)?;
-            state.messages.get_mut(&mid).unwrap().outbound_link = None;
+            let delivery = state.messages.get_mut(&mid).unwrap();
+            delivery.outbound_link = None;
+            delivery.relay_authority = true;
         }
         let (tx,rx) = oneshot::channel();
         h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),result:tx}).map_err(|_| "relay queue unavailable")?;

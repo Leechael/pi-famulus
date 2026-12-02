@@ -12,6 +12,8 @@ pub(super) const LOCAL_PREFIX: &str = "remote-";
 #[derive(Default)]
 pub(super) struct Ingress {
     pub(super) ledger: Option<Ledger>,
+    pub(super) unavailable: bool,
+    pub(super) direct_only_fallback: bool,
     epoch: uuid::Uuid,
     changed: std::sync::Arc<tokio::sync::Notify>,
     pub(super) relay_status: super::relay_link::LinkStatus,
@@ -43,8 +45,17 @@ impl Runtime {
         let mut state = self.state.lock().unwrap();
         let ingress = &mut state.incoming.replay;
         if ingress.ledger.is_none() {
-            ingress.ledger = Some(Ledger::open(&self.cfg.state_dir.join("mesh"))?);
-            ingress.epoch = uuid::Uuid::new_v4();
+            match Ledger::open(&self.cfg.state_dir.join("mesh")) {
+                Ok(ledger) => {
+                    ingress.ledger = Some(ledger);
+                    ingress.epoch = uuid::Uuid::new_v4();
+                    ingress.unavailable = false;
+                }
+                Err(error) => {
+                    ingress.unavailable = true;
+                    return Err(error);
+                }
+            }
         }
         Ok(f(ingress.ledger.as_mut().unwrap()))
     }
@@ -170,9 +181,19 @@ impl Runtime {
                     attempt: Some(attempt),
                 };
                 let attempt = guard.attempt.as_ref().unwrap();
+                // Keep the signed bare ids in the dedup digest shared with
+                // direct mesh. Expose a device-bound route only at injection.
+                let qualify = |id: &str| {
+                    if !id.is_empty() && matches!(verified.path, PathTaken::Relay { .. }) {
+                        format!("{id}@{}", verified.key.origin)
+                    } else {
+                        id.to_owned()
+                    }
+                };
+                let from = if semantics.from.is_empty() { label.to_owned() } else { qualify(semantics.from) };
                 let local_frame = json!({"type":"deliver","session_id":target,
-                    "from":if semantics.from.is_empty() {label} else {semantics.from}, "machine_id": label,
-                    "body":semantics.body,"reply_to":semantics.reply_to,"message_id":attempt.local_id});
+                    "from":from, "machine_id": label,
+                    "body":semantics.body,"reply_to":qualify(semantics.reply_to),"message_id":attempt.local_id});
                 let result = self
                     .inject_replay_local(&row, local_frame, semantics.mode)
                     .await;
@@ -259,10 +280,25 @@ pub(super) fn direct(
     {
         return error("protocol", "invalid device message");
     }
-    // Recover ledger before any replay-capable work can reach local injection.
-    if rt.with_ingress(|_| ()).is_err() {
-        return error("unavailable", "ingress ledger unavailable");
-    }
+    // Once a direct-only manager falls back, stay on the M1 dedup path for
+    // this daemon incarnation. Switching during recovery could inject a copy.
+    let direct_only = |state: &super::State| rt.cfg.relay.is_none() && state.incoming.replay.relay.is_none();
+    let degraded = {
+        let state = rt.state.lock().unwrap();
+        direct_only(&state) && state.incoming.replay.direct_only_fallback
+    };
+    let use_durable = if degraded {
+        false
+    } else if rt.with_ingress(|_| ()).is_ok() {
+        true
+    } else {
+        let mut state = rt.state.lock().unwrap();
+        if !direct_only(&state) {
+            return error("unavailable", "ingress ledger unavailable");
+        }
+        state.incoming.replay.direct_only_fallback = true;
+        false
+    };
     let (key, epoch, label) = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(id).filter(|link| {
@@ -292,7 +328,7 @@ pub(super) fn direct(
     let work = MeshDelivery {
         from_link: id,
         peer_label: label,
-        replay: Some(replay),
+        replay: use_durable.then_some(replay),
         frame: json!({
             "session_id":target,"body":frame["body"],"from":origin,"reply_to":origin,"from_mode":frame["from_mode"],"message_id":mid,
         }),
