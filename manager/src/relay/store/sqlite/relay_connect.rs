@@ -59,12 +59,19 @@ impl RelayStore {
         &self,
         lease: &ConnectionLease,
     ) -> Result<Option<Outbound>, StoreError> {
-        Ok(self.db.claim(lease, 1, 0).await?.pop())
+        Ok(self.db.claim(lease, 1, 0, false).await?.pop())
+    }
+
+    pub(in crate::relay) async fn claim_receipt(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<Option<Outbound>, StoreError> {
+        Ok(self.db.claim(lease, 0, 1, true).await?.pop())
     }
 
     /// Recheck immediately before starting the writer while the actor holds
     /// the principal slot, so a replacement cannot commit during the write.
-    pub(in crate::relay) async fn authorize_delivery(
+    pub(in crate::relay) async fn authorize_outbound(
         &self,
         lease: &ConnectionLease,
         token: &OutboundToken,
@@ -79,12 +86,17 @@ impl RelayStore {
                     if now >= checked_i64(lease.credential.not_after_ms)? {
                         return Err(StoreError::CredentialExpired);
                     }
-                    if token.kind != TokenKind::Delivery
-                        || token.tenant_id != lease.tenant_id
+                    if token.tenant_id != lease.tenant_id
                         || token.generation != lease.generation
                         || token.nonce != lease.nonce
                     {
                         return Err(StoreError::StaleConnection);
+                    }
+                    if token.kind == TokenKind::ReceiptPush {
+                        return Ok(token.origin_device_id == lease.device_id);
+                    }
+                    if token.kind != TokenKind::Delivery {
+                        return Err(StoreError::InvalidInput);
                     }
                     tx.query_row(
                         "SELECT EXISTS (
@@ -109,6 +121,39 @@ impl RelayStore {
                 })
             })
             .await
+    }
+
+    pub(in crate::relay) async fn receipt_candidate(
+        &self,
+        lease: &ConnectionLease,
+        route: recipient_receipt::Route,
+    ) -> Result<recipient_receipt::Candidate, StoreError> {
+        use recipient_receipt::{Binding, Candidate};
+        let lease = lease.clone();
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
+            verify_lease(tx, &lease)?;
+            if now >= checked_i64(lease.credential.not_after_ms)? {
+                return Err(StoreError::CredentialExpired);
+            }
+            let (to_session, commitment): (String, Vec<u8>) = tx.query_row(
+                "SELECT to_session_id, envelope_commitment FROM messages
+                 WHERE tenant_id = ?1 AND origin_device_id = ?2 AND message_id = ?3 AND to_device_id = ?4",
+                params![lease.tenant_id, route.origin_device_id, route.message_id, lease.device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(map_sql_error)?.ok_or(StoreError::NotFound)?;
+            Ok(Candidate {
+                lease: lease.clone(),
+                binding: Binding {
+                    root: lease.tenant_id.clone(),
+                    origin_device_id: route.origin_device_id.clone(),
+                    recipient_device_id: lease.device_id.clone(),
+                    to_session,
+                    message_id: route.message_id.clone(),
+                    envelope_commitment: commitment.try_into().map_err(|_| StoreError::Corrupt)?,
+                },
+            })
+        })).await
     }
 
     /// No mutation is visible until the actor grants commit. Losing the async

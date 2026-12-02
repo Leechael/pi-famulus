@@ -3,6 +3,7 @@ use super::{
     directory::Target,
     fixture_send::{self, Routing, Submission},
     manifest::{self, Invalid},
+    store::recipient_receipt::Binding,
     wire::{self, Deliver, Outcome, Push, Request, VERSION},
 };
 use crate::intercom::mesh::{
@@ -33,6 +34,17 @@ pub(super) struct ValidatedDelivery {
 }
 
 impl ValidatedDelivery {
+    pub(super) fn binding(&self, root: &[u8]) -> Binding {
+        Binding {
+            root: identity::fingerprint(root),
+            origin_device_id: self.origin.clone(),
+            recipient_device_id: self.routing.expected_recipient_device_id.clone(),
+            to_session: self.routing.to_session.clone(),
+            message_id: self.routing.message_id.clone(),
+            envelope_commitment: manifest::digest(&self.opaque),
+        }
+    }
+
     pub(super) fn verify(
         delivery: Deliver,
         root: &[u8],
@@ -123,10 +135,18 @@ impl Client {
                     | (Request::List { .. }, Outcome::List { .. })
                     | (Request::Snapshot { .. }, Outcome::Snapshot { .. })
                     | (Request::Send { .. }, Outcome::Accepted { .. })
+                    | (Request::Receipt { .. }, Outcome::ReceiptAck { .. })
             )
             || matches!(&reply.outcome, Outcome::Accepted { status, .. } if !matches!(status.as_str(), "queued" | "accepted"))
         {
             return Err(Invalid);
+        }
+        if let Outcome::ReceiptAck { message_id, status } = &reply.outcome {
+            if !matches!(&request, Request::Receipt { message_id: expected_id, status: expected_status, .. }
+                if expected_id == message_id && expected_status == status)
+            {
+                return Err(Invalid);
+            }
         }
         Ok(reply.outcome)
     }

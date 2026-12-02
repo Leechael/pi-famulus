@@ -1,6 +1,9 @@
 use super::{
     fixture_send::{Routing, Submission},
-    store::{ConnectionLease, DeliveryAttempt, DirectorySnapshot, StoreError},
+    store::{
+        ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt,
+        StoreError,
+    },
 };
 use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
@@ -35,12 +38,23 @@ pub(super) enum Request {
         id: String,
         submission: Submission,
     },
+    Receipt {
+        v: u8,
+        id: String,
+        origin_device_id: String,
+        message_id: String,
+        status: String,
+        proof: String,
+    },
 }
 
 impl Request {
     pub(super) fn id(&self) -> &str {
         match self {
-            Self::List { id, .. } | Self::Snapshot { id, .. } | Self::Send { id, .. } => id,
+            Self::List { id, .. }
+            | Self::Snapshot { id, .. }
+            | Self::Send { id, .. }
+            | Self::Receipt { id, .. } => id,
         }
     }
 
@@ -50,7 +64,10 @@ impl Request {
         };
         let request: Self = serde_json::from_str(&text).ok()?;
         let v = match &request {
-            Self::List { v, .. } | Self::Snapshot { v, .. } | Self::Send { v, .. } => *v,
+            Self::List { v, .. }
+            | Self::Snapshot { v, .. }
+            | Self::Send { v, .. }
+            | Self::Receipt { v, .. } => *v,
         };
         let id = request.id();
         (v == VERSION
@@ -100,6 +117,10 @@ pub(super) enum Outcome {
         message_id: String,
         status: String,
         deduplicated: bool,
+    },
+    ReceiptAck {
+        message_id: String,
+        status: String,
     },
     Error {
         code: String,
@@ -157,6 +178,7 @@ pub(super) fn frame(value: &impl Serialize) -> Option<Message> {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Push {
     Deliver(Deliver),
+    Receipt(ReceiptPush),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,6 +209,46 @@ impl From<&DeliveryAttempt> for Push {
             },
             opaque: base64_encode(&attempt.payload),
         })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Authority {
+    Relay,
+    Recipient,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReceiptPush {
+    pub message_id: String,
+    pub status: String,
+    pub authority: Authority,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+impl TryFrom<&ReceiptAttempt> for Push {
+    type Error = StoreError;
+
+    fn try_from(attempt: &ReceiptAttempt) -> Result<Self, Self::Error> {
+        let (authority, proof) = match (attempt.status, &attempt.proof) {
+            (MessageStatus::Delivered | MessageStatus::Read, Some(proof)) => (
+                Authority::Recipient,
+                Some(base64_encode(&proof.signed_bytes)),
+            ),
+            (MessageStatus::Queued | MessageStatus::Held | MessageStatus::Expired, None) => {
+                (Authority::Relay, None)
+            }
+            _ => return Err(StoreError::Corrupt),
+        };
+        Ok(Self::Receipt(ReceiptPush {
+            message_id: attempt.message_id.clone(),
+            status: attempt.status.as_str().into(),
+            authority,
+            proof,
+        }))
     }
 }
 

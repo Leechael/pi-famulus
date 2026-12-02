@@ -12,6 +12,8 @@
 use std::fmt;
 use std::time::Duration;
 
+#[cfg(test)]
+pub(super) mod recipient_receipt;
 pub mod sqlite;
 
 #[cfg(test)]
@@ -277,7 +279,7 @@ impl MessageStatus {
     }
 
     pub(crate) fn requires_recipient_proof(self) -> bool {
-        !matches!(self, Self::Queued | Self::Accepted | Self::Expired)
+        matches!(self, Self::Delivered | Self::Read)
     }
 
     pub(crate) fn permits(self, next: Self) -> bool {
@@ -427,6 +429,7 @@ impl fmt::Debug for OutboundToken {
 pub(crate) enum TokenKind {
     Delivery,
     Receipt,
+    ReceiptPush,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
