@@ -804,6 +804,12 @@ impl PreWebSocket {
         }
     }
 
+    /// Any input (or EOF) after the one hello, before the relay opens the
+    /// application phase, ends admission. Pending consumes no decrypted byte.
+    pub(crate) async fn early_input(&mut self) {
+        let _ = self.io.read(&mut [0]).await;
+    }
+
     pub(crate) async fn next(&mut self) -> Result<Message, HandshakeError> {
         let mut header = [0_u8; 2];
         self.io
