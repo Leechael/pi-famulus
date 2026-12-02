@@ -28,6 +28,12 @@ pub struct Cli {
 }
 
 #[derive(usage::Subcommands)]
+pub enum RelayAction {
+    /// Serve the pinned device relay (disabled until envelope wiring is available).
+    Serve,
+}
+
+#[derive(usage::Subcommands)]
 pub enum ConfigAction {
     /// Read a setting.
     Get { key: String },
@@ -62,6 +68,11 @@ pub enum Sub {
         options: crate::intercom::cli::Options,
         #[usage(subcommand)]
         action: crate::intercom::cli::Command,
+    },
+    /// Device messaging relay (not yet enabled).
+    Relay {
+        #[usage(subcommand)]
+        action: RelayAction,
     },
     /// Read or update runtime daemon configuration.
     #[usage(display_order = 165, help_heading = "Daemon")]

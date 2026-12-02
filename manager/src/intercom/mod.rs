@@ -392,6 +392,9 @@ impl Runtime {
 }
 pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Running, String> {
     cfg.validate()?;
+    if let Err(error) = cfg.relay_activation() {
+        eprintln!("intercom: relay disabled: {error}");
+    }
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
     let mesh_cfg = mesh::transport::mesh_configured(&cfg);
@@ -1091,6 +1094,9 @@ impl Runtime {
         }
         if mesh::transport::mesh_configured(&self.cfg) {
             report["mesh"] = self.state.lock().unwrap().mesh.report();
+        }
+        if let Err(error) = self.cfg.relay_activation() {
+            report["relay"] = json!({"status":"disabled","reason":error.to_string()});
         }
         let leftover = self.cfg.leftover_relay_keys();
         if !leftover.is_empty() {

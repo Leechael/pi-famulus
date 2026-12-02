@@ -54,6 +54,14 @@ async fn async_main() {
         None
     };
     let code = match cli.cmd {
+        Sub::Relay {
+            action: cli::RelayAction::Serve,
+        } => {
+            run_client(async {
+                relay::require_device_encryption().map_err(|error| error.to_string())
+            })
+            .await
+        }
         Sub::Intercom { options, action } => {
             run_client(intercom::cli::run(home, options, action)).await
         }

@@ -40,6 +40,13 @@ fn section_has_command(section: &str, name: &str) -> bool {
 }
 
 #[test]
+fn relay_serve_refuses_until_envelope_wiring_is_available() {
+    let output = run(&["relay", "serve"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("EncryptionRequired"));
+}
+
+#[test]
 fn concurrent_capacity_config_sets_preserve_fields_and_valid_json() {
     let home = std::env::temp_dir().join(format!("pi-famulus-config-race-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
