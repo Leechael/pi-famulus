@@ -263,6 +263,26 @@ async fn relay_refuses_unbound_or_out_of_interval_members_before_store() {
 }
 
 #[tokio::test]
+async fn relay_wrong_pin_stops_before_client_proof_or_store() {
+    timeout(TEST_LIMIT, async {
+        let fixture = Fixture::start().await;
+        let mut wrong_pin = fixture.pin;
+        wrong_pin[31] ^= 1;
+        assert_eq!(
+            fixture.dial(&fixture.mesh.device, wrong_pin).await.err(),
+            Some(HandshakeError::UnexpectedPeer)
+        );
+        assert_eq!(fixture.lease_rows(), 0);
+        assert!(
+            fixture.stop().await.is_empty(),
+            "TLS client proof completed despite a wrong server pin"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_tls_pin_and_membership_gate_before_application() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;
@@ -372,7 +392,10 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
                 .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_))))
         );
         // An upgraded socket that never sends its hello must be joined too.
-        let mut stalled = fixture.dial(&fixture.mesh.device, fixture.pin).await.unwrap();
+        let mut stalled = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
         fixture.stop().await;
         assert!(stalled.next().await.is_none_or(|frame| frame.is_err()));
         assert_eq!(
