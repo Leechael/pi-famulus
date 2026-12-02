@@ -412,10 +412,10 @@ impl super::Runtime {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
             let delivery = state.messages.get(mid);
-            if delivery.is_some_and(|delivery| delivery.target != reporter) {
+            let admitted = delivery.filter(|delivery| !delivery.origin.is_empty());
+            if admitted.is_some_and(|delivery| delivery.target != reporter) {
                 return;
             }
-            let admitted = delivery.filter(|delivery| !delivery.origin.is_empty());
             let route = admitted.is_some() && state.active(mid);
             let endpoint_ingress = delivery.is_some_and(|delivery| {
                 delivery

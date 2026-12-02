@@ -1245,7 +1245,7 @@ async fn sqlite_store_event_proof_constraint_matches_status_contract() {
     confirm_submit(&store, &sender, &outcome).await;
 
     let connection = rusqlite::Connection::open(&path.0).unwrap();
-    for status in ["held", "unknown", "refused", "denied", "dropped"] {
+    for status in ["held", "unknown", "denied", "dropped"] {
         connection
             .execute(
                 "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
@@ -1263,14 +1263,24 @@ async fn sqlite_store_event_proof_constraint_matches_status_contract() {
             [],
         )
         .is_err());
-    connection
-        .execute(
-            "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
-                detail_json,at_ms,origin_device_id,recipient_proof)
-             VALUES ('tenant','constraint','delivered',NULL,'{}',1000,'sender',X'01')",
-            [],
-        )
-        .unwrap();
+    for status in ["delivered", "refused"] {
+        assert!(connection
+            .execute(
+                "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
+                    detail_json,at_ms,origin_device_id,recipient_proof)
+                 VALUES ('tenant','constraint',?1,NULL,'{}',1000,'sender',NULL)",
+                [status],
+            )
+            .is_err());
+        connection
+            .execute(
+                "INSERT INTO message_events(tenant_id,message_id,status,actor_device_id,
+                    detail_json,at_ms,origin_device_id,recipient_proof)
+                 VALUES ('tenant','constraint',?1,NULL,'{}',1000,'sender',X'01')",
+                [status],
+            )
+            .unwrap();
+    }
 }
 
 #[tokio::test]
