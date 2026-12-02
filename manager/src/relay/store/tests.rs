@@ -1527,7 +1527,77 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         StoreError::InvalidInput,
     )
     .await;
+    let sender = store
+        .connect(
+            device("tenant", "sender", now + 100),
+            ConnectionId("short".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .submit(
+                &sender,
+                request(&sender, now, now + 100 + CLOCK_SKEW_MS + 1)
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    );
+    assert!(
+        store
+            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
+            .await
+            .is_ok()
+    );
+    let batch = store.claim_outbound(&recipient, 1).await.unwrap();
+    let [Outbound::Delivery(attempt)] = batch.as_slice() else {
+        panic!("expected one delivery")
+    };
+    assert_eq!(attempt.dispatch_deadline_ms, now + 100);
+    assert_eq!(attempt.signed_expires_at_ms, now + 100 + CLOCK_SKEW_MS);
+    clock.manual().unwrap().advance(100);
+    let mut new = request(&sender, now, now + 101);
+    new.id = "current-time".into();
+    assert_eq!(
+        store.submit(&sender, new).await,
+        Err(StoreError::CredentialExpired)
+    );
+    assert_eq!(
+        store
+            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
+            .await,
+        Err(StoreError::CredentialExpired)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_rejects_unrepresentable_signed_window_arithmetic() {
+    let path = TestPath::new("signed-overflow");
     let limit = i64::MAX as u64;
+    let high_now = limit - QUEUE_TTL_MS - 2 * CLOCK_SKEW_MS;
+    let clock = clock_at(high_now);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let recipient = store
+        .connect(
+            device("tenant", "recipient", limit),
+            ConnectionId("recipient".into()),
+        )
+        .await
+        .unwrap();
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    // Each checked operation gets past all the others, including the future
+    // check. The TTL-overflow case needs creation to be within skew of now.
+    clock.resume_at(limit - QUEUE_TTL_MS - CLOCK_SKEW_MS + 1);
+    let request = |sender: &ConnectionLease, created, expiry| NewMessage {
+        envelope_sender: envelope_sender_fixture(sender),
+        signed_created_at_ms: created,
+        signed_expires_at_ms: expiry,
+        ..message("signed-overflow", "pi/recipient", b"opaque")
+    };
     let sender = store
         .connect(
             device("tenant", "sender", limit - CLOCK_SKEW_MS),
@@ -1571,63 +1641,37 @@ async fn sqlite_store_checks_every_signed_time_bound_and_sender_identity() {
         .await
         .unwrap();
     assert_eq!(
-        store.submit(&sender, request(&sender, now, now + 1)).await,
+        store
+            .submit(
+                &sender,
+                request(&sender, clock.now_ms() - 1, clock.now_ms() + 1)
+            )
+            .await,
         Err(StoreError::InvalidInput)
     );
-    let sender = store
-        .connect(
-            device("tenant", "sender", now + 100),
-            ConnectionId("short".into()),
-        )
+}
+
+#[tokio::test]
+async fn sqlite_store_rejects_creation_at_envelope_credential_exclusive_upper_bound() {
+    let path = TestPath::new("signed-credential-upper");
+    let now = 1_000_000;
+    let store = SqliteStore::open(&path.0, clock_at(now), Policy::default())
         .await
         .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let mut request = message("upper", "pi/recipient", b"opaque");
+    request.envelope_sender.credential.not_after_ms = now;
+    request.signed_created_at_ms = now + CLOCK_SKEW_MS;
+    request.signed_expires_at_ms = now + CLOCK_SKEW_MS;
+    // Without the creation check, this reaches the distinct (no queue lifetime)
+    // CredentialExpired branch. The admitted lease itself is still valid.
     assert_eq!(
-        store
-            .submit(
-                &sender,
-                request(&sender, now, now + 100 + CLOCK_SKEW_MS + 1)
-            )
-            .await,
+        store.submit(&sender, request).await,
         Err(StoreError::InvalidInput)
-    );
-    assert_eq!(
-        store
-            .submit(
-                &sender,
-                request(
-                    &sender,
-                    now + 100 + CLOCK_SKEW_MS,
-                    now + 100 + CLOCK_SKEW_MS
-                )
-            )
-            .await,
-        Err(StoreError::InvalidInput),
-        "created at credential's exclusive upper bound"
-    );
-    assert!(
-        store
-            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
-            .await
-            .is_ok()
-    );
-    let batch = store.claim_outbound(&recipient, 1).await.unwrap();
-    let [Outbound::Delivery(attempt)] = batch.as_slice() else {
-        panic!("expected one delivery")
-    };
-    assert_eq!(attempt.dispatch_deadline_ms, now + 100);
-    assert_eq!(attempt.signed_expires_at_ms, now + 100 + CLOCK_SKEW_MS);
-    clock.manual().unwrap().advance(100);
-    let mut new = request(&sender, now, now + 101);
-    new.id = "current-time".into();
-    assert_eq!(
-        store.submit(&sender, new).await,
-        Err(StoreError::CredentialExpired)
-    );
-    assert_eq!(
-        store
-            .submit(&sender, request(&sender, now, now + 100 + CLOCK_SKEW_MS))
-            .await,
-        Err(StoreError::CredentialExpired)
     );
 }
 
