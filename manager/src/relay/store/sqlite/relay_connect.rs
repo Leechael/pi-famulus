@@ -2,18 +2,53 @@ use super::*;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::time::Instant;
 
+#[derive(Default)]
+pub(in crate::relay) struct Faults {
+    pub(in crate::relay) connect: Pause,
+}
+
+type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
+
+#[derive(Default)]
+pub(in crate::relay) struct Pause(Mutex<Option<Barrier>>);
+
+impl Pause {
+    pub(in crate::relay) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (arrived, waiting) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        assert!(self
+            .0
+            .lock()
+            .unwrap()
+            .replace((arrived, released))
+            .is_none());
+        (waiting, release)
+    }
+
+    pub(in crate::relay) async fn pass(&self) -> bool {
+        let barrier = self.0.lock().unwrap().take();
+        if let Some((arrived, release)) = barrier {
+            let _ = arrived.send(());
+            return release.await.unwrap_or(false);
+        }
+        true
+    }
+}
+
 /// Bounds the blocking SQLite handoffs even if their async waiters time out.
 /// An already-running SQLite call owns the process lock until it returns.
 pub(in crate::relay) struct RelayStore {
     db: SqliteStore,
     worker: Arc<Semaphore>,
+    pub(in crate::relay) faults: Arc<Faults>,
 }
 
 impl RelayStore {
-    pub(in crate::relay) fn new(db: SqliteStore) -> Self {
+    pub(in crate::relay) fn new(db: SqliteStore, faults: Arc<Faults>) -> Self {
         Self {
             db,
             worker: Arc::new(Semaphore::new(1)),
+            faults,
         }
     }
 
@@ -28,6 +63,9 @@ impl RelayStore {
         prepared: oneshot::Sender<oneshot::Sender<()>>,
         deadline: Instant,
     ) -> Result<ConnectionLease, StoreError> {
+        if !self.faults.connect.pass().await {
+            return Err(StoreError::Unavailable);
+        }
         let bounds = connect_bounds(&device, &id)?;
         let permit = self
             .worker
