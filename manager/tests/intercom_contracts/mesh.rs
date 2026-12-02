@@ -324,6 +324,68 @@ fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
 }
 
 #[test]
+fn mesh_empty_authenticated_name_falls_back_to_fingerprint() {
+    let mut root = Fixture::new();
+    let peer = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &peer, "\u{200b}\u{202e}");
+    redeem_member(&root, &peer);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let peer_identity = local_identity(&peer);
+    let fp = fingerprint(peer_identity.device_spki());
+    let rt = mesh_rt();
+    let mut connection = dial_on(&rt, peer_identity, &addr, 0).unwrap();
+    rt.block_on(advertise_pi(&mut connection, "pi/fallback"));
+    wait_listed(&root, "pi/fallback");
+    let row = root.sessions().into_iter().find(|row| row["id"] == "pi/fallback").unwrap();
+    assert_eq!(row["machine_name"], &fp[..8], "{row}");
+    assert_eq!(row["machine_id"], &fp[..8], "{row}");
+}
+
+#[test]
+fn mesh_upgraded_first_socket_outlives_the_invite() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let first = ready_mesh(&leaf);
+    assert_eq!(first.kind, CredentialKind::First);
+    let rt = mesh_rt();
+    let mut peer = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(async {
+        let upgrade = tokio::time::timeout(TIMEOUT, peer.read_text()).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&upgrade).unwrap()["type"], "credential");
+    });
+    wait_peer_state(&root, "connected");
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":first.not_after + 5 * 60_000 + 1}),
+    );
+    // The raw peer never installs or presents the upgrade. The root has to
+    // remember the expiry of what it issued, on this very socket.
+    rt.block_on(async {
+        let status = async {
+            peer.send_text(&json!({"type":"status","id":"after-invite"}).to_string()).await.unwrap();
+            loop {
+                let text = peer.read_text().await.expect("upgraded socket closed at the old invite deadline");
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == "after-invite" {
+                    assert_eq!(value["type"], "status", "{value}");
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, status).await.unwrap();
+    });
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
+}
+
+#[test]
 fn mesh_expired_members_recover_when_the_root_returns() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
@@ -823,29 +885,31 @@ fn redeemed_invite_does_not_reopen_live_access() {
 #[test]
 fn mesh_revoked_device_is_refused_at_the_root() {
     let mut root = Fixture::new();
-    let mut leaf = Fixture::new();
-    connect_listed_pair(&mut root, &mut leaf);
-    wait_peer_state(&leaf, "connected");
-    let fp = daemon_status(&leaf)["mesh"]["peers"][0]["fingerprint"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let leaf_fp = fingerprint(
-        match load_mesh(&leaf.root.join("state/mesh")) {
-            MeshIdentity::Ready(loaded) => loaded.device.spki().to_vec(),
-            _ => panic!("leaf identity"),
-        }
-        .as_slice(),
-    );
-    let _ = fp;
-    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
-    assert!(
-        !load_issued(&root.root.join("state/mesh")).contains_key(&leaf_fp),
-        "revoked device still in issued store"
-    );
-    root.stop();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
-    wait_peer_state_for(&leaf, "backoff", Duration::from_secs(15));
+    let addr = wait_listening(&root);
+    let leaf_id = local_identity(&leaf);
+    let leaf_fp = fingerprint(leaf_id.device_spki());
+    let rt = mesh_rt();
+    drop(dial_on(&rt, leaf_id.clone(), &addr, 0).unwrap());
+    root.stop();
+    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
+    assert!(!load_issued(&root.root.join("state/mesh")).contains_key(&leaf_fp));
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    // A TCP connection is necessary but not sufficient: prove the restarted
+    // root saw this credential and refused it, rather than hitting ECONNREFUSED.
+    assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
+    let logs = ["manager/manager.log", "manager/daemon.stderr"].map(|path| {
+        fs::read_to_string(root.root.join(path)).unwrap_or_default()
+    }).join("\n");
+    assert!(logs.contains("inbound handshake: Revoked"), "{logs}");
+    assert!(no_connected_link(&root));
 }
 
 /// Regression: an identity-stamp restart must tear down active link state, not only its TCP task.
@@ -887,8 +951,13 @@ fn mesh_revoked_device_is_omitted_from_later_bundles() {
     };
     let leaf_fp = fingerprint(leaf_id.device.spki());
     let encoded = test_b64(leaf_id.presentation.as_bytes());
+    // Apply external changes while the listener is down so its first dial
+    // cannot race the stamp-driven reload of an ephemeral listener.
+    leaf.stop();
+    root.stop();
     revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
     join_from(&root, &stranger, "stranger");
+    root.start();
     let addr = wait_listening(&root);
     let rt = mesh_rt();
     let mut established = dial_on(&rt, local_identity(&stranger), &addr, 0).unwrap();
