@@ -203,8 +203,15 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
         .connection
         .writer = Some(writer);
     let sent = send(tx_mgr.clone(), "fenced body");
-    let p = next(&mut inbox).await.value;
+    tokio::time::timeout(BUDGET, async {
+        while inbox.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     fence(&tx_mgr, a_link, None);
+    let p = inbox.try_recv().unwrap().value;
     let mid = str_field(&p, "message_id");
     assert_eq!(sent.await.unwrap()["message_id"], mid);
     let local = next(&mut rx_plugin).await;
@@ -278,7 +285,7 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         &root,
         &a.device,
         am.as_bytes(),
-        r,
+        r.clone(),
         &fixture_seal(&FIXTURE_KEY, body.as_bytes()).unwrap(),
     )
     .unwrap();
@@ -302,6 +309,54 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     assert_eq!(read["message_id"], mid);
     assert_eq!(read["status"], "read");
     assert_eq!(status(&f, mid).as_deref(), Some("delivered"));
+
+    // This time the original was settled before the relay copy even existed.
+    // Reopen the recipient's ledger before allowing the copy onto the relay.
+    let mid = "reopen-mid";
+    let mut frame = p.clone();
+    frame["message_id"] = json!(mid);
+    assert_eq!(
+        handle_mesh_send(&rx_mgr, b_link, 1, &frame, &lanes).await["status"],
+        "accepted"
+    );
+    let local = next(&mut plugin).await;
+    local.written.unwrap().send(Ok(())).unwrap();
+    assert_eq!(next(&mut direct).await.value["message_id"], mid);
+    rx_mgr.state.lock().unwrap().incoming.replay.ledger.take();
+    let routing = Routing {
+        message_id: mid.into(),
+        ..r
+    };
+    let sub = Submission::sign(
+        &root,
+        &a.device,
+        am.as_bytes(),
+        routing,
+        &fixture_seal(&FIXTURE_KEY, body.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        call(
+            &mut sender,
+            Request::Send {
+                v: VERSION,
+                id: rpc_id(),
+                submission: sub
+            }
+        )
+        .await
+        .unwrap(),
+        Outcome::Accepted { .. }
+    ));
+    wait_status(&f, mid, "delivered").await;
+    assert!(
+        plugin.try_recv().is_err(),
+        "reopened ledger allowed relay replay"
+    );
+    assert!(
+        direct.try_recv().is_err(),
+        "relay duplicate emitted a direct receipt"
+    );
     receiver.stop().await;
     f.stop().await;
 }
