@@ -78,13 +78,16 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `mcpToken` | `""` | MCP bearer token; empty generates a stable private token. |
 | `mcpAllowNonLoopback` | `false` | Permit a non-loopback MCP listener. Also requires a non-empty `mcpToken`. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
-| `localOnly` | `false` | Local sessions only; no mesh. Requires `enabled: true`. |
+| `localOnly` | `false` | Local sessions only; no mesh or relay. Requires `enabled: true`. |
 | `eventLogSize` | `4096` | Maximum retained bridge events. |
 | `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), and `auth` (default `"hmac"`). Secret-bearing webhooks require HTTPS or a loopback URL. |
 | `mesh.listen` | `""` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |
 | `mesh.peers` | `[]` | Peers with `address` (nonzero port required) and optional `key`. Pin `key` to the remote machine's device fingerprint or SPKI hex. |
+| `relay` | unset | External device relay: `{ "url": "wss://host[:port]/relay/v1", "key": "<64 hex digits>" }`. The key is the relay's SHA-256 TLS SPKI fingerprint, not a token or the mesh root. |
 
-See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for create, invite, join, configuration, and status verification. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
+See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for mesh enrollment and direct connections. The optional external relay requires a current root-signed mesh Member on each device. Use `session-id@device-fingerprint` for a relay-only destination; relay listings alone do not authorize a bare name. The manager sends message bodies only in end-to-end encrypted envelopes, without a plaintext fallback. The relay can see routing metadata and receipt proofs. This build does not serve a relay.
+
+`pi-famulus intercom status --json` reports the relay connection state, failure reason, and retry time separately from mesh. A malformed relay setting, a missing Member, or a pin mismatch does not disable the local bridge. Relay routing in this slice covers device messages only; it does not expose endpoints, an inbox, or a plaintext exception.
 
 ## Environment variables
 
