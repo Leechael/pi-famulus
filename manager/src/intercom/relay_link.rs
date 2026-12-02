@@ -211,7 +211,7 @@ fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Resu
     let now = e2ee::local_now(rt)?;
     let p = &handle.config;
     let member = manifest::member(&p.root, p.credential.clone(), now)?;
-    rows.extend(super::endpoints::rows(rt, p.device.spki(), &member.machine)?);
+    rows.extend(super::endpoints::relay_rows(rt, p.device.spki(), &member.machine)?);
     let publisher = Publisher {
         state: &rt.cfg.state_dir.join("mesh"),
         root: &p.root,

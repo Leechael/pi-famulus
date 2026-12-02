@@ -21,7 +21,7 @@ pub(in crate::intercom) fn authorize_ingress(
     if !manifest::fingerprint(&recipient_device) {
         return Err(Invalid);
     }
-    let endpoint = endpoints::addresses(rt, p.device.spki())?
+    let endpoint = endpoints::relay_addresses(rt, p.device.spki())?
         .into_iter()
         .find(|ep| ep.id == endpoint_id)
         .ok_or(Invalid)?;
@@ -335,7 +335,7 @@ async fn deliver(
             &verified.member().evidence.signed_bytes,
             now,
         )
-        || !endpoints::addresses(rt, p.device.spki())?.contains(&b.endpoint)
+        || !endpoints::relay_addresses(rt, p.device.spki())?.contains(&b.endpoint)
     {
         return Err(Invalid);
     }
