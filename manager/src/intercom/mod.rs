@@ -1559,6 +1559,40 @@ mod tests {
         assert!(!socket.exists(), "{}", socket.display());
     }
 
+    #[tokio::test]
+    async fn relay_config_stays_disabled_without_blocking_local_startup() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let root = std::env::temp_dir().join(format!("rc-{}", &id[..8]));
+        std::fs::create_dir(&root).unwrap();
+        let dial_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/relay/v1", dial_probe.local_addr().unwrap());
+        let key = "a".repeat(64);
+        for (relay, reason) in [
+            (json!({"url":url,"key":key}), "EncryptionRequired"),
+            (json!({"url":url}), "InvalidRelayConfig"),
+            (json!({"url":url,"key":key,"kee":key}), "InvalidRelayConfig"),
+            (json!({"url":url,"key":12}), "InvalidRelayConfig"),
+            (json!({"url":"ws://127.0.0.1/relay/v1","key":key}), "InvalidRelayConfig"),
+            (json!({"url":url,"key":"bad-pin"}), "InvalidRelayConfig"),
+            (json!([url, key]), "InvalidRelayConfig"),
+        ] {
+            std::fs::write(root.join("config.json"), json!({"messaging":{
+                "enabled":true, "relay":relay, "sock":root.join("bridge.sock")
+            }}).to_string()).unwrap();
+            let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
+            let running = start(cfg, crate::clock::Clock::default()).await.unwrap();
+            let status = running.runtime.status_report().await;
+            assert_eq!(status["daemon"], "running");
+            assert_eq!(status["relay"]["status"], "disabled");
+            assert!(status["relay"]["reason"].as_str().unwrap().starts_with(reason));
+            running.shutdown().await;
+        }
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), dial_probe.accept()).await.is_err());
+        assert!(serde_json::from_value::<Config>(json!({"enabled": "not-a-bool"})).is_err());
+        assert!(serde_json::from_value::<Config>(json!({"mesh": {"typo":1}})).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn hosted_messaging_defaults_to_disabled() {
         let cfg = serde_json::to_value(Config::default()).unwrap();
