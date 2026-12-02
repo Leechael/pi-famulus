@@ -15,9 +15,9 @@ CREATE TABLE message_events (
     receipt_claim_generation INTEGER,
     receipt_claim_nonce BLOB,
     CHECK (
-      (status IN ('delivered','read')
+      (status IN ('delivered','read','refused')
           AND recipient_proof IS NOT NULL AND length(recipient_proof) > 0)
-      OR (status IN ('queued','accepted','held','unknown','refused','denied','dropped','expired')
+      OR (status IN ('queued','accepted','held','unknown','denied','dropped','expired')
           AND recipient_proof IS NULL)
     ),
     FOREIGN KEY (tenant_id, origin_device_id, message_id)
@@ -31,7 +31,7 @@ INSERT INTO message_events(
 SELECT
     id, tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
     origin_device_id,
-    CASE WHEN status IN ('delivered','read') THEN recipient_proof ELSE NULL END,
+    CASE WHEN status IN ('delivered','read','refused') THEN recipient_proof ELSE NULL END,
     receipt_claim_generation, receipt_claim_nonce
 FROM message_events_v4;
 
