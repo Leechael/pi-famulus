@@ -531,9 +531,16 @@ struct SourceReservation {
 
 impl SourceReservation {
     fn acquire(rt: &Shared, ip: IpAddr) -> Option<Self> {
+        Self::acquire_with_limit(rt, ip, per_source_limit())
+    }
+
+    fn acquire_with_limit(rt: &Shared, ip: IpAddr, limit: usize) -> Option<Self> {
+        if limit == 0 {
+            return None;
+        }
         let mut state = rt.state.lock().unwrap();
         let held = state.mesh.pending_by_ip.entry(ip).or_insert(0);
-        if *held >= per_source_limit() {
+        if *held >= limit {
             return None;
         }
         *held += 1;
@@ -545,7 +552,7 @@ impl Drop for SourceReservation {
     fn drop(&mut self) {
         let mut state = self.rt.state.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(held) = state.mesh.pending_by_ip.get_mut(&self.ip) {
-            *held -= 1;
+            *held = held.saturating_sub(1);
             if *held == 0 {
                 state.mesh.pending_by_ip.remove(&self.ip);
             }
@@ -3362,6 +3369,26 @@ mod tests {
 
     async fn bound_address(rt: &Shared) -> String {
         wait_for(|| rt.state.lock().unwrap().mesh.listener.strip_prefix("listening ").map(str::to_owned)).await
+    }
+
+    #[test]
+    fn source_reservation_zero_limit_leaves_no_entry() {
+        let rt = runtime();
+        let ip = "127.0.0.1".parse().unwrap();
+        assert!(super::SourceReservation::acquire_with_limit(&rt, ip, 0).is_none());
+        assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty());
+    }
+
+    #[test]
+    fn source_reservation_drop_saturates_and_releases_the_ip() {
+        let rt = runtime();
+        let ip = "127.0.0.1".parse().unwrap();
+        let reservation = super::SourceReservation::acquire_with_limit(&rt, ip, 1).unwrap();
+        assert!(super::SourceReservation::acquire_with_limit(&rt, ip, 1).is_none());
+        assert_eq!(rt.state.lock().unwrap().mesh.pending_by_ip.insert(ip, 0), Some(1));
+        drop(reservation);
+        assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty());
+        assert!(super::SourceReservation::acquire_with_limit(&rt, ip, 1).is_some());
     }
 
     #[tokio::test]
