@@ -1,0 +1,122 @@
+use super::store::{ConnectionId, Store, sqlite::SqliteStore};
+use super::{
+    admission::Roots,
+    wire::{Hello, Ready},
+};
+use crate::clock::Clock;
+use crate::intercom::mesh::handshake::{PreWebSocket, RelayTls, rpk_server_config};
+use rustls::sign::CertifiedKey;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
+use tokio_tungstenite::tungstenite::Message;
+
+const HANDSHAKE_TIME: Duration = Duration::from_secs(15);
+const WRITE_TIME: Duration = Duration::from_secs(10);
+
+/// Milestones describe transport and Store work, never application delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    TlsProof,
+    MemberVerified,
+    ConnectCommitted,
+    ReadyQueued,
+    ReadyWritten,
+}
+
+pub(super) struct Observer(#[cfg(test)] pub(super) mpsc::Sender<Phase>);
+
+impl Observer {
+    fn emit(&self, phase: Phase) {
+        #[cfg(test)]
+        let _ = self.0.try_send(phase);
+        #[cfg(not(test))]
+        let _ = phase;
+    }
+}
+
+pub(super) async fn run(
+    listener: TcpListener,
+    identity: Arc<CertifiedKey>,
+    roots: Vec<Vec<u8>>,
+    store: SqliteStore,
+    clock: Clock,
+    observer: Observer,
+    mut stop: oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    let roots =
+        Roots::new(roots).map_err(|_| std::io::Error::other("invalid relay trust roots"))?;
+    let tls =
+        rpk_server_config(identity).map_err(|_| std::io::Error::other("invalid relay identity"))?;
+    loop {
+        let tcp = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            socket = listener.accept() => socket?.0,
+        };
+        let deadline = Instant::now() + HANDSHAKE_TIME;
+        let (mut socket, principal) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = async {
+                let tls = RelayTls::accept(tcp, tls.clone(), deadline).await.ok()?;
+                observer.emit(Phase::TlsProof);
+                let spki = tls.peer_spki().to_vec();
+                let mut socket = tls.upgrade(deadline).await.ok()?;
+                let frame = timeout_at(deadline, socket.next()).await.ok()?.ok()?;
+                let principal = roots.admit(Hello::decode(frame)?, &spki, clock.now_ms()).ok()?;
+                observer.emit(Phase::MemberVerified);
+                Some((socket, principal))
+            } => match result {
+                Some(admission) => admission,
+                None => continue,
+            },
+        };
+        // Don't drop an initiated SQLite operation: its commit could still win.
+        let Ok(lease) = store
+            .connect(
+                principal.into(),
+                ConnectionId(uuid::Uuid::new_v4().to_string()),
+            )
+            .await
+        else {
+            continue;
+        };
+        observer.emit(Phase::ConnectCommitted);
+        let stopping = tokio::select! {
+            biased;
+            _ = &mut stop => true,
+            _ = async {
+                let write_deadline = deadline.min(Instant::now() + WRITE_TIME);
+                if !write_ready(&mut socket, Ready::frame(&lease), &observer, write_deadline).await {
+                    return;
+                }
+                let _ = socket.next().await;
+            } => false,
+        };
+        drop(socket);
+        let _ = store.disconnect(&lease).await;
+        if stopping {
+            return Ok(());
+        }
+    }
+}
+
+async fn write_ready(
+    socket: &mut PreWebSocket,
+    frame: Message,
+    observer: &Observer,
+    deadline: Instant,
+) -> bool {
+    // One staged control frame, written by this same actor. No second writer.
+    observer.emit(Phase::ReadyQueued);
+    if !matches!(timeout_at(deadline, socket.send(frame)).await, Ok(Ok(()))) {
+        return false;
+    }
+    observer.emit(Phase::ReadyWritten);
+    true
+}

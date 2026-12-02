@@ -31,6 +31,17 @@ pub struct AuthenticatedDevice {
     credential: MemberCredentialEvidence,
 }
 
+impl From<super::admission::Principal> for AuthenticatedDevice {
+    fn from(principal: super::admission::Principal) -> Self {
+        let (tenant_id, device_id, credential) = principal.into_store_parts();
+        Self {
+            tenant_id,
+            device_id,
+            credential,
+        }
+    }
+}
+
 /// Exact Member presentation and bounds. Evidence alone does not authenticate
 /// a connection; only the admission verifier can make an AuthenticatedDevice.
 #[derive(Clone, PartialEq, Eq)]
