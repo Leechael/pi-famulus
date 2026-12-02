@@ -2873,7 +2873,7 @@ mod tests {
         std::fs::create_dir_all(&temp).unwrap();
         let mut rt = runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.clone();
-        super::super::commands::create(&rt.cfg, Some("root"), 0).unwrap();
+        super::super::commands::create(&rt.cfg, Some("root"), rt.clock.now_ms()).unwrap();
         let local = super::load_snapshot(&rt.cfg).local.unwrap();
         (rt, local, temp)
     }
@@ -3161,27 +3161,259 @@ mod tests {
         assert_eq!(response["code"], "refused", "{response}");
     }
 
+    fn first_member(rt: &Shared, temp: &std::path::Path) -> super::identity::LoadedMesh {
+        let member_cfg = Config { state_dir: temp.join("peer"), ..Config::default() };
+        std::fs::create_dir(&member_cfg.state_dir).unwrap();
+        let now = rt.clock.now_ms();
+        let invite = super::super::commands::invite(&rt.cfg, Some("1h"), false, now).unwrap().stdout;
+        super::super::commands::join(&member_cfg, &invite, Some("peer"), now).unwrap();
+        let super::MeshIdentity::Ready(loaded) = super::load_mesh(&member_cfg.state_dir.join("mesh")) else {
+            panic!("peer credential missing");
+        };
+        *loaded
+    }
+
     #[test]
-    fn registry_write_does_not_hide_an_external_revocation() {
-        use super::{fingerprint, mesh_dir_stamp, RootAuthority};
-        let temp = std::env::temp_dir().join(format!("famulus-transport-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&temp).unwrap();
-        let mut rt = runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.clone();
-        super::super::commands::create(&rt.cfg, Some("root"), 0).unwrap();
-        let dir = rt.cfg.state_dir.join("mesh");
-        let root = RootAuthority::load(&dir).unwrap();
-        let own_spki = root.list()[0].spki.clone();
-        let previous = mesh_dir_stamp(&dir);
-        rt.state.lock().unwrap().mesh.stamp = previous.clone();
-
-        // External CLI write between the last supervisor poll and our write.
-        RootAuthority::load(&dir).unwrap().revoke_fingerprint(&fingerprint(&own_spki)).unwrap();
-        super::write_registry_under_gate(&rt, &dir, || Ok::<_, ()>(())).unwrap();
-
+    fn registry_write_does_not_hide_an_external_revocation_mid_write() {
+        use super::{mesh_dir_stamp, RootAuthority};
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let now = rt.clock.now_ms();
+        let dir = local.identity_dir();
+        let mut root = RootAuthority::load(dir).unwrap();
+        root.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
+        up(&rt);
+        let previous = mesh_dir_stamp(dir);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_peer_spki = peer.device.spki().to_vec();
+            state.mesh.stamp = previous.clone();
+        }
+        super::write_registry_under_gate(&rt, dir, || {
+            // Both writes land after the daemon takes its initial disk stamp.
+            let mut external = RootAuthority::load(dir).unwrap();
+            external.revoke(peer.device.spki()).unwrap();
+            root.issue_for(local.device_spki(), now + 10, 120_000)
+        }).unwrap();
+        assert!(RootAuthority::load(dir).unwrap().is_revoked(peer.device.spki()).unwrap());
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
-        assert_ne!(mesh_dir_stamp(&dir), previous);
+        assert_ne!(mesh_dir_stamp(dir), previous);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn presentation_only_extends_with_a_live_member_credential() {
+        use super::{base64_encode, json, RootAuthority};
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let now = rt.clock.now_ms();
+        let mut root = RootAuthority::load(local.identity_dir()).unwrap();
+        let member = root.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
+        let later = root.issue_for(peer.device.spki(), now + 1, 120_000).unwrap();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local)));
+            state.mesh.is_root = true;
+            let link = state.links.insert(TEST_LINK);
+            link.mesh_peer_spki = peer.device.spki().to_vec();
+            link.connection.peer_not_after = now;
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        }
+        let frame = |bytes: &[u8]| json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)});
+        let expiry = || rt.state.lock().unwrap().links.get(TEST_LINK).connection.peer_not_after;
+        super::handle_presentation(&rt, TEST_LINK, 1, &frame(member.as_bytes())).await;
+        assert_eq!(expiry(), now + 60_000, "valid Member did not extend the link");
+        super::handle_presentation(&rt, TEST_LINK, 1, &frame(peer.presentation.as_bytes())).await;
+        let after_first = expiry();
+        // Reset between disallowed presentations so a wrongly accepted First
+        // cannot mask a revoked Member's attempted extension.
+        rt.state.lock().unwrap().links.insert(TEST_LINK).connection.peer_not_after = now + 60_000;
+        root.revoke(peer.device.spki()).unwrap();
+        super::handle_presentation(&rt, TEST_LINK, 1, &frame(later.as_bytes())).await;
+        assert_eq!((after_first, expiry()), (now + 60_000, now + 60_000), "First or revoked Member extended the link");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(value) = check() {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("mesh condition did not converge")
+    }
+
+    async fn bound_address(rt: &Shared) -> String {
+        wait_for(|| rt.state.lock().unwrap().mesh.listener.strip_prefix("listening ").map(str::to_owned)).await
+    }
+
+    #[tokio::test]
+    async fn listener_reaps_finished_inbound_tasks() {
+        let (rt, local, temp) = root_runtime();
+        let inbound = Arc::new(tokio::sync::Mutex::new(super::JoinSet::new()));
+        let task = tokio::spawn(super::listener_loop(rt.clone(), local, "127.0.0.1:0".into(), inbound.clone(), new_work(&rt)));
+        let addr = bound_address(&rt).await;
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..8 {
+            let tcp = super::TcpStream::connect(&addr).await.unwrap();
+            wait_for(|| (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())).await;
+            drop(tcp);
+            wait_for(|| (!rt.state.lock().unwrap().mesh.pending_by_ip.contains_key(&ip)).then_some(())).await;
+        }
+        rt.stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        let retained = inbound.lock().await.len();
+        assert!(retained <= 1, "listener kept {retained} finished JoinSet tasks");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identity_reload_releases_pending_source_slots() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: "127.0.0.1:0".into(), ..Default::default()
+        });
+        let peer = first_member(&rt, &temp);
+        let peer_local = super::LocalIdentity::from_loaded(peer);
+        let dir = local.identity_dir();
+        let work = new_work(&rt);
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for attempt in 0..3 {
+            {
+                let mut state = rt.state.lock().unwrap();
+                state.mesh.stamp = super::mesh_dir_stamp(dir);
+                state.mesh.listener.clear();
+            }
+            let runner = tokio::spawn({
+                let rt = rt.clone(); let work = work.clone(); let local = local.clone();
+                async move { super::run(rt, local, &work).await }
+            });
+            let addr = bound_address(&rt).await;
+            if attempt == 2 {
+                let tcp = super::TcpStream::connect(&addr).await.unwrap();
+                let result = super::dial(tcp, peer_local.clone(), None, rt.clock.now_ms()).await;
+                if let Err(error) = result {
+                    panic!("new handshake could not reserve an IP slot after reload: {error:?}");
+                }
+                rt.stop.send(true).unwrap();
+                runner.await.unwrap();
+                break;
+            }
+            let tcp = super::TcpStream::connect(&addr).await.unwrap();
+            wait_for(|| (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())).await;
+            super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), runner).await.unwrap().unwrap();
+            assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty(), "reload kept a pending source reservation");
+            drop(tcp);
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mesh_reply_to_must_be_owned_exclusively_by_its_authenticated_link() {
+        use super::json;
+        let rt = runtime();
+        up(&rt);
+        let other_id = LinkId::Mesh([8; 32]);
+        let _target = add_session(&rt, "pi/target");
+        {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.insert(TEST_LINK);
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            link.connection.directory = vec![json!({"id":"pi/unique"}), json!({"id":"pi/local"}), json!({"id":"pi/shared"})];
+            let other = state.links.insert(other_id);
+            other.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            other.connection.directory = vec![json!({"id":"pi/shared"}), json!({"id":"pi/other"})];
+        }
+        // A local plugin can register after the remote's snapshot was read.
+        let _local = add_session(&rt, "pi/local");
+        let work = new_work(&rt);
+        let send = async |from| {
+            super::handle_mesh_send(&rt, TEST_LINK, 1, &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}), &work.deliveries).await
+        };
+        assert_eq!(send("pi/unique").await["status"], "accepted");
+        let mut refused = Vec::new();
+        for forbidden in ["pi/other", "pi/shared", "pi/local"] {
+            refused.push(send(forbidden).await["code"].clone());
+        }
+        assert_eq!(refused, ["refused", "refused", "refused"], "other owner, shared ID and local collision must all be refused");
+    }
+
+    #[test]
+    fn mesh_snapshot_uses_the_authenticated_machine_name() {
+        use super::json;
+        let rt = runtime();
+        up(&rt);
+        rt.state.lock().unwrap().links.insert(TEST_LINK).connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        super::apply_snapshot(&rt, TEST_LINK, 1, json!({
+            "machine_id":"forged", "sessions":[{"id":"pi/remote", "machine_id":"other", "machine_name":"impersonated"}]
+        }));
+        let state = rt.state.lock().unwrap();
+        let row = &state.links.get(TEST_LINK).connection.directory[0];
+        assert_eq!(row["id"], "pi/remote");
+        assert_eq!(row["machine_id"], "trusted");
+        assert_eq!(row["machine_name"], "trusted");
+    }
+
+    #[tokio::test]
+    async fn rpc_before_send_generation_change_is_unavailable() {
+        use super::json;
+        let rt = runtime();
+        up(&rt);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.insert(TEST_LINK);
+            link.connection.generation = 2;
+            link.connection.writer = Some(tx);
+        }
+        let error = crate::intercom::link_rpc::call_on(&rt, TEST_LINK, json!({"type":"status"}), 1, None).await.unwrap_err();
+        assert_eq!(crate::intercom::link_rpc::status_from_call_error(&error), "unavailable", "{error}");
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn rpc_unknown_session_and_ambiguous_settle_the_delivery() {
+        use super::json;
+        let rt = runtime();
+        up(&rt);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().links.insert(TEST_LINK).connection.writer = Some(tx);
+        for code in ["unknown_session", "ambiguous"] {
+            rt.state.lock().unwrap().admit(code, "pi/sender", "pi/remote", true, rt.clock.now_ms()).unwrap();
+            let (reply, ()) = tokio::join!(crate::intercom::link_rpc::send_on(&rt, TEST_LINK, "pi/sender", "pi/remote", "body", "", code, None), async {
+                let request = rx.recv().await.unwrap().value;
+                assert_eq!(request["type"], "send");
+                assert_eq!(request["message_id"], code);
+                super::handle_rpc_reply(&rt, TEST_LINK, 1, json!({"type":"error", "id":request["id"], "rpc_reply":true, "code":code, "message":"peer routing error"}));
+            });
+            assert_eq!(reply.unwrap()["status"], code);
+            let state = rt.state.lock().unwrap();
+            assert_eq!(state.messages[code].status, code, "ledger did not advance");
+            assert!(state.messages[code].route_terminal(), "route did not settle: {code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_machine_reports_ambiguous_authenticated_labels() {
+        use super::json;
+        let rt = runtime();
+        let links = [(TEST_LINK, "aaaaaaaa"), (LinkId::Mesh([8; 32]), "bbbbbbbb")];
+        {
+            let mut state = rt.state.lock().unwrap();
+            for (id, fp) in links {
+                let link = state.links.insert(id);
+                link.mesh_raw_name = "same".into();
+                link.mesh_fingerprint = fp.into();
+            }
+            super::restamp_mesh_labels(&mut state);
+        }
+        let error = crate::intercom::link_rpc::call_machine(&rt, "same", json!({"type":"status"})).await.unwrap_err();
+        assert!(error.starts_with("ambiguous machine"), "{error}");
+        assert!(error.contains("same#aaaaaaaa") && error.contains("same#bbbbbbbb"), "{error}");
     }
 
     #[test]
