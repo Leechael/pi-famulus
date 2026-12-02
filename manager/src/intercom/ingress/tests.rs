@@ -320,10 +320,21 @@ fn ingress_ledger_reopen_conflict_and_inclusive_expiry() {
     drop(db);
     let mut db = Ledger::open(&dir.0).unwrap();
     assert!(
+        db.delivered(&uncertain_local_id, "pi/target", 1_000_001)
+            .unwrap()
+            .is_some(),
+        "delivered must recover a state=0 reservation after reopen"
+    );
+    assert_eq!(
+        db.reserve(other.clone(), &semantic, relay.clone(), 1_000_001)
+            .unwrap(),
+        Reservation::Existing(Some(Proven::Delivered))
+    );
+    assert!(
         db.read(&uncertain_local_id, "pi/target", 1_000_001)
             .unwrap()
             .is_some(),
-        "read must recover a state=1 delivery after reopen"
+        "read must upgrade a delivered reservation"
     );
     assert_eq!(
         db.reserve(other, &semantic, relay.clone(), 1_000_001)

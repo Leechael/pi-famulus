@@ -434,22 +434,45 @@ impl Ledger {
         })
     }
 
+    pub(super) fn delivered(
+        &mut self,
+        id: &str,
+        reporter: &str,
+        now: u64,
+    ) -> Result<Option<Attempt>, Unavailable> {
+        self.prove(id, reporter, now, Proven::Delivered)
+    }
+
     pub(super) fn read(
         &mut self,
         id: &str,
         reporter: &str,
         now: u64,
     ) -> Result<Option<Attempt>, Unavailable> {
+        self.prove(id, reporter, now, Proven::Read)
+    }
+
+    fn prove(
+        &mut self,
+        id: &str,
+        reporter: &str,
+        now: u64,
+        proof: Proven,
+    ) -> Result<Option<Attempt>, Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
         // Reporter has already been authenticated at the local Pi/native seam.
-        let attempt = tx.query_row("UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,1,3) RETURNING root,origin,id,path,boundary", params![id,reporter,now as i64], |r| {
+        let sql = match proof {
+            Proven::Delivered => "UPDATE ingress SET state=3 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,1) RETURNING root,origin,id,path,boundary",
+            Proven::Read => "UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,1,3) RETURNING root,origin,id,path,boundary",
+        };
+        let attempt = tx.query_row(sql, params![id,reporter,now as i64], |r| {
             let path: String = r.get(3)?;
             let path = serde_json::from_str(&path).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
             Ok(Attempt { key: Key {root:r.get(0)?, origin:r.get(1)?, id:r.get(2)?}, path, target:reporter.to_owned(), local_id:id.to_owned(), boundary:r.get::<_,i64>(4)? as u64 })
         }).optional().map_err(|_| Unavailable)?;
         let inserted = if let Some(a) = &attempt {
-            queue(&tx, &a.key, &a.target, &a.path, a.boundary, "read")?
+            queue(&tx, &a.key, &a.target, &a.path, a.boundary, proof.as_str())?
         } else {
             false
         };
