@@ -50,7 +50,14 @@ const SESSION_BACKLOG_SQL: &str = concat!(
 );
 
 struct ProcessLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the file description until exec.
+        let _ = self.file.unlock();
+    }
 }
 
 impl ProcessLock {
@@ -66,7 +73,7 @@ impl ProcessLock {
             std::fs::TryLockError::WouldBlock => StoreError::Busy,
             std::fs::TryLockError::Error(_) => StoreError::Unavailable,
         })?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 }
 
@@ -1507,6 +1514,30 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_store_reopens_with_owner_fd_still_inherited() {
+        // Regression: a concurrent fork can retain the lock fd until exec.
+        let dir = crate::relay::tests::TempDir::new();
+        let path = dir.0.join("relay.sqlite3");
+        let clock = Clock::manual_for_test();
+        clock.resume_at(1_000);
+        let first = SqliteStore::open(&path, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let inherited = first.inner._lock.as_ref().unwrap().file.try_clone().unwrap();
+        drop(first);
+        let second = SqliteStore::open(&path, clock.clone(), Policy::default())
+            .await
+            .expect("reopen while the previous owner's fd is inherited");
+        drop(inherited);
+        assert!(matches!(
+            SqliteStore::open(&path, clock, Policy::default()).await,
+            Err(StoreError::Busy)
+        ));
+        drop(second);
+    }
 
     #[test]
     fn sqlite_store_rejects_database_that_cannot_enter_wal_mode() {
