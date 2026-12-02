@@ -5,6 +5,7 @@ use tokio::time::Instant;
 #[derive(Default)]
 pub(in crate::relay) struct Faults {
     pub(in crate::relay) connect: Pause,
+    pub(in crate::relay) ready_write: Pause,
 }
 
 type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);

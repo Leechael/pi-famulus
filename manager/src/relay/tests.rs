@@ -499,6 +499,42 @@ async fn relay_delayed_pre_ready_request_preserves_incumbent() {
 }
 
 #[tokio::test]
+async fn relay_failed_ready_flush_retires_stale_incumbent_without_publishing() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let mut incumbent = fixture.admit().await;
+        while fixture.events.recv().await != Some(Phase::ReadyWritten) {}
+        while fixture.events.try_recv().is_ok() {}
+        let (writing, fail) = fixture.faults.ready_write.arm();
+        let mut replacement = fixture.dial(&fixture.mesh.device, fixture.pin).await.unwrap();
+        replacement.send(text(hello(&fixture.root(), fixture.mesh.credential.as_bytes()))).await.unwrap();
+        writing.await.unwrap();
+        assert_eq!(fixture.generation_and_online(), (2, 1), "replacement commit precedes ready flush");
+        assert!(timeout(Duration::from_millis(30), incumbent.next()).await.is_err(), "incumbent retired before ready flushed or failed");
+        while let Ok(event) = fixture.events.try_recv() {
+            assert_ne!(event, Phase::ActorPublished);
+        }
+        fail.send(false).unwrap();
+        assert!(replacement.next().await.is_none_or(|frame| frame.is_err()));
+        assert!(incumbent.next().await.is_none_or(|frame| frame.is_err()));
+        for _ in 0..2 {
+            loop {
+                let event = fixture.events.recv().await.unwrap();
+                assert_ne!(event, Phase::ActorPublished);
+                if event == Phase::ConnectionEnded { break; }
+            }
+        }
+        assert_eq!(fixture.generation_and_online(), (2, 0));
+        let db = rusqlite::Connection::open(&fixture.db).unwrap();
+        let active: i64 = db.query_row("SELECT COUNT(*) FROM devices WHERE online != 0 OR active_nonce IS NOT NULL OR active_connection_id IS NOT NULL", [], |row| row.get(0)).unwrap();
+        assert_eq!(active, 0, "failed ready left a live Store lease");
+        let _fresh = fixture.admit().await;
+        assert_eq!(fixture.generation_and_online(), (3, 1));
+        fixture.stop().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;
