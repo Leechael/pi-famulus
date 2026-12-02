@@ -65,6 +65,13 @@ impl Request {
     }
 }
 
+pub(super) fn unauthenticated_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Policy,
+        reason: "unauthenticated".into(),
+    }))
+}
+
 pub(super) fn protocol_close() -> Message {
     Message::Close(Some(CloseFrame {
         code: CloseCode::Protocol,

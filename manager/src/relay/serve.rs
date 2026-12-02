@@ -69,7 +69,12 @@ pub(super) async fn run(
                 let spki = tls.peer_spki().to_vec();
                 let mut socket = tls.upgrade(deadline).await.ok()?;
                 let frame = timeout_at(deadline, socket.next()).await.ok()?.ok()?;
-                let principal = roots.admit(Hello::decode(frame)?, &spki, clock.now_ms()).ok()?;
+                let principal = Hello::decode(frame)
+                    .and_then(|hello| roots.admit(hello, &spki, clock.now_ms()).ok());
+                let Some(principal) = principal else {
+                    let _ = timeout_at(deadline, socket.send(wire::unauthenticated_close())).await;
+                    return None;
+                };
                 observer.emit(Phase::MemberVerified);
                 Some((socket, principal))
             } => match result {
