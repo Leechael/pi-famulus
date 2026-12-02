@@ -1042,8 +1042,10 @@ impl Store for SqliteStore {
             }
             let target: Option<(String, i64)> = transaction
                 .query_row(
-                    "SELECT owner_device_id, online FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
-                    params![lease.tenant_id, message.to_session],
+                    "SELECT s.owner_device_id, s.online FROM sessions s JOIN device_manifests m
+                       ON m.tenant_id = s.tenant_id AND m.device_id = s.owner_device_id
+                     WHERE s.tenant_id = ?1 AND s.session_id = ?2 AND m.signed_expires_at_ms > ?3",
+                    params![lease.tenant_id, message.to_session, now],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
