@@ -273,6 +273,7 @@ pub(super) fn direct(
         frame: json!({
             "session_id":target,"body":frame["body"],"from":origin,"reply_to":origin,"from_mode":frame["from_mode"],"message_id":mid,
         }),
+        webhook_ack: None,
     };
     if lanes.push(target, work).is_err() {
         return error("unavailable", "delivery queue full");
