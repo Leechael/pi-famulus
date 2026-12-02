@@ -238,128 +238,186 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
     fixture.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
-    let mut f = Fixture::start().await;
-    let (a, am) = add_member(&mut f, "race-sender");
-    let (b, bm) = add_member(&mut f, "race-recipient");
-    let root = f.mesh.authority.root_spki().to_vec();
-    let (rx_mgr, mut plugin) = manager(&f.temp.0.join("race-rx"), TARGET);
-    let (b_link, mut direct) = install_mesh(&rx_mgr, a.device.spki(), &root, "sender", SOURCE);
-    let recipient = identity::fingerprint(b.device.spki());
-    let receiver = attach(
-        &rx_mgr,
-        Arc::new(Peer {
-            addr: f.addr,
-            pin: f.pin,
-            root: root.clone(),
-            device: Arc::new(b.device),
-            credential: bm.as_bytes().to_vec(),
-            fixture_key: FIXTURE_KEY,
-        }),
-    )
-    .await
-    .unwrap();
-    let mut sender = Client::connect(f.addr, f.pin, &root, &a.device, am.as_bytes())
-        .await
+    use crate::relay::{tests::TempDir, wire::Deliver};
+
+    // Regression: exercise both real ingress paths below the socket. TLS and
+    // relay RPC deadlines are unrelated to the reservation/receipt interleaving.
+    // The adjacent O10 fallback test still exercises pinned relay transport.
+    let dir = TempDir::new();
+    let valid_for = 100_000;
+    let mut origin =
+        identity::RootAuthority::init(&dir.0.join("origin"), "sender", NOW, valid_for).unwrap();
+    let invite = origin
+        .authority
+        .create_invite(NOW, valid_for, vec![])
         .unwrap();
+    let recipient = identity::join_local(
+        &dir.0.join("recipient"),
+        invite.expose_secret(),
+        "recipient",
+        NOW,
+    )
+    .unwrap();
+    let credential = origin
+        .authority
+        .admit_first(
+            recipient.credential.as_bytes(),
+            recipient.device.spki(),
+            NOW,
+            valid_for,
+        )
+        .unwrap();
+    let root = origin.authority.root_spki();
+    let (rx_mgr, mut plugin) = manager(&dir.0.join("race-rx"), TARGET);
+    let (b_link, mut direct) = install_mesh(&rx_mgr, origin.device.spki(), root, "sender", SOURCE);
+    let (commands, _inbox) = mpsc::channel(8);
+    let handle = Handle {
+        config: Arc::new(LinkConfig {
+            root: root.to_vec(),
+            device: Arc::new(recipient.device),
+            credential: credential.as_bytes().to_vec(),
+        }),
+        crypto: Crypto::Fixture(FIXTURE_KEY),
+        directory: Arc::new(Mutex::new(
+            Directory::open(root, &rx_mgr.cfg.state_dir.join("mesh"), Vec::new()).unwrap(),
+        )),
+        identity_stamp: identity::mesh_stamp(&rx_mgr.cfg.state_dir),
+        scope: "pinned-relay".into(),
+        generation: 1,
+        commands,
+    };
     let lanes = engine::delivery_lanes(&rx_mgr);
     let body = "race body";
-    let mid = "race-mid";
-    let r = Routing {
-        message_id: mid.into(),
-        expected_recipient_device_id: recipient,
-        to_session: TARGET.into(),
-        from_session: None,
-        reply_to: None,
-        from_mode: "bypass".into(),
-        created_at_ms: NOW,
-        expires_at_ms: NOW + 5000,
+    let direct_frame = |mid| {
+        json!({"type":"send","id":"rpc","to":TARGET,"body":body,"message_id":mid,
+               "from_mode":"bypass","created_at_ms":NOW,"expires_at_ms":NOW+5000})
     };
-    let p = json!({"type":"send","id":"rpc","to":TARGET,"body":body,"message_id":mid,"from_mode":"bypass","created_at_ms":NOW,"expires_at_ms":NOW+5000});
+    let relay_copy = |mid: &str| {
+        let routing = Routing {
+            message_id: mid.into(),
+            expected_recipient_device_id: identity::fingerprint(handle.config.device.spki()),
+            to_session: TARGET.into(),
+            from_session: None,
+            reply_to: None,
+            from_mode: "bypass".into(),
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 5000,
+        };
+        let submission = Submission::sign(
+            root,
+            &origin.device,
+            origin.credential.as_bytes(),
+            routing.clone(),
+            &fixture_seal(&FIXTURE_KEY, body.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let deliver = Deliver {
+            origin_device_id: identity::fingerprint(origin.device.spki()),
+            member: submission.member,
+            dispatch_deadline_ms: routing.expires_at_ms,
+            routing,
+            opaque: submission.opaque,
+        };
+        validate_fixture(&rx_mgr, &handle, &FIXTURE_KEY, deliver).unwrap()
+    };
+
+    let receipts = || {
+        rx_mgr
+            .with_ingress(|ledger| ledger.receipts(&handle.scope, NOW))
+            .unwrap()
+            .unwrap()
+    };
+    let mid = "race-mid";
     assert_eq!(
-        handle_mesh_send(&rx_mgr, b_link, 1, &p, &lanes).await["status"],
+        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes).await["status"],
         "accepted"
     );
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
     let local_id = str_field(&local.value, "message_id").to_owned();
-    let sub = Submission::sign(
-        &root,
-        &a.device,
-        am.as_bytes(),
-        r.clone(),
-        &fixture_seal(&FIXTURE_KEY, body.as_bytes()).unwrap(),
-    )
-    .unwrap();
-    let outcome = call(
-        &mut sender,
-        Request::Send {
-            v: VERSION,
-            id: rpc_id(),
-            submission: sub,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(outcome, Outcome::Accepted { .. }));
+    let (verified, label, frame) = relay_copy(mid);
+    let path = verified.path.clone();
+    let mut duplicate = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
+    assert!(
+        futures_util::poll!(&mut duplicate).is_pending(),
+        "relay copy must wait while the direct write is unsettled"
+    );
+    assert!(plugin.try_recv().is_err());
+    assert!(direct.try_recv().is_err());
+    assert!(receipts().is_empty());
+
     local.written.unwrap().send(Ok(())).unwrap();
-    assert_eq!(next(&mut direct).await.value["status"], "delivered");
-    wait_status(&f, mid, "delivered").await;
+    duplicate.await;
+    let delivered = next(&mut direct).await.value;
+    assert_eq!(delivered["message_id"], mid);
+    assert_eq!(delivered["status"], "delivered");
     assert!(plugin.try_recv().is_err());
     rx_mgr.local_receipt(&local_id, TARGET, "read").await;
     let read = next(&mut direct).await.value;
     assert_eq!(read["message_id"], mid);
     assert_eq!(read["status"], "read");
-    assert_eq!(status(&f, mid).as_deref(), Some("delivered"));
-
-    // This time the original was settled before the relay copy even existed.
-    // Reopen the recipient's ledger before allowing the copy onto the relay.
-    let mid = "reopen-mid";
-    let mut frame = p.clone();
-    frame["message_id"] = json!(mid);
+    let outbox = receipts();
     assert_eq!(
-        handle_mesh_send(&rx_mgr, b_link, 1, &frame, &lanes).await["status"],
+        outbox.len(),
+        1,
+        "direct read must not advance the relay receipt"
+    );
+    assert_eq!(outbox[0].route.0.id, mid);
+    assert_eq!(outbox[0].route.1, TARGET);
+    assert_eq!(outbox[0].route.2, path);
+    assert_eq!(outbox[0].status, "delivered");
+
+    // Flip the winner: reserve from the relay first, then race a direct copy.
+    let mid = "relay-first";
+    let (verified, label, frame) = relay_copy(mid);
+    let path = verified.path.clone();
+    let mut first = std::pin::pin!(rx_mgr.inject_replay(verified.clone(), &label, &frame));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let local = next(&mut plugin).await;
+    assert_eq!(local.value["body"], body);
+    assert_eq!(
+        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes).await["status"],
         "accepted"
     );
-    let local = next(&mut plugin).await;
     local.written.unwrap().send(Ok(())).unwrap();
-    assert_eq!(next(&mut direct).await.value["message_id"], mid);
+    first.await;
+    let delivered = next(&mut direct).await.value;
+    assert_eq!(delivered["message_id"], mid);
+    assert_eq!(delivered["status"], "delivered");
+    assert!(plugin.try_recv().is_err());
+    let outbox = receipts();
+    assert_eq!(outbox.len(), 2);
+    let got = outbox
+        .iter()
+        .find(|receipt| receipt.route.0.id == mid)
+        .unwrap();
+    assert_eq!(got.route.2, path);
+    assert_eq!(got.status, "delivered");
+
+    // Acknowledge the pending relay receipt, then reopen and replay the same
+    // envelope. The result must be re-enqueued on its original relay route.
+    rx_mgr
+        .with_ingress(|ledger| ledger.ack(&handle.scope, got))
+        .unwrap()
+        .unwrap();
     rx_mgr.state.lock().unwrap().incoming.replay.ledger.take();
-    let routing = Routing {
-        message_id: mid.into(),
-        ..r
-    };
-    let sub = Submission::sign(
-        &root,
-        &a.device,
-        am.as_bytes(),
-        routing,
-        &fixture_seal(&FIXTURE_KEY, body.as_bytes()).unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        call(
-            &mut sender,
-            Request::Send {
-                v: VERSION,
-                id: rpc_id(),
-                submission: sub
-            }
-        )
-        .await
-        .unwrap(),
-        Outcome::Accepted { .. }
-    ));
-    wait_status(&f, mid, "delivered").await;
+    rx_mgr.inject_replay(verified, &label, &frame).await;
     assert!(
         plugin.try_recv().is_err(),
         "reopened ledger allowed relay replay"
     );
     assert!(
         direct.try_recv().is_err(),
-        "relay duplicate emitted a direct receipt"
+        "relay replay emitted a direct receipt"
     );
-    receiver.stop().await;
-    f.stop().await;
+    let outbox = receipts();
+    assert_eq!(outbox.len(), 2);
+    let got = outbox
+        .iter()
+        .find(|receipt| receipt.route.0.id == mid)
+        .unwrap();
+    assert_eq!(got.route.2, path);
+    assert_eq!(got.status, "delivered");
 }
