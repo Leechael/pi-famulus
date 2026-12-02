@@ -991,6 +991,35 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
 }
 
 #[test]
+fn mesh_herdr_explicit_machine_only_resolves_its_own_rows() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    herdr.set_panes(vec![json!({
+        "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","agent":"pi",
+        "agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"shared"}
+    })]);
+    start_mesh_root_leaf(&mut root, &mut leaf, herdr.path.to_str().unwrap());
+    let _remote = register_in_pane(&root, "shared", "prod", "pane-one");
+    let deadline = leaf.deadline(TIMEOUT);
+    while !leaf.sessions().iter().any(|row| row["id"] == "pi/shared" && row["name"] == "prod" && row["machine_id"] == "rooty") {
+        assert!(deadline.alive(), "root session never listed on leaf");
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
+    }
+    let _staging = register_in_pane(&leaf, "shared", "staging", "local-pane");
+    leaf.wait_session("pi/shared");
+    assert!(leaf.sessions().iter().any(|row| row["id"] == "pi/shared" && row["name"] == "staging"));
+
+    let mut cli = leaf.connect();
+    let wrong_name = cli.call(json!({"op":"agent_keys","to":"staging","machine":"rooty","keys":["c"]}));
+    assert_eq!(wrong_name["error"], "unavailable: unknown session \"staging\"", "{wrong_name}");
+    assert_no_herdr_method(&herdr, &["agent.send_keys"]);
+    cli.ok(json!({"op":"agent_keys","to":"prod","machine":"rooty","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"], json!({"target":"pane-one","keys":["Enter"]}));
+}
+
+#[test]
 fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();

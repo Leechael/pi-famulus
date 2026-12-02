@@ -776,6 +776,8 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
         None
     } else if qualified {
         Some(resolve_target(rt, session_target, false).await?)
+    } else if !machine.is_empty() {
+        rt.resolve_directory_target(requested, Some(machine)).await.ok()
     } else {
         rt.resolve_with_link(requested).await.ok()
     };
