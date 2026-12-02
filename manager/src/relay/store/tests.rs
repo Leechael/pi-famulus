@@ -1,4 +1,7 @@
-use super::sqlite::SqliteStore;
+use super::sqlite::{
+    relay_connect::{Faults, RelayStore},
+    SqliteStore,
+};
 use super::*;
 use crate::clock::Clock;
 use crate::intercom::prekey::{CLOCK_SKEW_MS, QUEUE_TTL_MS};
@@ -437,6 +440,64 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
             ..
         })]
     ));
+}
+
+#[tokio::test]
+async fn relay_candidate_scan_defers_raw_time_to_exact_claim_and_persists_expiry() {
+    let path = TestPath::new("candidate-floor");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(
+            &sender,
+            NewMessage {
+                signed_expires_at_ms: 1_500,
+                ..message("expires-after-scan", "pi/recipient", b"secret-payload")
+            },
+        )
+        .await
+        .unwrap();
+    confirm_submit(&store, &sender, &outcome).await;
+    let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
+
+    clock.resume_at(1_500);
+    let candidates = relay.delivery_candidates(&recipient, None).await.unwrap();
+    assert_eq!(candidates.len(), 1, "metadata scan sampled unpersisted raw time");
+    assert_eq!(candidates[0].message_id, "expires-after-scan");
+    assert_eq!(candidates[0].origin_device_id, "sender");
+    assert_eq!(candidates[0].to_session, "pi/recipient");
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    assert_eq!(connection.query_row(
+        "SELECT floor_ms FROM trusted_store_time", [], |row| row.get::<_, i64>(0),
+    ).unwrap(), 1_000, "read-only candidate scan advanced trusted time");
+    assert_eq!(connection.query_row(
+        "SELECT status FROM messages WHERE message_id='expires-after-scan'", [],
+        |row| row.get::<_, String>(0),
+    ).unwrap(), "accepted", "metadata scan transitioned message state");
+
+    let candidate = candidates[0].clone();
+    assert!(relay.claim_delivery(&recipient, candidate.clone()).await.unwrap().is_none(),
+        "authoritative claim returned an expired body");
+    assert_eq!(connection.query_row(
+        "SELECT floor_ms FROM trusted_store_time", [], |row| row.get::<_, i64>(0),
+    ).unwrap(), 1_500, "authoritative claim did not persist its raw time sample");
+    assert_eq!(connection.query_row(
+        "SELECT status FROM messages WHERE message_id='expires-after-scan'", [],
+        |row| row.get::<_, String>(0),
+    ).unwrap(), "expired");
+
+    clock.resume_at(1_000);
+    assert!(relay.delivery_candidates(&recipient, None).await.unwrap().is_empty(),
+        "rollback revived an expired candidate");
+    assert!(relay.claim_delivery(&recipient, candidate).await.unwrap().is_none(),
+        "rollback revived an expired exact claim");
 }
 
 #[tokio::test]

@@ -520,13 +520,14 @@ fn persist_store_time(db: &mut Connection, clock: &Clock) -> Result<i64, StoreEr
 
 fn read_transaction<T>(
     db: &mut Connection,
-    clock: &Clock,
     operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
         .map_err(map_sql_error)?;
-    let now = checked_i64(clock.now_ms())?.max(store_time_floor(&tx)?);
+    // Read-only scans may use only the durable horizon. Sampling a newer raw
+    // clock value without persisting it would make rollback revive exclusions.
+    let now = store_time_floor(&tx)?;
     let result = operation(&tx, now)?;
     tx.commit().map_err(map_sql_error)?;
     Ok(result)
