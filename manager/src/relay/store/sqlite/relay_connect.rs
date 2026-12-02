@@ -97,7 +97,6 @@ impl RelayStore {
         after: Option<DeliveryCandidate>,
     ) -> Result<Vec<DeliveryCandidate>, StoreError> {
         let lease = lease.clone();
-        let clock = self.db.clock.clone();
         let (after_created, after_message, after_origin) = match after {
             Some(candidate) => (
                 Some(checked_i64(candidate.created_at_ms)?),
@@ -106,7 +105,7 @@ impl RelayStore {
             ),
             None => (None, String::new(), String::new()),
         };
-        self.db.run(move |db| read_transaction(db, &clock, |tx, now| {
+        self.db.run(move |db| read_transaction(db, |tx, now| {
             verify_live_lease(tx, &lease, now)?;
             let mut statement = tx.prepare(concat!(
                 "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
@@ -241,8 +240,7 @@ impl RelayStore {
         after_event_id: Option<i64>,
     ) -> Result<Vec<ReceiptCandidate>, StoreError> {
         let lease = lease.clone();
-        let clock = self.db.clock.clone();
-        self.db.run(move |db| read_transaction(db, &clock, |tx, now| {
+        self.db.run(move |db| read_transaction(db, |tx, now| {
             verify_live_lease(tx, &lease, now)?;
             let mut statement = tx.prepare(concat!(
                 "SELECT events.id, events.message_id,
@@ -599,6 +597,69 @@ mod tests {
                 signed_bytes: b"credential".to_vec(),
             },
         }
+    }
+
+    #[test]
+    fn policy_candidate_types_are_metadata_only() {
+        // Exhaustive destructuring is deliberate: adding a payload,
+        // submission, or proof body to any scan candidate must break this test.
+        let DeliveryCandidate {
+            message_id,
+            origin_device_id,
+            to_session,
+            created_at_ms,
+        } = DeliveryCandidate {
+            message_id: "message".into(),
+            origin_device_id: "origin".into(),
+            to_session: "session".into(),
+            created_at_ms: 1,
+        };
+        assert_eq!(
+            (message_id, origin_device_id, to_session, created_at_ms),
+            ("message".into(), "origin".into(), "session".into(), 1)
+        );
+
+        let ReceiptCandidate {
+            event_id,
+            message_id,
+            recipient_device_id,
+            to_session,
+        } = ReceiptCandidate {
+            event_id: 2,
+            message_id: "receipt".into(),
+            recipient_device_id: Some("recipient".into()),
+            to_session: Some("session".into()),
+        };
+        assert_eq!(
+            (event_id, message_id, recipient_device_id, to_session),
+            (
+                2,
+                "receipt".into(),
+                Some("recipient".into()),
+                Some("session".into())
+            )
+        );
+
+        let super::super::endpoints::EndpointCandidate {
+            position,
+            endpoint,
+            origin,
+            message_id,
+        } = super::super::endpoints::EndpointCandidate {
+            position: 3,
+            endpoint: "endpoint".into(),
+            origin: "origin".into(),
+            message_id: "endpoint-message".into(),
+        };
+        assert_eq!(
+            (position, endpoint, origin, message_id),
+            (
+                3,
+                "endpoint".into(),
+                "origin".into(),
+                "endpoint-message".into()
+            )
+        );
     }
 
     async fn reopen(path: &TestPath, clock: &Clock) -> SqliteStore {

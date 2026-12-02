@@ -174,9 +174,8 @@ mod inbox {
             lease: &ConnectionLease,
             after_position: Option<i64>,
         ) -> Result<Vec<EndpointCandidate>, StoreError> {
-            let clock = self.clock.clone();
             let lease = lease.clone();
-            self.run(move |database| read_transaction(database, &clock, |tx, now| {
+            self.run(move |database| read_transaction(database, |tx, now| {
                 verify_live_lease(tx, &lease, now)?;
                 let generation = checked_i64(lease.generation)?;
                 let mut statement = tx.prepare(
