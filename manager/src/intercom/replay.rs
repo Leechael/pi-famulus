@@ -52,6 +52,28 @@ pub(super) enum InjectionOutcome {
 }
 
 impl Runtime {
+    pub(super) fn has_ingress_store(&self) -> bool {
+        self.cfg.state_dir.join("mesh").join("device-ingress.sqlite3").exists()
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub(crate) async fn collect_ingress_for_test_clock(self: &Shared) -> Result<(), &'static str> {
+        if self.has_ingress_store() {
+            let rt = self.clone();
+            let result = tokio::task::spawn_blocking(move || rt.with_ingress(|db| db.floor(rt.clock.now_ms())).and_then(|r| r)).await;
+            if !matches!(result, Ok(Ok(_))) {
+                return Err("cannot collect ingress on manual clock advance");
+            }
+            self.persistence.receipts.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) fn ingress_forward_jump(&self) -> Option<u64> {
+        // Status (also available over the mesh) must not queue behind writes.
+        self.persistence.ledger.try_lock().ok()?.as_ref()?.forward_jump().ok()
+    }
+
     pub(super) fn with_ingress<T>(
         &self,
         f: impl FnOnce(&mut Ledger) -> T,

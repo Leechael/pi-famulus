@@ -974,7 +974,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         hello.kind,
         RequestKind::ClockStatus | RequestKind::ClockAdvance { .. }
     ) {
-        respond(&tx, &hello.id, handle_clock(&state, &hello.kind)).await;
+        respond(&tx, &hello.id, handle_clock(&state, &hello.kind).await).await;
         return;
     }
     #[cfg(feature = "test-clock")]
@@ -2102,7 +2102,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::Upgrade => respond(&tx, &id, handle_upgrade(&state, conn_id)).await,
         #[cfg(feature = "test-clock")]
         ref k @ (RequestKind::ClockStatus | RequestKind::ClockAdvance { .. }) => {
-            respond(&tx, &id, handle_clock(&state, k)).await
+            respond(&tx, &id, handle_clock(&state, k).await).await
         }
         #[cfg(feature = "test-clock")]
         RequestKind::DebugCrash => std::process::exit(101),
@@ -2134,7 +2134,7 @@ fn spawn_test_owner_watch(home: &std::path::Path) {
 
 /// Test-only: inspect or advance the manual clock (`test-clock` feature).
 #[cfg(feature = "test-clock")]
-fn handle_clock(
+async fn handle_clock(
     state: &Shared,
     req: &RequestKind,
 ) -> Result<crate::clock::ClockStatus, ProtoError> {
@@ -2146,7 +2146,14 @@ fn handle_clock(
         ));
     };
     let mut status = match req {
-        RequestKind::ClockAdvance { ms } => m.advance(*ms),
+        RequestKind::ClockAdvance { ms } => {
+            let status = m.advance(*ms);
+            if let Some(rt) = current_intercom_rt(state) {
+                rt.collect_ingress_for_test_clock().await
+                    .map_err(|message| ProtoError::new(E_INTERNAL, message))?;
+            }
+            status
+        },
         _ => m.status(),
     };
     status.dropped_oversized_frames = OVERSIZED_DROPPED.load(std::sync::atomic::Ordering::SeqCst);

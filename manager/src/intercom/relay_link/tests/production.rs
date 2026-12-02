@@ -107,6 +107,93 @@ fn row(f: &Fixture, sql: &str, id: &str) -> bool {
         .unwrap()
 }
 
+#[tokio::test]
+async fn idle_relay_does_not_rewrite_persistence() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, device) = manager_config(&mut f, "idle", pin);
+    let clock = clock();
+    let bridge = intercom::start(cfg.clone(), clock.clone()).await.unwrap();
+    relay_status(&cfg, |s| s["status"] == "connected").await;
+    let mesh = cfg.state_dir.join("mesh");
+    let sequence = mesh.join("relay-manifest.sequence");
+    let previous = std::fs::read(&sequence).unwrap();
+    let plugin = Plugin::connect(&cfg, SOURCE).await;
+    // A real directory change must still be published.
+    wait_row(&f, "SELECT EXISTS(SELECT 1 FROM sessions WHERE owner_device_id=?1)", &device).await;
+    let published = std::fs::read(&sequence).unwrap();
+    assert_ne!(previous, published);
+    let db = Database::open(mesh.join("device-ingress.sqlite3")).unwrap();
+    let floor = || db.query_row("SELECT floor FROM meta", [], |r| r.get::<_, i64>(0)).unwrap();
+    let persisted_floor = floor();
+    clock.manual().unwrap().advance(50);
+    tokio::time::sleep(Duration::from_millis(3400)).await;
+    assert_eq!(std::fs::read(&sequence).unwrap(), published, "idle manifest write");
+    assert_eq!(floor(), persisted_floor, "idle ingress write");
+    drop(plugin);
+    bridge.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn slow_ingress_persistence_leaves_local_registration_responsive() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, _) = manager_config(&mut f, "slow", pin);
+    let bridge = intercom::start(cfg.clone(), clock()).await.unwrap();
+    relay_status(&cfg, |s| s["status"] == "connected").await;
+    let rt = bridge.runtime.clone();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (resume, stalled) = std::sync::mpsc::channel();
+    let persistence = tokio::task::spawn_blocking(move || {
+        rt.with_ingress(|db| {
+            let _ = entered.send(());
+            if stalled.recv_timeout(Duration::from_secs(5)).is_ok() {
+                db.floor(NOW + 1).unwrap();
+            }
+        }).unwrap();
+    });
+    started.await.unwrap();
+    // Span the periodic endpoint poll, which must also stay off the runtime worker.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let plugin = tokio::time::timeout(Duration::from_secs(1), Plugin::connect(&cfg, SOURCE)).await;
+    resume.send(()).unwrap();
+    persistence.await.unwrap();
+    drop(plugin.expect("blocked ingress persistence prevented local registration"));
+    bridge.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn manual_clock_collects_endpoint_tables_and_reports_only_the_persisted_jump() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, _) = manager_config(&mut f, "clock", pin);
+    let clock = clock();
+    let bridge = intercom::start(cfg.clone(), clock.clone()).await.unwrap();
+    relay_status(&cfg, |s| s["status"] == "connected").await;
+    let db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    db.execute_batch("INSERT INTO endpoint_post VALUES ('root','owner','origin','one',X'00',1000001,NULL);
+        INSERT INTO endpoint_submission VALUES ('scope','two','session','binding',1000001,'delivered',1000000);
+        INSERT INTO endpoint_ingress VALUES ('three','source',1000001,'delivered',1000000);").unwrap();
+    let delta = 2 * crate::intercom::prekey::QUEUE_TTL_MS;
+    clock.manual().unwrap().advance(delta);
+    bridge.runtime.collect_ingress_for_test_clock().await.unwrap();
+    for table in ["endpoint_post", "endpoint_submission", "endpoint_ingress"] {
+        let rows: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    let status = bridge.runtime.status_report().await;
+    assert_eq!(status["ingress_floor_forward_jump_ms"], delta);
+    assert!(!status.to_string().contains("scope"));
+    bridge.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
+
 type Database = rusqlite::Connection;
 
 async fn wait_row(f: &Fixture, sql: &str, id: &str) {
@@ -313,6 +400,7 @@ fn link_config(cfg: &Config) -> Arc<LinkConfig> {
 
 fn make_handle(cfg: &Config, config: Arc<LinkConfig>, keys: Arc<e2ee::Keys>) -> Handle {
     Handle {
+        published: Default::default(),
         identity_stamp: identity::mesh_stamp(&cfg.state_dir),
         directory: Arc::new(Mutex::new(
             Directory::open(&config.root, &cfg.state_dir.join("mesh"), vec![]).unwrap(),
