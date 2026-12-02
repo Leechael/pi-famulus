@@ -13,7 +13,7 @@ const DEDUP_LIMIT: usize = 4096;
 #[derive(Clone)]
 struct Injected {
     target: String,
-    unknown: Option<String>,
+    error: Option<String>,
 }
 #[derive(Default)]
 pub struct InjectionDedup {
@@ -38,6 +38,8 @@ struct Inflight {
 pub struct CarriedInjection {
     pub id: String,
     pub target: String,
+    // Keep the carried field name for compatibility; webhook failures are
+    // terminal too, so the value need not describe an unknown outcome.
     #[serde(default)]
     pub unknown: Option<String>,
 }
@@ -52,7 +54,7 @@ impl InjectionDedup {
             }
             let injected = Injected {
                 target: entry.target,
-                unknown: entry.unknown,
+                error: entry.unknown,
             };
             if dedup.seen.insert(entry.id.clone(), injected).is_some() {
                 dedup.order.retain(|seen| *seen != entry.id);
@@ -75,14 +77,14 @@ impl InjectionDedup {
                 Some(CarriedInjection {
                     id: id.clone(),
                     target: entry.target.clone(),
-                    unknown: entry.unknown.clone(),
+                    unknown: entry.error.clone(),
                 })
             })
             .collect()
     }
 }
 impl State {
-    pub(super) fn remember_injection(&mut self, id: &str, target: &str, unknown: Option<String>) {
+    pub(super) fn remember_injection(&mut self, id: &str, target: &str, error: Option<String>) {
         if id.is_empty() {
             return;
         }
@@ -91,7 +93,7 @@ impl State {
         } = self;
         let entry = Injected {
             target: target.into(),
-            unknown,
+            error,
         };
         if incoming.seen.insert(id.into(), entry).is_some() {
             incoming.order.retain(|seen| seen != id);
@@ -110,6 +112,31 @@ impl State {
         }
     }
 }
+impl InjectionDedup {
+    fn check_identity(&self, mid: &str, target: &str, source: InjectionSource) -> Result<(), String> {
+        if let Some(seen) = self.seen.get(mid).filter(|seen| seen.target != target) {
+            return Err(format!(
+                "injection identity conflict: message id {mid:?} is already settled for target {:?}",
+                seen.target
+            ));
+        }
+        if let Some(inflight) = self.inflight.get(mid).filter(|entry| entry.target != target) {
+            return Err(format!(
+                "injection identity conflict: message id {mid:?} is already in flight for target {:?}",
+                inflight.target
+            ));
+        }
+        if self.sources.get(mid).is_some_and(|existing| *existing != InjectionSource::Unknown && *existing != source) {
+            return Err("injection source identity conflict".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_link_identity(&self, mid: &str, target: &str, link: LinkId) -> Result<(), String> {
+        self.check_identity(mid, target, InjectionSource::Link(link))
+    }
+}
+
 struct InjectionAttempt<'a> {
     runtime: &'a super::Runtime,
     id: String,
@@ -125,15 +152,15 @@ impl Drop for InjectionAttempt<'_> {
         let inflight = state.incoming.inflight.remove(&self.id);
         // The target's own read can beat the write ack; it settles the outcome.
         let read = inflight.as_ref().is_some_and(|inflight| inflight.read);
-        let unknown = match self.outcome.take() {
+        let settled = match self.outcome.take() {
             _ if read => Some(None),
             Some(Ok(())) => Some(None),
-            Some(Err(error)) if error.contains("outcome unknown") => Some(Some(error)),
+            Some(Err(error)) if self.target.starts_with("webhook/") || error.contains("outcome unknown") => Some(Some(error)),
             Some(Err(_)) => None,
             None => Some(Some("injection outcome unknown: cancelled".into())),
         };
-        if let Some(unknown) = unknown {
-            state.remember_injection(&self.id, &self.target, unknown);
+        if let Some(error) = settled {
+            state.remember_injection(&self.id, &self.target, error);
         } else {
             state.incoming.sources.remove(&self.id);
         }
@@ -194,40 +221,14 @@ impl super::Runtime {
         let mut attempt = loop {
             let waiter = {
                 let mut state = self.state.lock().unwrap();
-                let seen = state.incoming.seen.get(mid).cloned();
-                if let Some(seen) = &seen {
-                    if seen.target != id {
-                        return Err(format!(
-                            "injection identity conflict: message id {mid:?} is already settled for target {:?}",
-                            seen.target
-                        ));
-                    }
-                }
-                let waiter = if let Some(inflight) = state.incoming.inflight.get(mid) {
-                    if inflight.target != id {
-                        return Err(format!(
-                            "injection identity conflict: message id {mid:?} is already in flight for target {:?}",
-                            inflight.target
-                        ));
-                    }
-                    Some(inflight.done.subscribe())
-                } else {
-                    None
-                };
+                state.incoming.check_identity(mid, id, source)?;
+                let waiter = state.incoming.inflight.get(mid).map(|entry| entry.done.subscribe());
                 if !mid.is_empty() {
-                    match state.incoming.sources.get(mid) {
-                        Some(InjectionSource::Unknown) | None => {
-                            state.incoming.sources.insert(mid.to_string(), source);
-                        }
-                        Some(existing) if *existing != source => {
-                            return Err("injection source identity conflict".into())
-                        }
-                        Some(_) => {}
-                    }
+                    state.incoming.sources.insert(mid.to_string(), source);
                 }
-                if let Some(seen) = seen {
-                    state.remember_injection(mid, &seen.target, seen.unknown.clone());
-                    return seen.unknown.map_or(Ok("delivered".into()), Err);
+                if let Some(seen) = state.incoming.seen.get(mid).cloned() {
+                    state.remember_injection(mid, &seen.target, seen.error.clone());
+                    return seen.error.map_or(Ok("delivered".into()), Err);
                 }
                 if waiter.is_none() && !mid.is_empty() {
                     state.incoming.inflight.insert(
@@ -1650,7 +1651,7 @@ mod tests {
             .find(|entry| entry.id == "spans-upgrade")
             .expect("an injection still writing at upgrade must be carried");
         assert_eq!(entry.target, "pi/target");
-        assert!(entry.unknown.is_some());
+        assert!(entry.error.is_some());
     }
 
     #[tokio::test]
@@ -1718,10 +1719,10 @@ mod tests {
         let restored = InjectionDedup::from_carried(carried);
         assert_eq!(restored.order, ["delivered", "unknown"]);
         assert_eq!(restored.seen["delivered"].target, "pi/target");
-        assert_eq!(restored.seen["delivered"].unknown, None);
+        assert_eq!(restored.seen["delivered"].error, None);
         assert_eq!(restored.seen["unknown"].target, "pi/other");
         assert_eq!(
-            restored.seen["unknown"].unknown.as_deref(),
+            restored.seen["unknown"].error.as_deref(),
             Some("outcome unknown")
         );
     }

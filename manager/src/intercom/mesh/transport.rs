@@ -2350,9 +2350,13 @@ async fn dispatch_frame(
             Ok(())
         }
         "send" => {
-            let ack = handle_mesh_send(rt, id, generation, &v, deliveries).await;
+            let mut ack_gate = None;
+            let ack = handle_mesh_send(rt, id, generation, &v, deliveries, &mut ack_gate).await;
             let protocol_error = ack["code"] == "protocol";
             enqueue_write(out, Message::Text(ack.to_string().into())).await.map_err(|_| DispatchError::Write)?;
+            if let Some(ack_ready) = ack_gate {
+                let _ = ack_ready.send(());
+            }
             if protocol_error { Err(DispatchError::Protocol) } else { Ok(()) }
         }
         "status"
@@ -2529,6 +2533,7 @@ async fn handle_mesh_send(
     generation: u64,
     v: &Value,
     deliveries: &engine::Lanes<engine::MeshDelivery>,
+    ack_gate: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Value {
     let req_id = v["id"].clone();
     let mid = str_field(v, "message_id");
@@ -2593,21 +2598,26 @@ async fn handle_mesh_send(
     }
     // Only an exact local webhook ID may opt into a plaintext hop.
     if to.strip_prefix("webhook/").is_some_and(|name| rt.cfg.endpoints.iter().any(|ep| ep.name == name)) {
-        let target = json!({"id":to,"harness":"webhook"});
-        let frame = json!({"message_id":mid,"from":label,"body":v["body"]});
-        let status = match rt.inject_from_link(id, &target, frame, "", false, None).await {
-            Ok(status) => status,
-            Err(message) if message.starts_with("injection identity conflict:")
-                || message == "injection source identity conflict" => return error("refused", &message),
-            Err(message) if message.contains("outcome unknown") => "unknown".into(),
-            Err(_) => "dropped".into(),
+        if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
+            return error("refused", &message);
+        }
+        let (ack_ready, webhook_ack) = tokio::sync::oneshot::channel();
+        let delivery = engine::MeshDelivery {
+            from_link: id,
+            peer_label: label,
+            frame: json!({"to":to,"message_id":mid,"body":v["body"]}),
+            webhook_ack: Some(webhook_ack),
         };
+        if deliveries.push(to, delivery).is_err() {
+            return error("unavailable", "delivery queue full");
+        }
+        *ack_gate = Some(ack_ready);
         return json!({
             "type": "send",
             "id": req_id,
             "rpc_reply": true,
             "message_id": mid,
-            "status": status,
+            "status": "accepted",
             "last_hop": "unencrypted"
         });
     }
@@ -2630,6 +2640,7 @@ async fn handle_mesh_send(
         from_link: id,
         peer_label: label,
         frame: deliver,
+        webhook_ack: None,
     }).is_err() {
         return error("unavailable", "delivery queue full");
     }
@@ -3303,7 +3314,7 @@ mod tests {
             state.remember_injection(poisoned_id, "webhook/other", None);
         }
         let send = json!({"type":"send","id":"conflict","message_id":poisoned_id,"to":"webhook/hook","body":"body"});
-        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries).await;
+        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries, &mut None).await;
         assert_eq!(response["code"], "refused", "{response}");
         assert!(response["message"].as_str().unwrap().starts_with("injection identity conflict:"));
     }
@@ -3315,19 +3326,24 @@ mod tests {
             name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
         });
         let id = LinkId::Mesh([1; 32]);
+        let (writer, mut receipts) = tokio::sync::mpsc::channel(1);
         {
             let mut state = rt.state.lock().unwrap();
             let connection = &mut state.links.insert(id).connection;
             connection.generation = 1;
-            connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            connection.writer = Some(writer);
             state.remember_injection("mid", "webhook/hook", Some("injection outcome unknown: cancelled".into()));
         }
-        let response = super::handle_mesh_send(&rt, id, 1,
-            &super::json!({"type":"send","id":"retry","to":"webhook/hook","message_id":"mid","body":"body"}),
-            &super::engine::delivery_lanes(&rt),
-        ).await;
-        assert_eq!(response["status"], "unknown", "{response}");
-        assert_eq!(response["last_hop"], "unencrypted", "{response}");
+        let work = new_work(&rt);
+        let (out, mut outgoing) = tokio::sync::mpsc::channel(1);
+        assert!(super::dispatch_frame(&rt, &out, id, 1, &work.deliveries,
+            super::json!({"type":"send","id":"retry","to":"webhook/hook","message_id":"mid","body":"body"}),
+        ).await.is_ok());
+        let ack = socket_text_until(&mut outgoing, |frame| frame["id"] == "retry").await;
+        assert_eq!(ack["status"], "accepted", "{ack}");
+        assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
+        let receipt = tokio::time::timeout(Duration::from_secs(1), receipts.recv()).await.unwrap().unwrap().value;
+        assert_eq!(receipt["status"], "unknown", "{receipt}");
     }
 
     #[tokio::test]
@@ -3341,6 +3357,7 @@ mod tests {
             1,
             &super::json!({"type":"send","as":null,"to":"pi/no-target","message_id":"mid"}),
             &super::engine::delivery_lanes(&rt),
+            &mut None,
         ).await;
         assert_eq!(response["code"], "refused", "{response}");
     }

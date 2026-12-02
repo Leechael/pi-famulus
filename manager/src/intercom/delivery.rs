@@ -165,6 +165,7 @@ pub(super) struct MeshDelivery {
     pub(super) from_link: LinkId,
     pub(super) peer_label: String,
     pub(super) frame: Value,
+    pub(super) webhook_ack: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
@@ -196,7 +197,10 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     };
     let rt = rt.clone();
     handle.spawn(async move {
-        for MeshDelivery { from_link, frame, .. } in frames {
+        for MeshDelivery { from_link, frame, webhook_ack, .. } in frames {
+            if let Some(ack) = webhook_ack {
+                let _ = ack.await;
+            }
             let mid = str_field(&frame, "message_id");
             if !mid.is_empty() {
                 send_receipt(&rt, from_link, mid, deliver_target(&frame), "dropped").await;
@@ -225,9 +229,24 @@ pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, targe
 // agent_read/agent_wait expose local session state and terminal contents.
 pub(super) const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
 async fn deliver(rt: Shared, delivery: MeshDelivery) {
-    let MeshDelivery { from_link: link_id, peer_label: label, frame: v } = delivery;
+    let MeshDelivery { from_link: link_id, peer_label: label, frame: v, webhook_ack } = delivery;
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
+    if let Some(ack) = webhook_ack {
+        // Enqueue the ACK before the receipt can reach the socket writer.
+        // A dropped ACK sender also releases the lane: accepted work does
+        // not depend on the originating socket surviving.
+        let _ = ack.await;
+        let row = json!({"id":target,"harness":"webhook"});
+        let frame = json!({"message_id":mid,"from":label,"body":v["body"]});
+        let status = match rt.inject_from_link(link_id, &row, frame, "", false, None).await {
+            Ok(_) => "delivered",
+            Err(error) if error.starts_with("injection outcome unknown:") => "unknown",
+            Err(_) => "dropped",
+        };
+        send_receipt(&rt, link_id, mid, target, status).await;
+        return;
+    }
     let origin = str_field(&v, "reply_to");
     let refused = rt.cfg.remote_messages == "refuse";
     let result = if refused {
