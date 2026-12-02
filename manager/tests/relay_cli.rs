@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -30,7 +30,7 @@ struct Setup {
 impl Setup {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("famulus-relay-cli-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let root = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let relay = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let public = |private: &[u8]| {
@@ -113,6 +113,7 @@ async fn relay_config_refuses_before_opening_database_or_listening() {
         ("limits", json!({"handshakes":0, "admitted":4})),
         ("limits", json!({"handshakes":2, "admitted":129})),
         ("allow_bearer", json!(true)),
+        ("plaintext_endpoints", json!("true")),
     ];
     for (field, value) in invalid {
         let mut cfg = fixture.config();
@@ -126,6 +127,30 @@ async fn relay_config_refuses_before_opening_database_or_listening() {
             "opened SQLite: {cfg}"
         );
     }
+}
+
+#[tokio::test]
+async fn relay_config_rejects_insecure_database_permissions() {
+    let fixture = Setup::new();
+    let db = fixture.dir.join("relay.sqlite");
+    let mut config = fixture.config();
+    config["plaintext_endpoints"] = json!(true);
+    fixture.write(&config);
+    fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o750)).unwrap();
+    let output = fixture.output().await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("private relay database"));
+    assert!(!db.exists());
+
+    fs::set_permissions(&fixture.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&db, b"").unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o640)).unwrap();
+    let output = fixture.output().await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("private relay database"));
+    assert_eq!(fs::metadata(db).unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -156,6 +181,7 @@ async fn relay_serve_starts_real_sqlite_listener_and_joins_on_sigterm() {
 
         let db_path = fixture.dir.join("relay.sqlite");
         assert!(db_path.is_file());
+        assert_eq!(fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
         let db = rusqlite::Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

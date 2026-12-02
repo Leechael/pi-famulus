@@ -110,7 +110,7 @@ pub(crate) struct Listed {
     pub online: Vec<String>,
 }
 
-pub(crate) fn list(snapshot: DirectorySnapshot, visible: impl Fn(&str) -> bool) -> Vec<Listed> {
+pub(crate) fn list(snapshot: DirectorySnapshot, visible: impl Fn(&super::store::ManifestEvidence) -> bool) -> Vec<Listed> {
     let mut online: HashMap<_, Vec<_>> = HashMap::new();
     for row in snapshot.sessions {
         online.entry(row.owner_device_id).or_default().push(row.id);
@@ -118,7 +118,7 @@ pub(crate) fn list(snapshot: DirectorySnapshot, visible: impl Fn(&str) -> bool) 
     snapshot
         .manifests
         .into_iter()
-        .filter(|evidence| visible(&evidence.owner_device_id))
+        .filter(visible)
         .map(|evidence| Listed {
             manifest: base64_encode(&evidence.signed_bytes),
             member: base64_encode(&evidence.signer_credential.signed_bytes),

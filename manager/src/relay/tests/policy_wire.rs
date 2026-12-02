@@ -29,14 +29,25 @@ async fn connect(f: &Fixture, root: &[u8], device: &DeviceIdentity, member: &[u8
         .unwrap()
 }
 
-async fn publish(f: &Fixture, mesh: &InitializedMesh, client: &mut Client) -> endpoint::Address {
+fn snapshot(f: &Fixture, mesh: &InitializedMesh, plaintext: bool) -> (endpoint::Address, Request) {
     let address = endpoint::Address {
         id: ENDPOINT.into(),
         owner: identity::fingerprint(mesh.device.spki()),
         generation: uuid::Uuid::new_v4(),
     };
     let state = f.temp.0.join(&address.owner);
-    std::fs::create_dir(&state).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let mut rows = vec![Row {
+        id: TARGET.into(),
+        name: None,
+        harness: "pi".into(),
+        cwd: None,
+        plaintext: None,
+        endpoint: None,
+    }];
+    if plaintext {
+        rows.push(manifest::endpoint_row(address.clone(), "machine"));
+    }
     let doc = Publisher {
         state: &state,
         root: mesh.authority.root_spki(),
@@ -46,23 +57,18 @@ async fn publish(f: &Fixture, mesh: &InitializedMesh, client: &mut Client) -> en
     .publish(
         NOW,
         NOW + 30_000,
-        vec![
-            Row {
-                id: TARGET.into(),
-                name: None,
-                harness: "pi".into(),
-                cwd: None,
-                plaintext: None,
-                endpoint: None,
-            },
-            manifest::endpoint_row(address.clone(), "machine"),
-        ],
+        rows,
         None,
     )
     .unwrap();
+    (address, Request::Snapshot { v: VERSION, id: id(),
+        member: base64_encode(mesh.credential.as_bytes()), manifest: base64_encode(&doc) })
+}
+
+async fn publish(f: &Fixture, mesh: &InitializedMesh, client: &mut Client) -> endpoint::Address {
+    let (address, request) = snapshot(f, mesh, true);
     assert!(matches!(
-        client.call(Request::Snapshot { v: VERSION, id: id(),
-            member: base64_encode(mesh.credential.as_bytes()), manifest: base64_encode(&doc) }).await.unwrap(),
+        client.call(request).await.unwrap(),
         Outcome::Snapshot { applied, .. } if applied.iter().any(|s| s == TARGET)
     ));
     address
@@ -126,6 +132,34 @@ fn endpoint_send(
         submission: endpoint::Submission::sign(root, sender, member, route, "plaintext".into())
             .unwrap(),
     }
+}
+
+#[tokio::test]
+async fn policy_plaintext_endpoints_are_disabled_by_default() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let f = Fixture::start_with_options(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants), serve::Options::default()).await;
+        let mesh = &f.mesh;
+        let member = mesh.credential.as_bytes();
+        let mut client = connect(&f, &root, &mesh.device, member).await;
+        let (address, request) = snapshot(&f, mesh, true);
+        assert!(matches!(client.call(request).await.unwrap(),
+            Outcome::Error { code, .. } if code == "invalid_argument"));
+        assert!(list(&mut client).await.is_empty());
+        assert!(matches!(client.call(endpoint_send(&root, &mesh.device, member, address.clone(), "off")).await.unwrap(),
+            Outcome::Error { code, .. } if code == "not_found"));
+        assert!(matches!(client.call(Request::EndpointClaim { v: VERSION, id: id() }).await.unwrap(),
+            Outcome::EndpointClaimed { item: None }));
+        assert!(matches!(client.call(snapshot(&f, mesh, false).1).await.unwrap(), Outcome::Snapshot { .. }));
+        assert_eq!(list(&mut client).await.len(), 1);
+        assert!(matches!(client.call(device_send(&root, &mesh.device, member, &address.owner, "encrypted")).await.unwrap(),
+            Outcome::Accepted { .. }));
+        f.stop().await;
+    }).await.unwrap();
 }
 
 struct DenyPair {

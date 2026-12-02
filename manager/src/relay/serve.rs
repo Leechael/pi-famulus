@@ -126,6 +126,7 @@ struct Relay<A, Z, T> {
     admitted: Arc<Semaphore>,
     delivery_budget: Semaphore,
     receipt_budget: Semaphore,
+    plaintext_endpoints: bool,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
 }
@@ -154,6 +155,13 @@ impl Limits {
     }
 }
 
+/// Options shared by standalone and embedded relays. Plaintext is opt-in.
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    pub limits: Limits,
+    pub plaintext_endpoints: bool,
+}
+
 pub struct RelayServer<A = MemberAuthenticator, Z = InNetwork, T = EnrolledTenants> {
     relay: Arc<Relay<A, Z, T>>,
     limits: Limits,
@@ -167,9 +175,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         trusted_roots: Vec<Vec<u8>>,
         policy: RelayPolicy<A, Z, T>,
         database: &Path,
-        limits: Limits,
+        options: Options,
     ) -> io::Result<Self> {
-        limits.validate()?;
+        options.limits.validate()?;
         let roots = Roots::new(trusted_roots)
             .map_err(|_| io::Error::other("invalid relay trust roots"))?;
         if roots.get(identity.pin()).is_some() {
@@ -177,10 +185,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         }
         let tls = tls_config(identity.certified_key())?;
         let clock = Clock::default();
+        let database = super::config::canonical_sqlite(database)?;
+        #[cfg(unix)]
+        super::config::secure_sqlite(&database)?;
         let store = SqliteStore::open(database, clock.clone(), StorePolicy::default())
             .await
             .map_err(|_| io::Error::other("cannot open relay database"))?;
-        Ok(Self::new(tls, (roots, policy), store, clock, limits, Observer::default()))
+        Ok(Self::new(tls, (roots, policy), store, clock, options, Observer::default()))
     }
 
     fn new(
@@ -188,10 +199,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         admission: (Roots, RelayPolicy<A, Z, T>),
         store: SqliteStore,
         clock: Clock,
-        limits: Limits,
+        options: Options,
         observer: Observer,
     ) -> Self {
         let (roots, policy) = admission;
+        let Options { limits, plaintext_endpoints } = options;
         Self {
             relay: Arc::new(Relay {
                 roots,
@@ -204,7 +216,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 admitted: Arc::new(Semaphore::new(limits.admitted)),
                 delivery_budget: Semaphore::new(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB),
                 receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
-                wake: watch::channel(()).0,
+                plaintext_endpoints,
                 actors: SyncMutex::new(HashMap::new()),
             }),
             limits,
@@ -229,10 +241,10 @@ pub(super) async fn run<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     admission: (Roots, RelayPolicy<A, Z, T>),
     store: SqliteStore,
     clock: Clock,
-    observer: Observer,
+    (observer, options): (Observer, Options),
     stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
-    RelayServer::new(tls_config(identity)?, admission, store, clock, Limits::default(), observer)
+    RelayServer::new(tls_config(identity)?, admission, store, clock, options, observer)
         .run(listener, async { let _ = stop.await; })
         .await
 }
@@ -826,12 +838,19 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let root = self.roots.get(&principal.root)?;
         let store = self.store.sqlite();
         match request {
+            Request::EndpointFinish { .. } | Request::EndpointStatus { .. } if !self.plaintext_endpoints => {
+                wire::error(StoreError::NotFound, "")
+            }
             Request::List { .. } => match store.list_sessions(lease).await {
                 Ok(snapshot) => Some(Outcome::List {
                     // Signed manifests cannot be partially disclosed. A hidden
                     // resolve target must not be reconstructible from list.
-                    manifests: wire::list(snapshot, |device| {
-                        self.policy.allows(principal, Action::List { device })
+                    manifests: wire::list(snapshot, |evidence| {
+                        let device = &evidence.owner_device_id;
+                        (self.plaintext_endpoints || manifest::verify(
+                            root, evidence.signed_bytes.clone(), evidence.signer_credential.signed_bytes.clone(), now
+                        ).is_ok_and(|manifest| manifest.rows().iter().all(|row| row.endpoint.is_none())))
+                            && self.policy.allows(principal, Action::List { device })
                             && self.policy.allows(principal, Action::Resolve { device })
                     }),
                 }),
@@ -847,7 +866,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let Ok(verified) = verified else {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 };
-                if verified.evidence.owner_device_id != lease.device_id()
+                if (!self.plaintext_endpoints && verified.rows().iter().any(|row| row.endpoint.is_some()))
+                    || verified.evidence.owner_device_id != lease.device_id()
                     || &verified.evidence.signer_credential != lease.credential()
                 {
                     return wire::error(StoreError::InvalidInput, INVALID);
@@ -892,6 +912,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             }
             Request::PlaintextEndpointSubmit { submission, .. } => {
                 const INVALID: &str = "invalid plaintext endpoint submission";
+                if !self.plaintext_endpoints {
+                    return wire::error(StoreError::NotFound, INVALID);
+                }
                 let Ok(verified) = submission.verify(root, now) else {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 };
@@ -916,7 +939,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
             }
             Request::EndpointClaim { .. } => {
-                if !self.policy.allows(principal, Action::ClaimEndpointInbox) {
+                if !self.plaintext_endpoints || !self.policy.allows(principal, Action::ClaimEndpointInbox) {
                     return Some(Outcome::EndpointClaimed { item: None });
                 }
                 match store.claim_endpoint(lease).await {
