@@ -29,30 +29,45 @@ pub(super) fn replace(
     Ok(())
 }
 
-pub(super) fn maintain(tx: &Transaction<'_>, now: i64, cutoff: i64) -> Result<(), StoreError> {
-    tx.execute(
-        "DELETE FROM endpoint_directory WHERE (tenant_id, owner_device_id, endpoint_id) IN
+pub(super) struct Maintenance {
+    pub(super) expired: usize,
+    pub(super) collected: usize,
+}
+
+pub(super) fn maintain(
+    tx: &Transaction<'_>,
+    now: i64,
+    cutoff: i64,
+) -> Result<Maintenance, StoreError> {
+    let directories = tx
+        .execute(
+            "DELETE FROM endpoint_directory WHERE (tenant_id, owner_device_id, endpoint_id) IN
         (SELECT tenant_id, owner_device_id, endpoint_id FROM endpoint_directory
          WHERE expires_at_ms <= ?1 ORDER BY expires_at_ms LIMIT ?2)",
-        params![now, MAINTENANCE_BATCH_SIZE],
-    )
-    .map_err(map_sql_error)?;
-    tx.execute(
-        "UPDATE endpoint_inbox SET submission = NULL, claim_generation = NULL,
+            params![now, MAINTENANCE_BATCH_SIZE],
+        )
+        .map_err(map_sql_error)?;
+    let submissions = tx
+        .execute(
+            "UPDATE endpoint_inbox SET submission = NULL, claim_generation = NULL,
         claim_connection = NULL, claim_nonce = NULL WHERE position IN
         (SELECT position FROM endpoint_inbox WHERE expires_at_ms <= ?1 AND submission IS NOT NULL
          ORDER BY expires_at_ms LIMIT ?2)",
-        params![now, MAINTENANCE_BATCH_SIZE],
-    )
-    .map_err(map_sql_error)?;
-    tx.execute(
-        "DELETE FROM endpoint_inbox WHERE position IN
+            params![now, MAINTENANCE_BATCH_SIZE],
+        )
+        .map_err(map_sql_error)?;
+    let collected = tx
+        .execute(
+            "DELETE FROM endpoint_inbox WHERE position IN
         (SELECT position FROM endpoint_inbox WHERE expires_at_ms < ?1
          ORDER BY expires_at_ms LIMIT ?2)",
-        params![cutoff, MAINTENANCE_BATCH_SIZE],
-    )
-    .map_err(map_sql_error)?;
-    Ok(())
+            params![cutoff, MAINTENANCE_BATCH_SIZE],
+        )
+        .map_err(map_sql_error)?;
+    Ok(Maintenance {
+        expired: directories.saturating_add(submissions),
+        collected,
+    })
 }
 
 // The reference server and its harness are test-gated together on this branch.
@@ -74,12 +89,7 @@ mod inbox {
             let lease = lease.clone();
             self.run(move |database| {
                 timed_transaction(database, &clock, |tx, now| {
-                    verify_lease(tx, &lease)?;
-                    if now < checked_i64(lease.credential.not_before_ms)?
-                        || now >= checked_i64(lease.credential.not_after_ms)?
-                    {
-                        return Err(StoreError::CredentialExpired);
-                    }
+                    verify_live_lease(tx, &lease, now)?;
                     f(tx, &lease, now)
                 })
             })

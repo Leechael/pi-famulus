@@ -68,9 +68,10 @@ CREATE TABLE message_events (
     receipt_claim_generation INTEGER,
     receipt_claim_nonce BLOB,
     CHECK (
-      (status IN ('queued','accepted','expired') AND recipient_proof IS NULL)
-      OR (status IN ('held','unknown','delivered','read','refused','denied','dropped')
+      (status IN ('delivered','read')
           AND recipient_proof IS NOT NULL AND length(recipient_proof) > 0)
+      OR (status IN ('queued','accepted','held','unknown','refused','denied','dropped','expired')
+          AND recipient_proof IS NULL)
     ),
     FOREIGN KEY (tenant_id, origin_device_id, message_id) REFERENCES messages(tenant_id, origin_device_id, message_id) ON DELETE CASCADE
 );
@@ -81,7 +82,13 @@ WHERE status IN ('queued','accepted','held','unknown');
 CREATE INDEX messages_capacity ON messages(tenant_id, to_session_id)
 WHERE status IN ('queued','accepted','held','unknown');
 CREATE INDEX messages_receipt_origin ON messages(tenant_id, origin_device_id, message_id, receipt_cursor_event_id);
+CREATE INDEX messages_active_delivery_claim ON messages(tenant_id, to_device_id, delivery_claim_generation, delivery_claim_nonce)
+WHERE delivery_claim_generation IS NOT NULL;
 CREATE INDEX message_events_by_message ON message_events(tenant_id, origin_device_id, message_id, id);
+CREATE INDEX message_events_active_receipt_claim ON message_events(tenant_id, origin_device_id, receipt_claim_generation, receipt_claim_nonce)
+WHERE receipt_claim_generation IS NOT NULL;
+CREATE INDEX message_events_unclaimed_receipt ON message_events(tenant_id, origin_device_id, id)
+WHERE receipt_claim_generation IS NULL;
 CREATE INDEX messages_expiry
 ON messages(expires_at_ms, created_at_ms, tenant_id, message_id, origin_device_id)
 WHERE status IN ('queued','accepted','held','unknown');

@@ -239,7 +239,8 @@ impl Relay {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep_until(deadline) => return,
             _ = socket.early_input() => {
-                // No commit grant can follow this branch.
+                // Drop any prepared commit sender before a peer can stall the close write.
+                drop(grant);
                 let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
                 return;
             }
@@ -339,18 +340,28 @@ impl Relay {
         slot: &PrincipalSlot,
         id: ConnectionId,
         lease: ConnectionLease,
-        shutdown: watch::Receiver<Option<Instant>>,
+        mut shutdown: watch::Receiver<Option<Instant>>,
     ) {
-        let by = shutdown
-            .borrow()
-            .unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
-        let Ok(mut actor) = timeout_at(by, slot.lock()).await else {
-            return;
+        let shutdown_deadline = *shutdown.borrow();
+        let actor = if let Some(by) = shutdown_deadline {
+            timeout_at(by, slot.lock()).await.ok()
+        } else {
+            tokio::select! {
+                actor = slot.lock() => Some(actor),
+                _ = shutdown.changed() => {
+                    let by = shutdown.borrow().unwrap_or_else(|| Instant::now() + CLEANUP_TIME);
+                    timeout_at(by, slot.lock()).await.ok()
+                }
+            }
         };
-        if actor.as_ref().is_some_and(|actor| actor.id == id) {
-            actor.take();
-            self.discard_lease(&lease, &shutdown).await;
+        if let Some(mut actor) = actor {
+            if actor.as_ref().is_some_and(|actor| actor.id == id) {
+                actor.take();
+            }
         }
+        // The generation and nonce fence make this safe after a replacement.
+        // Never let principal-slot contention suppress durable cleanup.
+        self.discard_lease(&lease, &shutdown).await;
     }
 
     async fn discard_lease(

@@ -536,6 +536,49 @@ async fn relay_delayed_pre_ready_request_preserves_incumbent() {
 }
 
 #[tokio::test]
+async fn relay_disconnect_fences_store_lease_when_replacement_holds_principal_slot() {
+    timeout(TEST_LIMIT, async {
+        let fixture = Fixture::start().await;
+        let mut incumbent = fixture.admit().await;
+        assert_eq!(fixture.generation_and_online(), (1, 1));
+
+        let (waiting, reject) = fixture.faults.connect.arm();
+        let mut replacement = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        replacement
+            .send(text(hello(
+                &fixture.root(),
+                fixture.mesh.credential.as_bytes(),
+            )))
+            .await
+            .unwrap();
+        waiting.await.unwrap();
+
+        incumbent.close(None).await.unwrap();
+        drop(incumbent);
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        reject.send(false).unwrap();
+        assert!(replacement
+            .next()
+            .await
+            .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
+
+        timeout(Duration::from_secs(1), async {
+            while fixture.generation_and_online().1 != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("incumbent lease remained online after replacement failed");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_failed_ready_flush_retires_stale_incumbent_without_publishing() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;
