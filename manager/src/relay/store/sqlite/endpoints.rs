@@ -69,6 +69,16 @@ pub(super) fn maintain(
     })
 }
 
+pub(crate) const ENDPOINT_POLICY_PAGE: usize = 64;
+
+#[derive(Clone)]
+pub(crate) struct EndpointCandidate {
+    pub(crate) position: i64,
+    pub(crate) endpoint: String,
+    pub(crate) origin: String,
+    pub(crate) message_id: String,
+}
+
 pub(crate) struct EndpointState {
     pub(crate) live: bool,
     pub(crate) owner: String,
@@ -159,17 +169,18 @@ mod inbox {
             }).await
         }
 
-        /// List the first claimable item (bounded to one body); atomically
-        /// claim it for this owner and this lease. No client-supplied owner.
-        pub(crate) async fn claim_endpoint(
+        pub(crate) async fn endpoint_candidates(
             &self,
             lease: &ConnectionLease,
-        ) -> Result<Option<(String, Item)>, StoreError> {
-            self.endpoint_transaction(lease, |tx, lease, now| {
+            after_position: Option<i64>,
+        ) -> Result<Vec<EndpointCandidate>, StoreError> {
+            let clock = self.clock.clone();
+            let lease = lease.clone();
+            self.run(move |database| read_transaction(database, &clock, |tx, now| {
+                verify_live_lease(tx, &lease, now)?;
                 let generation = checked_i64(lease.generation)?;
-                let item = tx.query_row(
-                    "SELECT i.position, i.origin_device_id, i.message_id, i.submission,
-                        min(i.expires_at_ms, e.expires_at_ms), i.endpoint_id
+                let mut statement = tx.prepare(
+                    "SELECT i.position, i.endpoint_id, i.origin_device_id, i.message_id
                      FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
                         AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
                         AND e.endpoint_generation=i.endpoint_generation
@@ -177,22 +188,70 @@ mod inbox {
                      WHERE i.tenant_id=?1 AND i.owner_device_id=?2 AND i.expires_at_ms>?3
                         AND e.expires_at_ms>?3 AND m.signer_credential=?6 AND i.submission IS NOT NULL
                         AND (i.claim_generation IS NULL OR i.claim_generation<>?4 OR i.claim_connection<>?5)
+                        AND (?7 IS NULL OR i.position>?7)
                         AND NOT EXISTS (SELECT 1 FROM endpoint_inbox p
                             WHERE p.tenant_id=i.tenant_id AND p.owner_device_id=i.owner_device_id
                               AND p.endpoint_id=i.endpoint_id AND p.endpoint_generation=i.endpoint_generation
                               AND p.position<i.position AND p.expires_at_ms>?3 AND p.submission IS NOT NULL)
-                     ORDER BY i.position LIMIT 1",
+                     ORDER BY i.position LIMIT ?8",
+                ).map_err(map_sql_error)?;
+                let rows = statement.query_map(
                     params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
+                        lease.credential.signed_bytes, after_position, sqlite_limit(ENDPOINT_POLICY_PAGE)],
+                    |row| Ok(EndpointCandidate {
+                        position: row.get(0)?, endpoint: row.get(1)?, origin: row.get(2)?,
+                        message_id: row.get(3)?,
+                    }),
+                ).map_err(map_sql_error)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
+            })).await
+        }
+
+        /// Claim one exact policy-approved queue head. Races return `None`;
+        /// the caller may continue its bounded candidate page.
+        pub(crate) async fn claim_endpoint(
+            &self,
+            lease: &ConnectionLease,
+            candidate: EndpointCandidate,
+        ) -> Result<Option<Item>, StoreError> {
+            self.endpoint_transaction(lease, move |tx, lease, now| {
+                let generation = checked_i64(lease.generation)?;
+                let item = tx.query_row(
+                    "SELECT i.origin_device_id, i.message_id, i.submission,
+                        min(i.expires_at_ms, e.expires_at_ms)
+                     FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
+                        AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
+                        AND e.endpoint_generation=i.endpoint_generation
+                     JOIN device_manifests m ON m.tenant_id=e.tenant_id AND m.device_id=e.owner_device_id
+                     WHERE i.position=?1 AND i.tenant_id=?2 AND i.owner_device_id=?3
+                        AND i.endpoint_id=?4 AND i.origin_device_id=?5 AND i.message_id=?6
+                        AND i.expires_at_ms>?7 AND e.expires_at_ms>?7
+                        AND m.signer_credential=?10 AND i.submission IS NOT NULL
+                        AND (i.claim_generation IS NULL OR i.claim_generation<>?8 OR i.claim_connection<>?9)
+                        AND NOT EXISTS (SELECT 1 FROM endpoint_inbox p
+                            WHERE p.tenant_id=i.tenant_id AND p.owner_device_id=i.owner_device_id
+                              AND p.endpoint_id=i.endpoint_id AND p.endpoint_generation=i.endpoint_generation
+                              AND p.position<i.position AND p.expires_at_ms>?7 AND p.submission IS NOT NULL)",
+                    params![candidate.position, lease.tenant_id, lease.device_id, candidate.endpoint,
+                        candidate.origin, candidate.message_id, now, generation, &lease.nonce[..],
                         lease.credential.signed_bytes],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, row_u64(r, 4)?, r.get(5)?)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?, row_u64(r, 3)?)),
                 ).optional().map_err(map_sql_error)?;
-                let Some((position, origin, message_id, submission, dispatch_deadline_ms, endpoint)) = item else { return Ok(None); };
+                let Some((origin, message_id, submission, dispatch_deadline_ms)) = item else {
+                    return Ok(None);
+                };
                 let nonce = Uuid::new_v4();
-                tx.execute("UPDATE endpoint_inbox SET claim_generation=?2, claim_connection=?3, claim_nonce=?4
-                    WHERE position=?1", params![position, generation, &lease.nonce[..], nonce.to_string()])
-                    .map_err(map_sql_error)?;
-                Ok(Some((endpoint, Item { dispatch_deadline_ms, claim: Claim { origin, message_id, nonce },
-                    submission: serde_json::from_str(&submission).map_err(|_| StoreError::Corrupt)? })))
+                let changed = tx.execute(
+                    "UPDATE endpoint_inbox SET claim_generation=?2, claim_connection=?3, claim_nonce=?4
+                     WHERE position=?1 AND (claim_generation IS NULL OR claim_generation<>?2 OR claim_connection<>?3)",
+                    params![candidate.position, generation, &lease.nonce[..], nonce.to_string()],
+                ).map_err(map_sql_error)?;
+                if changed != 1 {
+                    return Ok(None);
+                }
+                Ok(Some(Item { dispatch_deadline_ms, claim: Claim { origin, message_id, nonce },
+                    submission: serde_json::from_str(&submission).map_err(|_| StoreError::Corrupt)? }))
             }).await
         }
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-mod endpoints;
+pub(in crate::relay) mod endpoints;
 
 const SCHEMA_VERSION: i64 = 6;
 const ENDPOINT_UNKNOWN: &str = include_str!("migrations/006_endpoint_unknown.sql");
@@ -516,6 +516,20 @@ fn persist_store_time_at_least(
 
 fn persist_store_time(db: &mut Connection, clock: &Clock) -> Result<i64, StoreError> {
     persist_store_time_at_least(db, clock, 0)
+}
+
+fn read_transaction<T>(
+    db: &mut Connection,
+    clock: &Clock,
+    operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(map_sql_error)?;
+    let now = checked_i64(clock.now_ms())?.max(store_time_floor(&tx)?);
+    let result = operation(&tx, now)?;
+    tx.commit().map_err(map_sql_error)?;
+    Ok(result)
 }
 
 fn timed_transaction<T>(
