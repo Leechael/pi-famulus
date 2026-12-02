@@ -1,10 +1,11 @@
 use super::store::{ConnectionId, Store, sqlite::SqliteStore};
 use super::{
     admission::Roots,
-    wire::{Hello, Ready},
+    wire::{self, Hello, Ready, Request},
 };
 use crate::clock::Clock;
 use crate::intercom::mesh::handshake::{PreWebSocket, RelayTls, rpk_server_config};
+use futures_util::{SinkExt, StreamExt};
 use rustls::sign::CertifiedKey;
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,10 +96,37 @@ pub(super) async fn run(
                 if !write_ready(&mut socket, Ready::frame(&lease), &observer, write_deadline).await {
                     return;
                 }
-                let _ = socket.next().await;
+                let mut socket = socket.into_established().await;
+                while let Some(frame) = socket.next().await {
+                    let deadline = Instant::now() + WRITE_TIME;
+                    match frame {
+                        Ok(Message::Ping(_) | Message::Pong(_)) => {
+                            if !matches!(timeout_at(deadline, socket.flush()).await, Ok(Ok(()))) {
+                                return;
+                            }
+                        }
+                        Ok(Message::Close(_)) => {
+                            let _ = timeout_at(deadline, socket.flush()).await;
+                            return;
+                        }
+                        Ok(text @ Message::Text(_)) => {
+                            let Some(request) = Request::decode(text) else {
+                                let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+                                return;
+                            };
+                            if !matches!(timeout_at(deadline, socket.send(request.unavailable())).await, Ok(Ok(()))) {
+                                return;
+                            }
+                        }
+                        Ok(Message::Binary(_) | Message::Frame(_)) => {
+                            let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+                            return;
+                        }
+                        Err(_) => return,
+                    }
+                }
             } => false,
         };
-        drop(socket);
         let _ = store.disconnect(&lease).await;
         if stopping {
             return Ok(());
