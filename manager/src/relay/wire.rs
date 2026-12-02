@@ -1,68 +1,156 @@
-use super::store::ConnectionLease;
+use super::{
+    fixture_send::Submission,
+    store::{ConnectionLease, DirectorySnapshot, StoreError},
+};
+use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+};
 use tokio_tungstenite::tungstenite::{
+    protocol::{frame::coding::CloseCode, CloseFrame},
     Message,
-    protocol::{CloseFrame, frame::coding::CloseCode},
 };
 
-const VERSION: u8 = 1;
+pub(super) const VERSION: u8 = 1;
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_FRAME: usize = 1024 * 1024;
 
-/// Until the next vertical, only an unambiguous request header is recognized.
-/// No application body is interpreted or dispatched to Store.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Request {
-    #[serde(rename = "type")]
-    _op: Operation,
-    id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Operation {
-    List,
-    Snapshot,
-    Send,
-    Receipt,
-}
-
-#[derive(Serialize)]
-struct ErrorReply {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    id: String,
-    rpc_reply: bool,
-    code: &'static str,
-    message: &'static str,
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Request {
+    List {
+        v: u8,
+        id: String,
+    },
+    Snapshot {
+        v: u8,
+        id: String,
+        member: String,
+        manifest: String,
+    },
+    Send {
+        v: u8,
+        id: String,
+        submission: Submission,
+    },
 }
 
 impl Request {
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::List { id, .. } | Self::Snapshot { id, .. } | Self::Send { id, .. } => id,
+        }
+    }
+
     pub(super) fn decode(frame: Message) -> Option<Self> {
         let Message::Text(text) = frame else {
             return None;
         };
         let request: Self = serde_json::from_str(&text).ok()?;
-        (!request.id.is_empty()
-            && request.id.len() <= MAX_REQUEST_ID_BYTES
-            && request.id.bytes().all(|byte| byte.is_ascii_graphic()))
+        let v = match &request {
+            Self::List { v, .. } | Self::Snapshot { v, .. } | Self::Send { v, .. } => *v,
+        };
+        let id = request.id();
+        (v == VERSION
+            && !id.is_empty()
+            && id.len() <= MAX_REQUEST_ID_BYTES
+            && id.bytes().all(|byte| byte.is_ascii_graphic()))
         .then_some(request)
     }
+}
 
-    pub(super) fn unavailable(self) -> Message {
-        let error = ErrorReply {
-            kind: "error",
-            id: self.id,
-            rpc_reply: true,
-            code: "unavailable",
-            message: "operation unavailable",
-        };
-        Message::Text(
-            serde_json::to_string(&error)
-                .expect("relay error is serializable")
-                .into(),
-        )
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Listed {
+    pub manifest: String,
+    pub member: String,
+    // Advisory negative filter; never confers authority to an unsigned row.
+    pub online: Vec<String>,
+}
+
+pub(super) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
+    let mut online: HashMap<_, Vec<_>> = HashMap::new();
+    for row in snapshot.sessions {
+        online.entry(row.owner_device_id).or_default().push(row.id);
     }
+    snapshot
+        .manifests
+        .into_iter()
+        .map(|evidence| Listed {
+            manifest: base64_encode(&evidence.signed_bytes),
+            member: base64_encode(&evidence.signer_credential.signed_bytes),
+            online: online.remove(&evidence.owner_device_id).unwrap_or_default(),
+        })
+        .collect()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Outcome {
+    List {
+        manifests: Vec<Listed>,
+    },
+    Snapshot {
+        applied: Vec<String>,
+        conflicts: Vec<String>,
+    },
+    Accepted {
+        message_id: String,
+        status: String,
+        deduplicated: bool,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+pub(super) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
+    use StoreError::*;
+    let (code, message) = match error {
+        StaleConnection | CredentialExpired | Corrupt | SchemaTooNew | Migration => return None,
+        NotFound => ("not_found", "unknown session"),
+        InvalidInput | MessageConflict | InvalidTransition | ManifestConflict => {
+            ("invalid_argument", invalid)
+        }
+        Capacity => ("unavailable", "session message capacity reached"),
+        ListOverflow => ("unavailable", "directory too large"),
+        Busy | Unavailable => ("unavailable", "operation unavailable"),
+    };
+    Some(Outcome::Error {
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+#[derive(Serialize)]
+pub(super) struct Reply<'a> {
+    pub id: &'a str,
+    pub rpc_reply: bool,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+// No serialize-then-truncate; only complete reply documents cross the wire.
+pub(super) fn frame(value: &impl Serialize) -> Option<Message> {
+    struct Bounded(Vec<u8>);
+    impl Write for Bounded {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > MAX_FRAME - self.0.len() {
+                return Err(io::Error::other("relay frame exceeds encoded limit"));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut encoded = Bounded(Vec::new());
+    serde_json::to_writer(&mut encoded, value).ok()?;
+    Some(Message::Text(String::from_utf8(encoded.0).ok()?.into()))
 }
 
 pub(super) fn unauthenticated_close() -> Message {

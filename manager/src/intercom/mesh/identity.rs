@@ -1633,6 +1633,11 @@ impl VerifiedCredentialValidity {
         &self.member.spki
     }
 
+    #[cfg(test)]
+    pub(crate) fn member(&self) -> &VerifiedMember {
+        &self.member
+    }
+
     pub(crate) fn not_before(&self) -> u64 {
         self.not_before
     }
@@ -2497,7 +2502,7 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
 }
 
 /// Atomically write inside an existing identity directory while holding its registry lock.
-pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
     let dir = path.parent().ok_or(IdentityError::Io)?;
     #[cfg(unix)]
     {

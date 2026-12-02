@@ -6,10 +6,8 @@
 //! raw directory budget, enforce credential time and recheck delivery deadlines
 //! at writer handoff. Dedup's status is informational, not a recipient proof.
 //!
-//! Later gates: A1 receiver-side time and per-origin replay limits; A4 pinned
-//! name resolution; A5 client sequence persistence and pin lifecycle; A6
-//! receiver-side origin comparison; A7 renewal-aware reconnect. None are
-//! implemented by this Store interface.
+//! Later gates: A1 receiver-side time and per-origin replay limits, A6
+//! receiver-side origin comparison, and A7 renewal-aware reconnect.
 
 use std::fmt;
 use std::time::Duration;
@@ -115,7 +113,7 @@ pub struct DirectoryEntry {
     pub metadata_json: String,
 }
 
-/// A snapshot minted only by the future 4b manifest verifier after checking
+/// A snapshot minted only by the manifest verifier after checking
 /// the signature and projecting exact sessions from the signed bytes. The
 /// signer credential must byte-equal the lease credential and the signed
 /// expiry must not exceed its not_after. Store rechecks both. No raw constructor.
@@ -151,6 +149,14 @@ impl fmt::Debug for ManifestEvidence {
     }
 }
 
+#[cfg(test)]
+impl From<super::manifest::Verified> for VerifiedManifest {
+    fn from(verified: super::manifest::Verified) -> Self {
+        let (evidence, sessions) = verified.into_store_parts();
+        Self { evidence, sessions }
+    }
+}
+
 /// Exact signed evidence, plus the Store's advisory online rows. Conflict rows
 /// are excluded from sessions, not edited out of the signed manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,7 +171,7 @@ pub struct SnapshotResult {
     pub conflicts: Vec<SessionId>,
 }
 
-/// The future 4b verifier mints this evidence only after verifying the exact
+/// The outer proof verifier mints this evidence only after verifying the exact
 /// envelope credential against the tenant root and envelope signer device.
 /// It is not derived from the currently admitted lease credential.
 #[derive(Clone, PartialEq, Eq)]
@@ -173,6 +179,18 @@ pub struct VerifiedEnvelopeSender {
     tenant_id: TenantId,
     device_id: DeviceId,
     credential: MemberCredentialEvidence,
+}
+
+#[cfg(test)]
+impl From<super::fixture_send::VerifiedSender> for VerifiedEnvelopeSender {
+    fn from(verified: super::fixture_send::VerifiedSender) -> Self {
+        let (tenant_id, device_id, credential) = verified.into_store_parts();
+        Self {
+            tenant_id,
+            device_id,
+            credential,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

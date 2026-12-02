@@ -45,12 +45,14 @@ pub(in crate::relay) struct RelayStore {
 }
 
 impl RelayStore {
-    pub(in crate::relay) fn new(db: SqliteStore, faults: Arc<Faults>) -> Self {
-        Self {
-            db,
-            worker: Arc::new(Semaphore::new(1)),
-            faults,
-        }
+    pub(in crate::relay) fn new(mut db: SqliteStore, faults: Arc<Faults>) -> Self {
+        let worker = Arc::new(Semaphore::new(1));
+        db.relay_worker = Some(worker.clone());
+        Self { db, worker, faults }
+    }
+
+    pub(in crate::relay) fn sqlite(&self) -> &SqliteStore {
+        &self.db
     }
 
     /// No mutation is visible until the actor grants commit. Losing the async
