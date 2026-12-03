@@ -155,6 +155,23 @@ async fn relay_config_rejects_insecure_database_permissions() {
 }
 
 #[tokio::test]
+async fn relay_config_rejects_insecure_sidecar_before_creating_database() {
+    let fixture = Setup::new();
+    fixture.write(&fixture.config());
+    let db = fixture.dir.join("relay.sqlite");
+    let wal = fixture.dir.join("relay.sqlite-wal");
+    fs::write(&wal, b"").unwrap();
+    fs::set_permissions(&wal, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let output = fixture.output().await;
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("private relay database"));
+    assert!(!db.exists(), "database was created before rejecting its sidecar");
+}
+
+#[tokio::test]
 async fn relay_serve_starts_real_sqlite_listener_and_joins_on_sigterm() {
     let fixture = Setup::new();
     // Restart against the same DB and TLS pin, this time with an explicit opt-in.

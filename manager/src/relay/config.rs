@@ -77,6 +77,12 @@ struct Enrollment {
     tenant: String,
 }
 
+#[cfg(unix)]
+fn private_file_metadata(metadata: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == uid && metadata.mode() & 0o077 == 0
+}
+
 fn read_file(path: &Path, max: u64, private: bool) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::other("invalid relay file");
     if !path.metadata()?.is_file() {
@@ -89,8 +95,9 @@ fn read_file(path: &Path, max: u64, private: bool) -> io::Result<Vec<u8>> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if private && metadata.permissions().mode() & 0o077 != 0 {
+        // SAFETY: geteuid takes no arguments and cannot invalidate memory.
+        let uid = unsafe { libc::geteuid() };
+        if private && !private_file_metadata(&metadata, uid) {
             return Err(invalid());
         }
     }
@@ -140,28 +147,36 @@ pub(super) fn secure_sqlite(path: &Path) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::PermissionDenied, "expected a private relay database and parent directory");
     // SAFETY: geteuid takes no arguments and cannot invalidate memory.
     let uid = unsafe { libc::geteuid() };
-    let private = |metadata: &fs::Metadata| metadata.uid() == uid && metadata.mode() & 0o077 == 0;
+    let private = |metadata: &fs::Metadata| private_file_metadata(metadata, uid);
     let parent = path.parent().ok_or_else(invalid)?;
     let metadata = parent.metadata().map_err(|_| invalid())?;
     if !metadata.is_dir() || !private(&metadata) {
         return Err(invalid());
     }
 
+    let validate = |database_may_be_missing: bool| {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            match fs::symlink_metadata(name) {
+                Ok(metadata)
+                    if metadata.is_file() && metadata.nlink() == 1 && private(&metadata) => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && (database_may_be_missing || !suffix.is_empty()) => {}
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(())
+    };
+
+    validate(true)?;
     match OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(invalid()),
     }
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        match fs::symlink_metadata(name) {
-            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 && private(&metadata) => {}
-            Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(invalid()),
-        }
-    }
-    Ok(())
+    validate(false)
 }
 
 pub async fn serve_from_config(path: &Path) -> Result<(), String> {
@@ -233,4 +248,31 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     Ok(async move {
         interrupt.recv().await;
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::private_file_metadata;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    #[test]
+    fn private_file_metadata_requires_effective_owner_and_private_mode() {
+        let dir = crate::relay::tests::TempDir::new();
+        let path = dir.0.join("private");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let metadata = path.metadata().unwrap();
+        let uid = metadata.uid();
+
+        assert!(private_file_metadata(&metadata, uid));
+        assert!(!private_file_metadata(&metadata, uid ^ 1));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(!private_file_metadata(&path.metadata().unwrap(), uid));
+    }
 }

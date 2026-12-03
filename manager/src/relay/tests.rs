@@ -292,6 +292,12 @@ fn oversized_frame_write_accepts_only_transport_errors() {
     )));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_retryable_accept_errno_includes_eperm() {
+    assert!(serve::retryable_linux_accept_errno(Some(libc::EPERM)));
+}
+
 #[tokio::test]
 async fn relay_listener_retries_accept_errors_without_stopping_peers() {
     timeout(TEST_LIMIT, async {
