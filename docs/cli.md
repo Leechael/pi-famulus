@@ -75,18 +75,87 @@ sessions/<session_id>/tasks/<task_id>.{json,output,stderr}
 sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extension
 ```
 
-## Messaging enrollment
+## Mesh identity and LAN connectivity
 
-Messaging is disabled by default. Hosted relays require a device credential, not an old shared token. Register with an operator-issued enrollment token:
+Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowercase hex SHA-256 of the device or root DER SPKI (64 characters).
 
 ```bash
-pi-famulus intercom enroll --server https://relay.example.com --token <enrollment-token>
-pi-famulus intercom device
+pi-famulus intercom mesh create [--name NAME]
+pi-famulus intercom mesh invite [--ttl 24h] [--json]   # token on stdout; invite id on stderr
+pi-famulus intercom mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument is stored in shell history
+# First credential lasts at most 24h; connect to the root machine before it expires
+pi-famulus intercom mesh status [--json]
+pi-famulus intercom mesh export-root <path|'-'> [--passphrase-file FILE]
+pi-famulus intercom mesh import-root <path|'-'> [--passphrase-file FILE]
+pi-famulus intercom mesh revoke <fingerprint>
+pi-famulus intercom mesh revoke --invite <id>
+pi-famulus intercom mesh leave --yes [--forget-root] [--force]
 ```
 
-The registration command works even when messaging is disabled and saves the returned credential privately without printing it. Then set `messaging.enabled: true` and the matching `messaging.server` in `config.json`, restart the daemon and reload the extension. The saved credential takes precedence over a configured token only for that same server. See [configuration](config.md#hosted-server-enrollment).
+Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
 
-`pi-famulus status --json` exposes `messaging.state` and the latest connection failure in `messaging.error`. `/famulus` shows that error in the plugin; disabled messaging is not reported as a connection failure.
+### Two-machine walkthrough
+
+On the machine that will accept connections, create the mesh, record its **device** fingerprint, and create an invite:
+
+```bash
+pi-famulus intercom mesh create --name root
+ROOT_DEVICE=$(pi-famulus intercom mesh status --json | jq -r .device)
+pi-famulus intercom mesh invite --ttl 24h > invite.txt
+printf '%s\n' "$ROOT_DEVICE"
+```
+
+Transfer `invite.txt` and `ROOT_DEVICE` securely to the second machine. The invite is a secret. On that machine, join without putting the token in shell history:
+
+```bash
+pi-famulus intercom mesh join - --name leaf < invite.txt
+```
+
+Then enable messaging and configure the accepting machine's reachable LAN address as `mesh.listen`:
+
+```json
+{
+  "messaging": {
+    "enabled": true,
+    "name": "root",
+    "mesh": { "listen": "192.168.1.10:7447", "peers": [] }
+  }
+}
+```
+
+On the joining machine, configure that address and pin it with the root machine's **device** fingerprint (the `.device` value above, not the `.mesh` root fingerprint):
+
+```json
+{
+  "messaging": {
+    "enabled": true,
+    "name": "leaf",
+    "mesh": {
+      "listen": "",
+      "peers": [
+        { "address": "192.168.1.10:7447", "key": "<ROOT_DEVICE>" }
+      ]
+    }
+  }
+}
+```
+
+Finish or stop running work before restarting the manager to load daemon-owned messaging changes, and reload the extension after changing `messaging.enabled`. Verify identity/configuration on each machine, then verify the live bridge:
+
+```bash
+pi-famulus intercom mesh status --json
+pi-famulus status --json | jq '.messaging'
+```
+
+The live status becomes `active`; `connected_peers` becomes at least `1` after the link is admitted. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
+
+## Messaging status
+
+Messaging is disabled by default. Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
+
+`pi-famulus status --json` exposes `messaging.state`, `messaging.connected_peers`, and `messaging.error` when the bridge or mesh fails to start or bind. `/famulus` shows those failures; disabled messaging is not an error. If leftover hosted keys are set, `pi-famulus intercom status --json` lists the ignored key names in its top-level `legacyRelayIgnored` array.
+
+`pi-famulus intercom send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link. For a webhook hosted by a mesh peer, `accepted` means the host queued the POST, not that the endpoint received it; the final outcome is reported as a delivery receipt.
 
 ## Quick reference
 
@@ -229,8 +298,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 - Session rows lead with the working-directory name. Session-owned monitors hang directly under the session (the synthetic `main` bucket is omitted in Active); subagent work shows `Session → Run → Agent → Task`. Live branches expand to the running leaf.
 - Other views: `2` agents leaderboard, `3` flat task table, `4` merged events.
 - Work-kind slot and CPU pressure stay in the header and, in Active scope, count only running work.
-- The header shows the messaging relay link and device name: `connected`, `disconnected`, or `local-only`. Deliberately disabled messaging shows `msg off`; a bridge startup failure shows `msg unavailable`. `/famulus` and `status --json` include the failure reason.
-- `N unpublished` after the device name counts local sessions the relay assigns to another device, typically sessions an earlier client or enrollment on this host published first. Peers cannot reach them or accept them as idle watchers until they restart with a new id. `/famulus`, `status --json` (`messaging.conflicts`), `intercom status` (`relay_conflicts`) and `manager.log` name them.
+- The header shows mesh messaging state, connected-peer count, and device name: `active`, `local-only`, or `inactive`. Deliberately disabled messaging shows `msg inactive`; a bridge startup failure shows `msg unavailable`. Check `/famulus` or `pi-famulus status --json` for the reason for a bridge or mesh failure.
 - Monitors show their stored `description`, or a short guess from the command (incident folder, ssh host and what it tails). Subagent rows show token I/O on the node and in the TOK I/O column.
 
 **Keys and mouse.** `?` lists every key by screen.

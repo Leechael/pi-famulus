@@ -9,10 +9,6 @@ fn non_ui_command_families_have_real_help_without_starting_daemon() {
         "send",
         "notify-idle",
         "idle-status",
-        "enroll",
-        "device",
-        "listen",
-        "inbox",
         "events",
         "message",
         "session",
@@ -29,6 +25,115 @@ fn non_ui_command_families_have_real_help_without_starting_daemon() {
         assert!(
             !fixture.sock.exists(),
             "help for {command} unexpectedly started intercom"
+        );
+    }
+    let send_help = fixture.run(&["send", "--help"]);
+    assert_cli_ok(&send_help);
+    assert!(
+        !String::from_utf8_lossy(&send_help.stdout).contains("--as"),
+        "removed --as flag still appeared in send help"
+    );
+    let removed_as = fixture.run(&["send", "pi/target", "body", "--as", "source"]);
+    assert!(!removed_as.status.success(), "removed --as flag was accepted");
+    assert!(
+        String::from_utf8_lossy(&removed_as.stderr).contains("--as"),
+        "removed flag error did not identify --as: {}",
+        String::from_utf8_lossy(&removed_as.stderr)
+    );
+    assert!(!fixture.sock.exists(), "removed --as flag started intercom");
+    let root_help = fixture.run(&["--help"]);
+    assert_cli_ok(&root_help);
+    let root_help = String::from_utf8_lossy(&root_help.stdout);
+    for removed in ["enroll", "device", "listen", "inbox"] {
+        assert!(
+            !root_help
+                .lines()
+                .any(|line| line.trim_start().starts_with(removed)),
+            "removed command still appeared in CLI help: {removed}"
+        );
+    }
+    for removed in ["--server", "--insecure", "--token", "--save-token"] {
+        assert!(
+            !root_help.contains(removed),
+            "dead relay flag still appeared in CLI help: {removed}"
+        );
+    }
+}
+
+struct ConnectionProbe {
+    url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl ConnectionProbe {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("connection probe failed: {error}"),
+            }
+        });
+        Self {
+            url,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        std::thread::sleep(Duration::from_millis(25));
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.worker.take().unwrap().join().unwrap()
+    }
+}
+
+fn relay_fallback_fixture(server: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let config = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
+    fs::write(
+        config,
+        format!("{text}\nserver='{}'\ntoken='legacy-token'\n", server),
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+fn list_and_send_without_a_daemon_never_open_a_network_connection() {
+    for args in [vec!["agents"], vec!["send", "pi/remote", "must stay local"]] {
+        let probe = ConnectionProbe::new();
+        let fixture = relay_fallback_fixture(&probe.url);
+        let output = fixture.run(&args);
+        assert!(
+            !output.status.success(),
+            "no-daemon command unexpectedly worked"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("client daemon is not running"),
+            "wrong no-daemon failure: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !probe.finish(),
+            "no-daemon command opened the configured server"
         );
     }
 }
@@ -116,13 +221,17 @@ fn service_print_keeps_original_macos_only_boundary_without_side_effects() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn service_print_preserves_selected_manager_home_and_safe_environment_without_saving_token() {
+fn service_print_supports_mesh_only_config_and_preserves_safe_environment() {
     let fixture = Fixture::new();
-    let before = fs::read(fixture.root.join("client.toml")).unwrap();
-    let secret = "print-only-secret<&>";
+    let config = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
+    fs::write(&config, format!("{text}\n[mesh]\nlisten = '127.0.0.1:0'\n")).unwrap();
+    let before = fs::read(&config).unwrap();
     let socket = fixture.root.join("existing-codex.sock");
     let output = fixture.run_env(
-        &["service", "print", "--save-token", "--token", secret],
+        &["service", "print"],
         &[
             ("HTTP_PROXY", "http://proxy.invalid:1234"),
             ("CODEX_APP_SERVER_SOCK", socket.to_str().unwrap()),
@@ -135,42 +244,24 @@ fn service_print_preserves_selected_manager_home_and_safe_environment_without_sa
         "<string>{}</string>",
         fixture.root.join("manager").display()
     )));
-    assert!(plist.contains(&fixture.root.join("manager/config.json").display().to_string()));
+    assert!(plist.contains(
+        &fixture
+            .root
+            .join("manager/config.json")
+            .display()
+            .to_string()
+    ));
     assert!(plist.contains("HTTP_PROXY") && plist.contains("http://proxy.invalid:1234"));
     assert!(plist.contains("CODEX_APP_SERVER_SOCK") && plist.contains(socket.to_str().unwrap()));
-    assert!(!plist.contains(secret) && !plist.contains("print-only-secret&lt;&amp;"));
     assert_eq!(
         fs::read(fixture.root.join("client.toml")).unwrap(),
         before,
-        "print saved a preview token"
+        "print changed mesh-only config"
     );
     assert!(!fixture
         .root
         .join("Library/LaunchAgents/com.pi-famulus.client.plist")
         .exists());
-    assert!(!fixture.sock.exists());
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn service_print_refuses_token_in_carried_environment_without_echoing_it() {
-    let fixture = Fixture::new();
-    let secret = "hidden-token<&>";
-    let proxy = format!("http://user:{secret}@proxy.invalid");
-    let output = fixture.run_env(
-        &["service", "print", "--save-token", "--token", secret],
-        &[("HTTP_PROXY", &proxy)],
-    );
-    assert!(!output.status.success());
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !all.contains(secret) && !all.contains("hidden-token&lt;&amp;"),
-        "service rejection disclosed the token"
-    );
     assert!(!fixture.sock.exists());
 }
 
@@ -245,12 +336,7 @@ fn daemon_never_seeds_codex_hook_trust_without_explicit_setup() {
     let host = super::native::CodexPeer::hooks(
         &fixture,
         json!([
-            hook(
-                "modified",
-                "intercom@pi-famulus",
-                "new-hash",
-                "modified"
-            ),
+            hook("modified", "intercom@pi-famulus", "new-hash", "modified"),
             hook("missing", "intercom@pi-famulus", "hash-A", "untrusted")
         ]),
     );
@@ -553,12 +639,7 @@ fn online_status_uses_live_codex_reachability_and_readonly_hook_trust() {
     status_tool(&fixture, "codex", "codex-v1");
     let host = StatusCodex::new(
         &fixture,
-        json!([hook(
-            "pending",
-            "intercom@pi-famulus",
-            "hash-A",
-            "modified"
-        )]),
+        json!([hook("pending", "intercom@pi-famulus", "hash-A", "modified")]),
     );
     let path = fixture.root.join("status-bin");
     let environment = [
@@ -575,12 +656,7 @@ fn online_status_uses_live_codex_reachability_and_readonly_hook_trust() {
     );
     *host.hooks.lock().unwrap() = json!([
         hook("duplicate", "intercom@pi-famulus", "hash-A", "trusted"),
-        hook(
-            "duplicate",
-            "intercom@pi-famulus",
-            "hash-B",
-            "untrusted"
-        ),
+        hook("duplicate", "intercom@pi-famulus", "hash-B", "untrusted"),
         hook("foreign", "other@plugin", "hash-C", "untrusted"),
         hook("empty", "intercom@pi-famulus", "", "untrusted"),
         hook(
@@ -820,4 +896,23 @@ fn online_status_prefers_connected_desktop_even_with_an_empty_catalog() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn mesh_import_root_from_stdin_requires_a_passphrase_file() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["mesh", "import-root", "-"]);
+    assert!(
+        !output.status.success(),
+        "import-root - without --passphrase-file succeeded"
+    );
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("cannot read backup and passphrase from stdin"),
+        "wrong import-root stdin refusal: {err}"
+    );
+    assert!(
+        !fixture.sock.exists(),
+        "mesh import-root unexpectedly started intercom"
+    );
 }

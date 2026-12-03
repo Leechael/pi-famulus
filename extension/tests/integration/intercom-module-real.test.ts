@@ -9,14 +9,11 @@
  *   PI_FAMULUS_INTEG=1 npx vitest run tests/integration/intercom-real-manager.test.ts
  */
 import { connect as connectStream } from "node:net";
-import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { registerIntercom } from "../../src/intercom/intercom";
-import { collectFamulusInfo, exchangeMessagingToken, formatFamulusInfo } from "../../src/tui/famulus-command";
 import { ManagerClient, type ManagerEvent } from "../../src/manager-client";
 
 const RUN = process.env.PI_FAMULUS_INTEG === "1";
@@ -78,101 +75,6 @@ function makeCtx(sessionId: string, injections: { message: any; options?: any }[
     sendMessage: (message: any, options?: any) => injections.push({ message, options }),
   };
 }
-
-describe.skipIf(!RUN)("menu token exchange over the real pi-famulus binary", () => {
-  it.each([
-    { name: undefined, customStateDir: false },
-    { name: "configured-menu-device", customStateDir: true },
-  ])("honors current config and home, persists private credentials, and never enables messaging: %j", { timeout: 30_000 }, async ({ name, customStateDir }) => {
-    const testRoot = mkdtempSync(join(tmpdir(), "pi-famulus-menu-enroll-"));
-    const managerHome = join(testRoot, "current-home");
-    const stateDir = customStateDir ? join(testRoot, "configured-state") : join(managerHome, "messaging");
-    mkdirSync(managerHome, { mode: 0o700 });
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const requests: { method: string; url: string; body: Record<string, unknown> }[] = [];
-    let rejectEnrollment = true;
-    const relay = createServer(async (request, response) => {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      requests.push({ method: request.method ?? "", url: request.url ?? "", body });
-      if (request.method !== "POST" || request.url !== "/v1/enroll") {
-        response.writeHead(404).end("unexpected enrollment endpoint");
-      } else if (rejectEnrollment) {
-        response.writeHead(401).end("fixture enrollment refused");
-      } else {
-        response.writeHead(201, { "Content-Type": "application/json" }).end(JSON.stringify({
-          device_id: body.device_id,
-          tenant_id: "fixture-tenant",
-          credential: "private-enrolled-device-credential",
-        }));
-      }
-    });
-    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
-    const address = relay.address() as { port: number };
-    const server = `http://127.0.0.1:${address.port}`;
-    const currentConfigPath = join(managerHome, "config.json");
-    const messaging = {
-      ...(customStateDir ? { enabled: false, stateDir } : {}),
-      ...(name ? { name } : {}),
-      server,
-      token: "legacy-config-token",
-      remoteMessages: "refuse",
-    };
-    const config = { logLevel: "debug", foregroundBudgetMs: 12345, messaging };
-    writeFileSync(currentConfigPath, `${JSON.stringify(config)}\n`);
-    const devicePath = join(stateDir, "device.json");
-    const originalIdentity = {
-      device_id: "6da615df-53da-4d9b-9d02-44ad67b85135",
-      tenant_id: "existing-tenant",
-      credential: "existing-private-device-credential",
-      server,
-    };
-    writeFileSync(devicePath, `${JSON.stringify(originalIdentity)}\n`, { mode: 0o600 });
-    const configBefore = readFileSync(currentConfigPath, "utf8");
-    const identityBefore = readFileSync(devicePath, "utf8");
-    const token = "fixture-one-time-enrollment-token";
-    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    try {
-      await expect(exchangeMessagingToken(BIN, currentConfigPath, token)).rejects.toThrow("fixture enrollment refused");
-      expect(readFileSync(currentConfigPath, "utf8")).toBe(configBefore);
-      expect(readFileSync(devicePath, "utf8")).toBe(identityBefore);
-      rejectEnrollment = false;
-      await expect(exchangeMessagingToken(BIN, currentConfigPath, token)).resolves.toBeUndefined();
-      expect(requests).toHaveLength(2);
-      for (const request of requests) {
-        expect(request).toMatchObject({
-          method: "POST", url: "/v1/enroll",
-          body: { token, device_id: originalIdentity.device_id, name: name ?? hostname() },
-        });
-        expect(request.body.client_version).toEqual(expect.any(String));
-      }
-      expect(JSON.parse(readFileSync(devicePath, "utf8"))).toMatchObject({
-        device_id: originalIdentity.device_id, tenant_id: "fixture-tenant",
-        credential: "private-enrolled-device-credential", server,
-      });
-      if (process.platform !== "win32") {
-        expect(statSync(devicePath).mode & 0o777).toBe(0o600);
-        expect(statSync(stateDir).mode & 0o777).toBe(0o700);
-      }
-      expect(readFileSync(currentConfigPath, "utf8")).toBe(configBefore);
-      expect(readFileSync(currentConfigPath, "utf8")).not.toContain(token);
-      expect(readFileSync(currentConfigPath, "utf8")).not.toContain("private-enrolled-device-credential");
-      const output = [...stdout.mock.calls, ...stderr.mock.calls].map((call) => String(call[0])).join("\n");
-      for (const secret of [token, originalIdentity.credential, "private-enrolled-device-credential"]) {
-        expect(output).not.toContain(secret);
-      }
-      if (customStateDir) expect(existsSync(join(managerHome, "messaging", "device.json"))).toBe(false);
-      expect(existsSync(join(managerHome, "manager.pid"))).toBe(false);
-    } finally {
-      stdout.mockRestore();
-      stderr.mockRestore();
-      await new Promise<void>((resolve) => relay.close(() => resolve()));
-      rmSync(testRoot, { recursive: true, force: true });
-    }
-  });
-});
 
 describe.skipIf(!RUN)("intercom module over the real pi-famulus binary", () => {
   const injections: { message: any; options?: any }[] = [];
@@ -330,57 +232,5 @@ describe.skipIf(!RUN)("intercom module over the real pi-famulus binary", () => {
       return rows.some((row) => row.id === "pi/next-session");
     }, "the new session's registration");
     await alice2.close();
-  });
-
-  it("shows a real relay HTTP 401 body while the local bridge remains healthy", { timeout: 30_000 }, async () => {
-    const body = "fixture relay requires a device credential";
-    const relay = createServer((_request, response) => {
-      response.writeHead(401, { "Content-Length": Buffer.byteLength(body) });
-      response.end(body);
-    });
-    relay.on("upgrade", (_request, socket) => {
-      socket.end(`HTTP/1.1 401 Unauthorized\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
-    });
-    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
-    const address = relay.address() as { port: number };
-    const relayHome = join(root, "relay-manager");
-    mkdirSync(relayHome, { mode: 0o700 });
-    writeFileSync(join(relayHome, "config.json"), JSON.stringify({ messaging: {
-      enabled: true,
-      localOnly: false,
-      server: `http://127.0.0.1:${address.port}`,
-      token: "invalid-device-credential",
-      sock: join(relayHome, "client.sock"),
-      stateDir: join(relayHome, "state"),
-    } }));
-    const manager = new ManagerClient({ home: relayHome, sessionId: "relay-error-session", managerPath: BIN });
-    const handlers = new Map<string, (event: any, ctx: any) => any>();
-    const notices: string[] = [];
-    const { ctx } = makeCtx("relay-error-session", [], notices);
-    registerIntercom({ ...pi, on: (name: string, handler: any) => handlers.set(name, handler) } as any, {
-      enabled: true, getClient: () => manager,
-    });
-    try {
-      expect(await manager.connect()).toBe(true);
-      await handlers.get("session_start")!({}, ctx);
-      await waitFor(() => notices.some((message) => message.includes("401") && message.includes(body)), "the relay rejection notification");
-      expect(manager.isAvailable()).toBe(true);
-      const local = await manager.intercom({ op: "list" });
-      expect((local.sessions as any[]).some((session) => session.id === "pi/relay-error-session")).toBe(true);
-      const info = await collectFamulusInfo({
-        extensionVersion: "test", configPath: join(relayHome, "config.json"),
-        managerPath: null, describeSearch: () => "", getClient: () => manager, messagingEnabled: true,
-      });
-      expect(info.messaging?.state).toBe("disconnected");
-      expect(formatFamulusInfo(info)).toContain(body);
-      expect(formatFamulusInfo(info)).toContain("401");
-      await delay(3100);
-      expect(notices.filter((message) => message.includes("401") && message.includes(body))).toHaveLength(1);
-    } finally {
-      await handlers.get("session_shutdown")!({}, ctx);
-      await manager.close();
-      spawnSync(BIN, ["--home", relayHome, "shutdown"], { stdio: "ignore", timeout: 10_000 });
-      await new Promise<void>((resolve) => relay.close(() => resolve()));
-    }
   });
 });

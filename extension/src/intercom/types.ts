@@ -17,6 +17,11 @@ export interface SessionRow {
   updated_at?: number;
   machine_id?: string;
   machine_name?: string;
+  plaintext?: boolean;
+}
+
+export function isPlaintextTarget(row: SessionRow): boolean {
+  return row.plaintext === true || row.harness === "webhook" || row.id?.startsWith("webhook/") === true;
 }
 
 /** One client-protocol frame pushed by the bridge (`intercom` event). */
@@ -27,6 +32,7 @@ export interface IntercomFrame {
   body?: string;
   reply_to?: string;
   message_id?: string;
+  last_hop?: string;
   status?: string;
   subscription_id?: string;
   sessions?: SessionRow[];

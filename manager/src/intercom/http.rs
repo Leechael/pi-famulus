@@ -29,7 +29,7 @@ const START_SESSION: &str = "start_session";
 const SESSION_STATUS: &str = "session_status";
 const STOP_SESSION: &str = "stop_session";
 // Nothing larger than one relay frame can be delivered remotely.
-const MAX_BODY: usize = super::relay::MAX_FRAME;
+const MAX_BODY: usize = super::frame::MAX_FRAME;
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Reply = Response<Body>;
 
@@ -778,11 +778,14 @@ async fn resolve_to(rt: &Shared, to: &str) -> Result<String, String> {
     let rows = rt.directory().await;
     Ok(str_field(find_row(&rows, to)?, "id").into())
 }
-/// The one directory row whose id or name is exactly `to`.
+/// Match an exact ID, or an exact name for non-plaintext sessions.
 fn find_row<'a>(rows: &'a [Value], to: &str) -> Result<&'a Value, String> {
     let matches: Vec<_> = rows
         .iter()
-        .filter(|row| str_field(row, "id") == to || str_field(row, "name") == to)
+        .filter(|row| {
+            str_field(row, "id") == to
+                || (!super::plaintext_target(row) && str_field(row, "name") == to)
+        })
         .collect();
     match matches.as_slice() {
         [] => Err(format!("unknown session {to:?}")),
@@ -1360,8 +1363,10 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
                 status => status,
             };
             let mut result = json!({"messageId":value["message_id"],"status":status});
-            if !str_field(&value, "error").is_empty() {
-                result["error"] = value["error"].clone();
+            for key in ["error", "last_hop"] {
+                if !str_field(&value, key).is_empty() {
+                    result[key] = value[key].clone();
+                }
             }
             Ok(result)
         }

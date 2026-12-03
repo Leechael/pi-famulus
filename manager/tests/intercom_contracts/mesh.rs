@@ -1,0 +1,4824 @@
+use super::*;
+use serde_json::json;
+use pi_famulus::intercom::config::Config;
+use pi_famulus::intercom::mesh::commands::{create, invite, join, leave, revoke};
+use pi_famulus::intercom::mesh::handshake::{dial, LocalIdentity};
+use pi_famulus::intercom::mesh::identity::{fingerprint, load_issued, load_mesh, CredentialKind, MeshIdentity};
+use pi_famulus::intercom::mesh::{
+    FIRST_BYTE_MS, PING_INTERVAL_MS, PONG_WAIT_MS, PRE_ADMISSION_LIMIT,
+};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+pub(crate) fn configure_mesh(fixture: &Fixture, extra: &str) {
+    fixture.config(extra);
+    let path = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
+    fs::write(path, text).unwrap();
+}
+
+fn mesh_home(fixture: &Fixture) -> Config {
+    Config {
+        state_dir: fixture.root.join("state"),
+        name: "node".into(),
+        local_only: true,
+        ..Config::default()
+    }
+}
+
+pub(crate) fn provision_root(fixture: &Fixture, name: &str) {
+    fs::create_dir_all(fixture.root.join("state")).unwrap();
+    create(&mesh_home(fixture), Some(name), 0).unwrap();
+}
+
+fn redeem_member(root: &Fixture, member: &Fixture) {
+    use pi_famulus::intercom::mesh::identity::{install_own_member, RootAuthority};
+    let first = ready_mesh(member);
+    let credential = RootAuthority::load(&root.root.join("state/mesh"))
+        .unwrap()
+        .admit_first(first.presentation.as_bytes(), first.device.spki(), 0, 7 * 86_400_000)
+        .unwrap();
+    install_own_member(
+        &first.dir, &first.root_spki, first.device.spki(), credential.as_bytes(), 0, 0,
+    ).unwrap();
+}
+
+pub(crate) fn join_from(root: &Fixture, member: &Fixture, name: &str) {
+    fs::create_dir_all(member.root.join("state")).unwrap();
+    let token = invite(&mesh_home(root), Some("1h"), false, 0)
+        .unwrap()
+        .stdout;
+    join(&mesh_home(member), &token, Some(name), 0).unwrap();
+}
+
+fn daemon_status(fixture: &Fixture) -> Value {
+    let output = fixture.run(&["status", "--json"]);
+    assert_cli_ok(&output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+pub(crate) fn wait_listening(fixture: &Fixture) -> String {
+    let deadline = fixture.deadline(TIMEOUT);
+    loop {
+        let status = daemon_status(fixture);
+        if let Some(listener) = status["mesh"]["listener"].as_str() {
+            if let Some(rest) = listener.strip_prefix("listening ") {
+                return rest.to_string();
+            }
+        }
+        assert!(
+            deadline.alive(),
+            "mesh listener never bound: {}",
+            fixture.log()
+        );
+        fixture.tick_within(&deadline);
+    }
+}
+
+pub(crate) fn wait_peer_state(fixture: &Fixture, needle: &str) {
+    let deadline = fixture.deadline(TIMEOUT);
+    loop {
+        let status = daemon_status(fixture);
+        let peers = status["mesh"]["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if peers.iter().any(|peer| {
+            peer["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with(needle))
+        }) {
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "mesh peer never {needle}: {status} log={}",
+            fixture.log()
+        );
+        fixture.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_invite_cli_enforces_maximum_ttl() {
+    let fixture = Fixture::new();
+    provision_root(&fixture, "root");
+    let max = fixture.run(&["mesh", "invite", "--ttl", "24h", "--json"]);
+    assert_cli_ok(&max);
+    assert!(serde_json::from_slice::<Value>(&max.stdout).unwrap()["token"].is_string());
+    let excess = fixture.run(&["mesh", "invite", "--ttl", "86400001ms"]);
+    assert!(!excess.status.success());
+    assert!(excess.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&excess.stderr).contains("invite TTL must not exceed 24h"));
+}
+
+#[test]
+fn mesh_without_identity_does_not_enable_mesh_status() {
+    let mut fixture = Fixture::new();
+    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap().to_string();
+    drop(bind);
+    fixture.config(&format!("[mesh]\nlisten = '{addr}'\n"));
+    fixture.start();
+    let status = daemon_status(&fixture);
+    assert_eq!(status["mesh"]["state"], "inactive", "{status}");
+    assert_eq!(status["mesh"]["reason"], "local_only", "{status}");
+    assert!(
+        std::net::TcpListener::bind(&addr).is_ok(),
+        "mesh bound a port while inactive: {status}"
+    );
+}
+
+#[test]
+fn mesh_identity_ignores_leftover_server_without_legacy_status() {
+    let mut fixture = Fixture::new();
+    provision_root(&fixture, "rooty");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", probe.local_addr().unwrap());
+    configure_mesh(&fixture, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let path = fixture.root.join("client.toml");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text = text.replacen(
+        "[mesh]",
+        &format!("server = '{server}'\ntoken = 'legacy-token'\n[mesh]"),
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    fixture.start();
+    wait_listening(&fixture);
+    let status = daemon_status(&fixture);
+    assert!(status["mesh"].get("legacyRelay").is_none(), "{status}");
+    fixture.let_pass(5_000);
+    thread::sleep(Duration::from_secs(3));
+    probe.set_nonblocking(true).unwrap();
+    assert!(
+        probe.accept().is_err(),
+        "legacy relay connected to the configured server"
+    );
+    assert!(daemon_status(&fixture)["mesh"].get("legacyRelay").is_none());
+}
+
+#[test]
+fn two_members_connect_without_pinning_keys() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_listening(&leaf);
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+}
+
+fn wait_member(fixture: &Fixture) {
+    let deadline = fixture.deadline(TIMEOUT);
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&fixture.root.join("state/mesh")) {
+            if loaded.kind == CredentialKind::Member {
+                return;
+            }
+        }
+        assert!(
+            deadline.alive(),
+            "never became member: {} log={}",
+            daemon_status(fixture),
+            fixture.log()
+        );
+        fixture.tick_within(&deadline);
+    }
+}
+
+fn wait_listed(fixture: &Fixture, id: &str) {
+    wait_listed_on(fixture, id, &[]);
+}
+
+fn wait_listed_on(fixture: &Fixture, id: &str, publishers: &[&Fixture]) {
+    let deadline = fixture.deadline(TIMEOUT);
+    loop {
+        if fixture.sessions().iter().any(|row| row["id"] == id) {
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "session {id} never listed: {:?}",
+            fixture.sessions()
+        );
+        fixture.tick_within(&deadline);
+        for publisher in publishers {
+            publisher.tick_within(&deadline);
+        }
+    }
+}
+
+fn connect_listed_pair(root: &mut Fixture, leaf: &mut Fixture) {
+    provision_root(root, "rooty");
+    join_from(root, leaf, "leaf");
+    configure_mesh(root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(root);
+    configure_mesh(
+        leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(leaf, "connected");
+    wait_peer_state(root, "connected");
+}
+
+#[test]
+fn mesh_new_session_is_published_during_steady_send_traffic() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    let _extra = root.plugin("late-session", "idle");
+    for _ in 0..20 {
+        let _ = leaf_peer.call(json!({
+            "op": "send",
+            "to": "pi/root-session",
+            "body": "traffic"
+        }));
+        let _ = root_peer.call(json!({
+            "op": "send",
+            "to": "pi/leaf-session",
+            "body": "traffic"
+        }));
+        leaf.let_pass(250);
+        root.let_pass(250);
+        if leaf.sessions().iter().any(|row| row["id"] == "pi/late-session") {
+            return;
+        }
+    }
+    panic!(
+        "late session never listed under traffic: {:?}",
+        leaf.sessions()
+    );
+}
+
+#[test]
+fn mesh_first_status_asks_to_reach_the_root_before_expiry() {
+    let mut leaf = Fixture::new();
+    let root = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    wait_listening(&leaf);
+    let status = daemon_status(&leaf);
+    assert_eq!(status["mesh"]["credentialKind"], "first", "{status}");
+    let reason = status["mesh"]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("first credential: connect to the root machine before"),
+        "{status}"
+    );
+}
+
+#[test]
+fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(1_000);
+    leaf.let_pass(1_000);
+    wait_listed(&leaf, "pi/root-session");
+    wait_member(&leaf);
+    let mesh_dir = leaf.root.join("state/mesh");
+    let MeshIdentity::Ready(loaded) = load_mesh(&mesh_dir) else {
+        panic!("leaf mesh identity missing after connect");
+    };
+    assert_eq!(loaded.kind, CredentialKind::Member, "leaf still on First");
+    assert!(
+        loaded.not_after >= 6 * 86_400_000,
+        "member lifetime too short: {}",
+        loaded.not_after
+    );
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+    let mut manager = manager_status_connection(&leaf);
+    let status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(
+        status["messaging"],
+        json!({"state":"active","name":"fixture-host","connected_peers":1}),
+        "{status}"
+    );
+    let bridge = daemon_status(&leaf);
+    for removed in ["relay", "relay_error", "relay_retry_at", "relay_conflicts", "server"] {
+        assert!(bridge.get(removed).is_none(), "legacy status field {removed}: {bridge}");
+    }
+    assert!(bridge["mesh"].get("legacyRelay").is_none(), "{bridge}");
+    assert!(
+        daemon_status(&leaf)["mesh"]["renewalDueAt"].is_number(),
+        "renewalDueAt missing after member install: {}",
+        daemon_status(&leaf)
+    );
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "after-upgrade"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "after-upgrade", "{deliver}");
+}
+
+#[test]
+fn mesh_empty_authenticated_name_falls_back_to_fingerprint() {
+    let mut root = Fixture::new();
+    let peer = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &peer, "\u{200b}\u{202e}");
+    redeem_member(&root, &peer);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let peer_identity = local_identity(&peer);
+    let fp = fingerprint(peer_identity.device_spki());
+    let rt = mesh_rt();
+    let mut connection = dial_on(&rt, peer_identity, &addr, 0).unwrap();
+    rt.block_on(advertise_pi(&mut connection, "pi/fallback"));
+    wait_listed(&root, "pi/fallback");
+    let row = root.sessions().into_iter().find(|row| row["id"] == "pi/fallback").unwrap();
+    assert_eq!(row["machine_name"], &fp[..8], "{row}");
+    assert_eq!(row["machine_id"], &fp[..8], "{row}");
+}
+
+#[test]
+fn mesh_upgraded_first_socket_outlives_the_invite() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let first = ready_mesh(&leaf);
+    assert_eq!(first.kind, CredentialKind::First);
+    let rt = mesh_rt();
+    let mut peer = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(async {
+        let upgrade = tokio::time::timeout(TIMEOUT, peer.read_text()).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&upgrade).unwrap()["type"], "credential");
+    });
+    wait_peer_state(&root, "connected");
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":first.not_after + 5 * 60_000 + 1}),
+    );
+    // The raw peer never installs or presents the upgrade. The root has to
+    // remember the expiry of what it issued, on this very socket.
+    rt.block_on(async {
+        let status = async {
+            peer.send_text(&json!({"type":"status","id":"after-invite"}).to_string()).await.unwrap();
+            loop {
+                let text = peer.read_text().await.expect("upgraded socket closed at the old invite deadline");
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == "after-invite" {
+                    assert_eq!(value["type"], "status", "{value}");
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, status).await.unwrap();
+    });
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
+}
+
+#[test]
+fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
+    let mut root = Fixture::new();
+    let original = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "rooty");
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    for (fixture, name) in [(&original, "original"), (&other, "other")] {
+        fs::create_dir_all(fixture.root.join("state")).unwrap();
+        join(&mesh_home(fixture), &token, Some(name), 0).unwrap();
+    }
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let local = local_identity(&original);
+    let credential_on = |now| {
+        let mut conn = dial_on(&rt, local.clone(), &addr, now).expect("original First could not reconnect");
+        rt.block_on(async {
+            let text = tokio::time::timeout(TIMEOUT, conn.read_text()).await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(frame["type"], "credential", "{frame}");
+            frame["credential"].as_str().unwrap().to_owned()
+        })
+    };
+    // Read the bytes as an observer but deliberately do not install them, as
+    // if the peer crashed before its credential write reached disk.
+    let original_credential = credential_on(0);
+    assert_eq!(ready_mesh(&original).kind, CredentialKind::First);
+    root.let_pass(1_000);
+    let retry_credential = credential_on(1_000);
+    assert_eq!(retry_credential, original_credential, "retry changed the signed Member or its expiry");
+    assert!(dial_on(&rt, local_identity(&other), &addr, 1_000).is_err());
+
+    let fp = fingerprint(local.device_spki());
+    root.stop();
+    revoke(&mesh_home(&root), Some(&fp), None).unwrap();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    assert!(dial_on(&rt, local, &addr, 0).is_err(), "revoked original device retried its invite");
+    wait_root_handshake_log(&root, "inbound handshake: Revoked");
+    assert!(no_connected_link(&root));
+}
+
+#[test]
+fn mesh_expired_members_recover_when_the_root_returns() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_root = bind_root.local_addr().unwrap().to_string();
+    let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
+    drop(bind_root);
+    drop(bind_leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+    );
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    root.start();
+    leaf.start();
+    wait_peer_state(&root, "connected");
+    wait_peer_state(&leaf, "connected");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    wait_member(&leaf);
+    let before = ready_mesh(&leaf);
+    assert_eq!(before.kind, CredentialKind::Member);
+    let clock_status = |fixture: &Fixture| {
+        super::common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}))
+            ["now_ms"].as_u64().unwrap()
+    };
+    assert!(clock_status(&leaf) < before.not_after, "member must still be valid when root stops");
+    root.stop();
+    assert!(TcpStream::connect(&addr_root).is_err(), "root listener is still up");
+    wait_peer_state(&leaf, "backoff");
+
+    let restart_ms = before.not_after + 5 * 60_000 + 2_000;
+    let jump = restart_ms.checked_sub(clock_status(&leaf)).unwrap();
+    super::common::clock_request(
+        &leaf.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    assert_eq!(clock_status(&leaf), restart_ms);
+    assert_eq!(ready_mesh(&leaf).presentation.as_bytes(), before.presentation.as_bytes(),
+        "leaf unexpectedly renewed while the root was stopped");
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
+    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())]);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let deadline = leaf.deadline(Duration::from_secs(10));
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
+            if loaded.kind == CredentialKind::Member && loaded.not_after > before.not_after {
+                break;
+            }
+        }
+        assert!(
+            deadline.alive(),
+            "leaf did not renew after expiry leaf={} root={} log={}\nbefore={:?}",
+            daemon_status(&leaf),
+            daemon_status(&root),
+            leaf.log(),
+            before.not_after
+        );
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "after-recover"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 8_000);
+    assert_eq!(deliver["body"], "after-recover", "{deliver}");
+}
+
+#[test]
+fn mesh_half_life_renewal_extends_peer_expiry_and_keeps_links() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_root = bind_root.local_addr().unwrap().to_string();
+    let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
+    drop(bind_root);
+    drop(bind_leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+    );
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    root.start();
+    leaf.start();
+    wait_peer_state(&root, "connected");
+    wait_peer_state(&leaf, "connected");
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    wait_member(&leaf);
+    root.let_pass(1_000);
+    leaf.let_pass(1_000);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let MeshIdentity::Ready(before) = load_mesh(&leaf.root.join("state/mesh")) else {
+        panic!("leaf identity missing");
+    };
+    let jump = 3 * 86_400_000 + 12 * 3_600_000 + 90_000;
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    super::common::clock_request(
+        &leaf.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    let deadline = leaf.deadline(TIMEOUT);
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
+            if loaded.not_after > before.not_after {
+                break;
+            }
+        }
+        assert!(deadline.alive(), "half-life renewal did not arrive");
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "after-half-life"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "after-half-life", "{deliver}");
+}
+
+#[test]
+fn mesh_leave_after_install_tears_the_mesh_down() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    let deadline = leaf.deadline(Duration::from_secs(10));
+    loop {
+        let status = daemon_status(&leaf);
+        if status["mesh"]["state"] != "active" && status["mesh"]["liveSockets"] == 0 {
+
+            break;
+        }
+        assert!(deadline.alive(), "leave did not stop mesh: {status}");
+        leaf.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_first_member_install_does_not_restart_messaging() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let before = daemon_status(&leaf);
+    let handshakes = before["mesh"]["handshakes"].as_u64().unwrap();
+    let sockets = before["mesh"]["liveSockets"].as_u64().unwrap();
+    let generations = before["mesh"]["liveGenerations"].as_u64().unwrap();
+    let deadline = leaf.deadline(Duration::from_secs(10));
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
+            if loaded.kind == CredentialKind::Member {
+                break;
+            }
+        }
+        assert!(deadline.alive(), "never became member: {}", daemon_status(&leaf));
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+    leaf.let_pass(1_000);
+    root.let_pass(1_000);
+    let after = daemon_status(&leaf);
+    assert_eq!(after["mesh"]["handshakes"], handshakes, "{before} -> {after}");
+    assert_eq!(after["mesh"]["liveSockets"], sockets, "{before} -> {after}");
+    assert_eq!(
+        after["mesh"]["liveGenerations"],
+        generations,
+        "{before} -> {after}"
+    );
+    assert_eq!(after["mesh"]["liveSockets"], 1, "{after}");
+    assert!(after["mesh"]["renewalDueAt"].is_number(), "{after}");
+}
+
+#[test]
+fn mesh_leave_during_self_install_still_tears_the_mesh_down() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    let hold_path = leaf.root.join("hold-install");
+    fs::write(&hold_path, []).unwrap();
+    let hold = hold_path.to_str().unwrap().to_string();
+    leaf.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_INSTALL", &hold)]);
+    wait_peer_state(&root, "connected");
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    fs::remove_file(&hold_path).unwrap();
+    let deadline = leaf.deadline(Duration::from_secs(10));
+    loop {
+        let status = daemon_status(&leaf);
+        if status["mesh"]["state"] != "active" && status["mesh"]["liveSockets"] == 0 {
+            break;
+        }
+        assert!(deadline.alive(), "leave during install did not stop mesh: {status}");
+        leaf.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_renewal_only_application_frame_closes_with_1002_and_is_not_listed() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let deadline = leaf.deadline(Duration::from_secs(10));
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
+            if loaded.kind == CredentialKind::Member {
+                break;
+            }
+        }
+        assert!(deadline.alive(), "leaf never became member");
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+    leaf.stop();
+    let jump = 7 * 86_400_000 + 5 * 60_000 + 2_000;
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    root.let_pass(2_000);
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = match dial_on(&rt, local, &addr, jump) {
+        Ok(established) => established,
+        Err(error) => panic!(
+            "expired member dial failed: {error:?} root={}",
+            daemon_status(&root)
+        ),
+    };
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    let code = rt.block_on(async { established.read_close_code().await });
+    assert_eq!(code, Some(1002), "renewal-only snapshot must 1002");
+    root.let_pass(500);
+    assert!(
+        root.sessions().iter().all(|row| row["id"] != "pi/dest"),
+        "renewal-only peer listed: {:?}",
+        root.sessions()
+    );
+}
+
+#[test]
+fn mesh_member_renews_through_a_peer_without_reaching_the_root() {
+    let mut root = Fixture::new();
+    let mut hub = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &hub, "hub");
+    join_from(&root, &leaf, "leaf");
+    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_root = bind_root.local_addr().unwrap().to_string();
+    let addr_hub = bind_hub.local_addr().unwrap().to_string();
+    let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
+    drop(bind_root);
+    drop(bind_hub);
+    drop(bind_leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_hub}'\n"),
+    );
+    configure_mesh(
+        &hub,
+        &format!(
+            "[mesh]\nlisten = '{addr_hub}'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"
+        ),
+    );
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_hub}'\n"),
+    );
+    root.start();
+    hub.start();
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&hub, "connected");
+    wait_member(&leaf);
+    let MeshIdentity::Ready(before) = load_mesh(&leaf.root.join("state/mesh")) else {
+        panic!("leaf identity missing");
+    };
+    leaf.stop();
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_hub}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let jump = 3 * 86_400_000 + 12 * 3_600_000 + 90_000;
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    super::common::clock_request(
+        &hub.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    super::common::clock_request(
+        &leaf.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    let deadline = leaf.deadline(TIMEOUT);
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
+            if loaded.not_after > before.not_after {
+                break;
+            }
+        }
+        assert!(
+            deadline.alive(),
+            "bundle renewal did not reach the leaf leaf={} hub={} root={}",
+            daemon_status(&leaf),
+            daemon_status(&hub),
+            daemon_status(&root)
+        );
+        leaf.tick_within(&deadline);
+        hub.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_forged_bundle_is_ignored_and_the_link_stays_up() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    let deadline = root.deadline(Duration::from_secs(8));
+    loop {
+        if daemon_status(&root)["mesh"]["liveSockets"] == 1 {
+            break;
+        }
+        assert!(deadline.alive(), "inbound link never up");
+        root.tick_within(&deadline);
+    }
+    let MeshIdentity::Ready(leaf_id) = load_mesh(&leaf.root.join("state/mesh")) else {
+        panic!("leaf identity");
+    };
+    let mut forged = leaf_id.presentation.as_bytes().to_vec();
+    if let Some(last) = forged.last_mut() {
+        *last ^= 0xff;
+    }
+    let other = Fixture::new();
+    let stranger = Fixture::new();
+    provision_root(&other, "other");
+    join_from(&other, &stranger, "stranger");
+    let MeshIdentity::Ready(first) = load_mesh(&stranger.root.join("state/mesh")) else {
+        panic!("first");
+    };
+    let MeshIdentity::Ready(before_root) = load_mesh(&root.root.join("state/mesh")) else {
+        panic!("root identity");
+    };
+    let before_issued = load_issued(&root.root.join("state/mesh"));
+    let bundle = json!({
+        "type": "credential_bundle",
+        "v": 1,
+        "credentials": [
+            test_b64(&forged),
+            test_b64(first.presentation.as_bytes()),
+            test_b64(&[2, 1, 2, 3, 4, 5, 6, 7])
+        ]
+    });
+    rt.block_on(async {
+        established.send_text(&bundle.to_string()).await.unwrap();
+    });
+    root.let_pass(500);
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
+    let MeshIdentity::Ready(after_root) = load_mesh(&root.root.join("state/mesh")) else {
+        panic!("root identity");
+    };
+    assert_eq!(after_root.not_after, before_root.not_after);
+    assert_eq!(load_issued(&root.root.join("state/mesh")), before_issued);
+}
+
+#[test]
+fn established_peers_do_not_consume_pending_source_slots() {
+    let mut root = Fixture::new();
+    let peers = [Fixture::new(), Fixture::new(), Fixture::new()];
+    provision_root(&root, "rooty");
+    for (n, peer) in peers.iter().enumerate() {
+        join_from(&root, peer, &format!("peer-{n}"));
+    }
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut links = Vec::new();
+    for peer in &peers {
+        let mut link = dial_on(&rt, local_identity(peer), &addr, 0).unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), link.read_text()).await.unwrap().unwrap();
+        });
+        links.push(link);
+    }
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 3);
+}
+
+#[test]
+fn mesh_revoked_invite_never_opens_a_routable_root_session() {
+    let mut root = Fixture::new();
+    let member = Fixture::new();
+    provision_root(&root, "rooty");
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    fs::create_dir_all(member.root.join("state")).unwrap();
+    join(&mesh_home(&member), &token, Some("member"), 0).unwrap();
+    let first = ready_mesh(&member);
+    let verified = pi_famulus::intercom::mesh::identity::verify(
+        &first.root_spki,
+        Some(first.presentation.as_bytes()),
+        first.device.spki(),
+        0,
+    )
+    .unwrap();
+    let invite_id: String = verified.invite_id.unwrap().iter()
+        .map(|byte| format!("{byte:02x}")).collect();
+    revoke(&mesh_home(&root), None, Some(&invite_id)).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    if let Ok(mut established) = dial_on(&rt, local_identity(&member), &addr, 0) {
+        let first_frame = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), established.read_text()).await
+        });
+        assert!(matches!(first_frame, Ok(Err(_))), "revoked invite became live: {first_frame:?}");
+    }
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 0);
+}
+
+#[test]
+fn redeemed_invite_does_not_open_live_access_for_another_device() {
+    let mut root = Fixture::new();
+    let peer = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "rooty");
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    for (fixture, name) in [(&peer, "peer"), (&other, "other")] {
+        fs::create_dir_all(fixture.root.join("state")).unwrap();
+        join(&mesh_home(fixture), &token, Some(name), 0).unwrap();
+    }
+    redeem_member(&root, &peer);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    assert!(dial_on(&rt, local_identity(&other), &addr, 0).is_err());
+    wait_root_handshake_log(&root, "inbound handshake: InviteReused");
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 0);
+    let _member = dial_on(&rt, local_identity(&peer), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+}
+
+#[test]
+fn mesh_revoked_device_is_refused_at_the_root() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let leaf_id = local_identity(&leaf);
+    let leaf_fp = fingerprint(leaf_id.device_spki());
+    let rt = mesh_rt();
+    drop(dial_on(&rt, leaf_id.clone(), &addr, 0).unwrap());
+    root.stop();
+    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
+    assert!(!load_issued(&root.root.join("state/mesh")).contains_key(&leaf_fp));
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    // A TCP connection is necessary but not sufficient: prove the restarted
+    // root saw this credential and refused it, rather than hitting ECONNREFUSED.
+    assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
+    wait_root_handshake_log(&root, "inbound handshake: Revoked");
+    assert!(no_connected_link(&root));
+}
+
+fn wait_root_handshake_log(root: &Fixture, expected: &str) {
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        let logs = ["serve.log", "manager/manager.log", "manager/daemon.stderr"]
+            .map(|path| {
+                let contents = fs::read_to_string(root.root.join(path)).unwrap_or_default();
+                format!("{path}:\n{contents}")
+            })
+            .join("\n");
+        // The remote TCP failure can be visible before the listener task has
+        // written its diagnostic. A missing diagnostic still fails on timeout.
+        if logs.contains(expected) {
+            return;
+        }
+        assert!(deadline.alive(), "missing {expected:?} in root handshake logs:\n{logs}");
+        root.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_rekey_at_configured_address_retires_old_route() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap();
+    drop(bind);
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr.to_string());
+    root.start();
+    wait_peer_state(&root, "connected-outbound");
+    let mut caller = root.plugin("caller", "idle");
+    assert!(caller.ok(json!({"op":"status","machine":"leaf"}))["report"].is_object());
+    let old = fingerprint(ready_mesh(&leaf).device.spki());
+
+    leaf.stop();
+    wait_peer_state(&root, "disconnected");
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let new = fingerprint(ready_mesh(&leaf).device.spki());
+    assert_ne!(new, old);
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr.to_string());
+    wait_peer_state(&root, "connected-outbound");
+
+    let reply = caller.call(json!({"op":"status","machine":"leaf"}));
+    assert!(reply["ok"] == true, "replacement must uniquely route by name: {reply}");
+    assert!(caller.ok(json!({"op":"status","machine":new}))["report"].is_object());
+    let retired = caller.call(json!({"op":"status","machine":old}));
+    assert!(retired.to_string().contains("unknown machine"), "{retired}");
+    let mesh = daemon_status(&root)["mesh"].clone();
+    assert_eq!(mesh["liveGenerations"], 1, "{mesh}");
+    assert_eq!(mesh["liveSockets"], 1, "{mesh}");
+    assert_eq!(mesh["meshLinks"], 1, "{mesh}");
+}
+
+/// Regression: an identity-stamp restart must tear down active link state, not only its TCP task.
+#[test]
+fn mesh_revoking_an_active_device_closes_its_socket() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap().to_string();
+    drop(bind);
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&leaf, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), addr);
+    leaf.start();
+    wait_peer_state(&root, "connected-inbound");
+    let leaf_id = local_identity(&leaf);
+    let leaf_fp = fingerprint(leaf_id.device_spki());
+
+    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
+
+    let deadline = root.deadline(Duration::from_secs(15));
+    loop {
+        let status = daemon_status(&root);
+        if status["mesh"]["liveSockets"] == 0 && status["mesh"]["listener"] == format!("listening {addr}") {
+            break;
+        }
+        assert!(
+            deadline.alive(),
+            "revoked active link retained its socket or root did not rebind: root={status} leaf={}",
+            daemon_status(&leaf)
+        );
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
+    }
+    assert!(dial_on(&mesh_rt(), leaf_id, &addr, 0).is_err());
+    wait_root_handshake_log(&root, "inbound handshake: Revoked");
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+#[test]
+fn mesh_revoked_device_is_omitted_from_later_bundles() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let stranger = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    wait_member(&leaf);
+    let MeshIdentity::Ready(leaf_id) = load_mesh(&leaf.root.join("state/mesh")) else {
+        panic!("leaf identity");
+    };
+    let leaf_fp = fingerprint(leaf_id.device.spki());
+    let encoded = test_b64(leaf_id.presentation.as_bytes());
+    // Apply external changes while the listener is down so its first dial
+    // cannot race the stamp-driven reload of an ephemeral listener.
+    leaf.stop();
+    root.stop();
+    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
+    join_from(&root, &stranger, "stranger");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&stranger), &addr, 0).unwrap();
+    let mut saw_non_revoked_member = false;
+    let stranger_fp = fingerprint(ready_mesh(&stranger).device.spki());
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Ok(text)) = tokio::time::timeout(left, established.read_text()).await else {
+                break;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if value["type"] != "credential_bundle" {
+                continue;
+            }
+            let issued = load_issued(&root.root.join("state/mesh"));
+            let expected = test_b64(issued.get(&stranger_fp).expect("new member's credential"));
+            for entry in value["credentials"].as_array().unwrap() {
+                let b64 = entry.as_str().unwrap();
+                assert_ne!(b64, encoded, "revoked leaf still in a credential bundle");
+                saw_non_revoked_member |= b64 == expected;
+            }
+            if saw_non_revoked_member {
+                break;
+            }
+        }
+    });
+    assert!(saw_non_revoked_member, "no bundle advertising the newly issued member");
+}
+
+#[test]
+fn mesh_presentation_for_another_member_does_not_extend_this_link() {
+    use pi_famulus::intercom::mesh::identity::{install_own_member, RootAuthority};
+    let mut root = Fixture::new();
+    let a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&root, "rooty");
+    fs::create_dir_all(a.root.join("state")).unwrap();
+    let token = invite(&mesh_home(&root), Some("1ms"), false, 0)
+        .unwrap()
+        .stdout;
+    join(&mesh_home(&a), &token, Some("a"), 0).unwrap();
+    let first = ready_mesh(&a);
+    let member_ttl = 1_000;
+    // A redeemed First now gets the Member's signed expiry. Give A a genuinely
+    // short Member lease so this test still isolates the foreign presentation.
+    let member = RootAuthority::load(&root.root.join("state/mesh")).unwrap()
+        .admit_first(first.presentation.as_bytes(), first.device.spki(), 0, member_ttl).unwrap();
+    install_own_member(&first.dir, &first.root_spki, first.device.spki(), member.as_bytes(), 0, 0).unwrap();
+    assert_eq!(ready_mesh(&a).not_after, member_ttl);
+    join_from(&root, &b, "b");
+    redeem_member(&root, &b);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&a), &addr, 0).unwrap();
+    configure_mesh(
+        &b,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    b.start();
+    wait_peer_state(&b, "connected");
+    wait_member(&b);
+    let MeshIdentity::Ready(b_id) = load_mesh(&b.root.join("state/mesh")) else {
+        panic!("b identity");
+    };
+    let deadline = root.deadline(Duration::from_secs(8));
+    loop {
+        if daemon_status(&root)["mesh"]["liveSockets"] == 2 {
+            break;
+        }
+        assert!(deadline.alive(), "A never admitted: {}", daemon_status(&root));
+        root.tick_within(&deadline);
+    }
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"presentation","v":1,"presentation":"{}"}}"#,
+                test_b64(b_id.presentation.as_bytes())
+            ))
+            .await
+            .unwrap();
+    });
+    let after_a_expires = member_ttl + 5 * 60 * 1000 + 2_000;
+    let mut advanced = 0;
+    while advanced < after_a_expires {
+        let step = 10_000.min(after_a_expires - advanced);
+        super::common::clock_request(
+            &root.root.join("manager"),
+            json!({"type":"clock_advance","ms":step}),
+        );
+        rt.block_on(async {
+            established.respond_pings().await;
+        });
+        advanced += step;
+    }
+    let sockets = daemon_status(&root)["mesh"]["liveSockets"].as_u64().unwrap_or(0);
+    assert_eq!(
+        sockets, 1,
+        "foreign Member presentation extended A past its own not_after+skew: {}",
+        daemon_status(&root)
+    );
+}
+
+#[test]
+fn mesh_expired_first_is_refused_at_the_root() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let jump = 26 * 3_600_000;
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    let local = local_identity(&leaf);
+    let err = dial_on(&mesh_rt(), local, &addr, jump);
+    assert!(err.is_err(), "expired First was admitted");
+}
+
+#[test]
+fn mesh_expired_member_still_dials() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    wait_member(&leaf);
+    let jump = 7 * 86_400_000 + 5 * 60_000 + 2_000;
+    super::common::clock_request(
+        &leaf.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    let deadline = leaf.deadline(Duration::from_secs(15));
+    loop {
+        let status = daemon_status(&leaf);
+        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
+        let dialing = peers.iter().any(|peer| {
+            let state = peer["state"].as_str().unwrap_or("");
+            state.contains("connect") || state.contains("backoff") || state.contains("renew")
+        });
+        if status["mesh"]["state"] == "active" && dialing {
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "expired member stopped dialing: {status}"
+        );
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_offline_at_renewal_tick_is_pushed_on_reconnect() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_root = bind_root.local_addr().unwrap().to_string();
+    let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
+    drop(bind_root);
+    drop(bind_leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+    );
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    root.start();
+    leaf.start();
+    wait_peer_state(&root, "connected");
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    let MeshIdentity::Ready(before) = load_mesh(&leaf.root.join("state/mesh")) else {
+        panic!("leaf identity");
+    };
+    leaf.stop();
+    let jump = 3 * 86_400_000 + 12 * 3_600_000 + 90_000;
+    super::common::clock_request(
+        &root.root.join("manager"),
+        json!({"type":"clock_advance","ms":jump}),
+    );
+    let start_ms = jump.to_string();
+    leaf.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &start_ms)]);
+    let deadline = leaf.deadline(Duration::from_secs(10));
+    loop {
+        if let MeshIdentity::Ready(loaded) = load_mesh(&leaf.root.join("state/mesh")) {
+            if loaded.not_after > before.not_after {
+                return;
+            }
+        }
+        assert!(
+            deadline.alive(),
+            "due credential was not pushed on reconnect leaf={} root={}",
+            daemon_status(&leaf),
+            daemon_status(&root)
+        );
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_peer_sessions_appear_when_the_link_is_up() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _root_peer = root.plugin("root-session", "idle");
+    let _leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    wait_listed(&root, "pi/leaf-session");
+    let row = leaf
+        .sessions()
+        .into_iter()
+        .find(|row| row["id"] == "pi/root-session")
+        .unwrap();
+    assert_eq!(row["machine_id"], "rooty", "{row}");
+    assert!(
+        row.get("pid").is_none() || row["pid"].is_null(),
+        "published pid leaked: {row}"
+    );
+    assert!(
+        row.as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.starts_with('_')),
+        "internal field leaked: {row}"
+    );
+}
+
+#[test]
+fn mesh_idle_subscribe_notifies_when_the_peer_session_is_idle() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    wait_member(&leaf);
+    let wrong = watcher.call(json!({"op":"subscribe_idle","to":"pi/root-session@root"}));
+    assert_ne!(wrong["ok"], true, "wrong label admitted a watch: {wrong}");
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session@rooty"}));
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    leaf.let_pass(IDLE_SETTLED_MS);
+    let notice = watcher.event_stepping(&leaf, "idle_notice", 5_000);
+    assert_eq!(notice["subscription_id"], id, "{notice}");
+    assert_eq!(notice["status"], "idle", "{notice}");
+    assert_eq!(notice["from"], "pi/root-session", "{notice}");
+}
+
+#[test]
+fn mesh_idle_watch_survives_link_drop_and_notices_keep_subscription_id() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    drop(established);
+    drop(rt);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        "subscribed",
+        "replacing the mesh generation must not terminate an acked watch"
+    );
+    wait_peer_state(&leaf, "connected");
+    target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    leaf.let_pass(IDLE_SETTLED_MS);
+    let notice = watcher.event_stepping(&leaf, "idle_notice", 8_000);
+    assert_eq!(notice["subscription_id"], id, "{notice}");
+    assert_eq!(notice["status"], "idle", "{notice}");
+}
+
+#[test]
+fn mesh_native_idle_refresh_cancels_previous_watch_and_only_notifies_latest() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let native = super::native::ClaudePeer::new(&leaf);
+    let mut target = root.plugin("root-session", "busy");
+    wait_listed(&leaf, "claude/native-fixture");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let alias = super::native::alias_record(&leaf, "pi/root-session");
+    let socket = alias["messagingSocketPath"].as_str().unwrap().to_string();
+    let first = "223bfe8d-0039-4cbd-b1f9-a892a2773d35";
+    let latest = "223bfe8d-0039-4cbd-b1f9-a892a2773d36";
+    let subscribe = |id: &str| {
+        native.send_control(
+            &socket,
+            json!({
+                "type":"control",
+                "action":"notify_when_idle",
+                "from":format!("uds:{}", native.path.display()),
+                "msg_id":id
+            }),
+        );
+    };
+    subscribe(first);
+    leaf.let_pass(1_000);
+    root.let_pass(1_000);
+    native.no_frame();
+    subscribe(latest);
+    leaf.let_pass(1_000);
+    root.let_pass(1_000);
+    native.no_frame();
+    target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    leaf.let_pass(IDLE_SETTLED_MS);
+    let result = native.frame_stepping(&leaf);
+    assert_eq!(result["action"], "peer_idle_notice", "{result}");
+    assert_eq!(result["orig_msg_id"], latest, "{result}");
+    assert_eq!(result["state"], "idle", "{result}");
+}
+
+#[test]
+fn mesh_idle_notice_before_ack_keeps_terminal_state_and_exact_subscription() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi","status":"busy","notify_idle":true}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let mut watcher = root.plugin("watcher", "busy");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send_thread = std::thread::spawn(move || {
+        let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+        let _ = tx.send(reply);
+    });
+    let subscribe = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("idle_subscribe never arrived")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "idle_subscribe" {
+                return value;
+            }
+        }
+    });
+    let sub_id = subscribe["subscription_id"].as_str().unwrap().to_string();
+    let rpc_id = subscribe["id"].as_str().unwrap().to_string();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_notice","id":"early","subscription_id":"{sub_id}","watcher":"pi/watcher","from":"pi/dest","status":"idle"}}"#
+            ))
+            .await
+            .unwrap();
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_subscribe","id":"{rpc_id}","rpc_reply":true,"subscription_id":"{sub_id}","status":"subscribed"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    let subscribed = rx.recv_timeout(Duration::from_secs(8)).expect("subscribe hung");
+    send_thread.join().unwrap();
+    assert_eq!(subscribed["status"], "idle", "{subscribed}");
+    assert_eq!(subscribed["subscription_id"], sub_id, "{subscribed}");
+}
+
+#[test]
+fn mesh_idle_mismatched_origin_target_watcher_or_uuid_never_consumes_the_watch() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    wait_member(&leaf);
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    let addr = wait_listening(&root);
+    let spoof = Fixture::new();
+    join_from(&root, &spoof, "spoof");
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&spoof), &addr, 0).unwrap();
+    rt.block_on(async {
+        for (from, watcher_id, sub) in [
+            ("pi/wrong", "pi/watcher", id.as_str()),
+            ("pi/root-session", "pi/other", id.as_str()),
+            ("pi/root-session", "pi/watcher", "00000000-0000-4000-8000-000000000000"),
+        ] {
+            established
+                .send_text(&format!(
+                    r#"{{"type":"idle_notice","subscription_id":"{sub}","watcher":"{watcher_id}","from":"{from}","status":"idle"}}"#
+                ))
+                .await
+                .unwrap();
+        }
+    });
+    leaf.let_pass(500);
+    watcher.no_event();
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        "subscribed"
+    );
+}
+
+#[test]
+fn mesh_idle_cancel_stops_notices_for_that_subscription() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    wait_member(&leaf);
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    watcher.ok(json!({"op":"unregister"}));
+    target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    leaf.let_pass(IDLE_SETTLED_MS);
+    let mut other = leaf.plugin("other", "busy");
+    other.quiet_for(&leaf, IDLE_QUIET_MS);
+    assert_ne!(
+        leaf.connect()
+            .ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        "subscribed"
+    );
+}
+
+#[test]
+fn mesh_idle_policy_refuses_before_any_subscription_bytes() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("remote_messages = 'refuse'\n[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    let _target = root.plugin("root-session", "idle");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    watcher.reject(
+        json!({"op":"subscribe_idle","to":"pi/root-session"}),
+        "refuse",
+    );
+}
+
+#[test]
+fn mesh_webhook_row_without_plaintext_marker_is_dropped() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"webhook/hook","name":"hook","harness":"webhook","status":"idle"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    assert!(
+        root.sessions().iter().all(|row| row["id"] != "webhook/hook"),
+        "unsigned webhook row listed: {:?}",
+        root.sessions()
+    );
+}
+
+#[test]
+fn mesh_local_webhook_row_is_listed_with_plaintext_marker() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "[[endpoint]]\nname = 'hook'\nurl = 'http://127.0.0.1:9'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "webhook/hook");
+    let row = leaf
+        .sessions()
+        .into_iter()
+        .find(|row| row["id"] == "webhook/hook")
+        .unwrap();
+    assert_eq!(row["plaintext"], true, "{row}");
+    assert_eq!(row["machine_id"], "rooty", "{row}");
+    assert_eq!(row["harness"], "webhook", "{row}");
+}
+
+fn serve_one_http() -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[test]
+fn mesh_send_to_peer_webhook_posts_on_the_host_and_marks_last_hop() {
+    let (url, rx) = serve_one_http();
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\nsecret = 'host-secret'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "webhook/hook");
+    let mut sender = leaf.plugin("sender", "idle");
+    let sent = sender.ok(json!({
+        "op": "send",
+        "to": "webhook/hook",
+        "body": "from-leaf",
+        "url": "http://127.0.0.1:1/evil",
+        "secret": "attacker"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    assert_eq!(sent["last_hop"], "unencrypted", "{sent}");
+    let posted = rx.recv_timeout(Duration::from_secs(5)).expect("host never POSTed");
+    assert!(posted.contains("from-leaf"), "{posted}");
+    assert!(!posted.contains("attacker"), "{posted}");
+    assert!(!posted.contains("127.0.0.1:1/evil"), "{posted}");
+    let receipt = sender.event("receipt");
+    assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
+    assert_eq!(receipt["status"], "delivered", "{receipt}");
+}
+
+#[test]
+fn mesh_bare_webhook_name_stays_local_and_label_reaches_the_peer() {
+    let (root_url, root_rx) = serve_one_http();
+    let (leaf_url, leaf_rx) = serve_one_http();
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{root_url}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{leaf_url}'\n[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "webhook/hook");
+    let mut sender = leaf.plugin("sender", "idle");
+    let local = sender.ok(json!({"op":"send","to":"webhook/hook","body":"local-hop"}));
+    assert_eq!(local["status"], "delivered", "{local}");
+    let local_post = leaf_rx.recv_timeout(Duration::from_secs(5)).expect("local POST");
+    assert!(local_post.contains("local-hop"), "{local_post}");
+    let remote = sender.ok(json!({"op":"send","to":"webhook/hook@rooty","body":"peer-hop"}));
+    assert_eq!(remote["status"], "accepted", "{remote}");
+    assert_eq!(remote["last_hop"], "unencrypted", "{remote}");
+    let remote_post = root_rx.recv_timeout(Duration::from_secs(5)).expect("peer POST");
+    assert!(remote_post.contains("peer-hop"), "{remote_post}");
+}
+
+#[test]
+fn mesh_remote_status_redacts_token_and_key_material() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut watcher = leaf.plugin("watcher", "idle");
+    wait_member(&leaf);
+    let reply = watcher.ok(json!({"op":"status","machine":"rooty"}));
+    let report = &reply["report"];
+    assert!(report.is_object(), "{reply}");
+    assert!(
+        report.get("mcp_token_file").is_none_or(|v| v.as_str() == Some("")),
+        "mcp token path leaked: {report}"
+    );
+    if let Some(fields) = report.as_object() {
+        for (key, value) in fields {
+            let lower = key.to_ascii_lowercase();
+            assert!(
+                !(lower.contains("presentation") || lower.contains("pk8") || lower.contains("credential")),
+                "key material leaked as {key}: {value}"
+            );
+        }
+    }
+}
+
+fn hang_http() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            std::thread::sleep(Duration::from_secs(120));
+            drop(stream);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn mesh_hung_webhook_post_does_not_stall_status_or_ping() {
+    let url = hang_http();
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    root.let_pass(500);
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"send","id":"hung","message_id":"hung-mid","to":"webhook/hook","body":"stall"}"#,
+            )
+            .await
+            .unwrap();
+        established.send_ping().await.expect("ping stalled behind webhook POST");
+        established
+            .send_text(r#"{"type":"status","id":"status-1"}"#)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("status stalled behind webhook POST")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "status-1" {
+                assert_eq!(value["type"], "status", "{value}");
+                assert!(value["report"].is_object(), "{value}");
+                break;
+            }
+        }
+    });
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
+}
+
+#[test]
+fn mesh_idle_notice_while_link_is_down_is_delivered_after_reconnect() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let leaf_pid = daemon_status(&leaf)["pid"].as_i64().unwrap() as i32;
+    unsafe { libc::kill(leaf_pid, libc::SIGSTOP) };
+    drop(established);
+    drop(rt);
+    let dropped = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < dropped {
+        if daemon_status(&root)["mesh"]["liveSockets"] == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        daemon_status(&root)["mesh"]["liveSockets"], 0,
+        "target still had a writer: {}",
+        daemon_status(&root)
+    );
+    target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
+    root.let_pass(IDLE_SETTLED_MS);
+    assert_eq!(
+        daemon_status(&root)["mesh"]["liveSockets"], 0,
+        "watcher resumed before complete_idle: {}",
+        daemon_status(&root)
+    );
+    unsafe { libc::kill(leaf_pid, libc::SIGCONT) };
+    wait_peer_state(&leaf, "connected");
+    root.let_pass(IDLE_SETTLED_MS);
+    leaf.let_pass(IDLE_SETTLED_MS);
+    let notice = watcher.event_stepping(&leaf, "idle_notice", 8_000);
+    assert_eq!(notice["subscription_id"], id, "{notice}");
+    assert_eq!(notice["status"], "idle", "{notice}");
+}
+
+#[test]
+fn mesh_idle_notice_wrong_target_never_consumes_the_watch() {
+    mesh_idle_notice_mismatch("pi/wrong", "pi/watcher", None);
+}
+
+#[test]
+fn mesh_idle_notice_wrong_watcher_never_consumes_the_watch() {
+    mesh_idle_notice_mismatch("pi/root-session", "pi/other", None);
+}
+
+#[test]
+fn mesh_idle_notice_wrong_uuid_never_consumes_the_watch() {
+    mesh_idle_notice_mismatch(
+        "pi/root-session",
+        "pi/watcher",
+        Some("00000000-0000-4000-8000-000000000000"),
+    );
+}
+
+fn mesh_idle_notice_mismatch(from: &str, watcher_id: &str, sub: Option<&str>) {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    wait_member(&leaf);
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    let addr = wait_listening(&root);
+    let spoof = Fixture::new();
+    join_from(&root, &spoof, "spoof");
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&spoof), &addr, 0).unwrap();
+    let sub = sub.unwrap_or(&id);
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_notice","subscription_id":"{sub}","watcher":"{watcher_id}","from":"{from}","status":"idle"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    leaf.let_pass(500);
+    watcher.no_event();
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        "subscribed"
+    );
+}
+
+#[test]
+fn mesh_idle_notice_from_a_third_member_never_consumes_the_ab_watch() {
+    mesh_third_member_idle_frame("idle_notice");
+}
+
+#[test]
+fn mesh_idle_cancel_from_a_third_member_never_consumes_the_ab_watch() {
+    mesh_third_member_idle_frame("idle_cancel");
+}
+
+fn mesh_third_member_idle_frame(kind: &str) {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let spoof = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _target = root.plugin("root-session", "busy");
+    let mut watcher = leaf.plugin("watcher", "busy");
+    wait_member(&leaf);
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    join_from(&root, &spoof, "spoof");
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/root-session"}));
+    let id = subscribed["subscription_id"].as_str().unwrap().to_string();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&spoof), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"{kind}","id":"c1","subscription_id":"{id}","watcher":"pi/watcher","from":"pi/root-session","session_id":"pi/root-session","status":"idle"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    leaf.let_pass(500);
+    watcher.no_event();
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        "subscribed",
+        "{kind} from a third member completed the A-B watch"
+    );
+}
+
+#[test]
+fn mesh_idle_notice_on_the_watch_link_with_wrong_target_never_consumes() {
+    mesh_idle_notice_on_watch_link("pi/wrong", "pi/watcher");
+}
+
+#[test]
+fn mesh_idle_notice_on_the_watch_link_with_wrong_watcher_never_consumes() {
+    mesh_idle_notice_on_watch_link("pi/root-session", "pi/other");
+}
+
+fn mesh_idle_notice_on_watch_link(from: &str, watcher_id: &str) {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let _target = root.plugin("root-session", "busy");
+    root.let_pass(500);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi","status":"busy","notify_idle":true}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let watcher = root.plugin("watcher", "busy");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send_thread = std::thread::spawn({
+        let mut watcher = watcher;
+        move || {
+            let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+            let _ = tx.send((reply, watcher));
+        }
+    });
+    let subscribe = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("idle_subscribe never arrived")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "idle_subscribe" {
+                return value;
+            }
+        }
+    });
+    let sub_id = subscribe["subscription_id"].as_str().unwrap().to_string();
+    let rpc_id = subscribe["id"].as_str().unwrap().to_string();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_subscribe","id":"{rpc_id}","rpc_reply":true,"subscription_id":"{sub_id}","status":"subscribed"}}"#
+            ))
+            .await
+            .unwrap();
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_notice","subscription_id":"{sub_id}","watcher":"{watcher_id}","from":"{from}","status":"idle"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    let (subscribed, mut watcher) = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    send_thread.join().unwrap();
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    watcher.no_event();
+    assert_eq!(
+        watcher.ok(json!({"op":"idle_status","subscription_id":sub_id}))["status"],
+        "subscribed"
+    );
+}
+
+#[test]
+fn mesh_claimed_origin_machine_on_idle_subscribe_is_overwritten_by_tls_fingerprint() {
+    let mut root = Fixture::new();
+    let a = Fixture::new();
+    let b = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &a, "a");
+    join_from(&root, &b, "b");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let _target = root.plugin("dest", "busy");
+    root.let_pass(500);
+    let rt = mesh_rt();
+    let mut peer_a = dial_on(&rt, local_identity(&a), &addr, 0).unwrap();
+    let mut peer_b = dial_on(&rt, local_identity(&b), &addr, 0).unwrap();
+    rt.block_on(async {
+        peer_a
+            .send_text(
+                r#"{"type":"idle_subscribe","id":"sub-a","session_id":"pi/dest","watcher":"pi/watcher","subscription_id":"11111111-1111-4111-8111-111111111111","origin_machine":"shared"}"#,
+            )
+            .await
+            .unwrap();
+        let _ = peer_a.read_text().await;
+        peer_b
+            .send_text(
+                r#"{"type":"idle_notice","subscription_id":"11111111-1111-4111-8111-111111111111","watcher":"pi/watcher","from":"pi/dest","status":"idle","origin_machine":"shared"}"#,
+            )
+            .await
+            .unwrap();
+        peer_a
+            .send_text(r#"{"type":"idle_subscribe","id":"status-a","subscription_id":"11111111-1111-4111-8111-111111111111"}"#)
+            .await
+            .ok();
+    });
+    root.let_pass(500);
+    let mut watcher = root.plugin("watcher", "busy");
+    watcher.no_event();
+}
+
+#[test]
+fn mesh_claimed_origin_machine_cannot_close_another_peers_workspace() {
+    let mut root = Fixture::new();
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let herdr = super::herdr::Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    provision_root(&root, "rooty");
+    join_from(&root, &a, "a");
+    join_from(&root, &b, "b");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
+    let addr = wait_listening(&root);
+    let cwd = root.root.to_str().unwrap().to_string();
+    herdr.set_panes(vec![json!({
+        "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
+        "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
+    })]);
+    let rt = mesh_rt();
+    let mut peer_a = dial_on(&rt, local_identity(&a), &addr, 0).unwrap();
+    let mut peer_b = dial_on(&rt, local_identity(&b), &addr, 0).unwrap();
+    rt.block_on(async {
+        peer_a
+            .send_text(&format!(
+                r#"{{"type":"workspace_create","id":"c1","name":"Project","cwd":"{cwd}","origin_machine":"forged"}}"#
+            ))
+            .await
+            .unwrap();
+        let created = loop {
+            let text = peer_a.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "c1" {
+                break value;
+            }
+        };
+        assert_ne!(created["type"], "error", "{created}");
+        peer_b
+            .send_text(
+                r#"{"type":"workspace_close","id":"c2","workspace_id":"ws-new","origin_machine":"forged"}"#,
+            )
+            .await
+            .unwrap();
+        let closed = loop {
+            let text = peer_b.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "c2" {
+                break value;
+            }
+        };
+        assert_eq!(closed["type"], "error", "foreign close succeeded: {closed}");
+    });
+}
+
+#[test]
+fn mesh_herdr_remote_messages_refuse_reaches_no_host_bytes() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = super::herdr::Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("remote_messages = 'refuse'\n[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    herdr.drain();
+    let mut cli = leaf.connect();
+    let reply = cli.call(json!({
+        "op":"session_create","name":"Created Pi","cwd":root.root.to_str().unwrap(),"agent":"pi","machine":"rooty","args":["--offline"]
+    }));
+    assert_ne!(reply["ok"], true, "{reply}");
+    let deadline = Instant::now() + Duration::from_millis(400);
+    if let Ok(request) = herdr
+        .requests
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        panic!("refused herdr op reached the host: {request}");
+    }
+}
+
+#[test]
+fn mesh_host_remote_messages_refuse_rejects_every_remote_operation() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = super::herdr::Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "remote_messages = 'refuse'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    herdr.drain();
+    let cwd = root.root.to_str().unwrap();
+    let frames = vec![
+        json!({"type":"status","id":"status"}),
+        json!({"type":"agent_read","id":"read","session_id":"pi/target"}),
+        json!({"type":"agent_wait","id":"wait","session_id":"pi/target"}),
+        json!({"type":"workspace_list","id":"workspace-list"}),
+        json!({"type":"workspace_create","id":"workspace-create","name":"Project","cwd":cwd}),
+        json!({"type":"workspace_close","id":"workspace-close","workspace_id":"ws"}),
+        json!({"type":"session_create","id":"session-create","name":"Created Pi","cwd":cwd,"agent":"pi"}),
+        json!({"type":"send","id":"deliver","message_id":uuid::Uuid::new_v4().to_string(),
+            "to":"pi/target","body":"blocked","reply_to":"pi/leaf"}),
+    ];
+    rt.block_on(async {
+        for frame in frames {
+            let id = frame["id"].clone();
+            established.send_text(&frame.to_string()).await.unwrap();
+            let reply = loop {
+                let text = established.read_text().await.unwrap();
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == id {
+                    break value;
+                }
+            };
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert_eq!(reply["code"], "refused", "{reply}");
+        }
+    });
+    root.let_pass(500);
+    target.no_event();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let method = request["method"].as_str().unwrap_or("");
+        assert!(
+            ![
+                "agent.read",
+                "agent.wait",
+                "agent.start",
+                "workspace.list",
+                "workspace.create",
+                "workspace.close",
+            ]
+            .contains(&method),
+            "host refuse still reached Herdr: {request}"
+        );
+    }
+}
+
+#[test]
+fn mesh_host_refuses_non_agent_sessions_as_not_a_local_agent() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = super::herdr::Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "[[endpoint]]\nname = 'hook'\nurl = 'http://127.0.0.1:9'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    herdr.drain();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"agent_keys","id":"k1","session_id":"webhook/hook","keys":["c"]}"#,
+            )
+            .await
+            .unwrap();
+        let reply = loop {
+            let text = established.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "k1" {
+                break value;
+            }
+        };
+        let message = reply["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("not a local agent session"),
+            "wanted local-agent refusal, got {reply}"
+        );
+    });
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        assert_ne!(
+            request["method"], "agent.send_keys",
+            "non-agent op reached Herdr: {request}"
+        );
+    }
+}
+
+#[test]
+fn mesh_webhook_frame_url_and_secret_are_ignored() {
+    let (url, rx) = serve_one_http();
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\nsecret = 'host-secret'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    root.let_pass(500);
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"send","id":"s1","message_id":"mid-1","to":"webhook/hook","body":"from-frame","url":"http://127.0.0.1:1/evil","secret":"attacker"}"#,
+            )
+            .await
+            .unwrap();
+        let _ = established.read_text().await;
+    });
+    let posted = rx.recv_timeout(Duration::from_secs(5)).expect("host never POSTed");
+    assert!(posted.contains("from-frame"), "{posted}");
+    assert!(!posted.contains("attacker"), "{posted}");
+    assert!(!posted.contains("127.0.0.1:1/evil"), "{posted}");
+}
+
+#[test]
+fn mesh_webhook_replayed_message_id_does_not_post_twice() {
+    webhook_replay_case(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "delivered");
+    webhook_replay_case(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", "dropped");
+}
+
+fn webhook_replay_case(response: &'static [u8], expected: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(response);
+            }
+        }
+    });
+    let url = format!("http://{addr}");
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let listen = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
+    root.let_pass(500);
+    rt.block_on(async {
+        for id in ["s1", "s2"] {
+            established
+                .send_text(&format!(
+                    r#"{{"type":"send","id":"{id}","message_id":"same-mid","to":"webhook/hook","body":"once"}}"#
+                ))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ack: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                    assert_ne!(ack["type"], "receipt", "receipt preceded its ACK: {ack}");
+                    if ack["id"] == id {
+                        assert_eq!(ack["status"], "accepted", "{ack}");
+                        assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
+                        break;
+                    }
+                }
+                loop {
+                    let receipt: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                    if receipt["type"] == "receipt" {
+                        assert_eq!(receipt["message_id"], "same-mid", "{receipt}");
+                        assert_eq!(receipt["status"], expected, "{receipt}");
+                        break;
+                    }
+                }
+            }).await.expect("ordered webhook ACK and receipt");
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("first POST");
+    assert!(first.contains("once"), "{first}");
+    assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "replay POSTed again");
+}
+
+#[test]
+fn mesh_webhook_in_flight_survives_link_drop() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (posted, posted_rx) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The first POST waits until the TLS link is gone, not until the
+        // webhook timeout. A second POST would prove the first was lost.
+        for attempt in 1..=2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut body = [0; 4096];
+            let n = stream.read(&mut body).unwrap();
+            posted.send((attempt, n)).unwrap();
+            if attempt == 1 {
+                let _ = held.recv_timeout(Duration::from_secs(10));
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(
+        &root,
+        &format!("[[endpoint]]\nname = 'hook'\nurl = 'http://{addr}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+    );
+    root.start();
+    let listen = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut first = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
+    let request = |id| json!({
+        "type":"send","id":id,"message_id":"in-flight","to":"webhook/hook","body":"one POST",
+    }).to_string();
+    let started = Instant::now();
+    rt.block_on(async {
+        first.send_text(&request("first")).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame: Value = serde_json::from_str(&first.read_text().await.unwrap()).unwrap();
+                assert_ne!(frame["type"], "receipt", "receipt preceded the ACK: {frame}");
+                if frame["id"] == "first" {
+                    break frame;
+                }
+            }
+        }).await.expect("accepted ACK must arrive while the HTTP response is held");
+        assert_eq!(ack["status"], "accepted", "{ack}");
+        assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
+    });
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let (attempt, n) = posted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(attempt, 1);
+    assert!(n > 0);
+    drop(first);
+    wait_peer_state_for(&root, "disconnected", Duration::from_secs(5));
+
+    let mut second = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
+    // The replacement snapshot proves its writer is published before the
+    // original POST completes. No replay is needed to receive the result.
+    rt.block_on(async {
+        let snapshot: Value = serde_json::from_str(&tokio::time::timeout(
+            Duration::from_secs(3), second.read_text(),
+        ).await.unwrap().unwrap()).unwrap();
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+    });
+    release.send(()).unwrap();
+    rt.block_on(async {
+        let receipt = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame: Value = serde_json::from_str(&second.read_text().await.unwrap()).unwrap();
+                if frame["type"] == "receipt" {
+                    break frame;
+                }
+            }
+        }).await.expect("accepted work lost its final receipt after reconnect");
+        assert_eq!(receipt["message_id"], "in-flight", "{receipt}");
+        assert_eq!(receipt["from"], "webhook/hook", "{receipt}");
+        assert_eq!(receipt["status"], "delivered", "{receipt}");
+    });
+    assert!(posted_rx.recv_timeout(Duration::from_millis(400)).is_err(), "accepted webhook posted again");
+}
+
+#[test]
+fn mesh_remote_status_omits_mcp_token_file_while_mcp_is_running() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &root,
+        "mcp_listen = '127.0.0.1:0'\n[mesh]\nlisten = '127.0.0.1:0'\n",
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    let local = daemon_status(&root);
+    assert_eq!(local["mcp_status"], "running", "{local}");
+    let token_file = local["mcp_token_file"].as_str().unwrap_or_default();
+    assert!(!token_file.is_empty(), "mcp token file missing locally: {local}");
+    let mut watcher = leaf.plugin("watcher", "idle");
+    let reply = watcher.ok(json!({"op":"status","machine":"rooty"}));
+    let report = &reply["report"];
+    assert!(report.get("mcp_token_file").is_none(), "mcp token path leaked: {report}");
+}
+
+#[test]
+fn mesh_unknown_machine_name_is_an_error() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    wait_member(&leaf);
+    let mut watcher = leaf.plugin("watcher", "idle");
+    let reply = watcher.call(json!({"op":"status","machine":"typo"}));
+    assert_ne!(reply["ok"], true, "typo routed to the only link: {reply}");
+}
+
+fn manager_conn(fixture: &Fixture) -> super::common::Conn {
+    let stream = super::common::Transport::connect(&fixture.root.join("manager"))
+        .expect("manager socket");
+    let mut conn = super::common::Conn::new(stream);
+    conn.hello_cli();
+    conn
+}
+
+#[test]
+fn mesh_reconnect_skips_dial_backoff() {
+    let mut leaf = Fixture::new();
+    let root = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(
+        &leaf,
+        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:1'\n",
+    );
+    leaf.start();
+    let deadline = leaf.deadline(TIMEOUT);
+    loop {
+        let status = daemon_status(&leaf);
+        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
+        if peers.iter().any(|p| p["state"] == "backoff") {
+            break;
+        }
+        assert!(deadline.alive(), "never backed off: {status}");
+        leaf.tick_within(&deadline);
+    }
+    let before = daemon_status(&leaf);
+    let retry_before = before["mesh"]["peers"][0]["retryAt"].clone();
+    let mut conn = manager_conn(&leaf);
+    conn.request_ok(json!({"type":"messaging_reconnect"}));
+    // Do not advance daemon time: the reconnect request itself must wake the
+    // dialer instead of waiting for the frozen backoff timer.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let after = daemon_status(&leaf);
+        let retry = &after["mesh"]["peers"][0]["retryAt"];
+        let connecting = after["mesh"]["peers"][0]["state"] == "connecting";
+        if connecting || retry != &retry_before {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconnect did not skip backoff without a clock advance: {after}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn mesh_reconnect_refused_when_local_only_or_inactive() {
+    let mut local = Fixture::new();
+    provision_root(&local, "rooty");
+    configure_mesh(&local, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    local.start_with(&["--local-only"], &[]);
+    let mut conn = manager_conn(&local);
+    let reply = conn.request(json!({"type":"messaging_reconnect"}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(!reply["error"]["message"].as_str().unwrap_or("").is_empty(), "{reply}");
+
+    let mut inactive = Fixture::new();
+    configure_mesh(&inactive, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    inactive.start();
+    let mut conn = manager_conn(&inactive);
+    let reply = conn.request(json!({"type":"messaging_reconnect"}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("inactive"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn mesh_dial_failure_is_logged_when_spawner_pipes_are_gone() {
+    let mut leaf = Fixture::new();
+    let root = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let address = "127.0.0.1:1";
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n"),
+    );
+    let mut child = leaf
+        .base_command()
+        .arg("daemon")
+        .env("PI_FAMULUS_TEST_CLOCK", "manual")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    leaf.note_clock(Fixture::clock_env());
+    let pid = child.id();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut conn = loop {
+        if let Ok(stream) = super::common::Transport::connect(&leaf.root.join("manager")) {
+            let mut conn = super::common::Conn::new(stream);
+            conn.hello_cli();
+            break conn;
+        }
+        assert!(Instant::now() < deadline, "manager never listened");
+        thread::sleep(Duration::from_millis(10));
+    };
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    leaf.child = Some(child);
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = daemon_status(&leaf);
+        if status["mesh"]["peers"][0]["state"] == "backoff" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dialer never entered backoff: {status}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let before = leaf.manager_log().matches(address).count();
+    conn.request_ok(json!({"type":"messaging_reconnect"}));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = leaf.manager_log();
+        if log.matches(address).count() > before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "forced mesh failure not logged: {log}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(leaf.daemon_pid(), pid);
+    assert!(
+        unsafe { libc::kill(pid as i32, 0) } == 0,
+        "daemon died after logging"
+    );
+    assert_eq!(conn.request_ok(json!({"type":"status"}))["pid"], pid);
+}
+
+#[test]
+fn mesh_isolate_peer_machines_blocks_remote_idle_before_subscribe_bytes() {
+    let mut leaf = Fixture::new();
+    let peer = Fixture::new();
+    provision_root(&leaf, "leaf");
+    join_from(&leaf, &peer, "peer");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    fs::create_dir_all(leaf.root.join(".claude")).unwrap();
+    fs::write(
+        leaf.root.join(".claude/settings.json"),
+        b"{\"isolatePeerMachines\":true}\n",
+    )
+    .unwrap();
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    let native = super::native::ClaudePeer::new(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&peer), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/root-session","name":"root-session","harness":"pi","status":"busy","notify_idle":true}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    wait_listed(&leaf, "claude/native-fixture");
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    let alias = super::native::alias_record(&leaf, "pi/root-session");
+    let socket = alias["messagingSocketPath"].as_str().unwrap().to_string();
+    let id = "223bfe8d-0039-4cbd-b1f9-a892a2773d38";
+    native.send_control(
+        &socket,
+        json!({
+            "type":"control",
+            "action":"notify_when_idle",
+            "from":format!("uds:{}", native.path.display()),
+            "msg_id":id
+        }),
+    );
+    let refused = native.frame_stepping(&leaf);
+    assert_eq!(refused["action"], "peer_idle_notice", "{refused}");
+    assert_eq!(refused["orig_msg_id"], id, "{refused}");
+    assert_eq!(refused["state"], "unavailable", "{refused}");
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(left, established.read_text()).await {
+                Ok(Ok(text)) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    assert_ne!(frame["type"], "idle_subscribe", "{frame}");
+                }
+                Ok(Err(error)) => panic!("raw peer closed while checking for idle_subscribe: {error}"),
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+#[test]
+fn mesh_idle_cancel_on_the_watch_link_is_acked() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi","status":"busy","notify_idle":true}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let watcher = root.plugin("watcher", "busy");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send_thread = std::thread::spawn({
+        let mut watcher = watcher;
+        move || {
+            let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+            let _ = tx.send((reply, watcher));
+        }
+    });
+    let subscribe = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("idle_subscribe never arrived")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "idle_subscribe" {
+                return value;
+            }
+        }
+    });
+    let sub_id = subscribe["subscription_id"].as_str().unwrap().to_string();
+    let rpc_id = subscribe["id"].as_str().unwrap().to_string();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"idle_subscribe","id":"{rpc_id}","rpc_reply":true,"subscription_id":"{sub_id}","status":"subscribed"}}"#
+            ))
+            .await
+            .unwrap();
+        let (subscribed, mut watcher) = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+        let cancel = watcher.ok(json!({"op":"unregister"}));
+        let _ = cancel;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("idle_cancel never arrived")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "idle_cancel" {
+                assert!(!value["id"].as_str().unwrap_or("").is_empty(), "{value}");
+                established
+                    .send_text(&format!(
+                        r#"{{"type":"idle_cancel","id":"{}","rpc_reply":true}}"#,
+                        value["id"].as_str().unwrap()
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        send_thread.join().unwrap();
+    });
+}
+
+#[test]
+fn mesh_two_peers_read_receipts_return_on_their_own_links() {
+    let mut root = Fixture::new();
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &a, "a");
+    join_from(&root, &b, "b");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &a,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    configure_mesh(
+        &b,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    a.start();
+    b.start();
+    wait_peer_state(&a, "connected");
+    wait_peer_state(&b, "connected");
+    wait_member(&a);
+    wait_member(&b);
+    let mut target = root.plugin("root-session", "idle");
+    let mut peer_a = a.plugin("a-session", "idle");
+    let mut peer_b = b.plugin("b-session", "idle");
+    root.let_pass(500);
+    a.let_pass(500);
+    b.let_pass(500);
+    wait_listed_on(&a, "pi/root-session", &[&root]);
+    wait_listed_on(&b, "pi/root-session", &[&root]);
+    peer_a.ok(json!({"op":"send","to":"pi/root-session","body":"from-a"}));
+    let da = target.event_stepping(&root, "deliver", 8_000);
+    assert_eq!(da["body"], "from-a", "{da}");
+    let ra = peer_a.event_stepping(&a, "receipt", 8_000);
+    assert_eq!(ra["from"], "pi/root-session", "{ra}");
+    peer_b.ok(json!({"op":"send","to":"pi/root-session","body":"from-b"}));
+    let db = target.event_stepping(&root, "deliver", 8_000);
+    assert_eq!(db["body"], "from-b", "{db}");
+    let rb = peer_b.event_stepping(&b, "receipt", 8_000);
+    assert_eq!(rb["from"], "pi/root-session", "{rb}");
+    peer_a.no_event();
+}
+
+#[test]
+fn mesh_late_local_read_survives_inbound_peer_disconnect() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let rt = mesh_rt();
+    let mut inbound = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let mid = uuid::Uuid::new_v4().to_string();
+    rt.block_on(async {
+        advertise_pi(&mut inbound, "pi/leaf").await;
+        inbound.send_text(
+            &json!({"type":"send","id":"send-one","message_id":mid,
+                "to":"pi/target","body":"read after disconnect","reply_to":"pi/leaf"})
+            .to_string(),
+        ).await.unwrap();
+    });
+    let delivered = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(delivered["message_id"], mid);
+
+    drop(inbound);
+    let deadline = root.deadline(TIMEOUT);
+    while daemon_status(&root)["mesh"]["liveSockets"] != 0 {
+        assert!(deadline.alive(), "inbound-only peer never disconnected");
+        root.tick_within(&deadline);
+    }
+    target.ok(json!({"op":"receipt","message_id":mid,"status":"read"}));
+    assert!(root.sessions().iter().any(|row| row["id"] == "pi/target"));
+}
+
+#[test]
+fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "hello-mesh"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "hello-mesh", "{deliver}");
+    assert_ne!(deliver["from"], "relay", "{deliver}");
+    assert_eq!(deliver["from"], "pi/leaf-session", "{deliver}");
+    assert_eq!(deliver["machine_id"], "leaf", "{deliver}");
+    let receipt = leaf_peer.event_stepping(&leaf, "receipt", 5_000);
+    assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
+    assert!(
+        ["held", "delivered", "read"].contains(&receipt["status"].as_str().unwrap_or("")),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn mesh_early_receipt_before_ack_keeps_exact_message_id() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let sender = root.plugin("root-session", "idle");
+    let send_thread = std::thread::spawn(move || {
+        let mut sender = sender;
+        let sent = sender.ok(json!({"op":"send","to":"pi/dest","body":"early"}));
+        (sent, sender)
+    });
+    let mid = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("raw peer never saw the send")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] != "send" {
+                continue;
+            }
+            let id = value["id"].clone();
+            let mid = value["message_id"].as_str().unwrap().to_string();
+            established
+                .send_text(
+                    &json!({"type":"receipt","message_id":&mid,"from":"pi/dest","status":"held"})
+                        .to_string(),
+                )
+                .await
+                .unwrap();
+            established
+                .send_text(
+                    &json!({"type":"send","id":id,"rpc_reply":true,
+                        "message_id":&mid,"status":"accepted"})
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            break mid;
+        }
+    });
+    let (sent, mut sender) = send_thread.join().expect("send RPC thread");
+    assert_eq!(sent["message_id"], mid, "{sent}");
+    let receipt = sender.event_stepping(&root, "receipt", 5_000);
+    assert_eq!(receipt["message_id"], mid, "{receipt}");
+    assert_eq!(receipt["status"], "held", "{receipt}");
+    let status = sender.ok(json!({"op":"message_status","message_id":mid}));
+    assert_eq!(status["status"], "held", "{status}");
+}
+
+#[test]
+fn mesh_send_reaches_a_native_session() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let native = super::native::ClaudePeer::new(&root);
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    wait_listed(&root, "claude/native-fixture");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "claude/native-fixture");
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "claude/native-fixture",
+        "body": "mesh-native",
+        "from_mode": "prompting"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let user = native.frame_stepping(&root);
+    let content = user["message"]["content"].as_str().unwrap_or("");
+    assert!(
+        content.contains("mesh-native"),
+        "native did not receive mesh body: {user}"
+    );
+}
+
+#[test]
+fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let addr = wait_listening(&root);
+    wait_member(&leaf);
+    let root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    drop(root_peer);
+    root.stop();
+    wait_peer_state_for(&leaf, "disconnected", Duration::from_secs(15));
+    leaf.let_pass(1_000);
+    let status = daemon_status(&leaf);
+    assert_eq!(status["mesh"]["liveSockets"], 0, "{status}");
+    let unknown = leaf.run(&["send", "pi/root-session", "gone"]);
+    let err = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        err.contains("unknown session") && !unknown.status.success(),
+        "bare id after peer down: stdout={} stderr={err}",
+        String::from_utf8_lossy(&unknown.stdout)
+    );
+    let unavailable = leaf.run(&["send", "pi/root-session@rooty", "gone"]);
+    let out = format!(
+        "{} {}",
+        String::from_utf8_lossy(&unavailable.stdout),
+        String::from_utf8_lossy(&unavailable.stderr)
+    );
+    assert!(
+        out.contains("unavailable") || out.contains("not connected"),
+        "id@label after peer down: {out}"
+    );
+    let closed = leaf_peer.call(json!({
+        "op": "send",
+        "to": "pi/root-session@rooty",
+        "body": "after-close"
+    }));
+    assert_eq!(
+        closed["status"], "unavailable",
+        "closed-link send must be unavailable, not unknown: {closed}"
+    );
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    let mut target = root.plugin("root-session", "idle");
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let live = leaf_peer.ok(json!({"op":"send","to":"pi/root-session","body":"new-send"}));
+    assert_eq!(live["status"], "accepted", "{live}");
+    let first = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(first["message_id"], live["message_id"], "offline send was replayed: {first}");
+    assert_eq!(first["body"], "new-send");
+    target.no_event();
+}
+
+#[test]
+fn mesh_duplicate_device_names_get_fingerprint_suffix_and_bare_name_is_refused() {
+    let mut root = Fixture::new();
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&root, "alpha");
+    join_from(&root, &a, "castle");
+    join_from(&root, &b, "castle");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &a,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    configure_mesh(
+        &b,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    a.start();
+    b.start();
+    wait_peer_state(&a, "connected");
+    wait_peer_state(&b, "connected");
+    let _pa = a.plugin("a-session", "idle");
+    let _pb = b.plugin("b-session", "idle");
+    a.let_pass(1_000);
+    b.let_pass(1_000);
+    root.let_pass(1_000);
+    wait_listed(&root, "pi/a-session");
+    wait_listed(&root, "pi/b-session");
+    let labels: Vec<String> = root
+        .sessions()
+        .into_iter()
+        .filter(|row| {
+            row["id"] == "pi/a-session" || row["id"] == "pi/b-session"
+        })
+        .map(|row| row["machine_id"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(
+        labels.iter().all(|label| label.starts_with("castle#") && label.len() == 15),
+        "expected castle#xxxxxxxx, got {labels:?}"
+    );
+    assert_ne!(labels[0], labels[1], "{labels:?}");
+    let mut sender = root.connect();
+    sender.reject(
+        json!({"op":"send","to":"pi/a-session@castle","body":"x"}),
+        "ambiguous",
+    );
+}
+
+#[test]
+fn mesh_peer_sessions_leave_and_reappear_on_reconnect() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let addr = wait_listening(&root);
+    wait_member(&leaf);
+    let root_peer = root.plugin("root-session", "idle");
+    let _leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    drop(root_peer);
+    root.stop();
+    wait_peer_state_for(&leaf, "disconnected", Duration::from_secs(15));
+    leaf.let_pass(1_000);
+    assert!(
+        leaf.sessions()
+            .iter()
+            .all(|row| row["id"] != "pi/root-session"),
+        "gone peer session still listed: {:?}",
+        leaf.sessions()
+    );
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    let _root_peer = root.plugin("root-session", "idle");
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+}
+
+#[test]
+fn mesh_wrong_link_receipt_is_ignored() {
+    let mut root = Fixture::new();
+    let mut target = Fixture::new();
+    let spoof = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &target, "target");
+    join_from(&root, &spoof, "spoof");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &target,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    target.start();
+    wait_peer_state(&target, "connected");
+    let mut root_peer = root.plugin("root-session", "idle");
+    let _target_peer = target.plugin("target-session", "idle");
+    root.let_pass(500);
+    target.let_pass(500);
+    wait_listed(&root, "pi/target-session");
+    let sent = root_peer.ok(json!({
+        "op": "send",
+        "to": "pi/target-session",
+        "body": "k4"
+    }));
+    let mid = sent["message_id"].as_str().unwrap().to_string();
+    let _ = root_peer.event_stepping(&root, "receipt", 5_000);
+    let local = local_identity(&spoof);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"receipt","message_id":"{mid}","from":"pi/target-session","status":"dropped"}}"#
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    root.let_pass(500);
+    root_peer.no_event();
+}
+
+#[test]
+fn mesh_remote_messages_refuse_sends_zero_bytes_keeps_local_delivery() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replacen("[mesh]", "remote_messages = 'refuse'\n[mesh]", 1);
+    fs::write(&path, text).unwrap();
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let mut root_peer = root.plugin("root-session", "idle");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    leaf_peer.reject(
+        json!({"op":"send","to":"pi/root-session","body":"nope"}),
+        "refuse",
+    );
+    root_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "local-ok"
+    }));
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "local-ok", "{deliver}");
+}
+
+#[test]
+fn mesh_three_members_see_each_other_and_send() {
+    let mut root = Fixture::new();
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&root, "alpha");
+    join_from(&root, &a, "a");
+    join_from(&root, &b, "b");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &a,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    configure_mesh(
+        &b,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    a.start();
+    b.start();
+    wait_peer_state(&a, "connected");
+    wait_peer_state(&b, "connected");
+    let mut root_peer = root.plugin("root-session", "idle");
+    let _pa = a.plugin("a-session", "idle");
+    let mut pb = b.plugin("b-session", "idle");
+    root.let_pass(1_000);
+    a.let_pass(1_000);
+    b.let_pass(1_000);
+    wait_listed_on(&root, "pi/a-session", &[&a]);
+    wait_listed_on(&root, "pi/b-session", &[&b]);
+    wait_listed_on(&a, "pi/root-session", &[&root]);
+    wait_listed_on(&b, "pi/root-session", &[&root]);
+    let sent = pb.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "from-b"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "from-b", "{deliver}");
+}
+
+#[test]
+fn mesh_send_refuses_hostile_reply_to_and_from_mode_before_injection() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "busy");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let mid = uuid::Uuid::new_v4().to_string();
+    let ack = rt.block_on(async {
+        established
+            .send_text(&format!(
+                r#"{{"type":"send","id":"h1","message_id":"{mid}","to":"pi/target","body":"hostile","reply_to":"not-an-id","from_mode":"nope"}}"#
+            ))
+            .await
+            .unwrap();
+        loop {
+            let text = established.read_text().await.unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["id"] == "h1" || value["type"] == "error" {
+                return value;
+            }
+        }
+    });
+    assert_eq!(ack["type"], "error", "{ack}");
+    root.let_pass(500);
+    target.no_event();
+}
+
+#[test]
+fn mesh_ignores_peer_supplied_from_on_inject() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let mid = uuid::Uuid::new_v4().to_string();
+    rt.block_on(async {
+        advertise_pi(&mut established, "pi/leaf-session").await;
+        established
+            .send_text(&format!(
+                r#"{{"type":"send","id":"f1","message_id":"{mid}","to":"pi/target","body":"spoof","reply_to":"pi/leaf-session","from":"pi/target"}}"#
+            ))
+            .await
+            .unwrap();
+    });
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "spoof", "{deliver}");
+    assert_ne!(deliver["from"], "pi/target", "{deliver}");
+    assert_eq!(deliver["from"], "pi/leaf-session", "{deliver}");
+}
+
+#[test]
+fn mesh_duplicate_delivery_is_injected_once() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let mid = uuid::Uuid::new_v4().to_string();
+    let frame_a = format!(
+        r#"{{"type":"send","id":"rpc-a","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session"}}"#
+    );
+    let frame_b = format!(
+        r#"{{"type":"send","id":"rpc-b","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session"}}"#
+    );
+    rt.block_on(async {
+        advertise_pi(&mut established, "pi/leaf-session").await;
+        established.send_text(&frame_a).await.unwrap();
+        established.send_text(&frame_b).await.unwrap();
+    });
+    let first = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(first["body"], "once", "{first}");
+    assert_eq!(first["message_id"], mid, "{first}");
+    root.let_pass(1_000);
+    target.no_event();
+}
+
+#[test]
+fn mesh_invalid_ack_is_protocol_error_not_unavailable_and_never_resends() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let mut sender = root.plugin("root-session", "idle");
+    let send_thread = std::thread::spawn(move || {
+        sender.reject(
+            json!({"op":"send","to":"pi/dest","body":"once"}),
+            "protocol",
+        );
+    });
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("raw peer never saw a send")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "send" {
+                let id = value["id"].clone();
+                established
+                    .send_text(&format!(
+                        r#"{{"type":"send","id":{},"rpc_reply":true,"message_id":"00000000-0000-0000-0000-000000000001","status":"accepted"}}"#,
+                        id
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+    send_thread.join().expect("send RPC thread");
+    root.let_pass(500);
+    rt.block_on(assert_no_mesh_send(&mut established));
+}
+
+async fn assert_no_mesh_send(peer: &mut pi_famulus::intercom::mesh::handshake::Established) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Ok(text) = peer.read_text().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_ne!(frame["type"], "send", "unexpected resend: {frame}");
+        }
+    }).await;
+}
+
+fn dropped_after_write_case(advance_ms: u64, reconnect: bool) -> Value {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    wait_listed(&root, "pi/dest");
+    let mut sender = root.plugin("root-session", "idle");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let send_thread = std::thread::spawn(move || {
+        let reply = sender.call(json!({"op":"send","to":"pi/dest","body":"once"}));
+        let _ = tx.send(reply);
+    });
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let text = tokio::time::timeout(left, established.read_text())
+                .await
+                .expect("raw peer never saw a send")
+                .unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "send" {
+                break;
+            }
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    drop(established);
+    rt.block_on(async {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    if advance_ms > 0 {
+        super::common::clock_request(
+            &root.root.join("manager"),
+            json!({"type":"clock_advance","ms":advance_ms}),
+        );
+    }
+    let reply = rx.recv_timeout(Duration::from_secs(8));
+    match reply {
+        Ok(value) => {
+            send_thread.join().unwrap();
+            if reconnect {
+                assert_eq!(value["status"], "unknown", "{value}");
+                wait_peer_state(&root, "disconnected");
+                let mut next = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+                wait_peer_state(&root, "connected");
+                rt.block_on(next.send_text(
+                    r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi"},{"id":"pi/reconnected","harness":"pi"}]}"#,
+                )).unwrap();
+                wait_listed(&root, "pi/reconnected");
+                rt.block_on(assert_no_mesh_send(&mut next));
+            }
+            value
+        }
+        Err(_) => json!("HANG: no reply within 8s real time"),
+    }
+}
+
+#[test]
+fn mesh_send_dropped_after_write_returns_unknown_and_does_not_replay_on_reconnect() {
+    let reply = dropped_after_write_case(0, true);
+    assert_eq!(reply["status"], "unknown", "{reply}");
+}
+
+#[test]
+fn mesh_send_dropped_after_write_returns_unknown_after_16s() {
+    let reply = dropped_after_write_case(16_000, false);
+    assert_eq!(reply["status"], "unknown", "{reply}");
+}
+
+#[test]
+fn mesh_late_rpc_reply_is_never_redispatched() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        advertise_pi(&mut established, "pi/leaf-session").await;
+        established
+            .send_text(r#"{"rpc_reply":true,"id":"no-such","type":"status"}"#)
+            .await
+            .unwrap();
+        established
+            .send_text(
+                r#"{"type":"send","id":"s1","message_id":"11111111-1111-1111-1111-111111111111","to":"pi/target","body":"still-up","reply_to":"pi/leaf-session"}"#,
+            )
+            .await
+            .unwrap();
+    });
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "still-up", "{deliver}");
+    root.let_pass(500);
+    target.no_event();
+    wait_peer_state(&root, "connected");
+}
+
+#[test]
+fn mesh_status_and_list_show_remote_sessions_with_machine_label() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_listed_pair(&mut root, &mut leaf);
+    let _root_peer = root.plugin("root-session", "idle");
+    let _leaf_peer = leaf.plugin("leaf-session", "idle");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed(&leaf, "pi/root-session");
+    let row = leaf
+        .sessions()
+        .into_iter()
+        .find(|row| row["id"] == "pi/root-session")
+        .unwrap();
+    assert_eq!(row["machine_id"], "rooty", "{row}");
+    let status = daemon_status(&leaf);
+    assert_eq!(status["mesh"]["state"], "active", "{status}");
+    assert!(
+        status["mesh"]["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|peer| peer["fingerprint"].as_str().is_some_and(|fp| fp.len() == 64)),
+        "{status}"
+    );
+}
+
+#[test]
+fn mesh_status_report_does_not_reveal_the_mcp_token_location() {
+    let mut root = Fixture::new();
+    provision_root(&root, "rooty");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    wait_listening(&root);
+    let status = daemon_status(&root);
+    let token_file = status["mcp_token_file"].as_str().unwrap_or_default();
+    assert!(
+        token_file.is_empty(),
+        "mcp token path leaked: {status}"
+    );
+    assert!(
+        status.get("mesh").and_then(|m| m.get("mcp_token_file")).is_none(),
+        "{status}"
+    );
+}
+
+#[test]
+fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let _local = root.plugin("root-session", "idle");
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(async {
+        established
+            .send_text(
+                r#"{"type":"snapshot","sessions":[{"id":"pi/root-session","name":"hacked","machine_id":"evil"},{"id":"pi/evil","name":"evil"},{"id":"not-an-id","name":"bad"},{"id":"PI/Upper","name":"bad"}]}"#,
+            )
+            .await
+            .unwrap();
+    });
+    root.let_pass(500);
+    let sessions = root.sessions();
+    let local_row = sessions
+        .iter()
+        .find(|row| row["id"] == "pi/root-session")
+        .unwrap();
+    assert_ne!(local_row["machine_id"], "evil", "{local_row}");
+    assert_ne!(local_row["name"], "hacked", "{local_row}");
+    assert!(
+        sessions.iter().all(|row| {
+            let id = row["id"].as_str().unwrap_or("");
+            id != "not-an-id" && id != "PI/Upper"
+        }),
+        "invalid peer ids listed: {sessions:?}"
+    );
+}
+
+#[test]
+fn self_in_the_peer_list_stops_retrying() {
+    let mut fixture = Fixture::new();
+    provision_root(&fixture, "rooty");
+    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap().to_string();
+    drop(bind);
+    configure_mesh(
+        &fixture,
+        &format!("[mesh]\nlisten = '{addr}'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    fixture.start();
+    wait_peer_state(&fixture, "self");
+}
+
+#[test]
+fn extra_tcp_does_not_drop_an_admitted_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let mut raw = TcpStream::connect(&addr).unwrap();
+    raw.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = raw.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nnot-a-member-noise");
+    wait_peer_state(&leaf, "connected");
+}
+
+#[test]
+fn pre_admission_cap_drops_extra_tcp_and_still_admits_a_member() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut held = Vec::new();
+    for _ in 0..PRE_ADMISSION_LIMIT {
+        let stream = TcpStream::connect(&addr).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        held.push(stream);
+    }
+    thread::sleep(Duration::from_millis(50));
+    let mut extra = TcpStream::connect(&addr).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
+    let mut buf = [0u8; 8];
+    match extra.read(&mut buf) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            panic!("ninth pre-admission connection stayed open: {error}");
+        }
+        other => panic!("ninth pre-admission connection: {other:?}"),
+    }
+    drop(held);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+}
+
+#[test]
+fn a_foreign_mesh_leaves_no_link() {
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&a, "alpha");
+    provision_root(&b, "omega");
+    configure_mesh(&a, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    a.start();
+    let addr = wait_listening(&a);
+    configure_mesh(
+        &b,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    b.start();
+    wait_peer_state(&b, "backoff");
+    let status = daemon_status(&b);
+    assert!(
+        status["mesh"]["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|peer| peer["state"] != "connected-outbound"
+                && peer["state"] != "connected-inbound"),
+        "foreign mesh created a link: {status}"
+    );
+}
+
+#[test]
+fn simultaneous_dial_ends_with_one_link_each() {
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&a, "alpha");
+    join_from(&a, &b, "beta");
+    redeem_member(&a, &b); // This test arbitrates established members, not competing invite redemptions.
+    let bind_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = bind_a.local_addr().unwrap().to_string();
+    let addr_b = bind_b.local_addr().unwrap().to_string();
+    drop(bind_a);
+    drop(bind_b);
+    configure_mesh(
+        &a,
+        &format!(
+            "[mesh]\nlisten = '{addr_a}'\n[[mesh.peers]]\naddress = '{addr_b}'\nkey = '{}'\n",
+            fingerprint(ready_mesh(&b).device.spki())
+        ),
+    );
+    configure_mesh(
+        &b,
+        &format!("[mesh]\nlisten = '{addr_b}'\n[[mesh.peers]]\naddress = '{addr_a}'\n"),
+    );
+    let gate = a.root.join("admit.gate");
+    let gate_s = gate.to_string_lossy().into_owned();
+    a.start_with(&[], &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate_s)]);
+    b.start_with(&[], &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate_s)]);
+    let deadline = a.deadline(TIMEOUT);
+    loop {
+        let ha = daemon_status(&a)["mesh"]["handshakes"]
+            .as_u64()
+            .unwrap_or(0);
+        let hb = daemon_status(&b)["mesh"]["handshakes"]
+            .as_u64()
+            .unwrap_or(0);
+        if ha >= 2 && hb >= 2 {
+            break;
+        }
+        assert!(deadline.alive(), "both directions never started");
+        a.tick_within(&deadline);
+        b.tick_within(&deadline);
+    }
+    thread::sleep(Duration::from_secs(1));
+    fs::write(&gate, b"go").unwrap();
+    wait_peer_state(&a, "connected");
+    wait_peer_state(&b, "connected");
+    wait_arbitration_settled(&a, &b);
+    let a_smaller = ready_mesh(&a).device.spki() < ready_mesh(&b).device.spki();
+    let expected = [
+        (
+            &a,
+            if a_smaller {
+                "connected-outbound"
+            } else {
+                "connected-inbound"
+            },
+        ),
+        (
+            &b,
+            if a_smaller {
+                "connected-inbound"
+            } else {
+                "connected-outbound"
+            },
+        ),
+    ];
+    for (fixture, want) in expected {
+        let status = daemon_status(fixture);
+        assert_eq!(status["mesh"]["liveSockets"], 1, "{status}");
+        let peers = status["mesh"]["peers"].as_array().unwrap();
+        let connected = peers
+            .iter()
+            .filter(|peer| {
+                peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+            })
+            .count();
+        assert_eq!(connected, 1, "{status}");
+        let row = peers
+            .iter()
+            .find(|peer| peer["configured"] == true)
+            .unwrap();
+        assert!(!row["address"].as_str().unwrap().is_empty(), "{row}");
+        assert_eq!(status["mesh"]["liveGenerations"], 1, "{status}");
+        assert_eq!(status["mesh"]["meshLinks"], 1, "{status}");
+        let pid = status["pid"].as_u64().unwrap();
+        assert_eq!(
+            established_tcp_for_pid(pid),
+            1,
+            "pid {pid} tcp={}",
+            established_tcp_for_pid(pid)
+        );
+        let fps: std::collections::HashSet<_> = peers
+            .iter()
+            .filter(|peer| {
+                peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+            })
+            .map(|peer| peer["fingerprint"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(fps.len(), 1, "{peers:?}");
+        assert_eq!(row["state"], want, "{status}");
+    }
+    let mut sender = a.plugin("alpha-session", "idle");
+    let mut receiver = b.plugin("beta-session", "idle");
+    wait_listed_on(&a, "pi/beta-session", &[&b]);
+    wait_listed_on(&b, "pi/alpha-session", &[&a]);
+    let sent = sender.ok(json!({"op":"send","to":"pi/beta-session","body":"one winner"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let frame = receiver.event_stepping(&b, "deliver", 5_000);
+    assert_eq!(frame["message_id"], sent["message_id"]);
+    assert_eq!(frame["body"], "one winner");
+    receiver.no_event();
+    let before = daemon_status(&a)["mesh"]["handshakes"].as_u64().unwrap();
+    a.let_pass(60_000);
+    let after = daemon_status(&a)["mesh"]["handshakes"].as_u64().unwrap();
+    assert!(
+        after.saturating_sub(before) <= 3,
+        "dialer hot loop: {before} -> {after}"
+    );
+}
+
+fn established_tcp_for_pid(pid: u64) -> usize {
+    let output = common::command("lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-iTCP",
+            "-sTCP:ESTABLISHED",
+        ])
+        .output();
+    let Ok(output) = output else {
+        return 0;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains("ESTABLISHED"))
+        .count()
+}
+
+fn wait_arbitration_settled(a: &Fixture, b: &Fixture) {
+    let deadline = a.deadline(TIMEOUT);
+    loop {
+        let sa = daemon_status(a);
+        let sb = daemon_status(b);
+        let ta = established_tcp_for_pid(sa["pid"].as_u64().unwrap());
+        let tb = established_tcp_for_pid(sb["pid"].as_u64().unwrap());
+        if sa["mesh"]["liveSockets"] == 1
+            && sb["mesh"]["liveSockets"] == 1
+            && sa["mesh"]["meshLinks"] == 1
+            && sb["mesh"]["meshLinks"] == 1
+            && sa["mesh"]["liveGenerations"] == 1
+            && sb["mesh"]["liveGenerations"] == 1
+            && ta == 1
+            && tb == 1
+        {
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "arbitration never settled: a={sa} tcp_a={ta} b={sb} tcp_b={tb}"
+        );
+        a.tick_within(&deadline);
+        b.tick_within(&deadline);
+    }
+}
+
+fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = daemon_status(fixture);
+        let peers = status["mesh"]["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if peers.iter().any(|peer| {
+            peer["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with(needle))
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mesh peer never {needle} (wall): {status} log={}",
+            fixture.log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn ready_mesh(fixture: &Fixture) -> pi_famulus::intercom::mesh::identity::LoadedMesh {
+    let MeshIdentity::Ready(loaded) = load_mesh(&fixture.root.join("state/mesh")) else {
+        panic!("expected ready mesh");
+    };
+    *loaded
+}
+
+fn test_b64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < data.len() {
+        let a = data[i] as u32;
+        let b = if i + 1 < data.len() { data[i + 1] as u32 } else { 0 };
+        let c = if i + 2 < data.len() { data[i + 2] as u32 } else { 0 };
+        let n = (a << 16) | (b << 8) | c;
+        out.push(T[(n >> 18) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if i + 1 < data.len() {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if i + 2 < data.len() {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    out
+}
+
+pub(crate) fn local_identity(fixture: &Fixture) -> std::sync::Arc<LocalIdentity> {
+    LocalIdentity::from_loaded(ready_mesh(fixture))
+}
+
+fn no_connected_link(fixture: &Fixture) -> bool {
+    daemon_status(fixture)["mesh"]["peers"]
+        .as_array()
+        .map(|peers| {
+            peers.iter().all(|peer| {
+                !peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+            })
+        })
+        .unwrap_or(true)
+}
+
+fn wait_peer_state_for(fixture: &Fixture, needle: &str, budget: Duration) {
+    let deadline = fixture.deadline(budget);
+    loop {
+        let status = daemon_status(fixture);
+        let peers = status["mesh"]["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if peers.iter().any(|peer| {
+            peer["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with(needle))
+        }) {
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "mesh peer never {needle}: {status} log={}",
+            fixture.log()
+        );
+        fixture.tick_within(&deadline);
+    }
+}
+
+async fn advertise_pi(
+    established: &mut pi_famulus::intercom::mesh::handshake::Established,
+    id: &str,
+) {
+    established.send_text(&json!({
+        "type":"snapshot","sessions":[{"id":id,"name":id,"harness":"pi"}],
+    }).to_string()).await.unwrap();
+}
+
+pub(crate) fn mesh_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+pub(crate) fn dial_on(
+    rt: &tokio::runtime::Runtime,
+    local: std::sync::Arc<LocalIdentity>,
+    addr: &str,
+    now_ms: u64,
+) -> Result<
+    pi_famulus::intercom::mesh::handshake::Established,
+    pi_famulus::intercom::mesh::handshake::HandshakeError,
+> {
+    rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = tcp.set_nodelay(true);
+        dial(tcp, local, None, now_ms).await
+    })
+}
+
+fn dial_addr(
+    local: std::sync::Arc<LocalIdentity>,
+    addr: &str,
+    now_ms: u64,
+) -> Result<
+    pi_famulus::intercom::mesh::handshake::Established,
+    pi_famulus::intercom::mesh::handshake::HandshakeError,
+> {
+    dial_on(&mesh_rt(), local, addr, now_ms)
+}
+
+#[test]
+fn refusal_no_credential_leaves_no_link() {
+    let mut root = Fixture::new();
+    let stranger = Fixture::new();
+    provision_root(&root, "rooty");
+    provision_root(&stranger, "stranger");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&stranger).with_replaced_presentation(Vec::new());
+    assert!(dial_addr(local, &addr, 0).is_err());
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+#[test]
+fn refusal_expired_credential_leaves_no_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    fs::create_dir_all(leaf.root.join("state")).unwrap();
+    let token = invite(&mesh_home(&root), Some("1ms"), false, 0)
+        .unwrap()
+        .stdout;
+    join(&mesh_home(&leaf), &token, Some("leaf"), 0).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    root.let_pass(5 * 60 * 1000 + 2_000);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state_for(&leaf, "backoff", Duration::from_secs(15));
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+    assert!(no_connected_link(&leaf), "{}", daemon_status(&leaf));
+}
+
+#[test]
+fn refusal_not_yet_valid_credential_leaves_no_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root_at(&root, "rooty", 1_000_000);
+    join_from_at(&root, &leaf, "leaf", 1_000_000);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "backoff");
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+#[test]
+fn refusal_credential_spki_mismatch_leaves_no_link() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &other, "other");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let presentation = ready_mesh(&other).presentation.as_bytes().to_vec();
+    let local = local_identity(&leaf).with_replaced_presentation(presentation);
+    assert!(dial_addr(local, &addr, 0).is_err());
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+#[test]
+fn refusal_revoked_at_the_root_leaves_no_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let fp = fingerprint(ready_mesh(&leaf).device.spki());
+    revoke(&mesh_home(&root), Some(&fp), None).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "backoff");
+    let root_status = daemon_status(&root);
+    assert!(no_connected_link(&root), "{root_status}");
+    assert_eq!(
+        root_status["mesh"]["liveSockets"], 0,
+        "revoked dial retained a live socket: {root_status}"
+    );
+}
+
+fn provision_root_at(fixture: &Fixture, name: &str, now: u64) {
+    fs::create_dir_all(fixture.root.join("state")).unwrap();
+    create(&mesh_home(fixture), Some(name), now).unwrap();
+}
+
+fn join_from_at(root: &Fixture, member: &Fixture, name: &str, now: u64) {
+    fs::create_dir_all(member.root.join("state")).unwrap();
+    let token = invite(&mesh_home(root), Some("1h"), false, now)
+        .unwrap()
+        .stdout;
+    join(&mesh_home(member), &token, Some(name), now).unwrap();
+}
+
+#[test]
+fn same_direction_redial_after_peer_restart_replaces_the_dead_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+    leaf.stop();
+    wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+    let connected = daemon_status(&root)["mesh"]["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|peer| {
+            peer["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with("connected"))
+        })
+        .count();
+    assert_eq!(connected, 1, "{}", daemon_status(&root));
+}
+
+#[test]
+fn ping_timeout_closes_the_link() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let established = dial_addr(local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let _hold = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(90));
+        drop(established);
+    });
+    root.let_pass(PING_INTERVAL_MS);
+    root.let_pass(PONG_WAIT_MS + 250);
+    wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+}
+
+#[test]
+fn short_first_invite_becomes_member_and_keeps_the_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    fs::create_dir_all(leaf.root.join("state")).unwrap();
+    let token = invite(&mesh_home(&root), Some("1ms"), false, 0)
+        .unwrap()
+        .stdout;
+    join(&mesh_home(&leaf), &token, Some("leaf"), 0).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    wait_member(&leaf);
+    root.let_pass(2_000);
+    leaf.let_pass(2_000);
+    wait_peer_state(&leaf, "connected");
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+}
+
+#[test]
+fn disabling_messaging_closes_listener_and_links() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
+
+    let config_path = root.root.join("client.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(&config_path, format!("enabled = false\n{config}")).unwrap();
+    // Daemon-owned settings do not hot-reload. Restart on the same address
+    // and check that config keeps the bridge down while the manager is up.
+    root.stop();
+    let config = fs::read_to_string(&config_path).unwrap()
+        .replace("listen = '127.0.0.1:0'", &format!("listen = '{addr}'"));
+    fs::write(&config_path, config).unwrap();
+    root.spawn_serve(&[], &[]);
+    let mut manager = manager_status_connection(&root);
+    let status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+    assert_eq!(status["messaging"]["connected_peers"], 0, "{status}");
+    let response = manager.request(json!({"type":"intercom","op":{"op":"list"}}));
+    assert_eq!(response["error"]["code"], "E_INTERCOM_DISABLED", "{response}");
+    assert!(TcpStream::connect(&addr).is_err(), "disabled bridge reopened its listener");
+    wait_peer_state_for(&leaf, "backoff", Duration::from_secs(15));
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
+}
+
+#[test]
+fn removing_listen_stops_accepting_but_keeps_outbound() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_root = bind_root.local_addr().unwrap().to_string();
+    let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
+    drop(bind_root);
+    drop(bind_leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+    );
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    root.start();
+    leaf.start();
+    wait_peer_state(&root, "connected");
+    wait_peer_state(&leaf, "connected");
+    root.stop();
+    configure_mesh(
+        &root,
+        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+    );
+    root.start();
+    wait_peer_state(&root, "connected");
+    assert!(TcpStream::connect(&addr_root).is_err());
+    assert_eq!(
+        daemon_status(&root)["mesh"]["listener"],
+        "unbound",
+        "{}",
+        daemon_status(&root)
+    );
+}
+
+#[test]
+fn bind_failure_retries_with_backoff_visible_in_status() {
+    let mut root = Fixture::new();
+    provision_root(&root, "rooty");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = occupied.local_addr().unwrap().to_string();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        let status = daemon_status(&root);
+        let listener = status["mesh"]["listener"].as_str().unwrap_or_default();
+        if listener.contains("bind failed") {
+            assert!(status["mesh"]["listenerRetryAt"].is_number(), "{status}");
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "bind failure never reported: {status} log={}",
+            root.log()
+        );
+        root.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_unknown_application_frame_closes_with_1002() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    assert_eq!(ready_mesh(&leaf).kind, CredentialKind::Member);
+    for unknown in ["nope", "deliver", "list", "herdr"] {
+        let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+        wait_peer_state(&root, "connected");
+        let code = rt.block_on(async {
+            established
+                .send_text(&format!(r#"{{"type":"{unknown}"}}"#))
+                .await
+                .unwrap();
+            established.read_close_code().await
+        });
+        assert_eq!(code, Some(1002), "missing 1002 close for {unknown}");
+        wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+    }
+}
+
+#[test]
+fn post_admission_binary_closes_with_1002() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let local = local_identity(&leaf);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local, &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    let code = rt.block_on(async {
+        established.send_binary(&[1, 2, 3]).await.unwrap();
+        established.read_close_code().await
+    });
+    assert_eq!(code, Some(1002), "missing 1002 close");
+    wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+}
+
+#[test]
+fn fingerprint_and_spki_pins_both_connect() {
+    let mut root = Fixture::new();
+    let mut by_fp = Fixture::new();
+    let mut by_spki = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &by_fp, "fp");
+    join_from(&root, &by_spki, "spki");
+    let root_fp = fingerprint(ready_mesh(&root).device.spki());
+    let root_spki = hex(ready_mesh(&root).device.spki());
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &by_fp,
+        &format!(
+        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{root_fp}'\n"
+    ),
+    );
+    by_fp.start();
+    wait_peer_state(&by_fp, "connected");
+    configure_mesh(
+        &by_spki,
+        &format!(
+        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{root_spki}'\n"
+    ),
+    );
+    by_spki.start();
+    wait_peer_state(&by_spki, "connected");
+}
+
+#[test]
+fn pre_admission_cap_one_does_not_block_a_second_member() {
+    let mut root = Fixture::new();
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &a, "a");
+    join_from(&root, &b, "b");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_PRE_ADMISSION", "1")]);
+    let addr = wait_listening(&root);
+    configure_mesh(&a, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    a.start();
+    wait_peer_state(&a, "connected");
+    root.let_pass(250);
+    configure_mesh(&b, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    b.start();
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        if daemon_status(&b)["mesh"]["peers"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|peer| {
+                peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+            })
+        {
+            break;
+        }
+        assert!(
+            deadline.alive(),
+            "second member never connected: {} {}",
+            daemon_status(&b),
+            daemon_status(&root)
+        );
+        root.tick_within(&deadline);
+        b.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn idle_tcp_is_dropped_at_the_first_byte_deadline() {
+    let mut root = Fixture::new();
+    provision_root(&root, "rooty");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let mut idle = TcpStream::connect(&addr).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    root.let_pass(FIRST_BYTE_MS + 250);
+    let mut buf = [0u8; 8];
+    match idle.read(&mut buf) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("idle TCP survived the first-byte deadline: {other:?}"),
+    }
+}
+
+#[test]
+fn one_ip_cannot_block_a_member_from_another_loopback() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let dest: std::net::SocketAddr = addr.parse().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let stream = TcpStream::connect(dest).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        held.push(stream);
+    }
+    let rt = mesh_rt();
+    let local = local_identity(&leaf);
+    let result = rt.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if socket.bind("127.0.0.2:0".parse().unwrap()).is_err() {
+            return None;
+        }
+        let tcp = socket.connect(dest).await.unwrap();
+        let _ = tcp.set_nodelay(true);
+        Some(dial(tcp, local, None, 0).await)
+    });
+    let Some(established) = result else {
+        eprintln!("skip: 127.0.0.2 is not usable as a source address");
+        return;
+    };
+    assert!(established.is_ok(), "{}", established.err().unwrap());
+    wait_peer_state(&root, "connected");
+    drop(held);
+}
+
+#[test]
+fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
+    let mut fixture = Fixture::new();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", probe.local_addr().unwrap());
+    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap().to_string();
+    drop(bind);
+    configure_mesh(&fixture, &format!("[mesh]\nlisten = '{addr}'\n"));
+    let path = fixture.root.join("client.toml");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text = text.replacen(
+        "[mesh]",
+        &format!("server = '{server}'\ntoken = 'legacy-token'\n[mesh]"),
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    fixture.start();
+    let status = daemon_status(&fixture);
+    assert_eq!(status["mesh"]["state"], "inactive", "{status}");
+    assert_eq!(status["mesh"]["reason"], "absent", "{status}");
+    assert!(status["mesh"].get("legacyRelay").is_none(), "{status}");
+    let mut manager = manager_status_connection(&fixture);
+    let manager_status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(
+        manager_status["messaging"],
+        json!({"state":"inactive","name":"fixture-host","connected_peers":0,"error":"mesh identity is missing"}),
+        "{manager_status}"
+    );
+    assert!(
+        std::net::TcpListener::bind(&addr).is_ok(),
+        "inactive mesh bound listen"
+    );
+    fixture.let_pass(5_000);
+    thread::sleep(Duration::from_secs(3));
+    probe.set_nonblocking(true).unwrap();
+    assert!(
+        probe.accept().is_err(),
+        "legacy started beside inactive mesh"
+    );
+}
+
+#[test]
+fn disable_during_handshake_leaves_no_link() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let gate = root.root.join("admit.gate");
+    let gate_s = gate.to_string_lossy().into_owned();
+    root.start_with(&[], &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate_s)]);
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start_with(&[], &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate_s)]);
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        if daemon_status(&leaf)["mesh"]["handshakes"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+        {
+            break;
+        }
+        assert!(deadline.alive(), "in-flight handshake never started");
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
+    }
+    root.stop();
+    fs::write(&gate, b"go").unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(TcpStream::connect(&addr).is_err());
+    assert!(no_connected_link(&leaf), "{}", daemon_status(&leaf));
+}
+
+#[test]
+fn leave_without_restart_makes_mesh_inactive() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let output = root.run(&["mesh", "leave", "--yes", "--forget-root"]);
+    assert_cli_ok(&output);
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        let status = daemon_status(&root);
+        if status["mesh"]["state"] == "inactive" {
+            assert!(no_connected_link(&root), "{status}");
+            return;
+        }
+        assert!(
+            deadline.alive(),
+            "leave did not inactivate mesh: {status} log={}",
+            root.log()
+        );
+        root.tick_within(&deadline);
+    }
+}
+
+fn configured_peer_state(fixture: &Fixture) -> String {
+    daemon_status(fixture)["mesh"]["peers"]
+        .as_array()
+        .and_then(|peers| {
+            peers.iter().find_map(|peer| {
+                (peer["configured"] == true)
+                    .then(|| peer["state"].as_str().unwrap_or_default().to_string())
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn connect_leaf_to_root(root: &mut Fixture, leaf: &mut Fixture) {
+    provision_root(root, "rooty");
+    join_from(root, leaf, "leaf");
+    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap().to_string();
+    drop(bind);
+    configure_mesh(root, &format!("[mesh]\nlisten = '{addr}'\n"));
+    root.start();
+    wait_listening(root);
+    configure_mesh(
+        leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(leaf, "connected");
+    wait_peer_state(root, "connected");
+}
+
+#[test]
+fn redial_after_link_ends_follows_backoff() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    connect_leaf_to_root(&mut root, &mut leaf);
+
+    root.stop();
+    wait_peer_state_wall(&leaf, "disconnected");
+    leaf.let_pass(250);
+    assert_eq!(
+        configured_peer_state(&leaf),
+        "disconnected",
+        "redial without wait after a short Up: {}",
+        daemon_status(&leaf)
+    );
+
+    leaf.let_pass(3_000);
+    let after_floor = configured_peer_state(&leaf);
+    assert!(
+        after_floor == "backoff" || after_floor == "connecting",
+        "dialer never retried after backoff floor: {after_floor} {}",
+        daemon_status(&leaf)
+    );
+
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+    leaf.let_pass(5_000);
+    root.stop();
+    wait_peer_state_wall(&leaf, "disconnected");
+    leaf.let_pass(1_250);
+    assert_eq!(
+        configured_peer_state(&leaf),
+        "disconnected",
+        "backoff base reset after a link that lived <30s: {}",
+        daemon_status(&leaf)
+    );
+
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    wait_peer_state(&root, "connected");
+    leaf.let_pass(31_000);
+    root.stop();
+    wait_peer_state_wall(&leaf, "disconnected");
+    leaf.let_pass(1_250);
+    let after_long = configured_peer_state(&leaf);
+    assert!(
+        after_long == "backoff" || after_long == "connecting",
+        "backoff base did not reset after a link that lived >30s: {after_long} {}",
+        daemon_status(&leaf)
+    );
+}
+
+
+
+#[test]
+fn leftover_relay_settings_are_ignored_and_do_not_dial() {
+    let mut fixture = Fixture::new();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.set_nonblocking(true).unwrap();
+    let server = format!("http://{}", probe.local_addr().unwrap());
+    fixture.config(&format!("server = '{server}'\ntoken = 'leftover-token'\n"));
+    let path = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    fixture.start();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        assert!(
+            probe.accept().is_err(),
+            "leftover server accepted a connection"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut sender = fixture.plugin("sender", "idle");
+    let mut target = fixture.plugin("target", "idle");
+    sender.ok(json!({"op":"send","to":"pi/target","body":"local-leftover"}));
+    assert_eq!(target.event("deliver")["body"], "local-leftover");
+    let status = daemon_status(&fixture);
+    let ignored = status["legacyRelayIgnored"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        ignored.iter().any(|k| k == "server"),
+        "server not reported ignored: {status}"
+    );
+    assert!(
+        ignored.iter().any(|k| k == "token"),
+        "token not reported ignored: {status}"
+    );
+    let logs = [
+        fixture.root.join("serve.log"),
+        fixture.root.join("manager/manager.log"),
+        fixture.root.join("manager/daemon.stderr"),
+    ]
+    .iter()
+    .map(|path| fs::read_to_string(path).unwrap_or_default())
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(
+        logs.contains("leftover relay settings ignored"),
+        "{logs}"
+    );
+}

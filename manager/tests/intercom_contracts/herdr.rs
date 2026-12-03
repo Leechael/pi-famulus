@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{SocketAddr, TcpListener};
+
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
@@ -17,6 +17,7 @@ pub(super) struct Herdr {
     panes: Arc<std::sync::Mutex<Vec<Value>>>,
     foreground: Arc<std::sync::Mutex<Vec<Value>>>,
     failing: Arc<std::sync::Mutex<Vec<String>>>,
+    hold_pane_list: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     /// How long herdr keeps listing an agent after it exits.
     lag: std::sync::Mutex<Duration>,
     stop: Arc<AtomicBool>,
@@ -40,6 +41,8 @@ impl Herdr {
         let running = foreground.clone();
         let failing = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let refused = failing.clone();
+        let hold_pane_list = Arc::new(std::sync::Mutex::new(None::<mpsc::Receiver<()>>));
+        let held = hold_pane_list.clone();
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 let mut stream = match listener.accept() {
@@ -81,6 +84,10 @@ impl Herdr {
                         json!({"type":"workspace_list","workspaces":[{"workspace_id":"ws-one","label":"Project"}]})
                     }
                     "pane.list" => {
+                        let release = held.lock().unwrap().take();
+                        if let Some(release) = release {
+                            let _ = release.recv_timeout(Duration::from_secs(3));
+                        }
                         json!({"type":"pane_list","panes":*listed_panes.lock().unwrap()})
                     }
                     "workspace.create" => {
@@ -137,10 +144,17 @@ impl Herdr {
             panes,
             foreground,
             failing,
+            hold_pane_list,
             lag: std::sync::Mutex::new(AGENT_REPORT_LAG),
             stop,
             worker: Some(worker),
         }
+    }
+
+    fn pause_next_pane_list(&self) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        *self.hold_pane_list.lock().unwrap() = Some(gate);
+        release
     }
 
     /// The processes in the foreground of a pane `process_info` is asked
@@ -445,628 +459,6 @@ fn herdr_session_create_prompt_keys_read_wait_and_close_use_native_methods() {
     assert_eq!(wait["params"]["timeout_ms"], 2345);
     cli.ok(json!({"op":"session_close","to":"pi/pi-pane"}));
     assert_eq!(herdr.request("pane.close")["params"]["pane_id"], "pane-one");
-}
-
-#[test]
-fn relay_peer_drives_only_local_agent_panes_and_starts_agents_without_permission_bypass() {
-    use super::network::{relay_basics, start_relay_options_env, WireRelay};
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = Fixture::new();
-    let herdr = Herdr::new(&fixture);
-    herdr.set_panes(vec![
-        json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","label":"Live Pi","agent":"pi","agent_status":"busy","agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-pane"}}),
-        json!({"pane_id":"ws-one:p9","workspace_id":"ws-one","cwd":"/fixture/shell"}),
-        json!({"pane_id":"pane-two","workspace_id":"ws-agents","cwd":"/fixture/agents","label":"Agent only","agent":"pi","agent_status":"idle","agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-agents"}}),
-    ]);
-    let path = herdr.path.to_str().unwrap().to_string();
-    start_relay_options_env(
-        &mut fixture,
-        &relay,
-        "",
-        &[],
-        &[("HERDR_SOCKET_PATH", &path)],
-    );
-    relay.request("register");
-    fixture.wait_session("pi/remote");
-    let _pane = pane_plugin(&fixture, "pi-pane", "pane-one");
-    let _created = pane_plugin(&fixture, "pi-created", "pane-new");
-    let call = |frame: Value| {
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut frame = frame;
-        frame["id"] = json!(id);
-        relay.push(frame);
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let reply = relay
-                .requests
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("relay reply");
-            if reply["id"] == id {
-                return reply;
-            }
-        }
-    };
-    let shell = call(json!({"type":"agent_keys","session_id":"ws-one:p9","keys":["c","Enter"]}));
-    assert_eq!(
-        shell["type"], "error",
-        "relay typed into a shell pane: {shell}"
-    );
-    let agent = call(json!({"type":"agent_keys","session_id":"pi/pi-pane","keys":["Enter"]}));
-    assert_ne!(agent["type"], "error", "{agent}");
-    assert_eq!(
-        herdr.request("agent.send_keys")["params"]["target"],
-        "pane-one",
-        "the refused shell-pane keys reached Herdr"
-    );
-    let cwd = fixture.root.to_str().unwrap().to_string();
-    for (args, cwd) in [
-        (json!(["--dangerously-skip-permissions"]), cwd.as_str()),
-        (
-            json!(["--permission-mode", "bypassPermissions"]),
-            cwd.as_str(),
-        ),
-        (json!(["--permission-mode=bypassPermissions"]), cwd.as_str()),
-        (
-            json!(["--model", "--dangerously-skip-permissions"]),
-            cwd.as_str(),
-        ),
-        (json!("--offline"), cwd.as_str()),
-        (json!(["--offline"]), "/fixture/does-not-exist"),
-        (json!(["--offline"]), "relative/dir"),
-    ] {
-        let reply = call(
-            json!({"type":"session_create","name":"Created Pi","cwd":cwd,"agent":"claude","workspace_id":"ws-one","origin_machine":"other-device","args":args}),
-        );
-        assert_eq!(reply["type"], "error", "{args} in {cwd}: {reply}");
-    }
-    let anonymous = call(
-        json!({"type":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","args":["--offline"]}),
-    );
-    assert_eq!(
-        anonymous["type"], "error",
-        "relay created a workspace without origin provenance: {anonymous}"
-    );
-    let foreign = call(
-        json!({"type":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","workspace_id":"ws-one","origin_machine":"other-device","args":["--offline"]}),
-    );
-    assert_eq!(
-        foreign["type"], "error",
-        "relay added a tab to a workspace it did not create: {foreign}"
-    );
-    let created = call(
-        json!({"type":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","origin_machine":"other-device","args":["--offline","--model","sonnet"]}),
-    );
-    assert_ne!(created["type"], "error", "{created}");
-    assert_eq!(
-        herdr.request("workspace.create")["params"]["cwd"],
-        json!(cwd)
-    );
-    let started = herdr.request("agent.start");
-    assert_eq!(
-        started["params"]["args"],
-        json!(["--name", "Created Pi", "--offline", "--model", "sonnet"]),
-        "a refused session_create reached agent.start"
-    );
-    for foreign in ["ws-one", "ws-agents"] {
-        let closed = call(
-            json!({"type":"workspace_close","workspace_id":foreign,"origin_machine":"other-device"}),
-        );
-        assert_eq!(
-            closed["type"], "error",
-            "relay closed {foreign}, which it did not create: {closed}"
-        );
-    }
-    herdr.set_panes(vec![
-        json!({"pane_id":"pane-new","workspace_id":"ws-new","cwd":"/fixture/new","agent":"pi","agent_status":"idle","agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-created"}}),
-        json!({"pane_id":"ws-new:p2","workspace_id":"ws-new","cwd":"/fixture/new"}),
-    ]);
-    let shell = call(
-        json!({"type":"workspace_close","workspace_id":"ws-new","origin_machine":"other-device"}),
-    );
-    assert_eq!(
-        shell["type"], "error",
-        "relay closed its workspace while the user had a shell in it: {shell}"
-    );
-    herdr.set_panes(vec![
-        json!({"pane_id":"pane-new","workspace_id":"ws-new","cwd":"/fixture/new","agent":"pi","agent_status":"idle","agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-created"}}),
-    ]);
-    let own = call(
-        json!({"type":"workspace_close","workspace_id":"ws-new","origin_machine":"other-device"}),
-    );
-    assert_ne!(own["type"], "error", "{own}");
-    assert_eq!(
-        herdr.request("workspace.close")["params"]["workspace_id"],
-        "ws-new",
-        "a refused workspace close reached Herdr"
-    );
-}
-
-#[test]
-fn relay_pane_ops_revalidate_pane_ownership_after_reassignment() {
-    use super::network::{relay_basics, start_relay_options_env, WireRelay};
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = Fixture::new();
-    let herdr = Herdr::new(&fixture);
-    herdr.set_panes(vec![json!({
-        "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","label":"Live Pi",
-        "agent":"pi","agent_status":"busy",
-        "agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-pane"}
-    })]);
-    let path = herdr.path.to_str().unwrap().to_string();
-    start_relay_options_env(
-        &mut fixture,
-        &relay,
-        "",
-        &[],
-        &[("HERDR_SOCKET_PATH", &path)],
-    );
-    relay.request("register");
-    fixture.wait_session("pi/remote");
-    let _pane = pane_plugin(&fixture, "pi-pane", "pane-one");
-    let call = |frame: Value| {
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut frame = frame;
-        frame["id"] = json!(id);
-        relay.push(frame);
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let reply = relay
-                .requests
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("relay reply");
-            if reply["id"] == id {
-                return reply;
-            }
-        }
-    };
-    // Assert no request with the given Herdr method arrives within the window.
-    let assert_no_herdr_method = |method: &str| {
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while let Ok(request) = herdr
-            .requests
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            assert_ne!(
-                request["method"], method,
-                "a refused relay operation reached Herdr as {method}: {request}"
-            );
-        }
-    };
-    let keys = call(json!({"type":"agent_keys","session_id":"pi/pi-pane","keys":["Enter"]}));
-    assert_ne!(keys["type"], "error", "{keys}");
-    assert_eq!(
-        herdr.request("agent.send_keys")["params"]["target"],
-        "pane-one"
-    );
-
-    // The user reassigns the pane to a shell; the stale directory row must
-    // not keep accepting relay input.
-    herdr.set_panes(vec![json!({
-        "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/shell"
-    })]);
-    let shell = call(json!({"type":"agent_keys","session_id":"pi/pi-pane","keys":["c"]}));
-    assert_eq!(
-        shell["type"], "error",
-        "relay typed into a reassigned shell pane: {shell}"
-    );
-    assert_no_herdr_method("agent.send_keys");
-
-    // The pane now hosts a different agent session; the old session's relay
-    // operations must be refused too.
-    herdr.set_panes(vec![json!({
-        "pane_id":"pane-one","workspace_id":"ws-one","agent":"pi","agent_status":"busy",
-        "agent_session":{"agent":"pi","kind":"session_id","value":"other-agent"}
-    })]);
-    let stolen = call(json!({"type":"agent_read","session_id":"pi/pi-pane"}));
-    assert_eq!(
-        stolen["type"], "error",
-        "relay read a pane reassigned to another agent: {stolen}"
-    );
-    assert_no_herdr_method("agent.read");
-    let prompt = call(json!({"type":"agent_prompt","session_id":"pi/pi-pane","body":"hi"}));
-    assert_eq!(prompt["type"], "error", "{prompt}");
-    assert_no_herdr_method("agent.prompt");
-    let closed = call(json!({"type":"session_close","session_id":"pi/pi-pane"}));
-    assert_eq!(
-        closed["type"], "error",
-        "relay closed a pane it no longer owns: {closed}"
-    );
-    assert_no_herdr_method("pane.close");
-}
-
-#[test]
-fn relay_workspace_ownership_is_scoped_to_the_creating_origin() {
-    use super::network::{relay_basics, start_relay_options_env, WireRelay};
-    let relay = WireRelay::new(relay_basics);
-    let mut fixture = Fixture::new();
-    let herdr = Herdr::new(&fixture);
-    let path = herdr.path.to_str().unwrap().to_string();
-    start_relay_options_env(
-        &mut fixture,
-        &relay,
-        "",
-        &[],
-        &[("HERDR_SOCKET_PATH", &path)],
-    );
-    relay.request("register");
-    fixture.wait_session("pi/remote");
-    // The agent the "Member" session starts registers, as a real one does.
-    let _created = pane_plugin(&fixture, "pi-created", "pane-new");
-    let call = |frame: Value| {
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut frame = frame;
-        frame["id"] = json!(id);
-        relay.push(frame);
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let reply = relay
-                .requests
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("relay reply");
-            if reply["id"] == id {
-                return reply;
-            }
-        }
-    };
-    let assert_no_herdr_method = |method: &str| {
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while let Ok(request) = herdr
-            .requests
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            assert_ne!(
-                request["method"], method,
-                "a refused relay operation reached Herdr as {method}: {request}"
-            );
-        }
-    };
-    let cwd = fixture.root.to_str().unwrap().to_string();
-    // No provenance, no workspace: refused before Herdr is asked to create.
-    let anonymous = call(json!({"type":"workspace_create","name":"Anon","cwd":cwd}));
-    assert_eq!(anonymous["type"], "error", "{anonymous}");
-    assert_no_herdr_method("workspace.create");
-    // machine-A creates the workspace.
-    let created = call(
-        json!({"type":"workspace_create","name":"Project","cwd":cwd,"origin_machine":"machine-A"}),
-    );
-    assert_ne!(created["type"], "error", "{created}");
-    assert_eq!(
-        herdr.request("workspace.create")["params"]["cwd"],
-        json!(cwd)
-    );
-    // machine-B cannot extend machine-A's workspace...
-    let foreign = call(json!({
-        "type":"session_create","name":"Intruder","cwd":cwd,"agent":"pi",
-        "workspace_id":"ws-new","origin_machine":"machine-B"
-    }));
-    assert_eq!(
-        foreign["type"], "error",
-        "another origin extended machine-A's workspace: {foreign}"
-    );
-    assert_no_herdr_method("tab.create");
-    // ...and machine-A can.
-    let own = call(json!({
-        "type":"session_create","name":"Member","cwd":cwd,"agent":"pi",
-        "workspace_id":"ws-new","origin_machine":"machine-A"
-    }));
-    assert_ne!(own["type"], "error", "{own}");
-    assert_eq!(
-        herdr.request("tab.create")["params"]["workspace_id"],
-        "ws-new"
-    );
-    // machine-B cannot close it either; a frame without provenance is refused
-    // as well; only machine-A can close it.
-    let foreign_close = call(json!({
-        "type":"workspace_close","workspace_id":"ws-new","origin_machine":"machine-B"
-    }));
-    assert_eq!(
-        foreign_close["type"], "error",
-        "another origin closed machine-A's workspace: {foreign_close}"
-    );
-    assert_no_herdr_method("workspace.close");
-    let anonymous_close = call(json!({"type":"workspace_close","workspace_id":"ws-new"}));
-    assert_eq!(anonymous_close["type"], "error", "{anonymous_close}");
-    herdr.set_panes(vec![json!({
-        "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
-        "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
-    })]);
-    let own_close = call(json!({
-        "type":"workspace_close","workspace_id":"ws-new","origin_machine":"machine-A"
-    }));
-    assert_ne!(own_close["type"], "error", "{own_close}");
-    assert_eq!(
-        herdr.request("workspace.close")["params"]["workspace_id"],
-        "ws-new"
-    );
-}
-
-/// A two-peer relay: registers each connection's machine id and routes
-/// machine-addressed operation frames to that peer's connection, then routes
-/// the response back to the requester. This drives the real daemon-to-daemon
-/// forwarding path (no hand-crafted relay frames).
-struct RoutingRelay {
-    address: SocketAddr,
-    requests: mpsc::Receiver<Value>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl RoutingRelay {
-    fn new() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let (tx, requests) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let worker = thread::spawn(move || {
-            let registry = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
-                String,
-                mpsc::Sender<Value>,
-            >::new()));
-            let reply_routes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
-                Value,
-                mpsc::Sender<Value>,
-            >::new()));
-            while !stopped.load(Ordering::Relaxed) {
-                let (stream, _) = match listener.accept() {
-                    Ok(accepted) => accepted,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                let tx = tx.clone();
-                let stopped = stopped.clone();
-                let registry = registry.clone();
-                let reply_routes = reply_routes.clone();
-                thread::spawn(move || {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_nodelay(true).unwrap();
-                    // Poll briefly only after the upgrade: a short timeout
-                    // during it interrupts a request that arrives late.
-                    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-                    stream
-                        .set_write_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let Ok(mut ws) = tokio_tungstenite::tungstenite::accept(stream) else {
-                        return;
-                    };
-                    ws.get_mut()
-                        .set_read_timeout(Some(Duration::from_millis(2)))
-                        .unwrap();
-                    let (outgoing, outbound) = mpsc::channel::<Value>();
-                    let mut own_machine = String::new();
-                    while !stopped.load(Ordering::Relaxed) {
-                        // Forward queued outbound frames to this peer.
-                        while let Ok(frame) = outbound.try_recv() {
-                            if ws
-                                .send(tokio_tungstenite::tungstenite::Message::text(
-                                    frame.to_string(),
-                                ))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        let frame = match ws.read() {
-                            Ok(frame) => frame,
-                            Err(tokio_tungstenite::tungstenite::Error::Io(error))
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                continue
-                            }
-                            Err(_) => break,
-                        };
-                        if !frame.is_text() {
-                            continue;
-                        }
-                        let Ok(value) = serde_json::from_str::<Value>(frame.to_text().unwrap())
-                        else {
-                            continue;
-                        };
-                        let _ = tx.send(value.clone());
-                        let kind = value["type"].as_str().unwrap_or_default();
-                        if kind == "register" {
-                            own_machine = value["machine_id"].as_str().unwrap_or("").to_string();
-                            registry
-                                .lock()
-                                .unwrap()
-                                .insert(own_machine.clone(), outgoing.clone());
-                            let welcome = json!({"type":"welcome","machine_id":value["device_id"],"send_message_id_v1":true});
-                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::text(
-                                welcome.to_string(),
-                            ));
-                            continue;
-                        }
-                        if kind == "snapshot" {
-                            continue;
-                        }
-                        if kind == "list" {
-                            let reply = json!({"type":"list","id":value["id"],"sessions":[]});
-                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::text(
-                                reply.to_string(),
-                            ));
-                            continue;
-                        }
-                        // An operation addressed to a machine routes to that
-                        // peer; anything else with a tracked id is the reply.
-                        let target = value["machine_id"].as_str().unwrap_or("");
-                        let routed = if !target.is_empty() && target != own_machine {
-                            let sender = registry.lock().unwrap().get(target).cloned();
-                            if let Some(sender) = sender {
-                                let _ = sender.send(value.clone());
-                                reply_routes
-                                    .lock()
-                                    .unwrap()
-                                    .insert(value["id"].clone(), outgoing.clone());
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !routed {
-                            if let Some(sender) = reply_routes.lock().unwrap().remove(&value["id"])
-                            {
-                                let _ = sender.send(value);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        Self {
-            address,
-            requests,
-            stop,
-            worker: Some(worker),
-        }
-    }
-    fn url(&self) -> String {
-        format!("http://{}", self.address)
-    }
-    /// Wait until both peers registered; returns both machine ids in arrival
-    /// order.
-    fn wait_machines(&self) -> Vec<String> {
-        let mut machines = Vec::new();
-        let deadline = Instant::now() + TIMEOUT;
-        while machines.len() < 2 {
-            let frame = self
-                .requests
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("both peers register");
-            if frame["type"] == "register" {
-                machines.push(frame["machine_id"].as_str().unwrap().to_string());
-            }
-        }
-        machines
-    }
-}
-
-impl Drop for RoutingRelay {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-/// Drives a remote workspace create/extend/close through the real
-/// daemon-to-daemon forwarding path. The initiating daemon stamps
-/// `origin_machine` on the forwarded frame; without that stamp the target
-/// refuses the operation for lacking provenance.
-#[test]
-fn cross_machine_workspace_ops_forward_end_to_end_with_origin_provenance() {
-    let relay = RoutingRelay::new();
-    let mut fixture_a = Fixture::new();
-    let mut fixture_b = Fixture::new();
-    let herdr_b = Herdr::new(&fixture_b);
-    // Fixture B is the target: distinct machine name, relay instead of
-    // local-only, and the Herdr fixture socket its daemon talks to.
-    std::fs::write(
-        fixture_b.root.join("client.toml"),
-        format!(
-            "local_only = false\nname = 'fixture-b'\nsock = '{}'\nstate_dir = '{}'\nmcp_listen = ''\nserver = '{}'\ntoken = 'fixture-token'\n",
-            fixture_b.sock.display(),
-            fixture_b.root.join("state").display(),
-            relay.url()
-        ),
-    )
-    .unwrap();
-    let herdr_b_path = herdr_b.path.to_str().unwrap().to_string();
-    fixture_b.spawn_serve(&[], &[("HERDR_SOCKET_PATH", &herdr_b_path)]);
-    fixture_b.wait_supervised();
-    // Fixture A is the initiator on the same relay.
-    let config = std::fs::read_to_string(fixture_a.root.join("client.toml"))
-        .unwrap()
-        .replace("local_only = true", "local_only = false");
-    std::fs::write(
-        fixture_a.root.join("client.toml"),
-        format!(
-            "{config}\nserver='{}'\ntoken='fixture-token'\n",
-            relay.url()
-        ),
-    )
-    .unwrap();
-    fixture_a.spawn_serve(&[], &[]);
-    fixture_a.wait_supervised();
-    let machines = relay.wait_machines();
-    // The relay records a register frame before the peer has processed the
-    // reply that makes its own relay link usable; requests sent in that gap
-    // fail with "not connected to relay". Wait for each daemon to report it.
-    for fixture in [&fixture_a, &fixture_b] {
-        let mut peer = fixture.connect();
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let status = peer.ok(json!({"op":"status"}));
-            if status["report"]["relay"] == "connected" {
-                break;
-            }
-            assert!(Instant::now() < deadline, "relay never connected: {status}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    // Fixture A keeps the default 'fixture-host' name; fixture B is the peer.
-    let machine_b = machines
-        .iter()
-        .find(|machine| !machine.starts_with("fixture-host@"))
-        .cloned()
-        .expect("fixture-b's machine id");
-
-    let cwd = fixture_b.root.to_str().unwrap().to_string();
-    let mut cli = fixture_a.connect();
-    // workspace_create crosses A -> relay -> B with origin_machine stamped by A.
-    let created = cli.ok(json!({
-        "op":"workspace_create","name":"Remote project","cwd":cwd,"machine":machine_b
-    }));
-    assert!(
-        created.get("error").is_none(),
-        "remote workspace_create refused: {created}"
-    );
-    assert_eq!(created["pane_id"], "pane-new");
-    assert!(created["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|w| w["id"] == "ws-new" && w["cwd"] == cwd));
-    assert_eq!(
-        herdr_b.request("workspace.create")["params"]["cwd"],
-        json!(cwd)
-    );
-    // session_create into that workspace extends it under the same origin.
-    let member = cli.ok(json!({
-        "op":"session_create","name":"Member","cwd":cwd,"agent":"pi",
-        "workspace":"ws-new","args":["--offline"],"machine":machine_b
-    }));
-    assert!(
-        member.get("error").is_none(),
-        "remote session_create refused: {member}"
-    );
-    assert_eq!(
-        herdr_b.request("tab.create")["params"]["workspace_id"],
-        "ws-new"
-    );
-    // workspace_close tears it down under the same origin.
-    herdr_b.set_panes(vec![json!({
-        "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
-        "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
-    })]);
-    let closed = cli.ok(json!({"op":"workspace_close","to":"ws-new","machine":machine_b}));
-    assert!(
-        closed.get("error").is_none(),
-        "remote workspace_close refused: {closed}"
-    );
-    assert_eq!(
-        herdr_b.request("workspace.close")["params"]["workspace_id"],
-        "ws-new"
-    );
 }
 
 #[test]
@@ -1459,4 +851,361 @@ fn herdr_session_rm_leaves_the_pane_at_once_when_a_command_takes_the_foreground(
         "decided {after_exit:?} after pi exited"
     );
     assert_no_herdr_method(&herdr, &["agent.send_keys", "pane.close"]);
+}
+
+#[test]
+fn mesh_answers_ping_while_idle_subscribe_waits_for_local_ipc() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    mesh::provision_root(&root, "rooty");
+    mesh::join_from(&root, &leaf, "leaf");
+    mesh::configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr.path.to_str().unwrap())]);
+    let addr = mesh::wait_listening(&root);
+    herdr.drain();
+    let rt = mesh::mesh_rt();
+    let mut established = mesh::dial_on(&rt, mesh::local_identity(&leaf), &addr, 0).unwrap();
+    let release = herdr.pause_next_pane_list();
+    rt.block_on(established.send_text(
+        r#"{"type":"idle_subscribe","id":"idle-rpc","session_id":"pi/target","watcher":"pi/watcher","subscription_id":"db7bf8bb-2098-496f-80c6-d64122748d95"}"#,
+    )).unwrap();
+    loop {
+        let call = herdr.requests.recv_timeout(Duration::from_secs(3)).unwrap();
+        if call["method"] == "pane.list" {
+            break;
+        }
+    }
+    let result = rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(750), established.send_ping()).await
+    });
+    drop(release);
+    assert!(matches!(result, Ok(Ok(()))), "idle backend blocked ping: {result:?}");
+}
+
+fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str) {
+    start_mesh_root_leaf_with_other(root, leaf, None, herdr_path);
+}
+
+fn start_mesh_root_leaf_with_other(
+    root: &mut Fixture, leaf: &mut Fixture, other: Option<&Fixture>, herdr_path: &str,
+) {
+    mesh::provision_root(root, "rooty");
+    mesh::join_from(root, leaf, "leaf");
+    if let Some(other) = other {
+        // Issuing an invite writes the registry and reloads a running
+        // listener. Provision all peers before binding an ephemeral port.
+        mesh::join_from(root, other, "other");
+    }
+    root.config("[mesh]\nlisten = '127.0.0.1:0'\n");
+    let path = root.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr_path)]);
+    let mut addr = String::new();
+    let deadline = root.deadline(TIMEOUT);
+    while addr.is_empty() {
+        let output = root.run(&["status", "--json"]);
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if let Some(rest) = status["mesh"]["listener"].as_str().and_then(|s| s.strip_prefix("listening ")) {
+            addr = rest.to_string();
+            break;
+        }
+        assert!(deadline.alive(), "mesh listener never bound");
+        root.tick_within(&deadline);
+    }
+    leaf.config(&format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    let path = leaf.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    leaf.start();
+    let deadline = leaf.deadline(TIMEOUT);
+    loop {
+        let output = leaf.run(&["status", "--json"]);
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
+        if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
+            return;
+        }
+        assert!(deadline.alive(), "leaf never connected: {status}");
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+}
+
+#[test]
+fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    herdr.set_panes(vec![
+        json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","agent":"pi","agent_status":"busy","agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-pane"}}),
+        json!({"pane_id":"ws-one:p9","workspace_id":"ws-one","cwd":"/fixture/shell"}),
+    ]);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let _pane = register_in_pane(&root, "pi-pane", "pi/missing", "pane-one");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    let deadline = leaf.deadline(TIMEOUT);
+    loop {
+        if leaf.sessions().iter().any(|row| row["id"] == "pi/pi-pane") {
+            break;
+        }
+        assert!(deadline.alive(), "pi/pi-pane never listed on leaf");
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+    let mut cli = leaf.connect();
+    let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"],"machine":"rooty"}));
+    assert_eq!(shell["error"], "unavailable: unknown session \"ws-one:p9\"", "typed into a shell pane: {shell}");
+    herdr.drain();
+    let keys = cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
+    assert!(keys.get("error").is_none(), "{keys}");
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+
+    cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    let mut local = root.connect();
+    local.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    // This alias deliberately resembles a session ID, but the directory
+    // resolves it to pi/pi-pane. Only that canonical ID may cross the mesh.
+    local.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    cli.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+
+    for (to, machine, expected) in [
+        ("pi/pi-pane@root", "rooty", "unknown session \"pi/pi-pane@root\""),
+        ("pi/pi-pane@rooty", "leaf", "target \"pi/pi-pane@rooty\" is not on machine \"leaf\""),
+        ("pi/pi-pan@rooty", "", "unknown session \"pi/pi-pan@rooty\""),
+        ("pi/absent", "rooty", "unavailable: unknown session \"pi/absent\""),
+        ("missing@rooty", "", "unknown session \"missing@rooty\""),
+    ] {
+        let refused = cli.call(json!({"op":"agent_keys","to":to,"machine":machine,"keys":["c"]}));
+        assert_eq!(refused["error"], expected, "wrong refusal: {refused}");
+    }
+    let refused = local.call(json!({"op":"agent_keys","to":"pi/absent","keys":["c"]}));
+    assert_eq!(refused["error"], "unknown session \"pi/absent\"", "{refused}");
+    assert_no_herdr_method(&herdr, &["agent.send_keys"]);
+}
+
+#[test]
+fn mesh_wire_targets_never_fall_back_to_herdr_or_idle_names() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    herdr.set_panes(vec![
+        json!({"pane_id":"pane-one","workspace_id":"ws-one","agent":"pi","agent_session":{"agent":"pi","kind":"session_id","value":"server-id"}}),
+        json!({"pane_id":"pane-two","workspace_id":"ws-one","agent":"pi","agent_session":{"agent":"pi","kind":"session_id","value":"missing-id"}}),
+    ]);
+    mesh::provision_root(&root, "rooty");
+    mesh::join_from(&root, &leaf, "leaf");
+    mesh::configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr.path.to_str().unwrap())]);
+    let addr = mesh::wait_listening(&root);
+    let _server = register_in_pane(&root, "server-id", "server", "pane-one");
+    let _missing = register_in_pane(&root, "missing-id", "pi/missing", "pane-two");
+    let rt = mesh::mesh_rt();
+    let mut established = mesh::dial_on(&rt, mesh::local_identity(&leaf), &addr, 0).unwrap();
+    let mut wire_call = |op: &str, id: &str, target: &str| {
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), async {
+            established.send_text(&json!({"type":op,"id":id,"session_id":target,"keys":["c"],
+                "watcher":"pi/watcher","subscription_id":uuid::Uuid::new_v4().to_string()}).to_string()).await.unwrap();
+            loop {
+                let reply: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                if reply["id"] == id && reply["rpc_reply"] == true {
+                    break reply;
+                }
+            }
+        }).await.unwrap() })
+    };
+    let herdr_substring = wire_call("agent_keys", "substring", "e");
+    let herdr_name = wire_call("agent_keys", "name", "pi/missing");
+    let idle_substring = wire_call("idle_subscribe", "idle-substring", "e");
+    // Idle's local fallback is exact name matching, unlike Herdr's
+    // substring fallback. Prove neither form applies on the wire.
+    let _exact_name = register_in_pane(&root, "exact-id", "e", "");
+    root.wait_session("pi/exact-id");
+    let idle_name = wire_call("idle_subscribe", "idle-name", "e");
+    assert_eq!(herdr_substring["message"], "unknown session \"e\"", "{herdr_substring}");
+    assert_eq!(herdr_name["message"], "unknown session \"pi/missing\"", "{herdr_name}");
+    assert_eq!(idle_substring["message"], "unknown idle target \"e\"", "{idle_substring}");
+    assert_eq!(idle_name["message"], "unknown idle target \"e\"", "{idle_name}");
+    assert_no_herdr_method(&herdr, &["agent.send_keys"]);
+}
+
+#[test]
+fn mesh_herdr_explicit_machine_only_resolves_its_own_rows() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    herdr.set_panes(vec![json!({
+        "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","agent":"pi",
+        "agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"shared"}
+    })]);
+    start_mesh_root_leaf(&mut root, &mut leaf, herdr.path.to_str().unwrap());
+    let _remote = register_in_pane(&root, "shared", "prod", "pane-one");
+    let deadline = leaf.deadline(TIMEOUT);
+    while !leaf.sessions().iter().any(|row| row["id"] == "pi/shared" && row["name"] == "prod" && row["machine_id"] == "rooty") {
+        assert!(deadline.alive(), "root session never listed on leaf");
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
+    }
+    let _staging = register_in_pane(&leaf, "shared", "staging", "local-pane");
+    leaf.wait_session("pi/shared");
+    assert!(leaf.sessions().iter().any(|row| row["id"] == "pi/shared" && row["name"] == "staging"));
+
+    let mut cli = leaf.connect();
+    let wrong_name = cli.call(json!({"op":"agent_keys","to":"staging","machine":"rooty","keys":["c"]}));
+    assert_eq!(wrong_name["error"], "unavailable: unknown session \"staging\"", "{wrong_name}");
+    assert_no_herdr_method(&herdr, &["agent.send_keys"]);
+    cli.ok(json!({"op":"agent_keys","to":"prod","machine":"rooty","keys":["Enter"]}));
+    assert_eq!(herdr.request("agent.send_keys")["params"], json!({"target":"pane-one","keys":["Enter"]}));
+}
+
+#[test]
+fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    herdr.set_panes(vec![json!({
+        "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","agent":"pi","agent_status":"busy",
+        "agent_session":{"source":"native","agent":"pi","kind":"session_id","value":"pi-pane"}
+    })]);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let _pane = pane_plugin(&root, "pi-pane", "pane-one");
+    root.let_pass(500);
+    leaf.let_pass(500);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if leaf.sessions().iter().any(|row| row["id"] == "pi/pi-pane") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "pi/pi-pane never listed on leaf: {:?}", leaf.sessions());
+        leaf.let_pass(250);
+        root.let_pass(250);
+    }
+    let mut cli = leaf.connect();
+    cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
+    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    for reassigned in [
+        json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/shell"}),
+        json!({
+            "pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/project","agent":"pi",
+            "agent_session":{"agent":"pi","kind":"session_id","value":"pi-foreign"}
+        }),
+    ] {
+        herdr.set_panes(vec![reassigned]);
+        herdr.drain();
+        root.let_pass(250);
+        leaf.let_pass(250);
+        let refused = cli.call(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["c"]}));
+        assert!(
+            refused["error"].as_str().is_some_and(|error| error.starts_with("unavailable:")),
+            "expected the host to refuse a reassigned pane: {refused}"
+        );
+        assert_no_herdr_method(&herdr, &["agent.send_keys"]);
+    }
+}
+
+#[test]
+fn mesh_herdr_started_agents_have_no_permission_bypass() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let cwd = root.root.to_str().unwrap().to_string();
+    let mut cli = leaf.connect();
+    herdr.drain();
+    for args in [
+        json!(["--dangerously-skip-permissions"]),
+        json!(["--permission-mode", "bypassPermissions"]),
+    ] {
+        let reply = cli.call(json!({
+            "op":"session_create","name":"Created Pi","cwd":cwd,"agent":"claude","args":args,"machine":"rooty"
+        }));
+        assert_ne!(reply["ok"], true, "bypass args accepted: {args} {reply}");
+    }
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        assert_ne!(request["method"], "agent.start", "bypass create reached Herdr: {request}");
+    }
+}
+
+#[test]
+fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let mut other = Fixture::new();
+    let herdr = Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf_with_other(&mut root, &mut leaf, Some(&other), &herdr_path);
+    let output = root.run(&["status", "--json"]);
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let addr = status["mesh"]["listener"].as_str().unwrap().strip_prefix("listening ").unwrap();
+    other.config(&format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    let path = other.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    fs::write(&path, text).unwrap();
+    other.start();
+    let deadline = other.deadline(TIMEOUT);
+    loop {
+        let output = other.run(&["status", "--json"]);
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
+        if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
+            break;
+        }
+        assert!(deadline.alive(), "other never connected: {status}");
+        other.tick_within(&deadline);
+        root.tick_within(&deadline);
+        leaf.tick_within(&deadline);
+    }
+    let cwd = root.root.to_str().unwrap().to_string();
+    let mut leaf_cli = leaf.connect();
+    herdr.drain();
+    let created = leaf_cli.ok(json!({"op":"workspace_create","name":"Project","cwd":cwd,"machine":"rooty"}));
+    assert!(created.get("error").is_none(), "{created}");
+    assert_eq!(herdr.request("workspace.create")["params"]["cwd"], json!(cwd));
+    herdr.set_panes(vec![json!({
+        "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
+        "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
+    })]);
+    let mut created_session = root.connect();
+    created_session.ok(json!({"op":"register","session":{"id":"pi-created","name":"Created Pi","cwd":cwd,"status":"idle","pid":std::process::id(),"herdr_pane_id":"pane-new","caps":["read_receipts","idle_state_v1"]}}));
+    let mut other_cli = other.connect();
+    let extend = json!({"op":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","workspace":"ws-new","machine":"rooty"});
+    let foreign_extend = other_cli.call(extend.clone());
+    assert_ne!(foreign_extend["ok"], true, "foreign peer extended the workspace: {foreign_extend}");
+    assert_no_herdr_method(&herdr, &["tab.create", "agent.start"]);
+    let extended = leaf_cli.ok(extend);
+    assert_eq!(extended["pane_id"], "pane-new", "{extended}");
+    assert_eq!(extended["session_id"], "pi/pi-created", "{extended}");
+    assert_eq!(herdr.request("tab.create")["params"]["workspace_id"], "ws-new");
+    assert_eq!(herdr.request("agent.start")["params"]["kind"], "pi");
+    let foreign = other_cli.call(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
+    assert_ne!(foreign["ok"], true, "other closed leaf workspace: {foreign}");
+    let own = leaf_cli.ok(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
+    assert!(own.get("error").is_none(), "{own}");
+    assert_eq!(herdr.request("workspace.close")["params"]["workspace_id"], "ws-new");
+}
+
+#[test]
+fn mesh_herdr_workspace_ops_return_to_the_initiator() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let cwd = root.root.to_str().unwrap().to_string();
+    let mut cli = leaf.connect();
+    herdr.drain();
+    let created = cli.ok(json!({"op":"workspace_create","name":"Remote project","cwd":cwd,"machine":"rooty"}));
+    assert_eq!(created["pane_id"], "pane-new", "{created}");
+    assert!(created["workspaces"].as_array().unwrap().iter().any(|w| w["id"] == "ws-new"));
+    assert_eq!(herdr.request("workspace.create")["params"]["cwd"], json!(cwd));
 }

@@ -24,7 +24,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStatus } = {}) {
+function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStatus; reply?: NonNullable<Parameters<typeof createFakeManager>[0]>["reply"] } = {}) {
   const { autoUp = true } = options;
   const { dir, cleanup } = makeTempDir("fam-ic-life-");
   cleanups.push(cleanup);
@@ -42,10 +42,10 @@ function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStat
 
   const pi = createFakePi();
   const { ctx, state } = createFakeCtx(dir, "primary");
-  const fake = createFakeManager({ sessionId: state.sessionId });
+  const fake = createFakeManager({ sessionId: state.sessionId, reply: options.reply });
   if (!autoUp) fake.setUp(false);
   const registrations = fake.registrations;
-  let messaging: MessagingStatus = options.messaging ?? { state: "connected", name: "primary" };
+  let messaging: MessagingStatus = options.messaging ?? { state: "active", name: "primary", connected_peers: 1 };
   const status = vi.fn(async () => ({ sessions: [], messaging }));
   registerIntercom(pi.pi as any, {
     enabled: true,
@@ -101,119 +101,90 @@ it("preserves the environment disable override even with opt-in", () => {
   }
 });
 
-it("shows startup relay errors in the footer without notifying, despite a healthy local messaging port", async () => {
-  const h = lifecycleHarness({ messaging: { state: "disconnected", name: "primary", error: "enrollment required: run pi-famulus messaging enroll" } });
+it("shows a mesh startup error in the footer without notifying", async () => {
+  const h = lifecycleHarness({ messaging: { state: "unavailable", name: "primary", connected_peers: 0, error: "mesh identity unreadable" } });
   const setStatus = vi.fn();
   h.ctx.ui.setStatus = setStatus;
   await h.emit("session_start");
-  expect(h.notices().filter((m) => m.includes("enrollment required"))).toHaveLength(0);
-  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", expect.stringContaining("enrollment required"));
+  expect(h.notices().filter((m) => m.includes("mesh identity unreadable"))).toHaveLength(0);
+  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", expect.stringContaining("mesh identity unreadable"));
   expect(h.registrations).toHaveLength(1);
   await h.emit("session_shutdown");
 });
 
-it("polls relay errors while locally registered: the footer follows, no notification ever fires", async () => {
+it("polls mesh startup errors while locally registered and clears the footer on recovery", async () => {
   const h = lifecycleHarness();
   const setStatus = vi.fn();
   h.ctx.ui.setStatus = setStatus;
   await h.emit("session_start");
   const tick = async () => { [...h.intervals][0].callback(); await flush(); };
-  h.setMessaging({ state: "disconnected", name: "primary", error: "relay certificate rejected" });
+  h.setMessaging({ state: "unavailable", name: "primary", connected_peers: 0, error: "credential unreadable" });
   await tick();
-  await tick();
-  expect(h.notices().filter((m) => m.includes("relay certificate rejected"))).toHaveLength(0);
-  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", expect.stringContaining("relay certificate rejected"));
-  h.setMessaging({ state: "disconnected", name: "primary", error: "relay authentication failed" });
-  await tick();
-  // Same outage: the new text reaches the footer.
-  expect(h.notices().filter((m) => m.includes("relay authentication failed"))).toHaveLength(0);
-  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", expect.stringContaining("relay authentication failed"));
-  h.setMessaging({ state: "connected", name: "primary" });
+  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", expect.stringContaining("credential unreadable"));
+  h.setMessaging({ state: "active", name: "primary", connected_peers: 1 });
   await tick();
   expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", undefined);
-  h.setMessaging({ state: "disconnected", name: "primary", error: "relay authentication failed" });
-  await tick();
-  expect(h.notices().filter((m) => m.includes("relay authentication failed"))).toHaveLength(0);
-  expect(h.registrations).toHaveLength(1);
+  expect(h.notices().filter((m) => m.includes("credential unreadable"))).toHaveLength(0);
   await h.emit("session_shutdown");
 });
 
-it("flapping relay states never notify, however the error text changes", async () => {
-  const h = lifecycleHarness();
-  await h.emit("session_start");
-  const tick = async () => { [...h.intervals][0].callback(); await flush(); };
-  const outage = () => h.notices().filter((m) => m.includes("messaging disconnected") || m.includes("messaging unavailable"));
-  for (const error of ["os error 104", "dial timeout", "connection refused"]) {
-    h.setMessaging({ state: "disconnected", name: "primary", error });
-    await tick();
-    h.setMessaging({ state: "connected", name: "primary" });
-    await tick();
-  }
-  h.setMessaging({ state: "unavailable", name: "primary", error: "bridge down" });
-  await tick();
-  h.setMessaging({ state: "disabled", name: "" });
-  await tick();
-  h.setMessaging({ state: "disconnected", name: "primary", error: "os error 104" });
-  await tick();
-  expect(outage()).toHaveLength(0);
-  await h.emit("session_shutdown");
-});
-
-it("keeps the footer short and current: state, retry countdown, one-line error", async () => {
+it("keeps a mesh startup footer short, sanitized, and current", async () => {
   const h = lifecycleHarness();
   const setStatus = vi.fn();
   h.ctx.ui.setStatus = setStatus;
-  vi.spyOn(Date, "now").mockReturnValue(1_000_000);
   await h.emit("session_start");
   const tick = async () => { [...h.intervals][0].callback(); await flush(); };
   const footer = () => setStatus.mock.lastCall![1];
-  h.setMessaging({ state: "disconnected", name: "primary", error: "IO error:\n\x1b[31mConnection reset\x1b[0m by peer", retry_at_ms: 1_012_000 });
+  h.setMessaging({ state: "unavailable", name: "primary", connected_peers: 0, error: "IO error:\n\x1b[31mCredential unreadable\x1b[0m" });
   await tick();
-  expect(footer()).toBe("msg: reconnecting · retry in 12s · IO error: Connection reset by peer");
-  vi.mocked(Date.now).mockReturnValue(1_009_500);
+  expect(footer()).toBe("msg: unavailable · IO error: Credential unreadable");
+  h.setMessaging({ state: "unavailable", name: "primary", connected_peers: 0, error: "x".repeat(300) });
   await tick();
-  expect(footer()).toBe("msg: reconnecting · retry in 3s · IO error: Connection reset by peer");
-  h.setMessaging({ state: "disconnected", name: "primary", error: "x".repeat(300) });
-  await tick();
-  expect(footer()).toMatch(/^msg: disconnected · x{20,}…$/);
+  expect(footer()).toMatch(/^msg: unavailable · x{20,}…$/);
   expect(footer().length).toBeLessThan(100);
-  h.setMessaging({ state: "connected", name: "primary" });
-  await tick();
-  expect(footer()).toBeUndefined();
   await h.emit("session_shutdown");
 });
 
-it("relay recovery clears the footer without a reconnected notification", async () => {
-  const h = lifecycleHarness();
+it("shows the inactive mesh error but not healthy inactive status", async () => {
+  const h = lifecycleHarness({ messaging: { state: "inactive", name: "primary", connected_peers: 0, error: "mesh identity is missing" } });
   const setStatus = vi.fn();
   h.ctx.ui.setStatus = setStatus;
   await h.emit("session_start");
-  const tick = async () => { [...h.intervals][0].callback(); await flush(); };
-  const reconnected = () => h.notices().filter((m) => m.includes("messaging reconnected"));
-  await tick();
-  expect(reconnected()).toHaveLength(0);
-  h.setMessaging({ state: "disconnected", name: "primary", error: "IO error: Connection reset by peer (os error 104)" });
-  await tick();
-  h.setMessaging({ state: "connected", name: "primary" });
-  await tick();
-  await tick();
-  expect(reconnected()).toHaveLength(0);
+  expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", "msg: inactive · mesh identity is missing");
+  h.setMessaging({ state: "inactive", name: "primary", connected_peers: 0 });
+  [...h.intervals][0].callback();
+  await flush();
   expect(setStatus).toHaveBeenLastCalledWith("famulus-messaging", undefined);
-  // Disabling and re-enabling during an outage is not a recovery either.
-  h.setMessaging({ state: "disconnected", name: "primary", error: "relay disconnected" });
-  await tick();
-  h.setMessaging({ state: "disabled", name: "" });
-  await tick();
-  h.setMessaging({ state: "connected", name: "primary" });
-  await tick();
-  expect(reconnected()).toHaveLength(0);
-  h.setMessaging({ state: "disconnected", name: "primary", error: "relay disconnected" });
-  await tick();
   await h.emit("session_shutdown");
-  expect(reconnected()).toHaveLength(0);
 });
 
-it("ignores a pending relay status response after shutdown", async () => {
+it("never expands a webhook alias and displays an explicit send's unencrypted last hop", async () => {
+  const h = lifecycleHarness({
+    reply: (req) => {
+      if (req.op === "list") return { sessions: [
+        { id: "webhook/alerts", name: "alerts", machine_id: "remote", harness: "webhook", plaintext: true },
+        { id: "webhook/alerts", name: "alerts", machine_id: "another", harness: "webhook", plaintext: true },
+      ] };
+      if (req.op === "send") return req.to === "webhook/alerts@remote" || req.to === "webhook/alerts"
+        ? { last_hop: "unencrypted" }
+        : { error: "unknown session" };
+    },
+  });
+  await h.emit("session_start");
+  const send = (to: string) => h.pi.tools.get("SendMessage").execute("id", { to, message: "body" });
+  for (const target of ["alerts", "aler", "alerts@remote"]) {
+    expect((await send(target)).isError).toBe(true);
+  }
+  const listing = await h.pi.tools.get("ListSessions").execute("id", {});
+  expect(listing.content[0].text).toContain("webhook/alerts@remote");
+  expect(listing.content[0].text).toContain("unencrypted");
+  const explicit = await send("webhook/alerts@remote");
+  expect(explicit.isError).not.toBe(true);
+  expect(explicit.content[0].text).toContain("last hop: unencrypted");
+  await h.emit("session_shutdown");
+});
+
+it("ignores a pending mesh status response after shutdown", async () => {
   const h = lifecycleHarness();
   await h.emit("session_start");
   let respond!: (value: any) => void;
@@ -221,9 +192,9 @@ it("ignores a pending relay status response after shutdown", async () => {
   [...h.intervals][0].callback();
   await flush();
   await h.emit("session_shutdown");
-  respond({ sessions: [], messaging: { state: "disconnected", name: "primary", error: "late relay error" } });
+  respond({ sessions: [], messaging: { state: "unavailable", name: "primary", connected_peers: 0, error: "late mesh error" } });
   await flush();
-  expect(h.notices().some((m) => m.includes("late relay error"))).toBe(false);
+  expect(h.notices().some((m) => m.includes("late mesh error"))).toBe(false);
 });
 
 // Regression: a dead extension instance must not be revived by queued hooks,

@@ -241,7 +241,7 @@ export function createFakeManager(options: {
         if (connecting) await new Promise<boolean>((resolve) => (connecting!.resolve = resolve));
         return conn.up;
       },
-      status: async () => ({ sessions: [], messaging: { state: "connected", name: "fake" } }),
+      status: async () => ({ sessions: [], messaging: { state: "active", name: "fake", connected_peers: 1 } }),
       intercom: (op: Record<string, unknown>) => route(conn, op),
       onEvent: (handler: (event: any) => void) => {
         const wrapped = (event: any) => {

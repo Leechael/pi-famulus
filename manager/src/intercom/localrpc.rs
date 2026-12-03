@@ -1,4 +1,4 @@
-use super::{str_field, Config, Push, Shared};
+use super::{Config, Push, Shared};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -170,14 +170,6 @@ async fn connection(rt: Shared, stream: tokio::net::UnixStream) {
 
 
 #[cfg(unix)]
-pub async fn call(cfg: &Config, req: Value) -> Result<Value, String> {
-    let value = call_raw(cfg, req).await?;
-    if !str_field(&value, "error").is_empty() {
-        return Err(str_field(&value, "error").into());
-    }
-    Ok(value)
-}
-#[cfg(unix)]
 pub async fn call_raw(cfg: &Config, mut req: Value) -> Result<Value, String> {
     let stream = tokio::net::UnixStream::connect(&cfg.sock)
         .await
@@ -211,10 +203,6 @@ pub async fn call_raw(cfg: &Config, mut req: Value) -> Result<Value, String> {
             return Ok(v);
         }
     }
-}
-#[cfg(not(unix))]
-pub async fn call(_cfg: &Config, _req: Value) -> Result<Value, String> {
-    Err("intercom native adapters support Linux/macOS only".into())
 }
 #[cfg(not(unix))]
 pub async fn call_raw(_cfg: &Config, _req: Value) -> Result<Value, String> {

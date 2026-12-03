@@ -475,10 +475,9 @@ pub enum RequestKind {
         /// The op request object, e.g. `{"op":"send","to":"…","body":"…"}`.
         op: serde_json::Value,
     },
-    /// Skip the messaging relay's reconnect backoff and attempt now,
-    /// restarting the relay task first if it died. Answers ok with an empty
-    /// body; `E_INTERCOM_DISABLED` / `E_INTERCOM_UNAVAILABLE` when there is
-    /// no relay to reconnect. Managers that predate it answer with a
+    /// Wake configured mesh dialers now. Answers ok with an empty body;
+    /// `E_INTERCOM_DISABLED` / `E_INTERCOM_UNAVAILABLE` when mesh is inactive,
+    /// local-only, or unavailable. Managers that predate it answer with a
     /// bad-request error for the unknown type.
     MessagingReconnect,
     /// Test-only (`test-clock` feature): pending manual-clock timers. Sent
@@ -705,48 +704,25 @@ pub struct StatusOk {
     /// The daemon's binary: the file an in-place upgrade execs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
-    /// The messaging bridge's relay link; absent from older daemons.
+    /// The messaging bridge's mesh state; absent from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messaging: Option<MessagingStatus>,
 }
 
-/// Relay link of the messaging bridge, as `status` reports it.
+/// Mesh state of the messaging bridge, as `status` reports it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MessagingStatus {
-    /// `disabled`, `connected`, `disconnected`, `local_only`, or `unavailable`
-    /// when an enabled bridge could not start.
+    /// `inactive`, `localOnly`, `active`, or `unavailable` when startup failed.
     pub state: String,
     /// `messaging.name`, or the hostname when it is unset.
     #[serde(default)]
     pub name: String,
-    /// Latest relay failure (`disconnected`) or bridge startup failure.
-    /// Empty when connected, deliberately disabled, or explicitly local-only.
+    /// Number of connected mesh peers.
+    #[serde(default)]
+    pub connected_peers: usize,
+    /// Bridge startup failure. Empty for healthy inactive/local-only/active states.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
-    /// Epoch ms of the next scheduled reconnect attempt; present only while
-    /// `disconnected` with a retry scheduled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_at_ms: Option<u64>,
-    /// This device's enrolled id for the configured server; empty when the
-    /// device has no credential for it (not enrolled) or there is no bridge.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub device_id: String,
-    /// Local sessions the connected relay assigns to another device, so peers
-    /// cannot reach them. Empty when all are published or the link is down.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicts: Vec<RelayConflict>,
-}
-
-/// A local session the relay directory lists under another device, or not
-/// at all (`owner` empty).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RelayConflict {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    /// The owning device's name, or its id when the relay names none.
-    #[serde(default)]
-    pub owner: String,
 }
 
 /// Outcome of an in-place upgrade attempt.

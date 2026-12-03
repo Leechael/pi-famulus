@@ -16,6 +16,9 @@ use std::sync::{Mutex, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Daemon-clock cadence for native discovery and alias reconciliation.
+pub const NATIVE_SCAN_INTERVAL_MS: u64 = 3_000;
+
 /// The start-time identity of `pid` that native rows record as
 /// `_proc_start`, for the session liveness probe; empty when unreadable.
 #[cfg(unix)]
@@ -309,10 +312,11 @@ impl Native {
                     })
                     .or_else(|| {
                         state
-                            .remote
-                            .iter()
+                            .links
+                            .directory_rows()
+                            .into_iter()
                             .find(|row| str_field(row, "id") == origin)
-                            .map(|row| str_field(row, "name").to_string())
+                            .map(|row| str_field(&row, "name").to_string())
                     })
             })
             .filter(|name| !name.is_empty())
@@ -521,6 +525,17 @@ impl Native {
         let text = self.peer_message(&format!("codex/{thread}"), origin, body);
         desktop.send(thread, text, mid, fence).await
     }
+    pub(super) fn target_link(&self, target: &Value) -> Option<super::link::LinkId> {
+        #[cfg(unix)]
+        {
+            alias::target_link(target)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            None
+        }
+    }
     pub fn endpoint(&self, id: &str) -> Option<Value> {
         let rows = self.rows.lock().unwrap();
         let mut matches = rows
@@ -673,7 +688,7 @@ pub async fn start(rt: &Shared) -> Result<(), String> {
             let mut first = true;
             loop {
                 if !first {
-                    tokio::select! {_=stop.changed()=>break,_=rt2.clock.sleep("intercom_native_scan",Duration::from_secs(3))=>{}}
+                    tokio::select! {_=stop.changed()=>break,_=rt2.clock.sleep("intercom_native_scan",Duration::from_millis(NATIVE_SCAN_INTERVAL_MS))=>{}}
                 } else if *stop.borrow() {
                     break;
                 }

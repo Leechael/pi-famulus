@@ -14,8 +14,8 @@
  *
  * Messaging is opt-in: disabled configuration or PI_FAMULUS_NO_INTERCOM
  * registers nothing. Enabled sessions report local bridge failures once per
- * error and probe for recovery every 3s; relay outages flap with the
- * network, so they update the status footer only, never a notification.
+ * error and probe for recovery every 3s; mesh startup errors update the
+ * status footer only, never a notification.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -25,7 +25,7 @@ import os from "node:os";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { ManagerClient, type MessagingStatus } from "../manager-client";
-import type { IntercomFrame, SessionRow } from "./types";
+import { isPlaintextTarget, type IntercomFrame, type SessionRow } from "./types";
 import { createManagerTransport, IntercomError, type IntercomTransport } from "./transport";
 import { ChatCard, ChatText, formatTimestamp } from "./widgets";
 import { buildEnvelope, CROSS_SESSION_PROMPT, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA, xmlAttr } from "./surface.ts";
@@ -70,7 +70,7 @@ function sendMessageParams(): unknown {
   const Type = loadTypebox();
   if (Type) {
     return Type.Object({
-      to: Type.String({ description: "Target session name or id" }),
+      to: Type.String({ description: "Target session name or ID; webhooks require an exact webhook/<name> ID, optionally @<machine>" }),
       message: Type.Optional(Type.String({ description: "Message text; required unless notify_when_idle is true" })),
       summary: Type.Optional(Type.String({ description: "Optional 5–10 word preview of the message" })),
       notify_when_idle: Type.Optional(Type.Boolean({ description: "Subscribe to one idle/terminal observation for the target (up to 12 hours); may be used without a message" })),
@@ -127,6 +127,7 @@ function readSessionDisplayName(file: string): string | undefined {
 
 
 function formatSession(s: SessionRow): string {
+  if (isPlaintextTarget(s)) return displayText(`- ${sessionAddress(s)}  webhook (unencrypted last hop)`);
   return displayText(`- ${s.id ?? "?"}  ${sessionAddress(s)}  ${s.harness ?? ""}  ${s.status ?? ""}  ${s.cwd ?? ""}  ${updatedLabel(s, Date.now()) ?? ""}`.trim());
 }
 
@@ -257,8 +258,8 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     notify(message, level);
   }
 
-  /** Footer-only update for transient relay states: an unstable network
-   * flaps disconnected/connected and a notification per flap is noise. */
+  /** Footer-only update for a mesh startup failure; repeated status checks
+   * update one place instead of notifying on every poll. */
   function setMessagingFooter(footer?: string) {
     if (footer !== lastMessagingFooter) {
       lastMessagingFooter = footer;
@@ -271,12 +272,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
   function messagingFooter(m: MessagingStatus): string {
     let error = stripVTControlCharacters(m.error || "").replace(/\s+/g, " ").trim();
     if (error.length > FOOTER_ERROR_MAX) error = `${error.slice(0, FOOTER_ERROR_MAX - 1)}…`;
-    const retry = m.state === "disconnected" && typeof m.retry_at_ms === "number"
-      ? Math.ceil((m.retry_at_ms - Date.now()) / 1000)
-      : undefined;
-    const label = retry === undefined ? m.state : "reconnecting";
-    const when = retry === undefined ? "" : retry > 0 ? ` · retry in ${retry}s` : " · retrying";
-    return `msg: ${label}${when}${error ? ` · ${error}` : ""}`;
+    return `msg: ${m.state}${error ? ` · ${error}` : ""}`;
   }
 
   async function checkMessagingStatus() {
@@ -287,11 +283,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     try {
       const { messaging } = await client.status();
       if (stopped || epoch !== expectedEpoch || !lastCtx || !useContext(lastCtx)) return;
-      if (!messaging || messaging.state === "disabled") {
-        updateMessagingError();
-      } else if (messaging.error || messaging.state === "disconnected" || messaging.state === "unavailable") {
-        // The relay is remote: its outages follow the network, so they get
-        // the live footer, not a notification per flap.
+      if (messaging && (messaging.error || messaging.state === "unavailable")) {
         setMessagingFooter(messagingFooter(messaging));
       } else {
         updateMessagingError();
@@ -789,15 +781,19 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const q = to.trim();
     if (!q) return { error: "'to' is required" };
     const byID = rows.filter((r) => r.id === q);
-    if (byID.length === 1) return { id: byID[0].id || q, name: byID[0].name || q };
-    let matches = rows.filter((r) => matchesSessionAddress(r, q));
+    if (byID.length === 1) return { id: q, name: byID[0].name || q };
+    // Let the bridge resolve exact webhook IDs, including @machine, without
+    // collapsing qualifiers or fuzzy-matching to an unrelated directory row.
+    if (q.startsWith("webhook/")) return { id: q, name: q };
+    const agents = rows.filter((r) => !isPlaintextTarget(r));
+    let matches = agents.filter((r) => matchesSessionAddress(r, q));
     if (matches.length === 1) return { id: matches[0].id || q, name: matches[0].name || q };
     if (matches.length > 1) {
       // Names are not unique across machines; only an id identifies one session.
       return { error: `ambiguous target ${q}, ${matches.length} sessions share it. Send to one of these ids instead: ${matches.map((r) => r.id).join(", ")}` };
     }
     if (q.includes("@")) return { error: `unknown machine-qualified session ${q}; list sessions again or use an exact id` };
-    matches = rows.filter((r) => (r.id && r.id.includes(q)) || (r.name && r.name.includes(q)));
+    matches = agents.filter((r) => (r.id && r.id.includes(q)) || (r.name && r.name.includes(q)));
     if (matches.length === 1) return { id: matches[0].id || q, name: matches[0].name || q };
     if (matches.length > 1) {
       return { error: `ambiguous target ${q}. Available: ${matches.map((r) => r.id).join(", ")}` };
@@ -821,13 +817,13 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     return undefined;
   }
 
-  async function sendToSession(to: string, body: string): Promise<{ messageId?: string }> {
+  async function sendToSession(to: string, body: string): Promise<string | undefined> {
     const sendEpoch = epoch;
     assertActive(sendEpoch);
     const resp = await rpc("send", { to, body, reply_to: sessionId });
     assertActive(sendEpoch);
     if (resp.error) throw new Error(resp.error);
-    return { messageId: resp.message_id };
+    return resp.last_hop;
   }
 
   /** Scan for the legacy plugin whose tools would conflict with Famulus. */
@@ -1119,14 +1115,16 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         if ("error" in res) return text(`Error: ${res.error}.`, true);
         let sent = "";
         if (message) {
+          let lastHop: string | undefined;
           try {
-            await sendToSession(res.id, message);
+            lastHop = await sendToSession(res.id, message);
           } catch (error) {
             return text(`Error delivering to "${res.name}": ${(error as Error).message}`, true);
           }
           noteSent(res.name, message);
           if (summary) notify(`pi-famulus intercom: sent to ${res.name} — ${summary}`, "info");
           sent = summary ? `Queued for "${res.name}" (${summary}).` : `Queued for "${res.name}".`;
+          if (lastHop === "unencrypted") sent += " (last hop: unencrypted)";
         }
         if (notifyWhenIdle) {
           try {

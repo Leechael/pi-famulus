@@ -3801,7 +3801,7 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
     })
 }
 
-/// The bridge's relay link. Takes the state lock only to clone the bridge
+/// The bridge's mesh state. Takes the state lock only to clone the bridge
 /// slots, never while a slot lock is held.
 fn messaging_status(state: &Shared) -> MessagingStatus {
     let (rt_slot, error_slot) = {
@@ -3811,42 +3811,29 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
     let runtime = rt_slot.lock().unwrap().clone();
     match runtime {
         Some(rt) => {
-            let (state, error) = rt.relay_status();
-            let field = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+            let (mesh_state, connected_peers, error) = rt.messaging_status();
             MessagingStatus {
-                state: state.into(),
+                state: mesh_state.into(),
                 name: rt.cfg.display_name(),
+                connected_peers,
                 error,
-                retry_at_ms: rt.relay_retry_at(),
-                device_id: rt.enrolled_device_id(),
-                conflicts: rt
-                    .relay_conflicts()
-                    .iter()
-                    .map(|v| crate::proto::RelayConflict {
-                        id: field(v, "id"),
-                        name: field(v, "name"),
-                        owner: field(v, "owner"),
-                    })
-                    .collect(),
             }
         }
         None => {
             let error = error_slot.lock().unwrap().clone().unwrap_or_default();
             let disabled = error.starts_with("disabled by");
             MessagingStatus {
-                state: if disabled { "disabled" } else { "unavailable" }.into(),
+                state: if disabled { "inactive" } else { "unavailable" }.into(),
                 name: String::new(),
+                connected_peers: 0,
                 error: if disabled { String::new() } else { error },
-                retry_at_ms: None,
-                device_id: String::new(),
-                conflicts: Vec::new(),
             }
         }
     }
 }
 
-/// Wake the relay out of its backoff. Refuses when there is no relay to
-/// wake: messaging off, failed to start, or local-only.
+/// Wake mesh dialers out of backoff. Refuses when mesh is inactive,
+/// messaging failed to start, or messaging is local-only.
 fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
     let (rt_slot, error_slot) = {
         let st = state.lock().unwrap();
@@ -3856,10 +3843,16 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
     match runtime {
         Some(rt) if rt.cfg.local_only => Err(ProtoError::new(
             E_INTERCOM_DISABLED,
-            "messaging is local-only; there is no relay to reconnect",
+            "messaging is local-only; there is no mesh to reconnect",
         )),
         Some(rt) => {
-            rt.relay_reconnect_now();
+            if rt.mesh_is_inactive() {
+                return Err(ProtoError::new(
+                    E_INTERCOM_DISABLED,
+                    "mesh is inactive; there is nothing to reconnect",
+                ));
+            }
+            rt.mesh_reconnect_now();
             Ok(UnitOk {})
         }
         None => {
@@ -4362,8 +4355,8 @@ fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
 
 /// The running bridge restarts when its configuration changed and also when
 /// the loaded identity changed: `device.json`-only updates (re-enrollment, a
-/// new identity) never touch the configuration file, but the bridge's relay
-/// credential and device id came from the identity loaded at start.
+/// new identity) never touch the configuration file, but the bridge's device
+/// id came from the identity loaded at start.
 fn bridge_stale(
     current: &crate::intercom::Running,
     fresh: &crate::intercom::config::Config,
@@ -4372,18 +4365,21 @@ fn bridge_stale(
         return true;
     }
     identity_changed_since(&current.runtime.identity, &fresh.state_dir)
+        || mesh_identity_changed(current, &fresh.state_dir)
+}
+
+fn mesh_identity_changed(
+    current: &crate::intercom::Running,
+    state_dir: &std::path::Path,
+) -> bool {
+    current.runtime.mesh_identity_changed(state_dir)
 }
 fn identity_changed_since(
     current: &crate::intercom::config::Identity,
     state_dir: &std::path::Path,
 ) -> bool {
     match crate::intercom::config::Identity::load(state_dir) {
-        Ok(loaded) => {
-            loaded.device_id != current.device_id
-                || loaded.tenant_id != current.tenant_id
-                || loaded.credential != current.credential
-                || loaded.server != current.server
-        }
+        Ok(loaded) => loaded.device_id != current.device_id,
         Err(_) => false,
     }
 }
@@ -6129,22 +6125,16 @@ mod intercom_bridge_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let enrolled = crate::intercom::config::Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            credential: "credential-one".into(),
-            server: "https://relay.invalid".into(),
-            ..Default::default()
         };
         enrolled.save(&dir).unwrap();
         assert!(
             !identity_changed_since(&enrolled, &dir),
             "an unchanged device.json must not restart the bridge"
         );
-        // Re-enrollment rotates the credential and device id in device.json
-        // alone; the configuration file never changes.
+        // Re-enrollment rotates the device id in device.json alone; the
+        // configuration file never changes.
         let rotated = crate::intercom::config::Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            credential: "credential-two".into(),
-            server: "https://relay.invalid".into(),
-            ..Default::default()
         };
         rotated.save(&dir).unwrap();
         assert!(

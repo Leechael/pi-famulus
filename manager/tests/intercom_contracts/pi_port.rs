@@ -143,6 +143,35 @@ fn register_send_deliver_receipt_between_two_pi_connections() {
 
 }
 
+/// Regression: a raw manager request cannot restore removed send-as provenance.
+#[test]
+fn manager_send_as_is_refused_without_reaching_the_target() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let mut alice = pi_conn(&fixture, "alice-session");
+    let mut bob = pi_conn(&fixture, "bob-session");
+    register(&mut alice, "alice-session", "alice");
+    register(&mut bob, "bob-session", "bob");
+
+    let refused = intercom(
+        &mut alice,
+        json!({"op":"send","to":"pi/bob-session","body":"spoof","as":"webhook/source"}),
+    );
+    assert_ne!(refused["ok"], true, "send as= accepted: {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("send as= is no longer supported")),
+        "{refused}"
+    );
+    assert!(
+        bob.wait_event(Duration::from_millis(250), |event| event["event"] == "intercom")
+            .is_none(),
+        "refused send reached target: {:?}",
+        bob.events
+    );
+}
+
 #[test]
 fn intercom_exchanges_with_a_client_sock_peer() {
     let mut fixture = Fixture::new();
@@ -875,7 +904,7 @@ fn reregistration_and_pre_upgrade_receipts_survive_an_in_place_upgrade() {
     drop(manager); // it dies with the exec
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !manager_status_generation(&fixture).is_some_and(|g| g > generation) {
+    while manager_status_generation(&fixture).is_none_or(|g| g <= generation) {
         assert!(
             Instant::now() < deadline,
             "the new image never appeared: {}",

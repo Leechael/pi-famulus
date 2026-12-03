@@ -63,6 +63,7 @@ fn admit(
             || old.target != record.target
             || old.remote_origin != record.remote_origin
             || old.remote_machine != record.remote_machine
+            || old.remote_link != record.remote_link
             || old.native != record.native
             || old.epoch != record.epoch
             || old.source_identity != record.source_identity
@@ -172,10 +173,15 @@ fn settled(
 }
 fn notice_correlated(record: &Idle, frame: &Value) -> bool {
     record.backend == "remote"
-        && !record.remote_machine.is_empty()
-        && record.remote_machine == str_field(frame, "origin_machine")
         && record.target == str_field(frame, "from")
         && record.watcher == str_field(frame, "watcher")
+        && match record.remote_link {
+            Some(link::LinkId::Mesh(_)) => true,
+            _ => {
+                !record.remote_machine.is_empty()
+                    && record.remote_machine == str_field(frame, "origin_machine")
+            }
+        }
 }
 fn cancel_correlated(record: &Idle, frame: &Value) -> bool {
     !record.remote_origin.is_empty()
@@ -200,17 +206,60 @@ fn cancel_record(
         terminal(records, id, "unavailable", now).unwrap_or(record),
     ))
 }
-fn target_row(rows: &[Value], target: &str) -> Result<Value, String> {
-    if let Some(row) = rows.iter().find(|row| str_field(row, "id") == target) {
+/// A session reference as seen by the caller. A qualifier is the exact
+/// directory owner (a mesh link label for a remote row), not a name filter.
+#[derive(Clone, Copy)]
+pub(super) struct SessionTarget<'a> {
+    pub(super) token: &'a str,
+    pub(super) id: &'a str,
+    label: Option<&'a str>,
+}
+impl<'a> SessionTarget<'a> {
+    pub(super) fn parse(token: &'a str) -> Self {
+        // Split only a qualified session ID; names may contain '@', and a
+        // machine label can itself be a full machine ID (name@host).
+        let (id, label) = token
+            .split_once('@')
+            .filter(|(id, _)| valid_intercom_id(id))
+            .map_or((token, None), |(id, label)| (id, Some(label)));
+        Self { token, id, label }
+    }
+    pub(super) fn is_qualified(self) -> bool {
+        self.label.is_some()
+    }
+    pub(super) fn requires_exact_id(self, relay: bool) -> bool {
+        self.is_qualified() || relay
+    }
+    pub(super) fn exact_row(self, rows: &[Value]) -> Result<Option<&Value>, String> {
+        let mut matches = rows.iter().filter(|row| {
+            !self.id.is_empty()
+                && str_field(row, "id") == self.id
+                && self.label.is_none_or(|label| {
+                    !label.is_empty() && str_field(row, "machine_id") == label
+                })
+        });
+        let row = matches.next();
+        if matches.next().is_some() {
+            return Err(format!("target {:?} is ambiguous", self.token));
+        }
+        Ok(row)
+    }
+}
+fn target_row(rows: &[Value], token: &str, relay: bool) -> Result<Value, String> {
+    let target = SessionTarget::parse(token);
+    if let Some(row) = target.exact_row(rows)? {
         return Ok(row.clone());
     }
-    let mut matches = rows.iter().filter(|row| str_field(row, "name") == target);
-    let row = matches
-        .next()
-        .cloned()
-        .ok_or_else(|| format!("unknown idle target {target:?}"))?;
-    if matches.any(|other| other["id"] != row["id"]) {
-        return Err(format!("target {target:?} is ambiguous"));
+    let unknown = || format!("unknown idle target {token:?}");
+    // A caller-qualified ID (or a canonical ID received from a peer) must
+    // never pick a different session by name.
+    if target.requires_exact_id(relay) {
+        return Err(unknown());
+    }
+    let mut matches = rows.iter().filter(|row| str_field(row, "name") == token);
+    let row = matches.next().cloned().ok_or_else(unknown)?;
+    if matches.next().is_some() {
+        return Err(format!("target {token:?} is ambiguous"));
     }
     Ok(row)
 }
@@ -241,10 +290,13 @@ impl Runtime {
             false,
             "",
             "",
+            None,
+            None,
         )
         .await
     }
-    pub async fn start_idle(
+    #[allow(clippy::too_many_arguments)] // Keep idle provenance explicit at admission.
+    pub(super) async fn start_idle(
         &self,
         id: &str,
         watcher: &str,
@@ -252,6 +304,8 @@ impl Runtime {
         native: bool,
         relay_origin: &str,
         source_identity: &str,
+        source_link: Option<link::LinkId>,
+        pinned_target_link: Option<link::LinkId>,
     ) -> Result<Value, String> {
         if *self.closing.borrow() {
             return Err("intercom is shutting down".into());
@@ -262,8 +316,8 @@ impl Runtime {
         if uuid::Uuid::parse_str(id).is_err() {
             return Err("idle subscription id must be a UUID".into());
         }
-        let rows = self.directory().await;
-        let row = target_row(&rows, target)?;
+        let (rows, routes) = self.directory_with_routes().await;
+        let row = target_row(&rows, target, !relay_origin.is_empty())?;
         let target = str_field(&row, "id").to_string();
         let origin = rows
             .iter()
@@ -288,8 +342,26 @@ impl Runtime {
         }
         let machine = str_field(&row, "machine_id");
         let remote = !machine.is_empty() && machine != self.machine;
+        let remote_link = if remote {
+            routes
+                .get(&(
+                    str_field(&row, "id").to_string(),
+                    str_field(&row, "machine_id").to_string(),
+                ))
+                .copied()
+        } else if !relay_origin.is_empty() {
+            source_link
+        } else {
+            None
+        };
         if remote && !relay_origin.is_empty() {
             return Err("idle watch target is not local to this daemon".into());
+        }
+        if pinned_target_link.is_some() && remote_link != pinned_target_link {
+            return Err("native alias target link changed before idle subscription".into());
+        }
+        if remote && remote_link.is_none() {
+            return Err("remote target has no link provenance".into());
         }
         if remote {
             if row["notify_idle"] != true {
@@ -355,6 +427,7 @@ impl Runtime {
                 backend: backend.into(),
                 remote_origin: relay_origin.into(),
                 remote_machine: machine.into(),
+                remote_link,
                 native,
                 source_identity: source_identity.into(),
                 admitting: true,
@@ -402,24 +475,16 @@ impl Runtime {
                 // watcher; the authenticated relay validates this snapshot.
                 // Rows cross to the relay, so internal fields (`_`-prefixed
                 // routing state and the host-only pid) must be stripped first.
-                let sessions: Vec<_> = self
-                    .directory()
-                    .await
-                    .into_iter()
-                    .filter(|row| {
-                        (str_field(row, "machine_id").is_empty()
-                            || str_field(row, "machine_id") == self.machine)
-                            && !str_field(row, "id").starts_with("webhook/")
-                    })
-                    .map(super::public_row)
-                    .collect();
-                let writer = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .relay_tx
-                    .clone()
-                    .ok_or("not connected to relay")?;
+                let sessions = super::engine::snapshot_rows_with_webhooks(self, self.directory().await);
+                let link_id = remote_link.ok_or("remote target has no link provenance")?;
+                let (writer, generation) = {
+                    let state = self.state.lock().unwrap();
+                    let link = state.links.try_get(link_id)
+                        .ok_or_else(|| engine::missing_link(link_id, "subscribe to idle"))?;
+                    let connection = &link.connection;
+                    let writer = connection.writer.clone().ok_or("not connected to peer")?;
+                    (writer, connection.generation)
+                };
                 writer
                     .send(
                         json!({"type":"snapshot","machine_id":self.machine,"sessions":sessions})
@@ -427,7 +492,7 @@ impl Runtime {
                     )
                     .await
                     .map_err(|_| "relay connection closed".to_string())?;
-                let reply = relay::call(self, json!({"type":"idle_subscribe","machine_id":machine,"session_id":target,"watcher":watcher,"subscription_id":id})).await?;
+                let reply = engine::call_on(self, link_id, json!({"type":"idle_subscribe","machine_id":machine,"session_id":target,"watcher":watcher,"subscription_id":id}), generation, None).await?;
                 remote_ack(&reply, id)
             } else {
                 Ok(None)
@@ -489,7 +554,13 @@ impl Runtime {
             let _ = self.native.cancel_idle(id).await;
         }
         if record.backend == "remote" {
-            let _ = relay::enqueue_control(self, json!({"type":"idle_cancel","id":uuid::Uuid::new_v4().to_string(),
+            let Some(link_id) = record.remote_link else {
+                eprintln!(
+                    "intercom idle: remote cancellation {id} has no originating link; not sent"
+                );
+                return;
+            };
+            let _ = engine::enqueue_control_on(self, link_id, json!({"type":"idle_cancel","id":uuid::Uuid::new_v4().to_string(),
                 "machine_id":record.remote_machine,"subscription_id":id,"watcher":record.watcher,"session_id":record.target})).await;
         }
     }
@@ -543,7 +614,11 @@ impl Runtime {
             self.cancel_observer(id, &record).await;
         }
         if !record.remote_origin.is_empty() {
-            let _ = relay::enqueue_control(self, json!({"type":"idle_notice","id":uuid::Uuid::new_v4().to_string(),
+            let Some(link_id) = record.remote_link else {
+                eprintln!("intercom idle: remote notice {id} has no originating link; not sent");
+                return;
+            };
+            let _ = engine::enqueue_control_on(self, link_id, json!({"type":"idle_notice","id":uuid::Uuid::new_v4().to_string(),
                 "machine_id":record.remote_origin,"subscription_id":id,"watcher":record.watcher,"from":record.target,"status":record.status})).await;
         } else if record.native {
             // Native peers own their own 12h timer. The adapter may release its
@@ -575,7 +650,11 @@ impl Runtime {
             }
         }
     }
-    pub async fn idle_wire(&self, frame: Value) -> Option<Value> {
+    pub(super) async fn idle_wire_on(
+        &self,
+        source_link: link::LinkId,
+        frame: Value,
+    ) -> Option<Value> {
         if frame["rpc_reply"] == true {
             return None;
         }
@@ -596,14 +675,23 @@ impl Runtime {
                 false,
                 origin,
                 "",
+                Some(source_link),
+                None,
             )
             .await
             .map(|value| json!({"status":value["status"]}))
         } else if kind == "idle_cancel" {
             let record = {
                 let mut state = self.state.lock().unwrap();
-                let result =
-                    cancel_record(&mut state.subscriptions, id, &frame, self.clock.now_ms());
+                let result = if state
+                    .subscriptions
+                    .get(id)
+                    .is_some_and(|record| record.remote_link != Some(source_link))
+                {
+                    Err("uncorrelated idle cancellation".into())
+                } else {
+                    cancel_record(&mut state.subscriptions, id, &frame, self.clock.now_ms())
+                };
                 if let Ok(Some(record)) = &result {
                     clear_stable(&mut state.idle_stable, &record.target);
                 }
@@ -624,6 +712,7 @@ impl Runtime {
                 .unwrap()
                 .subscriptions
                 .get(id)
+                .filter(|record| record.remote_link == Some(source_link))
                 .filter(|record| notice_correlated(record, &frame))
                 .cloned();
             match record {
@@ -864,6 +953,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_LINK: link::LinkId = link::LinkId::Mesh([2u8; 32]);
     fn record(watcher: &str, target: &str) -> Idle {
         Idle {
             watcher: watcher.into(),
@@ -876,6 +967,7 @@ mod tests {
             backend: "local".into(),
             remote_origin: String::new(),
             remote_machine: String::new(),
+            remote_link: None,
             native: false,
             source_identity: String::new(),
             admitting: false,
@@ -902,7 +994,6 @@ mod tests {
             closing,
             rpc_tasks: Mutex::new(Vec::new()),
             native: native::Native::new(),
-            legacy_gate: tokio::sync::Mutex::new(()),
             tool_status: tokio::sync::OnceCell::new(),
             mcp_url: Mutex::new(String::new()),
             state: Mutex::new(State {
@@ -923,21 +1014,12 @@ mod tests {
                 next_conn: 0,
                 events: VecDeque::new(),
                 seq: 0,
-                remote: Vec::new(),
-                relay_tx: None,
-            relay_error: String::new(),
-            relay_link: Default::default(),
-            relay_sent: VecDeque::new(),
-            relay_conflicts: Vec::new(),
-                control_outbox: VecDeque::new(),
+                links: Default::default(),
                 port_conns: HashSet::new(),
-                relay_message_ids: false,
-                relay_generation: 0,
-                legacy_active: None,
-                pending: HashMap::new(),
                 aliases: HashMap::new(),
                 mcp_status: String::new(),
                 native_status: String::new(),
+                mesh: Default::default(),
             }),
         }
     }
@@ -949,6 +1031,7 @@ mod tests {
         let unknown = uuid::Uuid::new_v4().to_string();
         let mut admitted = record("codex/remote-watcher", "pi/target");
         admitted.remote_origin = "machine-A".into();
+        admitted.remote_link = Some(TEST_LINK);
         admitted.created = runtime.clock.now_ms();
         admitted.updated_at = admitted.created;
         runtime
@@ -958,7 +1041,7 @@ mod tests {
             .subscriptions
             .insert(known.clone(), admitted);
         let mut request = json!({"type":"idle_cancel","id":"unknown-cancel-request","origin_machine":"machine-A", "subscription_id":unknown,"watcher":"codex/remote-watcher","session_id":"pi/target"});
-        let response = runtime.idle_wire(request.clone()).await.unwrap();
+        let response = runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap();
         assert_eq!(response["type"], "error");
         assert_eq!(response["id"], request["id"]);
         assert_eq!(response["code"], "unavailable");
@@ -970,9 +1053,21 @@ mod tests {
             assert_eq!(state.subscriptions[&known].status, "subscribed");
         }
         request["subscription_id"] = json!(known);
+        request["id"] = json!("wrong-link-cancel-request");
+        assert_eq!(
+            runtime
+                .idle_wire_on(link::LinkId::Synthetic, request.clone())
+                .await
+                .unwrap()["type"],
+            "error"
+        );
+        assert_eq!(
+            runtime.state.lock().unwrap().subscriptions[&known].status,
+            "subscribed"
+        );
         request["id"] = json!("known-cancel-request");
         assert_eq!(
-            runtime.idle_wire(request.clone()).await.unwrap()["type"],
+            runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap()["type"],
             "idle_cancel"
         );
         assert_eq!(
@@ -980,7 +1075,7 @@ mod tests {
             "unavailable"
         );
         request["id"] = json!("known-cancel-retry");
-        let retry = runtime.idle_wire(request.clone()).await.unwrap();
+        let retry = runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap();
         assert_eq!(retry["type"], "idle_cancel");
         assert_eq!(retry["id"], request["id"]);
         assert_eq!(
@@ -989,7 +1084,7 @@ mod tests {
         );
         request["origin_machine"] = json!("machine-B");
         assert_eq!(
-            runtime.idle_wire(request.clone()).await.unwrap()["type"],
+            runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap()["type"],
             "error"
         );
         assert_eq!(
@@ -1006,7 +1101,7 @@ mod tests {
             .status = "idle".into();
         request["origin_machine"] = json!("machine-A");
         assert_eq!(
-            runtime.idle_wire(request).await.unwrap()["type"],
+            runtime.idle_wire_on(TEST_LINK, request).await.unwrap()["type"],
             "idle_cancel"
         );
         assert_eq!(
@@ -1014,6 +1109,100 @@ mod tests {
             "idle"
         );
     }
+    #[tokio::test]
+    async fn idle_notice_cannot_complete_a_subscription_from_another_link() {
+        let runtime = runtime();
+        let subscription_id = uuid::Uuid::new_v4().to_string();
+        let mut subscription = record("pi/watcher", "pi/target");
+        subscription.backend = "remote".into();
+        subscription.remote_machine = "machine-A".into();
+        subscription.remote_link = Some(TEST_LINK);
+        subscription.created = runtime.clock.now_ms();
+        subscription.updated_at = subscription.created;
+        runtime
+            .state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .insert(subscription_id.clone(), subscription);
+        let notice = json!({
+            "type":"idle_notice",
+            "id":"notice-request",
+            "origin_machine":"machine-A",
+            "subscription_id":subscription_id,
+            "watcher":"pi/watcher",
+            "from":"pi/target",
+            "status":"idle"
+        });
+        let refused = runtime
+            .idle_wire_on(link::LinkId::Synthetic, notice.clone())
+            .await
+            .expect("wrong-link notice did not return a correlated error");
+        assert_eq!(refused["type"], "error");
+        assert_eq!(
+            runtime.state.lock().unwrap().subscriptions[&subscription_id].status,
+            "subscribed"
+        );
+        assert!(runtime
+            .idle_wire_on(TEST_LINK, notice)
+            .await
+            .is_none());
+        assert_eq!(
+            runtime.state.lock().unwrap().subscriptions[&subscription_id].status,
+            "idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_idle_pin_rejects_a_target_that_moved_to_another_link() {
+        let runtime = runtime();
+        let (tx, _rx) = mpsc::channel(1);
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.sessions.insert(
+                "pi/watcher".into(),
+                Session {
+                    value: json!({"id":"pi/watcher","harness":"pi"}),
+                    owner: 1,
+                    epoch: 1,
+                    tx,
+                    disconnect: None,
+                    caps: HashSet::new(),
+                    idle_since: None,
+                },
+            );
+            state.links.insert_synthetic();
+            state
+                .links
+                .get_mut(link::LinkId::Synthetic)
+                .connection
+                .directory = vec![json!({
+                "id":"pi/target",
+                "machine_id":"remote-host",
+                "harness":"pi",
+                "status":"idle",
+                "notify_idle":true
+            })];
+        }
+        let error = runtime
+            .start_idle(
+                &uuid::Uuid::new_v4().to_string(),
+                "pi/watcher",
+                "pi/target",
+                true,
+                "",
+                "alias-generation",
+                None,
+                Some(TEST_LINK),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "native alias target link changed before idle subscription"
+        );
+    }
+
     #[tokio::test]
     async fn shutdown_flush_waits_for_a_slow_idle_notice_write() {
         let runtime = runtime();
@@ -1056,21 +1245,57 @@ mod tests {
             json!({"id":"pi/actual","name":"other"}),
             json!({"id":"pi/other","name":"pi/actual"}),
         ];
-        assert_eq!(target_row(&rows, "pi/actual").unwrap()["id"], "pi/actual");
+        assert_eq!(
+            target_row(&rows, "pi/actual", false).unwrap()["id"],
+            "pi/actual"
+        );
         let rows = vec![
             json!({"id":"pi/actual","name":"actual"}),
             json!({"id":"pi/other","name":"pi/actual"}),
         ];
-        assert_eq!(target_row(&rows, "pi/actual").unwrap()["id"], "pi/actual");
+        assert_eq!(
+            target_row(&rows, "pi/actual", false).unwrap()["id"],
+            "pi/actual"
+        );
     }
     #[test]
     fn target_resolution_accepts_exact_slash_names_but_not_partial_names() {
         let rows = vec![json!({"id":"pi/actual","name":"project/target"})];
         assert_eq!(
-            target_row(&rows, "project/target").unwrap()["id"],
+            target_row(&rows, "project/target", false).unwrap()["id"],
             "pi/actual"
         );
-        assert!(target_row(&rows, "project").is_err());
+        assert!(target_row(&rows, "project", false).is_err());
+    }
+    #[test]
+    fn target_resolution_accepts_at_sign_in_a_bare_name() {
+        let rows = vec![json!({"id":"pi/actual","name":"project@team"})];
+        assert_eq!(
+            target_row(&rows, "project@team", false).unwrap()["id"],
+            "pi/actual"
+        );
+    }
+    #[test]
+    fn qualified_target_requires_an_exact_session_id_and_machine_label() {
+        let rows = vec![
+            json!({"id":"pi/actual","machine_id":"office@host"}),
+            json!({"id":"pi/actual","machine_id":"other"}),
+            json!({"id":"pi/decoy","name":"pi/actual@wrong","machine_id":"office@host"}),
+        ];
+        let row = target_row(&rows, "pi/actual@office@host", false).unwrap();
+        assert_eq!(row["id"], "pi/actual");
+        assert_eq!(row["machine_id"], "office@host");
+        for target in ["pi/actual@wrong", "pi/actual@office", "pi/act@office@host"] {
+            assert!(target_row(&rows, target, false).is_err(), "resolved {target}");
+        }
+        assert!(target_row(&rows, "pi/actual", false)
+            .unwrap_err()
+            .contains("ambiguous"));
+    }
+    #[test]
+    fn relayed_target_id_never_falls_back_to_a_name() {
+        let rows = vec![json!({"id":"pi/other","name":"pi/missing"})];
+        assert!(target_row(&rows, "pi/missing", true).is_err());
     }
     #[test]
     fn expired_remote_watch_releases_its_target_child() {

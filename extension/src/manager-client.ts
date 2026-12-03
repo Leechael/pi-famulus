@@ -181,30 +181,19 @@ export interface ManagerStatusResponse {
   sessions: SessionInfo[];
   generation?: number;
   last_upgrade?: LastUpgrade | null;
-  /** The messaging bridge's relay link; absent from older managers. */
+  /** The messaging bridge's mesh state; absent from older managers. */
   messaging?: MessagingStatus;
 }
 
 export interface MessagingStatus {
-  /** `connected`, `disconnected`, `local_only`, or `unavailable` (bridge not running). */
+  /** `inactive`, `localOnly`, `active`, or `unavailable` (bridge failed to start). */
   state: string;
   /** `messaging.name`, or the hostname when it is unset. */
   name: string;
-  /** Why the bridge is not running. */
+  /** Number of connected mesh peers. */
+  connected_peers?: number;
+  /** Bridge startup or mesh identity/listener error. */
   error?: string;
-  /** Epoch ms of the next reconnect attempt; only while disconnected with one scheduled. */
-  retry_at_ms?: number;
-  /** Enrolled device id for the configured server; absent or empty when not enrolled. */
-  device_id?: string;
-  /** Local sessions the relay assigns to another device; peers cannot reach them. */
-  conflicts?: RelayConflict[];
-}
-
-export interface RelayConflict {
-  id: string;
-  name: string;
-  /** Owning device name or id; empty when the relay does not list the session. */
-  owner: string;
 }
 
 export interface SessionInfo {
@@ -684,7 +673,7 @@ export class ManagerClient {
     };
   }
 
-  /** Ask the daemon to retry the relay connection now instead of at the next scheduled attempt. */
+  /** Ask the daemon to wake configured mesh dialers now. */
   async messagingReconnect(): Promise<void> {
     await this.request({ type: "messaging_reconnect" });
   }

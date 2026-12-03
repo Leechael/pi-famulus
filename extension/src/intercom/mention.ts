@@ -6,7 +6,7 @@
  */
 
 import type { SessionRow } from "./types";
-import { hostOf } from "./types";
+import { hostOf, isPlaintextTarget } from "./types";
 import { fuzzyFilter } from "./fuzzy";
 
 export type AutocompleteItem = {
@@ -49,6 +49,9 @@ export function extractAgentMention(textBeforeCursor: string): { prefix: string;
 
 /** A human address is not an identity: duplicate names must still be resolved. */
 export function sessionAddress(row: SessionRow): string {
+  if (isPlaintextTarget(row) && row.id) {
+    return row.machine_id ? `${row.id}@${row.machine_id}` : row.id;
+  }
   const name = (row.name || row.id || "").trim();
   const host = hostOf(row);
   return host ? `${name}@${host}` : name;
@@ -87,6 +90,7 @@ export function filterAgentItems(
   if (!query.trim()) return [];
   const candidates: SessionRow[] = [];
   for (const row of rows) {
+    if (isPlaintextTarget(row)) continue;
     const id = (row.id ?? "").trim();
     const name = (row.name ?? "").trim();
     if (!id && !name) continue;
@@ -119,7 +123,7 @@ export function filterAgentItems(
 
 /** Match complete human addresses, not an ambiguous split at the last @. */
 export function matchesSessionAddress(row: SessionRow, address: string): boolean {
-  return row.id === address || row.name === address || sessionAddress(row) === address;
+  return row.id === address || (!isPlaintextTarget(row) && row.name === address) || sessionAddress(row) === address;
 }
 
 /** Only literal user text is scanned; never interpret attached/generated content. */
@@ -170,7 +174,7 @@ export function submittedMentionContext(text: string, rows: SessionRow[], selfId
   const mentions = [];
   let remaining = 16_384;
   for (const [name, unquoted] of names) {
-    const find = (address: string) => rows.filter((row) => row.id && row.id !== selfId && matchesSessionAddress(row, address));
+    const find = (address: string) => rows.filter((row) => row.id && row.id !== selfId && !isPlaintextTarget(row) && matchesSessionAddress(row, address));
     let matches = find(name);
     // A sentence-ending dot is punctuation unless it belongs to a real label.
     if (!matches.length && unquoted && name.endsWith(".")) matches = find(name.replace(/\.+$/, ""));

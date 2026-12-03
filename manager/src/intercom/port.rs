@@ -76,9 +76,12 @@ impl Port {
     pub async fn handle(&mut self, req: &Value) -> Result<Value, String> {
         let conn = self.conn;
         let op = str_field(req, "op");
+        if op == "send" && req.get("as").is_some() {
+            return Err("send as= is no longer supported".into());
+        }
         // The manager connection serves exactly the old pi plugin's surface.
         // Before register, only registration and read-only lookups; spoofed
-        // origins (reply_to/as/inbound/session ops) are not available at all.
+        // origins (reply_to/inbound/session ops) are not available at all.
         if matches!(self.origin, PortOrigin::Manager { .. }) {
             // `as` would name an arbitrary watcher; a manager connection
             // only ever watches as its own bound session.
@@ -246,6 +249,7 @@ impl Port {
                         },
                     );
                 }
+                super::mesh::transport::note_local_sessions_changed(&self.rt);
                 self.bound = id.clone();
                 for (watcher, epoch) in cancelled {
                     self.rt.cancel_idle_watcher(&watcher, epoch).await;
@@ -272,6 +276,7 @@ impl Port {
                 };
                 self.bound.clear();
                 if let Some((watcher, epoch)) = removed {
+                    super::mesh::transport::note_local_sessions_changed(&self.rt);
                     self.rt.cancel_idle_watcher(&watcher, epoch).await;
                     self.rt.native.source_unpublished(&watcher, conn, epoch).await;
                 }
@@ -285,16 +290,7 @@ impl Port {
                 Ok(json!({"sessions":rows}))
             }
             "send" => {
-                let mut reply = str_field(req, "reply_to").to_string();
-                if self.bound.is_empty() && reply.is_empty() && !str_field(req, "as").is_empty()
-                {
-                    let origin = str_field(req, "as");
-                    reply = if origin.starts_with("webhook/") {
-                        origin.into()
-                    } else {
-                        format!("webhook/{origin}")
-                    };
-                }
+                let reply = str_field(req, "reply_to").to_string();
                 let result = self
                     .rt
                     .send(
@@ -321,36 +317,59 @@ impl Port {
                     return Err("session is unpublished".into());
                 }
                 let mid = uuid::Uuid::new_v4().to_string();
-                let result=super::relay::call(&self.rt,json!({"type":"inbound","message_id":mid,"session_id":id,"from":id,"body":req["body"].as_str().unwrap_or(""),"reply_to":req["reply_to"].as_str().unwrap_or("")})).await;
-                match result {
+                let result = match self.rt.resolve_with_link(&id).await {
+                    Ok((_, None)) => Ok(json!({
+                        "type":"inbound",
+                        "message_id":mid,
+                        "status":"accepted"
+                    })),
+                    Ok((_, Some(_))) => {
+                        super::engine::call(
+                            &self.rt,
+                            json!({
+                                "type":"inbound",
+                                "message_id":mid,
+                                "session_id":id,
+                                "from":id,
+                                "body":req["body"].as_str().unwrap_or(""),
+                                "reply_to":req["reply_to"].as_str().unwrap_or("")
+                            }),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                let status = match result {
                     Ok(response)
                         if response["type"] == "inbound"
                             && response["message_id"] == mid
                             && matches!(str_field(&response, "status"), "accepted" | "queued") =>
                     {
-                        self.rt
-                            .record_status(&mid, str_field(&response, "status"), true);
+                        let status = str_field(&response, "status").to_string();
+                        self.rt.record_status(&mid, &status, true);
+                        status
                     }
-                    Ok(_) => self.rt.record(
-                        "error",
-                        &mid,
-                        &id,
-                        "protocol error: invalid inbound acknowledgement",
-                    ),
-                    Err(error) => {
-                        self.rt.record_status(
+                    Ok(_) => {
+                        self.rt.record(
+                            "error",
                             &mid,
-                            if error.contains("not connected") {
-                                "unavailable"
-                            } else {
-                                "unknown"
-                            },
-                            true,
+                            &id,
+                            "protocol error: invalid inbound acknowledgement",
                         );
-                        self.rt.record("error", &mid, &id, &error);
+                        "unknown".into()
                     }
-                }
-                Ok(json!({}))
+                    Err(error) => {
+                        let status = if error.contains("not connected") {
+                            "unavailable"
+                        } else {
+                            "unknown"
+                        };
+                        self.rt.record_status(&mid, status, true);
+                        self.rt.record("error", &mid, &id, &error);
+                        status.into()
+                    }
+                };
+                Ok(json!({"message_id":mid,"status":status}))
             }
             "receipt" => {
                 if self.bound.is_empty() {
@@ -516,7 +535,12 @@ impl Port {
             "status" => {
                 let machine = str_field(req, "machine");
                 if !machine.is_empty() && machine != self.rt.machine {
-                    super::relay::call(&self.rt, json!({"type":"status","machine_id":machine})).await
+                    super::engine::call_machine(
+                        &self.rt,
+                        machine,
+                        json!({"type":"status","machine_id":machine}),
+                    )
+                    .await
                 } else {
                     Ok(json!({"report":self.rt.status_report().await}))
                 }

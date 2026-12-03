@@ -1,0 +1,316 @@
+use super::{
+    link::LinkId,
+    str_field, Runtime, Shared,
+};
+use serde_json::{json, Value};
+
+type Abandon<T> = std::sync::Arc<dyn Fn(Vec<T>) + Send + Sync>;
+type Runner<T> =
+    std::sync::Arc<dyn Fn(T) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+/// Per-key FIFO lanes: one worker per busy key keeps that key's items in
+/// arrival order, a shared semaphore caps how many keys run at once, and a
+/// byte budget caps what all lanes hold. Dropping the lanes aborts workers.
+pub(super) struct Lanes<T> {
+    pub(super) inner: std::sync::Arc<LanesInner<T>>,
+    workers: std::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+pub(super) struct LanesInner<T> {
+    pub(super) queues: std::sync::Mutex<LaneQueues<T>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    per_key: usize,
+    keys: usize,
+    budget: usize,
+    max_items: usize,
+    size: fn(&T) -> usize,
+    run: Runner<T>,
+    abandon: Abandon<T>,
+}
+pub(super) struct LaneQueues<T> {
+    pub(super) lanes: std::collections::HashMap<String, std::collections::VecDeque<T>>,
+    bytes: usize,
+    items: usize,
+}
+/// Removes a worker's lane if it dies mid-item (panic or abort) so later
+/// pushes start a fresh worker instead of queueing behind a dead one, and
+/// hands the stranded items to `abandon`.
+struct LaneWorker<T> {
+    inner: std::sync::Arc<LanesInner<T>>,
+    key: String,
+    retired: bool,
+}
+impl<T> Drop for LaneWorker<T> {
+    fn drop(&mut self) {
+        if self.retired {
+            return;
+        }
+        let stranded = {
+            let mut queues = self.inner.queues.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = queues.lanes.remove(&self.key).unwrap_or_default();
+            let freed: usize = queue.iter().map(self.inner.size).sum();
+            queues.bytes = queues.bytes.saturating_sub(freed);
+            queues.items = queues.items.saturating_sub(queue.len());
+            queue
+        };
+        if !stranded.is_empty() {
+            (self.inner.abandon)(stranded.into());
+        }
+    }
+}
+
+/// Capacity knobs for a [`Lanes`] table: the worker pool size plus the
+/// per-lane, lane-count, byte and item bounds enforced on `push`.
+#[derive(Clone, Copy)]
+pub(super) struct LaneCaps {
+    pub(super) workers: usize,
+    pub(super) per_key: usize,
+    pub(super) keys: usize,
+    pub(super) budget: usize,
+    pub(super) max_items: usize,
+}
+impl<T: Send + 'static> Lanes<T> {
+    pub(super) fn new(caps: LaneCaps, size: fn(&T) -> usize, run: Runner<T>, abandon: Abandon<T>) -> Self {
+        Self {
+            inner: std::sync::Arc::new(LanesInner {
+                queues: std::sync::Mutex::new(LaneQueues {
+                    lanes: Default::default(),
+                    bytes: 0,
+                    items: 0,
+                }),
+                permits: std::sync::Arc::new(tokio::sync::Semaphore::new(caps.workers)),
+                per_key: caps.per_key,
+                keys: caps.keys,
+                budget: caps.budget,
+                max_items: caps.max_items,
+                size,
+                run,
+                abandon,
+            }),
+            workers: Default::default(),
+        }
+    }
+    /// Returns the item back when its lane, the lane table, the byte budget
+    /// or the global item cap is full.
+    pub(super) fn push(&self, key: &str, item: T) -> Result<(), T> {
+        let size = (self.inner.size)(&item);
+        let mut queues = self.inner.queues.lock().unwrap();
+        if queues.bytes.saturating_add(size) > self.inner.budget {
+            return Err(item);
+        }
+        if queues.items >= self.inner.max_items {
+            return Err(item);
+        }
+        if let Some(queue) = queues.lanes.get_mut(key) {
+            if queue.len() >= self.inner.per_key {
+                return Err(item);
+            }
+            queue.push_back(item);
+            queues.bytes += size;
+            queues.items += 1;
+            return Ok(());
+        }
+        if queues.lanes.len() >= self.inner.keys {
+            return Err(item);
+        }
+        queues
+            .lanes
+            .insert(key.to_string(), std::collections::VecDeque::from([item]));
+        queues.bytes += size;
+        queues.items += 1;
+        drop(queues);
+        let mut worker = LaneWorker {
+            inner: self.inner.clone(),
+            key: key.to_string(),
+            retired: false,
+        };
+        let mut workers = self.workers.lock().unwrap();
+        while workers.try_join_next().is_some() {}
+        let inner = self.inner.clone();
+        workers.spawn(async move {
+            loop {
+                let Ok(_permit) = inner.permits.clone().acquire_owned().await else {
+                    break;
+                };
+                let next = {
+                    let mut queues = inner.queues.lock().unwrap();
+                    let next = queues
+                        .lanes
+                        .get_mut(&worker.key)
+                        .and_then(|queue| queue.pop_front());
+                    match &next {
+                        Some(item) => {
+                            let freed = (inner.size)(item);
+                            queues.bytes = queues.bytes.saturating_sub(freed);
+                            queues.items = queues.items.saturating_sub(1);
+                        }
+                        None => {
+                            queues.lanes.remove(&worker.key);
+                            worker.retired = true;
+                        }
+                    }
+                    next
+                };
+                let Some(item) = next else { break };
+                (inner.run)(item).await;
+            }
+        });
+        Ok(())
+    }
+}
+const DELIVERY_WORKERS: usize = 32;
+const DELIVERY_PER_TARGET: usize = 256;
+const DELIVERY_TARGETS: usize = 1024;
+const DELIVERY_ITEMS: usize = 4096;
+const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) struct MeshDelivery {
+    pub(super) from_link: LinkId,
+    pub(super) peer_label: String,
+    pub(super) frame: Value,
+    pub(super) webhook_ack: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
+    let rt = rt.clone();
+    Lanes::new(
+        LaneCaps {
+            workers: DELIVERY_WORKERS,
+            per_key: DELIVERY_PER_TARGET,
+            keys: DELIVERY_TARGETS,
+            budget: DELIVERY_BYTES,
+            max_items: DELIVERY_ITEMS,
+        },
+        // Charge the complete encoded frame, not just the body: the queue
+        // retains the whole Value and headers/metadata can dominate a small
+        // body, so sizing by body would let frames under-report their cost.
+        |delivery: &MeshDelivery| delivery.frame.to_string().len() + delivery.peer_label.len() + 256,
+        {
+            let rt = rt.clone();
+            std::sync::Arc::new(move |delivery| Box::pin(deliver(rt.clone(), delivery)))
+        },
+        std::sync::Arc::new(move |frames| abandon_deliveries(&rt, frames)),
+    )
+}
+/// Nacks deliveries stranded behind a lane worker that died, so senders get
+/// a terminal receipt instead of waiting out their timeout.
+fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let rt = rt.clone();
+    handle.spawn(async move {
+        for MeshDelivery { from_link, frame, webhook_ack, .. } in frames {
+            if let Some(ack) = webhook_ack {
+                let _ = ack.await;
+            }
+            let mid = str_field(&frame, "message_id");
+            if !mid.is_empty() {
+                send_receipt(&rt, from_link, mid, deliver_target(&frame), "dropped").await;
+            }
+        }
+    });
+}
+pub(super) fn deliver_target(v: &Value) -> &str {
+    if str_field(v, "session_id").is_empty() {
+        str_field(v, "to")
+    } else {
+        str_field(v, "session_id")
+    }
+}
+pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, target: &str, status: &str) {
+    let writer = rt.state.lock().unwrap().links.try_get(link_id).and_then(|link| {
+        link.connection.writer.clone()
+    });
+    if let Some(writer) = writer {
+        let _ = writer
+            .send(json!({"type":"receipt","message_id":mid,"from":target,"status":status}).into())
+            .await;
+    }
+}
+// Every relay-initiated operation is refused, reads included: status and
+// agent_read/agent_wait expose local session state and terminal contents.
+pub(super) const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
+async fn deliver(rt: Shared, delivery: MeshDelivery) {
+    let MeshDelivery { from_link: link_id, peer_label: label, frame: v, webhook_ack } = delivery;
+    let mid = str_field(&v, "message_id");
+    let target = deliver_target(&v);
+    if let Some(ack) = webhook_ack {
+        // Enqueue the ACK before the receipt can reach the socket writer.
+        // A dropped ACK sender also releases the lane: accepted work does
+        // not depend on the originating socket surviving.
+        let _ = ack.await;
+        let row = json!({"id":target,"harness":"webhook"});
+        let frame = json!({"message_id":mid,"from":label,"body":v["body"]});
+        let status = match rt.inject_from_link(link_id, &row, frame, "", false, None).await {
+            Ok(_) => "delivered",
+            Err(error) if error.starts_with("injection outcome unknown:") => "unknown",
+            Err(_) => "dropped",
+        };
+        send_receipt(&rt, link_id, mid, target, status).await;
+        return;
+    }
+    let origin = str_field(&v, "reply_to");
+    let refused = rt.cfg.remote_messages == "refuse";
+    let result = if refused {
+        Err(REMOTE_REFUSED.to_string())
+    } else if target.is_empty() {
+        Err("deliver without session_id".into())
+    } else if !origin.is_empty() && !super::valid_intercom_id(origin) {
+        Err(format!("deliver with invalid reply_to {origin:?}"))
+    } else if let Err(error) = super::check_from_mode(str_field(&v, "from_mode")) {
+        Err(error)
+    } else {
+        match rt.resolve_with_link(target).await {
+            Ok((row, None)) if rt.local_agent(&row) => {
+                let mut from = str_field(&v, "from").to_string();
+                let mut frame = json!({"type":"deliver","session_id":target,"from":from,"body":v["body"],"reply_to":origin,"message_id":mid});
+                if from.is_empty() {
+                    from = label.clone();
+                    frame["from"] = json!(from);
+                }
+                if !label.is_empty() {
+                    frame["machine_id"] = json!(label);
+                }
+                rt.inject_from_link(
+                    link_id,
+                    &row,
+                    frame,
+                    str_field(&v, "from_mode"),
+                    false,
+                    None,
+                )
+                .await
+            }
+            Ok(_) => Err("accepted delivery target is no longer local".into()),
+            Err(error) => Err(error),
+        }
+    };
+    if mid.is_empty() {
+        return;
+    }
+    let status = match result {
+        Ok(_) => {
+            if !target.starts_with("pi/") && !target.starts_with("codex/") {
+                return;
+            }
+            rt.state
+                .lock()
+                .unwrap()
+                .messages
+                .get(mid)
+                .filter(|delivery| super::deliveries::rank(&delivery.status) >= 3)
+                .map(|delivery| delivery.status.clone())
+                .unwrap_or_else(|| "delivered".into())
+        }
+        Err(_) if refused => "refused".into(),
+        Err(error) => {
+            // Go parity: a pi injection failure nacks `dropped`; only codex
+            // reports an uncertain write as `unknown`.
+            if target.starts_with("codex/") && error.contains("outcome unknown") {
+                rt.record_status(mid, "unknown", false);
+                "unknown".into()
+            } else {
+                "dropped".into()
+            }
+        }
+    };
+    send_receipt(&rt, link_id, mid, target, &status).await;
+}

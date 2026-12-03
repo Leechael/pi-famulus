@@ -74,7 +74,7 @@ impl Drop for PendingAlias<'_> {
         self.native
             .pending_aliases
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .remove(self.origin);
         self.native.base_changed.notify_waiters();
     }
@@ -265,15 +265,23 @@ pub(super) fn validate_alias(native: &Native, endpoint: &Value) -> Result<(), St
             let remote = !str_field(target, "machine_id").is_empty()
                 && str_field(target, "machine_id") != rt.machine;
             let row = if remote {
+                let expected_link =
+                    target_link(target).ok_or("native alias target has no link provenance")?;
                 rt.state
                     .lock()
                     .unwrap()
-                    .remote
-                    .iter()
-                    .find(|row| {
-                        row["id"] == target["id"] && row["machine_id"] == target["machine_id"]
+                    .links
+                    .routed_directory_rows()
+                    .into_iter()
+                    .find(|(link_id, row)| {
+                        *link_id == expected_link
+                            && row["id"] == target["id"]
+                            && row["machine_id"] == target["machine_id"]
                     })
-                    .cloned()
+                    .map(|(link_id, mut row)| {
+                        row["_alias_link"] = json!(link_marker(link_id));
+                        row
+                    })
             } else if target["_alias_owner"].is_number() {
                 rt.state
                     .lock()
@@ -643,16 +651,58 @@ fn registry_status(status: &str, pane: &str) -> Option<&'static str> {
 }
 
 #[cfg(unix)]
+fn link_marker(link_id: super::super::link::LinkId) -> String {
+    match link_id {
+        super::super::link::LinkId::Mesh(id) => {
+            format!(
+                "mesh:{}",
+                id.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            )
+        }
+        #[cfg(test)]
+        super::super::link::LinkId::Synthetic => "synthetic".into(),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn target_link(target: &Value) -> Option<super::super::link::LinkId> {
+    let marker = str_field(target, "_alias_link");
+    #[cfg(test)]
+    if marker == "synthetic" {
+        return Some(super::super::link::LinkId::Synthetic);
+    }
+    if let Some(hex) = marker.strip_prefix("mesh:") {
+        if hex.len() == 64 {
+            let mut id = [0u8; 32];
+            let mut ok = true;
+            for i in 0..32 {
+                match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                    Ok(byte) => id[i] = byte,
+                    Err(_) => ok = false,
+                }
+            }
+            if ok {
+                return Some(super::super::link::LinkId::Mesh(id));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn project_alias(mut row: Value, machine: &str) -> Option<Value> {
     let id = str_field(&row, "id").to_string();
-    if id.is_empty() || row["all"] == true {
+    // Plaintext endpoints have no Claude alias: unlike SendMessage and MCP,
+    // this registry cannot show the unencrypted last hop or disambiguate
+    // multiple remote endpoints with the same ID.
+    if id.is_empty() || row["all"] == true || super::super::plaintext_target(&row) {
         return None;
     }
     let remote =
         !str_field(&row, "machine_id").is_empty() && str_field(&row, "machine_id") != machine;
     let harness = str_field(&row, "harness");
     if !remote
-        && (matches!(harness, "claude" | "webhook")
+        && (harness == "claude"
             || row["pid"].as_u64() == Some(std::process::id() as u64))
     {
         return None;
@@ -718,6 +768,7 @@ fn source_identity(row: &Value, machine: &str) -> String {
         str_field(row, "machine_id"),
         row["_alias_owner"],
         row["_alias_epoch"],
+        row["_alias_link"],
         if remote || pid == 0 {
             String::new()
         } else {
@@ -790,11 +841,17 @@ async fn reconcile_alias_batch(rt: &Shared, failed: &mut HashSet<String>) -> Res
     if let Err(error) = reconcile_base(rt).await {
         eprintln!("intercom native base: {error}");
     }
-    let rows = rt.directory().await;
+    let (rows, routes) = rt.directory_with_routes().await;
     let mut desired = {
         let state = rt.state.lock().unwrap();
         rows.into_iter()
             .filter_map(|mut row| {
+                if let Some(link_id) = routes.get(&(
+                    str_field(&row, "id").to_string(),
+                    str_field(&row, "machine_id").to_string(),
+                )) {
+                    row["_alias_link"] = json!(link_marker(*link_id));
+                }
                 let local = str_field(&row, "machine_id").is_empty()
                     || str_field(&row, "machine_id") == rt.machine;
                 if local {
@@ -1879,6 +1936,22 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    #[test]
+    fn duplicate_plaintext_webhooks_are_not_projected_as_claude_aliases() {
+        for owner in ["local", "peer-one", "peer-two"] {
+            let row = json!({
+                "id":"webhook/alerts", "harness":"webhook", "name":"alerts",
+                "machine_id":owner, "status":"idle", "plaintext":true
+            });
+            assert!(project_alias(row, "local").is_none(), "{owner} webhook became a Claude alias");
+        }
+        let peer = json!({
+            "id":"pi/alerts", "harness":"pi", "name":"alerts",
+            "machine_id":"peer-one", "status":"idle"
+        });
+        assert!(project_alias(peer, "local").is_some(), "mesh agents should still have aliases");
+    }
+
     struct Fixture {
         dir: PathBuf,
         socket: PathBuf,
@@ -2425,9 +2498,12 @@ mod tests {
         assert_eq!(row["status"], "busy");
         assert_eq!(row["_alias_target"], raw);
         assert_eq!(row["notify_idle"], true);
-        let named = project_alias(json!({"id":"other","harness":"webhook","name":"hook","machine_id":"u@remote","machine_name":"office@host","status":"idle","notify_idle":true}),"local").unwrap();
-        assert_eq!(named["name"], "hook.office-host");
-        assert_eq!(named["notify_idle"], false);
+    }
+
+    #[test]
+    fn remote_webhook_is_not_projected_as_an_alias() {
+        let row = json!({"id":"other","harness":"webhook","name":"hook","machine_id":"u@remote","machine_name":"office@host","status":"idle","notify_idle":true});
+        assert!(project_alias(row, "local").is_none());
     }
 
     #[test]
@@ -2620,6 +2696,25 @@ mod tests {
         row["_alias_owner"] = json!(1);
         row["_alias_epoch"] = json!(2);
         assert_ne!(source_identity(&row, "local"), first);
+        row["_alias_epoch"] = json!(1);
+        row["_alias_link"] = json!("mesh:0101010101010101010101010101010101010101010101010101010101010101");
+        assert_ne!(source_identity(&row, "local"), first);
+    }
+
+    #[test]
+    fn alias_target_link_marker_preserves_the_selected_route() {
+        for link_id in [
+            crate::intercom::link::LinkId::Mesh([3u8; 32]),
+            crate::intercom::link::LinkId::Synthetic,
+        ] {
+            let marker = link_marker(link_id);
+            assert_eq!(
+                target_link(&json!({"_alias_link":marker})),
+                Some(link_id),
+                "alias link marker did not round-trip"
+            );
+        }
+        assert_eq!(target_link(&json!({})), None);
     }
 
     #[tokio::test]

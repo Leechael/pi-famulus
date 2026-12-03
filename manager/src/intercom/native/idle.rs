@@ -1410,10 +1410,27 @@ pub(super) async fn incoming(
         id: child.clone(),
         identity: identity.clone(),
     };
-    match runtime
-        .start_idle(&child, str_field(source, "id"), target, true, "", &identity)
-        .await
-    {
+    let target_endpoint = &reply_endpoint["_alias_target"];
+    let target_link = runtime.native.target_link(target_endpoint);
+    let target_remote = !str_field(target_endpoint, "machine_id").is_empty()
+        && str_field(target_endpoint, "machine_id") != runtime.machine;
+    let result = if target_remote && target_link.is_none() {
+        Err("native alias target has no link provenance".into())
+    } else {
+        runtime
+            .start_idle(
+                &child,
+                str_field(source, "id"),
+                target,
+                true,
+                "",
+                &identity,
+                None,
+                target_link,
+            )
+            .await
+    };
+    match result {
         Ok(record) => {
             let status = str_field(&record, "status");
             if status != "subscribed" {
@@ -1550,7 +1567,6 @@ mod tests {
             closing,
             rpc_tasks: Mutex::new(Vec::new()),
             native: Native::new(),
-            legacy_gate: tokio::sync::Mutex::new(()),
             tool_status: tokio::sync::OnceCell::new(),
             mcp_url: Mutex::new(String::new()),
             state: Mutex::new(State {
@@ -1571,21 +1587,12 @@ mod tests {
                 next_conn: 0,
                 events: std::collections::VecDeque::new(),
                 seq: 0,
-                remote: Vec::new(),
-                relay_tx: None,
-            relay_error: String::new(),
-            relay_link: Default::default(),
-            relay_sent: std::collections::VecDeque::new(),
-            relay_conflicts: Vec::new(),
-                control_outbox: std::collections::VecDeque::new(),
+                links: Default::default(),
                 port_conns: std::collections::HashSet::new(),
-                relay_message_ids: false,
-                relay_generation: 0,
-                legacy_active: None,
-                pending: HashMap::new(),
                 aliases: HashMap::new(),
                 mcp_status: String::new(),
                 native_status: String::new(),
+                mesh: Default::default(),
             }),
         });
         *runtime.native.owner.lock().unwrap() = Arc::downgrade(&runtime);
@@ -1607,6 +1614,7 @@ mod tests {
                 backend: "native".into(),
                 remote_origin: String::new(),
                 remote_machine: String::new(),
+                remote_link: None,
                 native: false,
                 source_identity: String::new(),
                 admitting: false,
