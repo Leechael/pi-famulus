@@ -54,18 +54,28 @@ fn database_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 
 #[cfg(unix)]
 fn harden_database_sidecars(path: &Path) -> Result<(), StoreError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     for suffix in ["-wal", "-shm"] {
         let sidecar = database_sidecar_path(path, suffix);
-        match std::fs::symlink_metadata(&sidecar) {
-            Ok(metadata) if metadata.is_file() => {
-                std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|_| StoreError::Unavailable)?;
-            }
-            Ok(_) => return Err(StoreError::Unavailable),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW);
+        let file = match options.open(&sidecar) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(StoreError::Unavailable),
+        };
+        if !file
+            .metadata()
+            .map_err(|_| StoreError::Unavailable)?
+            .is_file()
+        {
+            return Err(StoreError::Unavailable);
         }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| StoreError::Unavailable)?;
     }
     Ok(())
 }
@@ -286,15 +296,16 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
 fn open_database(path: &Path) -> Result<Inner, StoreError> {
     let lock_path = lock_path(path);
     let process_lock = ProcessLock::acquire(&lock_path)?;
+    harden_database_sidecars(path)?;
     drop(open_private_file(path)?);
     let mut connection = Connection::open(path).map_err(map_sql_error)?;
     connection
         .busy_timeout(Duration::ZERO)
         .map_err(map_sql_error)?;
     run_with_busy_retry(&mut connection, |connection| configure_database(connection))?;
-    harden_database_sidecars(path)?;
     migrate(&mut connection)?;
     recover(&mut connection)?;
+    harden_database_sidecars(path)?;
     Ok(Inner {
         connection: Mutex::new(connection),
         _lock: Some(process_lock),
@@ -1676,11 +1687,15 @@ mod tests {
             database_sidecar_path(&path, "-wal").as_os_str().as_bytes(),
             b"relay-\xff.sqlite3-wal"
         );
+        assert_eq!(
+            database_sidecar_path(&path, "-shm").as_os_str().as_bytes(),
+            b"relay-\xff.sqlite3-shm"
+        );
     }
 
     #[cfg(unix)]
-    #[test]
-    fn sqlite_store_sidecar_hardening_rejects_symlinks() {
+    #[tokio::test]
+    async fn sqlite_store_rejects_sidecar_symlinks_before_opening_database() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
         let dir = crate::relay::tests::TempDir::new();
@@ -1690,14 +1705,42 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         symlink(&target, database_sidecar_path(&path, "-wal")).unwrap();
 
-        assert_eq!(
-            harden_database_sidecars(&path),
+        assert!(matches!(
+            SqliteStore::open(&path, Clock::manual_for_test(), Policy::default()).await,
             Err(StoreError::Unavailable)
-        );
+        ));
+        assert!(!path.exists(), "database was opened before rejecting its sidecar");
         assert_eq!(
             std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
             0o644
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_store_hardens_sidecars_created_during_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::relay::tests::TempDir::new();
+        let path = dir.0.join("relay.sqlite3");
+        let _store = SqliteStore::open(&path, Clock::manual_for_test(), Policy::default())
+            .await
+            .unwrap();
+        let sidecars = ["-wal", "-shm"]
+            .into_iter()
+            .map(|suffix| database_sidecar_path(&path, suffix))
+            .filter(|sidecar| sidecar.exists())
+            .collect::<Vec<_>>();
+
+        assert!(!sidecars.is_empty(), "opening the store created no sidecars");
+        for sidecar in sidecars {
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{} was not private",
+                sidecar.display()
+            );
+        }
     }
 
     #[test]
