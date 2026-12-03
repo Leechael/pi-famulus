@@ -775,7 +775,7 @@ async fn resolve_to(rt: &Shared, to: &str) -> Result<String, String> {
     if to.contains('/') {
         return Ok(to.into());
     }
-    let rows = rt.directory().await;
+    let rows = rt.directory_with_routes().await.0;
     let row = find_row(&rows, to)?;
     let id = str_field(row, "id");
     if super::remote_target(row, &rt.machine) {
@@ -1701,6 +1701,61 @@ mod tests {
         assert_eq!(target, "pi/same-id@peer-two");
         let (_, route) = rt.resolve_with_link(&target).await.unwrap();
         assert_eq!(route, Some(LinkId::Mesh([2; 32])));
+    }
+
+    #[tokio::test]
+    async fn mcp_bare_name_does_not_resolve_relay_only_session() {
+        use crate::{
+            clock::Clock,
+            intercom::{config::Config, engine, relay_link, Session},
+            relay::tests::{delivery_wire::add_member, Fixture, NOW},
+        };
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let mut fixture = Fixture::start().await;
+        let (viewer, viewer_member) = add_member(&mut fixture, "mcp-viewer");
+        let (advertiser, advertiser_member) = add_member(&mut fixture, "relay-advertiser");
+        let root = fixture.mesh.authority.root_spki().to_vec();
+        let manager = |name: &str| {
+            let state_dir = fixture.temp.0.join(name);
+            std::fs::create_dir_all(state_dir.join("mesh")).unwrap();
+            let clock = Clock::manual_for_test();
+            clock.resume_at(NOW);
+            engine::transport_runtime_on(Config { state_dir, ..Config::default() }, clock)
+        };
+        let local = manager("mcp-viewer-state");
+        let remote = manager("relay-advertiser-state");
+        let (tx, _rx) = mpsc::channel(1);
+        remote.state.lock().unwrap().sessions.insert(
+            "pi/relay-only".into(),
+            Session {
+                value: json!({"id":"pi/relay-only","name":"relay-only","harness":"pi"}),
+                owner: 1, epoch: 1, tx, disconnect: None,
+                caps: Default::default(), idle_since: None,
+            },
+        );
+        let peer = |device, credential| Arc::new(relay_link::Peer {
+            addr: fixture.addr, pin: fixture.pin, root: root.clone(),
+            device: Arc::new(device), credential, fixture_key: [41; 32],
+        });
+        let advertised = relay_link::attach(
+            &remote,
+            peer(advertiser.device, advertiser_member.as_bytes().to_vec()),
+        ).await.unwrap();
+        let viewer = relay_link::attach(
+            &local,
+            peer(viewer.device, viewer_member.as_bytes().to_vec()),
+        ).await.unwrap();
+        viewer.refresh().await.unwrap();
+        assert!(local.directory().await.iter().any(|row| row["id"] == "pi/relay-only"));
+
+        let error = resolve_to(&local, "relay-only").await.unwrap_err();
+        assert!(error.contains("unknown session"), "{error}");
+
+        viewer.stop().await;
+        advertised.stop().await;
+        fixture.stop().await;
     }
 
     #[test]

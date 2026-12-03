@@ -190,8 +190,9 @@ impl Runtime {
                 response["status"] = json!(status);
             }
             Err(error) => {
-                self.record_status(&id, "dropped", false);
-                response["status"] = json!("dropped");
+                let status = if error.contains("outcome unknown") { "unknown" } else { "dropped" };
+                self.record_status(&id, status, false);
+                response["status"] = json!(status);
                 response["error"] = json!(error);
             }
         }
@@ -230,5 +231,53 @@ impl Runtime {
             output["unverified_source"] = json!(true);
             output["last_hop"] = json!(LAST_HOP);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        clock::Clock,
+        intercom::{engine, Session},
+        relay::tests::TempDir,
+    };
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn uncertain_endpoint_injection_remains_unknown_for_late_read() {
+        let dir = TempDir::new();
+        let cfg = Config {
+            state_dir: dir.0.clone(),
+            endpoints: vec![Endpoint {
+                name: "alerts".into(), url: "http://127.0.0.1:9/hook".into(),
+                secret: "secret".into(), auth: "hmac".into(), relay_plaintext: false,
+            }],
+            ..Config::default()
+        };
+        let clock = Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        let rt = engine::transport_runtime_on(cfg, clock);
+        let (tx, mut rx) = mpsc::channel(1);
+        rt.state.lock().unwrap().sessions.insert("pi/target".into(), Session {
+            value: json!({"id":"pi/target","harness":"pi"}),
+            owner: 1, epoch: 1, tx, disconnect: None,
+            caps: Default::default(), idle_since: None,
+        });
+        let request = Ingress::Local(LocalIngress {
+            endpoint: "webhook/alerts".into(), secret: "secret".into(),
+            to: "pi/target".into(), body: "body".into(), recipient_device: None,
+        });
+        let observe = async {
+            let push = rx.recv().await.unwrap();
+            push.written.unwrap().send(Err("plugin write outcome unknown".into())).unwrap();
+        };
+        let (response, ()) = tokio::join!(rt.endpoint_ingress(request), observe);
+        let response = response.unwrap();
+        assert_eq!(response["status"], "unknown", "{response}");
+        let mid = str_field(&response, "message_id");
+        assert_eq!(rt.endpoint_message_status(mid).unwrap().0, "unknown");
+        rt.local_receipt(mid, "pi/target", "read").await;
+        assert_eq!(rt.endpoint_message_status(mid).unwrap().0, "read");
     }
 }

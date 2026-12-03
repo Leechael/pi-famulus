@@ -12,7 +12,7 @@ const SECRET: &str = "production-configured-test-secret";
 const BODY: &str = "plaintext only to the explicitly qualified webhook";
 
 #[tokio::test]
-async fn root_revocation_preserves_endpoint_post_evidence_before_rejecting_delivery_and_ingress() {
+async fn root_revocation_preserves_endpoint_post_evidence_and_rejects_receipts() {
     let mut f = Fixture::start().await;
     let (joined, member) = add_member(&mut f, "revoked-endpoint-sender");
     let sender = LinkConfig {
@@ -113,7 +113,7 @@ async fn root_revocation_preserves_endpoint_post_evidence_before_rejecting_deliv
         &sender.device,
         &sender.credential,
         protocol::ingress::Route {
-            endpoint: sender_endpoint,
+            endpoint: sender_endpoint.clone(),
             recipient_device: identity::fingerprint(root.device.spki()),
             target: TARGET.into(),
             message_id: "revoked-endpoint-ingress".into(),
@@ -182,11 +182,51 @@ async fn root_revocation_preserves_endpoint_post_evidence_before_rejecting_deliv
     std::fs::remove_dir(&registry).unwrap();
     std::fs::rename(&registry_backup, &registry).unwrap();
 
+    let polled_binding = protocol::Binding {
+        root: identity::fingerprint(&sender.root), endpoint: sender_endpoint,
+        origin: identity::fingerprint(root.device.spki()),
+        message_id: "revoked-endpoint-receipt".into(), commitment: [6; 32],
+    };
+    let recipient_binding = crate::relay::store::recipient_receipt::Binding {
+        root: identity::fingerprint(&sender.root),
+        origin_device_id: identity::fingerprint(root.device.spki()),
+        recipient_device_id: sender_fp.clone(), to_session: TARGET.into(),
+        message_id: "revoked-recipient-receipt".into(), envelope_commitment: [7; 32],
+    };
+    rt.with_ingress(|db| db.submit(
+        &handle.scope, &recipient_binding, sender.device.spki(), NOW + 1_000, b"ciphertext",
+    )).unwrap().unwrap();
+
     f.mesh.authority.revoke(sender.device.spki()).unwrap();
     let mut revoked = handle.clone();
     revoked.identity_stamp = identity::mesh_stamp(&cfg.state_dir);
     assert!(revoked.active_config(&rt));
     assert!(!revoked.permits_peer(&rt, sender.device.spki()));
+
+    let endpoint_receipt = protocol::Receipt::sign(
+        polled_binding.clone(), protocol::Status::Delivered,
+        &sender.device, &sender.credential,
+    ).unwrap();
+    assert_eq!(
+        crate::intercom::relay_link::endpoint::verified_receipt_status(
+            &rt, &revoked, &polled_binding, &endpoint_receipt, NOW,
+        ),
+        None,
+        "a revoked endpoint owner receipt was accepted"
+    );
+
+    let recipient_proof = base64_encode(&recipient_binding.sign(
+        &sender.device,
+        crate::relay::store::recipient_receipt::Status::Delivered,
+    ).unwrap());
+    project(&rt, &revoked, crate::relay::wire::ReceiptPush {
+        message_id: recipient_binding.message_id.clone(),
+        status: "delivered".into(), authority: Authority::Recipient,
+        proof: Some(recipient_proof),
+    }).await;
+    assert!(!rt.state.lock().unwrap().events.iter().any(|event| {
+        event["kind"] == "relay_receipt" && event["message_id"] == recipient_binding.message_id
+    }));
 
     let finish = crate::intercom::relay_link::endpoint::deliver(
         &rt,

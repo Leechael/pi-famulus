@@ -191,6 +191,23 @@ pub(super) async fn submit(
     ))
 }
 
+pub(super) fn verified_receipt_status(
+    rt: &Runtime,
+    h: &Handle,
+    binding: &endpoint::Binding,
+    receipt: &Receipt,
+    now: u64,
+) -> Option<Status> {
+    receipt.verify(binding, &h.config.root, now).ok()
+        .filter(|(_, owner)| {
+            h.permits_peer(rt, &owner.spki)
+                && h.directory.lock().unwrap().accepts_sender(
+                    &binding.endpoint.owner, &owner.evidence.signed_bytes, now,
+                )
+        })
+        .map(|(status, _)| status)
+}
+
 pub(super) async fn poll_receipt(
     rt: &Shared,
     h: &Handle,
@@ -213,20 +230,9 @@ pub(super) async fn poll_receipt(
     let now = persistence_io(rt, |db, now| db.floor(now)).await?;
     let unsigned_unknown = matches!(&result, Outcome::EndpointState { unknown: true, receipt: None, .. });
     let status = match result {
-        Outcome::EndpointState {
-            receipt: Some(receipt),
-            ..
-        } => receipt
-            .verify(&pending.binding, &h.config.root, now)
-            .ok()
-            .filter(|(_, owner)| {
-                h.directory.lock().unwrap().accepts_sender(
-                    &pending.binding.endpoint.owner,
-                    &owner.evidence.signed_bytes,
-                    now,
-                )
-            })
-            .map(|(status, _)| status),
+        Outcome::EndpointState { receipt: Some(receipt), .. } => {
+            verified_receipt_status(rt, h, &pending.binding, &receipt, now)
+        }
         _ => None,
     };
     let projected = status.map(Status::as_str).or_else(|| {

@@ -335,17 +335,18 @@ impl super::Runtime {
         } else {
             super::str_field(frame, "status")
         };
-        let (route, reply_link) = {
+        let (route, reply_link, endpoint_ingress) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
-            let admitted = state
-                .messages
-                .get(mid)
-                .filter(|delivery| !delivery.origin.is_empty());
+            let delivery = state.messages.get(mid);
+            let admitted = delivery.filter(|delivery| !delivery.origin.is_empty());
             if admitted.is_some_and(|delivery| delivery.target != reporter) {
                 return;
             }
             let route = admitted.is_some() && state.active(mid);
+            let endpoint_ingress = delivery.is_some_and(|delivery| {
+                delivery.origin_endpoint.as_ref().is_some_and(|origin| origin["unverified_source"] == true)
+            });
             if status == "read" {
                 // A native target's read proves the injection as surely as a
                 // local one; settle an unknown in-flight outcome exactly like
@@ -361,8 +362,11 @@ impl super::Runtime {
                     InjectionSource::Link(link_id) => Some(*link_id),
                     InjectionSource::Unknown | InjectionSource::Local => None,
                 });
-            (route, reply_link)
+            (route, reply_link, endpoint_ingress)
         };
+        if status == "read" && (endpoint_ingress || self.has_ingress_store()) {
+            let _ = self.with_ingress(|db| db.read_endpoint_ingress(mid, reporter, self.clock.now_ms()));
+        }
         if route {
             self.receipt_with_reason(
                 mid,
@@ -2021,6 +2025,29 @@ mod tests {
                 .read,
             "a read from a non-target native session must not settle the injection"
         );
+    }
+
+    #[tokio::test]
+    async fn native_read_advances_durable_endpoint_ingress() {
+        let dir = crate::relay::tests::TempDir::new();
+        let mut rt = runtime();
+        rt.cfg.state_dir = dir.0.clone();
+        std::fs::create_dir_all(rt.cfg.state_dir.join("mesh")).unwrap();
+        let now = rt.clock.now_ms();
+        rt.with_ingress(|db| {
+            assert!(db.reserve_endpoint_ingress(
+                "native-endpoint-ingress", "webhook/source", "claude/target",
+                now + 10_000, now,
+            ).unwrap());
+            db.settle_endpoint_ingress("native-endpoint-ingress", "delivered", now).unwrap();
+        }).unwrap();
+
+        rt.native_receipt(
+            &json!({"id":"claude/target"}),
+            &json!({"orig_msg_id":"native-endpoint-ingress","status":"read"}),
+        ).await;
+
+        assert_eq!(rt.endpoint_message_status("native-endpoint-ingress").unwrap().0, "read");
     }
 
     #[tokio::test]

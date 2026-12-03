@@ -693,6 +693,9 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
     else {
         return;
     };
+    if !h.permits_peer(rt, &spki) {
+        return;
+    }
     match (r.authority, r.proof) {
         (Authority::Relay, None) if matches!(r.status.as_str(), "held" | "queued" | "expired") => {
             rt.record(
