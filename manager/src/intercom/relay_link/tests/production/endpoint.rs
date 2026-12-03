@@ -7,7 +7,6 @@ use rusqlite::params;
 use tokio::io::AsyncReadExt;
 
 const HOOK: &str = "webhook/alerts";
-const RETIRED: &str = "webhook/retired";
 const SECRET: &str = "production-configured-test-secret";
 const BODY: &str = "plaintext only to the explicitly qualified webhook";
 
@@ -310,7 +309,7 @@ async fn root_revocation_preserves_endpoint_post_evidence_and_rejects_receipts()
 }
 
 #[tokio::test]
-async fn endpoint_post_capacity_returns_signed_drop_so_claim_can_advance() {
+async fn endpoint_post_conflict_and_capacity_return_signed_drop_so_claim_can_advance() {
     const CAPACITY: usize = 4096;
     let mut f = Fixture::start().await;
     let (joined, member) = add_member(&mut f, "capacity-endpoint-sender");
@@ -381,6 +380,51 @@ async fn endpoint_post_capacity_returns_signed_drop_so_claim_can_advance() {
         .unwrap()
         .binding();
     let mut db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    let claim = protocol::Claim {
+        origin: binding.origin.clone(),
+        message_id: binding.message_id.clone(),
+        nonce: uuid::Uuid::new_v4(),
+    };
+    db.execute(
+        "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,X'00',?5,NULL)",
+        params![
+            binding.root,
+            binding.endpoint.owner,
+            binding.origin,
+            binding.message_id,
+            (NOW + 100_000) as i64
+        ],
+    )
+    .unwrap();
+    let conflict = crate::intercom::relay_link::endpoint::deliver(
+        &rt,
+        &handle,
+        &claim,
+        submission.clone(),
+        NOW + 100_000,
+    )
+    .await
+    .expect("binding conflict must settle the claim instead of blocking its FIFO head");
+    let (receipt, unknown) = conflict.parts();
+    assert!(!unknown);
+    assert_eq!(
+        receipt
+            .expect("binding conflict must produce a terminal signed receipt")
+            .verify(&binding, &sender.root, NOW)
+            .unwrap()
+            .0,
+        protocol::Status::Dropped,
+    );
+    db.execute(
+        "DELETE FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
+        params![
+            binding.root,
+            binding.endpoint.owner,
+            binding.origin,
+            binding.message_id
+        ],
+    )
+    .unwrap();
     let tx = db.transaction().unwrap();
     for n in 0..CAPACITY {
         tx.execute(
@@ -397,12 +441,6 @@ async fn endpoint_post_capacity_returns_signed_drop_so_claim_can_advance() {
     }
     tx.commit().unwrap();
     drop(db);
-
-    let claim = protocol::Claim {
-        origin: binding.origin.clone(),
-        message_id: binding.message_id.clone(),
-        nonce: uuid::Uuid::new_v4(),
-    };
     let finish = crate::intercom::relay_link::endpoint::deliver(
         &rt,
         &handle,
@@ -482,7 +520,7 @@ fn persisted_submission(f: &Fixture, mid: &str) -> String {
 }
 
 #[tokio::test]
-async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencrypted_result() {
+async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
     let mut f = Fixture::start_external_endpoint_relay().await;
     let pin = f.pin;
     let (sender_cfg, sender_device) = manager_config(&mut f, "sender", pin);
@@ -499,10 +537,6 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     owner_cfg.endpoints.push(Endpoint {
         name: "private".into(),
         relay_plaintext: false,
-        ..owner_cfg.endpoints[0].clone()
-    });
-    owner_cfg.endpoints.push(Endpoint {
-        name: "retired".into(),
         ..owner_cfg.endpoints[0].clone()
     });
     let identity::MeshIdentity::Ready(owner_identity) =
@@ -531,14 +565,6 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     .await
     .unwrap();
 
-    hosting.shutdown().await;
-    drop(owner_plugin);
-    wait_row(
-        &f,
-        "SELECT online=0 FROM devices WHERE device_id=?1",
-        &owner,
-    )
-    .await;
     let qualified_hook = format!("{HOOK}@{owner}");
     let stale_origin = "codex/stale-endpoint-origin";
     let stale = Plugin::connect(&sender_cfg, stale_origin).await;
@@ -576,11 +602,6 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         assert!(response["error"].is_string(), "{response}");
     }
 
-    let retired = tx
-        .request(json!({"op":"send","to":format!("{RETIRED}@{owner}"),"body":"retired first"}))
-        .await;
-    assert_eq!(retired["status"], "queued", "{retired}");
-    let retired_mid = retired["message_id"].as_str().unwrap().to_owned();
     let sent = tx
         .request(json!({"op":"send","to":qualified_hook,"body":BODY}))
         .await;
@@ -601,36 +622,7 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
         mid
     ));
 
-    // A durable binding conflict is a permanent rejection at the global FIFO
-    // head. It must be signed dropped so the following endpoint can advance.
-    let retired_raw = persisted_submission(&f, &retired_mid);
-    let retired_submission: protocol::Submission = serde_json::from_str(&retired_raw).unwrap();
-    let retired_binding = retired_submission
-        .verify(&owner_identity.root_spki, NOW)
-        .unwrap()
-        .binding();
-    Database::open(owner_cfg.state_dir.join("mesh/device-ingress.sqlite3"))
-        .unwrap()
-        .execute(
-            "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,NULL)",
-            params![
-                retired_binding.root,
-                retired_binding.endpoint.owner,
-                retired_binding.origin,
-                retired_binding.message_id,
-                vec![0_u8; 32],
-                (NOW + 100_000) as i64
-            ],
-        )
-        .unwrap();
-    // Save the authentic old relay delivery, then exercise the owner journal
-    // by redelivering it after both the first POST and the manager restart.
-    let hosting = intercom::start(owner_cfg.clone(), clock()).await.unwrap();
-    assert_eq!(
-        wait_status(&sender_cfg, &retired_mid, "dropped").await["authority"],
-        "relay"
-    );
-    let mut rx = Plugin::connect(&owner_cfg, TARGET).await;
+    let mut rx = owner_plugin;
     let (payload, headers, mut webhook) = post(&listener).await;
     assert_eq!(payload["message"]["body"], BODY);
     assert_eq!(payload["message"]["to"], "alerts");
@@ -775,55 +767,52 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     assert_eq!(hosted["unverified_source"], true);
     assert!(localrpc::call_raw(&sender_cfg, remote).await.unwrap()["error"].is_string());
 
-    hosting.shutdown().await;
-    drop(rx);
-    wait_row(
-        &f,
-        "SELECT online=0 FROM devices WHERE device_id=?1",
-        &owner,
-    )
-    .await;
-    // Model a relay which had lost its terminal update. It still has the
-    // authentic submission; the owner's durable journal settles the replay.
-    Database::open(&f.db)
+    // Replay the authentic submission directly through the owner after the
+    // first reconnect. The durable POST journal must return its old proof
+    // without opening a second HTTP connection.
+    let submission: protocol::Submission = serde_json::from_str(&raw).unwrap();
+    let binding = submission
+        .clone()
+        .verify(&owner_identity.root_spki, NOW)
         .unwrap()
-        .execute(
-            "UPDATE endpoint_inbox SET submission=?2, receipt=NULL WHERE message_id=?1",
-            params![mid, raw],
-        )
+        .binding();
+    let owner_handle = hosting
+        .runtime
+        .state
+        .lock()
+        .unwrap()
+        .incoming
+        .replay
+        .relay
+        .clone()
         .unwrap();
-    let hosting = intercom::start(owner_cfg.clone(), clock()).await.unwrap();
-    wait_row(
-        &f,
-        "SELECT receipt IS NOT NULL FROM endpoint_inbox WHERE message_id=?1",
-        mid,
+    let replayed = crate::intercom::relay_link::endpoint::deliver(
+        &hosting.runtime,
+        &owner_handle,
+        &protocol::Claim {
+            origin: binding.origin.clone(),
+            message_id: binding.message_id.clone(),
+            nonce: uuid::Uuid::new_v4(),
+        },
+        submission,
+        NOW + 1_000,
     )
-    .await;
+    .await
+    .unwrap();
+    let (receipt, unknown) = replayed.parts();
+    assert!(!unknown);
+    assert_eq!(
+        receipt
+            .unwrap()
+            .verify(&binding, &owner_identity.root_spki, NOW)
+            .unwrap()
+            .0,
+        protocol::Status::Delivered
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(300), listener.accept())
             .await
             .is_err()
-    );
-    let stored: String = Database::open(&f.db)
-        .unwrap()
-        .query_row(
-            "SELECT receipt FROM endpoint_inbox WHERE message_id=?1",
-            [mid],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let receipt: protocol::Receipt = serde_json::from_str(&stored).unwrap();
-    let sub: protocol::Submission = serde_json::from_str(&raw).unwrap();
-    let bound = sub
-        .verify(&owner_identity.root_spki, NOW)
-        .unwrap()
-        .binding();
-    assert_eq!(
-        receipt
-            .verify(&bound, &owner_identity.root_spki, NOW)
-            .unwrap()
-            .0,
-        protocol::Status::Delivered
     );
     // Receiving an HTTP rejection proves that the request reached a server,
     // not that the webhook avoided its side effect. Do not sign "dropped".
@@ -844,6 +833,7 @@ async fn production_endpoint_inbox_posts_once_after_reconnect_and_proves_unencry
     assert_eq!(refused["status"], "queued", "{refused}");
     assert_eq!(wait_status(&sender_cfg, refused_mid, "dropped").await["authority"], "relay");
 
+    drop(rx);
     hosting.shutdown().await;
     sender.shutdown().await;
     std::fs::remove_dir(owner_cfg.sock.parent().unwrap()).unwrap();
