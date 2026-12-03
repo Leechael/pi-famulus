@@ -100,6 +100,8 @@ pub fn keep(
 #[derive(Clone)]
 struct CachedEndpointManifest {
     rows: Vec<crate::relay::manifest::Row>,
+    credential_not_before_ms: u64,
+    credential_not_after_ms: u64,
     expires_at_ms: u64,
     encoded: (String, String),
 }
@@ -140,9 +142,12 @@ impl LocalIdentity {
         let mut cache = self.endpoint_manifest.lock().unwrap();
         if let Some(cached) = cache.as_ref().filter(|cached| {
             cached.rows == rows
-                && now.saturating_add(
+                && now >= cached.credential_not_before_ms
+                && now < cached.expires_at_ms
+                && (now.saturating_add(
                     crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
                 ) < cached.expires_at_ms
+                    || cached.expires_at_ms == cached.credential_not_after_ms)
         }) {
             return Ok(Some(cached.encoded.clone()));
         }
@@ -161,6 +166,8 @@ impl LocalIdentity {
         let encoded = (base64_encode(&self.presentation), base64_encode(&signed));
         *cache = Some(CachedEndpointManifest {
             rows,
+            credential_not_before_ms: member.evidence.not_before_ms,
+            credential_not_after_ms: member.evidence.not_after_ms,
             expires_at_ms,
             encoded: encoded.clone(),
         });

@@ -2649,8 +2649,8 @@ pub(in crate::intercom) async fn handle_mesh_send(
     if v.get("created_at_ms").is_some() || v.get("expires_at_ms").is_some() {
         return super::super::replay::direct(rt, id, generation, v, deliveries).await;
     }
-    // Plaintext endpoint routing predates MD4 and has its own durable POST
-    // journal. Device sessions must not fall back to M1's volatile dedup.
+    // Direct plaintext endpoint routing uses in-memory dedup that is lost on
+    // restart; receivers can deduplicate the stable X-Request-ID.
     if crate::intercom::endpoints::local(&rt.cfg, to).is_some() {
         if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
             return error("refused", &message);
@@ -3023,6 +3023,43 @@ mod tests {
             crate::relay::manifest::strict_base64(&refreshed.0).unwrap(),
             now + 2 * crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
         ).is_ok());
+        drop(local);
+        drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn endpoint_manifest_cache_does_not_burn_sequence_in_final_credential_margin() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        let super::identity::MeshIdentity::Ready(mesh) =
+            super::identity::load_mesh(local.identity_dir())
+        else {
+            panic!("root identity not loaded")
+        };
+        let member = crate::relay::manifest::member(
+            local.root_spki(),
+            mesh.presentation.as_bytes().to_vec(),
+            rt.clock.now_ms(),
+        )
+        .unwrap();
+        let final_margin = member
+            .evidence
+            .not_after_ms
+            .saturating_sub(crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS);
+        let first = local.endpoint_manifest(&rt, final_margin).unwrap().unwrap();
+        let sequence_path = local.identity_dir().join("relay-manifest.sequence");
+        let first_sequence = std::fs::read(&sequence_path).unwrap();
+        let second = local.endpoint_manifest(&rt, final_margin + 1).unwrap().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            std::fs::read(sequence_path).unwrap(),
+            first_sequence,
+            "final credential margin burned a manifest sequence",
+        );
         drop(local);
         drop(rt);
         std::fs::remove_dir_all(temp).unwrap();

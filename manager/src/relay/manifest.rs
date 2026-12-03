@@ -296,6 +296,7 @@ impl Publisher<'_> {
         rows: Vec<Row>,
         announcement: &[u8],
     ) -> Result<Vec<u8>, Invalid> {
+        member(self.root, self.credential.to_vec(), now)?;
         let key = prekey::verify_announcement(self.root, announcement, now).map_err(|_| Invalid)?;
         if key.device_id() != prekey::device_id(self.device.spki())
             || now >= key.not_after_ms()
