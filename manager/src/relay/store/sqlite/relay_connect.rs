@@ -23,6 +23,90 @@ type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
 pub(in crate::relay) const DELIVERY_POLICY_PAGE: usize = 64;
 pub(in crate::relay) const RECEIPT_POLICY_PAGE: usize = 64;
 
+pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
+    if after {
+        concat!(
+            "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
+             FROM messages JOIN sessions
+               ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id
+             WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2
+               AND sessions.owner_device_id = ?2 AND sessions.online = 1
+               AND messages.status IN ",
+            undelivered_statuses!(),
+            " AND messages.expires_at_ms > ?3
+               AND messages.delivery_claim_generation IS NULL
+               AND (messages.created_at_ms, messages.message_id, messages.origin_device_id) > (?4, ?5, ?6)
+             ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?7",
+        )
+    } else {
+        concat!(
+            "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
+             FROM messages JOIN sessions
+               ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id
+             WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2
+               AND sessions.owner_device_id = ?2 AND sessions.online = 1
+               AND messages.status IN ",
+            undelivered_statuses!(),
+            " AND messages.expires_at_ms > ?3
+               AND messages.delivery_claim_generation IS NULL
+             ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
+        )
+    }
+}
+
+pub(in crate::relay) fn receipt_candidates_sql(after: bool) -> &'static str {
+    if after {
+        concat!(
+            "SELECT events.id, events.message_id,
+                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_device_id END,
+                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_session_id END
+             FROM message_events events JOIN messages
+               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id
+              AND messages.origin_device_id = events.origin_device_id
+             WHERE events.tenant_id = ?1 AND events.origin_device_id = ?2
+               AND messages.origin_device_id = ?2
+               AND NOT (messages.status IN ",
+            undelivered_statuses!(),
+            " AND messages.expires_at_ms <= ?3)
+               AND events.id > messages.receipt_cursor_event_id
+               AND events.receipt_claim_generation IS NULL
+               AND events.id > ?4
+               AND events.id = (SELECT MIN(next.id) FROM message_events next
+                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id
+                   AND next.origin_device_id = events.origin_device_id
+                   AND next.id > messages.receipt_cursor_event_id
+                   AND NOT (next.receipt_claim_generation IS NULL AND
+                     ((next.status = 'expired' AND messages.status IN ('delivered','read'))
+                      OR next.status = 'accepted')))
+             ORDER BY events.id LIMIT ?5",
+        )
+    } else {
+        concat!(
+            "SELECT events.id, events.message_id,
+                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_device_id END,
+                    CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_session_id END
+             FROM message_events events JOIN messages
+               ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id
+              AND messages.origin_device_id = events.origin_device_id
+             WHERE events.tenant_id = ?1 AND events.origin_device_id = ?2
+               AND messages.origin_device_id = ?2
+               AND NOT (messages.status IN ",
+            undelivered_statuses!(),
+            " AND messages.expires_at_ms <= ?3)
+               AND events.id > messages.receipt_cursor_event_id
+               AND events.receipt_claim_generation IS NULL
+               AND events.id = (SELECT MIN(next.id) FROM message_events next
+                 WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id
+                   AND next.origin_device_id = events.origin_device_id
+                   AND next.id > messages.receipt_cursor_event_id
+                   AND NOT (next.receipt_claim_generation IS NULL AND
+                     ((next.status = 'expired' AND messages.status IN ('delivered','read'))
+                      OR next.status = 'accepted')))
+             ORDER BY events.id LIMIT ?4",
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::relay) struct DeliveryCandidate {
     pub(in crate::relay) message_id: String,
@@ -37,6 +121,32 @@ pub(in crate::relay) struct ReceiptCandidate {
     pub(in crate::relay) message_id: String,
     pub(in crate::relay) recipient_device_id: Option<String>,
     pub(in crate::relay) to_session: Option<String>,
+}
+
+fn query_delivery_candidates(
+    tx: &Transaction<'_>, sql: &str, params: impl rusqlite::Params,
+) -> Result<Vec<DeliveryCandidate>, StoreError> {
+    let mut statement = tx.prepare(sql).map_err(map_sql_error)?;
+    let rows = statement.query_map(params, |row| Ok(DeliveryCandidate {
+        message_id: row.get(0)?,
+        origin_device_id: row.get(1)?,
+        to_session: row.get(2)?,
+        created_at_ms: row_u64(row, 3)?,
+    })).map_err(map_sql_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
+}
+
+fn query_receipt_candidates(
+    tx: &Transaction<'_>, sql: &str, params: impl rusqlite::Params,
+) -> Result<Vec<ReceiptCandidate>, StoreError> {
+    let mut statement = tx.prepare(sql).map_err(map_sql_error)?;
+    let rows = statement.query_map(params, |row| Ok(ReceiptCandidate {
+        event_id: row.get(0)?,
+        message_id: row.get(1)?,
+        recipient_device_id: row.get(2)?,
+        to_session: row.get(3)?,
+    })).map_err(map_sql_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
 }
 
 #[cfg(test)]
@@ -144,30 +254,18 @@ impl RelayStore {
         };
         let result = self.db.run(move |db| read_transaction(db, |tx, now| {
             verify_live_lease(tx, &lease, now)?;
-            let mut statement = tx.prepare(concat!(
-                "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
-                 FROM messages JOIN sessions
-                   ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id
-                 WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2
-                   AND sessions.owner_device_id = ?2 AND sessions.online = 1
-                   AND messages.status IN ",
-                undelivered_statuses!(),
-                " AND messages.expires_at_ms > ?3
-                   AND messages.delivery_claim_generation IS NULL
-                   AND (?4 IS NULL OR (messages.created_at_ms, messages.message_id, messages.origin_device_id) > (?4, ?5, ?6))
-                 ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?7",
-            )).map_err(map_sql_error)?;
-            let rows = statement.query_map(
-                params![lease.tenant_id, lease.device_id, now, after_created, after_message,
-                    after_origin, sqlite_limit(DELIVERY_POLICY_PAGE)],
-                |row| Ok(DeliveryCandidate {
-                    message_id: row.get(0)?,
-                    origin_device_id: row.get(1)?,
-                    to_session: row.get(2)?,
-                    created_at_ms: row_u64(row, 3)?,
-                }),
-            ).map_err(map_sql_error)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
+            match after_created {
+                Some(after_created) => query_delivery_candidates(
+                    tx, delivery_candidates_sql(true),
+                    params![lease.tenant_id, lease.device_id, now, after_created, after_message,
+                        after_origin, sqlite_limit(DELIVERY_POLICY_PAGE)],
+                ),
+                None => query_delivery_candidates(
+                    tx, delivery_candidates_sql(false),
+                    params![lease.tenant_id, lease.device_id, now,
+                        sqlite_limit(DELIVERY_POLICY_PAGE)],
+                ),
+            }
         })).await;
         #[cfg(test)]
         if !self.faults.delivery_candidates.pass().await {
@@ -188,10 +286,7 @@ impl RelayStore {
         let lease = lease.clone();
         let clock = self.db.clock.clone();
         self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
-            verify_lease(tx, &lease)?;
-            if now >= checked_i64(lease.credential.not_after_ms)? {
-                return Err(StoreError::CredentialExpired);
-            }
+            verify_live_lease(tx, &lease, now)?;
             expire_due(tx, now)?;
             let row = tx.query_row(
                 concat!(
@@ -290,41 +385,18 @@ impl RelayStore {
         let lease = lease.clone();
         let result = self.db.run(move |db| read_transaction(db, |tx, now| {
             verify_live_lease(tx, &lease, now)?;
-            let mut statement = tx.prepare(concat!(
-                "SELECT events.id, events.message_id,
-                        CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_device_id END,
-                        CASE WHEN events.recipient_proof IS NOT NULL THEN messages.to_session_id END
-                 FROM message_events events JOIN messages
-                   ON messages.tenant_id = events.tenant_id AND messages.message_id = events.message_id
-                  AND messages.origin_device_id = events.origin_device_id
-                 WHERE events.tenant_id = ?1 AND events.origin_device_id = ?2
-                   AND messages.origin_device_id = ?2
-                   AND NOT (messages.status IN ",
-                undelivered_statuses!(),
-                " AND messages.expires_at_ms <= ?3)
-                   AND events.id > messages.receipt_cursor_event_id
-                   AND events.receipt_claim_generation IS NULL
-                   AND (?4 IS NULL OR events.id > ?4)
-                   AND events.id = (SELECT MIN(next.id) FROM message_events next
-                     WHERE next.tenant_id = events.tenant_id AND next.message_id = events.message_id
-                       AND next.origin_device_id = events.origin_device_id
-                       AND next.id > messages.receipt_cursor_event_id
-                       AND NOT (next.receipt_claim_generation IS NULL AND
-                         ((next.status = 'expired' AND messages.status IN ('delivered','read'))
-                          OR next.status = 'accepted')))
-                 ORDER BY events.id LIMIT ?5",
-            )).map_err(map_sql_error)?;
-            let rows = statement.query_map(
-                params![lease.tenant_id, lease.device_id, now, after_event_id,
-                    sqlite_limit(RECEIPT_POLICY_PAGE)],
-                |row| Ok(ReceiptCandidate {
-                    event_id: row.get(0)?,
-                    message_id: row.get(1)?,
-                    recipient_device_id: row.get(2)?,
-                    to_session: row.get(3)?,
-                }),
-            ).map_err(map_sql_error)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
+            match after_event_id {
+                Some(after_event_id) => query_receipt_candidates(
+                    tx, receipt_candidates_sql(true),
+                    params![lease.tenant_id, lease.device_id, now, after_event_id,
+                        sqlite_limit(RECEIPT_POLICY_PAGE)],
+                ),
+                None => query_receipt_candidates(
+                    tx, receipt_candidates_sql(false),
+                    params![lease.tenant_id, lease.device_id, now,
+                        sqlite_limit(RECEIPT_POLICY_PAGE)],
+                ),
+            }
         })).await;
         #[cfg(test)]
         if !self.faults.receipt_candidates.pass().await {
