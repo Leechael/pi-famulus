@@ -67,17 +67,27 @@ pub(in crate::intercom) enum Post {
 }
 
 fn classify_endpoint_post(
-    prior: Option<(Vec<u8>, Option<String>)>,
+    prior: Option<(Vec<u8>, i64, Option<String>)>,
     b: &Binding,
+    expiry_horizon: i64,
 ) -> Result<Option<Post>, Unavailable> {
     Ok(match prior {
-        Some((commitment, _)) if commitment != b.commitment => Some(Post::Conflict),
-        Some((_, None)) => Some(Post::Uncertain),
-        Some((_, Some(status))) if status == "delivered" => Some(Post::Recorded(Status::Delivered)),
-        Some((_, Some(status))) if status == "dropped" => Some(Post::Recorded(Status::Dropped)),
+        Some((_, expiry, _)) if expiry < expiry_horizon => None,
+        Some((commitment, _, _)) if commitment != b.commitment => Some(Post::Conflict),
+        Some((_, _, None)) => Some(Post::Uncertain),
+        Some((_, _, Some(status))) if status == "delivered" => {
+            Some(Post::Recorded(Status::Delivered))
+        }
+        Some((_, _, Some(status))) if status == "dropped" => {
+            Some(Post::Recorded(Status::Dropped))
+        }
         Some(_) => return Err(Unavailable),
         None => None,
     })
+}
+
+fn endpoint_post_expiry_horizon(now: u64) -> i64 {
+    i64::try_from(now.saturating_sub(CLOCK_SKEW_MS)).unwrap_or(i64::MAX)
 }
 
 pub(in crate::intercom) struct Pending {
@@ -147,13 +157,15 @@ impl Ledger {
     pub(in crate::intercom) fn endpoint_post(
         &self,
         b: &Binding,
+        now: u64,
     ) -> Result<Option<Post>, Unavailable> {
+        let now = self.observed_now(now)?;
         let prior = self.db.query_row(
-            "SELECT commitment,outcome FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
+            "SELECT commitment,expiry,outcome FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
             params![b.root, b.endpoint.owner, b.origin, b.message_id],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
         ).optional().map_err(|_| Unavailable)?;
-        classify_endpoint_post(prior, b)
+        classify_endpoint_post(prior, b, endpoint_post_expiry_horizon(now))
     }
 
     pub(in crate::intercom) fn reserve_endpoint_post(
@@ -164,12 +176,21 @@ impl Ledger {
     ) -> Result<Post, Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
-        let prior = tx.query_row(
-            "SELECT commitment,outcome FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
+        let expiry_horizon = endpoint_post_expiry_horizon(now);
+        let mut prior = tx.query_row(
+            "SELECT commitment,expiry,outcome FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
             params![b.root, b.endpoint.owner, b.origin, b.message_id],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
         ).optional().map_err(|_| Unavailable)?;
-        let result = if let Some(prior) = classify_endpoint_post(prior, b)? {
+        if matches!(prior, Some((_, expiry, _)) if expiry < expiry_horizon) {
+            tx.execute(
+                "DELETE FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4 AND expiry<?5",
+                params![b.root, b.endpoint.owner, b.origin, b.message_id, expiry_horizon],
+            )
+            .map_err(|_| Unavailable)?;
+            prior = None;
+        }
+        let result = if let Some(prior) = classify_endpoint_post(prior, b, expiry_horizon)? {
             prior
         } else if now >= expiry {
             Post::Conflict

@@ -348,7 +348,7 @@ pub(super) async fn deliver(
         return Ok(Finish::Release);
     }
     let prior = rt
-        .with_ingress(|db| db.endpoint_post(&b))
+        .with_ingress(|db| db.endpoint_post(&b, now))
         .map_err(|_| Invalid)?
         .map_err(|_| Invalid)?;
     match prior {
