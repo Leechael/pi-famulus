@@ -40,6 +40,7 @@ const LIVENESS_TIME: Duration = Duration::from_secs(60);
 const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(5);
 const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(100);
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
+const ABORT_REAP_TIME: Duration = Duration::from_millis(100);
 const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
 const POLL_TIME: Duration = Duration::from_millis(250);
@@ -99,7 +100,11 @@ pub(super) struct Observer {
     #[cfg(test)]
     pub(super) faults: Arc<Faults>,
     #[cfg(test)]
+    pub(super) connect_grant_gate: Arc<Gate>,
+    #[cfg(test)]
     pub(super) request_gate: Arc<Gate>,
+    #[cfg(test)]
+    pub(super) shutdown_gate: Arc<Gate>,
     #[cfg(test)]
     pub(super) write_gate: Arc<Gate>,
     #[cfg(test)]
@@ -418,6 +423,8 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     };
     drop(listener);
     let deadline = Instant::now() + CLEANUP_TIME;
+    #[cfg(test)]
+    relay.observer.shutdown_gate.pass().await;
     shutdown.send_replace(Some(deadline));
     if timeout_at(deadline, async {
         while tasks.join_next().await.is_some() {}
@@ -426,8 +433,16 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     .is_err()
     {
         tasks.abort_all();
+        // Poll canceled handles so their futures drop Store waiters before drain.
+        let reap_deadline = Instant::now() + ABORT_REAP_TIME;
+        let _ = timeout_at(reap_deadline, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
     }
-    timeout_at(deadline, relay.store.drain()).await
+    // Blocking SQLite jobs can outlive their aborted async waiters.
+    let drain_deadline = Instant::now() + CLEANUP_TIME;
+    timeout_at(drain_deadline, relay.store.drain()).await
         .map_err(|_| io::Error::other("relay SQLite worker did not stop in time"))?;
     result
 }
@@ -516,6 +531,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             },
             _ = &mut connect => return,
         };
+        #[cfg(test)]
+        if !self.observer.connect_grant_gate.pass().await {
+            return;
+        }
         if !self.policy.active(&principal) || commit.send(()).is_err() {
             return;
         }
