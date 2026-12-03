@@ -211,6 +211,122 @@ async fn root_revocation_rejects_unexpired_plaintext_delivery_and_ingress() {
     f.stop().await;
 }
 
+#[tokio::test]
+async fn endpoint_post_capacity_returns_signed_drop_so_claim_can_advance() {
+    const CAPACITY: usize = 4096;
+    let mut f = Fixture::start().await;
+    let (joined, member) = add_member(&mut f, "capacity-endpoint-sender");
+    let sender = LinkConfig {
+        root: joined.root_spki.clone(),
+        device: Arc::new(joined.device),
+        credential: member.as_bytes().to_vec(),
+    };
+    let mut cfg = Config {
+        state_dir: f.temp.0.clone(),
+        endpoints: vec![Endpoint {
+            name: "capacity-hook".into(),
+            url: "http://127.0.0.1:9/hook".into(),
+            secret: SECRET.into(),
+            auth: "hmac".into(),
+            relay_plaintext: true,
+        }],
+        ..Config::default()
+    };
+    cfg.remote_messages = "prompt".into();
+    let rt = engine::transport_runtime_on(cfg.clone(), clock());
+    let root = link_config(&cfg);
+    let keys = Arc::new(e2ee::Keys::load(&cfg.state_dir.join("mesh"), &root).unwrap());
+    let handle = make_handle(&cfg, root.clone(), keys);
+    let sender_dir = f.temp.0.join("capacity-endpoint-sender");
+    let manifest = Publisher {
+        state: &sender_dir,
+        root: &sender.root,
+        device: &sender.device,
+        credential: &sender.credential,
+    }
+    .publish_endpoints(NOW, vec![])
+    .unwrap();
+    handle
+        .directory
+        .lock()
+        .unwrap()
+        .refresh(
+            vec![crate::relay::wire::Listed {
+                manifest: base64_encode(&manifest),
+                member: base64_encode(&sender.credential),
+                online: vec![],
+            }],
+            NOW,
+        )
+        .unwrap();
+    let endpoint = endpoints::relay_addresses(&rt, root.device.spki())
+        .unwrap()
+        .remove(0);
+    let route = protocol::Route {
+        endpoint,
+        message_id: "capacity-head".into(),
+        from: Some(SOURCE.into()),
+        created_at_ms: NOW,
+        expires_at_ms: NOW + 100_000,
+    };
+    let submission = protocol::Submission::sign(
+        &sender.root,
+        &sender.device,
+        &sender.credential,
+        route,
+        "body".into(),
+    )
+    .unwrap();
+    let binding = submission
+        .clone()
+        .verify(&sender.root, NOW)
+        .unwrap()
+        .binding();
+    let mut db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..CAPACITY {
+        tx.execute(
+            "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,X'00',?5,NULL)",
+            params![
+                binding.root,
+                binding.endpoint.owner,
+                binding.origin,
+                format!("full-{n}"),
+                (NOW + 100_000) as i64
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+
+    let claim = protocol::Claim {
+        origin: binding.origin.clone(),
+        message_id: binding.message_id.clone(),
+        nonce: uuid::Uuid::new_v4(),
+    };
+    let finish = crate::intercom::relay_link::endpoint::deliver(
+        &rt,
+        &handle,
+        &claim,
+        submission,
+        NOW + 100_000,
+    )
+    .await
+    .expect("capacity must settle the claim instead of releasing its FIFO head");
+    let (receipt, unknown) = finish.parts();
+    assert!(!unknown);
+    assert_eq!(
+        receipt
+            .expect("capacity must produce a terminal signed receipt")
+            .verify(&binding, &sender.root, NOW)
+            .unwrap()
+            .0,
+        protocol::Status::Dropped,
+    );
+    f.stop().await;
+}
+
 async fn wait_status(cfg: &Config, mid: &str, status: &str) -> Value {
     tokio::time::timeout(LIMIT, async {
         loop {

@@ -63,6 +63,7 @@ pub(in crate::intercom) enum Post {
     Recorded(Status),
     Uncertain,
     Conflict,
+    Capacity,
 }
 
 pub(in crate::intercom) struct Pending {
@@ -160,21 +161,22 @@ impl Ledger {
                     )
                     .map_err(|_| Unavailable)?;
                 if count >= PER_ORIGIN {
-                    return Err(Unavailable);
+                    Post::Capacity
+                } else {
+                    tx.execute(
+                        "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+                        params![
+                            b.root,
+                            b.endpoint.owner,
+                            b.origin,
+                            b.message_id,
+                            &b.commitment[..],
+                            expiry as i64
+                        ],
+                    )
+                    .map_err(|_| Unavailable)?;
+                    Post::New
                 }
-                tx.execute(
-                    "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,NULL)",
-                    params![
-                        b.root,
-                        b.endpoint.owner,
-                        b.origin,
-                        b.message_id,
-                        &b.commitment[..],
-                        expiry as i64
-                    ],
-                )
-                .map_err(|_| Unavailable)?;
-                Post::New
             }
         };
         tx.commit().map_err(|_| Unavailable)?;

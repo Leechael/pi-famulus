@@ -376,7 +376,10 @@ pub(super) async fn deliver(
         .map_err(|_| Invalid)?;
     let outcome = match post {
         Post::Recorded(status) => status,
-        Post::Conflict => Status::Dropped,
+        // Neither case can safely POST: conflict violates the durable binding,
+        // while capacity cannot reserve the idempotency record. Settle both so
+        // the relay FIFO advances instead of re-claiming its head forever.
+        Post::Conflict | Post::Capacity => Status::Dropped,
         // A previous process may have made the HTTP request. The result is
         // not known. Never replay it or attest a terminal HTTP result.
         Post::Uncertain => return Ok(Finish::Unknown),

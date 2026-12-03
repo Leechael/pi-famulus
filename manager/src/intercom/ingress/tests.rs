@@ -246,6 +246,57 @@ fn expired_rows_beyond_gc_batch_do_not_block_reused_ids_or_live_capacity() {
 }
 
 #[test]
+fn ledger_read_settles_an_unknown_state_row() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let key = Key {
+        root: "root".into(),
+        origin: "origin".into(),
+        id: "unknown".into(),
+    };
+    let lifetime = Lifetime {
+        created_at_ms: 1_000_000,
+        expires_at_ms: 1_000_200,
+    };
+    let semantics = Semantics {
+        target: "pi/target",
+        from: "pi/origin",
+        reply_to: "pi/origin",
+        mode: "bypass",
+        body: "body",
+        lifetime,
+    };
+    let path = PathTaken::Direct {
+        generation: 1,
+        epoch: "epoch".into(),
+    };
+    let Reservation::New(attempt) = db
+        .reserve(key.clone(), &semantics, path.clone(), lifetime.created_at_ms)
+        .unwrap()
+    else {
+        panic!("expected a new reservation")
+    };
+    assert_eq!(db.finish(&attempt, Err(true)).unwrap(), None);
+    assert_eq!(
+        db.reserve(key.clone(), &semantics, path.clone(), lifetime.created_at_ms)
+            .unwrap(),
+        Reservation::Existing(None),
+        "ambiguous injection must persist as state=1"
+    );
+    assert!(
+        db.read(&attempt.local_id, &attempt.target, lifetime.created_at_ms)
+            .unwrap()
+            .is_some(),
+        "an authenticated read must settle a state=1 row"
+    );
+    assert_eq!(
+        db.reserve(key, &semantics, path, lifetime.created_at_ms)
+            .unwrap(),
+        Reservation::Existing(Some(Proven::Read))
+    );
+}
+
+#[test]
 fn ingress_ledger_reopen_conflict_and_inclusive_expiry() {
     let dir = crate::relay::tests::TempDir::new();
     let mut db = Ledger::open(&dir.0).unwrap();
