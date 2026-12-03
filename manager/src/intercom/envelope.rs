@@ -302,17 +302,19 @@ pub(crate) fn open_with_gate(
     now_ms: u64,
     reserve: impl FnOnce() -> bool,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
-    let parsed = match parse_envelope(envelope) {
+    let parsed = match parse_envelope(envelope).and_then(|parsed| {
+        verify_signature(&parsed, expected_recipient, sender)?;
+        parsed
+            .routing
+            .validate_for_open(sender.credential_not_after_ms)?;
+        Ok(parsed)
+    }) {
         Ok(parsed) => parsed,
         Err(error) => {
             prekeys.observe_and_prune(now_ms);
             return Err(error);
         }
     };
-    verify_signature(&parsed, expected_recipient, sender)?;
-    parsed
-        .routing
-        .validate_for_open(sender.credential_not_after_ms)?;
     let (private_key, effective_now) = prekeys
         .key_for_open_at(
             parsed.suite,
@@ -1350,36 +1352,66 @@ mod tests {
 
     #[test]
     fn every_open_attempt_prunes_all_keys_past_retention() {
-        let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
-        fixture
-            .ring
-            .current_or_rotate(
-                &fixture.recipient.device,
-                fixture.recipient.credential.as_bytes(),
-                fixture.recipient.authority.root_spki(),
-                fixture.now + PREKEY_LIFETIME_MS,
-            )
-            .unwrap();
-        let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
+        for case in ["parse", "signature", "routing"] {
+            let mut fixture = Fixture::new(14 * PREKEY_LIFETIME_MS);
+            fixture
+                .ring
+                .current_or_rotate(
+                    &fixture.recipient.device,
+                    fixture.recipient.credential.as_bytes(),
+                    fixture.recipient.authority.root_spki(),
+                    fixture.now + PREKEY_LIFETIME_MS,
+                )
+                .unwrap();
+            let retain_until = fixture.prekey.not_after_ms() + QUEUE_TTL_MS + 2 * CLOCK_SKEW_MS;
+            let (envelope, expected) = match case {
+                "parse" => (b"malformed".to_vec(), EnvelopeError::Malformed),
+                "signature" => {
+                    let mut envelope = fixture
+                        .seal(fixture.routing_at(fixture.now))
+                        .as_bytes()
+                        .to_vec();
+                    let signature = offsets(&envelope).signature;
+                    envelope[signature] ^= 1;
+                    (envelope, EnvelopeError::InvalidSignature)
+                }
+                "routing" => {
+                    let mut routing = fixture.routing_at(fixture.now);
+                    routing.expires_at_ms = routing.created_at_ms - 1;
+                    (
+                        fixture
+                            .seal_without_prekey_time_check(routing)
+                            .as_bytes()
+                            .to_vec(),
+                        EnvelopeError::InvalidTimes,
+                    )
+                }
+                _ => unreachable!(),
+            };
 
-        assert_eq!(
-            open(
-                b"malformed",
-                fixture.prekey.device_id(),
-                &fixture.sender_device,
-                &mut fixture.ring,
-                retain_until,
-            ),
-            Err(EnvelopeError::Malformed)
-        );
-        assert!(matches!(
-            fixture.ring.key_for_open(
-                fixture.prekey.suite(),
-                &fixture.prekey.prekey_id(),
-                fixture.now,
-            ),
-            Err(PrekeyError::PrekeyUnavailable)
-        ));
+            assert_eq!(
+                open(
+                    &envelope,
+                    fixture.prekey.device_id(),
+                    &fixture.sender_device,
+                    &mut fixture.ring,
+                    retain_until,
+                ),
+                Err(expected),
+                "wrong {case} failure",
+            );
+            assert!(
+                matches!(
+                    fixture.ring.key_for_open(
+                        fixture.prekey.suite(),
+                        &fixture.prekey.prekey_id(),
+                        fixture.now,
+                    ),
+                    Err(PrekeyError::PrekeyUnavailable)
+                ),
+                "{case} failure did not prune retained keys",
+            );
+        }
     }
 
     #[test]
