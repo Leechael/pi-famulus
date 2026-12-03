@@ -9,6 +9,7 @@ use tokio::time::Instant;
 #[derive(Default)]
 pub(in crate::relay) struct Faults {
     pub(in crate::relay) connect: Pause,
+    pub(in crate::relay) connect_canceled: BlockingPause,
     pub(in crate::relay) ready_write: Pause,
     pub(in crate::relay) delivery_candidates: Pause,
     pub(in crate::relay) claim_delivery: Pause,
@@ -41,6 +42,36 @@ pub(in crate::relay) struct ReceiptCandidate {
 #[cfg(test)]
 #[derive(Default)]
 pub(in crate::relay) struct Pause(Mutex<Option<Barrier>>);
+
+#[cfg(test)]
+type BlockingBarrier = (oneshot::Sender<()>, mpsc::Receiver<()>);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::relay) struct BlockingPause(Mutex<Option<BlockingBarrier>>);
+
+#[cfg(test)]
+impl BlockingPause {
+    pub(in crate::relay) fn arm(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (arrived, waiting) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        assert!(self
+            .0
+            .lock()
+            .unwrap()
+            .replace((arrived, released))
+            .is_none());
+        (waiting, release)
+    }
+
+    fn pass(&self) {
+        let barrier = self.0.lock().unwrap().take();
+        if let Some((arrived, release)) = barrier {
+            let _ = arrived.send(());
+            let _ = release.recv();
+        }
+    }
+}
 
 #[cfg(test)]
 impl Pause {
@@ -486,6 +517,8 @@ impl RelayStore {
             .map_err(|_| StoreError::Unavailable)?;
         let inner = self.db.inner.clone();
         let clock = self.db.clock.clone();
+        #[cfg(test)]
+        let faults = self.faults.clone();
         let (report, result) = oneshot::channel();
         let (received, delivery) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
@@ -534,7 +567,12 @@ impl RelayStore {
                 Ok(lease)
             });
             let undelivered = result.as_ref().ok().cloned();
-            if report.send(result).is_err() || delivery.blocking_recv().is_err() {
+            let abandoned = report.send(result).is_err();
+            #[cfg(test)]
+            if abandoned {
+                faults.connect_canceled.pass();
+            }
+            if abandoned || delivery.blocking_recv().is_err() {
                 let Some(lease) = undelivered else { return };
                 let _ = run_with_busy_retry(&mut db, |db| {
                     disconnect_device(db, &lease, &clock)

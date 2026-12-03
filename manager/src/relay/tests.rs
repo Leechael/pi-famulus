@@ -72,7 +72,9 @@ pub(crate) struct Fixture {
     events: mpsc::Receiver<Phase>,
     accept_faults: mpsc::UnboundedSender<std::io::ErrorKind>,
     faults: Arc<Faults>,
+    connect_grant_gate: Arc<Gate>,
     pub(crate) request_gate: Arc<Gate>,
+    shutdown_gate: Arc<Gate>,
     pub(crate) write_gate: Arc<Gate>,
     pub(crate) db: PathBuf,
     clock: Clock,
@@ -143,7 +145,9 @@ impl Fixture {
         let (obs, events) = mpsc::channel(64);
         let (accept_faults, injected) = mpsc::unbounded_channel();
         let faults = Arc::new(Faults::default());
+        let connect_grant_gate = Arc::new(Gate::default());
         let request_gate = Arc::new(Gate::default());
+        let shutdown_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
         let task = tokio::spawn(serve::run(
             listener,
@@ -155,7 +159,9 @@ impl Fixture {
                 Observer {
                     events: Some(obs),
                     faults: faults.clone(),
+                    connect_grant_gate: connect_grant_gate.clone(),
                     request_gate: request_gate.clone(),
+                    shutdown_gate: shutdown_gate.clone(),
                     write_gate: write_gate.clone(),
                     accept_faults: Some(tokio::sync::Mutex::new(injected)),
                 },
@@ -169,7 +175,9 @@ impl Fixture {
             events,
             accept_faults,
             faults,
+            connect_grant_gate,
             request_gate,
+            shutdown_gate,
             write_gate,
             db,
             clock,
@@ -228,14 +236,18 @@ impl Fixture {
         ).unwrap()
     }
 
-    pub(crate) async fn stop(mut self) -> Vec<Phase> {
+    async fn stop_result(mut self) -> std::io::Result<Vec<Phase>> {
         self.stop.send(()).unwrap();
-        self.task.await.unwrap().unwrap();
+        let result = self.task.await.unwrap();
         let mut remaining = Vec::new();
         while let Some(phase) = self.events.recv().await {
             remaining.push(phase);
         }
-        remaining
+        result.map(|()| remaining)
+    }
+
+    pub(crate) async fn stop(self) -> Vec<Phase> {
+        self.stop_result().await.unwrap()
     }
 }
 
@@ -316,6 +328,40 @@ async fn relay_listener_retries_accept_errors_without_stopping_peers() {
         while f.events.recv().await.unwrap() != Phase::AcceptRetry {}
         f.stop().await;
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_shutdown_gives_sqlite_drain_a_fresh_deadline_after_abort() {
+    let fixture = Fixture::start().await;
+    let (grant_waiting, _hold_grant) = fixture.connect_grant_gate.arm();
+    let (canceled_waiting, release_worker) = fixture.faults.connect_canceled.arm();
+    let mut socket = fixture
+        .dial(&fixture.mesh.device, fixture.pin)
+        .await
+        .unwrap();
+    socket
+        .send(text(hello(
+            &fixture.root(),
+            fixture.mesh.credential.as_bytes(),
+        )))
+        .await
+        .unwrap();
+    grant_waiting.await.unwrap();
+
+    tokio::time::pause();
+    let (shutdown_waiting, start_shutdown) = fixture.shutdown_gate.arm();
+    let shutdown = tokio::spawn(fixture.stop_result());
+    shutdown_waiting.await.unwrap();
+    start_shutdown.send(true).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(2_001)).await;
+    canceled_waiting.await.unwrap();
+    release_worker.send(()).unwrap();
+
+    shutdown
+        .await
+        .unwrap()
+        .expect("relay SQLite worker did not receive a fresh drain deadline");
 }
 
 #[tokio::test]
