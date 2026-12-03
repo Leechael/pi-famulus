@@ -418,6 +418,73 @@ fn crashed_native_alias_is_republished_by_regular_sync_without_user_repair() {
     }
 }
 
+// Regression: an exhausted bounded reconciliation pass must continue without
+// consuming another daemon-clock scan tick.
+#[test]
+fn incomplete_alias_reconciliation_continues_without_another_clock_tick() {
+    let mut fixture = Fixture::new();
+    fixture.start_with(
+        &[],
+        &[("PI_FAMULUS_TEST_ALIAS_RECONCILE_LIMIT", "1")],
+    );
+    let _plugins = (0..3)
+        .map(|i| fixture.plugin(&format!("continuation-{i}"), "busy"))
+        .collect::<Vec<_>>();
+
+    // Wake the periodic scan once. The synthetic one-start-per-pass limit
+    // forces two incomplete passes; publication must finish without another
+    // clock advance.
+    fixture.let_pass(3_000);
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        let published = fs::read_dir(fixture.root.join(".claude/sessions"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| fs::read(entry.path()).ok())
+            .filter_map(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .filter(|entry| {
+                entry["sessionId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("pi/continuation-"))
+            })
+            .count();
+        if published == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "incomplete alias reconciliation waited for another clock tick: published={published}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// Regression: one permanently wedged alias must not starve later rows or keep
+// the bounded reconciliation call from returning to its periodic scan loop.
+#[test]
+fn hanging_alias_does_not_starve_later_publications_or_the_scan_loop() {
+    let mut fixture = Fixture::new();
+    fixture.start_with(&[], &[("PI_FAMULUS_TEST_ALIAS_HANG_ID", "pi/a-hanging")]);
+    let _plugins = ["a-hanging", "later-one", "later-two"]
+        .into_iter()
+        .map(|id| fixture.plugin(id, "busy"))
+        .collect::<Vec<_>>();
+
+    // One clock step starts the scan. `let_pass` also waits until the scanner
+    // returns and arms its next tick, proving the reconcile call is bounded.
+    fixture.let_pass(3_000);
+    let ids = fs::read_dir(fixture.root.join(".claude/sessions"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .filter_map(|entry| entry["sessionId"].as_str().map(str::to_owned))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!ids.contains("pi/a-hanging"));
+    assert!(ids.contains("pi/later-one"), "later alias was starved: {ids:?}");
+    assert!(ids.contains("pi/later-two"), "later alias was starved: {ids:?}");
+}
+
 #[test]
 fn native_aliases_do_not_reintroduce_retired_default_64_process_cap() {
     let mut fixture = Fixture::new();

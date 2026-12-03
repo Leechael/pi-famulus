@@ -771,11 +771,21 @@ pub(super) async fn source_unpublished(rt: &Shared, id: &str, owner: u64, epoch:
 }
 
 #[cfg(unix)]
+/// Finish reconciliation as consecutive wall-clock-bounded batches. An
+/// incomplete batch continues immediately instead of depending on a scan tick
+/// registered only after the batch returned.
 pub(super) async fn reconcile_aliases(rt: &Shared) -> Result<(), String> {
+    let mut failed = HashSet::new();
+    while !reconcile_alias_batch(rt, &mut failed).await? {}
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn reconcile_alias_batch(rt: &Shared, failed: &mut HashSet<String>) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
     let _pass = rt.native.alias_reconcile.lock().await;
     if *rt.closing.borrow() {
-        return Ok(());
+        return Ok(true);
     }
     if let Err(error) = reconcile_base(rt).await {
         eprintln!("intercom native base: {error}");
@@ -826,11 +836,24 @@ pub(super) async fn reconcile_aliases(rt: &Shared) -> Result<(), String> {
         .await;
     let directory = namespace().await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    #[cfg(feature = "test-clock")]
+    let startup_limit = std::env::var("PI_FAMULUS_TEST_ALIAS_RECONCILE_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok());
+    #[cfg(not(feature = "test-clock"))]
+    let startup_limit: Option<usize> = None;
+    let mut startups = 0;
     for row in desired {
-        if *rt.closing.borrow() || tokio::time::Instant::now() >= deadline {
-            break;
+        if *rt.closing.borrow() {
+            return Ok(true);
         }
         let id = str_field(&row, "id").to_string();
+        if failed.contains(&id) {
+            continue;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
         let source = source_identity(&row, &rt.machine);
         let fence = rt
             .native
@@ -898,9 +921,14 @@ pub(super) async fn reconcile_aliases(rt: &Shared) -> Result<(), String> {
             }
         } else {
             // Keep the predecessor fenced through the replacement's readiness.
+            if startup_limit.is_some_and(|limit| startups >= limit) {
+                return Ok(false);
+            }
+            startups += 1;
             let next = match spawn_alias(rt, &row, &directory, source, deadline).await {
                 Ok(alias) => alias,
                 Err(error) => {
+                    failed.insert(id.clone());
                     eprintln!("intercom alias {id:?}: {error}; retrying at next sync");
                     continue;
                 }
@@ -920,9 +948,14 @@ pub(super) async fn reconcile_aliases(rt: &Shared) -> Result<(), String> {
             continue;
         }
         // Bind and validate a replacement before withdrawing the working predecessor.
+        if startup_limit.is_some_and(|limit| startups >= limit) {
+            return Ok(false);
+        }
+        startups += 1;
         let next = match spawn_alias(rt, &row, &directory, source, deadline).await {
             Ok(alias) => alias,
             Err(error) => {
+                failed.insert(id.clone());
                 eprintln!("intercom alias {id:?}: {error}; retrying at next sync");
                 continue;
             }
@@ -949,7 +982,7 @@ pub(super) async fn reconcile_aliases(rt: &Shared) -> Result<(), String> {
             let _ = updates.try_send(json!({"_activate":true}));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -1059,6 +1092,11 @@ async fn spawn_alias(
 ) -> Result<Alias, String> {
     use std::os::unix::fs::MetadataExt;
     let id = str_field(row, "id").to_string();
+    #[cfg(feature = "test-clock")]
+    if std::env::var("PI_FAMULUS_TEST_ALIAS_HANG_ID").ok().as_deref() == Some(id.as_str()) {
+        tokio::time::sleep_until(deadline).await;
+        return Err("alias startup timed out".into());
+    }
     let registry_dir = super::super::config::home().join(".claude/sessions");
     ensure_directory(&registry_dir)?;
     let generation = uuid::Uuid::new_v4().to_string();
