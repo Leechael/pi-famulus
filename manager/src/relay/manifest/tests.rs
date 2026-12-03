@@ -239,6 +239,32 @@ fn publish_e2ee_rejects_expired_prekey_without_reserving_sequence() {
 }
 
 #[test]
+fn publish_e2ee_rejects_not_yet_valid_member_without_reserving_sequence() {
+    let now = 1_000_000;
+    let temp = TempDir::new();
+    let state = temp.0.join("mesh");
+    let mesh = RootAuthority::init(&state, "machine", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+    let root = mesh.authority.root_spki();
+    let credential = mesh.credential.as_bytes();
+    let announcement = PrekeyRing::default()
+        .current_or_rotate(&mesh.device, credential, root, now)
+        .unwrap();
+    let publisher = Publisher {
+        state: &state,
+        root,
+        device: &mesh.device,
+        credential,
+    };
+    assert!(publisher
+        .publish_e2ee(now - 1, vec![row("pi/target")], &announcement)
+        .is_err());
+    assert!(
+        !state.join("relay-manifest.sequence").exists(),
+        "invalid member presentation burned a manifest sequence",
+    );
+}
+
+#[test]
 fn relay_directory_isolates_invalid_member_manifest() {
     let temp = TempDir::new();
     let state = temp.0.join("mesh");
