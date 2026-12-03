@@ -1283,6 +1283,65 @@ async fn sqlite_store_event_proof_constraint_matches_status_contract() {
     }
 }
 
+#[test]
+fn sqlite_store_v3_refused_events_require_recipient_proof() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(include_str!("migrations/001_initial.sql"))
+        .unwrap();
+    connection
+        .execute_batch(include_str!(
+            "migrations/002_global_maintenance_indexes.sql"
+        ))
+        .unwrap();
+    connection
+        .execute_batch(include_str!("migrations/003_origin_scoped_messages.sql"))
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO tenants VALUES ('tenant', 0);
+             INSERT INTO devices(
+                tenant_id, device_id, credential_not_after_ms, last_seen_at_ms
+             ) VALUES
+                ('tenant', 'sender', 10000, 0),
+                ('tenant', 'recipient', 10000, 0);
+             INSERT INTO sessions(
+                tenant_id, session_id, owner_device_id, name, harness,
+                metadata_json, online, last_seen_at_ms
+             ) VALUES ('tenant', 'pi/recipient', 'recipient', NULL, 'pi', '{}', 1, 0);
+             INSERT INTO messages(
+                tenant_id, message_id, origin_device_id, to_session_id,
+                to_device_id, from_mode, payload, status, sender_not_after_ms,
+                sender_not_before_ms, sender_credential, signed_created_at_ms,
+                signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                created_at_ms, updated_at_ms, expires_at_ms
+             ) VALUES (
+                'tenant', 'refused-event', 'sender', 'pi/recipient', 'recipient',
+                'session', X'41', 'refused', 10000, 0, X'01', 1000, 5000, 5000,
+                zeroblob(32), 1000, 1000, 5000
+             );",
+        )
+        .unwrap();
+    assert!(connection
+        .execute(
+            "INSERT INTO message_events(
+                tenant_id,message_id,status,actor_device_id,detail_json,at_ms,
+                origin_device_id,recipient_proof
+             ) VALUES ('tenant','refused-event','refused',NULL,'{}',1000,'sender',NULL)",
+            [],
+        )
+        .is_err());
+    connection
+        .execute(
+            "INSERT INTO message_events(
+                tenant_id,message_id,status,actor_device_id,detail_json,at_ms,
+                origin_device_id,recipient_proof
+             ) VALUES ('tenant','refused-event','refused',NULL,'{}',1000,'sender',X'01')",
+            [],
+        )
+        .unwrap();
+}
+
 // migration safety: build the deployed v4 schema from migrations 1-4 rather
 // than relabeling a database whose tables and indexes were already rebuilt by v5.
 #[tokio::test]
@@ -3118,6 +3177,70 @@ async fn sqlite_store_manifest_requires_exact_lease_credential_and_limits_expiry
     assert_eq!(
         store.list_sessions(&lease).await.unwrap().manifests,
         [signed.evidence]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_store_manifest_credential_epochs_allow_renewal_and_reject_downgrade() {
+    let path = TestPath::new("manifest-credential-epoch");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let old = store
+        .connect(
+            device("tenant", "owner", 5_000),
+            ConnectionId("old".into()),
+        )
+        .await
+        .unwrap();
+    store
+        .replace_sessions(&old, manifest_fixture(&old, 100, vec![session("pi/old")]))
+        .await
+        .unwrap();
+
+    let renewed = store
+        .connect(
+            device("tenant", "owner", 10_000),
+            ConnectionId("renewed".into()),
+        )
+        .await
+        .unwrap();
+    let renewal = manifest_fixture(&renewed, 1, vec![session("pi/renewed")]);
+    store
+        .replace_sessions(&renewed, renewal.clone())
+        .await
+        .expect("newer credential epoch permits a reset sequence");
+
+    let downgrade = store
+        .connect(
+            device("tenant", "owner", 5_000),
+            ConnectionId("downgrade".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .replace_sessions(
+                &downgrade,
+                manifest_fixture(&downgrade, 101, vec![session("pi/downgraded")]),
+            )
+            .await,
+        Err(StoreError::ManifestConflict)
+    );
+    let renewed_again = store
+        .connect(
+            device("tenant", "owner", 10_000),
+            ConnectionId("renewed-again".into()),
+        )
+        .await
+        .unwrap();
+    store
+        .replace_sessions(&renewed_again, renewal.clone())
+        .await
+        .expect("rejected downgrade did not replace the pinned renewal");
+    assert_eq!(
+        store.list_sessions(&renewed_again).await.unwrap().manifests,
+        [renewal.evidence]
     );
 }
 

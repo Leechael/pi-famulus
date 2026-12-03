@@ -46,11 +46,18 @@ fn open_private_file(path: &Path) -> Result<File, StoreError> {
 }
 
 #[cfg(unix)]
+fn database_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+#[cfg(unix)]
 fn harden_database_sidecars(path: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
     for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{}", path.display(), suffix));
-        match std::fs::metadata(&sidecar) {
+        let sidecar = database_sidecar_path(path, suffix);
+        match std::fs::symlink_metadata(&sidecar) {
             Ok(metadata) if metadata.is_file() => {
                 std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
                     .map_err(|_| StoreError::Unavailable)?;
@@ -309,7 +316,7 @@ fn open_unlocked_database_for_test(path: &Path) -> Result<Inner, StoreError> {
 
 fn configure_database(connection: &Connection) -> Result<(), StoreError> {
     connection
-        .execute_batch("PRAGMA foreign_keys = ON;")
+        .execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")
         .map_err(map_sql_error)?;
     let journal_mode: String = connection
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -928,18 +935,33 @@ impl Store for SqliteStore {
                 return Err(StoreError::InvalidInput);
             }
             let sequence = evidence.sequence.to_be_bytes();
-            let prior: Option<(Vec<u8>, bool)> = transaction.query_row(
-                "SELECT sequence, (signed_expires_at_ms = ?3 AND signed_bytes = ?4
+            let prior: Option<(Vec<u8>, Vec<u8>, i64, bool)> = transaction.query_row(
+                "SELECT sequence, signer_credential, signer_not_after_ms,
+                    (signed_expires_at_ms = ?3 AND signed_bytes = ?4
                      AND signer_credential = ?5 AND signer_not_before_ms = ?6 AND signer_not_after_ms = ?7)
                  FROM device_manifests WHERE tenant_id = ?1 AND device_id = ?2",
                 params![lease.tenant_id, lease.device_id, expiry, evidence.signed_bytes,
                     evidence.signer_credential.signed_bytes, not_before, not_after],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             ).optional().map_err(map_sql_error)?;
-            if let Some((prior_sequence, identical)) = prior {
-                let prior_sequence: [u8; 8] = prior_sequence.try_into().map_err(|_| StoreError::Corrupt)?;
-                if sequence < prior_sequence || (sequence == prior_sequence && !identical) {
-                    return Err(StoreError::ManifestConflict);
+            if let Some((prior_sequence, prior_credential, prior_not_after, identical)) = prior {
+                if now < prior_not_after {
+                    if prior_credential.as_slice()
+                        != evidence.signer_credential.signed_bytes.as_slice()
+                    {
+                        if not_after <= prior_not_after {
+                            return Err(StoreError::ManifestConflict);
+                        }
+                    } else {
+                        let prior_sequence: [u8; 8] = prior_sequence
+                            .try_into()
+                            .map_err(|_| StoreError::Corrupt)?;
+                        if sequence < prior_sequence
+                            || (sequence == prior_sequence && !identical)
+                        {
+                            return Err(StoreError::ManifestConflict);
+                        }
+                    }
                 }
             }
             transaction.execute(
@@ -1642,6 +1664,54 @@ mod tests {
             Err(StoreError::Busy)
         ));
         drop(second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_store_sidecar_paths_preserve_non_utf8_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let path = PathBuf::from(std::ffi::OsString::from_vec(b"relay-\xff.sqlite3".to_vec()));
+        assert_eq!(
+            database_sidecar_path(&path, "-wal").as_os_str().as_bytes(),
+            b"relay-\xff.sqlite3-wal"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_store_sidecar_hardening_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = crate::relay::tests::TempDir::new();
+        let path = dir.0.join("relay.sqlite3");
+        let target = dir.0.join("target");
+        std::fs::write(&target, b"target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, database_sidecar_path(&path, "-wal")).unwrap();
+
+        assert_eq!(
+            harden_database_sidecars(&path),
+            Err(StoreError::Unavailable)
+        );
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn sqlite_store_enables_secure_delete() {
+        let dir = crate::relay::tests::TempDir::new();
+        let path = dir.0.join("relay.sqlite3");
+        let connection = Connection::open(path).unwrap();
+        configure_database(&connection).unwrap();
+        assert_eq!(
+            connection
+                .query_row("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[test]

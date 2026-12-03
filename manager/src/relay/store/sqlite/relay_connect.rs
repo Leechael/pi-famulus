@@ -70,8 +70,8 @@ impl RelayStore {
         Ok(self.db.claim(lease, 0, 1, true).await?.pop())
     }
 
-    /// Recheck immediately before starting the writer while the actor holds
-    /// the principal slot, so a replacement cannot commit during the write.
+    /// Recheck immediately before the actor verifies its principal generation
+    /// and starts the writer.
     pub(in crate::relay) async fn authorize_outbound(
         &self,
         lease: &ConnectionLease,
@@ -212,7 +212,9 @@ impl RelayStore {
                 let post_grant = checked_i64(clock.now_ms())?.max(now);
                 if post_grant >= bounds.1 {
                     drop(tx);
-                    persist_store_time_at_least(db, &clock, post_grant)?;
+                    run_with_busy_retry(db, |db| {
+                        persist_store_time_at_least(db, &clock, post_grant)
+                    })?;
                     return Err(StoreError::CredentialExpired);
                 }
                 advance_store_time_floor(&tx, post_grant)?;
