@@ -52,6 +52,67 @@ fn endpoint_posts_survive_expiry_and_skew_with_recorded_or_uncertain_outcomes() 
 }
 
 #[test]
+fn expired_endpoint_posts_beyond_gc_batch_do_not_block_reused_ids() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let now = 2_000_000_u64;
+    let stale_expiry = now - CLOCK_SKEW_MS - 1;
+    let owner = "a".repeat(64);
+    let tx = db.db.transaction().unwrap();
+    for n in 0..GC_BATCH {
+        tx.execute(
+            "INSERT INTO endpoint_post VALUES ('root',?1,'origin',?2,X'01',?3,NULL)",
+            params![owner, format!("stale-{n}"), (stale_expiry - 1) as i64],
+        )
+        .unwrap();
+    }
+    tx.execute(
+        "INSERT INTO endpoint_post VALUES ('root',?1,'origin','reused',X'01',?2,NULL)",
+        params![owner, stale_expiry as i64],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    db.floor(now).unwrap();
+    assert_eq!(
+        db.db
+            .query_row("SELECT COUNT(*) FROM endpoint_post", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1,
+        "bounded GC did not leave the target row behind"
+    );
+
+    let reused = Binding {
+        root: "root".into(),
+        endpoint: Address {
+            id: "webhook/hook".into(),
+            owner,
+            generation: uuid::Uuid::new_v4(),
+        },
+        origin: "origin".into(),
+        message_id: "reused".into(),
+        commitment: [2; 32],
+    };
+    assert!(
+        db.endpoint_post(&reused, now).unwrap().is_none(),
+        "an expired row left beyond bounded GC was still visible"
+    );
+    assert!(matches!(
+        db.reserve_endpoint_post(&reused, now + 100, now).unwrap(),
+        Post::New
+    ));
+    let stored: (Vec<u8>, i64) = db
+        .db
+        .query_row(
+            "SELECT commitment,expiry FROM endpoint_post
+             WHERE root='root' AND owner=?1 AND origin='origin' AND id=?2",
+            params![reused.endpoint.owner, reused.message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, (vec![2; 32], (now + 100) as i64));
+}
+
+#[test]
 fn receipt_outbox_fifo_cap_and_reconnect() {
     let dir = crate::relay::tests::TempDir::new();
     let mut db = Ledger::open(&dir.0).unwrap();
