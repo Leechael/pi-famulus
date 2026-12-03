@@ -71,6 +71,39 @@ pub(super) fn maintain(
 
 pub(crate) const ENDPOINT_POLICY_PAGE: usize = 64;
 
+pub(crate) fn endpoint_candidates_sql(after: bool) -> &'static str {
+    if after {
+        "SELECT i.position, i.endpoint_id, i.origin_device_id, i.message_id
+         FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
+            AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
+            AND e.endpoint_generation=i.endpoint_generation
+         JOIN device_manifests m ON m.tenant_id=e.tenant_id AND m.device_id=e.owner_device_id
+         WHERE i.tenant_id=?1 AND i.owner_device_id=?2 AND i.expires_at_ms>?3
+            AND e.expires_at_ms>?3 AND m.signer_credential=?6 AND i.submission IS NOT NULL
+            AND (i.claim_generation IS NULL OR i.claim_generation<>?4 OR i.claim_connection<>?5)
+            AND i.position>?7
+            AND NOT EXISTS (SELECT 1 FROM endpoint_inbox p
+                WHERE p.tenant_id=i.tenant_id AND p.owner_device_id=i.owner_device_id
+                  AND p.endpoint_id=i.endpoint_id AND p.endpoint_generation=i.endpoint_generation
+                  AND p.position<i.position AND p.expires_at_ms>?3 AND p.submission IS NOT NULL)
+         ORDER BY i.position LIMIT ?8"
+    } else {
+        "SELECT i.position, i.endpoint_id, i.origin_device_id, i.message_id
+         FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
+            AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
+            AND e.endpoint_generation=i.endpoint_generation
+         JOIN device_manifests m ON m.tenant_id=e.tenant_id AND m.device_id=e.owner_device_id
+         WHERE i.tenant_id=?1 AND i.owner_device_id=?2 AND i.expires_at_ms>?3
+            AND e.expires_at_ms>?3 AND m.signer_credential=?6 AND i.submission IS NOT NULL
+            AND (i.claim_generation IS NULL OR i.claim_generation<>?4 OR i.claim_connection<>?5)
+            AND NOT EXISTS (SELECT 1 FROM endpoint_inbox p
+                WHERE p.tenant_id=i.tenant_id AND p.owner_device_id=i.owner_device_id
+                  AND p.endpoint_id=i.endpoint_id AND p.endpoint_generation=i.endpoint_generation
+                  AND p.position<i.position AND p.expires_at_ms>?3 AND p.submission IS NOT NULL)
+         ORDER BY i.position LIMIT ?7"
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct EndpointCandidate {
     pub(crate) position: i64,
@@ -85,6 +118,17 @@ pub(crate) struct EndpointState {
     pub(crate) endpoint: String,
     pub(crate) receipt: Option<crate::relay::endpoint::Receipt>,
     pub(crate) unknown: bool,
+}
+
+fn query_endpoint_candidates(
+    tx: &Transaction<'_>, sql: &str, params: impl rusqlite::Params,
+) -> Result<Vec<EndpointCandidate>, StoreError> {
+    let mut statement = tx.prepare(sql).map_err(map_sql_error)?;
+    let rows = statement.query_map(params, |row| Ok(EndpointCandidate {
+        position: row.get(0)?, endpoint: row.get(1)?, origin: row.get(2)?,
+        message_id: row.get(3)?,
+    })).map_err(map_sql_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
 }
 
 mod inbox {
@@ -178,31 +222,19 @@ mod inbox {
             self.run(move |database| read_transaction(database, |tx, now| {
                 verify_live_lease(tx, &lease, now)?;
                 let generation = checked_i64(lease.generation)?;
-                let mut statement = tx.prepare(
-                    "SELECT i.position, i.endpoint_id, i.origin_device_id, i.message_id
-                     FROM endpoint_inbox i JOIN endpoint_directory e ON e.tenant_id=i.tenant_id
-                        AND e.owner_device_id=i.owner_device_id AND e.endpoint_id=i.endpoint_id
-                        AND e.endpoint_generation=i.endpoint_generation
-                     JOIN device_manifests m ON m.tenant_id=e.tenant_id AND m.device_id=e.owner_device_id
-                     WHERE i.tenant_id=?1 AND i.owner_device_id=?2 AND i.expires_at_ms>?3
-                        AND e.expires_at_ms>?3 AND m.signer_credential=?6 AND i.submission IS NOT NULL
-                        AND (i.claim_generation IS NULL OR i.claim_generation<>?4 OR i.claim_connection<>?5)
-                        AND (?7 IS NULL OR i.position>?7)
-                        AND NOT EXISTS (SELECT 1 FROM endpoint_inbox p
-                            WHERE p.tenant_id=i.tenant_id AND p.owner_device_id=i.owner_device_id
-                              AND p.endpoint_id=i.endpoint_id AND p.endpoint_generation=i.endpoint_generation
-                              AND p.position<i.position AND p.expires_at_ms>?3 AND p.submission IS NOT NULL)
-                     ORDER BY i.position LIMIT ?8",
-                ).map_err(map_sql_error)?;
-                let rows = statement.query_map(
-                    params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
-                        lease.credential.signed_bytes, after_position, sqlite_limit(ENDPOINT_POLICY_PAGE)],
-                    |row| Ok(EndpointCandidate {
-                        position: row.get(0)?, endpoint: row.get(1)?, origin: row.get(2)?,
-                        message_id: row.get(3)?,
-                    }),
-                ).map_err(map_sql_error)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
+                match after_position {
+                    Some(after_position) => query_endpoint_candidates(
+                        tx, endpoint_candidates_sql(true),
+                        params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
+                            lease.credential.signed_bytes, after_position,
+                            sqlite_limit(ENDPOINT_POLICY_PAGE)],
+                    ),
+                    None => query_endpoint_candidates(
+                        tx, endpoint_candidates_sql(false),
+                        params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
+                            lease.credential.signed_bytes, sqlite_limit(ENDPOINT_POLICY_PAGE)],
+                    ),
+                }
             })).await
         }
 

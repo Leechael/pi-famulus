@@ -11,7 +11,8 @@ use std::time::Duration;
 
 pub(in crate::relay) mod endpoints;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
+const CANDIDATE_SEEK_INDEXES: &str = include_str!("migrations/007_candidate_seek_indexes.sql");
 const ENDPOINT_UNKNOWN: &str = include_str!("migrations/006_endpoint_unknown.sql");
 const STORE_HARDENING: &str = include_str!("migrations/005_store_hardening.sql");
 const ENDPOINTS: &str = include_str!("migrations/004_endpoint_inbox.sql");
@@ -471,6 +472,22 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
                 .map_err(map_migration_error)?;
             tx.execute(
                 "INSERT INTO schema_migrations VALUES (6, ?1)",
+                [crate::proto::now_ms() as i64],
+            )
+            .map_err(map_migration_error)?;
+            tx.commit().map_err(map_migration_error)
+        })?;
+        current = 6;
+    }
+    if current < 7 {
+        run_with_busy_retry(connection, |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            tx.execute_batch(CANDIDATE_SEEK_INDEXES)
+                .map_err(map_migration_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (7, ?1)",
                 [crate::proto::now_ms() as i64],
             )
             .map_err(map_migration_error)?;
