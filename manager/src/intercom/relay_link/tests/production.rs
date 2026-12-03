@@ -602,7 +602,7 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let session = rt.state.lock().unwrap().sessions.remove(TARGET).unwrap();
     assert_eq!(
         rt.inject_replay(verified, &label, &frame).await,
-        replay::InjectionOutcome::ProvenNoWrite
+        replay::InjectionOutcome::RetryableNoWrite
     );
     rt.state.lock().unwrap().sessions.insert(TARGET.into(), session);
     let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();

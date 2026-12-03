@@ -197,6 +197,19 @@ impl Runtime {
         InjectionOutcome::ProvenNoWrite
     }
 
+    async fn reject_missing_replay(
+        &self,
+        verified: &Verified,
+        target: &str,
+    ) -> InjectionOutcome {
+        self.settle_replay_rejection(verified, target, "dropped").await;
+        if matches!(verified.path, PathTaken::Relay { .. }) {
+            InjectionOutcome::RetryableNoWrite
+        } else {
+            InjectionOutcome::ProvenNoWrite
+        }
+    }
+
     pub(super) async fn inject_replay(&self, verified: Verified, label: &str, frame: &Value) -> InjectionOutcome {
         use InjectionOutcome::*;
 
@@ -216,7 +229,7 @@ impl Runtime {
             None => self.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
         };
         let Some(row) = row.filter(|row| self.local_agent(row)) else {
-            return self.reject_replay(&verified, target, "dropped").await;
+            return self.reject_missing_replay(&verified, target).await;
         };
         let semantics = Semantics {
             target,
