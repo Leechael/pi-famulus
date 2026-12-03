@@ -54,6 +54,9 @@ jobs:
   # Lint gate: clippy warnings fail the build. Each OS compiles its own cfg
   # branches (Unix handover, macOS proc_pidinfo, Windows job objects), so a
   # Linux-only run would miss most of the platform code.
+  # macOS lints on Intel for every event: the manager has no target_arch cfg,
+  # so ARM64 would lint the same code, and hosted ARM64 jobs are sometimes
+  # never acquired by a runner (GitHub cancels them after 15 minutes).
   clippy:
     needs: pi-matrix
     if: needs.pi-matrix.outputs.rust == 'true'
@@ -61,12 +64,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, macos-15-intel, windows-latest]
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"}]' || '[{"os":"macos-15-intel"}]') }}
+        os: [ubuntu-24.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    # Share one hosted macOS slot per run; Linux and Windows stay parallel.
+    # Share one hosted macOS slot per run (PR number for PRs, run id otherwise,
+    # so a push and a publish of the same commit do not queue behind each
+    # other); Linux and Windows stay parallel.
     concurrency:
-      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha) || format('clippy-{0}-{1}', github.run_id, matrix.os) }}
+      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.run_id) || format('clippy-{0}-{1}', github.run_id, matrix.os) }}
       queue: max
     defaults:
       run:
@@ -210,9 +214,15 @@ jobs:
             'extension-windows': extension,
             e2e: rust || extension || evalHarness,
           };
+          // A cancelled family stays fatal: non-PR runs are the only ARM64
+          // macOS coverage and publish needs the darwin-arm64 package. Name the
+          // likely cause so the remedy (re-run failed jobs) is obvious.
           for (const [name, run] of Object.entries(wanted)) {
             const expected = run ? 'success' : 'skipped';
-            assert.equal(results[name]?.result, expected, `${name} must be ${expected}`);
+            const hint = results[name]?.result === 'cancelled'
+              ? ' (got cancelled: if a macOS job shows "not acquired by Runner", GitHub had no hosted runner for it; re-run failed jobs)'
+              : '';
+            assert.equal(results[name]?.result, expected, `${name} must be ${expected}${hint}`);
           }
           NODE
 
@@ -232,7 +242,7 @@ jobs:
         exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"},{"os":"ubuntu-24.04-arm"}]' || '[{"os":"macos-15-intel"}]') }}
     runs-on: ${{ matrix.os }}
     concurrency:
-      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.sha) || format('e2e-{0}-{1}', github.run_id, matrix.os) }}
+      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.run_id) || format('e2e-{0}-{1}', github.run_id, matrix.os) }}
       queue: max
     defaults:
       run:
