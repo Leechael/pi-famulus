@@ -68,9 +68,9 @@ CREATE TABLE message_events (
     receipt_claim_generation INTEGER,
     receipt_claim_nonce BLOB,
     CHECK (
-      (status IN ('delivered','read')
+      (status IN ('delivered','read','refused')
           AND recipient_proof IS NOT NULL AND length(recipient_proof) > 0)
-      OR (status IN ('queued','accepted','held','unknown','refused','denied','dropped','expired')
+      OR (status IN ('queued','accepted','held','unknown','denied','dropped','expired')
           AND recipient_proof IS NULL)
     ),
     FOREIGN KEY (tenant_id, origin_device_id, message_id) REFERENCES messages(tenant_id, origin_device_id, message_id) ON DELETE CASCADE
