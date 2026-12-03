@@ -1,4 +1,55 @@
 use super::*;
+use crate::relay::endpoint::{Address, Binding, Status};
+
+#[test]
+fn endpoint_posts_survive_expiry_and_skew_with_recorded_or_uncertain_outcomes() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let expiry = 1_000_000;
+    let binding = |id: &str, commitment| Binding {
+        root: "root".into(),
+        endpoint: Address {
+            id: "webhook/hook".into(),
+            owner: "a".repeat(64),
+            generation: uuid::Uuid::new_v4(),
+        },
+        origin: "origin".into(),
+        message_id: id.into(),
+        commitment,
+    };
+    let recorded = binding("recorded", [1; 32]);
+    let uncertain = binding("uncertain", [2; 32]);
+    assert!(matches!(
+        db.reserve_endpoint_post(&recorded, expiry, expiry - 1).unwrap(),
+        Post::New
+    ));
+    db.complete_endpoint_post(&recorded, Status::Delivered).unwrap();
+    assert!(matches!(
+        db.reserve_endpoint_post(&uncertain, expiry, expiry - 1).unwrap(),
+        Post::New
+    ));
+
+    assert!(matches!(
+        db.reserve_endpoint_post(&recorded, expiry, expiry).unwrap(),
+        Post::Recorded(Status::Delivered)
+    ));
+    assert!(matches!(
+        db.reserve_endpoint_post(&uncertain, expiry, expiry).unwrap(),
+        Post::Uncertain
+    ));
+    db.floor(expiry + CLOCK_SKEW_MS).unwrap();
+    let count: i64 = db
+        .db
+        .query_row("SELECT COUNT(*) FROM endpoint_post", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2, "endpoint POST evidence was collected inside skew grace");
+    db.floor(expiry + CLOCK_SKEW_MS + 1).unwrap();
+    let count: i64 = db
+        .db
+        .query_row("SELECT COUNT(*) FROM endpoint_post", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "endpoint POST evidence outlived skew grace");
+}
 
 #[test]
 fn receipt_outbox_fifo_cap_and_reconnect() {

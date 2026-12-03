@@ -41,15 +41,15 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 pub(super) fn collect(tx: &Transaction<'_>, now: u64) -> Result<(), Unavailable> {
-    for (table, horizon) in [
-        ("endpoint_post", now),
-        ("endpoint_submission", now.saturating_sub(QUEUE_TTL_MS)),
-        ("endpoint_ingress", now.saturating_sub(QUEUE_TTL_MS)),
+    for (table, horizon, comparison) in [
+        ("endpoint_post", now.saturating_sub(CLOCK_SKEW_MS), "<"),
+        ("endpoint_submission", now.saturating_sub(QUEUE_TTL_MS), "<="),
+        ("endpoint_ingress", now.saturating_sub(QUEUE_TTL_MS), "<="),
     ] {
         tx.execute(
             &format!(
                 "DELETE FROM {table} WHERE rowid IN
-            (SELECT rowid FROM {table} WHERE expiry<=?1 ORDER BY expiry LIMIT ?2)"
+            (SELECT rowid FROM {table} WHERE expiry{comparison}?1 ORDER BY expiry LIMIT ?2)"
             ),
             params![horizon as i64, GC_BATCH],
         )
@@ -64,6 +64,20 @@ pub(in crate::intercom) enum Post {
     Uncertain,
     Conflict,
     Capacity,
+}
+
+fn classify_endpoint_post(
+    prior: Option<(Vec<u8>, Option<String>)>,
+    b: &Binding,
+) -> Result<Option<Post>, Unavailable> {
+    Ok(match prior {
+        Some((commitment, _)) if commitment != b.commitment => Some(Post::Conflict),
+        Some((_, None)) => Some(Post::Uncertain),
+        Some((_, Some(status))) if status == "delivered" => Some(Post::Recorded(Status::Delivered)),
+        Some((_, Some(status))) if status == "dropped" => Some(Post::Recorded(Status::Dropped)),
+        Some(_) => return Err(Unavailable),
+        None => None,
+    })
 }
 
 pub(in crate::intercom) struct Pending {
@@ -130,6 +144,18 @@ impl Ledger {
         Ok(out)
     }
 
+    pub(in crate::intercom) fn endpoint_post(
+        &self,
+        b: &Binding,
+    ) -> Result<Option<Post>, Unavailable> {
+        let prior = self.db.query_row(
+            "SELECT commitment,outcome FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
+            params![b.root, b.endpoint.owner, b.origin, b.message_id],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).optional().map_err(|_| Unavailable)?;
+        classify_endpoint_post(prior, b)
+    }
+
     pub(in crate::intercom) fn reserve_endpoint_post(
         &mut self,
         b: &Binding,
@@ -138,45 +164,40 @@ impl Ledger {
     ) -> Result<Post, Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
-        if now >= expiry {
-            return Ok(Post::Conflict);
-        }
-        let prior: Option<(Vec<u8>, Option<String>)> = tx.query_row(
+        let prior = tx.query_row(
             "SELECT commitment,outcome FROM endpoint_post WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
-            params![b.root, b.endpoint.owner, b.origin, b.message_id], |row| Ok((row.get(0)?,row.get(1)?)),
+            params![b.root, b.endpoint.owner, b.origin, b.message_id],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
         ).optional().map_err(|_| Unavailable)?;
-        let result = match prior {
-            Some((c, _)) if c != b.commitment => Post::Conflict,
-            Some((_, None)) => Post::Uncertain,
-            Some((_, Some(s))) if s == "delivered" => Post::Recorded(Status::Delivered),
-            Some((_, Some(s))) if s == "dropped" => Post::Recorded(Status::Dropped),
-            Some(_) => return Err(Unavailable),
-            None => {
-                let count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM (SELECT 1 FROM endpoint_post
+        let result = if let Some(prior) = classify_endpoint_post(prior, b)? {
+            prior
+        } else if now >= expiry {
+            Post::Conflict
+        } else {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM endpoint_post
                     WHERE root=?1 AND owner=?2 AND origin=?3 AND expiry>?4 LIMIT ?5)",
-                        params![b.root, b.endpoint.owner, b.origin, now as i64, PER_ORIGIN],
-                        |r| r.get(0),
-                    )
-                    .map_err(|_| Unavailable)?;
-                if count >= PER_ORIGIN {
-                    Post::Capacity
-                } else {
-                    tx.execute(
-                        "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,NULL)",
-                        params![
-                            b.root,
-                            b.endpoint.owner,
-                            b.origin,
-                            b.message_id,
-                            &b.commitment[..],
-                            expiry as i64
-                        ],
-                    )
-                    .map_err(|_| Unavailable)?;
-                    Post::New
-                }
+                    params![b.root, b.endpoint.owner, b.origin, now as i64, PER_ORIGIN],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Unavailable)?;
+            if count >= PER_ORIGIN {
+                Post::Capacity
+            } else {
+                tx.execute(
+                    "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,NULL)",
+                    params![
+                        b.root,
+                        b.endpoint.owner,
+                        b.origin,
+                        b.message_id,
+                        &b.commitment[..],
+                        expiry as i64
+                    ],
+                )
+                .map_err(|_| Unavailable)?;
+                Post::New
             }
         };
         tx.commit().map_err(|_| Unavailable)?;

@@ -12,7 +12,7 @@ const SECRET: &str = "production-configured-test-secret";
 const BODY: &str = "plaintext only to the explicitly qualified webhook";
 
 #[tokio::test]
-async fn root_revocation_rejects_unexpired_plaintext_delivery_and_ingress() {
+async fn root_revocation_preserves_endpoint_post_evidence_before_rejecting_delivery_and_ingress() {
     let mut f = Fixture::start().await;
     let (joined, member) = add_member(&mut f, "revoked-endpoint-sender");
     let sender = LinkConfig {
@@ -192,7 +192,7 @@ async fn root_revocation_rejects_unexpired_plaintext_delivery_and_ingress() {
         &rt,
         &revoked,
         &claim,
-        submission,
+        submission.clone(),
         NOW + 1000,
     )
     .await
@@ -207,6 +207,64 @@ async fn root_revocation_rejects_unexpired_plaintext_delivery_and_ingress() {
             .0,
         protocol::Status::Dropped,
     );
+
+    let db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO endpoint_post VALUES (?1,?2,?3,?4,?5,?6,'delivered')",
+        params![
+            delivery_binding.root,
+            delivery_binding.endpoint.owner,
+            delivery_binding.origin,
+            delivery_binding.message_id,
+            &delivery_binding.commitment[..],
+            (NOW + 1000) as i64,
+        ],
+    )
+    .unwrap();
+    rt.clock.resume_at(NOW + 1000);
+    let recorded = crate::intercom::relay_link::endpoint::deliver(
+        &rt,
+        &revoked,
+        &claim,
+        submission.clone(),
+        NOW + 1000,
+    )
+    .await
+    .unwrap();
+    let (receipt, unknown) = recorded.parts();
+    assert!(!unknown);
+    assert_eq!(
+        receipt
+            .unwrap()
+            .verify(&delivery_binding, &sender.root, NOW)
+            .unwrap()
+            .0,
+        protocol::Status::Delivered,
+        "recorded HTTP success became a false dropped proof",
+    );
+
+    db.execute(
+        "UPDATE endpoint_post SET outcome=NULL WHERE root=?1 AND owner=?2 AND origin=?3 AND id=?4",
+        params![
+            delivery_binding.root,
+            delivery_binding.endpoint.owner,
+            delivery_binding.origin,
+            delivery_binding.message_id,
+        ],
+    )
+    .unwrap();
+    let uncertain = crate::intercom::relay_link::endpoint::deliver(
+        &rt,
+        &revoked,
+        &claim,
+        submission,
+        NOW + 1000,
+    )
+    .await
+    .unwrap();
+    let (receipt, unknown) = uncertain.parts();
+    assert!(unknown, "an uncertain HTTP POST became a terminal proof");
+    assert!(receipt.is_none());
     assert!(crate::intercom::relay_link::endpoint::verify_ingress(&rt, &signed_ingress).is_err());
     f.stop().await;
 }
