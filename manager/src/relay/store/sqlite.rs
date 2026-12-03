@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-mod endpoints;
+pub(in crate::relay) mod endpoints;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
+const CANDIDATE_SEEK_INDEXES: &str = include_str!("migrations/007_candidate_seek_indexes.sql");
 const ENDPOINT_UNKNOWN: &str = include_str!("migrations/006_endpoint_unknown.sql");
 const STORE_HARDENING: &str = include_str!("migrations/005_store_hardening.sql");
 const ENDPOINTS: &str = include_str!("migrations/004_endpoint_inbox.sql");
@@ -476,6 +477,22 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             .map_err(map_migration_error)?;
             tx.commit().map_err(map_migration_error)
         })?;
+        current = 6;
+    }
+    if current < 7 {
+        run_with_busy_retry(connection, |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            tx.execute_batch(CANDIDATE_SEEK_INDEXES)
+                .map_err(map_migration_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (7, ?1)",
+                [crate::proto::now_ms() as i64],
+            )
+            .map_err(map_migration_error)?;
+            tx.commit().map_err(map_migration_error)
+        })?;
     }
     Ok(())
 }
@@ -516,6 +533,21 @@ fn persist_store_time_at_least(
 
 fn persist_store_time(db: &mut Connection, clock: &Clock) -> Result<i64, StoreError> {
     persist_store_time_at_least(db, clock, 0)
+}
+
+fn read_transaction<T>(
+    db: &mut Connection,
+    operation: impl FnOnce(&Transaction<'_>, i64) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(map_sql_error)?;
+    // Read-only scans may use only the durable horizon. Sampling a newer raw
+    // clock value without persisting it would make rollback revive exclusions.
+    let now = store_time_floor(&tx)?;
+    let result = operation(&tx, now)?;
+    tx.commit().map_err(map_sql_error)?;
+    Ok(result)
 }
 
 fn timed_transaction<T>(
@@ -746,7 +778,6 @@ fn delivery_token(
     }
 }
 
-#[cfg(any(test, feature = "test-clock"))] // Only the in-process relay may use the prepared connect handoff before 4b.
 pub(in crate::relay) mod relay_connect;
 
 fn connect_bounds(

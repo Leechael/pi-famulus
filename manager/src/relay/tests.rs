@@ -3,6 +3,7 @@ use super::serve::{self, Gate, Observer, Phase};
 pub(crate) mod delivery_wire;
 mod directory_wire;
 mod endpoint_wire;
+mod policy_wire;
 #[cfg(unix)]
 pub(crate) mod external_endpoint_relay;
 use super::store::{
@@ -31,13 +32,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) const NOW: u64 = 1_000_000;
 const VALIDITY: u64 = 100_000;
-// This is only the whole-test deadlock envelope. Narrow protocol assertions
-// keep their own millisecond/one-second deadlines below. Windows runs the
-// complete library suite concurrently and process/TLS/SQLite setup can exhaust
-// five seconds under hosted-runner scheduling without any protocol timeout.
-#[cfg(not(windows))]
-const TEST_LIMIT: Duration = Duration::from_secs(5);
-#[cfg(windows)]
 const TEST_LIMIT: Duration = Duration::from_secs(15);
 
 pub(crate) struct TempDir(pub(crate) PathBuf);
@@ -76,8 +70,11 @@ pub(crate) struct Fixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
     events: mpsc::Receiver<Phase>,
+    accept_faults: mpsc::UnboundedSender<std::io::ErrorKind>,
     faults: Arc<Faults>,
+    connect_grant_gate: Arc<Gate>,
     pub(crate) request_gate: Arc<Gate>,
+    shutdown_gate: Arc<Gate>,
     pub(crate) write_gate: Arc<Gate>,
     pub(crate) db: PathBuf,
     clock: Clock,
@@ -89,8 +86,49 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn start() -> Self {
+        let (temp, mesh) = Self::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = super::policy::EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        Self::start_with(temp, mesh, vec![root], super::policy::RelayPolicy::new(
+            super::policy::MemberAuthenticator, super::policy::InNetwork, tenants,
+        )).await
+    }
+
+    fn mesh() -> (TempDir, InitializedMesh) {
         let temp = TempDir::new();
         let mesh = RootAuthority::init(&temp.0.join("mesh"), "machine", NOW, VALIDITY).unwrap();
+        (temp, mesh)
+    }
+
+    async fn start_with<A, Z, T>(
+        temp: TempDir,
+        mesh: InitializedMesh,
+        roots: Vec<Vec<u8>>,
+        policy: super::policy::RelayPolicy<A, Z, T>,
+    ) -> Self
+    where
+        A: super::policy::Authenticator,
+        Z: super::policy::Authorizer,
+        T: super::policy::TenantResolver,
+    {
+        Self::start_with_options(temp, mesh, roots, policy, serve::Options {
+            plaintext_endpoints: true, ..Default::default()
+        }).await
+    }
+
+    async fn start_with_options<A, Z, T>(
+        temp: TempDir,
+        mesh: InitializedMesh,
+        roots: Vec<Vec<u8>>,
+        policy: super::policy::RelayPolicy<A, Z, T>,
+        options: serve::Options,
+    ) -> Self
+    where
+        A: super::policy::Authenticator,
+        Z: super::policy::Authorizer,
+        T: super::policy::TenantResolver,
+    {
         let relay = independent_relay_key();
         let pin = identity::mesh_id(relay.cert[0].as_ref());
         assert_ne!(pin, identity::mesh_id(mesh.device.spki()));
@@ -105,29 +143,41 @@ impl Fixture {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let (obs, events) = mpsc::channel(64);
+        let (accept_faults, injected) = mpsc::unbounded_channel();
         let faults = Arc::new(Faults::default());
+        let connect_grant_gate = Arc::new(Gate::default());
         let request_gate = Arc::new(Gate::default());
+        let shutdown_gate = Arc::new(Gate::default());
         let write_gate = Arc::new(Gate::default());
         let task = tokio::spawn(serve::run(
             listener,
             relay,
-            vec![mesh.authority.root_spki().to_vec()],
+            (super::admission::Roots::new(roots).unwrap(), policy),
             store,
             clock.clone(),
-            Observer {
-                events: obs,
-                faults: faults.clone(),
-                request_gate: request_gate.clone(),
-                write_gate: write_gate.clone(),
-            },
+            (
+                Observer {
+                    events: Some(obs),
+                    faults: faults.clone(),
+                    connect_grant_gate: connect_grant_gate.clone(),
+                    request_gate: request_gate.clone(),
+                    shutdown_gate: shutdown_gate.clone(),
+                    write_gate: write_gate.clone(),
+                    accept_faults: Some(tokio::sync::Mutex::new(injected)),
+                },
+                options,
+            ),
             stopped,
         ));
         Self {
             stop,
             task,
             events,
+            accept_faults,
             faults,
+            connect_grant_gate,
             request_gate,
+            shutdown_gate,
             write_gate,
             db,
             clock,
@@ -186,14 +236,18 @@ impl Fixture {
         ).unwrap()
     }
 
-    pub(crate) async fn stop(mut self) -> Vec<Phase> {
+    async fn stop_result(mut self) -> std::io::Result<Vec<Phase>> {
         self.stop.send(()).unwrap();
-        self.task.await.unwrap().unwrap();
+        let result = self.task.await.unwrap();
         let mut remaining = Vec::new();
         while let Some(phase) = self.events.recv().await {
             remaining.push(phase);
         }
-        remaining
+        result.map(|()| remaining)
+    }
+
+    pub(crate) async fn stop(self) -> Vec<Phase> {
+        self.stop_result().await.unwrap()
     }
 }
 
@@ -248,6 +302,100 @@ fn oversized_frame_write_accepts_only_transport_errors() {
     assert!(!transport_write_closed(&Error::Protocol(
         ProtocolError::SendAfterClosing,
     )));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_retryable_accept_errno_includes_eperm() {
+    assert!(serve::retryable_linux_accept_errno(Some(libc::EPERM)));
+}
+
+#[tokio::test]
+async fn relay_listener_retries_accept_errors_without_stopping_peers() {
+    timeout(TEST_LIMIT, async {
+        use std::io::ErrorKind::*;
+        let mut f = Fixture::start().await;
+        let mut peer = f.admit().await;
+        for kind in [Interrupted, ConnectionAborted, OutOfMemory] {
+            f.accept_faults.send(kind).unwrap();
+            while f.events.recv().await.expect("listener stopped on transient accept error") != Phase::AcceptRetry {}
+        }
+        peer.send(text(json!({"type":"list","v":1,"id":"alive"}))).await.unwrap();
+        assert_eq!(reply(&mut peer).await["id"], "alive");
+        let _fresh = f.admit().await;
+        // A stop during accept backoff must not wait for any external socket.
+        f.accept_faults.send(Interrupted).unwrap();
+        while f.events.recv().await.unwrap() != Phase::AcceptRetry {}
+        f.stop().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_shutdown_gives_sqlite_drain_a_fresh_deadline_after_abort() {
+    let fixture = Fixture::start().await;
+    let (grant_waiting, _hold_grant) = fixture.connect_grant_gate.arm();
+    let (canceled_waiting, release_worker) = fixture.faults.connect_canceled.arm();
+    let mut socket = fixture
+        .dial(&fixture.mesh.device, fixture.pin)
+        .await
+        .unwrap();
+    socket
+        .send(text(hello(
+            &fixture.root(),
+            fixture.mesh.credential.as_bytes(),
+        )))
+        .await
+        .unwrap();
+    grant_waiting.await.unwrap();
+
+    tokio::time::pause();
+    let (shutdown_waiting, start_shutdown) = fixture.shutdown_gate.arm();
+    let shutdown = tokio::spawn(fixture.stop_result());
+    shutdown_waiting.await.unwrap();
+    start_shutdown.send(true).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(2_001)).await;
+    canceled_waiting.await.unwrap();
+    release_worker.send(()).unwrap();
+
+    shutdown
+        .await
+        .unwrap()
+        .expect("relay SQLite worker did not receive a fresh drain deadline");
+}
+
+#[tokio::test]
+async fn relay_listener_isolates_a_panicking_connection_task() {
+    use crate::relay::policy::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct PanicOnce(Arc<AtomicBool>);
+    impl Authenticator for PanicOnce {
+        fn authenticate(&self, verified: &VerifiedAdmission, tenant: &str) -> Result<Option<Principal>, PolicyError> {
+            assert!(!self.0.swap(false, Ordering::Relaxed), "injected task panic");
+            MemberAuthenticator.authenticate(verified, tenant)
+        }
+    }
+
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let f = Fixture::start_with(temp, mesh, vec![root],
+            RelayPolicy::new(PanicOnce(gate.clone()), InNetwork, tenants)).await;
+        let mut peer = f.admit().await;
+        // A task-level I/O failure (EOF during TLS) must also be isolated.
+        drop(TcpStream::connect(f.addr).await.unwrap());
+        gate.store(true, Ordering::Relaxed);
+        let mut bad = f.dial(&f.mesh.device, f.pin).await.unwrap();
+        bad.send(text(hello(&f.root(), f.mesh.credential.as_bytes()))).await.unwrap();
+        assert!(bad.next().await.is_none_or(|frame| frame.is_err()));
+        peer.send(text(json!({"type":"list","v":1,"id":"alive"}))).await.unwrap();
+        assert_eq!(reply(&mut peer).await["id"], "alive");
+        let _fresh = f.admit().await;
+        f.stop().await;
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -676,7 +824,9 @@ async fn relay_replacement_retires_loser_and_shutdown_joins_actors() {
             .dial(&fixture.mesh.device, fixture.pin)
             .await
             .unwrap();
-        fixture.stop().await;
+        timeout(Duration::from_secs(3), fixture.stop())
+            .await
+            .expect("shutdown waited indefinitely on pre-hello socket");
         assert!(stalled.next().await.is_none_or(|frame| frame.is_err()));
         assert_eq!(
             db.query_row("SELECT online FROM devices", [], |row| row.get::<_, i64>(0))

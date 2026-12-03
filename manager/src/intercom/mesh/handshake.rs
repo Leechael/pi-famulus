@@ -861,7 +861,6 @@ impl PreWebSocket {
 
     /// Any input (or EOF) after the one hello, before the relay opens the
     /// application phase, ends admission. Pending consumes no decrypted byte.
-    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) async fn early_input(&mut self) {
         let _ = self.io.read(&mut [0]).await;
     }
@@ -1142,8 +1141,13 @@ async fn server_websocket_upgrade_on(
         let upgrade_tx = upgrade_tx.clone();
         async move {
             let mut response = Response::new(Empty::<Bytes>::new());
-            let result = if valid_websocket_request(&request, path) {
-                let key = request.headers()[SEC_WEBSOCKET_KEY].as_bytes();
+            let websocket_accept = request.headers().get(SEC_WEBSOCKET_KEY)
+                .filter(|_| valid_websocket_request(&request, path))
+                .and_then(|key| {
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                    hyper::header::HeaderValue::from_str(&accept).ok()
+                });
+            let result = if let Some(accept) = websocket_accept {
                 *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
                 response.headers_mut().insert(
                     CONNECTION,
@@ -1153,22 +1157,17 @@ async fn server_websocket_upgrade_on(
                     UPGRADE,
                     hyper::header::HeaderValue::from_static("websocket"),
                 );
-                response.headers_mut().insert(
-                    SEC_WEBSOCKET_ACCEPT,
-                    hyper::header::HeaderValue::from_str(
-                        &tokio_tungstenite::tungstenite::handshake::derive_accept_key(key),
-                    )
-                    .expect("WebSocket accept is ASCII"),
-                );
+                response.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
                 Ok(hyper::upgrade::on(request))
             } else {
                 *response.status_mut() = StatusCode::BAD_REQUEST;
                 Err(HandshakeError::Protocol)
             };
-            if let Some(upgrade_tx) = upgrade_tx.lock().expect("upgrade lock poisoned").take() {
+            let mut sender = upgrade_tx.lock().map_err(|_| std::io::Error::other("WebSocket upgrade unavailable"))?;
+            if let Some(upgrade_tx) = sender.take() {
                 let _ = upgrade_tx.send(result);
             }
-            Ok::<_, std::convert::Infallible>(response)
+            Ok::<_, std::io::Error>(response)
         }
     });
     let mut http = hyper::server::conn::http1::Builder::new();
@@ -1193,10 +1192,16 @@ async fn server_websocket_upgrade_on(
 
 const RELAY_PATH: &str = "/relay/v1";
 
-#[cfg(any(test, feature = "test-clock"))] // No production listener activation.
 pub(crate) struct RelayTls(TlsEstablished);
 
-#[cfg(any(test, feature = "test-clock"))]
+pub(crate) struct VerifiedRelayPeer(Vec<u8>);
+
+impl VerifiedRelayPeer {
+    pub(crate) fn spki(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl RelayTls {
     pub(crate) async fn accept(
         tcp: TcpStream,
@@ -1210,8 +1215,8 @@ impl RelayTls {
         Ok(Self(tls))
     }
 
-    pub(crate) fn peer_spki(&self) -> &[u8] {
-        &self.0.peer_spki
+    pub(crate) fn peer(&self) -> VerifiedRelayPeer {
+        VerifiedRelayPeer(self.0.peer_spki.clone())
     }
 
     pub(crate) async fn upgrade(self, deadline: Instant) -> Result<PreWebSocket, HandshakeError> {

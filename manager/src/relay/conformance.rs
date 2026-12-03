@@ -1,9 +1,11 @@
 //! Test-clock-only seam for the external conformance adapter. The manager
 //! never calls this listener; it is bound to a private loopback port.
 use super::{
+    admission::Roots,
     client::{Client, DialError},
     manifest::{self, Publisher, Row},
-    serve::{self, Observer},
+    policy::{EnrolledTenants, InNetwork, MemberAuthenticator, RelayPolicy},
+    serve::{self, Observer, Options},
     store::{
         recipient_receipt::{Binding, Status},
         sqlite::SqliteStore,
@@ -32,7 +34,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     task::JoinHandle,
     time::timeout,
 };
@@ -72,21 +74,22 @@ impl Listener {
             listener.local_addr().unwrap()
         ))
         .unwrap();
+        let mut tenants = EnrolledTenants::default();
+        for root in &roots {
+            tenants.enroll(root, identity::fingerprint(root)).unwrap();
+        }
+        let admission = (
+            Roots::new(roots).unwrap_or_else(|_| panic!("invalid conformance roots")),
+            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants),
+        );
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(serve::run(
             listener,
             certified,
-            roots,
+            admission,
             store,
             clock.clone(),
-            Observer {
-                events: mpsc::channel(1).0,
-                faults: Arc::default(),
-                #[cfg(test)]
-                request_gate: Arc::default(),
-                #[cfg(test)]
-                write_gate: Arc::default(),
-            },
+            (Observer::default(), Options::default()),
             stopped,
         ));
         Self {
