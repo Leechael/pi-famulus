@@ -31,7 +31,14 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) const NOW: u64 = 1_000_000;
 const VALIDITY: u64 = 100_000;
+// This is only the whole-test deadlock envelope. Narrow protocol assertions
+// keep their own millisecond/one-second deadlines below. Windows runs the
+// complete library suite concurrently and process/TLS/SQLite setup can exhaust
+// five seconds under hosted-runner scheduling without any protocol timeout.
+#[cfg(not(windows))]
 const TEST_LIMIT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const TEST_LIMIT: Duration = Duration::from_secs(15);
 
 pub(crate) struct TempDir(pub(crate) PathBuf);
 
