@@ -151,9 +151,31 @@ impl DeliveryPolicyScan {
     }
 }
 
+struct ReceiptPolicyScan {
+    after_event_id: Option<i64>,
+    resume_at: Instant,
+}
+
+impl ReceiptPolicyScan {
+    fn new() -> Self {
+        Self { after_event_id: None, resume_at: Instant::now() }
+    }
+
+    fn completed(&mut self) {
+        self.after_event_id = None;
+        self.resume_at = Instant::now() + DENIED_SCAN_BACKOFF;
+    }
+
+    fn reset(&mut self) {
+        self.after_event_id = None;
+        self.resume_at = Instant::now();
+    }
+}
+
 struct ConnectionPushState {
     retired: watch::Receiver<bool>,
     delivery: DeliveryPolicyScan,
+    receipt: ReceiptPolicyScan,
 }
 
 struct ActorSlot {
@@ -707,6 +729,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let mut push_state = ConnectionPushState {
             retired,
             delivery: DeliveryPolicyScan::new(),
+            receipt: ReceiptPolicyScan::new(),
         };
         let expires = lease.credential().not_after_ms;
         let mut ping_at = Instant::now() + PING_TIME;
@@ -831,8 +854,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     ) -> bool {
         // Receipt-only claim first: dense delivery streams never consume its
         // allowance or jump ahead of the oldest eligible receipt.
-        self.push_receipt(socket, lease, principal, slot, generation, &mut state.retired)
-            .await
+        self.push_receipt(socket, lease, principal, slot, generation, state).await
             && self.push_delivery(socket, lease, principal, slot, generation, state).await
     }
 
@@ -868,16 +890,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             _ => return false,
         };
         if candidates.is_empty() {
-            state.delivery.completed();
+            if state.delivery.after.is_some() {
+                state.delivery.completed();
+            }
             return true;
         }
         let full_page = candidates.len() == DELIVERY_POLICY_PAGE;
         let mut claimed = None;
         for candidate in candidates {
-            state.delivery.after = Some(candidate.clone());
             // Check tenant activity only for an actual candidate, not idle polls.
             if !self.policy.active(principal) {
-                return true;
+                return false;
             }
             if !self.policy.allows(principal, Action::Deliver {
                 origin: Some(&candidate.origin_device_id),
@@ -886,11 +909,12 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 message_id: &candidate.message_id,
                 kind: DeliveryKind::Device,
             }) {
+                state.delivery.after = Some(candidate);
                 continue;
             }
             match tokio::time::timeout(
                 RPC_TIME,
-                self.store.claim_delivery(lease, candidate),
+                self.store.claim_delivery(lease, candidate.clone()),
             )
             .await
             {
@@ -898,7 +922,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     claimed = Some(attempt);
                     break;
                 }
-                Ok(Ok(None)) => continue,
+                Ok(Ok(None)) => {
+                    state.delivery.after = Some(candidate);
+                    continue;
+                }
                 Ok(Err(StoreError::Busy)) => return true,
                 _ => return false,
             }
@@ -944,7 +971,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         principal: &Principal,
         slot: &PrincipalSlot,
         generation: &ConnectionId,
-        retired: &mut watch::Receiver<bool>,
+        state: &mut ConnectionPushState,
     ) -> bool {
         let Ok(_capacity) = self.receipt_budget.try_acquire() else {
             return true;
@@ -952,55 +979,62 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if !self.generation_current(slot, generation).await {
             return false;
         }
-        let mut after_event_id = None;
-        let attempt = loop {
-            let candidates = match tokio::time::timeout(
-                RPC_TIME,
-                self.store.receipt_candidates(lease, after_event_id),
-            ).await {
-                Ok(Ok(candidates)) => candidates,
-                Ok(Err(StoreError::Busy)) => return true,
-                _ => return false,
-            };
-            if candidates.is_empty() {
-                return true;
+        if Instant::now() < state.receipt.resume_at {
+            return true;
+        }
+        let candidates = match tokio::time::timeout(
+            RPC_TIME,
+            self.store.receipt_candidates(lease, state.receipt.after_event_id),
+        ).await {
+            Ok(Ok(candidates)) => candidates,
+            Ok(Err(StoreError::Busy)) => return true,
+            _ => return false,
+        };
+        if candidates.is_empty() {
+            if state.receipt.after_event_id.is_some() {
+                state.receipt.completed();
             }
-            let full_page = candidates.len() == RECEIPT_POLICY_PAGE;
-            let mut claimed = None;
-            for candidate in candidates {
-                after_event_id = Some(candidate.event_id);
-                if !self.policy.active(principal) {
-                    return true;
+            return true;
+        }
+        let full_page = candidates.len() == RECEIPT_POLICY_PAGE;
+        let mut claimed = None;
+        for candidate in candidates {
+            if !self.policy.active(principal) {
+                return false;
+            }
+            if !self.policy.allows(principal, Action::Deliver {
+                origin: candidate.recipient_device_id.as_deref(),
+                target_device: lease.device_id(),
+                target: candidate.to_session.as_deref(),
+                message_id: &candidate.message_id,
+                kind: DeliveryKind::DeviceReceipt,
+            }) {
+                state.receipt.after_event_id = Some(candidate.event_id);
+                continue;
+            }
+            match tokio::time::timeout(
+                RPC_TIME,
+                self.store.claim_receipt(lease, candidate.clone()),
+            ).await {
+                Ok(Ok(Some(Outbound::Receipt(attempt)))) => {
+                    claimed = Some(attempt);
+                    break;
                 }
-                if !self.policy.allows(principal, Action::Deliver {
-                    origin: candidate.recipient_device_id.as_deref(),
-                    target_device: lease.device_id(),
-                    target: candidate.to_session.as_deref(),
-                    message_id: &candidate.message_id,
-                    kind: DeliveryKind::DeviceReceipt,
-                }) {
+                Ok(Ok(None)) => {
+                    state.receipt.after_event_id = Some(candidate.event_id);
                     continue;
                 }
-                match tokio::time::timeout(
-                    RPC_TIME,
-                    self.store.claim_receipt(lease, candidate),
-                ).await {
-                    Ok(Ok(Some(Outbound::Receipt(attempt)))) => {
-                        claimed = Some(attempt);
-                        break;
-                    }
-                    Ok(Ok(None)) => continue,
-                    Ok(Err(StoreError::Busy)) => return true,
-                    _ => return false,
-                }
+                Ok(Err(StoreError::Busy)) => return true,
+                _ => return false,
             }
-            if let Some(attempt) = claimed {
-                break attempt;
-            }
+        }
+        let Some(attempt) = claimed else {
             if !full_page {
-                return true;
+                state.receipt.completed();
             }
+            return true;
         };
+        state.receipt.reset();
         if !matches!(
             tokio::time::timeout(
                 RPC_TIME,
@@ -1021,7 +1055,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if !self.generation_current(slot, generation).await
             || self.now() >= lease.credential().not_after_ms
             || !self.policy.active(principal)
-            || !self.established_write(socket, frame, retired).await
+            || !self.established_write(socket, frame, &mut state.retired).await
         {
             return false;
         }
