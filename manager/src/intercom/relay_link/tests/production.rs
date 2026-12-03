@@ -875,6 +875,7 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         NOW,
     ).unwrap();
     let collision_delivery = make_delivery(&newer, "local-origin-collision", &pinned);
+    let collision_wire = serde_json::to_vec(&collision_delivery).unwrap();
     let collision = json!({"id":SOURCE,"harness":"pi"});
     let local_sender = {
         let state = rt.state.lock().unwrap();
@@ -918,6 +919,18 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     );
     collision_lanes.shutdown().await;
     rt.state.lock().unwrap().sessions.remove(SOURCE);
+    assert!(
+        e2ee::validate(
+            &rt,
+            &handle,
+            &keys,
+            &serde_json::from_slice(&collision_wire).unwrap(),
+        )
+        .await
+        .is_err(),
+        "terminal refusal allowed a second HPKE open",
+    );
+    assert!(rx.try_recv().is_err(), "refused replay reached local injection");
     let (third_link, _third) = install_mesh(&rt, third.device.spki(), &third.root, "third", SOURCE);
     let (_, _, _, local_collision) = e2ee::validate(
         &rt,

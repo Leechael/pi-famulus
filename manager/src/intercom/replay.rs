@@ -182,7 +182,7 @@ impl Runtime {
             self.emit_replay_receipt(&verified.key, target, &verified.path, boundary, status)
                 .await;
         }
-        if matches!(verified.path, PathTaken::Relay { .. }) {
+        if status != "refused" && matches!(verified.path, PathTaken::Relay { .. }) {
             let _ = self.with_ingress(|ledger| ledger.release_open(&verified.key));
         }
     }

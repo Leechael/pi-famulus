@@ -341,6 +341,23 @@ pub(super) async fn deliver(
     if !h.active_config(rt) {
         return Ok(Finish::Release);
     }
+    let prior = rt
+        .with_ingress(|db| db.endpoint_post(&b))
+        .map_err(|_| Invalid)?
+        .map_err(|_| Invalid)?;
+    match prior {
+        Some(Post::Recorded(status)) => {
+            return Ok(Finish::Proven(Box::new(Receipt::sign(
+                b,
+                status,
+                &p.device,
+                &p.credential,
+            )?)));
+        }
+        Some(Post::Uncertain) => return Ok(Finish::Unknown),
+        Some(Post::Conflict) | None => {}
+        Some(Post::New | Post::Capacity) => return Err(Invalid),
+    }
     let permitted = match h.peer_permission(rt, &verified.member().spki) {
         Ok(permitted) => permitted,
         Err(_) => return Ok(Finish::Release),
