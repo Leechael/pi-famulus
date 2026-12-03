@@ -263,8 +263,10 @@ impl Relay {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep_until(deadline) => return,
             _ = socket.early_input() => {
-                // Drop any prepared commit sender before a peer can stall the close write.
+                // Drop prepared Store and principal-slot ownership before a
+                // peer can stall the close write.
                 drop(grant);
+                drop(actor);
                 let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
                 return;
             }
@@ -304,6 +306,7 @@ impl Relay {
             // Commit is irreversible. No publication and no restoration of
             // the stale incumbent; closing its retire sender fences it.
             actor.take();
+            drop(actor);
             self.discard_lease(&lease, &shutdown).await;
             return;
         }
@@ -623,8 +626,8 @@ impl Relay {
         if !matches!(
             tokio::time::timeout(RPC_TIME, self.store.authorize_outbound(lease, &token)).await,
             Ok(Ok(true))
-        ) || self.now() >= deadline.min(lease.credential().not_after_ms)
-            || !self.generation_current(slot, generation).await
+        ) || !self.generation_current(slot, generation).await
+            || self.now() >= deadline.min(lease.credential().not_after_ms)
             || !self.established_write(socket, frame, retired).await
         {
             // Fenced disconnect clears any still-owned claim; a replacement
