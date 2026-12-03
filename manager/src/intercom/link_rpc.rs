@@ -153,7 +153,7 @@ pub(super) async fn send_on(
     mid: &str,
     fence: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<Value, String> {
-    let (generation, connected) = {
+    let (generation, connected, plaintext_endpoint) = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(link_id) else {
             drop(state);
@@ -171,6 +171,11 @@ pub(super) async fn send_on(
         (
             link.connection.generation,
             link.connection.writer.is_some() && state.mesh.peer_up(&peer_id),
+            state
+                .messages
+                .get(mid)
+                .and_then(|delivery| delivery.target_endpoint.as_ref())
+                .is_some_and(super::plaintext_target),
         )
     };
     if !connected {
@@ -179,8 +184,14 @@ pub(super) async fn send_on(
             json!({"message_id":mid,"status":"unavailable","error":"not connected to peer"}),
         );
     }
-    let request = json!({"type":"send","to":target,"body":body,"reply_to":origin,
+    let mut request = json!({"type":"send","to":target,"body":body,"reply_to":origin,
         "from_mode":mode,"message_id":mid});
+    if !plaintext_endpoint {
+        let created_at_ms = rt.clock.now_ms();
+        request["created_at_ms"] = json!(created_at_ms);
+        request["expires_at_ms"] =
+            json!(created_at_ms.saturating_add(super::prekey::QUEUE_TTL_MS));
+    }
     // Leave headroom for the request id call_on adds.
     if request.to_string().len() + 64 > MAX_FRAME {
         rt.state.lock().unwrap().forget_delivery(mid);
@@ -341,6 +352,71 @@ pub(super) async fn call_on(
     result
 }
 
+pub(super) enum DirectAttempt {
+    NoWrite,
+    Reply(Value),
+    Failed { status: &'static str, error: &'static str },
+}
+
+pub(super) async fn device_attempt(
+    rt: &Runtime, link_id: LinkId, root: &str, selected: Option<u64>, mut request: Value,
+) -> DirectAttempt {
+    use DirectAttempt::*;
+    let unavailable = |error| Failed { status: "unavailable", error };
+    let unknown = || Failed { status: "unknown", error: "direct send outcome unknown" };
+    let id = uuid::Uuid::new_v4().to_string();
+    request["id"] = json!(id);
+    if request.to_string().len() > MAX_FRAME { return unavailable("encoded send frame exceeds limit"); }
+    #[cfg(not(test))]
+    let LinkId::Mesh(peer) = link_id;
+    #[cfg(test)]
+    let LinkId::Mesh(peer) = link_id else { return unavailable("invalid direct route"); };
+    let (tx, rx) = oneshot::channel();
+    let (loss, mut certificate) = oneshot::channel();
+    let generation = {
+        let mut state = rt.state.lock().unwrap();
+        if *rt.stop.borrow() || *rt.closing.borrow() { return unavailable("intercom is shutting down"); }
+        let up = state.mesh.peer_up(&peer);
+        let Some(connection) = state.links.try_get_mut(link_id).map(|link| &mut link.connection) else { return NoWrite; };
+        let Some(writer) = connection.writer.as_ref().filter(|_| up) else { return NoWrite; };
+        if connection.mesh_root != root { return unavailable("direct route root mismatch"); }
+        let generation = connection.generation;
+        match selected {
+            None => return unavailable("direct route changed before admission"),
+            Some(expected) if expected != generation => return NoWrite,
+            Some(_) => {},
+        }
+        match writer.try_send(request.into()) {
+            Ok(()) => {},
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return unavailable("direct queue full"),
+            // The returned packet never entered the generation's writer.
+            // Clear the stale handle so later sends do not repeat this path.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                connection.writer = None;
+                return NoWrite;
+            },
+        }
+        connection.pending.insert((generation, id.clone()), tx);
+        connection.prewrite_loss.insert((generation, id.clone()), loss);
+        generation
+    };
+    let _pending = PendingCall { runtime: rt, link_id, generation, id };
+    let mut stop = rt.stop.subscribe();
+    let mut closing = rt.closing.subscribe();
+    if *stop.borrow() || *closing.borrow() { return unavailable("intercom is shutting down"); }
+    tokio::select! {
+        biased;
+        _ = stop.changed() => unavailable("intercom is shutting down"),
+        _ = closing.changed() => unavailable("intercom is shutting down"),
+        result = rx => match result {
+            Ok(_) if certificate.try_recv().is_ok() => NoWrite,
+            Ok(reply) => Reply(reply),
+            Err(_) => unknown(),
+        },
+        _ = rt.clock.sleep("intercom-send-ack", Duration::from_secs(15)) => unknown(),
+    }
+}
+
 pub(super) const REMOTE_OP_TASKS: usize = 64;
 
 pub(super) fn spawn_remote_op(
@@ -361,19 +437,4 @@ pub(super) fn snapshot_rows(rows: Vec<Value>) -> Vec<Value> {
         })
         .map(super::public_row)
         .collect()
-}
-
-pub(super) fn snapshot_rows_with_webhooks(rt: &Runtime, sessions: Vec<Value>) -> Vec<Value> {
-    let mut rows = snapshot_rows(sessions);
-    for endpoint in &rt.cfg.endpoints {
-        rows.push(json!({
-            "id": format!("webhook/{}", endpoint.name),
-            "name": endpoint.name,
-            "harness": "webhook",
-            "status": "idle",
-            "cwd": "",
-            "plaintext": true
-        }));
-    }
-    rows
 }

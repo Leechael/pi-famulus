@@ -7,11 +7,14 @@
 pub mod cli;
 pub mod config;
 mod deliveries;
+mod endpoints;
 mod delivery;
+pub(crate) mod envelope;
 mod frame;
 mod herdr;
 mod http;
 mod idle;
+mod ingress;
 mod link;
 mod link_rpc;
 mod liveness;
@@ -20,6 +23,9 @@ pub mod mesh;
 pub mod native;
 pub mod port;
 mod engine;
+pub(crate) mod prekey;
+mod replay;
+pub(crate) mod relay_link;
 mod service;
 mod tls;
 mod webhook;
@@ -64,6 +70,8 @@ pub fn carried_dedup() -> Vec<CarriedInjection> {
     CARRIED_DEDUP.lock().unwrap().clone()
 }
 pub type Shared = Arc<Runtime>;
+
+pub(crate) use replay::valid_device_session as device_session_id;
 pub struct Push {
     pub value: Value,
     pub written: Option<oneshot::Sender<Result<(), String>>>,
@@ -104,6 +112,7 @@ pub struct Delivery {
     reply_link: Option<link::LinkId>,
     outbound_link: Option<link::LinkId>,
     pub remote_native: bool,
+    relay_authority: bool,
     pub target_endpoint: Option<Value>,
     pub origin_endpoint: Option<Value>,
     pub reply_endpoint: Option<Value>,
@@ -184,6 +193,7 @@ impl State {
 pub struct Runtime {
     pub cfg: Config,
     pub clock: crate::clock::Clock,
+    persistence: replay::Persistence,
     pub identity: Identity,
     pub machine: String,
     pub state: Mutex<State>,
@@ -421,6 +431,7 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     let (stop, _) = watch::channel(false);
     let (closing, _) = watch::channel(false);
     let runtime = Arc::new(Runtime {
+        persistence: Default::default(),
         cfg,
         clock,
         identity,
@@ -514,6 +525,9 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             mesh::transport::supervise(rt).await;
         }));
     }
+    if let Some(task) = relay_link::start(&runtime) {
+        running.tasks.push(task);
+    }
     Ok(running)
 }
 impl Runtime {
@@ -559,6 +573,11 @@ impl Runtime {
         let mut candidate_routes = HashMap::new();
         let mut remote = Vec::with_capacity(routed.len());
         for (link_id, row) in routed {
+            if plaintext_target(&row)
+                && !row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| self.clock.now_ms() < end)
+            {
+                continue;
+            }
             candidate_routes
                 .entry((
                     str_field(&row, "id").to_string(),
@@ -570,7 +589,10 @@ impl Runtime {
         rows.extend(self.native.list().await);
         herdr::overlay(self, &mut rows).await;
         for ep in &self.cfg.endpoints {
-            rows.push(json!({"id":format!("webhook/{}",ep.name),"name":ep.name,"harness":"webhook","status":"idle","cwd":"","plaintext":true}));
+            let id = format!("webhook/{}",ep.name);
+            if endpoints::local(&self.cfg, &id).is_some() {
+                rows.push(json!({"id":id,"name":ep.name,"harness":"webhook","status":"idle","cwd":"","plaintext":true}));
+            }
         }
         if let Some(machine) = machine {
             // Scope before the merge: a local ID can shadow a peer's row in
@@ -601,7 +623,9 @@ impl Runtime {
         (rows, routes)
     }
     pub async fn directory(&self) -> Vec<Value> {
-        self.directory_with_routes().await.0
+        let mut rows = self.directory_with_routes().await.0;
+        relay_link::merge(self, &mut rows);
+        rows
     }
     pub fn local_agent(&self, row: &Value) -> bool {
         (str_field(row, "machine_id").is_empty() || str_field(row, "machine_id") == self.machine)
@@ -622,7 +646,8 @@ impl Runtime {
         let (rows, routes) = self.directory_for_machine(machine).await;
         let matches: Vec<_> = rows
             .iter()
-            .filter(|v| str_field(v, "id") == to)
+            .filter(|v| str_field(v, "id") == to
+                && (!plaintext_target(v) || !remote_target(v, &self.machine)))
             .cloned()
             .collect();
         let row = match matches.len() {
@@ -673,10 +698,22 @@ impl Runtime {
         id: &str,
         label: &str,
     ) -> Result<(Value, Option<link::LinkId>), String> {
+        // A device-qualified reply must never fall through to a peer that
+        // happens to advertise the fingerprint as a display label, even
+        // when the relay is disconnected.
+        if !id.starts_with("webhook/") && crate::relay::manifest::fingerprint(label) {
+            let state = self.state.lock().unwrap();
+            return state.links.routed_directory_rows().into_iter().find_map(|(link, row)| {
+                (str_field(&row, "id") == id
+                    && state.links.try_get(link).is_some_and(|peer| peer.mesh_fingerprint == label))
+                    .then_some((row, Some(link)))
+            }).ok_or_else(|| format!("unknown session {id}@{label}"));
+        }
         let (rows, routes) = self.directory_with_routes().await;
         let matches: Vec<_> = rows
             .iter()
-            .filter(|v| str_field(v, "id") == id && str_field(v, "machine_id") == label)
+            .filter(|v| str_field(v, "id") == id && (str_field(v, "machine_id") == label
+                || (id.starts_with("webhook/") && str_field(v, "owner_device") == label)))
             .cloned()
             .collect();
         if matches.len() > 1 {
@@ -684,9 +721,15 @@ impl Runtime {
         }
         if let Some(row) = matches.into_iter().next() {
             let link_id = routes
-                .get(&(id.to_string(), label.to_string()))
+                .get(&(id.to_string(), str_field(&row, "machine_id").to_owned()))
                 .copied();
             return Ok((row, link_id));
+        }
+        if id.starts_with("webhook/") {
+            if label == self.machine && endpoints::local(&self.cfg, id).is_some() {
+                return Ok((json!({"id":id,"harness":"webhook","plaintext":true}), None));
+            }
+            return Err(format!("unknown endpoint {id}@{label}"));
         }
         let state = self.state.lock().unwrap();
         match state.links.mesh_for_label(label) {
@@ -712,6 +755,12 @@ impl Runtime {
         self.resolve_with_link(to).await.map(|(row, _)| row)
     }
     pub async fn push(&self, target: &str, value: Value) -> Result<(), String> {
+        self.push_with_outcome(target, value).await.map_err(|(_, error)| error)
+    }
+
+    // An enqueue failure proves no write; once dequeued, even a writer's
+    // error may follow a partial write. Do not infer proof from error text.
+    async fn push_with_outcome(&self, target: &str, value: Value) -> Result<(), (bool, String)> {
         let tx = self
             .state
             .lock()
@@ -719,7 +768,7 @@ impl Runtime {
             .sessions
             .get(target)
             .map(|s| s.tx.clone())
-            .ok_or_else(|| "session unavailable".to_string())?;
+            .ok_or_else(|| (false, "session unavailable".to_string()))?;
         let (written, rx) = oneshot::channel();
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -730,13 +779,13 @@ impl Runtime {
             }),
         )
         .await
-        .map_err(|_| "plugin write timeout".to_string())?
-        .map_err(|_| "plugin disconnected".to_string())?;
+        .map_err(|_| (false, "plugin write timeout".to_string()))?
+        .map_err(|_| (false, "plugin disconnected".to_string()))?;
         tokio::select! {
             biased;
-            result = rx => result.map_err(|_| "plugin write outcome unknown".to_string())?,
+            result = rx => result.unwrap_or_else(|_| Err("plugin write outcome unknown".into())).map_err(|error| (true, error)),
             _ = self.clock.sleep("intercom-write-ack", Duration::from_secs(5)) => {
-                Err("plugin write outcome unknown".into())
+                Err((true, "plugin write outcome unknown".into()))
             }
         }
     }
@@ -748,8 +797,14 @@ impl Runtime {
         reply: &str,
         mode: &str,
     ) -> Result<Value, String> {
-        let (target, target_link) = self.resolve_with_link(to).await?;
         let origin = if from.is_empty() { reply } else { from };
+        if origin.starts_with("webhook/") {
+            return Err("endpoint source requires authenticated endpoint ingress".into());
+        }
+        if let Some(result) = relay_link::send(self, origin, to, body, mode).await {
+            return result;
+        }
+        let (target, target_link) = self.resolve_with_link(to).await?;
         self.send_resolved(
             origin,
             target,
@@ -936,7 +991,11 @@ impl Runtime {
                     "dropped"
                 };
                 self.record_status(mid, status, false);
-                Ok(json!({"message_id":mid,"status":status,"error":error}))
+                let mut output = json!({"message_id":mid,"status":status,"error":error});
+                if str_field(&target, "harness") == "webhook" {
+                    output["last_hop"] = json!(crate::relay::endpoint::LAST_HOP);
+                }
+                Ok(output)
             }
         }
     }
@@ -1002,7 +1061,7 @@ impl Runtime {
             eprintln!("intercom receipt {mid} not tracked: {error}");
         }
     }
-    pub(super) async fn status_report(&self) -> Value {
+    pub(super) async fn status_report(self: &Shared) -> Value {
         let mut report = self
             .tool_status
             .get_or_init(probe_tool_status)
@@ -1087,8 +1146,29 @@ impl Runtime {
         if !legacy.is_empty() {
             report["pi_legacy"] = json!(legacy);
         }
-        if mesh::transport::mesh_configured(&self.cfg) {
-            report["mesh"] = self.state.lock().unwrap().mesh.report();
+        {
+            let state = self.state.lock().unwrap();
+            let ingress = &state.incoming.replay;
+            if mesh::transport::mesh_configured(&self.cfg) || ingress.unavailable || ingress.direct_only_fallback {
+                report["mesh"] = state.mesh.report();
+                if ingress.direct_only_fallback {
+                    report["mesh"]["ingressError"] = json!("durable ingress unavailable; using direct-only dedup until restart");
+                } else if ingress.unavailable {
+                    report["mesh"]["ingressError"] = json!("durable ingress unavailable");
+                }
+            }
+        }
+        if self.cfg.relay.is_some() {
+            report["relay"] = self.state.lock().unwrap().incoming.replay.relay_status.report();
+        }
+        if self.has_ingress_store() {
+            let rt = self.clone();
+            let jump = tokio::task::spawn_blocking(move || rt.ingress_forward_jump());
+            if let Ok(Ok(Some(jump @ 1..))) =
+                tokio::time::timeout(Duration::from_millis(100), jump).await
+            {
+                report["ingress_floor_forward_jump_ms"] = json!(jump);
+            }
         }
         let leftover = self.cfg.leftover_relay_keys();
         if !leftover.is_empty() {
@@ -1234,13 +1314,9 @@ fn split_id_label(to: &str) -> Option<(&str, &str)> {
 
 fn remote_target(row: &Value, machine: &str) -> bool {
     let owner = str_field(row, "machine_id");
-    (!owner.is_empty() && owner != machine)
-        || (row["_relay_endpoint"] == true
-            && str_field(row, "id").starts_with("webhook/")
-            && str_field(row, "harness") == "webhook")
+    !owner.is_empty() && owner != machine
 }
-/// Remote rows never shadow local sessions. Only server-hosted webhook
-/// endpoints may omit a machine, and retain internal relay provenance.
+/// Remote rows never shadow local sessions; remote routes require an owner.
 fn accepted_routes(
     rows: &[Value],
     candidates: &HashMap<(String, String), link::LinkId>,
@@ -1267,24 +1343,13 @@ fn merge_remote(rows: &mut Vec<Value>, remote: Vec<Value>, machine: &str) {
     rows.extend(remote.into_iter().filter_map(|mut row| {
         let owner = str_field(&row, "machine_id");
         let id = str_field(&row, "id");
-        let hosted = owner.is_empty()
-            && id.starts_with("webhook/")
-            && valid_intercom_id(id)
-            && str_field(&row, "harness") == "webhook";
-        let peer_webhook = id.starts_with("webhook/")
-            && str_field(&row, "harness") == "webhook"
-            && !owner.is_empty()
-            && owner != machine;
-        if (local.contains(id) && !peer_webhook)
-            || (!hosted && !peer_webhook && (owner.is_empty() || owner == machine))
-        {
+        let peer_webhook = crate::relay::endpoint::valid_id(id)
+            && row["plaintext"] == true && str_field(&row, "harness") == "webhook";
+        if owner.is_empty() || owner == machine || (local.contains(id) && !peer_webhook)
+            || (plaintext_target(&row) && !peer_webhook) {
             return None;
         }
-        let fields = row.as_object_mut()?;
-        fields.remove("_relay_endpoint");
-        if hosted {
-            fields.insert("_relay_endpoint".into(), json!(true));
-        }
+        row.as_object_mut()?.remove("_relay_endpoint");
         Some(row)
     }));
 }
@@ -1529,12 +1594,7 @@ mod tests {
             ("webhook/hosted".into(), String::new()),
             link::LinkId::Synthetic,
         )]);
-        assert_eq!(
-            accepted_routes(&hosted, &hosted_candidates, "local-host")
-                .get(&("webhook/hosted".into(), String::new()))
-                .copied(),
-            Some(link::LinkId::Synthetic)
-        );
+        assert!(accepted_routes(&hosted, &hosted_candidates, "local-host").is_empty());
     }
 
     /// The tool probe and the Herdr endpoint resolve inside the test
@@ -1549,6 +1609,67 @@ mod tests {
         let socket = herdr::socket_path();
         assert!(socket.starts_with(config::home()), "{}", socket.display());
         assert!(!socket.exists(), "{}", socket.display());
+    }
+
+    #[cfg(unix)] // The local intercom listener is Unix-only.
+    #[tokio::test]
+    async fn relay_config_stays_disabled_without_blocking_local_startup() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let root = std::env::temp_dir().join(format!("rc-{}", &id[..8]));
+        let socket_dir = root.join("run");
+        for directory in [&root, &socket_dir] {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).create(directory).unwrap();
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let socket = socket_dir.join("bridge.sock");
+        let dial_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/relay/v1", dial_probe.local_addr().unwrap());
+        let key = "a".repeat(64);
+        for (relay, reason) in [
+            (json!({"url":url,"key":key}), "mesh identity missing"),
+            (json!({"url":url}), "InvalidRelayConfig"),
+            (json!({"url":url,"key":key,"kee":key}), "InvalidRelayConfig"),
+            (json!({"url":url,"key":12}), "InvalidRelayConfig"),
+            (json!({"url":"ws://127.0.0.1/relay/v1","key":key}), "InvalidRelayConfig"),
+            (json!({"url":url,"key":"bad-pin"}), "InvalidRelayConfig"),
+            (json!([url, key]), "InvalidRelayConfig"),
+        ] {
+            std::fs::write(root.join("config.json"), json!({"messaging":{
+                "enabled":true, "relay":relay, "sock":socket
+            }}).to_string()).unwrap();
+            let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
+            let running = tokio::time::timeout(Duration::from_secs(2), start(cfg, crate::clock::Clock::default()))
+                .await.expect("local startup waited for the relay").unwrap();
+            // The valid-config supervisor is asynchronous. Wait on its own
+            // state without repeatedly invoking the tool and Herdr probes.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let relay = running.runtime.state.lock().unwrap().incoming.replay.relay_status.report();
+                    if relay["status"] == "disabled" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("relay did not report its local configuration failure");
+            let status = running.runtime.status_report().await;
+            assert!(running.runtime.cfg.sock.exists(), "local listener did not bind");
+            assert_eq!(status["daemon"], "running");
+            assert_eq!(status["relay"]["status"], "disabled");
+            assert!(status["relay"]["reason"].as_str().unwrap().starts_with(reason));
+            tokio::time::timeout(Duration::from_secs(2), running.shutdown())
+                .await
+                .expect("local shutdown must not depend on spawned tasks being polled before it");
+        }
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), dial_probe.accept()).await.is_err());
+        assert!(serde_json::from_value::<Config>(json!({"enabled": "not-a-bool"})).is_err());
+        assert!(serde_json::from_value::<Config>(json!({"mesh": {"typo":1}})).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

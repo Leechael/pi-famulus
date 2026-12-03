@@ -54,6 +54,11 @@ async fn async_main() {
         None
     };
     let code = match cli.cmd {
+        Sub::Relay {
+            action: cli::RelayAction::Serve,
+        } => {
+            run_client(async { Err("this build does not embed a relay server; configure an external relay".into()) }).await
+        }
         Sub::Intercom { options, action } => {
             run_client(intercom::cli::run(home, options, action)).await
         }

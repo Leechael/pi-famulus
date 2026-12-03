@@ -153,7 +153,10 @@ pub(super) struct ConnectionState {
     pub(super) generation: u64,
     pub(super) pending: HashMap<(u64, String), oneshot::Sender<Value>>,
     pub(super) written: HashSet<(u64, String)>,
+    pub(super) prewrite_loss: HashMap<(u64, String), oneshot::Sender<()>>,
     pub(super) peer_not_after: u64,
+    pub(super) mesh_root: String,
+    pub(super) endpoint_snapshot: Option<(u64, [u8; 32])>,
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
@@ -164,7 +167,10 @@ impl ConnectionState {
         self.writer = None;
         self.pending.clear();
         self.written.clear();
+        self.prewrite_loss.clear();
         self.directory.clear();
+        self.mesh_root.clear();
+        self.endpoint_snapshot = None;
         self.sent.clear();
     }
 
@@ -175,11 +181,15 @@ impl ConnectionState {
     ) -> Option<oneshot::Sender<Value>> {
         let key = (generation, id.to_string());
         self.written.remove(&key);
+        self.prewrite_loss.remove(&key);
         self.pending.remove(&key)
     }
 
     /// Complete waiters for `generation`. Unwritten → unavailable; written → unknown.
     pub(super) fn settle_generation(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.writer = None;
+        }
         let pending = std::mem::take(&mut self.pending);
         let written = std::mem::take(&mut self.written);
         for ((gen, pid), tx) in pending {
@@ -192,6 +202,9 @@ impl ConnectionState {
             } else {
                 "unavailable"
             };
+            if let Some(proof) = self.prewrite_loss.remove(&(gen, pid.clone())) {
+                if code == "unavailable" { let _ = proof.send(()); }
+            }
             let _ = tx.send(json!({
                 "type": "error",
                 "id": pid,
@@ -213,6 +226,9 @@ mod tests {
     #[test]
     fn settle_generation_unwritten_is_unavailable_written_is_unknown() {
         let mut connection = ConnectionState::default();
+        let (writer, _inlet) = mpsc::channel(1);
+        connection.writer = Some(writer);
+        connection.generation = 1;
         let (tx_u, mut rx_u) = oneshot::channel();
         let (tx_w, mut rx_w) = oneshot::channel();
         let (tx_keep, mut rx_keep) = oneshot::channel();
@@ -221,6 +237,10 @@ mod tests {
         connection.pending.insert((2, "keep".into()), tx_keep);
         connection.written.insert((1, "w".into()));
         connection.settle_generation(1);
+        assert!(
+            connection.writer.is_none(),
+            "retired generation kept its closed writer"
+        );
         let u = rx_u.try_recv().unwrap();
         let w = rx_w.try_recv().unwrap();
         assert_eq!(u["code"], "unavailable");

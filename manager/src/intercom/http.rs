@@ -775,8 +775,14 @@ async fn resolve_to(rt: &Shared, to: &str) -> Result<String, String> {
     if to.contains('/') {
         return Ok(to.into());
     }
-    let rows = rt.directory().await;
-    Ok(str_field(find_row(&rows, to)?, "id").into())
+    let rows = rt.directory_with_routes().await.0;
+    let row = find_row(&rows, to)?;
+    let id = str_field(row, "id");
+    if super::remote_target(row, &rt.machine) {
+        Ok(format!("{id}@{}", str_field(row, "machine_id")))
+    } else {
+        Ok(id.into())
+    }
 }
 /// Match an exact ID, or an exact name for non-plaintext sessions.
 fn find_row<'a>(rows: &'a [Value], to: &str) -> Result<&'a Value, String> {
@@ -1363,7 +1369,7 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
                 status => status,
             };
             let mut result = json!({"messageId":value["message_id"],"status":status});
-            for key in ["error", "last_hop"] {
+            for key in ["error", "last_hop", "authority"] {
                 if !str_field(&value, key).is_empty() {
                     result[key] = value[key].clone();
                 }
@@ -1375,10 +1381,22 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
             if id.is_empty() {
                 return Err("message_id required".into());
             }
+            if let Some((status, updated, inbound)) = rt.endpoint_message_status(id) {
+                let mut output = json!({"messageId":id,"status":status,"updatedAt":rfc3339(updated),
+                    "last_hop":crate::relay::endpoint::LAST_HOP});
+                if inbound {
+                    output["unverified_source"] = json!(true);
+                } else {
+                    output["authority"] = json!("relay");
+                }
+                return Ok(output);
+            }
             let mut state = rt.state.lock().unwrap();
             state.prune_deliveries(rt.clock.now_ms());
             state.messages.get(id).filter(|_| state.history.contains(id)).map(|delivery| {
-                json!({"messageId":id,"status":delivery.status,"updatedAt":rfc3339(delivery.updated_at)})
+                let mut output = json!({"messageId":id,"status":delivery.status,"updatedAt":rfc3339(delivery.updated_at)});
+                super::Runtime::add_message_provenance(delivery, &mut output);
+                output
             }).ok_or_else(|| "unknown message id".into())
         }
         "notify_when_idle" => {
@@ -1661,6 +1679,83 @@ mod tests {
         json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"_meta":{
             META_VERSION:MODERN, META_CAPS:{}
         }}})
+    }
+
+    #[tokio::test]
+    async fn mcp_display_name_keeps_direct_peer_identity_when_ids_collide() {
+        use super::super::link::LinkId;
+        let rt = super::super::engine::transport_runtime_on(
+            super::super::Config::default(),
+            crate::clock::Clock::manual_for_test(),
+        );
+        {
+            let mut state = rt.state.lock().unwrap();
+            for (n, machine, name) in [(1, "peer-one", "other"), (2, "peer-two", "chosen")] {
+                let link = state.links.insert(LinkId::Mesh([n; 32]));
+                link.connection.directory = vec![json!({
+                    "id":"pi/same-id","machine_id":machine,"name":name,"harness":"pi"
+                })];
+            }
+        }
+        let target = resolve_to(&rt, "chosen").await.unwrap();
+        assert_eq!(target, "pi/same-id@peer-two");
+        let (_, route) = rt.resolve_with_link(&target).await.unwrap();
+        assert_eq!(route, Some(LinkId::Mesh([2; 32])));
+    }
+
+    #[tokio::test]
+    async fn mcp_bare_name_does_not_resolve_relay_only_session() {
+        use crate::{
+            clock::Clock,
+            intercom::{config::Config, engine, relay_link, Session},
+            relay::tests::{delivery_wire::add_member, Fixture, NOW},
+        };
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let mut fixture = Fixture::start().await;
+        let (viewer, viewer_member) = add_member(&mut fixture, "mcp-viewer");
+        let (advertiser, advertiser_member) = add_member(&mut fixture, "relay-advertiser");
+        let root = fixture.mesh.authority.root_spki().to_vec();
+        let manager = |name: &str| {
+            let state_dir = fixture.temp.0.join(name);
+            std::fs::create_dir_all(state_dir.join("mesh")).unwrap();
+            let clock = Clock::manual_for_test();
+            clock.resume_at(NOW);
+            engine::transport_runtime_on(Config { state_dir, ..Config::default() }, clock)
+        };
+        let local = manager("mcp-viewer-state");
+        let remote = manager("relay-advertiser-state");
+        let (tx, _rx) = mpsc::channel(1);
+        remote.state.lock().unwrap().sessions.insert(
+            "pi/relay-only".into(),
+            Session {
+                value: json!({"id":"pi/relay-only","name":"relay-only","harness":"pi"}),
+                owner: 1, epoch: 1, tx, disconnect: None,
+                caps: Default::default(), idle_since: None,
+            },
+        );
+        let peer = |device, credential| Arc::new(relay_link::Peer {
+            addr: fixture.addr, pin: fixture.pin, root: root.clone(),
+            device: Arc::new(device), credential, fixture_key: [41; 32],
+        });
+        let advertised = relay_link::attach(
+            &remote,
+            peer(advertiser.device, advertiser_member.as_bytes().to_vec()),
+        ).await.unwrap();
+        let viewer = relay_link::attach(
+            &local,
+            peer(viewer.device, viewer_member.as_bytes().to_vec()),
+        ).await.unwrap();
+        viewer.refresh().await.unwrap();
+        assert!(local.directory().await.iter().any(|row| row["id"] == "pi/relay-only"));
+
+        let error = resolve_to(&local, "relay-only").await.unwrap_err();
+        assert!(error.contains("unknown session"), "{error}");
+
+        viewer.stop().await;
+        advertised.stop().await;
+        fixture.stop().await;
     }
 
     #[test]

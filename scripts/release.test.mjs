@@ -544,8 +544,11 @@ test('workflow literal security, release graph and host/target contracts', () =>
     assert.match(block, /matrix: \$\{\{ fromJSON\(needs\.platforms\.outputs\.matrix\) \}\}/, name);
     assert.match(block, /runs-on: \$\{\{ matrix\.runner \}\}/, name);
   }
-  // One complete suite per platform on the simulated clock (no real-clock rerun).
+  // One complete suite per platform on the simulated clock, plus the cheap
+  // default-feature library lane and the seven in-process relay cases.
   assert.ok(native.includes('cargo test --locked --features test-clock\n'));
+  assert.ok(native.includes('cargo test --locked --lib\n'));
+  assert.ok(native.includes('cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1\n'));
   assert.ok(!/cargo test --locked\n/.test(native), 'the full suite must not rerun on the real clock');
   assert.equal(
     (native.match(/shell: bash\n        run: node scripts\/bump-release\.mjs "\$RELEASE_VERSION"/g) ?? []).length,

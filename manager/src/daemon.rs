@@ -242,9 +242,9 @@ pub struct DaemonState {
 pub(crate) struct IntercomEntry {
     tx: mpsc::Sender<IntercomOp>,
     shutdown: tokio::sync::watch::Sender<bool>,
-    /// Bumped by reset_intercom_ports: the worker drops its port and
-    /// answers queued ops with E_INTERCOM_RESET. Keeping the entry (and
-    /// the worker) preserves wire order across the reset.
+    /// Bumped by reset_intercom_ports: the worker drops its port, answers
+    /// queued ops with E_INTERCOM_RESET, then publishes intercom_reset as the
+    /// completion fence. Keeping the worker preserves wire order.
     reset: tokio::sync::watch::Sender<u64>,
 }
 
@@ -1084,7 +1084,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         hello.kind,
         RequestKind::ClockStatus | RequestKind::ClockAdvance { .. }
     ) {
-        respond(&tx, &hello.id, handle_clock(&state, &hello.kind)).await;
+        respond(&tx, &hello.id, handle_clock(&state, &hello.kind).await).await;
         return;
     }
     #[cfg(feature = "test-clock")]
@@ -2255,7 +2255,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::Upgrade => respond(&tx, &id, handle_upgrade(&state, conn_id)).await,
         #[cfg(feature = "test-clock")]
         ref k @ (RequestKind::ClockStatus | RequestKind::ClockAdvance { .. }) => {
-            respond(&tx, &id, handle_clock(&state, k)).await
+            respond(&tx, &id, handle_clock(&state, k).await).await
         }
         #[cfg(feature = "test-clock")]
         RequestKind::DebugCrash => std::process::exit(101),
@@ -2287,7 +2287,7 @@ fn spawn_test_owner_watch(home: &std::path::Path) {
 
 /// Test-only: inspect or advance the manual clock (`test-clock` feature).
 #[cfg(feature = "test-clock")]
-fn handle_clock(
+async fn handle_clock(
     state: &Shared,
     req: &RequestKind,
 ) -> Result<crate::clock::ClockStatus, ProtoError> {
@@ -2299,7 +2299,14 @@ fn handle_clock(
         ));
     };
     let mut status = match req {
-        RequestKind::ClockAdvance { ms } => m.advance(*ms),
+        RequestKind::ClockAdvance { ms } => {
+            let status = m.advance(*ms);
+            if let Some(rt) = current_intercom_rt(state) {
+                rt.collect_ingress_for_test_clock().await
+                    .map_err(|message| ProtoError::new(E_INTERNAL, message))?;
+            }
+            status
+        },
         _ => m.status(),
     };
     status.dropped_oversized_frames = OVERSIZED_DROPPED.load(std::sync::atomic::Ordering::SeqCst);
@@ -3941,9 +3948,10 @@ fn publish_bridge(
 }
 
 /// The bridge changed (restarted or stopped): existing ports belong to the
-/// old runtime. Push `intercom_reset` to their connections so the extension
-/// re-registers, as if its socket had closed, then close the ports. A
-/// supervision lease flip without a bridge restart leaves ports alone.
+/// old runtime. Signal each worker to close its old port, fence queued ops,
+/// then publish `intercom_reset` so the extension re-registers as if its
+/// socket had closed. A supervision lease flip without a restart leaves
+/// ports alone.
 async fn bridge_changed(
     state: &Shared,
     intercom: &Option<crate::intercom::Running>,
@@ -3955,35 +3963,19 @@ async fn bridge_changed(
 }
 
 async fn reset_intercom_ports(state: &Shared) {
-    let entries: Vec<(u64, IntercomEntry)> = {
+    let entries: Vec<IntercomEntry> = {
         // Both locks, brief: same order as enqueue_intercom_op. Entries
         // STAY in the map: each connection keeps its one worker, so wire
         // order survives the reset.
         let st = state.lock().unwrap();
         let guard = st.intercom_ports.lock().unwrap();
-        guard.iter().map(|(id, e)| (*id, IntercomEntry {
+        guard.values().map(|e| IntercomEntry {
             tx: e.tx.clone(),
             shutdown: e.shutdown.clone(),
             reset: e.reset.clone(),
-        })).collect()
+        }).collect()
     };
-    if entries.is_empty() {
-        return;
-    }
-    // Best-effort reset notice; the worker ALSO bumps the reset watch, so
-    // queued ops are answered deterministically even when this event is
-    // lost (full out-queue).
-    {
-        let st = state.lock().unwrap();
-        for (conn_id, _) in &entries {
-            if let Some(handle) = st.conns.get(conn_id) {
-                let _ = handle
-                    .tx
-                    .try_send(encode_event(&EventKind::IntercomReset {}));
-            }
-        }
-    }
-    for (_, entry) in entries {
+    for entry in entries {
         entry.reset.send_modify(|generation| *generation += 1);
     }
 }
@@ -4104,7 +4096,11 @@ fn enqueue_intercom_op(
     // Bumped on every bridge restart so the worker drops its (dead-runtime)
     // port and answers queued ops deterministically instead of racing a
     // replacement worker.
-    let (reset, reset_rx) = tokio::sync::watch::channel(0u64);
+    let (reset, mut reset_rx) = tokio::sync::watch::channel(0u64);
+    // Mark only the initial generation seen before spawning. A reset that
+    // lands after this point must remain visible even if the worker has not
+    // reached its first poll yet.
+    let _ = reset_rx.borrow_and_update();
     let out = handle.tx.clone();
     let worker_state = state.clone();
     tokio::spawn(intercom_worker(
@@ -4170,7 +4166,6 @@ async fn intercom_worker(
     let mut port_rt: Option<crate::intercom::Shared> = None;
     let (mut unpublished_tx, mut unpublished) = idle_watch();
     let _ = &unpublished_tx;
-    let _ = reset.borrow_and_update();
     loop {
         // (Re)create the port whenever the bridge runtime changed under it.
         let current = current_intercom_rt(&state);
@@ -4220,15 +4215,21 @@ async fn intercom_worker(
             Wake::Shutdown => break,
             Wake::Op(None) => break,
             Wake::Unpublished => {
-                // The session was unpublished remotely: tell the extension
-                // to re-register. Its next op lands on a fresh, unbound
-                // port and gets a clear error until it is restored.
-                let _ = out.try_send(encode_event(&EventKind::IntercomReset {}));
+                // The session was unpublished remotely. Close the old port
+                // before publishing the reset so observing the event fences
+                // this transition and the next op uses a fresh, unbound port.
                 if let Some(mut old) = port.take() {
                     let _ = old.close().await;
                 }
                 port_rt = None;
                 (unpublished_tx, unpublished) = idle_watch();
+                if out
+                    .send(encode_event(&EventKind::IntercomReset {}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
             Wake::Reset => {
@@ -4256,6 +4257,16 @@ async fn intercom_worker(
                     {
                         break;
                     }
+                }
+                // Publish the reset only after the old port is closed and
+                // every pre-reset queued op is fenced. A client that observes
+                // this event can immediately register on the fresh runtime.
+                if out
+                    .send(encode_event(&EventKind::IntercomReset {}))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
                 continue;
             }

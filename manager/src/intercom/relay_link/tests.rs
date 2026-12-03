@@ -1,0 +1,781 @@
+use super::*;
+use crate::{
+    clock::Clock,
+    intercom::{
+        config::Config, engine, mesh::transport::handle_mesh_send, Push as LocalPush, Session,
+    },
+    relay::{
+        submission::Submission,
+        tests::{delivery_wire::add_member, Fixture, NOW},
+    },
+};
+use std::path::Path;
+
+#[cfg(unix)]
+mod production;
+
+const TARGET: &str = "pi/target";
+const SOURCE: &str = "pi/sender";
+const FIXTURE_KEY: [u8; 32] = [13; 32];
+
+fn manager(dir: &Path, session: &str) -> (Shared, mpsc::Receiver<LocalPush>) {
+    std::fs::create_dir_all(dir.join("mesh")).unwrap();
+    let clock = Clock::manual_for_test();
+    clock.resume_at(NOW);
+    let rt = engine::transport_runtime_on(
+        Config {
+            state_dir: dir.into(),
+            ..Config::default()
+        },
+        clock,
+    );
+    let (tx, rx) = mpsc::channel(8);
+    rt.state.lock().unwrap().sessions.insert(
+        session.into(),
+        Session {
+            value: json!({"id":session,"name":"local field","harness":"pi"}),
+            owner: 1,
+            epoch: 1,
+            tx,
+            disconnect: None,
+            caps: Default::default(),
+            idle_since: None,
+        },
+    );
+    (rt, rx)
+}
+
+fn install_mesh(
+    rt: &Shared,
+    spki: &[u8],
+    root: &[u8],
+    label: &str,
+    target: &str,
+) -> (LinkId, mpsc::Receiver<LocalPush>) {
+    let peer = identity::mesh_id(spki);
+    let id = LinkId::Mesh(peer);
+    let (tx, rx) = mpsc::channel(8);
+    let mut state = rt.state.lock().unwrap();
+    state.mesh.force_up(peer, id);
+    let l = state.links.insert(id);
+    l.mesh_label = label.into();
+    l.mesh_raw_name = label.into();
+    l.mesh_fingerprint = identity::fingerprint(spki);
+    l.connection.mesh_root = identity::fingerprint(root);
+    l.connection.generation = 1;
+    l.connection.writer = Some(tx);
+    l.connection.directory =
+        vec![json!({"id":target,"machine_id":label,"name":"direct field","harness":"pi"})];
+    (id, rx)
+}
+
+fn relay_delivery(mid: &str) -> crate::relay::wire::Deliver {
+    crate::relay::wire::Deliver {
+        origin_device_id: "origin".into(),
+        member: String::new(),
+        opaque: String::new(),
+        routing: Routing {
+            message_id: mid.into(),
+            expected_recipient_device_id: "recipient".into(),
+            to_session: TARGET.into(),
+            from_session: Some(SOURCE.into()),
+            reply_to: Some(SOURCE.into()),
+            from_mode: "prompting".into(),
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 1000,
+        },
+        dispatch_deadline_ms: NOW + 1000,
+    }
+}
+
+#[test]
+fn relay_lane_full_requests_connection_teardown() {
+    let lanes = crate::intercom::delivery::Lanes::new(
+        crate::intercom::delivery::LaneCaps {
+            workers: 1,
+            per_key: 1,
+            keys: 1,
+            budget: 1,
+            max_items: 0,
+        },
+        |_| 1,
+        Arc::new(|_: crate::relay::wire::Deliver| Box::pin(async {})),
+        Arc::new(|_| {}),
+    );
+    assert!(enqueue_relay_delivery(&lanes, relay_delivery("lane-full")).is_err());
+}
+
+#[test]
+fn relay_delivery_failure_requests_connection_teardown() {
+    assert!(relay_delivery_failed(Some(())).is_err());
+}
+
+#[tokio::test]
+async fn relay_capacity_requests_connection_teardown_to_release_the_claim() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, TARGET);
+    rt.with_ingress(|db| db.floor(NOW)).unwrap().unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("mesh/device-ingress.sqlite3")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO ingress
+         SELECT 'root','origin','capacity-'||i,'pi/other',zeroblob(32),?1,?2,?3,
+                '{\"Direct\":{\"generation\":1,\"epoch\":\"test\"}}',
+                'remote-'||i,1 FROM n",
+        rusqlite::params![NOW as i64, (NOW + 1_000) as i64, (NOW + 301_000) as i64],
+    )
+    .unwrap();
+    let verified = replay::Verified {
+        key: Key {
+            root: "root".into(),
+            origin: "origin".into(),
+            id: "capacity-overflow".into(),
+        },
+        path: PathTaken::Relay {
+            scope: "relay".into(),
+            generation: 1,
+            recipient: "recipient".into(),
+            commitment: [7; 32],
+        },
+        lifetime: Lifetime {
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 1_000,
+        },
+    };
+    let frame = json!({
+        "session_id": TARGET,
+        "from": SOURCE,
+        "reply_to": SOURCE,
+        "from_mode": "prompting",
+        "body": "capacity",
+    });
+    assert_eq!(
+        rt.inject_replay(verified, "machine", &frame).await,
+        replay::InjectionOutcome::RetryableNoWrite,
+    );
+}
+
+#[tokio::test]
+async fn relay_post_drain_waits_for_an_in_flight_side_effect() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let finished = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut posts = tokio::task::JoinSet::new();
+    let task_finished = finished.clone();
+    posts.spawn(async move {
+        let _ = started_tx.send(());
+        let _ = release_rx.await;
+        task_finished.store(true, Ordering::SeqCst);
+    });
+    started_rx.await.unwrap();
+    let mut drain = tokio::spawn(async move { drain_posts(&mut posts).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut drain)
+            .await
+            .is_err(),
+        "post drain aborted the in-flight side effect"
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), drain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(finished.load(Ordering::SeqCst));
+}
+
+async fn next(rx: &mut mpsc::Receiver<LocalPush>) -> LocalPush {
+    tokio::time::timeout(BUDGET, rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn ack(rt: &Runtime, id: LinkId, reply: Value) {
+    let rpc = str_field(&reply, "id");
+    rt.state
+        .lock()
+        .unwrap()
+        .links
+        .get_mut(id)
+        .connection
+        .take_pending(1, rpc)
+        .unwrap()
+        .send(reply)
+        .unwrap();
+}
+
+fn fence(rt: &Runtime, id: LinkId, possible_write: Option<&str>) {
+    let mut state = rt.state.lock().unwrap();
+    let l = &mut state.links.get_mut(id).connection;
+    if let Some(rpc) = possible_write {
+        l.written.insert((1, rpc.into()));
+    }
+    l.writer = None;
+    l.settle_generation(1);
+}
+
+fn status(f: &Fixture, mid: &str) -> Option<String> {
+    use rusqlite::OptionalExtension as _;
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT status FROM messages WHERE message_id=?1",
+            [mid],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+async fn wait_status(f: &Fixture, mid: &str, expected: &str) {
+    tokio::time::timeout(BUDGET, async {
+        while status(f, mid).as_deref() != Some(expected) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closed_direct_inlet_is_immediate_no_write() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, SOURCE);
+    let root = [7; 32];
+    let (link, inlet) = install_mesh(&rt, &[8; 32], &root, "peer", TARGET);
+    drop(inlet);
+    let result = link_rpc::device_attempt(
+        &rt,
+        link,
+        &identity::fingerprint(&root),
+        Some(1),
+        json!({"type":"send","message_id":"closed","to":TARGET,"body":"body"}),
+    )
+    .await;
+    assert!(matches!(result, DirectAttempt::NoWrite));
+}
+
+#[tokio::test]
+async fn direct_mesh_missing_lifetime_never_reaches_m1_dedup() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&dir.0, TARGET);
+    let root = [9; 32];
+    let (link, mut receipts) = install_mesh(&rt, &[10; 32], &root, "peer", SOURCE);
+    let lanes = engine::delivery_lanes(&rt);
+    rt.state
+        .lock()
+        .unwrap()
+        .remember_injection("missing-lifetime", TARGET, None);
+    let mut gate = None;
+    let frames = [
+        json!({"type":"send","id":"missing-both","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"original"}),
+        json!({"type":"send","id":"missing-expiry","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"original","created_at_ms":NOW}),
+        json!({"type":"send","id":"missing-created","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"original","expires_at_ms":NOW+1000}),
+        json!({"type":"send","id":"conflict","message_id":"missing-lifetime","to":TARGET,
+            "reply_to":SOURCE,"body":"conflicting replay"}),
+    ];
+    for frame in frames {
+        let response = handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await;
+        assert_eq!(response["code"], "protocol", "{response}");
+        assert!(gate.is_none());
+    }
+    assert!(plugin.try_recv().is_err(), "missing lifetime reached the local writer");
+    assert!(receipts.try_recv().is_err(), "missing lifetime reached M1 receipt handling");
+    lanes.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_rejects_unknown_target_before_accepting() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, SOURCE);
+    let root = [9; 32];
+    let (link, _writer) = install_mesh(&rt, &[10; 32], &root, "peer", "pi/missing");
+    let lanes = engine::delivery_lanes(&rt);
+    let mut gate = None;
+    let response = handle_mesh_send(
+        &rt,
+        link,
+        1,
+        &json!({"type":"send","id":"rpc","message_id":"missing","to":"pi/missing",
+            "body":"body","created_at_ms":NOW,"expires_at_ms":NOW+1000}),
+        &lanes,
+        &mut gate,
+    )
+    .await;
+    assert_eq!(response["code"], "unknown_session", "{response}");
+    lanes.shutdown().await;
+}
+
+#[tokio::test]
+async fn disappearing_direct_target_gets_terminal_receipt() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, TARGET);
+    let root = [11; 32];
+    let (link, mut writer) = install_mesh(&rt, &[12; 32], &root, "peer", TARGET);
+    let run_rt = rt.clone();
+    let lanes = super::super::delivery::Lanes::new(
+        super::super::delivery::LaneCaps {
+            workers: 0,
+            per_key: 8,
+            keys: 8,
+            budget: 1024 * 1024,
+            max_items: 8,
+        },
+        |_| 1,
+        Arc::new(move |delivery: super::super::delivery::MeshDelivery| {
+            let rt = run_rt.clone();
+            Box::pin(async move {
+                rt.inject_replay(
+                    delivery.replay.unwrap(),
+                    &delivery.peer_label,
+                    &delivery.frame,
+                )
+                .await;
+            })
+        }),
+        Arc::new(|_| {}),
+    );
+    let response = replay::direct(
+        &rt,
+        link,
+        1,
+        &json!({"type":"send","id":"rpc","message_id":"vanished","to":TARGET,
+            "body":"body","created_at_ms":NOW,"expires_at_ms":NOW+1000}),
+        &lanes,
+    )
+    .await;
+    assert_eq!(response["status"], "accepted", "{response}");
+    rt.state.lock().unwrap().sessions.remove(TARGET);
+    lanes.add_worker_permit();
+    let receipt = next(&mut writer).await.value;
+    assert_eq!(receipt["message_id"], "vanished");
+    assert_eq!(receipt["status"], "dropped");
+    lanes.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_replay_finish_is_not_retried_by_guard_drop() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&dir.0, TARGET);
+    let root = [13; 32];
+    let (link, mut writer) = install_mesh(&rt, &[14; 32], &root, "peer", TARGET);
+    let lanes = engine::delivery_lanes(&rt);
+    rt.with_ingress(|ledger| ledger.fail_next_finish()).unwrap();
+
+    let response = replay::direct(
+        &rt,
+        link,
+        1,
+        &json!({"type":"send","id":"rpc","message_id":"finish-once","to":TARGET,
+            "body":"body","created_at_ms":NOW,"expires_at_ms":NOW+1000}),
+        &lanes,
+    )
+    .await;
+    assert_eq!(response["status"], "accepted", "{response}");
+    next(&mut plugin)
+        .await
+        .written
+        .unwrap()
+        .send(Ok(()))
+        .unwrap();
+    let receipt = next(&mut writer).await.value;
+    assert_eq!(receipt["status"], "unknown", "{receipt}");
+    lanes.shutdown().await;
+
+    let state: i64 = rusqlite::Connection::open(dir.0.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT state FROM ingress WHERE id='finish-once'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        state, 0,
+        "Guard::drop retried the failed finish and settled the row"
+    );
+}
+
+#[tokio::test]
+async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
+    let mut fixture = Fixture::start().await;
+    let (a, am) = add_member(&mut fixture, "o10-sender");
+    let (b, bm) = add_member(&mut fixture, "o10-recipient");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let (tx_mgr, _tx_plugin) = manager(&fixture.temp.0.join("tx"), SOURCE);
+    let (rx_mgr, mut rx_plugin) = manager(&fixture.temp.0.join("rx"), TARGET);
+    let (a_link, mut a_writer) = install_mesh(&tx_mgr, b.device.spki(), &root, "target", TARGET);
+    let (b_link, mut b_writer) = install_mesh(&rx_mgr, a.device.spki(), &root, "sender", SOURCE);
+    let peer = |device, credential| {
+        Arc::new(Peer {
+            addr: fixture.addr,
+            pin: fixture.pin,
+            root: root.clone(),
+            device: Arc::new(device),
+            credential,
+            fixture_key: FIXTURE_KEY,
+        })
+    };
+    let recipient = peer(b.device, bm.as_bytes().to_vec());
+    let receiver = attach(&rx_mgr, recipient.clone()).await.unwrap();
+    let sender = attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    sender.refresh().await.unwrap();
+    let target_rows = tx_mgr
+        .directory()
+        .await
+        .into_iter()
+        .filter(|r| r["id"] == TARGET)
+        .collect::<Vec<_>>();
+    assert_eq!(target_rows.len(), 1);
+    assert_eq!(target_rows[0]["name"], "direct field");
+    let lanes = engine::delivery_lanes(&rx_mgr);
+
+    let send = |rt: Shared, body: &'static str| {
+        tokio::spawn(async move { rt.send(SOURCE, TARGET, body, "", "bypass").await.unwrap() })
+    };
+    let sent = send(tx_mgr.clone(), "direct body");
+    let p = next(&mut a_writer).await.value;
+    let mid = str_field(&p, "message_id");
+    let mut ack_gate = None;
+    ack(
+        &tx_mgr,
+        a_link,
+        handle_mesh_send(&rx_mgr, b_link, 1, &p, &lanes, &mut ack_gate).await,
+    );
+    assert!(ack_gate.is_none());
+    assert_eq!(sent.await.unwrap()["status"], "accepted");
+    let local = next(&mut rx_plugin).await;
+    assert_eq!(local.value["body"], "direct body");
+    local.written.unwrap().send(Ok(())).unwrap();
+    let receipt = next(&mut b_writer).await.value;
+    assert_eq!(receipt["message_id"], mid);
+    assert_eq!(receipt["status"], "delivered");
+    assert_eq!(status(&fixture, mid), None);
+
+    let sent = send(tx_mgr.clone(), "ACK lost");
+    let p = next(&mut a_writer).await.value;
+    tx_mgr.clock.manual().unwrap().advance(15_000);
+    assert_eq!(
+        tokio::time::timeout(BUDGET, sent).await.unwrap().unwrap()["status"],
+        "unknown"
+    );
+    assert_eq!(status(&fixture, str_field(&p, "message_id")), None);
+
+    let sent = send(tx_mgr.clone(), "possibly written");
+    let p = next(&mut a_writer).await.value;
+    fence(&tx_mgr, a_link, Some(str_field(&p, "id")));
+    assert_eq!(sent.await.unwrap()["status"], "unknown");
+    assert_eq!(status(&fixture, str_field(&p, "message_id")), None);
+
+    // Same prepared direct packet sat behind a fenced writer's inlet. No
+    // writer mark reached the socket queue, so the relay may carry it once.
+    let (writer, mut inbox) = mpsc::channel(8);
+    tx_mgr
+        .state
+        .lock()
+        .unwrap()
+        .links
+        .get_mut(a_link)
+        .connection
+        .writer = Some(writer);
+    let sent = send(tx_mgr.clone(), "fenced body");
+    tokio::time::timeout(BUDGET, async {
+        while inbox.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fence(&tx_mgr, a_link, None);
+    let p = inbox.try_recv().unwrap().value;
+    let mid = str_field(&p, "message_id");
+    assert_eq!(sent.await.unwrap()["message_id"], mid);
+    let local = next(&mut rx_plugin).await;
+    assert_eq!(local.value["body"], "fenced body");
+    let local_id = str_field(&local.value, "message_id").to_owned();
+    local.written.unwrap().send(Ok(())).unwrap();
+    wait_status(&fixture, mid, "delivered").await;
+    let scope = receiver.handle.scope.clone();
+    let gone = Key {
+        root: identity::fingerprint(&receiver.handle.config.root),
+        origin: identity::fingerprint(sender.handle.config.device.spki()),
+        id: rpc_id(),
+    };
+    let path = PathTaken::Relay {
+        scope: scope.clone(),
+        generation: receiver.handle.generation,
+        recipient: identity::fingerprint(receiver.handle.config.device.spki()),
+        commitment: [0; 32],
+    };
+    queue_receipt(&rx_mgr, &gone, TARGET, &path, NOW + 15_001, "delivered");
+    let db = rusqlite::Connection::open(rx_mgr.cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1)",
+                [&gone.id], |r| r.get(0)).unwrap();
+            if !present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("terminal relay error did not remove the receipt");
+    receiver.stop().await;
+    rx_mgr.local_receipt(&local_id, TARGET, "read").await;
+    // The original ingress was relay; read is durable even when that relay
+    // generation is gone, and must not pick the available direct writer.
+    assert!(b_writer.try_recv().is_err());
+    assert_eq!(status(&fixture, mid).as_deref(), Some("delivered"));
+    // Reopen manager storage, not just the WebSocket. The read is retried
+    // only by the same pinned relay identity.
+    rx_mgr.persistence.ledger.lock().unwrap().take();
+    let receiver = attach(&rx_mgr, recipient).await.unwrap();
+    wait_status(&fixture, mid, "read").await;
+    receiver.stop().await;
+    sender.stop().await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn direct_only_mesh_without_durable_ingress_uses_m1_dedup_and_reports_error() {
+    let tmp = crate::relay::tests::TempDir::new();
+    let (rt, mut plugin) = manager(&tmp.0, TARGET);
+    let ledger_owner = crate::intercom::ingress::Ledger::open(&tmp.0.join("mesh")).unwrap();
+    let sender = identity::RootAuthority::init(&tmp.0.join("peer"), "peer", NOW, 100_000).unwrap();
+    let (link, mut receipts) = install_mesh(&rt, sender.device.spki(), sender.authority.root_spki(), "peer", SOURCE);
+    let lanes = engine::delivery_lanes(&rt);
+    let frame = json!({"type":"send","to":TARGET,"reply_to":SOURCE,"body":"direct only",
+        "message_id":"direct-only-retry","created_at_ms":NOW,"expires_at_ms":NOW+5000});
+    let mut gate = None;
+    assert_eq!(handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"], "accepted");
+    let push = next(&mut plugin).await;
+    assert_eq!(push.value["body"], "direct only");
+    push.written.unwrap().send(Ok(())).unwrap();
+    assert_eq!(next(&mut receipts).await.value["message_id"], "direct-only-retry");
+    assert!(str_field(&rt.status_report().await["mesh"], "ingressError").contains("direct-only dedup"));
+
+    // Even if the lock becomes available, the M1 dedup record still governs
+    // retries for the rest of this daemon's lifetime.
+    drop(ledger_owner);
+    assert_eq!(handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"], "accepted");
+    assert_eq!(next(&mut receipts).await.value["status"], "delivered");
+    assert!(plugin.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
+    use crate::relay::{manifest::Row, tests::TempDir, wire::{Deliver, Listed}};
+
+    // Regression: exercise both real ingress paths below the socket. TLS and
+    // relay RPC deadlines are unrelated to the reservation/receipt interleaving.
+    // The adjacent O10 fallback test still exercises pinned relay transport.
+    let dir = TempDir::new();
+    let valid_for = 100_000;
+    let mut origin =
+        identity::RootAuthority::init(&dir.0.join("origin"), "sender", NOW, valid_for).unwrap();
+    let invite = origin
+        .authority
+        .create_invite(NOW, valid_for, vec![])
+        .unwrap();
+    let recipient = identity::join_local(
+        &dir.0.join("recipient"),
+        invite.expose_secret(),
+        "recipient",
+        NOW,
+    )
+    .unwrap();
+    let credential = origin
+        .authority
+        .admit_first(
+            recipient.credential.as_bytes(),
+            recipient.device.spki(),
+            NOW,
+            valid_for,
+        )
+        .unwrap();
+    let root = origin.authority.root_spki();
+    let (rx_mgr, mut plugin) = manager(&dir.0.join("race-rx"), TARGET);
+    let (b_link, mut direct) = install_mesh(&rx_mgr, origin.device.spki(), root, "sender", SOURCE);
+    let (commands, _inbox) = mpsc::channel(8);
+    let receiver = Arc::new(LinkConfig {
+        root: root.to_vec(),
+        device: Arc::new(recipient.device),
+        credential: credential.as_bytes().to_vec(),
+    });
+    let sender = LinkConfig {
+        root: root.to_vec(),
+        device: Arc::new(origin.device),
+        credential: origin.credential.as_bytes().to_vec(),
+    };
+    let mesh_dir = rx_mgr.cfg.state_dir.join("mesh");
+    let keys = Arc::new(e2ee::Keys::load(&mesh_dir, &receiver).unwrap());
+    let handle = Handle {
+        published: Default::default(),
+        config: receiver.clone(),
+        crypto: Crypto::Hpke(keys.clone()),
+        directory: Arc::new(Mutex::new(
+            Directory::open(root, &rx_mgr.cfg.state_dir.join("mesh"), Vec::new()).unwrap(),
+        )),
+        identity_stamp: identity::mesh_stamp(&rx_mgr.cfg.state_dir),
+        scope: "pinned-relay".into(),
+        generation: 1,
+        commands,
+    };
+    let announcement = keys.publish(&receiver, NOW).unwrap();
+    let manifest = Publisher {
+        state: &mesh_dir, root, device: &receiver.device, credential: &receiver.credential,
+    }
+    .publish_e2ee(NOW, vec![Row {
+        id: TARGET.into(), harness: "pi".into(), name: None, cwd: None,
+        plaintext: None, endpoint: None,
+    }], &announcement).unwrap();
+    let recipient_fp = identity::fingerprint(receiver.device.spki());
+    let target = {
+        let mut directory = handle.directory.lock().unwrap();
+        directory.refresh(vec![Listed {
+            manifest: base64_encode(&manifest),
+            member: base64_encode(&receiver.credential),
+            online: vec![TARGET.into()],
+        }], NOW).unwrap();
+        directory.resolve(&format!("{TARGET}@{recipient_fp}"), NOW).unwrap()
+    };
+    let expires = manifest::member(root, sender.credential.clone(), NOW).unwrap().evidence.not_after_ms;
+    let lanes = engine::delivery_lanes(&rx_mgr);
+    let body = "race body";
+    let direct_frame = |mid| {
+        json!({"type":"send","id":"rpc","to":TARGET,"body":body,"message_id":mid,
+               "reply_to":SOURCE,"from_mode":"bypass","created_at_ms":NOW,"expires_at_ms":expires})
+    };
+    let relay_copy = |mid: &str| {
+        let routing = Routing {
+            message_id: mid.into(),
+            expected_recipient_device_id: identity::fingerprint(handle.config.device.spki()),
+            to_session: TARGET.into(),
+            from_session: Some(SOURCE.into()),
+            reply_to: Some(SOURCE.into()),
+            from_mode: "bypass".into(),
+            created_at_ms: NOW,
+            expires_at_ms: expires,
+        };
+        let envelope = e2ee::seal(&sender, &target, &routing, body, NOW).unwrap();
+        let submission = Submission::sign(
+            root,
+            &sender.device,
+            &sender.credential,
+            routing.clone(),
+            envelope.as_bytes(),
+        )
+        .unwrap();
+        Deliver {
+            origin_device_id: identity::fingerprint(sender.device.spki()),
+            member: submission.member,
+            dispatch_deadline_ms: routing.expires_at_ms,
+            routing,
+            opaque: submission.opaque,
+        }
+    };
+
+    let receipts = || {
+        rx_mgr
+            .with_ingress(|ledger| ledger.receipts(&handle.scope, NOW))
+            .unwrap()
+            .unwrap()
+    };
+    let mid = "race-mid";
+    let mut ack_gate = None;
+    assert_eq!(
+        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
+        "accepted"
+    );
+    assert!(ack_gate.is_none());
+    let local = next(&mut plugin).await;
+    assert_eq!(local.value["body"], body);
+    let local_id = str_field(&local.value, "message_id").to_owned();
+    let (verified, label, frame, _) = e2ee::validate(&rx_mgr, &handle, &keys, &relay_copy(mid)).await.unwrap();
+    let path = verified.path.clone();
+    let mut duplicate = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
+    assert!(
+        futures_util::poll!(&mut duplicate).is_pending(),
+        "relay copy must wait while the direct write is unsettled"
+    );
+    assert!(plugin.try_recv().is_err());
+    assert!(direct.try_recv().is_err());
+    assert!(receipts().is_empty());
+
+    local.written.unwrap().send(Ok(())).unwrap();
+    duplicate.await;
+    let delivered = next(&mut direct).await.value;
+    assert_eq!(delivered["message_id"], mid);
+    assert_eq!(delivered["status"], "delivered");
+    assert!(plugin.try_recv().is_err());
+    rx_mgr.local_receipt(&local_id, TARGET, "read").await;
+    let read = next(&mut direct).await.value;
+    assert_eq!(read["message_id"], mid);
+    assert_eq!(read["status"], "read");
+    let outbox = receipts();
+    assert_eq!(
+        outbox.len(),
+        1,
+        "direct read must not advance the relay receipt"
+    );
+    assert_eq!(outbox[0].route.0.id, mid);
+    assert_eq!(outbox[0].route.1, TARGET);
+    assert_eq!(outbox[0].route.2, path);
+    assert_eq!(outbox[0].status, "delivered");
+
+    // Flip the winner: reserve from the relay first, then race a direct copy.
+    let mid = "relay-first";
+    let wire = relay_copy(mid);
+    let (verified, label, frame, _) = e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.unwrap();
+    let path = verified.path.clone();
+    let mut first = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let local = next(&mut plugin).await;
+    assert_eq!(local.value["body"], body);
+    assert_eq!(local.value["reply_to"], format!("{SOURCE}@{}", wire.origin_device_id));
+    let mut ack_gate = None;
+    assert_eq!(
+        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
+        "accepted"
+    );
+    assert!(ack_gate.is_none());
+    local.written.unwrap().send(Ok(())).unwrap();
+    first.await;
+    let delivered = next(&mut direct).await.value;
+    assert_eq!(delivered["message_id"], mid);
+    assert_eq!(delivered["status"], "delivered");
+    assert!(plugin.try_recv().is_err());
+    let outbox = receipts();
+    assert_eq!(outbox.len(), 2);
+    let got = outbox
+        .iter()
+        .find(|receipt| receipt.route.0.id == mid)
+        .unwrap();
+    assert_eq!(got.route.2, path);
+    assert_eq!(got.status, "delivered");
+
+    // An acknowledged copy cannot open again, even after ledger recovery.
+    rx_mgr
+        .with_ingress(|ledger| ledger.ack(&handle.scope, got))
+        .unwrap()
+        .unwrap();
+    rx_mgr.persistence.ledger.lock().unwrap().take();
+    assert!(e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.is_err());
+    assert!(
+        plugin.try_recv().is_err(),
+        "reopened ledger allowed relay replay"
+    );
+    assert!(
+        direct.try_recv().is_err(),
+        "relay replay emitted a direct receipt"
+    );
+    assert_eq!(receipts().len(), 1, "rejected reopen must not create another receipt");
+}

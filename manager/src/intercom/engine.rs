@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(super) use tests::transport_runtime_on;
+#[cfg(test)]
 use super::webhook::{post_webhook, post_webhook_message, webhook_timestamp, WebhookMessage};
 #[cfg(test)]
 use super::{config::Config, str_field, Shared};
@@ -13,7 +15,7 @@ pub(super) use super::delivery::{delivery_lanes, deliver_target, send_receipt, L
 #[allow(unused_imports)]
 pub(super) use super::link_rpc::{
     call, call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link, park_controls,
-    send_on, snapshot_rows, snapshot_rows_with_webhooks, spawn_remote_op, status_from_call_error,
+    send_on, snapshot_rows, spawn_remote_op, status_from_call_error,
     REMOTE_OP_TASKS,
 };
 #[cfg(test)]
@@ -538,6 +540,7 @@ mod webhook_tests {
                 url,
                 secret: "secret".into(),
                 auth: "hmac".into(),
+                relay_plaintext: false,
             };
             let message = WebhookMessage {
                 id: "fixed-id",
@@ -571,6 +574,7 @@ mod webhook_tests {
                 url,
                 secret: String::new(),
                 auth: "hmac".into(),
+                relay_plaintext: false,
             };
             post_webhook_message(
                 &Config::default(),

@@ -98,6 +98,15 @@ pub fn keep(
 }
 
 #[derive(Clone)]
+struct CachedEndpointManifest {
+    rows: Vec<crate::relay::manifest::Row>,
+    credential_not_before_ms: u64,
+    credential_not_after_ms: u64,
+    expires_at_ms: u64,
+    encoded: (String, String),
+}
+
+#[derive(Clone)]
 pub struct LocalIdentity {
     device: Arc<DeviceIdentity>,
     root_spki: Vec<u8>,
@@ -105,6 +114,7 @@ pub struct LocalIdentity {
     name: String,
     identity_dir: PathBuf,
     root_authority: Option<Arc<RootAuthority>>,
+    endpoint_manifest: Arc<Mutex<Option<CachedEndpointManifest>>>,
     #[cfg(test)]
     tls_identity: Option<Arc<CertifiedKey>>,
 }
@@ -119,6 +129,49 @@ impl LocalIdentity {
             loaded.dir,
             loaded.root.map(Arc::new),
         ))
+    }
+
+    pub(super) fn endpoint_manifest(
+        &self, rt: &crate::intercom::Runtime, now: u64,
+    ) -> Result<Option<(String, String)>, crate::relay::manifest::Invalid> {
+        if rt.cfg.endpoints.is_empty() {
+            *self.endpoint_manifest.lock().unwrap() = None;
+            return Ok(None);
+        }
+        let rows = crate::intercom::endpoints::rows(rt, self.device_spki(), &self.name)?;
+        let mut cache = self.endpoint_manifest.lock().unwrap();
+        if let Some(cached) = cache.as_ref().filter(|cached| {
+            cached.rows == rows
+                && now >= cached.credential_not_before_ms
+                && now < cached.expires_at_ms
+                && (now.saturating_add(
+                    crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+                ) < cached.expires_at_ms
+                    || cached.expires_at_ms == cached.credential_not_after_ms)
+        }) {
+            return Ok(Some(cached.encoded.clone()));
+        }
+        let member = crate::relay::manifest::member(
+            self.root_spki(), self.presentation.clone(), now,
+        )?;
+        let expires_at_ms = member.evidence.not_after_ms.min(now.saturating_add(
+            crate::relay::manifest::ENDPOINT_MANIFEST_LIFETIME_MS,
+        ));
+        let signed = crate::relay::manifest::Publisher {
+            state: self.identity_dir(),
+            root: self.root_spki(),
+            device: &self.device,
+            credential: &self.presentation,
+        }.publish_endpoints(now, rows.clone())?;
+        let encoded = (base64_encode(&self.presentation), base64_encode(&signed));
+        *cache = Some(CachedEndpointManifest {
+            rows,
+            credential_not_before_ms: member.evidence.not_before_ms,
+            credential_not_after_ms: member.evidence.not_after_ms,
+            expires_at_ms,
+            encoded: encoded.clone(),
+        });
+        Ok(Some(encoded))
     }
 
     pub fn identity_dir(&self) -> &Path {
@@ -140,6 +193,7 @@ impl LocalIdentity {
             name,
             identity_dir,
             root_authority,
+            endpoint_manifest: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             tls_identity: None,
         }
@@ -162,6 +216,7 @@ impl LocalIdentity {
     pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
         let mut next = self.clone();
         next.presentation = presentation;
+        next.endpoint_manifest = Arc::new(Mutex::new(None));
         Arc::new(next)
     }
 }
@@ -419,6 +474,7 @@ impl FirstSeenLock {
 #[derive(Debug)]
 struct UnknownEd25519Rpk {
     provider: Arc<CryptoProvider>,
+    server_pin: Option<[u8; 32]>,
 }
 
 impl UnknownEd25519Rpk {
@@ -461,6 +517,14 @@ impl ServerCertVerifier for UnknownEd25519Rpk {
             return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
         }
         self.check(end_entity, intermediates)?;
+        if self
+            .server_pin
+            .is_some_and(|pin| pin != identity::mesh_id(end_entity.as_ref()))
+        {
+            return Err(TlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -538,24 +602,33 @@ fn certified_key(local: &LocalIdentity) -> Result<Arc<CertifiedKey>, HandshakeEr
     if let Some(identity) = &local.tls_identity {
         return Ok(identity.clone());
     }
-    let key = local
-        .device
+    device_key(&local.device)
+}
+
+fn device_key(device: &DeviceIdentity) -> Result<Arc<CertifiedKey>, HandshakeError> {
+    let key = device
         .rustls_signing_key()
         .map_err(|_| HandshakeError::Tls)?;
     Ok(Arc::new(CertifiedKey::new(
-        vec![CertificateDer::from(local.device.spki().to_vec())],
+        vec![CertificateDer::from(device.spki().to_vec())],
         key,
     )))
 }
 
 fn client_config(local: &LocalIdentity) -> Result<Arc<ClientConfig>, HandshakeError> {
+    rpk_client_config(certified_key(local)?, None)
+}
+
+fn rpk_client_config(
+    key: Arc<CertifiedKey>,
+    server_pin: Option<[u8; 32]>,
+) -> Result<Arc<ClientConfig>, HandshakeError> {
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(UnknownEd25519Rpk {
         provider: provider.clone(),
+        server_pin,
     });
-    let resolver = Arc::new(AlwaysResolvesClientRawPublicKeys::new(certified_key(
-        local,
-    )?));
+    let resolver = Arc::new(AlwaysResolvesClientRawPublicKeys::new(key));
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|_| HandshakeError::Tls)?
@@ -569,17 +642,22 @@ fn client_config(local: &LocalIdentity) -> Result<Arc<ClientConfig>, HandshakeEr
 }
 
 fn server_config(local: &LocalIdentity) -> Result<Arc<ServerConfig>, HandshakeError> {
+    rpk_server_config(certified_key(local)?)
+}
+
+pub(crate) fn rpk_server_config(
+    key: Arc<CertifiedKey>,
+) -> Result<Arc<ServerConfig>, HandshakeError> {
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(UnknownEd25519Rpk {
         provider: provider.clone(),
+        server_pin: None,
     });
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|_| HandshakeError::Tls)?
         .with_client_cert_verifier(verifier)
-        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
-            certified_key(local)?,
-        )));
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key)));
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.max_early_data_size = 0;
@@ -611,7 +689,20 @@ async fn dial_tls_with_config(
     let stream = timeout_at(deadline, connector.connect(name, tcp))
         .await
         .map_err(|_| HandshakeError::Timeout)?
-        .map_err(|_| HandshakeError::Tls)?;
+        .map_err(|error| {
+            if matches!(
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<TlsError>()),
+                Some(TlsError::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure
+                ))
+            ) {
+                HandshakeError::UnexpectedPeer
+            } else {
+                HandshakeError::Tls
+            }
+        })?;
     let connection = stream.get_ref().1;
     let peer_spki = peer_spki(connection.peer_certificates())?;
     let handshake_kind = connection.handshake_kind().ok_or(HandshakeError::Tls)?;
@@ -746,13 +837,13 @@ enum PreRole {
     Server,
 }
 
-struct PreWebSocket {
+pub(crate) struct PreWebSocket {
     io: TokioIo<hyper::upgrade::Upgraded>,
     role: PreRole,
 }
 
 impl PreWebSocket {
-    async fn send(&mut self, message: Message) -> Result<(), HandshakeError> {
+    pub(crate) async fn send(&mut self, message: Message) -> Result<(), HandshakeError> {
         match message {
             Message::Text(text) => self.write_frame(0x1, text.as_bytes()).await,
             Message::Binary(bytes) => self.write_frame(0x2, &bytes).await,
@@ -768,7 +859,14 @@ impl PreWebSocket {
         }
     }
 
-    async fn next(&mut self) -> Result<Message, HandshakeError> {
+    /// Any input (or EOF) after the one hello, before the relay opens the
+    /// application phase, ends admission. Pending consumes no decrypted byte.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(crate) async fn early_input(&mut self) {
+        let _ = self.io.read(&mut [0]).await;
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Message, HandshakeError> {
         let mut header = [0_u8; 2];
         self.io
             .read_exact(&mut header)
@@ -903,7 +1001,7 @@ impl PreWebSocket {
         self.io.flush().await.map_err(|_| HandshakeError::Io)
     }
 
-    async fn into_established(self) -> MeshStream {
+    pub(crate) async fn into_established(self) -> MeshStream {
         let role = match self.role {
             PreRole::Client => tokio_tungstenite::tungstenite::protocol::Role::Client,
             PreRole::Server => tokio_tungstenite::tungstenite::protocol::Role::Server,
@@ -938,10 +1036,10 @@ fn valid_sec_websocket_key(value: Option<&hyper::header::HeaderValue>) -> bool {
         .is_some_and(|raw| raw.len() == 16)
 }
 
-fn valid_websocket_request(request: &Request<hyper::body::Incoming>) -> bool {
+fn valid_websocket_request(request: &Request<hyper::body::Incoming>, path: &str) -> bool {
     request.method() == Method::GET
         && request.version() == Version::HTTP_11
-        && request.uri().path() == "/"
+        && request.uri().path() == path
         && request.uri().query().is_none()
         && header_contains_token(request.headers().get(CONNECTION), "upgrade")
         && header_contains_token(request.headers().get(UPGRADE), "websocket")
@@ -966,6 +1064,15 @@ async fn client_websocket_upgrade(
     tls: TlsStream<TcpStream>,
     tickets_received: Arc<AtomicU32>,
 ) -> Result<PreWebSocket, HandshakeError> {
+    client_websocket_upgrade_on(tls, tickets_received, "/", "mesh.invalid").await
+}
+
+async fn client_websocket_upgrade_on(
+    tls: TlsStream<TcpStream>,
+    tickets_received: Arc<AtomicU32>,
+    path: &'static str,
+    host: &str,
+) -> Result<PreWebSocket, HandshakeError> {
     let tls_failed = Arc::new(AtomicBool::new(false));
     let io = TokioIo::new(TrackedTls::new(tls, tickets_received, tls_failed.clone()));
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
@@ -979,9 +1086,9 @@ async fn client_websocket_upgrade(
     let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
     let request = Request::builder()
         .method(Method::GET)
-        .uri("/")
+        .uri(path)
         .version(Version::HTTP_11)
-        .header(HOST, "mesh.invalid")
+        .header(HOST, host)
         .header(CONNECTION, "Upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_VERSION, "13")
@@ -1019,6 +1126,13 @@ async fn client_websocket_upgrade(
 async fn server_websocket_upgrade(
     tls: TlsStream<TcpStream>,
 ) -> Result<PreWebSocket, HandshakeError> {
+    server_websocket_upgrade_on(tls, "/").await
+}
+
+async fn server_websocket_upgrade_on(
+    tls: TlsStream<TcpStream>,
+    path: &'static str,
+) -> Result<PreWebSocket, HandshakeError> {
     let tickets_received = Arc::new(AtomicU32::new(0));
     let tls_failed = Arc::new(AtomicBool::new(false));
     let io = TokioIo::new(TrackedTls::new(tls, tickets_received, tls_failed.clone()));
@@ -1028,7 +1142,7 @@ async fn server_websocket_upgrade(
         let upgrade_tx = upgrade_tx.clone();
         async move {
             let mut response = Response::new(Empty::<Bytes>::new());
-            let result = if valid_websocket_request(&request) {
+            let result = if valid_websocket_request(&request, path) {
                 let key = request.headers()[SEC_WEBSOCKET_KEY].as_bytes();
                 *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
                 response.headers_mut().insert(
@@ -1060,17 +1174,89 @@ async fn server_websocket_upgrade(
     let mut http = hyper::server::conn::http1::Builder::new();
     http.max_buf_size(HELLO_MAX_BYTES);
     let connection = http.serve_connection(io, service).with_upgrades();
-    let _connection = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let on_upgrade = upgrade_rx
-        .await
-        .map_err(|_| upgrade_transport_error(&tls_failed))??;
-    let upgraded = on_upgrade.await.map_err(|_| HandshakeError::Protocol)?;
+    let upgraded = async {
+        let on_upgrade = upgrade_rx
+            .await
+            .map_err(|_| upgrade_transport_error(&tls_failed))??;
+        on_upgrade.await.map_err(|_| HandshakeError::Protocol)
+    };
+    // Poll the HTTP handoff in the connection actor; cancellation drops the
+    // whole upgrade without spawning a second server task.
+    let (upgraded, ()) = tokio::try_join!(upgraded, async {
+        connection.await.map_err(|_| upgrade_transport_error(&tls_failed))
+    })?;
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
         role: PreRole::Server,
     })
+}
+
+const RELAY_PATH: &str = "/relay/v1";
+
+#[cfg(any(test, feature = "test-clock"))] // No production listener activation.
+pub(crate) struct RelayTls(TlsEstablished);
+
+#[cfg(any(test, feature = "test-clock"))]
+impl RelayTls {
+    pub(crate) async fn accept(
+        tcp: TcpStream,
+        config: Arc<ServerConfig>,
+        deadline: Instant,
+    ) -> Result<Self, HandshakeError> {
+        let tls = accept_tls_with_config(tcp, config, deadline).await?;
+        if tls.handshake_kind != HandshakeKind::Full {
+            return Err(HandshakeError::Tls);
+        }
+        Ok(Self(tls))
+    }
+
+    pub(crate) fn peer_spki(&self) -> &[u8] {
+        &self.0.peer_spki
+    }
+
+    pub(crate) async fn upgrade(self, deadline: Instant) -> Result<PreWebSocket, HandshakeError> {
+        timeout_at(
+            deadline,
+            server_websocket_upgrade_on(self.0.stream, RELAY_PATH),
+        )
+        .await
+        .map_err(|_| HandshakeError::Timeout)?
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn dial_relay_socket(
+    tcp: TcpStream,
+    device: &DeviceIdentity,
+    pin: [u8; 32],
+    deadline: Instant,
+) -> Result<MeshStream, HandshakeError> {
+    dial_pinned_relay(tcp, device, pin, "relay.invalid", deadline).await
+}
+
+pub(crate) async fn dial_pinned_relay(
+    tcp: TcpStream,
+    device: &DeviceIdentity,
+    pin: [u8; 32],
+    authority: &str,
+    deadline: Instant,
+) -> Result<MeshStream, HandshakeError> {
+    let config = rpk_client_config(device_key(device)?, Some(pin))?;
+    let tls = dial_tls_with_config(tcp, config, deadline).await?;
+    if tls.handshake_kind != HandshakeKind::Full || tls.tickets_received != 0 {
+        return Err(HandshakeError::Tls);
+    }
+    let tickets = Arc::new(AtomicU32::new(0));
+    let socket = timeout_at(
+        deadline,
+        client_websocket_upgrade_on(tls.stream, tickets.clone(), RELAY_PATH, authority),
+    )
+    .await
+    .map_err(|_| HandshakeError::Timeout)??;
+    if tickets.load(Ordering::Relaxed) != 0 {
+        return Err(HandshakeError::Tls);
+    }
+    Ok(socket.into_established().await)
 }
 
 fn application_websocket_config() -> WebSocketConfig {
@@ -1545,7 +1731,7 @@ async fn accept_timed(
     Ok(Established { stream, admitted })
 }
 
-pub(super) fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -1568,7 +1754,7 @@ pub(super) fn base64_encode(bytes: &[u8]) -> String {
     output
 }
 
-pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if !input.len().is_multiple_of(4) {
         return None;
     }
@@ -3333,6 +3519,7 @@ mod tests {
             let provider = Arc::new(default_provider());
             let verifier = Arc::new(UnknownEd25519Rpk {
                 provider: provider.clone(),
+                server_pin: None,
             });
             let config = ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&TLS13])
@@ -3365,6 +3552,7 @@ mod tests {
             let provider = Arc::new(default_provider());
             let verifier = Arc::new(UnknownEd25519Rpk {
                 provider: provider.clone(),
+                server_pin: None,
             });
             let resolver = Arc::new(AlwaysResolvesClientRawPublicKeys::new(
                 certified_key(&pair.member).unwrap(),
@@ -3391,6 +3579,7 @@ mod tests {
         let pair = MemberPair::new(1_000_000);
         let verifier = UnknownEd25519Rpk {
             provider: Arc::new(default_provider()),
+            server_pin: None,
         };
         let valid = CertificateDer::from(pair.root.device_spki().to_vec());
         let x509 = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01]);

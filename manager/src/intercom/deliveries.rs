@@ -21,6 +21,7 @@ pub struct InjectionDedup {
     order: VecDeque<String>,
     inflight: HashMap<String, Inflight>,
     sources: HashMap<String, InjectionSource>,
+    pub(super) replay: super::replay::Ingress,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InjectionSource {
@@ -202,6 +203,28 @@ impl super::Runtime {
             .await
     }
 
+    // Input already reserved in the durable device ledger. The local wire id
+    // is reservation-specific; never consult the legacy business-id cache.
+    pub(super) async fn inject_replay_local(&self, target: &serde_json::Value, frame: serde_json::Value, mode: &str) -> super::replay::InjectionOutcome {
+        use super::{ingress::Proven, replay::InjectionOutcome::*, str_field};
+        if *self.closing.borrow() || *self.stop.borrow() || self.cfg.remote_messages == "refuse" {
+            return ProvenNoWrite;
+        }
+        match str_field(target, "harness") {
+            "pi" => match self.push_with_outcome(str_field(target, "id"), frame).await {
+                Ok(()) => Written(Proven::Delivered),
+                Err((false, _)) => ProvenNoWrite,
+                Err((true, _)) => Uncertain,
+            },
+            "claude" | "codex" => match self.native.send(target, str_field(&frame, "reply_to"), str_field(&frame, "body"), mode, str_field(&frame, "message_id"), None).await.as_deref() {
+                Ok("read") => Written(Proven::Read),
+                Ok("delivered") => Written(Proven::Delivered),
+                _ => Uncertain,
+            },
+            _ => ProvenNoWrite,
+        }
+    }
+
     async fn inject_with_source(
         &self,
         source: InjectionSource,
@@ -257,6 +280,9 @@ impl super::Runtime {
             }
         };
         let origin = super::str_field(&frame, "reply_to");
+        let marked_body = (frame["unverified_source"] == true).then(|| format!(
+            "[Unverified endpoint source: {}]\n{}",
+            super::str_field(&frame, "from"), super::str_field(&frame, "body")));
         let result = match super::str_field(target, "harness") {
             "pi" => if pinned {
                 self.push_native_snapshot(target, frame.clone(), fence)
@@ -270,7 +296,7 @@ impl super::Runtime {
                     .send(
                         target,
                         origin,
-                        super::str_field(&frame, "body"),
+                        marked_body.as_deref().unwrap_or_else(|| super::str_field(&frame, "body")),
                         mode,
                         mid,
                         fence,
@@ -299,6 +325,9 @@ impl super::Runtime {
     ) {
         let mid = super::str_field(frame, "orig_msg_id");
         let reporter = super::str_field(source, "id");
+        if self.replay_receipt(mid, reporter, super::str_field(frame, "status")).await {
+            return;
+        }
         let status = if super::str_field(frame, "status") == "expired"
             && super::str_field(frame, "status_detail") == "refused"
         {
@@ -306,17 +335,18 @@ impl super::Runtime {
         } else {
             super::str_field(frame, "status")
         };
-        let (route, reply_link) = {
+        let (route, reply_link, endpoint_ingress) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
-            let admitted = state
-                .messages
-                .get(mid)
-                .filter(|delivery| !delivery.origin.is_empty());
+            let delivery = state.messages.get(mid);
+            let admitted = delivery.filter(|delivery| !delivery.origin.is_empty());
             if admitted.is_some_and(|delivery| delivery.target != reporter) {
                 return;
             }
             let route = admitted.is_some() && state.active(mid);
+            let endpoint_ingress = delivery.is_some_and(|delivery| {
+                delivery.origin_endpoint.as_ref().is_some_and(|origin| origin["unverified_source"] == true)
+            });
             if status == "read" {
                 // A native target's read proves the injection as surely as a
                 // local one; settle an unknown in-flight outcome exactly like
@@ -332,8 +362,11 @@ impl super::Runtime {
                     InjectionSource::Link(link_id) => Some(*link_id),
                     InjectionSource::Unknown | InjectionSource::Local => None,
                 });
-            (route, reply_link)
+            (route, reply_link, endpoint_ingress)
         };
+        if status == "read" && (endpoint_ingress || self.has_ingress_store()) {
+            let _ = self.with_ingress(|db| db.read_endpoint_ingress(mid, reporter, self.clock.now_ms()));
+        }
         if route {
             self.receipt_with_reason(
                 mid,
@@ -376,17 +409,24 @@ impl super::Runtime {
         }
     }
     pub(super) async fn local_receipt(&self, mid: &str, reporter: &str, status: &str) {
-        let (route, reply_link) = {
+        if self.replay_receipt(mid, reporter, status).await {
+            return;
+        }
+        let (route, reply_link, endpoint_ingress) = {
             let mut state = self.state.lock().unwrap();
             state.prune_deliveries(self.clock.now_ms());
-            let admitted = state
-                .messages
-                .get(mid)
-                .filter(|delivery| !delivery.origin.is_empty());
+            let delivery = state.messages.get(mid);
+            let admitted = delivery.filter(|delivery| !delivery.origin.is_empty());
             if admitted.is_some_and(|delivery| delivery.target != reporter) {
                 return;
             }
             let route = admitted.is_some() && state.active(mid);
+            let endpoint_ingress = delivery.is_some_and(|delivery| {
+                delivery
+                    .origin_endpoint
+                    .as_ref()
+                    .is_some_and(|origin| origin["unverified_source"] == true)
+            });
             if status == "read" {
                 state.settle_injection_on_read(mid, reporter, false);
             }
@@ -398,8 +438,12 @@ impl super::Runtime {
                     InjectionSource::Link(link_id) => Some(*link_id),
                     InjectionSource::Unknown | InjectionSource::Local => None,
                 });
-            (route, reply_link)
+            (route, reply_link, endpoint_ingress)
         };
+        if status == "read" && (endpoint_ingress || self.has_ingress_store()) {
+            let _ = self
+                .with_ingress(|db| db.read_endpoint_ingress(mid, reporter, self.clock.now_ms()));
+        }
         if route {
             self.receipt(mid, reporter, status).await;
             return;
@@ -688,6 +732,7 @@ impl State {
                 reply_link,
                 outbound_link: None,
                 remote_native: remote && origin.starts_with("claude/") && reply_link.is_none(),
+                relay_authority: false,
                 target_endpoint: None,
                 origin_endpoint: None,
                 reply_endpoint: None,
@@ -725,6 +770,16 @@ impl State {
             self.history.insert(id.into());
         }
     }
+    pub(super) fn track_relay_origin(&mut self, id: &str, origin: &str) -> Result<(), &'static str> {
+        if origin.starts_with("pi/") && !self.pending_remote.contains(id) {
+            if self.pending_remote.len() >= ROUTE_LIMIT {
+                return Err("receipt tracking capacity reached");
+            }
+            self.pending_remote.insert(id.into());
+        }
+        Ok(())
+    }
+
     pub fn active(&self, id: &str) -> bool {
         self.pending_local.contains(id) || self.pending_remote.contains(id)
     }
@@ -760,6 +815,7 @@ mod tests {
 
     fn runtime() -> Runtime {
         let rt = Runtime {
+            persistence: Default::default(),
             cfg: Config {
                 local_only: true,
                 mcp_listen: String::new(),
@@ -1028,6 +1084,7 @@ mod tests {
             url: format!("http://{address}"),
             secret: String::new(),
             auth: "hmac".into(),
+            relay_plaintext: false,
         });
         let mid = "definitive-webhook-rejection";
         let result = rt
@@ -1968,6 +2025,29 @@ mod tests {
                 .read,
             "a read from a non-target native session must not settle the injection"
         );
+    }
+
+    #[tokio::test]
+    async fn native_read_advances_durable_endpoint_ingress() {
+        let dir = crate::relay::tests::TempDir::new();
+        let mut rt = runtime();
+        rt.cfg.state_dir = dir.0.clone();
+        std::fs::create_dir_all(rt.cfg.state_dir.join("mesh")).unwrap();
+        let now = rt.clock.now_ms();
+        rt.with_ingress(|db| {
+            assert!(db.reserve_endpoint_ingress(
+                "native-endpoint-ingress", "webhook/source", "claude/target",
+                now + 10_000, now,
+            ).unwrap());
+            db.settle_endpoint_ingress("native-endpoint-ingress", "delivered", now).unwrap();
+        }).unwrap();
+
+        rt.native_receipt(
+            &json!({"id":"claude/target"}),
+            &json!({"orig_msg_id":"native-endpoint-ingress","status":"read"}),
+        ).await;
+
+        assert_eq!(rt.endpoint_message_status("native-endpoint-ingress").unwrap().0, "read");
     }
 
     #[tokio::test]

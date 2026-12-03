@@ -1234,6 +1234,7 @@ async fn admit(
                 let link = state.links.insert(id);
                 link.connection.generation = generation;
                 link.connection.peer_not_after = not_after;
+                link.connection.mesh_root = fingerprint(local.root_spki());
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
                 link.mesh_peer_spki = peer_spki.clone();
@@ -2302,8 +2303,24 @@ async fn publish_snapshot(
             .collect()
     };
     sessions.extend(rt.native.list().await);
-    let rows = engine::snapshot_rows_with_webhooks(rt, sessions);
-    let frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
+    let rows = engine::snapshot_rows(sessions);
+    let now = rt.clock.now_ms();
+    let local = rt.state.lock().unwrap().mesh.live_identity.as_ref()
+        .and_then(|slot| slot.read().ok().map(|id| id.clone()));
+    let mut frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
+    let endpoints = if let Some(local) = local {
+        let rt = rt.clone();
+        tokio::task::spawn_blocking(move || local.endpoint_manifest(&rt, now))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    } else {
+        None
+    };
+    if let Some((member, signed)) = endpoints {
+        frame["endpoints"] = json!({"member":member, "manifest":signed});
+    }
     let encoded = frame.to_string();
     if encoded.len() > MAX_FRAME {
         if !*oversize_logged {
@@ -2312,7 +2329,6 @@ async fn publish_snapshot(
         }
         return true;
     }
-    let now = rt.clock.now_ms();
     if encoded == *last && now.saturating_sub(*last_ms) < SNAPSHOT_REFRESH_MS {
         return true;
     }
@@ -2479,9 +2495,29 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
         return;
     }
     let label = link.mesh_label.clone();
+    let fingerprint = link.mesh_fingerprint.clone();
+    let now = rt.clock.now_ms();
+    let root = state.mesh.live_identity.as_ref().and_then(|slot|
+        slot.read().ok().map(|local| local.root_spki().to_vec()));
+    let signed_endpoints = root.and_then(|root| {
+        use crate::relay::manifest;
+        let bytes = manifest::strict_base64(v["endpoints"]["manifest"].as_str()?).ok()?;
+        let doc = manifest::verify(&root, bytes,
+            manifest::strict_base64(v["endpoints"]["member"].as_str()?).ok()?, now).ok()?;
+        if doc.spki != link.mesh_peer_spki || doc.evidence.signer_credential.not_after_ms != link.connection.peer_not_after {
+            return None;
+        }
+        let seq = doc.evidence.sequence;
+        let digest = manifest::digest(&doc.evidence.signed_bytes);
+        if link.connection.endpoint_snapshot.is_some_and(|(prior, hash)|
+            seq < prior || (seq == prior && digest != hash)) {
+            return None;
+        }
+        Some((seq, digest, doc))
+    });
     let local = state.sessions.keys().cloned().collect::<Vec<_>>();
     let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
-    let filtered: Vec<Value> = sessions
+    let mut filtered: Vec<Value> = sessions
         .into_iter()
         .filter_map(|mut row| {
             if let Some(fields) = row.as_object_mut() {
@@ -2491,12 +2527,8 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
             if sid.is_empty() || !crate::intercom::valid_intercom_id(sid) {
                 return None;
             }
-            let webhook = sid.starts_with("webhook/");
-            if webhook {
-                if str_field(&row, "harness") != "webhook" || row["plaintext"] != true {
-                    return None;
-                }
-            } else if local.iter().any(|id| id == sid) {
+            if sid.starts_with("webhook/") || row["harness"] == "webhook" || row.get("plaintext").is_some()
+                || local.iter().any(|id| id == sid) {
                 return None;
             }
             row["machine_id"] = json!(label);
@@ -2505,6 +2537,21 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
         })
         .collect();
     if let Some(link) = state.links.try_get_mut(id) {
+        if v.get("endpoints").is_none() && link.connection.endpoint_snapshot.is_some() {
+            // Idle subscription can publish a session-only snapshot. It
+            // cannot revoke or extend the last signed endpoint snapshot.
+            filtered.extend(link.connection.directory.iter().filter(|row|
+                row["plaintext"] == true && row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| now < end)).cloned());
+        }
+        if let Some((seq, hash, doc)) = signed_endpoints {
+            link.connection.endpoint_snapshot = Some((seq, hash));
+            filtered.extend(doc.rows().iter().filter_map(|row| {
+                let endpoint = row.endpoint.as_ref()?;
+                Some(json!({"id":row.id,"name":row.name,"harness":"webhook","plaintext":true,
+                    "owner_device":fingerprint,"endpoint_generation":endpoint.address.generation,
+                    "endpoint_expires_at_ms":endpoint.expires_at_ms}))
+            }));
+        }
         link.connection.directory = filtered;
     }
     restamp_mesh_labels(&mut state);
@@ -2528,7 +2575,7 @@ fn restamp_mesh_labels(state: &mut State) {
     }
 }
 
-async fn handle_mesh_send(
+pub(in crate::intercom) async fn handle_mesh_send(
     rt: &Shared,
     id: LinkId,
     generation: u64,
@@ -2597,8 +2644,14 @@ async fn handle_mesh_send(
     if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
         return error("protocol", &message);
     }
-    // Only an exact local webhook ID may opt into a plaintext hop.
-    if to.strip_prefix("webhook/").is_some_and(|name| rt.cfg.endpoints.iter().any(|ep| ep.name == name)) {
+    // MD4 device frames never enter the legacy id-only cache. A partial
+    // lifetime is passed to the strict parser so it is rejected uniformly.
+    if v.get("created_at_ms").is_some() || v.get("expires_at_ms").is_some() {
+        return super::super::replay::direct(rt, id, generation, v, deliveries).await;
+    }
+    // Direct plaintext endpoint routing uses in-memory dedup that is lost on
+    // restart; receivers can deduplicate the stable X-Request-ID.
+    if crate::intercom::endpoints::local(&rt.cfg, to).is_some() {
         if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
             return error("refused", &message);
         }
@@ -2606,6 +2659,7 @@ async fn handle_mesh_send(
         let delivery = engine::MeshDelivery {
             from_link: id,
             peer_label: label,
+            replay: None,
             frame: json!({"to":to,"message_id":mid,"body":v["body"]}),
             webhook_ack: Some(webhook_ack),
         };
@@ -2622,36 +2676,7 @@ async fn handle_mesh_send(
             "last_hop": "unencrypted"
         });
     }
-    let session_id = match rt.resolve_with_link(to).await {
-        Ok((row, None)) if !super::super::plaintext_target(&row) => str_field(&row, "id").to_string(),
-        Ok(_) => return error("unknown_session", &format!("unknown session {to}")),
-        Err(message) if message.starts_with("ambiguous") => return error("ambiguous", &message),
-        Err(message) => return error("unknown_session", &message),
-    };
-    let deliver = json!({
-        "type": "deliver",
-        "session_id": session_id,
-        "from": reply_to,
-        "body": v["body"],
-        "reply_to": reply_to,
-        "from_mode": str_field(v, "from_mode"),
-        "message_id": mid
-    });
-    if deliveries.push(&session_id, engine::MeshDelivery {
-        from_link: id,
-        peer_label: label,
-        frame: deliver,
-        webhook_ack: None,
-    }).is_err() {
-        return error("unavailable", "delivery queue full");
-    }
-    json!({
-        "type": "send",
-        "id": req_id,
-        "rpc_reply": true,
-        "message_id": mid,
-        "status": "accepted"
-    })
+    error("protocol", "device message lifetime required")
 }
 
 async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
@@ -2909,6 +2934,7 @@ mod tests {
     fn runtime() -> Shared {
         use std::collections::{HashMap, HashSet, VecDeque};
         Arc::new(Runtime {
+            persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
             identity: Identity {
@@ -2957,6 +2983,131 @@ mod tests {
         super::super::commands::create(&rt.cfg, Some("root"), rt.clock.now_ms()).unwrap();
         let local = super::load_snapshot(&rt.cfg).local.unwrap();
         (rt, local, temp)
+    }
+
+    #[test]
+    fn unchanged_endpoint_manifest_is_cached_without_burning_sequence() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        let now = rt.clock.now_ms();
+        let first = local.endpoint_manifest(&rt, now).unwrap().unwrap();
+        let sequence_path = local.identity_dir().join("relay-manifest.sequence");
+        let first_sequence = std::fs::read(&sequence_path).unwrap();
+        let second = local.endpoint_manifest(&rt, now + 1).unwrap().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(std::fs::read(sequence_path).unwrap(), first_sequence);
+        drop(local);
+        drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn endpoint_manifest_cache_refreshes_before_skew_window_closes() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        let now = rt.clock.now_ms();
+        let first = local.endpoint_manifest(&rt, now).unwrap().unwrap();
+        let refreshed = local.endpoint_manifest(
+            &rt, now + crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+        ).unwrap().unwrap();
+        assert_ne!(refreshed, first);
+        assert!(crate::relay::manifest::verify(
+            local.root_spki(),
+            crate::relay::manifest::strict_base64(&refreshed.1).unwrap(),
+            crate::relay::manifest::strict_base64(&refreshed.0).unwrap(),
+            now + 2 * crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+        ).is_ok());
+        drop(local);
+        drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn endpoint_manifest_cache_does_not_burn_sequence_in_final_credential_margin() {
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        let super::identity::MeshIdentity::Ready(mesh) =
+            super::identity::load_mesh(local.identity_dir())
+        else {
+            panic!("root identity not loaded")
+        };
+        let member = crate::relay::manifest::member(
+            local.root_spki(),
+            mesh.presentation.as_bytes().to_vec(),
+            rt.clock.now_ms(),
+        )
+        .unwrap();
+        let final_margin = member
+            .evidence
+            .not_after_ms
+            .saturating_sub(crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS);
+        let first = local.endpoint_manifest(&rt, final_margin).unwrap().unwrap();
+        let sequence_path = local.identity_dir().join("relay-manifest.sequence");
+        let first_sequence = std::fs::read(&sequence_path).unwrap();
+        let second = local.endpoint_manifest(&rt, final_margin + 1).unwrap().unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            std::fs::read(sequence_path).unwrap(),
+            first_sequence,
+            "final credential margin burned a manifest sequence",
+        );
+        drop(local);
+        drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn endpoint_manifest_persistence_does_not_block_async_snapshot_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut rt, local, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        up(&rt);
+        rt.state.lock().unwrap().mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        let lock_path = super::identity::sibling_lock_path(local.identity_dir(), "relay-manifest").unwrap();
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path).unwrap();
+        lock.lock().unwrap();
+        let progressed = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let (signal, ready) = tokio::sync::oneshot::channel();
+        let progress_task = {
+            let progressed = progressed.clone();
+            tokio::spawn(async move { let _ = ready.await; progressed.store(true, Ordering::SeqCst); })
+        };
+        let releaser = {
+            let progressed = progressed.clone();
+            let observed = observed.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = signal.send(());
+                std::thread::sleep(Duration::from_millis(60));
+                observed.store(progressed.load(Ordering::SeqCst), Ordering::SeqCst);
+                drop(lock);
+            })
+        };
+        let (out, _rx) = tokio::sync::mpsc::channel(2);
+        let wake = tokio::sync::Notify::new();
+        let writer = super::SocketWriter { rt: &rt, peer_id: TEST_PEER, generation: 1, out: &out, wake: &wake };
+        assert!(super::publish_snapshot(&rt, &writer, &mut String::new(), &mut 0, &mut false).await);
+        progress_task.await.unwrap();
+        releaser.join().unwrap();
+        assert!(observed.load(Ordering::SeqCst), "blocking manifest I/O stalled Tokio");
+        drop(out);
+        drop(_rx);
+        drop(local);
+        drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3216,7 +3367,15 @@ mod tests {
         let (inbound, rx) = tokio::sync::mpsc::channel(2);
         let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
         let (task, mut out) = drive_test_socket(&rt, local, work.clone(), stream);
-        inbound.send(text(json!({"type":"send","id":"rpc","message_id":"mid","to":"pi/target","body":"accepted while blocked"}))).await.unwrap();
+        {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.get_mut(TEST_LINK);
+            link.mesh_fingerprint = "authenticated-peer".into();
+            link.connection.mesh_root = "authenticated-root".into();
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        }
+        inbound.send(text(json!({"type":"send","id":"rpc","message_id":"mid","to":"pi/target","body":"accepted while blocked",
+            "created_at_ms":rt.clock.now_ms(),"expires_at_ms":rt.clock.now_ms()+1000}))).await.unwrap();
         let ack = socket_text_until(&mut out, |v| v["id"] == "rpc").await;
         assert_eq!(ack["status"], "accepted", "{ack}");
         inbound.send(Message::Close(None)).await.unwrap();
@@ -3225,10 +3384,27 @@ mod tests {
         assert_eq!(plugin.recv().await.unwrap().value["type"], "blocked");
         let delivery = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
         assert_eq!(delivery.value["type"], "deliver");
-        assert_eq!(delivery.value["message_id"], "mid");
+        assert!(super::str_field(&delivery.value, "message_id").starts_with("remote-"));
         assert_eq!(delivery.value["body"], "accepted while blocked");
         delivery.written.unwrap().send(Ok(())).unwrap();
-        drop(work);
+        let super::MeshWork { deliveries, ops } = Arc::try_unwrap(work)
+            .unwrap_or_else(|_| panic!("socket task retained mesh work after teardown"));
+        let mut ops = ops.into_inner().unwrap();
+        while let Some(result) = ops.join_next().await {
+            result.unwrap();
+        }
+        drop(ops);
+        Arc::try_unwrap(deliveries)
+            .unwrap_or_else(|_| panic!("remote op retained delivery lanes after completion"))
+            .shutdown()
+            .await;
+        drop(plugin);
+        assert_eq!(
+            Arc::strong_count(&rt),
+            1,
+            "accepted delivery work still retains the runtime at fixture cleanup"
+        );
+        drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -3349,6 +3525,7 @@ mod tests {
         let mut rt = runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
             name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
         });
         up(&rt);
         let poisoned_id = "peer-controlled outcome unknown";
@@ -3368,6 +3545,7 @@ mod tests {
         let mut rt = runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
             name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
         });
         let id = LinkId::Mesh([1; 32]);
         let (writer, mut receipts) = tokio::sync::mpsc::channel(1);
@@ -3824,7 +4002,7 @@ mod tests {
         let send = async |from| {
             super::handle_mesh_send(&rt, TEST_LINK, 1, &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}), &work.deliveries, &mut None).await
         };
-        assert_eq!(send("pi/unique").await["status"], "accepted");
+        assert_eq!(send("pi/unique").await["code"], "protocol");
         let mut refused = Vec::new();
         for forbidden in ["pi/other", "pi/shared", "pi/local"] {
             refused.push(send(forbidden).await["code"].clone());

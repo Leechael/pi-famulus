@@ -418,8 +418,9 @@ fn bridge_restart_pushes_intercom_reset_and_the_port_reregisters() {
         .unwrap_or_else(|| panic!("no intercom_reset; events: {:?}", alice.events));
     assert_eq!(reset["event"], "intercom_reset");
 
-    // The port belonged to the old runtime; a fresh register on the same
-    // manager connection lands on the new bridge.
+    // The port belonged to the old runtime; the reset event is emitted by
+    // the worker only after it fenced the old port and queued operations, so
+    // a fresh register on the same connection lands on the new bridge.
     register(&mut alice, "alice-session", "alice-again");
     fixture.wait_session_field("pi/alice-session", "name", "alice-again");
     let mut bob = fixture.plugin("bob-legacy", "idle");
@@ -596,15 +597,30 @@ fn a_bridge_reset_finishes_the_in_flight_op_and_answers_queued_ops() {
     let send = wait_id_stepping(&fixture, &mut alice, "s1", Duration::from_secs(20))
         .expect("in-flight send answered");
     assert_eq!(send["ok"], true, "{send}");
+    assert!(
+        !alice.events.iter().any(|event| event["event"] == "intercom_reset"),
+        "reset was published before the in-flight op finished"
+    );
     // Then every queued op gets a deterministic, ordered reset answer.
     let r2 = wait_id_stepping(&fixture, &mut alice, "r2", Duration::from_secs(15))
         .expect("queued op r2 answered promptly");
     assert_eq!(r2["error"]["code"], "E_INTERCOM_RESET", "{r2}");
+    assert!(
+        !alice.events.iter().any(|event| event["event"] == "intercom_reset"),
+        "reset was published before the queued ops were fenced"
+    );
     let r3 = wait_id_stepping(&fixture, &mut alice, "r3", Duration::from_secs(15))
         .expect("queued op r3 answered promptly");
     assert_eq!(r3["error"]["code"], "E_INTERCOM_RESET", "{r3}");
-    // Wire order across the reset: r2's answer precedes r3's (wait_id
-    // reads the socket in order, so reaching both asserts FIFO).
+    assert!(
+        !alice.events.iter().any(|event| event["event"] == "intercom_reset"),
+        "reset was published before the final queued op was fenced"
+    );
+    // Wire order across the reset: r2's answer precedes r3's, followed by
+    // the completion event (wait_id reads the socket in FIFO order).
+    alice
+        .wait_event(TIMEOUT, |event| event["event"] == "intercom_reset")
+        .expect("reset completion event after queued answers");
 
     // One worker served everything: the same connection re-registers and
     // messaging works end to end.

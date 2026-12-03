@@ -1602,7 +1602,7 @@ fn mesh_idle_policy_refuses_before_any_subscription_bytes() {
 }
 
 #[test]
-fn mesh_webhook_row_without_plaintext_marker_is_dropped() {
+fn mesh_webhook_row_with_unsigned_plaintext_marker_is_dropped() {
     let mut root = Fixture::new();
     let leaf = Fixture::new();
     provision_root(&root, "rooty");
@@ -1615,7 +1615,7 @@ fn mesh_webhook_row_without_plaintext_marker_is_dropped() {
     rt.block_on(async {
         established
             .send_text(
-                r#"{"type":"snapshot","sessions":[{"id":"webhook/hook","name":"hook","harness":"webhook","status":"idle"}]}"#,
+                r#"{"type":"snapshot","sessions":[{"id":"webhook/hook","name":"hook","harness":"webhook","status":"idle","plaintext":true}]}"#,
             )
             .await
             .unwrap();
@@ -1701,7 +1701,7 @@ fn mesh_send_to_peer_webhook_posts_on_the_host_and_marks_last_hop() {
     let mut sender = leaf.plugin("sender", "idle");
     let sent = sender.ok(json!({
         "op": "send",
-        "to": "webhook/hook",
+        "to": "webhook/hook@rooty",
         "body": "from-leaf",
         "url": "http://127.0.0.1:1/evil",
         "secret": "attacker"
@@ -2890,12 +2890,13 @@ fn mesh_late_local_read_survives_inbound_peer_disconnect() {
         advertise_pi(&mut inbound, "pi/leaf").await;
         inbound.send_text(
             &json!({"type":"send","id":"send-one","message_id":mid,
-                "to":"pi/target","body":"read after disconnect","reply_to":"pi/leaf"})
+                "to":"pi/target","body":"read after disconnect","reply_to":"pi/leaf",
+                "created_at_ms":0,"expires_at_ms":100_000})
             .to_string(),
         ).await.unwrap();
     });
     let delivered = target.event_stepping(&root, "deliver", 5_000);
-    assert_eq!(delivered["message_id"], mid);
+    assert!(delivered["message_id"].as_str().unwrap().starts_with("remote-"));
 
     drop(inbound);
     let deadline = root.deadline(TIMEOUT);
@@ -2903,7 +2904,7 @@ fn mesh_late_local_read_survives_inbound_peer_disconnect() {
         assert!(deadline.alive(), "inbound-only peer never disconnected");
         root.tick_within(&deadline);
     }
-    target.ok(json!({"op":"receipt","message_id":mid,"status":"read"}));
+    target.ok(json!({"op":"receipt","message_id":delivered["message_id"],"status":"read"}));
     assert!(root.sessions().iter().any(|row| row["id"] == "pi/target"));
 }
 
@@ -3082,7 +3083,7 @@ fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect
     let live = leaf_peer.ok(json!({"op":"send","to":"pi/root-session","body":"new-send"}));
     assert_eq!(live["status"], "accepted", "{live}");
     let first = target.event_stepping(&root, "deliver", 5_000);
-    assert_eq!(first["message_id"], live["message_id"], "offline send was replayed: {first}");
+    assert!(first["message_id"].as_str().unwrap().starts_with("remote-"), "offline send was replayed: {first}");
     assert_eq!(first["body"], "new-send");
     target.no_event();
 }
@@ -3347,7 +3348,7 @@ fn mesh_ignores_peer_supplied_from_on_inject() {
         advertise_pi(&mut established, "pi/leaf-session").await;
         established
             .send_text(&format!(
-                r#"{{"type":"send","id":"f1","message_id":"{mid}","to":"pi/target","body":"spoof","reply_to":"pi/leaf-session","from":"pi/target"}}"#
+                r#"{{"type":"send","id":"f1","message_id":"{mid}","to":"pi/target","body":"spoof","reply_to":"pi/leaf-session","from":"pi/target","created_at_ms":0,"expires_at_ms":100000}}"#
             ))
             .await
             .unwrap();
@@ -3374,10 +3375,10 @@ fn mesh_duplicate_delivery_is_injected_once() {
     wait_peer_state(&root, "connected");
     let mid = uuid::Uuid::new_v4().to_string();
     let frame_a = format!(
-        r#"{{"type":"send","id":"rpc-a","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session"}}"#
+        r#"{{"type":"send","id":"rpc-a","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session","created_at_ms":0,"expires_at_ms":100000}}"#
     );
     let frame_b = format!(
-        r#"{{"type":"send","id":"rpc-b","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session"}}"#
+        r#"{{"type":"send","id":"rpc-b","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session","created_at_ms":0,"expires_at_ms":100000}}"#
     );
     rt.block_on(async {
         advertise_pi(&mut established, "pi/leaf-session").await;
@@ -3386,7 +3387,7 @@ fn mesh_duplicate_delivery_is_injected_once() {
     });
     let first = target.event_stepping(&root, "deliver", 5_000);
     assert_eq!(first["body"], "once", "{first}");
-    assert_eq!(first["message_id"], mid, "{first}");
+    assert!(first["message_id"].as_str().unwrap().starts_with("remote-"), "{first}");
     root.let_pass(1_000);
     target.no_event();
 }
@@ -3571,7 +3572,7 @@ fn mesh_late_rpc_reply_is_never_redispatched() {
             .unwrap();
         established
             .send_text(
-                r#"{"type":"send","id":"s1","message_id":"11111111-1111-1111-1111-111111111111","to":"pi/target","body":"still-up","reply_to":"pi/leaf-session"}"#,
+                r#"{"type":"send","id":"s1","message_id":"11111111-1111-1111-1111-111111111111","to":"pi/target","body":"still-up","reply_to":"pi/leaf-session","created_at_ms":0,"expires_at_ms":100000}"#,
             )
             .await
             .unwrap();
@@ -3894,7 +3895,7 @@ fn simultaneous_dial_ends_with_one_link_each() {
     let sent = sender.ok(json!({"op":"send","to":"pi/beta-session","body":"one winner"}));
     assert_eq!(sent["status"], "accepted", "{sent}");
     let frame = receiver.event_stepping(&b, "deliver", 5_000);
-    assert_eq!(frame["message_id"], sent["message_id"]);
+    assert!(frame["message_id"].as_str().unwrap().starts_with("remote-"));
     assert_eq!(frame["body"], "one winner");
     receiver.no_event();
     let before = daemon_status(&a)["mesh"]["handshakes"].as_u64().unwrap();
@@ -4522,7 +4523,26 @@ fn idle_tcp_is_dropped_at_the_first_byte_deadline() {
     root.start();
     let addr = wait_listening(&root);
     let mut idle = TcpStream::connect(&addr).unwrap();
-    idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    idle.set_read_timeout(Some(RESPONSE_TIMEOUT)).unwrap();
+    // The deadline starts when the accepted connection's task arms its clock
+    // sleep, not when connect(2) returns. Under load the old fixture could
+    // advance first and make a correct deadline appear late.
+    let armed_by = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        let status = common::clock_request(
+            &root.root.join("manager"),
+            json!({"type":"clock_status"}),
+        );
+        if status["pending"].as_array().is_some_and(|pending| {
+            pending
+                .iter()
+                .any(|timer| timer["label"] == "intercom-mesh-clienthello")
+        }) {
+            break;
+        }
+        assert!(Instant::now() < armed_by, "first-byte deadline never armed: {status}");
+        thread::sleep(Duration::from_millis(5));
+    }
     root.let_pass(FIRST_BYTE_MS + 250);
     let mut buf = [0u8; 8];
     match idle.read(&mut buf) {

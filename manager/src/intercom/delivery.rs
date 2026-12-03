@@ -9,7 +9,8 @@ type Runner<T> =
     std::sync::Arc<dyn Fn(T) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 /// Per-key FIFO lanes: one worker per busy key keeps that key's items in
 /// arrival order, a shared semaphore caps how many keys run at once, and a
-/// byte budget caps what all lanes hold. Dropping the lanes aborts workers.
+/// byte budget caps what all lanes hold. Dropping the lanes aborts workers;
+/// `shutdown` instead lets each in-flight item settle and abandons its queue.
 pub(super) struct Lanes<T> {
     pub(super) inner: std::sync::Arc<LanesInner<T>>,
     workers: std::sync::Mutex<tokio::task::JoinSet<()>>,
@@ -24,6 +25,7 @@ pub(super) struct LanesInner<T> {
     size: fn(&T) -> usize,
     run: Runner<T>,
     abandon: Abandon<T>,
+    closing: std::sync::atomic::AtomicBool,
 }
 pub(super) struct LaneQueues<T> {
     pub(super) lanes: std::collections::HashMap<String, std::collections::VecDeque<T>>,
@@ -84,15 +86,48 @@ impl<T: Send + 'static> Lanes<T> {
                 size,
                 run,
                 abandon,
+                closing: std::sync::atomic::AtomicBool::new(false),
             }),
             workers: Default::default(),
         }
     }
+    pub(super) async fn shutdown(self) {
+        use std::sync::atomic::Ordering;
+        // Closing the permit pool wakes workers that have not started an item.
+        // A worker already running keeps its owned permit, settles that item,
+        // then exits and hands its remaining lane to `abandon`.
+        self.inner.closing.store(true, Ordering::Release);
+        self.inner.permits.close();
+        let mut workers = self.workers.into_inner().unwrap();
+        if tokio::time::timeout(std::time::Duration::from_secs(11), async {
+            while workers.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            // Preserve side-effecting work even if a boundary regresses and
+            // exceeds its own timeout; detachment bounds reconnect teardown.
+            workers.detach_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn add_worker_permit(&self) {
+        self.inner.permits.add_permits(1);
+    }
+
     /// Returns the item back when its lane, the lane table, the byte budget
     /// or the global item cap is full.
     pub(super) fn push(&self, key: &str, item: T) -> Result<(), T> {
+        use std::sync::atomic::Ordering;
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(item);
+        }
         let size = (self.inner.size)(&item);
         let mut queues = self.inner.queues.lock().unwrap();
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(item);
+        }
         if queues.bytes.saturating_add(size) > self.inner.budget {
             return Err(item);
         }
@@ -164,20 +199,14 @@ const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct MeshDelivery {
     pub(super) from_link: LinkId,
     pub(super) peer_label: String,
+    pub(super) replay: Option<super::replay::Verified>,
     pub(super) frame: Value,
     pub(super) webhook_ack: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
     let rt = rt.clone();
-    Lanes::new(
-        LaneCaps {
-            workers: DELIVERY_WORKERS,
-            per_key: DELIVERY_PER_TARGET,
-            keys: DELIVERY_TARGETS,
-            budget: DELIVERY_BYTES,
-            max_items: DELIVERY_ITEMS,
-        },
+    session_lanes(
         // Charge the complete encoded frame, not just the body: the queue
         // retains the whole Value and headers/metadata can dominate a small
         // body, so sizing by body would let frames under-report their cost.
@@ -189,6 +218,25 @@ pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
         std::sync::Arc::new(move |frames| abandon_deliveries(&rt, frames)),
     )
 }
+pub(super) fn session_lanes<T: Send + 'static>(
+    size: fn(&T) -> usize,
+    run: Runner<T>,
+    abandon: Abandon<T>,
+) -> Lanes<T> {
+    Lanes::new(
+        LaneCaps {
+            workers: DELIVERY_WORKERS,
+            per_key: DELIVERY_PER_TARGET,
+            keys: DELIVERY_TARGETS,
+            budget: DELIVERY_BYTES,
+            max_items: DELIVERY_ITEMS,
+        },
+        size,
+        run,
+        abandon,
+    )
+}
+
 /// Nacks deliveries stranded behind a lane worker that died, so senders get
 /// a terminal receipt instead of waiting out their timeout.
 fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
@@ -197,7 +245,10 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     };
     let rt = rt.clone();
     handle.spawn(async move {
-        for MeshDelivery { from_link, frame, webhook_ack, .. } in frames {
+        for MeshDelivery { from_link, frame, replay, webhook_ack, .. } in frames {
+            if replay.is_some() {
+                continue;
+            }
             if let Some(ack) = webhook_ack {
                 let _ = ack.await;
             }
@@ -229,7 +280,17 @@ pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, targe
 // agent_read/agent_wait expose local session state and terminal contents.
 pub(super) const REMOTE_REFUSED: &str = "cross-machine operation refused: remote_messages=refuse";
 async fn deliver(rt: Shared, delivery: MeshDelivery) {
-    let MeshDelivery { from_link: link_id, peer_label: label, frame: v, webhook_ack } = delivery;
+    let MeshDelivery {
+        from_link: link_id,
+        peer_label: label,
+        frame: v,
+        replay,
+        webhook_ack,
+    } = delivery;
+    if let Some(verified) = replay {
+        rt.inject_replay(verified, &label, &v).await;
+        return;
+    }
     let mid = str_field(&v, "message_id");
     let target = deliver_target(&v);
     if let Some(ack) = webhook_ack {

@@ -26,7 +26,7 @@ const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
 const SIGNATURE_LEN: usize = 64;
-pub(super) const SKEW_MS: u64 = 5 * 60 * 1000;
+pub(crate) const SKEW_MS: u64 = 5 * 60 * 1000;
 const ROOT_KEY_FILE: &str = "mesh-root.pk8";
 const DEVICE_KEY_FILE: &str = "mesh-device.pk8";
 const REGISTRY_FILE: &str = "mesh-registry.json";
@@ -40,7 +40,7 @@ const REGISTRY_LOCK_KIND: &str = "registry";
 /// The lock lives next to the directory, never inside it: `forget_mesh` and
 /// the commit path rename the directory while holding the lock, and Windows
 /// refuses to rename a directory that contains a file with an open handle.
-pub(super) fn sibling_lock_path(dir: &Path, kind: &str) -> Result<PathBuf, IdentityError> {
+pub(crate) fn sibling_lock_path(dir: &Path, kind: &str) -> Result<PathBuf, IdentityError> {
     let name = dir.file_name().ok_or(IdentityError::Io)?;
     let mut file = std::ffi::OsString::from(".");
     file.push(name);
@@ -247,6 +247,14 @@ impl DeviceIdentity {
             .load_private_key(
                 rustls::pki_types::PrivatePkcs8KeyDer::from(self.pkcs8.clone()).into(),
             )
+            .map_err(|_| IdentityError::Crypto)
+    }
+
+    pub(crate) fn sign(&self, message: &[u8]) -> Result<[u8; SIGNATURE_LEN], IdentityError> {
+        let key = Ed25519KeyPair::from_pkcs8(&self.pkcs8).map_err(|_| IdentityError::Crypto)?;
+        key.sign(message)
+            .as_ref()
+            .try_into()
             .map_err(|_| IdentityError::Crypto)
     }
 }
@@ -948,6 +956,23 @@ impl RootAuthority {
         Ok(())
     }
 
+    /// Relay targets and senders already have a verified Member chain. If
+    /// this host owns the root, also honor its current revocation registry.
+    pub(in crate::intercom) fn relay_peer_permission(
+        dir: &Path,
+        trusted_root: &[u8],
+        device_spki: &[u8],
+    ) -> Result<bool, IdentityError> {
+        if !dir.join(ROOT_KEY_FILE).try_exists().map_err(|_| IdentityError::Io)? {
+            return Ok(true);
+        }
+        let root = Self::load(dir)?;
+        if root.root_spki() != trusted_root {
+            return Ok(false);
+        }
+        root.is_revoked(device_spki).map(|revoked| !revoked)
+    }
+
     pub fn is_revoked(&self, device_spki: &[u8]) -> Result<bool, IdentityError> {
         raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
         let _lock = RegistryLock::acquire(&self.dir)?;
@@ -1602,6 +1627,82 @@ pub fn verify_member_ignore_expiry(
         invite_not_after: None,
         invite_delegate_spki: None,
     })
+}
+
+pub(crate) fn verify_device_signature(
+    device_spki: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), VerifyError> {
+    let raw = raw_from_spki(device_spki).ok_or(VerifyError::Malformed)?;
+    UnparsedPublicKey::new(&ED25519, raw)
+        .verify(message, signature)
+        .map_err(|_| VerifyError::BadSignature)
+}
+
+pub(crate) struct VerifiedCredentialValidity {
+    member: VerifiedMember,
+    not_before: u64,
+}
+
+impl VerifiedCredentialValidity {
+    pub(crate) fn spki(&self) -> &[u8] {
+        &self.member.spki
+    }
+
+    pub(crate) fn member(&self) -> &VerifiedMember {
+        &self.member
+    }
+
+    pub(crate) fn not_before(&self) -> u64 {
+        self.not_before
+    }
+
+    pub(crate) fn not_after(&self) -> u64 {
+        self.member.not_after
+    }
+}
+
+/// Verify any supported mesh presentation without a TLS channel binding.
+/// The embedded SPKI is used only to call the normal verifier, which then
+/// checks the complete root/delegation signature and validity chain.
+pub(crate) fn verify_anywhere(
+    trusted_root_spki: &[u8],
+    presented: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedMember, VerifyError> {
+    let device_spki = match presented.first().copied() {
+        Some(MEMBER_BUNDLE_KIND) => {
+            let (_, statement) = parse_member_bundle(presented)?;
+            parse_member(&statement.payload)?.device_spki
+        }
+        Some(FIRST_BUNDLE_KIND) => {
+            let (_, _, statement) = parse_first_bundle(presented)?;
+            parse_first(&statement.payload)?.device_spki
+        }
+        _ => return Err(VerifyError::Malformed),
+    };
+    verify(trusted_root_spki, Some(presented), &device_spki, now_ms)
+}
+
+pub(crate) fn verify_anywhere_with_validity(
+    trusted_root_spki: &[u8],
+    presented: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedCredentialValidity, VerifyError> {
+    let not_before = match presented.first().copied() {
+        Some(MEMBER_BUNDLE_KIND) => {
+            let (_, statement) = parse_member_bundle(presented)?;
+            parse_member(&statement.payload)?.not_before
+        }
+        Some(FIRST_BUNDLE_KIND) => {
+            let (_, _, statement) = parse_first_bundle(presented)?;
+            parse_first(&statement.payload)?.not_before
+        }
+        _ => return Err(VerifyError::Malformed),
+    };
+    let member = verify_anywhere(trusted_root_spki, presented, now_ms)?;
+    Ok(VerifiedCredentialValidity { member, not_before })
 }
 
 /// Verify a member presentation without a TLS SPKI (bundle forwarding).
@@ -2417,7 +2518,7 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
 }
 
 /// Atomically write inside an existing identity directory while holding its registry lock.
-pub(super) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
     let dir = path.parent().ok_or(IdentityError::Io)?;
     #[cfg(unix)]
     {
@@ -2555,6 +2656,42 @@ mod tests {
             nonce,
             ciphertext,
         })
+    }
+
+    #[test]
+    fn device_signatures_and_forwarded_credentials_reuse_mesh_identity() {
+        let now = 1_000_000;
+        let root_dir = temp_dir("forwarded-credential");
+        let initialized = RootAuthority::init(&root_dir, "founder", now, 7_000).unwrap();
+
+        let verified = verify_anywhere(
+            initialized.authority.root_spki(),
+            initialized.credential.as_bytes(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified.spki, initialized.device.spki());
+        let validity = verify_anywhere_with_validity(
+            initialized.authority.root_spki(),
+            initialized.credential.as_bytes(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(validity.not_before(), now);
+        assert_eq!(validity.not_after(), now + 7_000);
+
+        let message = b"pi-famulus identity signing seam";
+        let signature = initialized.device.sign(message).unwrap();
+        verify_device_signature(initialized.device.spki(), message, &signature).unwrap();
+
+        let mut tampered = signature;
+        tampered[0] ^= 1;
+        assert_eq!(
+            verify_device_signature(initialized.device.spki(), message, &tampered),
+            Err(VerifyError::BadSignature)
+        );
+
+        std::fs::remove_dir_all(root_dir).unwrap();
     }
 
     #[test]

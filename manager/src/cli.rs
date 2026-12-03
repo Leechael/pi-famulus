@@ -28,6 +28,12 @@ pub struct Cli {
 }
 
 #[derive(usage::Subcommands)]
+pub enum RelayAction {
+    /// Reserved: this build does not embed a relay server.
+    Serve,
+}
+
+#[derive(usage::Subcommands)]
 pub enum ConfigAction {
     /// Read a setting.
     Get { key: String },
@@ -62,6 +68,11 @@ pub enum Sub {
         options: crate::intercom::cli::Options,
         #[usage(subcommand)]
         action: crate::intercom::cli::Command,
+    },
+    /// External device messaging relay.
+    Relay {
+        #[usage(subcommand)]
+        action: RelayAction,
     },
     /// Read or update runtime daemon configuration.
     #[usage(display_order = 165, help_heading = "Daemon")]

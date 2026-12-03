@@ -1,0 +1,380 @@
+#[cfg(any(test, feature = "test-clock"))]
+use super::store::{
+    ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt, StoreError,
+};
+use super::{endpoint, submission::{Routing, Submission}};
+#[cfg(any(test, feature = "test-clock"))]
+use crate::intercom::mesh::handshake::base64_encode;
+use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-clock"))]
+use std::collections::HashMap;
+use std::io::{self, Write};
+#[cfg(any(test, feature = "test-clock"))]
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tokio_tungstenite::tungstenite::Message;
+
+pub(crate) const VERSION: u8 = 1;
+#[cfg(any(test, feature = "test-clock"))]
+const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_FRAME: usize = 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Request {
+    List {
+        v: u8,
+        id: String,
+    },
+    Snapshot {
+        v: u8,
+        id: String,
+        member: String,
+        manifest: String,
+    },
+    Send {
+        v: u8,
+        id: String,
+        submission: Submission,
+    },
+    PlaintextEndpointSubmit {
+        v: u8,
+        id: String,
+        submission: endpoint::Submission,
+    },
+    EndpointClaim {
+        v: u8,
+        id: String,
+    },
+    EndpointFinish {
+        v: u8,
+        id: String,
+        claim: endpoint::Claim,
+        receipt: Option<endpoint::Receipt>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unknown: bool,
+    },
+    EndpointStatus {
+        v: u8,
+        id: String,
+        message_id: String,
+    },
+    Receipt {
+        v: u8,
+        id: String,
+        origin_device_id: String,
+        message_id: String,
+        status: String,
+        proof: String,
+    },
+}
+
+impl Request {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::List { id, .. }
+            | Self::Snapshot { id, .. }
+            | Self::Send { id, .. }
+            | Self::PlaintextEndpointSubmit { id, .. }
+            | Self::EndpointClaim { id, .. }
+            | Self::EndpointFinish { id, .. }
+            | Self::EndpointStatus { id, .. }
+            | Self::Receipt { id, .. } => id,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(crate) fn decode(frame: Message) -> Option<Self> {
+        let Message::Text(text) = frame else {
+            return None;
+        };
+        let request: Self = serde_json::from_str(&text).ok()?;
+        let v = match &request {
+            Self::List { v, .. }
+            | Self::Snapshot { v, .. }
+            | Self::Send { v, .. }
+            | Self::PlaintextEndpointSubmit { v, .. }
+            | Self::EndpointClaim { v, .. }
+            | Self::EndpointFinish { v, .. }
+            | Self::EndpointStatus { v, .. }
+            | Self::Receipt { v, .. } => *v,
+        };
+        let id = request.id();
+        (v == VERSION
+            && !id.is_empty()
+            && id.len() <= MAX_REQUEST_ID_BYTES
+            && id.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then_some(request)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Listed {
+    pub manifest: String,
+    pub member: String,
+    // Advisory negative filter; never confers authority to an unsigned row.
+    pub online: Vec<String>,
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) fn list(snapshot: DirectorySnapshot) -> Vec<Listed> {
+    let mut online: HashMap<_, Vec<_>> = HashMap::new();
+    for row in snapshot.sessions {
+        online.entry(row.owner_device_id).or_default().push(row.id);
+    }
+    snapshot
+        .manifests
+        .into_iter()
+        .map(|evidence| Listed {
+            manifest: base64_encode(&evidence.signed_bytes),
+            member: base64_encode(&evidence.signer_credential.signed_bytes),
+            online: online.remove(&evidence.owner_device_id).unwrap_or_default(),
+        })
+        .collect()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Outcome {
+    List {
+        manifests: Vec<Listed>,
+    },
+    Snapshot {
+        applied: Vec<String>,
+        conflicts: Vec<String>,
+    },
+    Accepted {
+        message_id: String,
+        status: String,
+        deduplicated: bool,
+    },
+    EndpointQueued {
+        message_id: String,
+        deduplicated: bool,
+    },
+    EndpointClaimed {
+        item: Option<Box<endpoint::Item>>,
+    },
+    EndpointFinished {},
+    EndpointState {
+        live: bool,
+        receipt: Option<endpoint::Receipt>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unknown: bool,
+    },
+    ReceiptAck {
+        message_id: String,
+        status: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) fn error(error: StoreError, invalid: &'static str) -> Option<Outcome> {
+    use StoreError::*;
+    let (code, message) = match error {
+        StaleConnection | CredentialExpired | Corrupt | SchemaTooNew | Migration => return None,
+        NotFound => ("not_found", "unknown session"),
+        InvalidInput | MessageConflict | InvalidTransition | ManifestConflict => {
+            ("invalid_argument", invalid)
+        }
+        Capacity => ("unavailable", "session message capacity reached"),
+        ListOverflow => ("unavailable", "directory too large"),
+        Busy | Unavailable => ("unavailable", "operation unavailable"),
+    };
+    Some(Outcome::Error {
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+#[derive(Serialize)]
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) struct Reply<'a> {
+    pub id: &'a str,
+    pub rpc_reply: bool,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+// No serialize-then-truncate; only complete reply documents cross the wire.
+pub(crate) fn frame(value: &impl Serialize) -> Option<Message> {
+    struct Bounded(Vec<u8>);
+    impl Write for Bounded {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > MAX_FRAME - self.0.len() {
+                return Err(io::Error::other("relay frame exceeds encoded limit"));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut encoded = Bounded(Vec::new());
+    serde_json::to_writer(&mut encoded, value).ok()?;
+    Some(Message::Text(String::from_utf8(encoded.0).ok()?.into()))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Push {
+    Deliver(Deliver),
+    Receipt(ReceiptPush),
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(test, derive(Clone))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Deliver {
+    pub origin_device_id: String,
+    pub member: String,
+    pub dispatch_deadline_ms: u64,
+    pub routing: Routing,
+    pub opaque: String,
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+impl From<&DeliveryAttempt> for Push {
+    fn from(attempt: &DeliveryAttempt) -> Self {
+        Self::Deliver(Deliver {
+            origin_device_id: attempt.origin_device_id.clone(),
+            member: base64_encode(&attempt.sender_credential.signed_bytes),
+            dispatch_deadline_ms: attempt.dispatch_deadline_ms,
+            routing: Routing {
+                message_id: attempt.message_id.clone(),
+                expected_recipient_device_id: attempt.recipient_device_id.clone(),
+                to_session: attempt.to_session.clone(),
+                from_session: attempt.from_session.clone(),
+                reply_to: attempt.reply_to.clone(),
+                from_mode: attempt.from_mode.clone(),
+                created_at_ms: attempt.signed_created_at_ms,
+                expires_at_ms: attempt.signed_expires_at_ms,
+            },
+            opaque: base64_encode(&attempt.payload),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Authority {
+    Relay,
+    Recipient,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReceiptPush {
+    pub message_id: String,
+    pub status: String,
+    pub authority: Authority,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+impl TryFrom<&ReceiptAttempt> for Push {
+    type Error = StoreError;
+
+    fn try_from(attempt: &ReceiptAttempt) -> Result<Self, Self::Error> {
+        let (authority, proof) = match (attempt.status, &attempt.proof) {
+            (
+                MessageStatus::Delivered | MessageStatus::Read | MessageStatus::Refused,
+                Some(proof),
+            ) => (
+                Authority::Recipient,
+                Some(base64_encode(&proof.signed_bytes)),
+            ),
+            (MessageStatus::Queued | MessageStatus::Held | MessageStatus::Expired, None) => {
+                (Authority::Relay, None)
+            }
+            _ => return Err(StoreError::Corrupt),
+        };
+        Ok(Self::Receipt(ReceiptPush {
+            message_id: attempt.message_id.clone(),
+            status: attempt.status.as_str().into(),
+            authority,
+            proof,
+        }))
+    }
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) fn unauthenticated_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Policy,
+        reason: "unauthenticated".into(),
+    }))
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) fn protocol_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Protocol,
+        reason: "protocol error".into(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) struct Hello {
+    #[serde(rename = "type")]
+    kind: HelloKind,
+    v: u8,
+    pub(crate) root: String,
+    pub(crate) member: String,
+}
+
+#[derive(Deserialize)]
+#[cfg(any(test, feature = "test-clock"))]
+enum HelloKind {
+    #[serde(rename = "relay_hello")]
+    RelayHello,
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+impl Hello {
+    pub(crate) fn decode(frame: Message) -> Option<Self> {
+        let Message::Text(text) = frame else {
+            return None;
+        };
+        let hello: Self = serde_json::from_str(&text).ok()?;
+        match hello.kind {
+            HelloKind::RelayHello if hello.v == VERSION => Some(hello),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) struct Ready<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    v: u8,
+    root: &'a str,
+    device: &'a str,
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+impl Ready<'_> {
+    pub(crate) fn frame(lease: &ConnectionLease) -> Message {
+        let ready = Ready {
+            kind: "relay_ready",
+            v: VERSION,
+            root: lease.tenant_id(),
+            device: lease.device_id(),
+        };
+        Message::Text(
+            serde_json::to_string(&ready)
+                .expect("relay ready is serializable")
+                .into(),
+        )
+    }
+}

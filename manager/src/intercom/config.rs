@@ -20,6 +20,63 @@ pub struct Config {
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "relay_section")]
+    pub relay: Option<RelaySection>,
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum RelaySection {
+    Valid(RelayConfig),
+    Invalid(serde_json::Value),
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RelayConfig {
+    url: String,
+    key: String,
+}
+
+impl RelayConfig {
+    pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
+        if !self.valid() {
+            return None;
+        }
+        Some((reqwest::Url::parse(&self.url).ok()?, hex_decode(&self.key).ok()?.try_into().ok()?))
+    }
+
+    fn valid(&self) -> bool {
+        super::mesh::identity::is_fingerprint(&self.key)
+            && reqwest::Url::parse(&self.url).is_ok_and(|url| {
+                url.scheme() == "wss"
+                    && url.host_str().is_some()
+                    && url.port_or_known_default().is_some_and(|port| port != 0)
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/relay/v1"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+    }
+}
+
+impl std::fmt::Debug for RelaySection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelaySection(<redacted>)")
+    }
+}
+
+fn relay_section<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RelaySection>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let section = match serde_json::from_value::<RelayConfig>(value.clone()) {
+        Ok(config) if value.is_object() && config.valid() => RelaySection::Valid(config),
+        _ => RelaySection::Invalid(value),
+    };
+    Ok(Some(section))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -48,6 +105,8 @@ pub struct Endpoint {
     pub secret: String,
     #[serde(default = "hmac_auth")]
     pub auth: String,
+    #[serde(default, rename = "relayPlaintext")]
+    pub relay_plaintext: bool,
 }
 fn hmac_auth() -> String {
     "hmac".into()
@@ -86,6 +145,7 @@ impl Default for Config {
             event_log_size: 4096,
             endpoints: Vec::new(),
             mesh: None,
+            relay: None,
         }
     }
 }
@@ -261,6 +321,7 @@ pub fn write_json(
 }
 
 impl Config {
+
     pub fn leftover_relay_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
         if !self.server.is_empty() {
@@ -460,6 +521,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_null_relay_is_unset() {
+        let config: Config = serde_json::from_value(serde_json::json!({"relay": null})).unwrap();
+        assert!(config.relay.is_none());
+        assert!(serde_json::to_value(config).unwrap().get("relay").is_none());
+    }
+
+    #[test]
     fn unknown_config_keys_are_rejected_instead_of_ignored() {
         let error = toml::from_str::<Config>("mcp_tokne = 'typo'\n").unwrap_err();
         assert!(error.to_string().contains("mcp_tokne"), "{error}");
@@ -473,6 +541,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.endpoints[0].auth, "hmac");
+        assert!(!parsed.endpoints[0].relay_plaintext);
+        let opts_in: Endpoint = serde_json::from_value(serde_json::json!({
+            "name":"hook","url":"https://x","relayPlaintext":true
+        })).unwrap();
+        assert!(opts_in.relay_plaintext);
         let wire = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(
             serde_json::from_value::<Config>(wire).unwrap(),
@@ -585,6 +658,7 @@ mod tests {
                 url: url.into(),
                 secret: secret.into(),
                 auth: "bearer".into(),
+                relay_plaintext: false,
             }],
             ..Config::default()
         };
@@ -617,6 +691,7 @@ mod tests {
                 url: "https://hooks.example.com/x".into(),
                 secret: String::new(),
                 auth: "bearer".into(),
+                relay_plaintext: false,
             }],
             ..Config::default()
         };

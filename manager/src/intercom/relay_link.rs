@@ -1,0 +1,1164 @@
+//! Generation-fenced relay link: HPKE for devices, separate signed webhook exception.
+mod e2ee;
+mod endpoint;
+pub(super) use endpoint::{authorize_ingress, verify_ingress};
+mod supervisor;
+use super::{
+    ingress::{Key, Lifetime, PathTaken},
+    link::LinkId,
+    link_rpc::{self, DirectAttempt},
+    mesh::identity::{self, DeviceIdentity},
+    replay::{self, Verified},
+    str_field, Runtime, Shared,
+};
+use crate::intercom::mesh::handshake::base64_encode;
+#[cfg(test)]
+use crate::relay::client::ValidatedDelivery;
+use crate::relay::{
+    client::Client,
+    directory::{Directory, Target},
+    manifest::{self, Invalid, Publisher},
+    store::recipient_receipt::{Binding, Status},
+    submission::{Routing, Submission},
+    wire::{Authority, Outcome, Push, Request, VERSION},
+};
+#[cfg(test)]
+use ring::{
+    aead,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+pub(super) use supervisor::{start, LinkStatus};
+use tokio::sync::{mpsc, oneshot, watch};
+
+#[cfg(test)]
+mod tests;
+
+const BUDGET: Duration = Duration::from_secs(5);
+type Response = Result<Value, &'static str>;
+
+#[cfg(test)]
+pub(crate) struct Peer {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) pin: [u8; 32],
+    pub(crate) root: Vec<u8>,
+    pub(crate) device: Arc<DeviceIdentity>,
+    pub(crate) credential: Vec<u8>,
+    // A harness-provisioned shared fixture key, not a production key agreement.
+    pub(crate) fixture_key: [u8; 32],
+}
+
+struct LinkConfig {
+    root: Vec<u8>,
+    device: Arc<DeviceIdentity>,
+    credential: Vec<u8>,
+}
+
+#[derive(Clone)]
+enum Crypto {
+    Hpke(Arc<e2ee::Keys>),
+    #[cfg(test)]
+    Fixture([u8; 32]),
+}
+
+#[derive(Clone)]
+pub(super) struct Handle {
+    config: Arc<LinkConfig>,
+    crypto: Crypto,
+    directory: Arc<Mutex<Directory>>,
+    published: Arc<Mutex<Option<Published>>>,
+    identity_stamp: identity::MeshStamp,
+    scope: String,
+    generation: u64,
+    commands: mpsc::Sender<Command>,
+}
+
+struct Published {
+    rows: Vec<manifest::Row>,
+    expires: u64,
+}
+
+enum Command {
+    Endpoint {
+        target: Box<Target>,
+        origin: String,
+        mid: String,
+        body: String,
+        result: oneshot::Sender<Response>,
+    },
+    #[cfg(test)]
+    Refresh(oneshot::Sender<Result<(), Invalid>>),
+    Send {
+        target: Box<Target>,
+        routing: Box<Routing>,
+        body: String,
+        result: oneshot::Sender<Response>,
+    },
+}
+
+#[cfg(test)]
+pub(crate) struct Running {
+    handle: Handle,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(test)]
+impl Running {
+    pub(crate) async fn refresh(&self) -> Result<(), Invalid> {
+        let (tx, rx) = oneshot::channel();
+        self.handle
+            .commands
+            .try_send(Command::Refresh(tx))
+            .map_err(|_| Invalid)?;
+        tokio::time::timeout(BUDGET, rx)
+            .await
+            .map_err(|_| Invalid)?
+            .map_err(|_| Invalid)?
+    }
+
+    pub(crate) async fn stop(self) {
+        self.stop.send_replace(true);
+        let _ = self.task.await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Invalid> {
+    let dir = rt.cfg.state_dir.join("mesh");
+    let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
+    rt.with_ingress(|_| ()).map_err(|_| Invalid)?;
+    let directory = Directory::open(&peer.root, &dir, Vec::new())?;
+    let (commands, inbox) = mpsc::channel(8);
+    let scope = format!(
+        "{}@{}/{}/{}",
+        base64_encode(&peer.pin),
+        peer.addr,
+        identity::fingerprint(&peer.root),
+        identity::fingerprint(peer.device.spki())
+    );
+    let crypto = Crypto::Fixture(peer.fixture_key);
+    let config = Arc::new(LinkConfig {
+        root: peer.root.clone(),
+        device: peer.device.clone(),
+        credential: peer.credential.clone(),
+    });
+    let handle = {
+        let mut state = rt.state.lock().unwrap();
+        let ingress = &mut state.incoming.replay;
+        if ingress.relay.is_some() || ingress.relay_admitting {
+            return Err(Invalid);
+        }
+        ingress.relay_admitting = true;
+        ingress.relay_generation += 1;
+        Handle {
+            scope,
+            generation: ingress.relay_generation,
+            config,
+            crypto,
+            directory: Arc::new(Mutex::new(directory)),
+            published: Default::default(),
+            identity_stamp: stamp,
+            commands,
+        }
+    };
+    // A dropped attach must not strand the admission slot.
+    struct Admitting<'a>(&'a Runtime);
+    impl Drop for Admitting<'_> {
+        fn drop(&mut self) {
+            self.0.state.lock().unwrap().incoming.replay.relay_admitting = false;
+        }
+    }
+    let admission = Admitting(rt);
+    let p = &handle.config;
+    let mut client =
+        Client::connect(peer.addr, peer.pin, &p.root, &p.device, &p.credential).await?;
+    publish(rt, &handle, &mut client).await?;
+    list(rt, &handle, &mut client).await?;
+    if !handle.active_config(rt) {
+        return Err(Invalid);
+    }
+    rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
+    drop(admission);
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(drive(rt.clone(), handle.clone(), client, inbox, stopped));
+    Ok(Running { handle, stop, task })
+}
+
+async fn agent_rows(rt: &Runtime) -> Vec<manifest::Row> {
+    rt
+        .directory_with_routes()
+        .await
+        .0
+        .into_iter()
+        .filter(|row| rt.local_agent(row) && replay::valid_device_session(str_field(row, "id")))
+        .map(|row| manifest::Row {
+            id: str_field(&row, "id").into(),
+            harness: str_field(&row, "harness").into(),
+            name: row["name"].as_str().map(str::to_owned),
+            cwd: row["cwd"].as_str().map(str::to_owned),
+            plaintext: None,
+            endpoint: None,
+        })
+        .collect()
+}
+
+fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Result<(Request, u64), Invalid> {
+    let now = e2ee::local_now(rt)?;
+    let p = &handle.config;
+    let member = manifest::member(&p.root, p.credential.clone(), now)?;
+    rows.extend(super::endpoints::relay_rows(rt, p.device.spki(), &member.machine)?);
+    let publisher = Publisher {
+        state: &rt.cfg.state_dir.join("mesh"),
+        root: &p.root,
+        device: &p.device,
+        credential: &p.credential,
+    };
+    if !handle.active_config(rt) {
+        return Err(Invalid);
+    }
+    let (manifest, expires) = match &handle.crypto {
+        Crypto::Hpke(keys) => {
+            let announcement = keys.publish(p, now)?;
+            let expires = super::prekey::verify_announcement(&p.root, &announcement, now)
+                .map_err(|_| Invalid)?.not_after_ms();
+            (publisher.publish_e2ee(now, rows, &announcement)?, expires)
+        }
+        #[cfg(test)]
+        Crypto::Fixture(_) => {
+            let expires = member.evidence.not_after_ms;
+            (publisher.publish(now, expires, rows, None)?, expires)
+        }
+    };
+    Ok((Request::Snapshot {
+        v: VERSION,
+        id: rpc_id(),
+        member: base64_encode(&p.credential),
+        manifest: base64_encode(&manifest),
+    }, expires))
+}
+
+async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
+    tokio::time::timeout(BUDGET, client.call(request))
+        .await
+        .map_err(|_| Invalid)?
+}
+
+async fn list(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    if !handle.active_config(rt) {
+        return Err(Invalid);
+    }
+    let Outcome::List { manifests } = call(
+        client,
+        Request::List {
+            v: VERSION,
+            id: rpc_id(),
+        },
+    )
+    .await?
+    else {
+        return Err(Invalid);
+    };
+    let now = observed_now(rt).await?;
+    let directory = handle.directory.clone();
+    tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
+        .await.map_err(|_| Invalid)?
+}
+
+async fn drive(
+    rt: Shared,
+    handle: Handle,
+    mut client: Client,
+    mut inbox: mpsc::Receiver<Command>,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let mut maintenance = tokio::time::interval(Duration::from_millis(100));
+    let mut receipt_due = Some(0); // Reconnect rediscovers durable work.
+    let mut refresh = tokio::time::interval(Duration::from_secs(3));
+    refresh.tick().await;
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (deliveries, mut delivery_failed) = relay_lanes(&rt, &handle);
+    let mut posts = tokio::task::JoinSet::<(_, endpoint::Finish)>::new();
+    let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
+    endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stop = rt.stop.subscribe();
+    let mut closing = rt.closing.subscribe();
+    let mut changed = rt.state.lock().unwrap().mesh.wake.clone();
+    // Cancellation drops the single client/writer and all pending RPCs before
+    // the registration is cleared. Another generation cannot attach earlier.
+    let run = async {
+        loop {
+            if !handle.active_config(&rt) {
+                break;
+            }
+            tokio::select! {
+                item = inbox.recv() => match item {
+                    #[cfg(test)]
+                    Some(Command::Refresh(reply)) => {
+                        let result = list(&rt, &handle, &mut client).await;
+                        let lost = result.is_err();
+                        let _ = reply.send(result);
+                        if lost { return Err(Invalid); }
+                    }
+                    Some(Command::Endpoint {target,origin,mid,body,result}) => {
+                        if !result.is_closed() {
+                            let ans = endpoint::submit(&rt,&handle,&mut client,*target,&origin,mid,body).await;
+                            let _ = result.send(ans?);
+                        }
+                    }
+                    Some(Command::Send {target,routing,body,result}) => {
+                        if !result.is_closed() {
+                            let ans = submit(&rt,&handle,&mut client,*target,*routing,&body).await;
+                            let _ = result.send(ans?);
+                        }
+                    }
+                    None => break,
+                },
+                push = client.next_push() => match push? {
+                    Push::Deliver(deliver) => enqueue_relay_delivery(&deliveries, deliver)?,
+                    Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
+                },
+                failed = delivery_failed.recv() => relay_delivery_failed(failed)?,
+                done = posts.join_next(), if !posts.is_empty() => {
+                    let (claim, finish) = done.ok_or(Invalid)?.map_err(|_| Invalid)?;
+                    let (receipt, unknown) = finish.parts();
+                    if !matches!(
+                        call(&mut client, Request::EndpointFinish {
+                            v: VERSION, id: rpc_id(), claim, receipt, unknown,
+                        }).await?,
+                        Outcome::EndpointFinished {}
+                    ) {
+                        return Err(Invalid);
+                    }
+                }
+                _ = endpoint_poll.tick(), if matches!(&handle.crypto, Crypto::Hpke(_)) => {
+                    endpoint::poll_receipt(&rt, &handle, &mut client).await?;
+                    if posts.is_empty() && rt.cfg.endpoints.iter().any(|ep| ep.relay_plaintext)
+                        && rt.cfg.remote_messages != "refuse" {
+                        endpoint::claim(&rt, &handle, &mut client, &mut posts).await?;
+                    }
+                }
+                _ = rt.persistence.receipts.notified() => receipt_due = Some(0),
+                _ = maintenance.tick(), if receipt_due.is_some() => {
+                    if receipt_due.is_some_and(|due| due <= rt.clock.now_ms()) {
+                        receipt_due = flush(&rt, &handle, &mut client).await?;
+                    }
+                }
+                _ = refresh.tick() => {
+                    if matches!(&handle.crypto, Crypto::Hpke(_)) {
+                        publish(&rt, &handle, &mut client).await?;
+                    }
+                    list(&rt,&handle,&mut client).await?;
+                },
+                _ = changed.notified() => {
+                    publish(&rt, &handle, &mut client).await?;
+                    changed = rt.state.lock().unwrap().mesh.wake.clone();
+                }
+            }
+        }
+        Ok::<(), Invalid>(())
+    };
+    tokio::select! { biased; _ = stopped.changed() => {}, _ = stop.changed() => {}, _ = closing.changed() => {}, _ = run => {} }
+    drop(inbox);
+    // A lost or unfinished RPC leaves unsent rows in SQLite for reconnect.
+    if *stop.borrow() || *closing.borrow() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            flush(&rt, &handle, &mut client),
+        ).await;
+    }
+    // Release server-side delivery claims before waiting for local side
+    // effects to settle. The supervisor reconnects only after this drain.
+    drop(client);
+    deliveries.shutdown().await;
+    drain_posts(&mut posts).await;
+    let mut state = rt.state.lock().unwrap();
+    if state
+        .incoming
+        .replay
+        .relay
+        .as_ref()
+        .is_some_and(|h| h.generation == handle.generation)
+    {
+        state.incoming.replay.relay = None;
+    }
+}
+
+async fn drain_posts<T: 'static>(posts: &mut tokio::task::JoinSet<T>) {
+    if tokio::time::timeout(Duration::from_secs(11), async {
+        while posts.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        // HTTP requests own a 10s timeout. If that boundary regresses, keep
+        // the side effect alive without holding reconnect teardown forever.
+        posts.detach_all();
+    }
+}
+
+fn log_relay_rejection(deliver: &crate::relay::wire::Deliver, reason: &str) {
+    let bounded = |s: &str| s.chars().take(128).collect::<String>();
+    eprintln!(
+        "intercom: rejected relay delivery: {reason}; unverified origin={:?} message_id={:?} target={:?}",
+        bounded(&deliver.origin_device_id),
+        bounded(&deliver.routing.message_id),
+        bounded(&deliver.routing.to_session),
+    );
+}
+
+fn enqueue_relay_delivery(
+    deliveries: &super::delivery::Lanes<crate::relay::wire::Deliver>,
+    deliver: crate::relay::wire::Deliver,
+) -> Result<(), Invalid> {
+    let target = deliver.routing.to_session.clone();
+    deliveries.push(&target, deliver).map_err(|deliver| {
+        log_relay_rejection(&deliver, "delivery lane full; reconnecting to release claim");
+        Invalid
+    })
+}
+
+fn relay_delivery_failed(failed: Option<()>) -> Result<(), Invalid> {
+    // A closed notifier means its lane workers disappeared with the same
+    // connection generation; either case requires claim release by reconnect.
+    let _ = failed;
+    Err(Invalid)
+}
+
+fn relay_lanes(
+    rt: &Shared,
+    handle: &Handle,
+) -> (
+    super::delivery::Lanes<crate::relay::wire::Deliver>,
+    mpsc::Receiver<()>,
+) {
+    let rt = rt.clone();
+    let handle = handle.clone();
+    let (failed, failures) = mpsc::channel(1);
+    let lanes = super::delivery::session_lanes(
+        |deliver| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
+        Arc::new(move |deliver| {
+            let rt = rt.clone();
+            let handle = handle.clone();
+            let failed = failed.clone();
+            Box::pin(async move {
+                // No reservation until a worker takes the item. Full or
+                // abandoned queues leave relay ciphertext eligible to retry.
+                if !handle.active_config(&rt) {
+                    log_relay_rejection(&deliver, "relay configuration changed");
+                    return;
+                }
+                let validated = match &handle.crypto {
+                    Crypto::Hpke(keys) => e2ee::validate(&rt, &handle, keys, &deliver).await,
+                    #[cfg(test)]
+                    Crypto::Fixture(key) => validate_fixture(&rt, &handle, key, deliver.clone()),
+                };
+                match validated {
+                    Ok((verified, label, frame, local_origin_collision)) => {
+                        if local_origin_collision {
+                            rt.settle_replay_rejection(
+                                &verified,
+                                str_field(&frame, "session_id"),
+                                "refused",
+                            )
+                            .await;
+                        } else if rt.inject_replay(verified, &label, &frame).await
+                            == replay::InjectionOutcome::RetryableNoWrite
+                        {
+                            log_relay_rejection(
+                                &deliver,
+                                "local injection did not write; reconnecting to release claim",
+                            );
+                            let _ = failed.try_send(());
+                        }
+                    }
+                    Err(_) => log_relay_rejection(&deliver, "validation or replay gate"),
+                }
+            })
+        }),
+        Arc::new(|_| {}),
+    );
+    (lanes, failures)
+}
+
+async fn publish(rt: &Shared, h: &Handle, client: &mut Client) -> Result<(), Invalid> {
+    let now = observed_now(rt).await?;
+    let rows = agent_rows(rt).await;
+    // Config (including endpoint opt-ins) and credentials are immutable for
+    // this handle. A new connection forces publication; a live one needs
+    // another sequence only for different rows or an expired prekey.
+    if h.published.lock().unwrap().as_ref()
+        .is_some_and(|p| now < p.expires && p.rows == rows)
+    {
+        return Ok(());
+    }
+    let (rt_owned, h_owned, snapshot_rows) = (rt.clone(), h.clone(), rows.clone());
+    let (request, expires) = tokio::task::spawn_blocking(move || snapshot(&rt_owned, &h_owned, snapshot_rows))
+        .await.map_err(|_| Invalid)??;
+    if !h.active_config(rt) || !matches!(call(client, request).await?, Outcome::Snapshot { .. }) {
+        return Err(Invalid);
+    }
+    *h.published.lock().unwrap() = Some(Published { rows, expires });
+    Ok(())
+}
+
+async fn observed_now(rt: &Shared) -> Result<u64, Invalid> {
+    persistence_io(rt, |db, now| db.observed_now(now)).await
+}
+
+impl Handle {
+    fn peer_permission(
+        &self,
+        rt: &Runtime,
+        spki: &[u8],
+    ) -> Result<bool, identity::IdentityError> {
+        identity::RootAuthority::relay_peer_permission(
+            &rt.cfg.state_dir.join("mesh"),
+            &self.config.root,
+            spki,
+        )
+    }
+
+    fn permits_peer(&self, rt: &Runtime, spki: &[u8]) -> bool {
+        self.peer_permission(rt, spki).unwrap_or(false)
+    }
+
+    fn resolve_target(&self, rt: &Runtime, query: &str, now: u64) -> Result<Option<Target>, &'static str> {
+        let Ok(target) = self.directory.lock().unwrap().resolve(query, now) else {
+            return Ok(None);
+        };
+        if !self.permits_peer(rt, target.spki()) {
+            return Err("relay target revoked or local authority unavailable");
+        }
+        Ok(Some(target))
+    }
+
+    fn active_config(&self, rt: &Runtime) -> bool {
+        !*rt.closing.borrow() && !*rt.stop.borrow() && self.same_identity(rt)
+    }
+
+    fn same_identity(&self, rt: &Runtime) -> bool {
+        self.identity_stamp == identity::mesh_stamp(&rt.cfg.state_dir)
+    }
+}
+
+async fn submit(
+    rt: &Runtime,
+    h: &Handle,
+    client: &mut Client,
+    target: Target,
+    routing: Routing,
+    body: &str,
+) -> Result<Response, Invalid> {
+    let p = &h.config;
+    let now = e2ee::local_now(rt)?;
+    if target.endpoint().is_some() || !h.active_config(rt) || !h.permits_peer(rt, target.spki()) || !h.directory.lock().unwrap().still_pinned(&target, now) {
+        return Ok(Err("verified relay route expired or changed"));
+    }
+    let sub = match &h.crypto {
+        Crypto::Hpke(_) => {
+            let Ok(boxed) = e2ee::seal(p, &target, &routing, body, now) else {
+                return Ok(Err(
+                    "EncryptionRequired: no usable verified recipient prekey or invalid envelope",
+                ));
+            };
+            Submission::sign(
+                &p.root,
+                &p.device,
+                &p.credential,
+                routing.clone(),
+                boxed.as_bytes(),
+            )
+        }
+        #[cfg(test)]
+        Crypto::Fixture(key) => {
+            let boxed = fixture_seal(key, body.as_bytes())?;
+            Submission::sign(&p.root, &p.device, &p.credential, routing.clone(), &boxed)
+        }
+    };
+    let Ok(sub) = sub else {
+        return Ok(Err("relay envelope exceeds frame budget"));
+    };
+    let envelope = manifest::strict_base64(&sub.opaque)?;
+    let binding = Binding {
+        root: identity::fingerprint(&p.root),
+        origin_device_id: identity::fingerprint(p.device.spki()),
+        recipient_device_id: target.device().into(),
+        to_session: target.session().into(),
+        message_id: routing.message_id.clone(),
+        envelope_commitment: manifest::digest(&envelope),
+    };
+    rt.with_ingress(|ledger| {
+        ledger.submit(
+            &h.scope,
+            &binding,
+            target.spki(),
+            routing.expires_at_ms,
+            &envelope,
+        )
+    })
+    .map_err(|_| Invalid)?
+    .map_err(|_| Invalid)?;
+    let outcome = call(
+        client,
+        Request::Send {
+            v: VERSION,
+            id: rpc_id(),
+            submission: sub,
+        },
+    )
+    .await?;
+    match outcome {
+        Outcome::Accepted {
+            message_id, status, ..
+        } if message_id == routing.message_id => {
+            Ok(Ok(json!({"message_id":message_id,"status":status,"authority":"relay"})))
+        }
+        Outcome::Error { code, .. } => {
+            let code = match code.as_str() {
+                "not_found" => "not_found",
+                "invalid_argument" => "invalid_argument",
+                _ => "unavailable",
+            };
+            Ok(Ok(
+                json!({"message_id":routing.message_id,"error":"relay refused submission","status":code}),
+            ))
+        }
+        _ => Err(Invalid),
+    }
+}
+
+#[cfg(test)]
+fn validate_fixture(
+    rt: &Runtime,
+    h: &Handle,
+    fixture_key: &[u8; 32],
+    deliver: crate::relay::wire::Deliver,
+) -> Result<(Verified, String, Value, bool), Invalid> {
+    let target = deliver.routing.to_session.clone();
+    if !replay::valid_device_session(&target) {
+        return Err(Invalid);
+    }
+    let p = &h.config;
+    let now = rt.clock.now_ms();
+    let d = ValidatedDelivery::verify(deliver, &p.root, &p.device, &target, now)?;
+    let binding = d.binding(&p.root);
+    let member = manifest::member(&p.root, d.member, now)?;
+    let r = d.routing;
+    let from = r.from_session.as_deref().unwrap_or_default();
+    let reply = r.reply_to.as_deref().unwrap_or_default();
+    if [from, reply]
+        .into_iter()
+        .any(|s| !s.is_empty() && !replay::valid_device_session(s))
+    {
+        return Err(Invalid);
+    }
+    let body = fixture_open(fixture_key, d.fixture_bytes)?;
+    let verified = Verified {
+        key: Key {
+            root: binding.root,
+            origin: d.origin,
+            id: r.message_id,
+        },
+        path: PathTaken::Relay {
+            scope: h.scope.clone(),
+            generation: h.generation,
+            recipient: binding.recipient_device_id,
+            commitment: binding.envelope_commitment,
+        },
+        lifetime: Lifetime {
+            created_at_ms: r.created_at_ms,
+            expires_at_ms: r.expires_at_ms,
+        },
+    };
+    Ok((
+        verified,
+        member.machine,
+        json!({"session_id":target,"from":from,"reply_to":reply,"from_mode":r.from_mode,"body":body}),
+        false,
+    ))
+}
+
+async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
+    if !h.active_config(rt) {
+        return;
+    }
+    let Ok(Ok(Some((binding, spki)))) =
+        rt.with_ingress(|db| db.submission(&h.scope, &r.message_id, rt.clock.now_ms()))
+    else {
+        return;
+    };
+    if !h.permits_peer(rt, &spki) {
+        return;
+    }
+    match (r.authority, r.proof) {
+        (Authority::Relay, None) if matches!(r.status.as_str(), "held" | "queued" | "expired") => {
+            rt.record(
+                "relay_status",
+                &r.message_id,
+                &binding.to_session,
+                &r.status,
+            );
+        }
+        (Authority::Recipient, Some(proof))
+            if manifest::strict_base64(&proof)
+                .is_ok_and(|proof| binding.verify(&spki, &r.status, &proof).is_ok()) =>
+        {
+            if !matches!(
+                rt.with_ingress(|db| db.settle_submission(
+                    &h.scope,
+                    &r.message_id,
+                    &r.status,
+                    rt.clock.now_ms()
+                )),
+                Ok(Ok(true))
+            ) {
+                return;
+            }
+            rt.record(
+                "relay_receipt",
+                &r.message_id,
+                &binding.to_session,
+                &r.status,
+            );
+            let route = {
+                let state = rt.state.lock().unwrap();
+                state
+                    .messages
+                    .get(&r.message_id)
+                    .filter(|delivery| {
+                        delivery.outbound_link.is_none() && delivery.target == binding.to_session
+                    })
+                    .map(|delivery| (state.active(&r.message_id), delivery.token.clone()))
+            };
+            if let Some((active, token)) = route {
+                if active {
+                    let _ = tokio::time::timeout(
+                        BUDGET,
+                        rt.receipt(&r.message_id, &binding.to_session, &r.status),
+                    )
+                    .await;
+                } else {
+                    // CLI and Codex origins have no receipt push session. The
+                    // verified recipient proof still advances their status.
+                    let advanced = if let Some(delivery) = rt
+                        .state
+                        .lock()
+                        .unwrap()
+                        .messages
+                        .get_mut(&r.message_id)
+                        .filter(|delivery| {
+                            Arc::ptr_eq(&delivery.token, &token)
+                                && delivery.outbound_link.is_none()
+                                && delivery.target == binding.to_session
+                        }) {
+                        delivery.consider(&r.status, true, rt.clock.now_ms());
+                        true
+                    } else {
+                        false
+                    };
+                    if advanced {
+                        rt.record("receipt", &r.message_id, &binding.to_session, &r.status);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn queue_receipt(
+    rt: &Runtime,
+    key: &Key,
+    target: &str,
+    path: &PathTaken,
+    boundary: u64,
+    status: &str,
+) {
+    if !matches!(status, "delivered" | "read" | "refused") {
+        return;
+    }
+    let _ = rt.with_ingress(|ledger| {
+        ledger.queue(key, target, path, boundary, status, rt.clock.now_ms())
+    });
+}
+
+async fn persistence_io<T: Send + 'static>(
+    rt: &Shared,
+    f: impl FnOnce(&mut super::ingress::Ledger, u64) -> Result<T, super::ingress::Unavailable>
+        + Send + 'static,
+) -> Result<T, Invalid> {
+    let rt = rt.clone();
+    tokio::task::spawn_blocking(move || rt.with_ingress(|db| f(db, rt.clock.now_ms())))
+        .await
+        .map_err(|_| Invalid)?
+        .map_err(|_| Invalid)?
+        .map_err(|_| Invalid)
+}
+
+async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u64>, Invalid> {
+    let scope = h.scope.clone();
+    let items = persistence_io(rt, move |db, now| db.receipts(&scope, now)).await?;
+    for receipt in items {
+        if !h.same_identity(rt) {
+            return Err(Invalid);
+        }
+        let (
+            key,
+            target,
+            PathTaken::Relay {
+                recipient,
+                commitment,
+                ..
+            },
+        ) = &receipt.route
+        else {
+            return Err(Invalid);
+        };
+        let status = match receipt.status.as_str() {
+            "read" => Status::Read,
+            "refused" => Status::Refused,
+            _ => Status::Delivered,
+        };
+        let binding = Binding {
+            root: key.root.clone(),
+            origin_device_id: key.origin.clone(),
+            recipient_device_id: recipient.clone(),
+            to_session: target.clone(),
+            message_id: key.id.clone(),
+            envelope_commitment: *commitment,
+        };
+        let proof = base64_encode(&binding.sign(&h.config.device, status)?);
+        let (origin, mid) = (key.origin.clone(), key.id.clone());
+        let scope = h.scope.clone();
+        let (live, receipt) = persistence_io(rt, move |db, now| {
+            Ok((db.defer_receipt(&scope, &receipt, now)?, receipt))
+        }).await?;
+        if !live || !h.same_identity(rt) {
+            continue;
+        }
+        let outcome = call(
+            client,
+            Request::Receipt {
+                v: VERSION,
+                id: rpc_id(),
+                origin_device_id: origin,
+                message_id: mid,
+                status: receipt.status.clone(),
+                proof,
+            },
+        )
+        .await?;
+        match outcome {
+            Outcome::ReceiptAck { .. } => {}
+            Outcome::Error { code, .. } if matches!(code.as_str(), "not_found" | "invalid_argument") => {}
+            Outcome::Error { .. } => continue, // Retry transient/unknown errors.
+            _ => return Err(Invalid),
+        }
+        let scope = h.scope.clone();
+        persistence_io(rt, move |db, _| db.ack(&scope, &receipt)).await?;
+    }
+    let scope = h.scope.clone();
+    persistence_io(rt, move |db, now| db.next_receipt(&scope, now)).await
+}
+
+// The resolved candidate carries the exact identity and current mesh generation.
+// A failover never repeats directory or policy resolution.
+pub(super) async fn send(
+    rt: &Runtime,
+    origin: &str,
+    query: &str,
+    body: &str,
+    mode: &str,
+) -> Option<Result<Value, String>> {
+    let h = rt.state.lock().unwrap().incoming.replay.relay.clone()?;
+    // A fingerprint is an identity selector, not a direct peer's mutable
+    // display label. Resolve a verified pinned route before trying its link.
+    let by_fingerprint = query.rsplit_once('@').is_some_and(|(_, selector)| manifest::fingerprint(selector));
+    let direct = if by_fingerprint {
+        None
+    } else {
+        rt.resolve_with_link(query).await.ok()
+    };
+    let resolve = |query: &str| h.resolve_target(rt, query, rt.clock.now_ms());
+    if query.starts_with("webhook/") {
+        if direct.is_some() || !query.contains('@') {
+            return None;
+        }
+        let target = match resolve(query) {
+            Ok(Some(target)) => target,
+            Ok(None) if !by_fingerprint => return None,
+            Ok(None) => return Some(Err("unknown verified relay endpoint".into())),
+            Err(error) => return Some(Err(error.into())),
+        };
+        target.endpoint()?;
+        return Some(endpoint::send(rt, &h, target, origin, body, mode).await);
+    }
+    let root = identity::fingerprint(&h.config.root);
+    let (session, device, direct_link, pinned) = match direct {
+        Some((_, None)) => return None,
+        Some((row, Some(id))) => {
+            let state = rt.state.lock().unwrap();
+            let link = state.links.try_get(id)?;
+            let session = str_field(&row, "id");
+            if !replay::valid_device_session(session) {
+                return None;
+            }
+            let device = link.mesh_fingerprint.clone();
+            drop(state);
+            let pinned = match resolve(&format!("{session}@{device}")) {
+                Ok(target) => target?,
+                Err(error) => return Some(Err(error.into())),
+            };
+            if !pinned_usable(&h, &pinned, rt.clock.now_ms()) {
+                return None;
+            }
+            (session.to_owned(), device, Some(id), Some(pinned))
+        }
+        None => {
+            let target = match resolve(query) {
+                Ok(Some(target)) => target,
+                Ok(None) if !by_fingerprint => return None,
+                Ok(None) => return Some(Err("unknown verified relay target".into())),
+                Err(error) => return Some(Err(error.into())),
+            };
+            (
+                target.session().to_owned(),
+                target.device().to_owned(),
+                None,
+                Some(target),
+            )
+        }
+    };
+    Some(
+        send_resolved(
+            rt,
+            h,
+            origin,
+            &session,
+            &device,
+            direct_link,
+            pinned,
+            root,
+            body,
+            mode,
+        )
+        .await,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_resolved(
+    rt: &Runtime,
+    h: Handle,
+    origin: &str,
+    session: &str,
+    device: &str,
+    link: Option<LinkId>,
+    pinned: Option<Target>,
+    root: String,
+    body: &str,
+    mode: &str,
+) -> Result<Value, String> {
+    if !h.active_config(rt) {
+        return Err("relay configuration changed".into());
+    }
+    super::check_from_mode(mode)?;
+    // The relay wire requires an explicit mode; ordinary plugin and MCP
+    // replies omit it. Normalize before either direct or relay attempts.
+    let mode = if mode.is_empty() { "prompting" } else { mode };
+    if rt.cfg.remote_messages == "refuse" {
+        return Err(super::delivery::REMOTE_REFUSED.into());
+    }
+    if !origin.is_empty() {
+        let (row, route) = rt.resolve_with_link(origin).await?;
+        if route.is_some() || !rt.local_agent(&row) || str_field(&row, "id") != origin {
+            return Err("invalid local sender".into());
+        }
+        if origin.starts_with("claude/") {
+            rt.native.check_remote_source(origin)?;
+        }
+    }
+    let now = e2ee::local_now(rt).map_err(|_| "relay replay state unavailable")?;
+    let credential = manifest::member(&h.config.root, h.config.credential.clone(), now)
+        .map_err(|_| "relay membership unavailable")?;
+    let expires = now
+        .checked_add(super::prekey::QUEUE_TTL_MS)
+        .ok_or("invalid time")?
+        .min(credential.evidence.not_after_ms);
+    let session_origin = (!origin.is_empty()).then(|| origin.to_owned());
+    let mid = rpc_id();
+    let routing = Routing {
+        message_id: mid.clone(),
+        expected_recipient_device_id: device.into(),
+        to_session: session.into(),
+        from_session: session_origin.clone(),
+        reply_to: session_origin,
+        from_mode: mode.into(),
+        created_at_ms: now,
+        expires_at_ms: expires,
+    };
+    let (link, generation) = {
+        let mut state = rt.state.lock().unwrap();
+        let candidate = link.or_else(|| {
+            state
+                .links
+                .mesh_identity_rows()
+                .into_iter()
+                .find(|(_, _, fp)| fp == device)
+                .map(|(id, _, _)| id)
+        });
+        let selected = candidate
+            .and_then(|id| state.links.try_get(id))
+            .and_then(|l| {
+                l.connection
+                    .writer
+                    .as_ref()
+                    .map(|_| l.connection.generation)
+            });
+        state.prune_deliveries(now);
+        state.admit(&mid, origin, session, true, now)?;
+        state.messages.get_mut(&mid).unwrap().outbound_link = candidate;
+        (candidate, selected)
+    };
+    let response = async {
+        if let Some(link) = link {
+            let request = json!({"type":"send","to":session,"body":body,"reply_to":origin,"from_mode":mode,
+                "message_id":mid,"created_at_ms":now,"expires_at_ms":expires});
+            match link_rpc::device_attempt(rt,link,&root,generation,request).await {
+                DirectAttempt::NoWrite => {},
+                DirectAttempt::Failed {status,error} => return Ok(json!({"message_id":mid,"status":status,"error":error})),
+                DirectAttempt::Reply(v) if v["type"] == "error" => return Ok(json!({"message_id":mid,"status":v["code"],"error":v["message"]})),
+                DirectAttempt::Reply(v) if v["type"] == "send" && v["message_id"] == mid && v["status"] == "accepted" => {
+                    return Ok(json!({"message_id":mid,"status":"accepted"}));
+                }
+                DirectAttempt::Reply(_) => return Ok(json!({"message_id":mid,"status":"unknown","error":"invalid direct send acknowledgement"})),
+            }
+        }
+        if !h.active_config(rt) { return Err("relay configuration changed"); }
+        let Some(target) = pinned else { return Ok(json!({"message_id":mid,"status":"unavailable","error":"no verified relay target"})); };
+        if !target.belongs_to(&h.config.root) || target.device() != device || target.session() != session { return Err("relay route binding mismatch"); }
+        {
+            let mut state = rt.state.lock().unwrap();
+            if state.incoming.replay.relay.as_ref().is_none_or(|live| live.generation != h.generation || live.scope != h.scope) { return Err("relay link unavailable"); }
+            // Only after a certified no-write may receipts for this business
+            // record become relay-eligible. No provisional direct settlement.
+            if !state.messages.contains_key(&mid) { return Err("delivery route expired"); }
+            state.track_relay_origin(&mid, origin)?;
+            let delivery = state.messages.get_mut(&mid).unwrap();
+            delivery.outbound_link = None;
+            delivery.relay_authority = true;
+        }
+        let (tx,rx) = oneshot::channel();
+        h.commands.try_send(Command::Send {target:Box::new(target),routing:Box::new(routing),body:body.to_owned(),result:tx}).map_err(|_| "relay queue unavailable")?;
+        tokio::time::timeout(BUDGET,rx).await.ok().and_then(Result::ok).unwrap_or_else(|| Ok(json!({"message_id":mid,"status":"unknown","error":"relay send outcome unknown"})))
+    }.await;
+    if let Ok(value) = &response {
+        let mut state = rt.state.lock().unwrap();
+        if let Some(d) = state.messages.get_mut(&mid) {
+            d.consider(str_field(value, "status"), true, rt.clock.now_ms());
+        }
+    }
+    response.map_err(str::to_owned)
+}
+
+fn pinned_usable(h: &Handle, target: &Target, now: u64) -> bool {
+    match &h.crypto {
+        Crypto::Hpke(_) => target.prekey().is_some_and(|key| now < key.not_after_ms()),
+        #[cfg(test)]
+        Crypto::Fixture(_) => true,
+    }
+}
+
+pub(super) fn merge(rt: &Runtime, rows: &mut Vec<Value>) {
+    let (handle, mesh) = {
+        let state = rt.state.lock().unwrap();
+        let Some(h) = state.incoming.replay.relay.clone() else {
+            return;
+        };
+        (
+            h,
+            state
+                .links
+                .routed_directory_rows()
+                .into_iter()
+                .filter_map(|(id, row)| {
+                    let link = state.links.try_get(id)?;
+                    Some((
+                        link.connection.mesh_root.clone(),
+                        link.mesh_fingerprint.clone(),
+                        str_field(&row, "id").to_owned(),
+                    ))
+                })
+                .collect::<std::collections::HashSet<_>>(),
+        )
+    };
+    let root = identity::fingerprint(&handle.config.root);
+    let own = identity::fingerprint(handle.config.device.spki());
+    let local: std::collections::HashSet<_> = rows
+        .iter()
+        .filter(|r| !super::remote_target(r, &rt.machine))
+        .map(|r| str_field(r, "id").to_owned())
+        .collect();
+    for (device, _label, r) in handle.directory.lock().unwrap().rows(rt.clock.now_ms()) {
+        if device == own
+            || (r.endpoint.is_none() && local.contains(&r.id))
+            || mesh.contains(&(root.clone(), device.clone(), r.id.clone()))
+        {
+            continue;
+        }
+        // Relay evidence alone cannot establish machine-name uniqueness.
+        let mut row = json!({"id":r.id,"machine_id":device,"name":r.name,"harness":r.harness,"cwd":r.cwd});
+        if let Some(ep) = r.endpoint {
+            row["plaintext"] = json!(true);
+            row["machine_name"] = json!(ep.machine);
+            row["endpoint_generation"] = json!(ep.address.generation);
+            row["endpoint_expires_at_ms"] = json!(ep.expires_at_ms);
+        }
+        rows.push(row);
+    }
+}
+
+fn rpc_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+fn fixture_seal(key: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, Invalid> {
+    let key = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).map_err(|_| Invalid)?,
+    );
+    let mut nonce = [0; 12];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| Invalid)?;
+    let mut data = body.to_vec();
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::empty(),
+        &mut data,
+    )
+    .map_err(|_| Invalid)?;
+    let mut out = nonce.to_vec();
+    out.extend(data);
+    Ok(out)
+}
+
+#[cfg(test)]
+fn fixture_open(key: &[u8; 32], mut data: Vec<u8>) -> Result<String, Invalid> {
+    let key = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).map_err(|_| Invalid)?,
+    );
+    let (nonce, body) = data.split_first_chunk_mut::<12>().ok_or(Invalid)?;
+    let body = key
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(*nonce),
+            aead::Aad::empty(),
+            body,
+        )
+        .map_err(|_| Invalid)?;
+    String::from_utf8(body.to_vec()).map_err(|_| Invalid)
+}

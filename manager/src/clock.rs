@@ -28,7 +28,7 @@ pub use manual::ClockStatus;
 
 #[derive(Clone, Default)]
 pub struct Clock {
-    #[cfg(feature = "test-clock")]
+    #[cfg(any(test, feature = "test-clock"))]
     manual: Option<std::sync::Arc<manual::Manual>>,
 }
 
@@ -53,7 +53,7 @@ impl Clock {
         Clock::default()
     }
 
-    #[cfg(all(test, feature = "test-clock"))]
+    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) fn manual_for_test() -> Clock {
         Clock {
             manual: Some(std::sync::Arc::new(manual::Manual::default())),
@@ -64,7 +64,7 @@ impl Clock {
     /// `clock_status` (manual clock only).
     #[allow(unused_variables)]
     pub async fn sleep(&self, label: &'static str, d: Duration) {
-        #[cfg(feature = "test-clock")]
+        #[cfg(any(test, feature = "test-clock"))]
         if let Some(m) = &self.manual {
             return m.sleep(label, d).await;
         }
@@ -75,7 +75,7 @@ impl Clock {
     /// virtual time on the manual clock. Deadlines of this clock's timers
     /// (e.g. a stop's kill grace) are kept in these units.
     pub fn now_ms(&self) -> u64 {
-        #[cfg(feature = "test-clock")]
+        #[cfg(any(test, feature = "test-clock"))]
         if let Some(m) = &self.manual {
             return m.now_ms();
         }
@@ -87,19 +87,19 @@ impl Clock {
     #[allow(unused_variables)]
     #[cfg_attr(windows, allow(dead_code))]
     pub fn resume_at(&self, now_ms: u64) {
-        #[cfg(feature = "test-clock")]
+        #[cfg(any(test, feature = "test-clock"))]
         if let Some(m) = &self.manual {
             m.set_now_ms(now_ms);
         }
     }
 
-    #[cfg(feature = "test-clock")]
+    #[cfg(any(test, feature = "test-clock"))]
     pub fn manual(&self) -> Option<&manual::Manual> {
         self.manual.as_deref()
     }
 }
 
-#[cfg(feature = "test-clock")]
+#[cfg(any(test, feature = "test-clock"))]
 mod manual {
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
@@ -263,8 +263,14 @@ mod manual {
             assert!(!t.is_finished(), "woke before its deadline");
             assert_eq!(m.status().pending[0].due_in_ms, 1);
             m.advance(1);
-            tokio::time::timeout(Duration::from_secs(1), t).await.unwrap().unwrap();
-            assert!(m.status().pending.is_empty(), "finished sleepers are removed");
+            tokio::time::timeout(Duration::from_secs(1), t)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                m.status().pending.is_empty(),
+                "finished sleepers are removed"
+            );
         }
 
         #[tokio::test]

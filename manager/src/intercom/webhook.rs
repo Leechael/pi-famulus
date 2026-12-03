@@ -9,11 +9,7 @@ pub(super) async fn webhook(
     body: &str,
     mid: &str,
 ) -> Result<String, String> {
-    let ep = c
-        .endpoints
-        .iter()
-        .find(|v| format!("webhook/{}", v.name) == target)
-        .ok_or("unknown endpoint")?;
+    let ep = super::endpoints::local(c, target).ok_or("unknown endpoint")?;
     post_webhook(
         c, &ep.url, &ep.secret, &ep.auth, &ep.name, origin, body, mid,
     )
@@ -35,6 +31,7 @@ pub(super) async fn post_webhook(
         url: url.into(),
         secret: secret.into(),
         auth: auth.into(),
+        relay_plaintext: false,
     };
     let message = WebhookMessage {
         id: mid,
@@ -69,7 +66,7 @@ pub(super) fn webhook_timestamp(ms: u64) -> String {
         seconds % 60
     )
 }
-fn webhook_client() -> Result<reqwest::Client, String> {
+fn webhook_client(one_shot: bool) -> Result<reqwest::Client, String> {
     let roots = super::tls::native_roots();
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -78,8 +75,14 @@ fn webhook_client() -> Result<reqwest::Client, String> {
     .map_err(|error| error.to_string())?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    super::config::http_client()
-        .use_preconfigured_tls(tls)
+    let builder = super::config::http_client();
+    let builder = if one_shot {
+        // No library-level retries either: classification is for one POST.
+        builder.retry(reqwest::retry::never())
+    } else {
+        builder
+    };
+    builder.use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -91,6 +94,46 @@ pub(super) async fn post_webhook_message(
     message: &WebhookMessage<'_>,
     clock: &crate::clock::Clock,
 ) -> Result<String, String> {
+    post(endpoint, message, clock, 3).await.map_err(|err| err.detail)
+}
+
+struct PostError {
+    pre_transmission: bool,
+    detail: String,
+}
+
+impl From<String> for PostError {
+    fn from(detail: String) -> Self {
+        Self { pre_transmission: true, detail }
+    }
+}
+
+pub(super) enum ClaimedOutcome {
+    Delivered,
+    Dropped,
+    Unknown,
+}
+
+/// The relay inbox owns redelivery. A claimed item gets one HTTP attempt;
+/// retrying an ambiguous transport failure could repeat the external effect.
+pub(super) async fn post_claimed_webhook(
+    endpoint: &super::config::Endpoint,
+    message: &WebhookMessage<'_>,
+    clock: &crate::clock::Clock,
+) -> ClaimedOutcome {
+    match post(endpoint, message, clock, 1).await {
+        Ok(_) => ClaimedOutcome::Delivered,
+        Err(err) if err.pre_transmission => ClaimedOutcome::Dropped,
+        Err(_) => ClaimedOutcome::Unknown,
+    }
+}
+
+async fn post(
+    endpoint: &super::config::Endpoint,
+    message: &WebhookMessage<'_>,
+    clock: &crate::clock::Clock,
+    attempts: usize,
+) -> Result<String, PostError> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     super::config::webhook_url_allowed(&endpoint.url, &endpoint.secret)
@@ -110,7 +153,7 @@ pub(super) async fn post_webhook_message(
         payload["message"]["from_session"] = json!(message.reply_to);
     }
     let raw = payload.to_string();
-    let client = webhook_client()?;
+    let client = webhook_client(attempts == 1)?;
     let mut request = client
         .post(&endpoint.url)
         .timeout(Duration::from_secs(10))
@@ -139,8 +182,8 @@ pub(super) async fn post_webhook_message(
         .body(raw)
         .build()
         .map_err(|e| format!("endpoint {}: {e}", endpoint.name))?;
-    let mut error = String::new();
-    for attempt in 0..3 {
+    let mut error = PostError { pre_transmission: false, detail: String::new() };
+    for attempt in 0..attempts {
         if attempt > 0 {
             clock
                 .sleep(
@@ -151,7 +194,7 @@ pub(super) async fn post_webhook_message(
         }
         let request = request
             .try_clone()
-            .ok_or("webhook request body cannot be replayed")?;
+            .ok_or_else(|| "webhook request body cannot be replayed".to_owned())?;
         match client.execute(request).await {
             Err(failure) => {
                 // reqwest's Display omits the cause (TLS, refused, timeout).
@@ -161,12 +204,18 @@ pub(super) async fn post_webhook_message(
                     detail.push_str(&format!(": {cause}"));
                     source = cause.source();
                 }
-                error = format!("endpoint {}: {detail}", endpoint.name)
+                error = PostError {
+                    pre_transmission: failure.is_connect() && !failure.is_timeout(),
+                    detail: format!("endpoint {}: {detail}", endpoint.name),
+                };
             }
             Ok(mut response) => {
                 let status = response.status();
                 if !status.is_success() {
-                    error = format!("endpoint {}: HTTP {}", endpoint.name, status.as_u16());
+                    error = PostError {
+                        pre_transmission: false,
+                        detail: format!("endpoint {}: HTTP {}", endpoint.name, status.as_u16()),
+                    };
                     if !status.is_server_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS
                     {
                         return Err(error);
@@ -178,6 +227,10 @@ pub(super) async fn post_webhook_message(
                     match response.chunk().await {
                         Ok(Some(chunk)) => bytes
                             .extend_from_slice(&chunk[..chunk.len().min((8 << 10) - bytes.len())]),
+                        Err(_) if attempts == 1 => return Err(PostError {
+                            pre_transmission: false,
+                            detail: format!("endpoint {}: incomplete response", endpoint.name),
+                        }),
                         _ => break,
                     }
                 }
@@ -185,7 +238,10 @@ pub(super) async fn post_webhook_message(
                     .ok()
                     .is_some_and(|value| str_field(&value, "status") == "ignored")
                 {
-                    return Err(format!("endpoint {}: ignored", endpoint.name));
+                    return Err(PostError {
+                        pre_transmission: false,
+                        detail: format!("endpoint {}: ignored", endpoint.name),
+                    });
                 }
                 return Ok("delivered".into());
             }
