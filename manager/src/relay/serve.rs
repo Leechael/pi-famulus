@@ -320,6 +320,11 @@ pub(super) async fn run<A: Authenticator, Z: Authorizer, T: TenantResolver>(
         .await
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn retryable_linux_accept_errno(raw: Option<i32>) -> bool {
+    matches!(raw, Some(libc::ENONET | libc::EPERM))
+}
+
 fn retryable_accept(error: &io::Error) -> bool {
     use io::ErrorKind::*;
     if matches!(error.kind(), Interrupted | WouldBlock | ConnectionAborted | ConnectionReset
@@ -334,7 +339,7 @@ fn retryable_accept(error: &io::Error) -> bool {
         return true;
     }
     #[cfg(target_os = "linux")]
-    if error.raw_os_error() == Some(libc::ENONET) {
+    if retryable_linux_accept_errno(error.raw_os_error()) {
         return true;
     }
     #[cfg(windows)]
