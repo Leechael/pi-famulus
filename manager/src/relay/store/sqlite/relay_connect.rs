@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::time::Instant;
@@ -8,6 +10,10 @@ use tokio::time::Instant;
 pub(in crate::relay) struct Faults {
     pub(in crate::relay) connect: Pause,
     pub(in crate::relay) ready_write: Pause,
+    pub(in crate::relay) delivery_candidates: Pause,
+    pub(in crate::relay) claim_delivery: Pause,
+    pub(in crate::relay) receipt_candidates: Pause,
+    pub(in crate::relay) receipt_candidate_calls: AtomicU64,
 }
 
 #[cfg(test)]
@@ -105,7 +111,7 @@ impl RelayStore {
             ),
             None => (None, String::new(), String::new()),
         };
-        self.db.run(move |db| read_transaction(db, |tx, now| {
+        let result = self.db.run(move |db| read_transaction(db, |tx, now| {
             verify_live_lease(tx, &lease, now)?;
             let mut statement = tx.prepare(concat!(
                 "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
@@ -131,7 +137,12 @@ impl RelayStore {
                 }),
             ).map_err(map_sql_error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
-        })).await
+        })).await;
+        #[cfg(test)]
+        if !self.faults.delivery_candidates.pass().await {
+            return Err(StoreError::Busy);
+        }
+        result
     }
 
     pub(in crate::relay) async fn claim_delivery(
@@ -139,6 +150,10 @@ impl RelayStore {
         lease: &ConnectionLease,
         candidate: DeliveryCandidate,
     ) -> Result<Option<Outbound>, StoreError> {
+        #[cfg(test)]
+        if !self.faults.claim_delivery.pass().await {
+            return Err(StoreError::Busy);
+        }
         let lease = lease.clone();
         let clock = self.db.clock.clone();
         self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
@@ -239,8 +254,10 @@ impl RelayStore {
         lease: &ConnectionLease,
         after_event_id: Option<i64>,
     ) -> Result<Vec<ReceiptCandidate>, StoreError> {
+        #[cfg(test)]
+        self.faults.receipt_candidate_calls.fetch_add(1, Ordering::Relaxed);
         let lease = lease.clone();
-        self.db.run(move |db| read_transaction(db, |tx, now| {
+        let result = self.db.run(move |db| read_transaction(db, |tx, now| {
             verify_live_lease(tx, &lease, now)?;
             let mut statement = tx.prepare(concat!(
                 "SELECT events.id, events.message_id,
@@ -277,7 +294,12 @@ impl RelayStore {
                 }),
             ).map_err(map_sql_error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
-        })).await
+        })).await;
+        #[cfg(test)]
+        if !self.faults.receipt_candidates.pass().await {
+            return Err(StoreError::Busy);
+        }
+        result
     }
 
     pub(in crate::relay) async fn claim_receipt(

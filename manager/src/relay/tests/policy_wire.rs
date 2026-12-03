@@ -68,12 +68,55 @@ fn snapshot(f: &Fixture, mesh: &InitializedMesh, plaintext: bool) -> (endpoint::
     )
 }
 
-async fn publish(f: &Fixture, mesh: &InitializedMesh, client: &mut Client) -> endpoint::Address {
-    let (address, request) = snapshot(f, mesh, true);
+async fn publish_address(
+    f: &Fixture,
+    mesh: &InitializedMesh,
+    client: &mut Client,
+    address: endpoint::Address,
+) {
+    let state = f.temp.0.join(&address.owner);
+    std::fs::create_dir_all(&state).unwrap();
+    let doc = Publisher {
+        state: &state,
+        root: mesh.authority.root_spki(),
+        device: &mesh.device,
+        credential: mesh.credential.as_bytes(),
+    }
+    .publish(
+        NOW,
+        NOW + 30_000,
+        vec![
+            Row {
+                id: TARGET.into(),
+                name: None,
+                harness: "pi".into(),
+                cwd: None,
+                plaintext: None,
+                endpoint: None,
+            },
+            manifest::endpoint_row(address, "machine"),
+        ],
+        None,
+    )
+    .unwrap();
     assert!(matches!(
-        client.call(request).await.unwrap(),
+        client.call(Request::Snapshot {
+            v: VERSION,
+            id: id(),
+            member: base64_encode(mesh.credential.as_bytes()),
+            manifest: base64_encode(&doc),
+        }).await.unwrap(),
         Outcome::Snapshot { applied, .. } if applied.iter().any(|s| s == TARGET)
     ));
+}
+
+async fn publish(f: &Fixture, mesh: &InitializedMesh, client: &mut Client) -> endpoint::Address {
+    let address = endpoint::Address {
+        id: ENDPOINT.into(),
+        owner: identity::fingerprint(mesh.device.spki()),
+        generation: uuid::Uuid::new_v4(),
+    };
+    publish_address(f, mesh, client, address.clone()).await;
     address
 }
 
@@ -364,6 +407,140 @@ async fn policy_deny_pair_hides_signed_manifest_and_blocks_send() {
     }).await.unwrap();
 }
 
+struct DenyReceiptScan(Arc<AtomicU64>);
+
+impl Authorizer for DenyReceiptScan {
+    fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
+        if matches!(action, Action::Deliver { kind: DeliveryKind::DeviceReceipt, .. }) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn policy_denied_receipts_scan_one_page_per_poll() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let checks = Arc::new(AtomicU64::new(0));
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()], RelayPolicy::new(
+            MemberAuthenticator, DenyReceiptScan(checks.clone()), tenants,
+        )).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-receipt-scan");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        assert!(matches!(origin.call(device_send(
+            &root, &sender.device, credential.as_bytes(), &f.device(), "receipt-scan-seed",
+        )).await.unwrap(), Outcome::Accepted { .. }));
+        let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
+        else { panic!("expected seed delivery") };
+        let delivery = crate::relay::client::ValidatedDelivery::verify(
+            delivery, &root, &f.mesh.device, TARGET, NOW,
+        ).unwrap();
+        drop(origin);
+        while f.events.recv().await != Some(Phase::ConnectionEnded) {}
+        let proof = delivery.binding(&root).sign(
+            &f.mesh.device,
+            crate::relay::store::recipient_receipt::Status::Delivered,
+        ).unwrap();
+        assert!(matches!(recipient.call(Request::Receipt {
+            v: VERSION,
+            id: id(),
+            message_id: "receipt-scan-seed".into(),
+            origin_device_id: identity::fingerprint(sender.device.spki()),
+            status: "delivered".into(),
+            proof: base64_encode(&proof),
+        }).await.unwrap(), Outcome::ReceiptAck { .. }));
+        drop(recipient);
+        while f.events.recv().await != Some(Phase::ConnectionEnded) {}
+
+        let db = rusqlite::Connection::open(&f.db).unwrap();
+        for index in 0..64 {
+            let message_id = format!("receipt-scan-{index:03}");
+            db.execute(
+                "INSERT INTO messages(
+                    tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms, attempts,
+                    delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
+                    receipt_cursor_event_id
+                 ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms, attempts,
+                    delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
+                    receipt_cursor_event_id
+                 FROM messages WHERE message_id = 'receipt-scan-seed'",
+                [&message_id],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO message_events(
+                    tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id, recipient_proof
+                 ) SELECT tenant_id, ?1, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id, recipient_proof
+                 FROM message_events
+                 WHERE message_id = 'receipt-scan-seed' AND status = 'delivered'",
+                [&message_id],
+            ).unwrap();
+        }
+        drop(db);
+
+        let baseline = f.faults.receipt_candidate_calls.load(Ordering::Relaxed);
+        let (arrived, release) = f.faults.receipt_candidates.arm();
+        let _origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        arrived.await.unwrap();
+        let (delivery_arrived, delivery_release) = f.faults.delivery_candidates.arm();
+        tokio::time::pause();
+        release.send(true).unwrap();
+        while checks.load(Ordering::Relaxed) < 64 {
+            tokio::task::yield_now().await;
+        }
+        delivery_arrived.await.unwrap();
+        assert_eq!(checks.load(Ordering::Relaxed), 64);
+        assert_eq!(
+            f.faults.receipt_candidate_calls.load(Ordering::Relaxed),
+            baseline + 1,
+            "receipt scan fetched more than one page in one poll",
+        );
+
+        let (second_arrived, second_release) = f.faults.receipt_candidates.arm();
+        delivery_release.send(true).unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        second_arrived.await.unwrap();
+        let (second_delivery_arrived, second_delivery_release) = f.faults.delivery_candidates.arm();
+        second_release.send(true).unwrap();
+        while checks.load(Ordering::Relaxed) < 65 {
+            tokio::task::yield_now().await;
+        }
+        second_delivery_arrived.await.unwrap();
+        let completed_calls = f.faults.receipt_candidate_calls.load(Ordering::Relaxed);
+        let (rescan_arrived, rescan_release) = f.faults.receipt_candidates.arm();
+        second_delivery_release.send(true).unwrap();
+        tokio::time::advance(Duration::from_millis(750)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(checks.load(Ordering::Relaxed), 65);
+        assert_eq!(
+            f.faults.receipt_candidate_calls.load(Ordering::Relaxed),
+            completed_calls,
+            "completed denied receipt scan ignored backoff",
+        );
+        tokio::time::advance(Duration::from_millis(250)).await;
+        rescan_arrived.await.unwrap();
+        rescan_release.send(true).unwrap();
+        tokio::time::resume();
+        f.stop().await;
+    }).await.unwrap();
+}
+
 struct DenyFirstReceipt;
 
 impl Authorizer for DenyFirstReceipt {
@@ -493,6 +670,150 @@ async fn policy_denied_endpoint_head_does_not_block_allowed_endpoint_or_claim_he
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn policy_empty_delivery_page_does_not_back_off_new_work() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants)).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-idle-sender");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+
+        let (arrived, release) = f.faults.delivery_candidates.arm();
+        arrived.await.unwrap();
+        release.send(true).unwrap();
+        tokio::task::yield_now().await;
+
+        assert!(matches!(origin.call(device_send(
+            &root, &sender.device, credential.as_bytes(), &f.device(), "after-empty-page",
+        )).await.unwrap(), Outcome::Accepted { .. }));
+        let Push::Deliver(delivery) = timeout(
+            Duration::from_millis(575), recipient.next_push(),
+        ).await.unwrap().unwrap() else { panic!("expected promptly polled delivery") };
+        assert_eq!(delivery.routing.message_id, "after-empty-page");
+        f.stop().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_inactive_delivery_candidate_disconnects() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let control = AdmissionControl(Arc::new(SyncMutex::new((AdmissionMode::Allow, None))));
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(control.clone(), InNetwork, control.clone())).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-inactive-delivery");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        drop(recipient);
+        while f.events.recv().await != Some(Phase::ConnectionEnded) {}
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        assert!(matches!(origin.call(device_send(
+            &root, &sender.device, credential.as_bytes(), &f.device(), "inactive-delivery",
+        )).await.unwrap(), Outcome::Accepted { status, .. } if status == "queued"));
+
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        let (arrived, release) = f.faults.delivery_candidates.arm();
+        publish(&f, &f.mesh, &mut recipient).await;
+        arrived.await.unwrap();
+        control.set(AdmissionMode::Inactive);
+        release.send(true).unwrap();
+
+        assert!(timeout(Duration::from_millis(575), recipient.next_push())
+            .await.unwrap().is_err(), "inactive delivery connection stayed online");
+        f.stop().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_inactive_receipt_candidate_disconnects() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let control = AdmissionControl(Arc::new(SyncMutex::new((AdmissionMode::Allow, None))));
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(control.clone(), InNetwork, control.clone())).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-inactive-receipt");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        assert!(matches!(origin.call(device_send(
+            &root, &sender.device, credential.as_bytes(), &f.device(), "inactive-receipt",
+        )).await.unwrap(), Outcome::Accepted { .. }));
+        let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
+        else { panic!("expected delivery before receipt") };
+        let delivery = crate::relay::client::ValidatedDelivery::verify(
+            delivery, &root, &f.mesh.device, TARGET, NOW,
+        ).unwrap();
+        drop(origin);
+        while f.events.recv().await != Some(Phase::ConnectionEnded) {}
+        let proof = delivery.binding(&root).sign(
+            &f.mesh.device,
+            crate::relay::store::recipient_receipt::Status::Delivered,
+        ).unwrap();
+        assert!(matches!(recipient.call(Request::Receipt {
+            v: VERSION,
+            id: id(),
+            message_id: "inactive-receipt".into(),
+            origin_device_id: identity::fingerprint(sender.device.spki()),
+            status: "delivered".into(),
+            proof: base64_encode(&proof),
+        }).await.unwrap(), Outcome::ReceiptAck { .. }));
+        drop(recipient);
+        while f.events.recv().await != Some(Phase::ConnectionEnded) {}
+
+        let (arrived, release) = f.faults.receipt_candidates.arm();
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        arrived.await.unwrap();
+        control.set(AdmissionMode::Inactive);
+        release.send(true).unwrap();
+
+        assert!(timeout(Duration::from_millis(575), origin.next_push())
+            .await.unwrap().is_err(), "inactive receipt connection stayed online");
+        f.stop().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_busy_delivery_claim_retries_fifo_head() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants)).await;
+        let (sender, credential) = delivery_wire::add_member(&mut f, "policy-busy-sender");
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        publish(&f, &f.mesh, &mut recipient).await;
+        drop(recipient);
+        while f.events.recv().await != Some(Phase::ConnectionEnded) {}
+        let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        for message_id in ["busy-first", "busy-second"] {
+            assert!(matches!(origin.call(device_send(
+                &root, &sender.device, credential.as_bytes(), &f.device(), message_id,
+            )).await.unwrap(), Outcome::Accepted { status, .. } if status == "queued"));
+        }
+
+        let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
+        let (arrived, release) = f.faults.claim_delivery.arm();
+        publish(&f, &f.mesh, &mut recipient).await;
+        arrived.await.unwrap();
+        release.send(false).unwrap();
+
+        let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
+        else { panic!("expected FIFO delivery after transient busy") };
+        assert_eq!(delivery.routing.message_id, "busy-first");
+        f.stop().await;
+    }).await.unwrap();
+}
+
 struct DenyFirstDelivery;
 
 impl Authorizer for DenyFirstDelivery {
@@ -599,7 +920,7 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
             }
         }).await.unwrap();
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
-        for index in 0..65 {
+        for index in 0..64 {
             let message_id = format!("denied-{index:03}");
             assert!(matches!(origin.call(device_send(
                 &root, &sender.device, credential.as_bytes(), &f.device(), &message_id,
@@ -608,23 +929,32 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         timeout(Duration::from_secs(2), async {
-            while checks.load(Ordering::Relaxed) < 65 {
+            while checks.load(Ordering::Relaxed) < 64 {
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(checks.load(Ordering::Relaxed) <= 66,
-            "all-denied queue was rescanned every poll: {} policy checks", checks.load(Ordering::Relaxed));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(750)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(checks.load(Ordering::Relaxed), 64,
+            "all-denied queue was rescanned before continuation backoff elapsed");
 
         allow.store(true, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_millis(250)).await;
         let Push::Deliver(delivery) = timeout(Duration::from_secs(3), recipient.next_push()).await.unwrap().unwrap()
         else { panic!("expected delivery after dynamic policy allowance") };
         assert_eq!(delivery.routing.message_id, "denied-000");
+        tokio::time::resume();
         f.stop().await;
     }).await.unwrap();
 }
 
-struct GateDeliveries(Arc<AtomicU8>);
+struct GateDeliveries {
+    decision: Arc<AtomicU8>,
+    device_errors: Arc<AtomicU64>,
+}
 
 impl Authorizer for GateDeliveries {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
@@ -632,8 +962,14 @@ impl Authorizer for GateDeliveries {
             Action::Deliver {
                 kind: DeliveryKind::EndpointReceipt,
                 ..
-            } if self.0.load(Ordering::Relaxed) < 3 => Err(PolicyError),
-            Action::Deliver { .. } => match self.0.load(Ordering::Relaxed) {
+            } if self.decision.load(Ordering::Relaxed) < 3 => Err(PolicyError),
+            Action::Deliver { kind: DeliveryKind::Device, .. }
+                if self.decision.load(Ordering::Relaxed) == 1 =>
+            {
+                self.device_errors.fetch_add(1, Ordering::Relaxed);
+                Err(PolicyError)
+            }
+            Action::Deliver { .. } => match self.decision.load(Ordering::Relaxed) {
                 0 => Ok(false),
                 1 => Err(PolicyError),
                 _ => Ok(true),
@@ -652,8 +988,11 @@ async fn policy_delivery_denials_release_claims_without_cross_tenant_delivery_or
         let rb = b.authority.root_spki().to_vec();
         let tenants = TwoTenants(identity::fingerprint(&ra), identity::fingerprint(&rb));
         let gate = Arc::new(AtomicU8::new(0));
+        let device_errors = Arc::new(AtomicU64::new(0));
         let f = Fixture::start_with(temp, a, vec![ra.clone(), rb.clone()],
-            RelayPolicy::new(HostedAuth, GateDeliveries(gate.clone()), tenants)).await;
+            RelayPolicy::new(HostedAuth, GateDeliveries {
+                decision: gate.clone(), device_errors: device_errors.clone(),
+            }, tenants)).await;
         let a = &f.mesh;
         let member = a.credential.as_bytes();
         let mut ca = connect(&f, &ra, &a.device, member).await;
@@ -663,12 +1002,19 @@ async fn policy_delivery_denials_release_claims_without_cross_tenant_delivery_or
         let claim = || Request::EndpointClaim { v: VERSION, id: id() };
         let status = || Request::EndpointStatus { v: VERSION, id: id(), message_id: "same".into() };
         assert!(matches!(ca.call(device_send(&ra, &a.device, member, &ep.owner, "same")).await.unwrap(), Outcome::Accepted { .. }));
-        assert!(matches!(ca.call(endpoint_send(&ra, &a.device, member, ep, "same")).await.unwrap(), Outcome::EndpointQueued { .. }));
-        for decision in [0, 1] {
-            gate.store(decision, Ordering::Relaxed);
-            assert!(matches!(ca.call(claim()).await.unwrap(), Outcome::EndpointClaimed { item: None }));
-            assert!(timeout(Duration::from_millis(300), ca.next_push()).await.is_err());
-        }
+        assert!(matches!(ca.call(endpoint_send(&ra, &a.device, member, ep.clone(), "same")).await.unwrap(), Outcome::EndpointQueued { .. }));
+        gate.store(0, Ordering::Relaxed);
+        assert!(matches!(ca.call(claim()).await.unwrap(), Outcome::EndpointClaimed { item: None }));
+        assert!(timeout(Duration::from_millis(300), ca.next_push()).await.is_err());
+
+        ca = connect(&f, &ra, &a.device, member).await;
+        publish_address(&f, a, &mut ca, ep.clone()).await;
+        gate.store(1, Ordering::Relaxed);
+        assert!(matches!(ca.call(claim()).await.unwrap(), Outcome::EndpointClaimed { item: None }));
+        assert!(timeout(Duration::from_millis(300), ca.next_push()).await.is_err());
+        assert!(device_errors.load(Ordering::Relaxed) > 0,
+            "fresh delivery scan did not evaluate PolicyError");
+
         gate.store(2, Ordering::Relaxed);
         let Push::Deliver(delivery) = ca.next_push().await.unwrap() else { panic!("expected device delivery") };
         let delivery = crate::relay::client::ValidatedDelivery::verify(delivery, &ra, &a.device, TARGET, NOW).unwrap();
