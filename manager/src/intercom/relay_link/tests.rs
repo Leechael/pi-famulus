@@ -111,6 +111,51 @@ fn relay_delivery_failure_requests_connection_teardown() {
 }
 
 #[tokio::test]
+async fn relay_capacity_requests_connection_teardown_to_release_the_claim() {
+    let dir = crate::relay::tests::TempDir::new();
+    let (rt, _plugin) = manager(&dir.0, TARGET);
+    rt.with_ingress(|db| db.floor(NOW)).unwrap().unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("mesh/device-ingress.sqlite3")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO ingress
+         SELECT 'root','origin','capacity-'||i,'pi/other',zeroblob(32),?1,?2,?3,
+                '{\"Direct\":{\"generation\":1,\"epoch\":\"test\"}}',
+                'remote-'||i,1 FROM n",
+        rusqlite::params![NOW as i64, (NOW + 1_000) as i64, (NOW + 301_000) as i64],
+    )
+    .unwrap();
+    let verified = replay::Verified {
+        key: Key {
+            root: "root".into(),
+            origin: "origin".into(),
+            id: "capacity-overflow".into(),
+        },
+        path: PathTaken::Relay {
+            scope: "relay".into(),
+            generation: 1,
+            recipient: "recipient".into(),
+            commitment: [7; 32],
+        },
+        lifetime: Lifetime {
+            created_at_ms: NOW,
+            expires_at_ms: NOW + 1_000,
+        },
+    };
+    let frame = json!({
+        "session_id": TARGET,
+        "from": SOURCE,
+        "reply_to": SOURCE,
+        "from_mode": "prompting",
+        "body": "capacity",
+    });
+    assert_eq!(
+        rt.inject_replay(verified, "machine", &frame).await,
+        replay::InjectionOutcome::RetryableNoWrite,
+    );
+}
+
+#[tokio::test]
 async fn relay_post_drain_waits_for_an_in_flight_side_effect() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},

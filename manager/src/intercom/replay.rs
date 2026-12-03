@@ -197,7 +197,7 @@ impl Runtime {
         InjectionOutcome::ProvenNoWrite
     }
 
-    async fn reject_missing_replay(
+    async fn reject_retryable_relay(
         &self,
         verified: &Verified,
         target: &str,
@@ -229,7 +229,7 @@ impl Runtime {
             None => self.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
         };
         let Some(row) = row.filter(|row| self.local_agent(row)) else {
-            return self.reject_missing_replay(&verified, target).await;
+            return self.reject_retryable_relay(&verified, target).await;
         };
         let semantics = Semantics {
             target,
@@ -308,8 +308,11 @@ impl Runtime {
             Ok(Ok(Reservation::Existing(Some(proof)))) => (Written(proof), proof.as_str()),
             Ok(Ok(Reservation::Existing(None) | Reservation::InFlight)) => (Uncertain, "unknown"),
             Ok(Ok(Reservation::Conflict)) => (ProvenNoWrite, "refused"),
-            Ok(Ok(Reservation::Expired | Reservation::Capacity)) => {
+            Ok(Ok(Reservation::Expired)) => {
                 return self.reject_replay(&verified, target, "dropped").await
+            }
+            Ok(Ok(Reservation::Capacity)) => {
+                return self.reject_retryable_relay(&verified, target).await
             }
             _ => (Uncertain, "unknown"),
         };
