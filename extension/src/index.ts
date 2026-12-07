@@ -55,6 +55,7 @@ import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { createHostedSessionFn } from "./subagent/hosted-session";
+import { HerdrStatusReporter } from "./herdr-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { SubagentRegistry } from "./subagent/registry";
@@ -224,6 +225,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let monitorRegistry: MonitorRegistry | null = null;
   let subagentRegistry: SubagentRegistry | null = null;
   let fleetWidget: FleetWidget | null = null;
+  let herdrStatus: HerdrStatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
   /** task_id -> metadata, for notifications and the original manager task start time. */
   const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string }>();
@@ -1116,6 +1118,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     fleetWidget.start();
   };
 
+  // Herdr pane status for the fleet: a second reporter source beside the
+  // stock `herdr:pi` integration, active only while the fleet is non-empty.
+  // Recreated per session start; on /reload the registry survives, so the
+  // refresh immediately republishes the live fleet.
+  const attachHerdrStatus = (mode: string | undefined) => {
+    herdrStatus?.dispose();
+    herdrStatus = new HerdrStatusReporter({
+      log: (note, fields) => logEvent("herdr.status", { note, ...fields }),
+    });
+    herdrStatus.attach(mode);
+    herdrStatus.refresh(subagentRegistry?.activeChildren() ?? []);
+  };
+
   pi.on("session_start", async (event, startCtx) => {
     recoverPreviousProcess = event.reason !== "reload";
     if (event.reason !== "reload") orphanedRunningMonitors.clear();
@@ -1131,6 +1146,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         noticeSessionFile = startFile;
         binding.ready();
         startFleetWidget(startCtx);
+        attachHerdrStatus(startCtx.mode);
         void syncWithManager();
         return;
       }
@@ -1142,6 +1158,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     noticeSessionId = startCtx.sessionManager.getSessionId();
     noticeSessionFile = startFile;
     binding.ready();
+    attachHerdrStatus(startCtx.mode);
     notifyCenter?.dispose();
     notifyCenter = new NotifyCenter({
       sendMessage: (msg, opts) => pi.sendMessage(msg, opts),
@@ -1194,15 +1211,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         message?: string;
         name?: string;
         residency?: string;
+        activity?: string;
         driver?: string;
         last_text?: string;
         request?: { type?: string; id?: string; method?: string; title?: string; message?: string };
       };
       if (hosted.event === "agent_comms" && hosted.child_id && hosted.request_id) {
         const reason = hosted.reason === "need_decision" ? "need_decision" : "progress_update";
+        if (reason === "need_decision") herdrStatus?.decisionPending(hosted.child_id);
         void comms.contactSupervisor(hosted.child_id, reason, hosted.message ?? "").then((reply) => {
           if (reason === "need_decision") void client?.agentCommsReply(hosted.request_id!, hosted.child_id!, reply).catch(() => {});
-        }).catch(() => {});
+        }).catch(() => {}).finally(() => {
+          if (reason === "need_decision") herdrStatus?.decisionResolved(hosted.child_id!);
+        });
         return;
       }
       if (hosted.event === "agent_ui" && hosted.child_id) {
@@ -1211,6 +1232,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         if (method !== "select" && method !== "confirm" && method !== "input" && method !== "editor") return;
         const title = typeof request.title === "string" ? request.title : "";
         const body = typeof request.message === "string" ? request.message : "";
+        herdrStatus?.decisionPendingUi(hosted.child_id, method);
         sessionNotify?.notify({
           customType: "pi-famulus-wake",
           content:
@@ -1229,6 +1251,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         return;
       }
       if (hosted.event === "agent_detach" && hosted.child_id) {
+        // The user took the child over directly; its pending question is theirs now.
+        herdrStatus?.decisionResolved(hosted.child_id);
         sessionNotify?.notify({
           customType: "pi-famulus-wake",
           content: `System wake — not a new user message.\n\nThe user talked to ${hosted.name ?? hosted.child_id} directly.\n${hosted.last_text ?? ""}`,
@@ -1237,6 +1261,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         return;
       }
       if (hosted.event === "agent_state" && hosted.child_id) {
+        // A dialog answer resumes the run; the child is no longer waiting.
+        if (hosted.activity === "running") herdrStatus?.decisionResolved(hosted.child_id);
         const handle = subagentRegistry?.handle(hosted.child_id) as { pauseStall?: () => void; resumeStall?: () => void } | undefined;
         if (hosted.driver === "user") handle?.pauseStall?.();
         else handle?.resumeStall?.();
@@ -1588,6 +1614,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           ...(c.result?.error ? { error: c.result.error } : {}),
         });
       }
+      // The fleet view herdr reports is the union across runs, not this run.
+      herdrStatus?.refresh(subagentRegistry?.activeChildren() ?? []);
     });
     startFleetWidget(startCtx);
     let sessionRecovery: Promise<void> | null = null;
@@ -1653,6 +1681,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     exitWatchdog.dispose();
     fleetWidget?.dispose();
     fleetWidget = null;
+    herdrStatus?.dispose();
+    herdrStatus = null;
     comms.dispose(); // Release decision waiters before awaiting child aborts.
     await subagentRegistry?.disposeAll().catch(() => {});
     subagentRegistry = null;
@@ -1746,8 +1776,15 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     await teardown(mapped ? { reason: mapped, dest: "live" } : undefined);
   });
 
+  pi.on("agent_start", async () => {
+    herdrStatus?.mainStarted();
+  });
+
   pi.on("agent_settled", async () => {
     notifyCenter?.settled();
+    // The stock herdr integration just reported the main loop's idle (herdr
+    // renders it done); reassert the fleet state so it wins the seq gate.
+    herdrStatus?.mainSettled();
   });
 
   installIdleTurnGuard(pi, {

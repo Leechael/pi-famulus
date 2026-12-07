@@ -96,6 +96,12 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       ...(req.agent.tools ? ["--tools", hostedChildTools(req.agent.tools).join(",")] : []),
     ];
     const env = { ...process.env } as Record<string, string>;
+    // A child must not inherit the pane's Herdr identity: the pane's status
+    // is reported by the root session (herdr-status.ts), and a child holding
+    // HERDR_SOCKET_PATH/HERDR_PANE_ID could write to the parent's pane.
+    delete env.HERDR_ENV;
+    delete env.HERDR_SOCKET_PATH;
+    delete env.HERDR_PANE_ID;
     if (req.agent.tools) env.PI_FAMULUS_CHILD_TOOLS = hostedChildTools(req.agent.tools).join(",");
     env.PI_FAMULUS_CHILD_RUN = req.runId;
     env.PI_FAMULUS_CHILD_NAME = req.name;
