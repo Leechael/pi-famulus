@@ -178,11 +178,39 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx vitest run
 
+  # `engines` allows node >=22.19.0, so developers run majors newer than the
+  # pinned 24. Node-only behaviour changes must fail here, not on a user's
+  # laptop: node 26.1 made resume() a no-op on a destroyed stream and left the
+  # suite green in CI while it was red locally for months. Platform coverage
+  # stays with extension-windows; this lane is only about the runtime.
+  extension-node26:
+    needs: pi-matrix
+    if: needs.pi-matrix.outputs.extension == 'true'
+    name: extension (node 26)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      # First-party natives use local lock links before registry bootstrap.
+      # Do not omit all optionals: TypeScript and Rollup need native bindings.
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+
   # Keep the historical required check name, now covering the entire pipeline.
   # Require this stable aggregate, not conditional matrix names: docs-only
   # matrix jobs are skipped before their individual check names are expanded.
   extension:
-    needs: [pi-matrix, native-packages, clippy, extension-compat, extension-windows, e2e]
+    needs: [pi-matrix, native-packages, clippy, extension-compat, extension-windows, extension-node26, e2e]
     # Unlike always(), this does not keep superseded runs alive just to report
     # a failed aggregate. Ordinary upstream failures still reach this gate.
     if: ${{ !cancelled() }}
@@ -212,6 +240,7 @@ jobs:
             clippy: rust,
             'extension-compat': extension,
             'extension-windows': extension,
+            'extension-node26': extension,
             e2e: rust || extension || evalHarness,
           };
           // A cancelled family stays fatal: non-PR runs are the only ARM64
