@@ -230,27 +230,38 @@ function modelSuggestions(
   const maxEdits = Math.min(2, Math.floor(needle.length / 3));
   const ranked = candidates.flatMap((c) => {
     const candidateId = c.id.toLowerCase();
-    if (Math.abs(candidateId.length - needle.length) > maxEdits) return [];
-    const distance = levenshtein(needle, candidateId);
-    if (distance > maxEdits) return [];
+    // A qualified family prefix does not resolve as an id substring. Keep
+    // completions ahead of nearby version-number typos in diagnostics only.
+    const familyRank = needle.length === 0 ? undefined
+      : candidateId === needle ? 0
+      : candidateId.startsWith(needle) ? 1
+      : candidateId.includes(needle) ? 2
+      : undefined;
+    let rank = familyRank;
+    if (rank === undefined) {
+      if (Math.abs(candidateId.length - needle.length) > maxEdits) return [];
+      const distance = levenshtein(needle, candidateId);
+      if (distance > maxEdits) return [];
+      rank = 3 + distance;
+    }
     const fullLabel = label(c);
     return [{
       label: fullLabel,
-      distance,
+      rank,
       providerPenalty: c.provider.toLowerCase() === preferred ? 0 : 1,
       labelDistance: fullNeedle === undefined ? 0 : levenshtein(fullNeedle, fullLabel.toLowerCase()),
     }];
   });
   ranked.sort((a, b) =>
-    a.distance - b.distance ||
+    a.rank - b.rank ||
     a.providerPenalty - b.providerPenalty ||
     a.labelDistance - b.labelDistance ||
     (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)
   );
-  // Three suggestions by default; retain distance ties up to a hard limit so
-  // large catalogs cannot flood the error. Account for any omitted ties.
-  const cutoff = ranked[2]?.distance ?? maxEdits;
-  const close = ranked.filter((c) => c.distance <= cutoff);
+  // Three suggestions by default; retain equal-closeness ties up to a hard
+  // limit so large catalogs cannot flood the error. Account for omitted ties.
+  const cutoff = ranked[2]?.rank ?? Infinity;
+  const close = ranked.filter((c) => c.rank <= cutoff);
   const labels = close.slice(0, 5).map((c) => c.label);
   return { labels, omitted: close.length - labels.length };
 }

@@ -380,6 +380,51 @@ describe("modelResolutionError", () => {
     );
   });
 
+  // Regression: family completions must outrank nearby version numbers.
+  it("suggests the requested provider-qualified family without resolving the prefix", () => {
+    const candidates = [
+      "gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.5",
+      "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-cyber",
+    ].map((id) => ({ provider: "openai", id }));
+    expect(resolveModelSpec("openai/gpt-5.6", candidates)).toMatchObject({
+      ok: false, error: "no-match",
+    });
+    expect(failureMessage("openai/gpt-5.6", candidates)).toBe(
+      'model spec "openai/gpt-5.6" matched nothing. Did you mean ' +
+      'openai/gpt-5.6-sol, openai/gpt-5.6-luna, openai/gpt-5.6-cyber, openai/gpt-5.6-terra?',
+    );
+  });
+
+  // Target behavior: prefix, contained family, then edit-distance alternatives.
+  it("ranks family completions case-insensitively, including nested ids", () => {
+    expect(failureMessage("openrouter/GPT-5.6", [
+      { provider: "openrouter", id: "gpt-5.5" },
+      { provider: "openrouter", id: "openai/gpt-5.6-sol" },
+      { provider: "openrouter", id: "gpt-5.6-luna" },
+    ])).toBe(
+      'model spec "openrouter/GPT-5.6" matched nothing. Did you mean ' +
+      'openrouter/gpt-5.6-luna, openrouter/openai/gpt-5.6-sol, openrouter/gpt-5.5?',
+    );
+  });
+
+  // Regression: adding family ranking must not bury the distance-one typo fix.
+  it.each([
+    ["opencode-go/deepseek-v41-flash", "deepseek-v4.1-flash"],
+    ["opencode-go/deepseek-v4.1-flsh", "deepseek-v4.1-flash"],
+    ["opencode-go/gpt5.6-luna", "gpt-5.6-luna"],
+    ["opencode-go/deepseek-v41-flash:high", "deepseek-v4.1-flash"],
+  ])("keeps the distance-one correction first for %s", (spec, expectedId) => {
+    const candidates = [
+      { provider: "openai", id: "gpt-5.6-luna" },
+      { provider: "opencode-go", id: "gpt-5.6-lune" },
+      { provider: "opencode-go", id: "gpt-5.6-luna" },
+      { provider: "opencode-go", id: "deepseek-v4.1-flush" },
+      { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    ];
+    expect(resolveModelSpec(spec, candidates)).toMatchObject({ ok: false, error: "no-match" });
+    expect(failureMessage(spec, candidates)).toContain(`Did you mean opencode-go/${expectedId},`);
+  });
+
   it("allows two edits on a long id, but not one edit on a two-character id", () => {
     expect(failureMessage("deepsek-v41-flash", [
       { provider: "opencode-go", id: "deepseek-v4.1-flash" },
