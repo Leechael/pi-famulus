@@ -281,8 +281,24 @@ export function modelResolutionError(spec: string, res: ModelResolution & { ok: 
     const slash = fullLabel.indexOf("/");
     return { provider: fullLabel.slice(0, slash), id: fullLabel.slice(slash + 1) };
   });
-  const suggestions = modelSuggestions(id, provider, candidates);
-  const prefix = `model spec "${spec}" matched nothing.${hint} `;
+  let providerHint = "";
+  let suggestionCandidates = candidates;
+  if (provider !== undefined) {
+    const requested = provider.toLowerCase();
+    const matchesProvider = (p: string) => p.toLowerCase() === requested;
+    if (!candidates.some((c) => matchesProvider(c.provider))) {
+      // A nested id namespace is recognized by the separator guard, but it
+      // does not make any models selectable directly under that provider.
+      providerHint = knownProviders(candidates).some(matchesProvider)
+        ? `Provider "${provider}" has no selectable models in this session. `
+        : `Provider "${provider}" is not available in this session. `;
+      // If the id was right, only suggest changing providers, not models.
+      const exact = candidates.filter((c) => c.id === id);
+      if (exact.length > 0) suggestionCandidates = exact;
+    }
+  }
+  const suggestions = modelSuggestions(id, provider, suggestionCandidates);
+  const prefix = `model spec "${spec}" matched nothing.${hint} ${providerHint}`;
   if (suggestions.length > 0) return `${prefix}Did you mean ${suggestions.join(", ")}?`;
   const count = candidates.length;
   return `${prefix}${count} selectable model${count === 1 ? "" : "s"}. ` +

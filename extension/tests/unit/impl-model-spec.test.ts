@@ -329,6 +329,23 @@ describe("modelResolutionError", () => {
     );
   });
 
+  it("names the exact id under a different provider when the requested provider is unavailable", () => {
+    expect(failureMessage("opencode-zen/minimax-m4", [
+      { provider: "opencode-go", id: "minimax-m3" },
+      { provider: "opencode-go", id: "minimax-m4" },
+      { provider: "openai", id: "gpt-5.2" },
+    ])).toBe(
+      'model spec "opencode-zen/minimax-m4" matched nothing. Provider "opencode-zen" is not available in this session. Did you mean opencode-go/minimax-m4?',
+    );
+  });
+
+  it("reports zero selectable models when the provider is known only as an id namespace", () => {
+    const candidates = [{ provider: "openrouter", id: "openai/gpt-5.2:exacto" }];
+    expect(failureMessage("OpenAI:nonexistent", candidates)).toBe(
+      'model spec "OpenAI:nonexistent" matched nothing. Provider "OpenAI" has no selectable models in this session. 1 selectable model. Use subagent({action:"models"}) to list selectable models.',
+    );
+  });
+
   it("no-match message points at action:models when no model is close", () => {
     expect(failureMessage("zzz")).toBe(
       'model spec "zzz" matched nothing. 5 selectable models. Use subagent({action:"models"}) to list selectable models.',
