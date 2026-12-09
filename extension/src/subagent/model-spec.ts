@@ -202,12 +202,60 @@ export function resolveModelSpec(spec: string, candidates: ModelCandidate[]): Mo
   };
 }
 
+function levenshtein(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const above = row[j];
+      row[j] = Math.min(
+        above + 1, row[j - 1] + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      diagonal = above;
+    }
+  }
+  return row[b.length];
+}
+
+function modelSuggestions(id: string, provider: string | undefined, candidates: ModelCandidate[]): string[] {
+  const needle = id.toLowerCase();
+  const preferred = provider?.toLowerCase();
+  const fullNeedle = preferred === undefined ? undefined : `${preferred}/${needle}`;
+  // As for task-id near misses (manager/src/client.rs), two edits cover common
+  // typos. Allow at most one edit per three input characters so short ids
+  // don't generate suggestions that rewrite most of the name.
+  const maxEdits = Math.min(2, Math.floor(needle.length / 3));
+  const ranked = candidates.flatMap((c) => {
+    const candidateId = c.id.toLowerCase();
+    if (Math.abs(candidateId.length - needle.length) > maxEdits) return [];
+    const distance = levenshtein(needle, candidateId);
+    if (distance > maxEdits) return [];
+    const fullLabel = label(c);
+    return [{
+      label: fullLabel,
+      distance,
+      providerPenalty: c.provider.toLowerCase() === preferred ? 0 : 1,
+      labelDistance: fullNeedle === undefined ? 0 : levenshtein(fullNeedle, fullLabel.toLowerCase()),
+    }];
+  });
+  ranked.sort((a, b) =>
+    a.distance - b.distance ||
+    a.providerPenalty - b.providerPenalty ||
+    a.labelDistance - b.labelDistance ||
+    (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)
+  );
+  // Three suggestions by default; don't hide equally close models at the cutoff.
+  const cutoff = ranked[2]?.distance ?? maxEdits;
+  return ranked.filter((c) => c.distance <= cutoff).map((c) => c.label);
+}
+
 /** Render a resolution failure as an actionable error message. */
 export function modelResolutionError(spec: string, res: ModelResolution & { ok: false }): string {
-  const list = res.candidates.slice(0, 20).join(", ");
-  const more = res.candidates.length > 20 ? `, … +${res.candidates.length - 20} more` : "";
   const hint = res.suffixHint ? ` (${res.suffixHint})` : "";
   if (res.error === "ambiguous") {
+    const list = res.candidates.slice(0, 20).join(", ");
+    const more = res.candidates.length > 20 ? `, … +${res.candidates.length - 20} more` : "";
     // With a suffixHint the ambiguity belongs to the retried base, not the
     // full spec — say so, and name the dropped suffix either way.
     return (
@@ -218,9 +266,25 @@ export function modelResolutionError(spec: string, res: ModelResolution & { ok: 
       `Qualify with "provider/<id>".`
     );
   }
-  return (
-    `model spec "${spec}" matched nothing.${hint} ` +
-    `Available: ${list || "none"}${more}. ` +
-    `Use subagent({action:"models"}) to list selectable models.`
-  );
+
+  const trimmed = spec.trim();
+  // Score the base the resolver actually tried, respecting its separator guard.
+  const base = res.thinking !== undefined || res.suffixHint
+    ? trimmed.slice(0, trimmed.lastIndexOf(":"))
+    : trimmed;
+  // For diagnostics the first separator identifies the requested provider;
+  // later separators can be part of its model id.
+  const sep = base.search(/[/:]/);
+  const provider = sep > 0 && sep < base.length - 1 ? base.slice(0, sep) : undefined;
+  const id = provider === undefined ? base : base.slice(sep + 1);
+  const candidates = res.candidates.map((fullLabel) => {
+    const slash = fullLabel.indexOf("/");
+    return { provider: fullLabel.slice(0, slash), id: fullLabel.slice(slash + 1) };
+  });
+  const suggestions = modelSuggestions(id, provider, candidates);
+  const prefix = `model spec "${spec}" matched nothing.${hint} `;
+  if (suggestions.length > 0) return `${prefix}Did you mean ${suggestions.join(", ")}?`;
+  const count = candidates.length;
+  return `${prefix}${count} selectable model${count === 1 ? "" : "s"}. ` +
+    `Use subagent({action:"models"}) to list selectable models.`;
 }

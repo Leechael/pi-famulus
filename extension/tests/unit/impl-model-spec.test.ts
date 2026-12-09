@@ -313,13 +313,90 @@ describe("thinking-suffix fallback (pi core parity)", () => {
 });
 
 describe("modelResolutionError", () => {
-  it("no-match message points at action:models", () => {
-    const res = resolveModelSpec("zzz", CANDIDATES);
-    const msg = modelResolutionError("zzz", res as never);
-    expect(msg).toContain('"zzz"');
-    expect(msg).toContain('action:"models"');
-    expect(msg).toContain("anthropic/claude-opus-4-6");
+  function failureMessage(spec: string, candidates = CANDIDATES): string {
+    const res = resolveModelSpec(spec, candidates);
+    if (res.ok) throw new Error(`Expected ${spec} not to resolve`);
+    return modelResolutionError(spec, res);
+  }
+
+  it("suggests a one-edit typo without resolving it or dumping the registry", () => {
+    const candidates = [
+      { provider: "deepseek", id: "deepseek-flash" },
+      { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    ];
+    expect(failureMessage("opencode-go/deepseek-v41-flash", candidates)).toBe(
+      'model spec "opencode-go/deepseek-v41-flash" matched nothing. Did you mean opencode-go/deepseek-v4.1-flash?',
+    );
   });
+
+  it("no-match message points at action:models when no model is close", () => {
+    expect(failureMessage("zzz")).toBe(
+      'model spec "zzz" matched nothing. 5 selectable models. Use subagent({action:"models"}) to list selectable models.',
+    );
+  });
+
+  it("keeps all cutoff-distance ties across providers, putting the requested provider first", () => {
+    const candidates = [
+      { provider: "abcdmodelhub", id: "gpt-5.6-luna" },
+      { provider: "modelhub", id: "gpt-5.6-lune" },
+      { provider: "abcmodelhub", id: "gpt-5.6-luna" },
+      { provider: "xmodelhub", id: "gpt-5.6-luna" },
+      { provider: "modelhub", id: "gpt-5.6-luna" },
+    ];
+    expect(failureMessage("modelhub/gpt5.6-luna", candidates)).toBe(
+      'model spec "modelhub/gpt5.6-luna" matched nothing. Did you mean ' +
+      "modelhub/gpt-5.6-luna, xmodelhub/gpt-5.6-luna, abcmodelhub/gpt-5.6-luna, abcdmodelhub/gpt-5.6-luna?",
+    );
+  });
+
+  it("allows two edits on a long id, but not one edit on a two-character id", () => {
+    expect(failureMessage("deepsek-v41-flash", [
+      { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    ])).toContain("Did you mean opencode-go/deepseek-v4.1-flash?");
+    expect(failureMessage("xy", [{ provider: "openai", id: "xz" }])).toContain(
+      '1 selectable model. Use subagent({action:"models"})',
+    );
+  });
+
+  it("reports an empty candidate set without suggestions", () => {
+    expect(failureMessage("anything", [])).toBe(
+      'model spec "anything" matched nothing. 0 selectable models. Use subagent({action:"models"}) to list selectable models.',
+    );
+  });
+
+  it("scores the id without the valid thinking suffix after a provider separator", () => {
+    expect(failureMessage("openai:gpt-5.2-mni:HIGH")).toBe(
+      'model spec "openai:gpt-5.2-mni:HIGH" matched nothing. Did you mean openai/gpt-5.2-mini?',
+    );
+  });
+
+  it("keeps later separators within the id when the provider uses a colon", () => {
+    expect(failureMessage("openrouter:openai/gpt-5.2-mni", [
+      { provider: "openrouter", id: "openai/gpt-5.2-mini" },
+    ])).toBe(
+      'model spec "openrouter:openai/gpt-5.2-mni" matched nothing. Did you mean openrouter/openai/gpt-5.2-mini?',
+    );
+  });
+
+  it("keeps the suffix hint while suggesting a correction for the retried base", () => {
+    expect(failureMessage("openai/gpt-5.2-mni:highest")).toBe(
+      'model spec "openai/gpt-5.2-mni:highest" matched nothing. ' +
+      '(":highest" is not a valid thinking level (valid: off, minimal, low, medium, high, xhigh, max); ' +
+      'retried without it as "openai/gpt-5.2-mni") Did you mean openai/gpt-5.2-mini?',
+    );
+  });
+
+  it("keeps ambiguity matches in candidate order without suggesting near misses", () => {
+    const candidates = [
+      { provider: "b", id: "same" },
+      { provider: "a", id: "same" },
+      { provider: "c", id: "some" },
+    ];
+    expect(failureMessage("same", candidates)).toBe(
+      'model spec "same" is ambiguous (matches: b/same, a/same). Qualify with "provider/<id>".',
+    );
+  });
+
   it("ambiguous message suggests provider qualification", () => {
     const dupes: ModelCandidate[] = [
       { provider: "a", id: "x" },
