@@ -335,7 +335,38 @@ describe("modelResolutionError", () => {
       { provider: "opencode-go", id: "minimax-m4" },
       { provider: "openai", id: "gpt-5.2" },
     ])).toBe(
-      'model spec "opencode-zen/minimax-m4" matched nothing. Provider "opencode-zen" is not available in this session. Did you mean opencode-go/minimax-m4?',
+      'model spec "opencode-zen/minimax-m4" matched nothing. Provider "opencode-zen" is not available in this session. That id is selectable in this session as opencode-go/minimax-m4.',
+    );
+  });
+
+  // Regression: an available provider can still be the wrong home for an exact id.
+  it("explicitly names exact ids elsewhere even when the requested provider is available", () => {
+    const candidates = [
+      { provider: "opencode-go", id: "gpt-6.1-sol" },
+      { provider: "openai", id: "gpt-6.2-sol" },
+      { provider: "openai-codex", id: "gpt-6.2-sol" },
+      { provider: "openai", id: "gpt-6.3-sol" },
+    ];
+    const spec = "opencode-go/gpt-6.2-sol";
+    const msg = failureMessage(spec, candidates);
+    expect(msg).toBe(
+      'model spec "opencode-go/gpt-6.2-sol" matched nothing. That id is selectable in this session as ' +
+      'openai-codex/gpt-6.2-sol, openai/gpt-6.2-sol.',
+    );
+    expect(resolveModelSpec(spec, candidates)).toMatchObject({
+      ok: false, error: "no-match", candidates: candidates.map((c) => `${c.provider}/${c.id}`),
+    });
+  });
+
+  // Invariant: explicit exact-id diagnostics obey the same output bound.
+  it("bounds exact-id homes and reports omitted providers", () => {
+    const candidates = [
+      { provider: "p0", id: "different" },
+      ...Array.from({ length: 8 }, (_, i) => ({ provider: `p${i + 1}`, id: "model-abc" })),
+    ];
+    expect(failureMessage("p0/model-abc", candidates)).toBe(
+      'model spec "p0/model-abc" matched nothing. That id is selectable in this session as ' +
+      'p1/model-abc, p2/model-abc, p3/model-abc, p4/model-abc, p5/model-abc, … and 3 more equally close.',
     );
   });
 

@@ -299,6 +299,7 @@ export function modelResolutionError(spec: string, res: ModelResolution & { ok: 
   });
   let providerHint = "";
   let suggestionCandidates = candidates;
+  let exactIdElsewhere = false;
   if (provider !== undefined) {
     const requested = provider.toLowerCase();
     const matchesProvider = (p: string) => p.toLowerCase() === requested;
@@ -308,16 +309,23 @@ export function modelResolutionError(spec: string, res: ModelResolution & { ok: 
       providerHint = knownProviders(candidates).some(matchesProvider)
         ? `Provider "${provider}" has no selectable models in this session. `
         : `Provider "${provider}" is not available in this session. `;
-      // If the id was right, only suggest changing providers, not models.
-      const exact = candidates.filter((c) => c.id === id);
-      if (exact.length > 0) suggestionCandidates = exact;
+    }
+    // The requested provider can be selectable yet not carry this exact id.
+    // Name its selectable homes explicitly instead of suggesting other ids.
+    const exact = candidates.filter((c) => c.id === id && !matchesProvider(c.provider));
+    if (exact.length > 0) {
+      suggestionCandidates = exact;
+      exactIdElsewhere = true;
     }
   }
   const suggestions = modelSuggestions(id, provider, suggestionCandidates);
   const prefix = `model spec "${spec}" matched nothing.${hint} ${providerHint}`;
   if (suggestions.labels.length > 0) {
     const more = suggestions.omitted > 0 ? `, … and ${suggestions.omitted} more equally close` : "";
-    return `${prefix}Did you mean ${suggestions.labels.join(", ")}${more}?`;
+    const list = `${suggestions.labels.join(", ")}${more}`;
+    return exactIdElsewhere
+      ? `${prefix}That id is selectable in this session as ${list}.`
+      : `${prefix}Did you mean ${list}?`;
   }
   const count = candidates.length;
   return `${prefix}${count} selectable model${count === 1 ? "" : "s"}. ` +
