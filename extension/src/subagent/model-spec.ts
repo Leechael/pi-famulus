@@ -218,7 +218,9 @@ function levenshtein(a: string, b: string): number {
   return row[b.length];
 }
 
-function modelSuggestions(id: string, provider: string | undefined, candidates: ModelCandidate[]): string[] {
+function modelSuggestions(
+  id: string, provider: string | undefined, candidates: ModelCandidate[],
+): { labels: string[]; omitted: number } {
   const needle = id.toLowerCase();
   const preferred = provider?.toLowerCase();
   const fullNeedle = preferred === undefined ? undefined : `${preferred}/${needle}`;
@@ -245,9 +247,12 @@ function modelSuggestions(id: string, provider: string | undefined, candidates: 
     a.labelDistance - b.labelDistance ||
     (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)
   );
-  // Three suggestions by default; don't hide equally close models at the cutoff.
+  // Three suggestions by default; retain distance ties up to a hard limit so
+  // large catalogs cannot flood the error. Account for any omitted ties.
   const cutoff = ranked[2]?.distance ?? maxEdits;
-  return ranked.filter((c) => c.distance <= cutoff).map((c) => c.label);
+  const close = ranked.filter((c) => c.distance <= cutoff);
+  const labels = close.slice(0, 5).map((c) => c.label);
+  return { labels, omitted: close.length - labels.length };
 }
 
 /** Render a resolution failure as an actionable error message. */
@@ -299,7 +304,10 @@ export function modelResolutionError(spec: string, res: ModelResolution & { ok: 
   }
   const suggestions = modelSuggestions(id, provider, suggestionCandidates);
   const prefix = `model spec "${spec}" matched nothing.${hint} ${providerHint}`;
-  if (suggestions.length > 0) return `${prefix}Did you mean ${suggestions.join(", ")}?`;
+  if (suggestions.labels.length > 0) {
+    const more = suggestions.omitted > 0 ? `, … and ${suggestions.omitted} more equally close` : "";
+    return `${prefix}Did you mean ${suggestions.labels.join(", ")}${more}?`;
+  }
   const count = candidates.length;
   return `${prefix}${count} selectable model${count === 1 ? "" : "s"}. ` +
     `Use subagent({action:"models"}) to list selectable models.`;

@@ -366,6 +366,20 @@ describe("modelResolutionError", () => {
     );
   });
 
+  it("caps tied suggestions at five labels and counts equally close omissions", () => {
+    const candidates = Array.from({ length: 8 }, (_, i) => ({
+      provider: `p${i}`, id: "model-abc",
+    }));
+    const spec = "p0/model-abx";
+    expect(resolveModelSpec(spec, candidates)).toMatchObject({
+      ok: false, error: "no-match", candidates: candidates.map((c) => `${c.provider}/${c.id}`),
+    });
+    expect(failureMessage(spec, candidates)).toBe(
+      'model spec "p0/model-abx" matched nothing. Did you mean ' +
+      'p0/model-abc, p1/model-abc, p2/model-abc, p3/model-abc, p4/model-abc, … and 3 more equally close?',
+    );
+  });
+
   it("allows two edits on a long id, but not one edit on a two-character id", () => {
     expect(failureMessage("deepsek-v41-flash", [
       { provider: "opencode-go", id: "deepseek-v4.1-flash" },
