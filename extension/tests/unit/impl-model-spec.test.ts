@@ -313,13 +313,197 @@ describe("thinking-suffix fallback (pi core parity)", () => {
 });
 
 describe("modelResolutionError", () => {
-  it("no-match message points at action:models", () => {
-    const res = resolveModelSpec("zzz", CANDIDATES);
-    const msg = modelResolutionError("zzz", res as never);
-    expect(msg).toContain('"zzz"');
-    expect(msg).toContain('action:"models"');
-    expect(msg).toContain("anthropic/claude-opus-4-6");
+  function failureMessage(spec: string, candidates = CANDIDATES): string {
+    const res = resolveModelSpec(spec, candidates);
+    if (res.ok) throw new Error(`Expected ${spec} not to resolve`);
+    return modelResolutionError(spec, res);
+  }
+
+  it("suggests a one-edit typo without resolving it or dumping the registry", () => {
+    const candidates = [
+      { provider: "deepseek", id: "deepseek-flash" },
+      { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    ];
+    expect(failureMessage("opencode-go/deepseek-v41-flash", candidates)).toBe(
+      'model spec "opencode-go/deepseek-v41-flash" matched nothing. Did you mean opencode-go/deepseek-v4.1-flash?',
+    );
   });
+
+  it("names the exact id under a different provider when the requested provider is unavailable", () => {
+    expect(failureMessage("opencode-zen/minimax-m4", [
+      { provider: "opencode-go", id: "minimax-m3" },
+      { provider: "opencode-go", id: "minimax-m4" },
+      { provider: "openai", id: "gpt-5.2" },
+    ])).toBe(
+      'model spec "opencode-zen/minimax-m4" matched nothing. Provider "opencode-zen" is not available in this session. That id is selectable in this session as opencode-go/minimax-m4.',
+    );
+  });
+
+  // Regression: an available provider can still be the wrong home for an exact id.
+  it("explicitly names exact ids elsewhere even when the requested provider is available", () => {
+    const candidates = [
+      { provider: "opencode-go", id: "gpt-6.1-sol" },
+      { provider: "openai", id: "gpt-6.2-sol" },
+      { provider: "openai-codex", id: "gpt-6.2-sol" },
+      { provider: "openai", id: "gpt-6.3-sol" },
+    ];
+    const spec = "opencode-go/gpt-6.2-sol";
+    const msg = failureMessage(spec, candidates);
+    expect(msg).toBe(
+      'model spec "opencode-go/gpt-6.2-sol" matched nothing. That id is selectable in this session as ' +
+      'openai-codex/gpt-6.2-sol, openai/gpt-6.2-sol.',
+    );
+    expect(resolveModelSpec(spec, candidates)).toMatchObject({
+      ok: false, error: "no-match", candidates: candidates.map((c) => `${c.provider}/${c.id}`),
+    });
+  });
+
+  // Invariant: explicit exact-id diagnostics obey the same output bound.
+  it("bounds exact-id homes and reports omitted providers", () => {
+    const candidates = [
+      { provider: "p0", id: "different" },
+      ...Array.from({ length: 8 }, (_, i) => ({ provider: `p${i + 1}`, id: "model-abc" })),
+    ];
+    expect(failureMessage("p0/model-abc", candidates)).toBe(
+      'model spec "p0/model-abc" matched nothing. That id is selectable in this session as ' +
+      'p1/model-abc, p2/model-abc, p3/model-abc, p4/model-abc, p5/model-abc, … and 3 more equally close.',
+    );
+  });
+
+  it("reports zero selectable models when the provider is known only as an id namespace", () => {
+    const candidates = [{ provider: "openrouter", id: "openai/gpt-5.2:exacto" }];
+    expect(failureMessage("OpenAI:nonexistent", candidates)).toBe(
+      'model spec "OpenAI:nonexistent" matched nothing. Provider "OpenAI" has no selectable models in this session. 1 selectable model. Use subagent({action:"models"}) to list selectable models.',
+    );
+  });
+
+  it("no-match message points at action:models when no model is close", () => {
+    expect(failureMessage("zzz")).toBe(
+      'model spec "zzz" matched nothing. 5 selectable models. Use subagent({action:"models"}) to list selectable models.',
+    );
+  });
+
+  it("keeps all cutoff-distance ties across providers, putting the requested provider first", () => {
+    const candidates = [
+      { provider: "abcdmodelhub", id: "gpt-5.6-luna" },
+      { provider: "modelhub", id: "gpt-5.6-lune" },
+      { provider: "abcmodelhub", id: "gpt-5.6-luna" },
+      { provider: "xmodelhub", id: "gpt-5.6-luna" },
+      { provider: "modelhub", id: "gpt-5.6-luna" },
+    ];
+    expect(failureMessage("modelhub/gpt5.6-luna", candidates)).toBe(
+      'model spec "modelhub/gpt5.6-luna" matched nothing. Did you mean ' +
+      "modelhub/gpt-5.6-luna, xmodelhub/gpt-5.6-luna, abcmodelhub/gpt-5.6-luna, abcdmodelhub/gpt-5.6-luna?",
+    );
+  });
+
+  it("caps tied suggestions at five labels and counts equally close omissions", () => {
+    const candidates = Array.from({ length: 8 }, (_, i) => ({
+      provider: `p${i}`, id: "model-abc",
+    }));
+    const spec = "p0/model-abx";
+    expect(resolveModelSpec(spec, candidates)).toMatchObject({
+      ok: false, error: "no-match", candidates: candidates.map((c) => `${c.provider}/${c.id}`),
+    });
+    expect(failureMessage(spec, candidates)).toBe(
+      'model spec "p0/model-abx" matched nothing. Did you mean ' +
+      'p0/model-abc, p1/model-abc, p2/model-abc, p3/model-abc, p4/model-abc, … and 3 more equally close?',
+    );
+  });
+
+  // Regression: family completions must outrank nearby version numbers.
+  it("suggests the requested provider-qualified family without resolving the prefix", () => {
+    const candidates = [
+      "gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.5",
+      "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-cyber",
+    ].map((id) => ({ provider: "openai", id }));
+    expect(resolveModelSpec("openai/gpt-5.6", candidates)).toMatchObject({
+      ok: false, error: "no-match",
+    });
+    expect(failureMessage("openai/gpt-5.6", candidates)).toBe(
+      'model spec "openai/gpt-5.6" matched nothing. Did you mean ' +
+      'openai/gpt-5.6-sol, openai/gpt-5.6-luna, openai/gpt-5.6-cyber, openai/gpt-5.6-terra?',
+    );
+  });
+
+  // Target behavior: prefix, contained family, then edit-distance alternatives.
+  it("ranks family completions case-insensitively, including nested ids", () => {
+    expect(failureMessage("openrouter/GPT-5.6", [
+      { provider: "openrouter", id: "gpt-5.5" },
+      { provider: "openrouter", id: "openai/gpt-5.6-sol" },
+      { provider: "openrouter", id: "gpt-5.6-luna" },
+    ])).toBe(
+      'model spec "openrouter/GPT-5.6" matched nothing. Did you mean ' +
+      'openrouter/gpt-5.6-luna, openrouter/openai/gpt-5.6-sol, openrouter/gpt-5.5?',
+    );
+  });
+
+  // Regression: adding family ranking must not bury the distance-one typo fix.
+  it.each([
+    ["opencode-go/deepseek-v41-flash", "deepseek-v4.1-flash"],
+    ["opencode-go/deepseek-v4.1-flsh", "deepseek-v4.1-flash"],
+    ["opencode-go/gpt5.6-luna", "gpt-5.6-luna"],
+    ["opencode-go/deepseek-v41-flash:high", "deepseek-v4.1-flash"],
+  ])("keeps the distance-one correction first for %s", (spec, expectedId) => {
+    const candidates = [
+      { provider: "openai", id: "gpt-5.6-luna" },
+      { provider: "opencode-go", id: "gpt-5.6-lune" },
+      { provider: "opencode-go", id: "gpt-5.6-luna" },
+      { provider: "opencode-go", id: "deepseek-v4.1-flush" },
+      { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    ];
+    expect(resolveModelSpec(spec, candidates)).toMatchObject({ ok: false, error: "no-match" });
+    expect(failureMessage(spec, candidates)).toContain(`Did you mean opencode-go/${expectedId},`);
+  });
+
+  it("allows two edits on a long id, but not one edit on a two-character id", () => {
+    expect(failureMessage("deepsek-v41-flash", [
+      { provider: "opencode-go", id: "deepseek-v4.1-flash" },
+    ])).toContain("Did you mean opencode-go/deepseek-v4.1-flash?");
+    expect(failureMessage("xy", [{ provider: "openai", id: "xz" }])).toContain(
+      '1 selectable model. Use subagent({action:"models"})',
+    );
+  });
+
+  it("reports an empty candidate set without suggestions", () => {
+    expect(failureMessage("anything", [])).toBe(
+      'model spec "anything" matched nothing. 0 selectable models. Use subagent({action:"models"}) to list selectable models.',
+    );
+  });
+
+  it("scores the id without the valid thinking suffix after a provider separator", () => {
+    expect(failureMessage("openai:gpt-5.2-mni:HIGH")).toBe(
+      'model spec "openai:gpt-5.2-mni:HIGH" matched nothing. Did you mean openai/gpt-5.2-mini?',
+    );
+  });
+
+  it("keeps later separators within the id when the provider uses a colon", () => {
+    expect(failureMessage("openrouter:openai/gpt-5.2-mni", [
+      { provider: "openrouter", id: "openai/gpt-5.2-mini" },
+    ])).toBe(
+      'model spec "openrouter:openai/gpt-5.2-mni" matched nothing. Did you mean openrouter/openai/gpt-5.2-mini?',
+    );
+  });
+
+  it("keeps the suffix hint while suggesting a correction for the retried base", () => {
+    expect(failureMessage("openai/gpt-5.2-mni:highest")).toBe(
+      'model spec "openai/gpt-5.2-mni:highest" matched nothing. ' +
+      '(":highest" is not a valid thinking level (valid: off, minimal, low, medium, high, xhigh, max); ' +
+      'retried without it as "openai/gpt-5.2-mni") Did you mean openai/gpt-5.2-mini?',
+    );
+  });
+
+  it("keeps ambiguity matches in candidate order without suggesting near misses", () => {
+    const candidates = [
+      { provider: "b", id: "same" },
+      { provider: "a", id: "same" },
+      { provider: "c", id: "some" },
+    ];
+    expect(failureMessage("same", candidates)).toBe(
+      'model spec "same" is ambiguous (matches: b/same, a/same). Qualify with "provider/<id>".',
+    );
+  });
+
   it("ambiguous message suggests provider qualification", () => {
     const dupes: ModelCandidate[] = [
       { provider: "a", id: "x" },

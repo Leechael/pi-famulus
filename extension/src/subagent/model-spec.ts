@@ -202,12 +202,76 @@ export function resolveModelSpec(spec: string, candidates: ModelCandidate[]): Mo
   };
 }
 
+function levenshtein(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const above = row[j];
+      row[j] = Math.min(
+        above + 1, row[j - 1] + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      diagonal = above;
+    }
+  }
+  return row[b.length];
+}
+
+function modelSuggestions(
+  id: string, provider: string | undefined, candidates: ModelCandidate[],
+): { labels: string[]; omitted: number } {
+  const needle = id.toLowerCase();
+  const preferred = provider?.toLowerCase();
+  const fullNeedle = preferred === undefined ? undefined : `${preferred}/${needle}`;
+  // As for task-id near misses (manager/src/client.rs), two edits cover common
+  // typos. Allow at most one edit per three input characters so short ids
+  // don't generate suggestions that rewrite most of the name.
+  const maxEdits = Math.min(2, Math.floor(needle.length / 3));
+  const ranked = candidates.flatMap((c) => {
+    const candidateId = c.id.toLowerCase();
+    // A qualified family prefix does not resolve as an id substring. Keep
+    // completions ahead of nearby version-number typos in diagnostics only.
+    const familyRank = needle.length === 0 ? undefined
+      : candidateId === needle ? 0
+      : candidateId.startsWith(needle) ? 1
+      : candidateId.includes(needle) ? 2
+      : undefined;
+    let rank = familyRank;
+    if (rank === undefined) {
+      if (Math.abs(candidateId.length - needle.length) > maxEdits) return [];
+      const distance = levenshtein(needle, candidateId);
+      if (distance > maxEdits) return [];
+      rank = 3 + distance;
+    }
+    const fullLabel = label(c);
+    return [{
+      label: fullLabel,
+      rank,
+      providerPenalty: c.provider.toLowerCase() === preferred ? 0 : 1,
+      labelDistance: fullNeedle === undefined ? 0 : levenshtein(fullNeedle, fullLabel.toLowerCase()),
+    }];
+  });
+  ranked.sort((a, b) =>
+    a.rank - b.rank ||
+    a.providerPenalty - b.providerPenalty ||
+    a.labelDistance - b.labelDistance ||
+    (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)
+  );
+  // Three suggestions by default; retain equal-closeness ties up to a hard
+  // limit so large catalogs cannot flood the error. Account for omitted ties.
+  const cutoff = ranked[2]?.rank ?? Infinity;
+  const close = ranked.filter((c) => c.rank <= cutoff);
+  const labels = close.slice(0, 5).map((c) => c.label);
+  return { labels, omitted: close.length - labels.length };
+}
+
 /** Render a resolution failure as an actionable error message. */
 export function modelResolutionError(spec: string, res: ModelResolution & { ok: false }): string {
-  const list = res.candidates.slice(0, 20).join(", ");
-  const more = res.candidates.length > 20 ? `, … +${res.candidates.length - 20} more` : "";
   const hint = res.suffixHint ? ` (${res.suffixHint})` : "";
   if (res.error === "ambiguous") {
+    const list = res.candidates.slice(0, 20).join(", ");
+    const more = res.candidates.length > 20 ? `, … +${res.candidates.length - 20} more` : "";
     // With a suffixHint the ambiguity belongs to the retried base, not the
     // full spec — say so, and name the dropped suffix either way.
     return (
@@ -218,9 +282,52 @@ export function modelResolutionError(spec: string, res: ModelResolution & { ok: 
       `Qualify with "provider/<id>".`
     );
   }
-  return (
-    `model spec "${spec}" matched nothing.${hint} ` +
-    `Available: ${list || "none"}${more}. ` +
-    `Use subagent({action:"models"}) to list selectable models.`
-  );
+
+  const trimmed = spec.trim();
+  // Score the base the resolver actually tried, respecting its separator guard.
+  const base = res.thinking !== undefined || res.suffixHint
+    ? trimmed.slice(0, trimmed.lastIndexOf(":"))
+    : trimmed;
+  // For diagnostics the first separator identifies the requested provider;
+  // later separators can be part of its model id.
+  const sep = base.search(/[/:]/);
+  const provider = sep > 0 && sep < base.length - 1 ? base.slice(0, sep) : undefined;
+  const id = provider === undefined ? base : base.slice(sep + 1);
+  const candidates = res.candidates.map((fullLabel) => {
+    const slash = fullLabel.indexOf("/");
+    return { provider: fullLabel.slice(0, slash), id: fullLabel.slice(slash + 1) };
+  });
+  let providerHint = "";
+  let suggestionCandidates = candidates;
+  let exactIdElsewhere = false;
+  if (provider !== undefined) {
+    const requested = provider.toLowerCase();
+    const matchesProvider = (p: string) => p.toLowerCase() === requested;
+    if (!candidates.some((c) => matchesProvider(c.provider))) {
+      // A nested id namespace is recognized by the separator guard, but it
+      // does not make any models selectable directly under that provider.
+      providerHint = knownProviders(candidates).some(matchesProvider)
+        ? `Provider "${provider}" has no selectable models in this session. `
+        : `Provider "${provider}" is not available in this session. `;
+    }
+    // The requested provider can be selectable yet not carry this exact id.
+    // Name its selectable homes explicitly instead of suggesting other ids.
+    const exact = candidates.filter((c) => c.id === id && !matchesProvider(c.provider));
+    if (exact.length > 0) {
+      suggestionCandidates = exact;
+      exactIdElsewhere = true;
+    }
+  }
+  const suggestions = modelSuggestions(id, provider, suggestionCandidates);
+  const prefix = `model spec "${spec}" matched nothing.${hint} ${providerHint}`;
+  if (suggestions.labels.length > 0) {
+    const more = suggestions.omitted > 0 ? `, … and ${suggestions.omitted} more equally close` : "";
+    const list = `${suggestions.labels.join(", ")}${more}`;
+    return exactIdElsewhere
+      ? `${prefix}That id is selectable in this session as ${list}.`
+      : `${prefix}Did you mean ${list}?`;
+  }
+  const count = candidates.length;
+  return `${prefix}${count} selectable model${count === 1 ? "" : "s"}. ` +
+    `Use subagent({action:"models"}) to list selectable models.`;
 }
