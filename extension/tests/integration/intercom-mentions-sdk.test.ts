@@ -102,7 +102,7 @@ function fakeTransport() {
   };
 }
 
-async function createFixture() {
+async function createFixture(seed?: (sessionManager: SessionManager) => void) {
   const dir = mkdtempSync(join(tmpdir(), "famulus-mentions-sdk-"));
   try {
     const settingsManager = SettingsManager.inMemory({
@@ -139,6 +139,7 @@ async function createFixture() {
     await loader.reload();
     expect(loader.getExtensions().errors).toEqual([]);
     const sessionManager = SessionManager.inMemory(dir);
+    seed?.(sessionManager);
     const { session } = await createAgentSession({
       cwd: dir,
       agentDir: dir,
@@ -207,6 +208,30 @@ function storedUsers(manager: SessionManager): User[] {
     entry.type === "message" && entry.message.role === "user" ? [entry.message] : [],
   );
 }
+
+it("regression: resuming a session with a legacy SendMessage card omits it from the model request only", async () => {
+  const receipt = '<intercom-receipt status="read" from="claude/selected" />';
+  const f = await createFixture((manager) => {
+    manager.appendCustomMessageEntry("pi-famulus-sent", "", true, {
+      to: "review worker", body: "Review the patch.", at: "2026-12-09 22:53",
+    });
+    manager.appendCustomMessageEntry("pi-famulus-receipt-note", receipt, true);
+  });
+  try {
+    f.faux.setResponses([f.capture]);
+    await f.session.prompt("继续？");
+
+    expect(f.requests).toHaveLength(1);
+    expect(users(f.requests[0]).map(text)).toEqual([receipt, "继续？"]);
+    expect(f.sessionManager.getBranch()).toContainEqual(expect.objectContaining({
+      type: "custom_message", customType: "pi-famulus-sent", content: "", display: true,
+      details: expect.objectContaining({ body: "Review the patch." }),
+    }));
+    expect(f.session.getLastAssistantText()).toBe("acknowledged");
+  } finally {
+    f.dispose();
+  }
+});
 
 describe("intercom mention input through the offline pi SDK", () => {
   it.each(["interactive", "rpc"] as const)(

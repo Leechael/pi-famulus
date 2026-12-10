@@ -25,6 +25,8 @@ import os from "node:os";
 import { stripVTControlCharacters } from "node:util";
 import path from "node:path";
 import { ManagerClient, type MessagingStatus } from "../manager-client";
+import { truncateToWidth } from "../tui/pi-tui-load";
+import { toolComponent } from "../tui/tool-component";
 import type { IntercomFrame, SessionRow } from "./types";
 import { createManagerTransport, IntercomError, type IntercomTransport } from "./transport";
 import { ChatCard, ChatText, formatTimestamp } from "./widgets";
@@ -64,6 +66,13 @@ function loadTypebox(): Typebox | undefined {
     }
   }
   return undefined;
+}
+
+interface SendMessageArgs {
+  to?: string;
+  message?: string;
+  summary?: string;
+  notify_when_idle?: boolean;
 }
 
 function sendMessageParams(): unknown {
@@ -389,26 +398,6 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
       );
     } catch (e) {
       notify(`intercom idle notice failed: ${(e as Error).message}`, "error");
-    }
-  }
-
-  function noteSent(name: string, body: string) {
-    // Display-only card (empty content): the model already has the text in
-    // its own tool call. Deferred like receipts so the card stays below the
-    // SendMessage tool block live and on reload, and FIFO keeps it ahead of
-    // the receipt line that acknowledges it.
-    try {
-      pi.sendMessage(
-        {
-          customType: SENT_ENTRY_TYPE,
-          content: "",
-          display: true,
-          details: { to: name, body, at: formatTimestamp(new Date()) },
-        },
-        { deliverAs: "steer", triggerTurn: false },
-      );
-    } catch {
-      /* display nicety only */
     }
   }
 
@@ -1074,6 +1063,14 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const from = message.details?.from ? ` — ${message.details.from}` : "";
     return new ChatText(theme.fg("dim", `· ${status}${from}`), 1);
   });
+  // Older transcripts may contain a TUI card stored as an empty custom message.
+  // Keep it renderable, but omit it before Pi turns it into an empty user text block.
+  pi.on("context", (event) => {
+    const messages = event.messages.filter((message) => !(
+      message.role === "custom" && message.customType === SENT_ENTRY_TYPE && message.content === ""
+    ));
+    if (messages.length !== event.messages.length) return { messages };
+  });
   pi.registerMessageRenderer?.(SENT_ENTRY_TYPE, (message: any, _options: any, theme: any) => {
     const to = message.details?.to || "session";
     const at = message.details?.at || "";
@@ -1103,7 +1100,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     async execute(_id, params) {
       const toolEpoch = epoch;
       try {
-        const p = params as { to?: string; message?: string; summary?: string; notify_when_idle?: boolean };
+        const p = params as SendMessageArgs;
         const err = await ensureSock();
         if (err) return text(err, true);
         assertActive(toolEpoch);
@@ -1124,7 +1121,6 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
           } catch (error) {
             return text(`Error delivering to "${res.name}": ${(error as Error).message}`, true);
           }
-          noteSent(res.name, message);
           if (summary) notify(`pi-famulus intercom: sent to ${res.name} — ${summary}`, "info");
           sent = summary ? `Queued for "${res.name}" (${summary}).` : `Queued for "${res.name}".`;
         }
@@ -1146,6 +1142,27 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         const msg = (e as Error).message || String(e);
         return text(`Error: ${msg}`, true);
       }
+    },
+    renderCall(args, theme, { expanded }) {
+      const { to: target, message } = (args ?? {}) as SendMessageArgs;
+      const to = typeof target === "string" ? displayText(target.trim()) : "";
+      const body = typeof message === "string" ? message : "";
+      const heading = theme.fg("toolTitle", "SendMessage") + (to ? theme.fg("muted", ` → ${to}`) : "");
+      if (expanded && body) {
+        return toolComponent([heading, ...body.split(/\r?\n/).map(displayText)]);
+      }
+      const [firstLine = ""] = body.split(/\r?\n/, 1);
+      const lines = body
+        ? [heading, theme.fg("muted", displayText(firstLine) + (firstLine.length < body.length ? "…" : ""))]
+        : [heading];
+      return {
+        render: (width) => lines.map((line) => truncateToWidth(line, Math.max(1, width))),
+        invalidate() {},
+      };
+    },
+    renderResult(result, _options, theme, { isError }) {
+      const lines = result.content.flatMap((part) => part.type === "text" ? part.text.split(/\r?\n/) : []);
+      return toolComponent(lines.map((line) => theme.fg(isError ? "error" : "toolOutput", displayText(line))));
     },
   });
 
