@@ -723,18 +723,38 @@ describe("intercom behaviour", () => {
             : undefined,
     });
     const send = t.h.pi.tools.get("SendMessage");
-    const result = await send.execute("send-subscribe", { to: "worker", message: "work", notify_when_idle: true });
-    expect(result.isError).not.toBe(true);
-    expect(result.content[0].text).toMatch(/Queued for "worker"/);
-    expect(result.content[0].text).toMatch(/Idle subscription failed.*target does not support/);
-    const operations = t.h.fake.requests.filter((r) => r.op === "send" || r.op === "subscribe_idle");
-    expect(operations.map((r) => [r.op, r.to])).toEqual([
-      ["send", "claude/origin"],
-      ["subscribe_idle", "claude/origin"],
-    ]);
-    expect(operations[0].body).toBe("work");
-    expect(t.h.pi.injections.filter((i) => i.message.customType === "pi-famulus-sent").length).toBe(1);
-    await t.emitCtx("session_shutdown", {});
+    const args = { to: "worker", message: "Review the patch.\nCheck the error path too.", notify_when_idle: true };
+    try {
+      const result = await send.execute("send-subscribe", args);
+      expect(result.isError).not.toBe(true);
+      expect(result.content[0].text).toMatch(/Queued for "worker"/);
+      expect(result.content[0].text).toMatch(/Idle subscription failed.*target does not support/);
+      const operations = t.h.fake.requests.filter((r) => r.op === "send" || r.op === "subscribe_idle");
+      expect(operations.map((r) => [r.op, r.to])).toEqual([
+        ["send", "claude/origin"],
+        ["subscribe_idle", "claude/origin"],
+      ]);
+      expect(operations[0].body).toBe(args.message);
+      expect(t.h.pi.injections).toEqual([]);
+
+      // Pi supplies its own expanded state for both slots, including on reload.
+      const theme = { fg: (_color: string, text: string) => text };
+      expect(send.renderCall(args, theme, { expanded: false }).render(80)).toEqual([
+        "SendMessage → worker",
+        "Review the patch.…",
+      ]);
+      expect(send.renderCall(args, theme, { expanded: true }).render(80)).toEqual([
+        "SendMessage → worker",
+        "Review the patch.",
+        "Check the error path too.",
+      ]);
+      expect(send.renderResult(result, { expanded: false, isPartial: false }, theme, { isError: false }).render(80)).toEqual([
+        'Queued for "worker".',
+        "Idle subscription failed: target does not support idle notifications",
+      ]);
+    } finally {
+      await t.emitCtx("session_shutdown", {});
+    }
   });
 
   it("SendMessage sends before subscribing and reports the daemon subscription status", async () => {
