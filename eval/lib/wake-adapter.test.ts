@@ -65,6 +65,19 @@ it("monitor without status reads as a plain event", () => {
   assert.equal(w.body, "tick-1\ntick-2");
 });
 
+it("monitor batch: the body contains only source output, not the batch heading", () => {
+  const [first] = both({ kind: "monitor", id: "mon_1", description: "ticks", event: "tick-1" });
+  const [batch] = both({ kind: "monitor", id: "mon_1", description: "ticks", eventCount: 2, event: "2 events\ntick-2\ntick-3" });
+  assert.deepEqual([first, batch].flatMap((w) => w.body.split("\n")), ["tick-1", "tick-2", "tick-3"]);
+});
+
+it("monitor: preserve a literal count line in source output", () => {
+  const [single] = both({ kind: "monitor", id: "mon_1", description: "counts", event: "2 events\ntick-1" });
+  const [batch] = both({ kind: "monitor", id: "mon_1", description: "counts", eventCount: 2, event: "2 events\n2 events\ntick-1" });
+  assert.equal(single.body, "2 events\ntick-1");
+  assert.equal(batch.body, single.body);
+});
+
 it("monitor-terminal: summary body, ids, and single status", () => {
   const [w] = both({
     kind: "monitor-terminal",

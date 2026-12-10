@@ -15,6 +15,25 @@ function track<T extends { fullOutputPath?: string }>(r: T): T {
   return r;
 }
 
+/**
+ * Wait until `predicate` has held for `stableMs` in a row, or the timeout
+ * lapses. Spill writes drain on the libuv pool, so the release is asynchronous.
+ */
+async function settles(predicate: () => boolean, stableMs = 50, timeoutMs = 2_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  let since = 0;
+  while (Date.now() < deadline) {
+    if (!predicate()) {
+      since = 0;
+    } else {
+      if (since === 0) since = Date.now();
+      if (Date.now() - since >= stableMs) return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return predicate();
+}
+
 describe("BoundedOutput", () => {
   afterEach(() => {
     for (const path of spills.splice(0)) rmSync(path, { force: true });
@@ -70,7 +89,23 @@ describe("BoundedOutput", () => {
     src.end();
     await ended;
     const r = track(await o.finish());
-    expect(src.isPaused()).toBe(false);
+    // Only the spill is asserted here: a source that has ended is destroyed by
+    // autoDestroy, and Node >= 26.1 makes resume() a no-op on a destroyed
+    // stream, leaving its paused bit set. Drain release is covered below.
     expect(statSync(r.fullOutputPath!).size).toBe(1 << 20);
+  });
+
+  it("releases the source pause once the spill write drains", async () => {
+    const o = new BoundedOutput({ maxBytes: 10, maxLines: 100, tailBytes: 64 });
+    // Stay open: resume() only clears the paused bit on a live stream, and a
+    // real child pipe outlives the backpressure episode it caused.
+    const src = new PassThrough({ autoDestroy: false });
+    o.attach(src);
+    src.write(Buffer.alloc(1 << 20, 97));
+    expect(src.isPaused()).toBe(true);
+    expect(await settles(() => !src.isPaused())).toBe(true);
+    const r = track(await o.finish());
+    expect(statSync(r.fullOutputPath!).size).toBe(1 << 20);
+    src.destroy();
   });
 });
