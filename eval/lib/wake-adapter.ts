@@ -212,6 +212,14 @@ function blank(customType: string, raw: string, leadIn: string, source: Wake["so
   return { kind: "unknown", customType, raw, leadIn, source, taskIds: [], tasks: [], children: [], additionalChildren: [], stillRunning: [], body: "" };
 }
 
+/** A coalesced monitor wake prefixes its preview with a generated count line. */
+function monitorBody(event: string, eventCount: number): string {
+  const heading = `${eventCount} events\n`;
+  return Number.isInteger(eventCount) && eventCount > 1 && event.startsWith(heading)
+    ? event.slice(heading.length)
+    : event;
+}
+
 function fromDetails(customType: string, raw: string, leadIn: string, d: Details): Wake {
   const w = blank(customType, raw, leadIn, "details");
   const items = (v: unknown) => ((v as WakeItem[] | undefined) ?? []).map((i) => ({ id: String(i.id), title: String(i.title) }));
@@ -232,7 +240,7 @@ function fromDetails(customType: string, raw: string, leadIn: string, d: Details
       return { ...w, kind: "task", tasks, taskIds: tasks.map((t) => t.id), status: tasks.map((t) => t.status).join(","), stillRunning: items(d.stillRunning), body: tasks.map((t) => t.preview).join("\n") };
     }
     case "monitor":
-      return { ...w, kind: "monitor", taskIds: [String(d.id)], status: (d.status as string | undefined) ?? "event", body: String(d.event ?? "") };
+      return { ...w, kind: "monitor", taskIds: [String(d.id)], status: (d.status as string | undefined) ?? "event", body: monitorBody(String(d.event ?? ""), Number(d.eventCount)) };
     case "monitor-terminal": {
       const monitors = ((d.monitors as Array<Record<string, unknown>>) ?? []);
       const ids = ((d.ids as unknown[] | undefined) ?? []).map(String).filter(Boolean);
@@ -316,7 +324,7 @@ function fromXml(customType: string, raw: string, leadIn: string): Wake {
       return { ...w, kind: "task", tasks, taskIds: tasks.map((t) => t.id), status: tasks.map((t) => t.status).join(","), stillRunning: stillRunningXml(inner), body: tasks.map((t) => t.preview).join("\n") };
     }
     case "monitor":
-      return { ...w, kind: "monitor", taskIds: a.id ? [a.id] : [], status: a.status ?? "event", body: child(inner, "event") ?? "" };
+      return { ...w, kind: "monitor", taskIds: a.id ? [a.id] : [], status: a.status ?? "event", body: monitorBody(child(inner, "event") ?? "", Number(a["event-count"])) };
     case "monitor-terminal": {
       const monitors = elements(inner, "monitor");
       const statuses = [...new Set(monitors.map((monitor) => monitor.attrs.status ?? ""))].filter(Boolean);
