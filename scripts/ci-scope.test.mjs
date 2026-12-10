@@ -241,6 +241,7 @@ test('CI shares scope, forces explicit build inputs, and gates all expensive job
     clippy: o => o.rust,
     'extension-compat': o => o.extension,
     'extension-windows': o => o.extension,
+    'extension-node26': o => o.extension,
     e2e: o => o.rust || o.extension || o.eval,
   };
   const combos = [];
@@ -277,7 +278,7 @@ test('CI shares scope, forces explicit build inputs, and gates all expensive job
 
 test('required extension check gates every CI family and does not prolong cancelled runs', () => {
   const block = job(read('.github/workflows/ci.yml'), 'extension');
-  const families = ['native-packages', 'clippy', 'extension-compat', 'extension-windows', 'e2e'];
+  const families = ['native-packages', 'clippy', 'extension-compat', 'extension-windows', 'extension-node26', 'e2e'];
   const dependencies = block.match(/^    needs: \[([^\]]+)\]/m)?.[1].split(/,\s*/);
   assert.deepEqual(dependencies, ['pi-matrix', ...families]);
   assert.match(block, /RESULTS: \$\{\{ toJSON\(needs\) \}\}/);
@@ -299,6 +300,7 @@ test('required extension check gates every CI family and does not prolong cancel
     clippy: o.rust,
     'extension-compat': o.extension,
     'extension-windows': o.extension,
+    'extension-node26': o.extension,
     e2e: o.rust || o.extension || o.eval,
   });
   const fixture = scope => ({
@@ -361,6 +363,7 @@ test('required extension check gates every CI family and does not prolong cancel
     clippy: { result: 'abandoned', outputs: {} },
     'extension-compat': { result: 'success', outputs: {} },
     'extension-windows': { result: 'abandoned', outputs: {} },
+    'extension-node26': { result: 'success', outputs: {} },
     e2e: { result: 'abandoned', outputs: {} },
   }, false]);
   for (const [label, results, success] of cases) {

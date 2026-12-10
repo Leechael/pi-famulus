@@ -47,6 +47,7 @@ test('portable typechecks are not repeated but every installed pi version is che
   assert.doesNotMatch(checks[1], /\n        if:/, 'every selected pi version must be typechecked');
   assert.match(job(ci, 'e2e'), /- run: npm run typecheck\n        working-directory: eval\n        if: matrix.os == 'ubuntu-latest'/);
   assert.match(job(ci, 'extension-windows'), /- run: npx tsc --noEmit/);
+  assert.match(job(ci, 'extension-node26'), /- run: npx tsc --noEmit/);
 });
 
 test('native smoke isolation still uses the npm cache restored by setup-node', t => {
@@ -70,6 +71,7 @@ test('scope gating never skips the workflow and routes each family by its own ar
     clippy: "if: needs.pi-matrix.outputs.rust == 'true'",
     'extension-compat': "if: needs.pi-matrix.outputs.extension == 'true'",
     'extension-windows': "if: needs.pi-matrix.outputs.extension == 'true'",
+    'extension-node26': "if: needs.pi-matrix.outputs.extension == 'true'",
     e2e: "if: needs.pi-matrix.outputs.rust == 'true' || needs.pi-matrix.outputs.extension == 'true' || needs.pi-matrix.outputs.eval == 'true'",
   };
   for (const [name, gate] of Object.entries(gates)) assert.ok(job(ci, name).includes(`    ${gate}\n`), name);
@@ -78,7 +80,7 @@ test('scope gating never skips the workflow and routes each family by its own ar
   assert.match(packages, /packages: \$\{\{ \(needs.pi-matrix.outputs.rust == 'true' \|\| needs.pi-matrix.outputs.extension == 'true'\) && 'true' \|\| 'false' \}\}/);
   const aggregate = job(ci, 'extension');
   assert.match(aggregate, /if: \$\{\{ !cancelled\(\) \}\}/);
-  assert.match(aggregate, /needs: \[pi-matrix, native-packages, clippy, extension-compat, extension-windows, e2e\]/);
+  assert.match(aggregate, /needs: \[pi-matrix, native-packages, clippy, extension-compat, extension-windows, extension-node26, e2e\]/);
   assert.match(aggregate, /RESULTS: \$\{\{ toJSON\(needs\) \}\}/);
   assert.match(aggregate, /assert.equal\(scope.result, 'success'/);
 });
