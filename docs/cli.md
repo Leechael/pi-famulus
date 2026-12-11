@@ -105,8 +105,8 @@ pi-famulus tail <ID> [-n 100] [--stderr]
 pi-famulus output <id> [-f] [--max-bytes N]
 pi-famulus wait <id> [--budget-ms 20000]
 pi-famulus completion --shell <bash|zsh|fish>
-pi-famulus config get max-agents
-pi-famulus config set max-agents <count>
+pi-famulus config get max-load
+pi-famulus config set max-load <count>
 pi-famulus stop <id>
 pi-famulus kill-session <session_id>
 pi-famulus start [--session cli] [--kind shell|monitor] [--cwd DIR] [--timeout-ms N] [--background] '<cmd>'
@@ -416,11 +416,11 @@ Prints `task_id=sh_… pid=12345`.
 
 ### `config`
 
-Set or read runtime settings. `max-agents` is the machine-wide concurrent subagent budget (default 8). Protocol 5 also supports per-kind keys `max-test-suite`, `max-test`, `max-build`, `max-lint/type`, `max-other`, `max-git`, and `max-read/search`; unset kinds inherit the current global limit except test/test-suite, which default to 2. Changes persist in `config.json`, take effect without restarting the daemon, and re-evaluate queued admissions. See [Machine-wide agent capacity](global-capacity.md) for the field map and scheduling behavior.
+Set or read runtime settings. `max-load` is the machine-wide concurrent subagent budget (default 8). Protocol 5 also supports per-kind keys `max-test-suite`, `max-test`, `max-build`, `max-lint/type`, `max-other`, `max-git`, and `max-read/search`; unset kinds inherit the current global limit except test/test-suite, which default to 2. Changes persist in `config.json`, take effect without restarting the daemon, and re-evaluate queued admissions. See [Machine-wide agent capacity](global-capacity.md) for the field map and scheduling behavior.
 
 ```bash
-pi-famulus config get max-agents
-pi-famulus config set max-agents 12
+pi-famulus config get max-load
+pi-famulus config set max-load 12
 pi-famulus config set max-test-suite 3
 pi-famulus config get max-test-suite
 ```

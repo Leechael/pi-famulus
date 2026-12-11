@@ -247,6 +247,16 @@ pub struct TaskRecord {
     /// Human-readable name from the client (monitor `description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Unix nice / Windows equivalent of the process group. 0 when unset.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub nice: i32,
+    /// Waiting behind the daemon load scheduler (not yet spawned).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -389,8 +399,16 @@ pub enum RequestKind {
         request_id: String,
         child_id: String,
     },
-    /// Re-evaluate queued acquisitions after a runtime budget update.
+    /// Re-evaluate queued shells after a runtime maxLoad update.
     CapacityChanged,
+    /// Bump a running task's nice 0 -> 10 -> 19.
+    ReniceTask {
+        task_id: String,
+    },
+    /// Force-admit a load-queued shell.
+    AdmitQueued {
+        task_id: String,
+    },
     /// Return the child-owned agent permit.
     ReleaseAgent {
         child_id: String,
@@ -418,8 +436,12 @@ pub enum RequestKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<String>,
     },
-    AgentWatch { child_id: String },
-    AgentUnwatch { child_id: String },
+    AgentWatch {
+        child_id: String,
+    },
+    AgentUnwatch {
+        child_id: String,
+    },
     /// Child → parent. `need_decision` stays open until reply or 10 minutes.
     AgentComms {
         request_id: String,
@@ -456,11 +478,15 @@ pub enum RequestKind {
         lifetime_ms: Option<u64>,
     },
     /// Close a warm idle subagent now (keep the session file).
-    AgentPark { child_id: String },
+    AgentPark {
+        child_id: String,
+    },
     /// Siblings in the calling child's run. Hosted children only.
     AgentPeers,
     /// Stop a warm subagent so an interactive pi can own its session file.
-    AgentTakeover { child_id: String },
+    AgentTakeover {
+        child_id: String,
+    },
     Shutdown,
     /// CLI only: replace this daemon in place with the binary now at its
     /// executable path (exec, same pid; see `handover.rs`). Answered before
@@ -664,7 +690,26 @@ pub struct AgentCapacity {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AgentKindCapacity { pub used: usize, pub total: usize }
+pub struct AgentKindCapacity {
+    pub used: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadSchedulerStatus {
+    pub load_1m: f64,
+    pub virtual_load: f64,
+    pub effective_load: f64,
+    /// `None` when maxLoad is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_load: Option<f64>,
+    /// `auto`, `off`, or a number.
+    pub max_load_configured: String,
+    pub ncpu: usize,
+    pub running_shells: usize,
+    pub queued_shells: usize,
+    pub reniced_shells: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAdmissionOk {
@@ -691,8 +736,12 @@ pub struct StatusOk {
     pub sessions: Vec<SessionInfo>,
     pub task_counts: TaskCounts,
     /// Machine-wide active subagent permits / configured maximum (protocol 4+).
+    /// Older extensions still read this; current daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_capacity: Option<AgentCapacity>,
+    /// Live load-scheduler telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_scheduler: Option<LoadSchedulerStatus>,
     /// The manager's protocol level ([`PROTOCOL`]).
     #[serde(default)]
     pub protocol: u32,
@@ -886,9 +935,7 @@ pub enum EventKind {
     /// (a `deliver`, `receipt` or `idle_notice` client-protocol frame).
     /// Only extension parent connections that sent an `intercom` request
     /// receive these (protocol 7+).
-    Intercom {
-        frame: serde_json::Value,
-    },
+    Intercom { frame: serde_json::Value },
     /// The messaging bridge restarted (or stopped and came back): every
     /// port belonged to the previous bridge runtime. The extension must
     /// re-register its session, as if its socket had closed.

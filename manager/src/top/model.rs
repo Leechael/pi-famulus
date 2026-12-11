@@ -456,6 +456,14 @@ pub struct Header {
     pub tool_share: Option<u64>,
     pub queue_share: Option<u64>,
     pub work_kinds: Vec<WorkKindRow>,
+    pub load_1m: f64,
+    pub effective_load: f64,
+    pub max_load: Option<f64>,
+    pub max_load_configured: String,
+    pub ncpu: usize,
+    pub shells_running: usize,
+    pub shells_queued: usize,
+    pub shells_reniced: usize,
     /// Relay link of the messaging bridge; `None` offline or from an older daemon.
     pub messaging: Option<crate::proto::MessagingStatus>,
 }
@@ -485,6 +493,14 @@ impl Default for Header {
             tool_share: None,
             queue_share: None,
             work_kinds: Vec::new(),
+            load_1m: 0.0,
+            effective_load: 0.0,
+            max_load: None,
+            max_load_configured: "auto".into(),
+            ncpu: 1,
+            shells_running: 0,
+            shells_queued: 0,
+            shells_reniced: 0,
             messaging: None,
         }
     }
@@ -872,12 +888,8 @@ impl TopState {
         let running_agents = snap.agents.iter().filter(|a| !inspect::agent_status_terminal(&a.status)).count();
         // The daemon counts slot leases; an agent from an extension that takes
         // no lease (pre-capacity) still runs, so never show fewer than that.
-        let (agents_used, agents_total) = snap
-            .daemon
-            .as_ref()
-            .and_then(|d| d.agent_capacity.as_ref())
-            .map(|c| (c.used.max(running_agents), c.total))
-            .unwrap_or((running_agents, crate::capacity::DEFAULT_MAX_AGENTS));
+        let (agents_used, agents_total) = (running_agents, running_agents);
+        let load = snap.daemon.as_ref().and_then(|d| d.load_scheduler.as_ref());
         let work_kinds = kind_groups
             .iter()
             .map(|g| {
@@ -932,6 +944,14 @@ impl TopState {
             tool_share: share(tool),
             queue_share: share(queue),
             work_kinds,
+            load_1m: load.map(|l| l.load_1m).unwrap_or(0.0),
+            effective_load: load.map(|l| l.effective_load).unwrap_or(0.0),
+            max_load: load.and_then(|l| l.max_load),
+            max_load_configured: load.map(|l| l.max_load_configured.clone()).unwrap_or_else(|| "auto".into()),
+            ncpu: load.map(|l| l.ncpu).unwrap_or(1),
+            shells_running: load.map(|l| l.running_shells).unwrap_or(0),
+            shells_queued: load.map(|l| l.queued_shells).unwrap_or(0),
+            shells_reniced: load.map(|l| l.reniced_shells).unwrap_or(0),
         };
         push_hist(&mut self.cpu_hist, self.header.cpu_now.unwrap_or(0.0));
         push_hist(&mut self.run_hist, self.header.tasks_run as f64);
@@ -1703,10 +1723,15 @@ fn task_node(t: &TaskRecord, now: u64) -> Node {
     } else {
         (None, false)
     };
-    let status = serde_json::to_value(t.status)
+    let mut status = serde_json::to_value(t.status)
         .ok()
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_else(|| format!("{:?}", t.status));
+    if t.queued {
+        status = "queued(load)".into();
+    } else if t.nice > 0 {
+        status = format!("{status} ni:{}", t.nice);
+    }
     Node {
         id: t.task_id.clone(),
         kind: NodeKind::Task,
@@ -2041,12 +2066,8 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-fn kind_slot_default(kind: &str) -> usize {
-    match kind {
-        "test-suite" | "test" => crate::capacity::DEFAULT_MAX_TEST,
-        k if crate::capacity::WORK_KINDS.contains(&k) => crate::capacity::DEFAULT_MAX_AGENTS,
-        _ => 0,
-    }
+fn kind_slot_default(_kind: &str) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -2373,7 +2394,7 @@ mod tests {
         let mut s = TopState::new(1_000, None, None);
         s.apply(&snap, &[], &HashMap::new());
         let h = &s.header;
-        assert_eq!((h.agents_used, h.agents_total), (1, 8), "a running agent counts even without a lease");
+        assert_eq!((h.agents_used, h.agents_total), (1, 1), "running agents are counted without a slot lease");
         assert_eq!((h.tasks_run, h.tasks_sh, h.tasks_mon, h.tasks_ag), (2, 1, 1, 1));
         assert_eq!(h.tokens_in, None, "no recorded usage reads as -, not 0");
     }
@@ -2381,8 +2402,8 @@ mod tests {
     #[test]
     fn monitors_have_no_slot_budget() {
         assert_eq!(kind_slot_default("monitor"), 0);
-        assert_eq!(kind_slot_default("test"), crate::capacity::DEFAULT_MAX_TEST);
-        assert_eq!(kind_slot_default("build"), crate::capacity::DEFAULT_MAX_AGENTS);
+        assert_eq!(kind_slot_default("test"), 0);
+        assert_eq!(kind_slot_default("build"), 0);
     }
 
     #[test]

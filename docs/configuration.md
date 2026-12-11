@@ -10,7 +10,7 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
                 "hardTimeoutMs": 0, "stallMs": 300000,
                 "stallRetries": 1, "stallRetryDelayMs": 5000,
                 "decisionTimeoutMs": 600000,
-                "concurrency": 4, "maxConcurrentChildren": 8, "spawnBudgetPerHour": 32,
+                
                 "piCommand": null, "idleMinMs": 120000, "idleGraceMs": 15000, "idleMaxMs": 3600000 },
   "maxWarmAgents": 4
 }
@@ -23,8 +23,6 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
 | `managerPath` | null | Daemon executable to use; first in the [lookup order](#manager-binary-discovery). |
 | `budgetMs` | 45000 (45s) | How long a `subagent` call waits before returning a `run_id` and continuing in the background. |
 | `concurrency` | 4 | Default number of a call's subagents that run at once (the call's `concurrency` overrides it, 1–8). |
-| `maxConcurrentChildren` | 8 | Subagents running at once in this pi session. The machine-wide limit is `maxAgents` (below). |
-| `spawnBudgetPerHour` | 32 | Subagent sessions this pi session may start per hour. Past it, `subagent` fails with "subagent spawn budget exhausted". |
 
 The `subagent` timeouts are staggered so they do not fire together:
 
@@ -57,7 +55,7 @@ The daemon reads these keys from the same file:
 | `hosted.parentDisconnectGraceMs` | `0` | How long a crashed parent may stay gone before running hosted children are aborted (ms). `0` aborts immediately. A same-session Hello cancels the abort. |
 | `logMaxBytes` | `16777216` (16 MiB) | Rotate `manager.log` and daemon `events.jsonl` when a file reaches this many bytes. `0` disables rotation. |
 | `logMaxFiles` | `4` | How many log files to keep, including the current one (`manager.log`, `manager.log.1`, …). |
-| `maxAgents`, `max<Kind>` | 8 (except `maxTestSuite` and `maxTest`: 2) | Machine-wide subagent limits. Change them with `pi-famulus config set`; see [global capacity](global-capacity.md). |
+| `maxLoad` | auto (CPU count) | Host load cap for shell queueing. Change with `pi-famulus config set max-load`; see [global capacity](global-capacity.md). |
 
 The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to 24h and is reported by `pi-famulus doctor`.
 

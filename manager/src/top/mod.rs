@@ -582,7 +582,7 @@ async fn handle_key(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<
     if state.detail.is_some() {
         return Ok(handle_detail(state, key));
     }
-    handle_main(state, key).await
+    handle_main(state, key, home).await
 }
 
 async fn handle_confirm(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<bool, String> {
@@ -1001,7 +1001,7 @@ fn handle_live_keys(state: &mut TopState, key: KeyEvent) -> bool {
     false
 }
 
-async fn handle_main(state: &mut TopState, key: KeyEvent) -> Result<bool, String> {
+async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<bool, String> {
     // A status message lasts until the next key; the key may set a new one.
     state.message = None;
     if (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X')))
@@ -1063,9 +1063,63 @@ async fn handle_main(state: &mut TopState, key: KeyEvent) -> Result<bool, String
         KeyCode::Char('+') | KeyCode::Char('=') => state.bump_interval(true),
         KeyCode::Char('-') => state.bump_interval(false),
         KeyCode::Char('?') => state.help = true,
+        KeyCode::Char('[') => {
+            match adjust_max_load(home, false).await {
+                Ok(msg) => state.message = Some(msg),
+                Err(e) => state.message = Some(e),
+            }
+            state.want_refresh = true;
+        }
+        KeyCode::Char(']') => {
+            match adjust_max_load(home, true).await {
+                Ok(msg) => state.message = Some(msg),
+                Err(e) => state.message = Some(e),
+            }
+            state.want_refresh = true;
+        }
+        KeyCode::Char('N') => {
+            match nice_or_admit(state, home).await {
+                Ok(msg) => state.message = Some(msg),
+                Err(e) => state.message = Some(e),
+            }
+            state.want_refresh = true;
+        }
         _ => {}
     }
     Ok(false)
+}
+
+async fn adjust_max_load(home: &Path, up: bool) -> Result<String, String> {
+    let ncpu = crate::load::ncpu();
+    let current = crate::load::max_load(home).map_err(|e| e.to_string())?;
+    let next = crate::load::step_max_load(current, ncpu, up);
+    crate::load::set_max_load(home, next).map_err(|e| e.to_string())?;
+    if let Ok(mut conn) = client::connect_existing(home, &HelloMode::Cli).await {
+        let _: Result<UnitOk, String> = conn.roundtrip(RequestKind::CapacityChanged).await;
+    }
+    Ok(format!("maxLoad {}", next.display()))
+}
+
+async fn nice_or_admit(state: &TopState, home: &Path) -> Result<String, String> {
+    let Some(id) = state.selected.clone() else {
+        return Err("select a running or queued shell".into());
+    };
+    let queued = state.nodes.get(&id).is_some_and(|n| n.status == "queued(load)");
+    let stop = async {
+        let mut conn = client::connect_existing(home, &HelloMode::Cli)
+            .await
+            .map_err(|_| "pi-famulus is not running".to_string())?;
+        if queued {
+            let _: UnitOk = conn.roundtrip(RequestKind::AdmitQueued { task_id: id.clone() }).await?;
+            Ok(format!("admitted {id}"))
+        } else {
+            let _: UnitOk = conn.roundtrip(RequestKind::ReniceTask { task_id: id.clone() }).await?;
+            Ok(format!("reniced {id}"))
+        }
+    };
+    tokio::time::timeout(STOP_TIMEOUT, stop)
+        .await
+        .unwrap_or_else(|_| Err(format!("{id}: pi-famulus did not answer")))
 }
 
 fn request_stop(state: &mut TopState) {
@@ -1273,6 +1327,24 @@ mod tests {
         state.screen_rows = 20;
         handle_key(&mut state, key(KeyCode::Char('v')), &home).await.unwrap();
         assert!(state.preview);
+    }
+
+    #[tokio::test]
+    async fn brackets_persist_max_load_and_n_reports_missing_selection() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-top-load-{}-{}",
+            std::process::id(),
+            crate::proto::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let mut state = TopState::new(1_000, None, None);
+        assert!(!handle_key(&mut state, key(KeyCode::Char(']')), &home).await.unwrap());
+        assert!(state.message.as_deref().unwrap_or("").starts_with("maxLoad"));
+        let setting = crate::load::max_load(&home).unwrap();
+        assert!(matches!(setting, crate::load::MaxLoadSetting::Value(_)));
+        assert!(!handle_key(&mut state, key(KeyCode::Char('N')), &home).await.unwrap());
+        assert_eq!(state.message.as_deref(), Some("select a running or queued shell"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]

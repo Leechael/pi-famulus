@@ -1,7 +1,7 @@
 //! pi-famulus as a library: the daemon, client and `top` model, shared by
 //! the `pi-famulus` binary and front ends such as `gui/`.
 
-pub mod capacity;
+pub mod load;
 pub mod cli;
 pub mod out;
 

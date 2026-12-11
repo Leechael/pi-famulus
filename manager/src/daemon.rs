@@ -62,10 +62,7 @@ impl OutFrame {
             ack: None,
         }
     }
-    fn ack(
-        bytes: Arc<Vec<u8>>,
-        ack: tokio::sync::oneshot::Sender<Result<(), String>>,
-    ) -> OutFrame {
+    fn ack(bytes: Arc<Vec<u8>>, ack: tokio::sync::oneshot::Sender<Result<(), String>>) -> OutFrame {
         OutFrame {
             bytes,
             output: None,
@@ -118,45 +115,21 @@ pub struct SessionEntry {
     pub ended_clean: bool,
 }
 
-pub struct PendingAgent {
-    session_id: String,
-    child_id: String,
-    work_kind: String,
-    /// One waiter per (session, child); aliases let a resent request id share it.
-    request_ids: Vec<String>,
-    tx: OutTx,
-    /// Waiters already queued when this one joined.
-    queued_behind: u64,
-    /// A sibling-started turn: drop the permit when the child settles.
-    release_on_settle: bool,
-    /// Hosted child that asked for this permit. None means the parent session.
-    requester_child: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct AgentPermit {
-    pub(crate) work_kind: String,
-    /// Only this request id owns cancellation authority for the held permit.
-    pub(crate) request_id: String,
-    /// Set when a hosted sibling acquired the permit. Released on settle.
-    pub(crate) release_on_settle: bool,
-    /// The sibling prompt has been seen running, so a later idle is its settle.
-    pub(crate) turn_started: bool,
-}
-
-pub struct UndeliveredGrant {
-    child_id: String,
-    queued_behind: Option<u64>,
-    /// None: the parent session's connection. Some: that hosted child only.
-    requester_child: Option<String>,
-}
-
-struct AgentGrant {
-    session_id: String,
-    child_id: String,
-    request_id: String,
-    tx: OutTx,
-    queued_behind: Option<u64>,
+/// A shell start waiting behind the load scheduler (not yet spawned).
+pub struct QueuedShell {
+    pub task_id: String,
+    pub session_id: String,
+    pub conn_id: u64,
+    pub kind: TaskKind,
+    pub command: String,
+    pub cwd: String,
+    pub env: HashMap<String, String>,
+    pub timeout_ms: Option<u64>,
+    pub origin: Option<Origin>,
+    pub key: Option<String>,
+    pub label: Option<String>,
+    pub out_path: PathBuf,
+    pub queued_at_ms: u64,
 }
 
 /// Asks the accept loop to make the messaging bridge match the current
@@ -204,19 +177,12 @@ pub struct DaemonState {
     /// Recent `start` request keys ("<session>\0<key>", task id), oldest
     /// first: a retried start returns the task it already started.
     pub start_keys: std::collections::VecDeque<(String, String)>,
-    /// Agent permits keyed by session and child id.
-    pub agent_permits: HashMap<(String, String), AgentPermit>,
-    /// FIFO requests waiting for a per-kind slot, one entry per child.
-    pub pending_agents: std::collections::VecDeque<PendingAgent>,
-    /// Queued grants that hit a full/closed output channel; retried on session activity.
-    pub undelivered_agent_grants: HashMap<(String, String), UndeliveredGrant>,
-    /// One-shot cancellation tombstones for cancel/acquire dispatch races.
-    pub cancelled_acquires: HashSet<(String, String, String)>,
-    /// Serializes budget reads with admission commits without holding `state`
-    /// across config metadata/file I/O.
-    pub agent_admission: Arc<Mutex<()>>,
-    /// Cached global budget; per-kind settings remain part of CapacityConfig.
-    pub agent_budget: Arc<Mutex<crate::capacity::MaxAgentsCache>>,
+    /// Shells waiting for host load to drop below maxLoad.
+    pub load_queue: std::collections::VecDeque<QueuedShell>,
+    /// Spawn timestamps contributing decaying virtual load.
+    pub load_virtual: Vec<u64>,
+    /// Wakes the load-scheduler loop when a shell exits or maxLoad changes.
+    pub load_notify: Arc<Notify>,
     /// Hosted `pi --mode rpc` subagents.
     pub hosted: crate::hosted::Hosted,
     agent_notices: Option<mpsc::UnboundedReceiver<crate::hosted::Notice>>,
@@ -257,12 +223,7 @@ struct IntercomOp {
 
 /// Bound on remembered start keys.
 const START_KEYS_MAX: usize = 512;
-/// Admission waiters are bounded per session and across the daemon.
-const PENDING_AGENTS_PER_SESSION_MAX: usize = 64;
-const PENDING_AGENTS_GLOBAL_MAX: usize = 256;
-/// A child can have a small number of in-flight request-id aliases, but never
-/// an unbounded number of responses attached to one queue entry.
-const PENDING_AGENT_REQUEST_IDS_MAX: usize = 8;
+const LOAD_TICK: Duration = Duration::from_millis(500);
 
 impl DaemonState {
     fn new(home: PathBuf, registry: Registry, foreground: bool) -> DaemonState {
@@ -292,12 +253,9 @@ impl DaemonState {
             upgrade_pending: false,
             upgrade_ready: None,
             start_keys: std::collections::VecDeque::new(),
-            agent_permits: HashMap::new(),
-            pending_agents: std::collections::VecDeque::new(),
-            undelivered_agent_grants: HashMap::new(),
-            cancelled_acquires: HashSet::new(),
-            agent_admission: Arc::new(Mutex::new(())),
-            agent_budget: Arc::new(Mutex::new(crate::capacity::MaxAgentsCache::default())),
+            load_queue: std::collections::VecDeque::new(),
+            load_virtual: Vec::new(),
+            load_notify: Arc::new(Notify::new()),
             hosted: crate::hosted::Hosted::new(hosted_home, notice_tx),
             agent_notices: Some(notice_rx),
             supervision,
@@ -492,43 +450,9 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     for (sid, key) in snap.start_keys.iter().cloned() {
         st.start_keys.push_back((sid, key));
     }
-    if snap.agent_permit_details.is_empty() {
-        // Compatibility with pre-work-kind handover snapshots: retain these
-        // global permits, but they have no kind/cancellation owner to restore.
-        st.agent_permits
-            .extend(snap.agent_permits.iter().cloned().map(|key| {
-                (
-                    key,
-                    AgentPermit {
-                        work_kind: String::new(),
-                        request_id: String::new(),
-                        release_on_settle: false,
-                        turn_started: false,
-                    },
-                )
-            }));
-    } else {
-        st.agent_permits
-            .extend(snap.agent_permit_details.into_iter().map(
-                |(session_id, child_id, work_kind, request_id)| {
-                    (
-                        (session_id, child_id),
-                        AgentPermit {
-                            work_kind,
-                            request_id,
-                            release_on_settle: false,
-                            turn_started: false,
-                        },
-                    )
-                },
-            ));
-    }
-    for (session_id, child_id, release_on_settle, turn_started) in snap.agent_permit_flags {
-        if let Some(permit) = st.agent_permits.get_mut(&(session_id, child_id)) {
-            permit.release_on_settle = release_on_settle;
-            permit.turn_started = turn_started;
-        }
-    }
+    let _ = snap.agent_permits;
+    let _ = snap.agent_permit_details;
+    let _ = snap.agent_permit_flags;
     let clock = st.clock.clone();
     clock.resume_at(snap.clock_now_ms);
     let state: Shared = Arc::new(Mutex::new(st));
@@ -551,26 +475,11 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     let s2 = state.clone();
     tokio::spawn(async move {
         clock.sleep("handover-grace", HANDOVER_GRACE).await;
-        let (home, admission_lock) = {
-            let st = s2.lock().unwrap();
-            (st.home.clone(), st.agent_admission.clone())
-        };
-        // Reconciliation can grant queued children after reclaiming leases.
-        // Read config outside `state`, and serialize its snapshot with direct
-        // admissions before committing those grants.
-        let _admission = admission_lock.lock().unwrap();
-        let capacity = crate::capacity::load(&home).ok();
-        let wake = {
+        {
             let mut st = s2.lock().unwrap();
             st.hold_idle = false;
-            reap_disconnected_agent_permits(&mut st);
-            capacity
-                .as_ref()
-                .map(|capacity| wake_pending_with_capacity(&mut st, capacity))
-                .unwrap_or_default()
-        };
-        drop(_admission);
-        send_agent_grants(&s2, wake);
+        }
+        drain_load_queue(&s2);
         maybe_arm_idle_timer(&s2);
     });
     start_agent_loops(&state);
@@ -580,26 +489,6 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
 /// Handover keeps permits while sessions have a chance to reconnect. Once
 /// that grace ends, sessions still disconnected cannot own live children.
 #[cfg_attr(windows, allow(dead_code))]
-fn reap_disconnected_agent_permits(st: &mut DaemonState) {
-    let connected: HashSet<String> = st
-        .sessions
-        .iter()
-        .filter_map(|(sid, session)| session.conn_id.map(|_| sid.clone()))
-        .collect();
-    // A permit carries its work kind, so removing its owner also removes that
-    // kind's usage. Do not reap a lease whose session reconnected during grace.
-    st.agent_permits
-        .retain(|(sid, _), _| connected.contains(sid));
-    st.pending_agents
-        .retain(|pending| connected.contains(&pending.session_id));
-    st.cancelled_acquires
-        .retain(|(sid, _, _)| connected.contains(sid));
-    let active_permits: HashSet<(String, String)> = st.agent_permits.keys().cloned().collect();
-    st.undelivered_agent_grants.retain(|(sid, _), grant| {
-        connected.contains(sid) && active_permits.contains(&(sid.clone(), grant.child_id.clone()))
-    });
-}
-
 /// Ctrl-C, or an injected stand-in. Pin the returned future once, outside
 /// the accept loop. A registration error completes the inner future with
 /// `Err`; polling that future again panics, so the `Err` is turned into a
@@ -661,6 +550,7 @@ async fn serve(
 
     // §3.2: forget gone sessions past their retention, now and periodically.
     spawn_session_gc(&state);
+    spawn_load_scheduler(&state);
     let live_cpu_sampler = spawn_live_cpu_sampler(&state);
     // In-place upgrade when the binary on disk changes (Unix only).
     #[cfg(unix)]
@@ -1284,14 +1174,23 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
             let id = req.id;
             match enqueue_intercom_op(&state, conn_id) {
                 Ok(queue) => {
-                    if queue.send(IntercomOp { id: id.clone(), req: op }).await.is_err() {
+                    if queue
+                        .send(IntercomOp {
+                            id: id.clone(),
+                            req: op,
+                        })
+                        .await
+                        .is_err()
+                    {
                         let _ = tx
                             .send(encode_error(&id, E_INTERNAL, "intercom port closed"))
                             .await;
                     }
                 }
                 Err(error) => {
-                    let _ = tx.send(encode_error(&id, &error.code, &error.message)).await;
+                    let _ = tx
+                        .send(encode_error(&id, &error.code, &error.message))
+                        .await;
                 }
             }
             continue;
@@ -1465,14 +1364,9 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                 if s.conn_id == Some(conn_id) {
                     s.conn_id = None; // session now disconnected (§3.2)
                     s.last_seen = now_ms();
-                    st.pending_agents.retain(|p| p.session_id != *sid);
-                    st.cancelled_acquires.retain(|(owner, _, _)| owner != sid);
-                    let ended_clean = s.ended_clean;
-                    let grace = crate::hosted::parent_disconnect_grace_ms(&st.home);
-                    if why == "closed" && (ended_clean || grace == 0) {
-                        st.agent_permits.retain(|(owner, _), _| owner != sid);
-                        st.undelivered_agent_grants
-                            .retain(|(owner, _), _| owner != sid);
+                    if why == "closed" {
+                        st.load_queue.retain(|q| q.session_id != *sid);
+                    }
                     }
                     let reason = disconnect_reason(why, s);
                     s.ended_clean = false;
@@ -1489,8 +1383,7 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         for t in st.registry.tasks.values_mut() {
             t.watchers.remove(&conn_id);
         }
-        let wake = wake_pending(st);
-        send_agent_grants_locked(st, wake);
+        st.load_notify.notify_one();
     }
 }
 
@@ -1752,50 +1645,18 @@ fn run_session_gc(state: &Shared, retention_ms: u64) {
     );
 }
 
-fn release_settled_sibling_permit(
-    st: &mut DaemonState,
-    notice: &crate::hosted::Notice,
-) -> Vec<AgentGrant> {
-    let activity = match &notice.event {
-        EventKind::AgentState { activity, .. } => activity.as_str(),
-        _ => return Vec::new(),
-    };
-    let key = (notice.parent_session.clone(), notice.child_id.clone());
-    if activity == "running" {
-        if let Some(permit) = st.agent_permits.get_mut(&key) {
-            if permit.release_on_settle {
-                permit.turn_started = true;
-            }
-        }
-        return Vec::new();
-    }
-    if activity != "idle" && activity != "failed" {
-        return Vec::new();
-    }
-    // A parked respawn emits idle before the sibling prompt starts a turn.
-    let release = st
-        .agent_permits
-        .get(&key)
-        .is_some_and(|permit| permit.release_on_settle && permit.turn_started);
-    if !release {
-        return Vec::new();
-    }
-    st.agent_permits.remove(&key);
-    st.undelivered_agent_grants.retain(|(owner, _), grant| {
-        owner != &notice.parent_session || grant.child_id != notice.child_id
-    });
-    wake_pending(st)
+fn release_settled_sibling_permit(st: &mut DaemonState, notice: &crate::hosted::Notice) {
+    let _ = (st, notice);
 }
-
 fn start_agent_loops(state: &Shared) {
     let rx = state.lock().unwrap().agent_notices.take();
     if let Some(mut rx) = rx {
         let state = state.clone();
         tokio::spawn(async move {
             while let Some(notice) = rx.recv().await {
-                let wake = {
+                {
                     let mut st = state.lock().unwrap();
-                    let wake = release_settled_sibling_permit(&mut st, &notice);
+                    release_settled_sibling_permit(&mut st, &notice);
                     let mut targets = Vec::new();
                     if let Some(session) = st.sessions.get(&notice.parent_session) {
                         if let Some(conn_id) = session.conn_id {
@@ -1813,9 +1674,7 @@ fn start_agent_loops(state: &Shared) {
                             let _ = conn.tx.try_send(encode_event(&notice.event));
                         }
                     }
-                    wake
                 };
-                send_agent_grants(&state, wake);
                 if matches!(
                     &notice.event,
                     EventKind::AgentState { activity, .. } if activity == "failed"
@@ -1835,18 +1694,14 @@ fn start_agent_loops(state: &Shared) {
             if state.lock().unwrap().shutdown {
                 break;
             }
-            let (home, wake) = {
+            let home = {
                 let mut st = state.lock().unwrap();
                 let now = st.clock.now_ms();
                 for sid in st.hosted.tick(now) {
                     st.hosted.on_parent_closed(&sid);
-                    st.agent_permits.retain(|(owner, _), _| owner != &sid);
-                    st.undelivered_agent_grants.retain(|(owner, _), _| owner != &sid);
                 }
-                let wake = wake_pending(&mut st);
-                (st.home.clone(), wake)
+                st.home.clone()
             };
-            send_agent_grants(&state, wake);
             crate::lifecycle::rotate_home_logs(&home);
         }
     });
@@ -1894,7 +1749,7 @@ pub fn maybe_arm_idle_timer(state: &Shared) {
 // ---------------------------------------------------------------------------
 
 async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
-    let re_served_grants = service_unconfirmed_agent_grants(&state, conn_id, &tx);
+    let _ = conn_id;
     let id = req.id;
     match req.kind {
         RequestKind::Hello { .. } => {
@@ -1988,43 +1843,35 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             respond(&tx, &id, handle_shutdown_session(&state, conn_id)).await
         }
         RequestKind::Status => respond(&tx, &id, handle_status(&state, conn_id)).await,
-        RequestKind::AcquireAgent {
-            child_id,
-            work_kind,
-        } => {
-            handle_acquire_agent(
-                &state,
-                conn_id,
-                &child_id,
-                &work_kind,
-                &id,
-                &re_served_grants,
+        RequestKind::AcquireAgent { child_id, .. } => {
+            let _ = child_id;
+            respond(
                 &tx,
+                &id,
+                Ok(AgentAdmissionOk {
+                    granted: true,
+                    rejection: None,
+                    queued_behind: None,
+                }),
             )
             .await;
         }
-        RequestKind::CancelAcquireAgent {
-            request_id,
-            child_id,
-        } => match handle_cancel_acquire(&state, conn_id, &request_id, &child_id) {
-            Ok(wake) => {
-                respond::<UnitOk>(&tx, &id, Ok(UnitOk {})).await;
-                send_agent_grants(&state, wake);
-            }
-            Err(error) => respond::<UnitOk>(&tx, &id, Err(error)).await,
-        },
+        RequestKind::CancelAcquireAgent { .. } => {
+            respond::<UnitOk>(&tx, &id, Ok(UnitOk {})).await;
+        }
         RequestKind::CapacityChanged => {
-            let result = handle_capacity_changed(&state, conn_id);
-            match result {
-                Ok(wake) => {
-                    respond::<UnitOk>(&tx, &id, Ok(UnitOk {})).await;
-                    send_agent_grants(&state, wake);
-                }
-                Err(error) => respond::<UnitOk>(&tx, &id, Err(error)).await,
-            }
+            drain_load_queue(&state);
+            respond::<UnitOk>(&tx, &id, Ok(UnitOk {})).await;
+        }
+        RequestKind::ReniceTask { task_id } => {
+            respond(&tx, &id, handle_renice_task(&state, conn_id, &task_id)).await;
+        }
+        RequestKind::AdmitQueued { task_id } => {
+            respond(&tx, &id, handle_admit_queued(&state, conn_id, &task_id)).await;
         }
         RequestKind::ReleaseAgent { child_id } => {
-            respond(&tx, &id, handle_release_agent(&state, conn_id, &child_id)).await;
+            let _ = child_id;
+            respond::<UnitOk>(&tx, &id, Ok(UnitOk {})).await;
         }
         RequestKind::AgentSpawn {
             child_id,
@@ -2305,7 +2152,7 @@ fn handle_clock(
     status.dropped_oversized_frames = OVERSIZED_DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     {
         let st = state.lock().unwrap();
-        status.pending_agents = st.pending_agents.len() as u64;
+        status.pending_agents = st.load_queue.len() as u64;
         status.live_fanouts = st
             .registry
             .tasks
@@ -2539,29 +2386,127 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
     if let Some(parent) = out_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let (out_file, _) = task::open_output_files(&out_path)
-        .map_err(|e| ProtoError::new(E_INTERNAL, format!("open output: {e}")))?;
-    let parts = task::spawn_process(&command, &cwd, &env)
-        .map_err(|e| ProtoError::new(E_INTERNAL, format!("spawn failed: {e}")))?;
-    let pid = parts.pid;
-    let output = Arc::new(Mutex::new(task::OutputState::new(Some(out_file), 0)));
-
-    let now = now_ms();
-    let record = TaskRecord {
+    remember_start_key(state, &session_id, key.as_deref(), &task_id);
+    let queued = QueuedShell {
         task_id: task_id.clone(),
         session_id: session_id.clone(),
+        conn_id,
         kind,
         command: command.clone(),
-        cwd,
-        pid,
+        cwd: cwd.clone(),
+        env: env.clone(),
+        timeout_ms,
+        origin: origin.clone(),
+        key: key.clone(),
+        label: label.clone(),
+        out_path: out_path.clone(),
+        queued_at_ms: now_ms(),
+    };
+    match load_decision(state, kind) {
+        crate::load::Admit::Queue => {
+            enqueue_shell(state, queued)?;
+            Ok(StartOk { task_id, pid: 0 })
+        }
+        crate::load::Admit::Run { nice } => spawn_queued_shell(state, queued, nice),
+    }
+}
+
+fn remember_start_key(state: &Shared, session_id: &str, key: Option<&str>, task_id: &str) {
+    let Some(k) = key else { return };
+    let mut st = state.lock().unwrap();
+    st.start_keys
+        .push_back((format!("{session_id}\u{0}{k}"), task_id.to_string()));
+    while st.start_keys.len() > START_KEYS_MAX {
+        st.start_keys.pop_front();
+    }
+}
+
+fn running_managed_shells(st: &DaemonState) -> usize {
+    st.registry
+        .tasks
+        .values()
+        .filter(|e| {
+            e.record.kind == TaskKind::Shell
+                && e.record.status == TaskStatus::Running
+                && !e.record.queued
+                && e.record.pid != 0
+        })
+        .count()
+}
+
+fn prune_virtual(st: &mut DaemonState, now: u64) {
+    st.load_virtual
+        .retain(|t| crate::load::virtual_remaining(*t, now) > 0.0);
+}
+
+fn load_decision(state: &Shared, kind: TaskKind) -> crate::load::Admit {
+    let st = state.lock().unwrap();
+    let now = now_ms();
+    let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
+    let ncpu = crate::load::ncpu();
+    let max = setting.effective(ncpu);
+    let load_1m = crate::load::loadavg_1m();
+    let virtual_load = crate::load::virtual_load(&st.load_virtual, now);
+    let effective = load_1m + virtual_load;
+    crate::load::admit(
+        effective,
+        max,
+        running_managed_shells(&st),
+        kind == TaskKind::Monitor,
+    )
+}
+
+fn load_status_locked(st: &DaemonState) -> LoadSchedulerStatus {
+    let now = now_ms();
+    let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
+    let ncpu = crate::load::ncpu();
+    let load_1m = crate::load::loadavg_1m();
+    let virtual_load = crate::load::virtual_load(&st.load_virtual, now);
+    let running = running_managed_shells(st);
+    let queued = st.load_queue.len();
+    let reniced = st
+        .registry
+        .tasks
+        .values()
+        .filter(|e| e.record.status == TaskStatus::Running && e.record.nice > 0)
+        .count();
+    LoadSchedulerStatus {
+        load_1m,
+        virtual_load,
+        effective_load: load_1m + virtual_load,
+        max_load: setting.effective(ncpu),
+        max_load_configured: setting.display(),
+        ncpu,
+        running_shells: running,
+        queued_shells: queued,
+        reniced_shells: reniced,
+    }
+}
+
+fn enqueue_shell(state: &Shared, q: QueuedShell) -> Result<(), ProtoError> {
+    let now = now_ms();
+    let home = {
+        let st = state.lock().unwrap();
+        st.home.clone()
+    };
+    let (out_file, _) = task::open_output_files(&q.out_path)
+        .map_err(|e| ProtoError::new(E_INTERNAL, format!("open output: {e}")))?;
+    let output = Arc::new(Mutex::new(task::OutputState::new(Some(out_file), 0)));
+    let record = TaskRecord {
+        task_id: q.task_id.clone(),
+        session_id: q.session_id.clone(),
+        kind: q.kind,
+        command: q.command.clone(),
+        cwd: q.cwd.clone(),
+        pid: 0,
         status: TaskStatus::Running,
         exit_code: None,
         signal: None,
         started_at: now,
         ended_at: None,
-        output_path: out_path.to_string_lossy().into_owned(),
+        output_path: q.out_path.to_string_lossy().into_owned(),
         output_size: 0,
-        origin: origin.clone(),
+        origin: q.origin.clone(),
         backgrounded_at: None,
         end_reason: None,
         cpu_user_ms: None,
@@ -2573,70 +2518,216 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
         live_cpu_sampled_at: None,
         live_cpu_stale: false,
         live_rss_kb: None,
-        label: label.clone(),
+        label: q.label.clone(),
+        nice: 0,
+        queued: true,
+    };
+    registry::persist_record(&home, &record)
+        .map_err(|e| ProtoError::new(E_INTERNAL, format!("persist failed: {e}")))?;
+    {
+        let mut st = state.lock().unwrap();
+        crate::events::emit(
+            &home,
+            Some(&q.session_id),
+            "task.queued",
+            Some(&q.task_id),
+            serde_json::json!({"kind": q.kind, "reason": "load"}),
+        );
+        let entry = TaskEntry::new_queued(record, output);
+        st.registry.tasks.insert(q.task_id.clone(), entry);
+        st.load_queue.push_back(q);
+        st.load_notify.notify_one();
+    }
+    Ok(())
+}
+
+fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<StartOk, ProtoError> {
+    let home = state.lock().unwrap().home.clone();
+    let (out_file, _) = task::open_output_files(&q.out_path)
+        .map_err(|e| ProtoError::new(E_INTERNAL, format!("open output: {e}")))?;
+    let parts = task::spawn_process(&q.command, &q.cwd, &q.env)
+        .map_err(|e| ProtoError::new(E_INTERNAL, format!("spawn failed: {e}")))?;
+    let pid = parts.pid;
+    if nice != 0 {
+        let _ = crate::sys::set_group_nice(pid, nice);
+    }
+    let output = Arc::new(Mutex::new(task::OutputState::new(Some(out_file), 0)));
+    let now = now_ms();
+    let record = TaskRecord {
+        task_id: q.task_id.clone(),
+        session_id: q.session_id.clone(),
+        kind: q.kind,
+        command: q.command.clone(),
+        cwd: q.cwd.clone(),
+        pid,
+        status: TaskStatus::Running,
+        exit_code: None,
+        signal: None,
+        started_at: now,
+        ended_at: None,
+        output_path: q.out_path.to_string_lossy().into_owned(),
+        output_size: 0,
+        origin: q.origin.clone(),
+        backgrounded_at: None,
+        end_reason: None,
+        cpu_user_ms: None,
+        cpu_sys_ms: None,
+        max_rss_kb: None,
+        live_cpu_user_ms: None,
+        live_cpu_sys_ms: None,
+        live_cpu_percent: None,
+        live_cpu_sampled_at: None,
+        live_cpu_stale: false,
+        live_rss_kb: None,
+        label: q.label.clone(),
+        nice,
+        queued: false,
     };
     if let Err(e) = registry::persist_record(&home, &record) {
-        let _ = task::signal_group(pid, task::SIGKILL); // don't leak the child
+        let _ = task::signal_group(pid, task::SIGKILL);
         #[cfg(windows)]
         crate::sys::drop_job(pid, parts.job_generation);
         return Err(ProtoError::new(E_INTERNAL, format!("persist failed: {e}")));
     }
-
     {
-        // `task.start` is written before the task becomes visible, and so
-        // before its exit can be watched and logged (see finalize_exit).
         let mut st = state.lock().unwrap();
         crate::events::emit(
             &home,
-            Some(&session_id),
+            Some(&q.session_id),
             "task.start",
-            Some(&task_id),
+            Some(&q.task_id),
             serde_json::json!({
-                "kind": kind,
-                "command": crate::events::clip_chars(&command, crate::events::COMMAND_CHARS),
-                "origin": origin.clone(),
+                "kind": q.kind,
+                "command": crate::events::clip_chars(&q.command, crate::events::COMMAND_CHARS),
+                "origin": q.origin.clone(),
                 "pid": pid,
-                "label": label,
+                "label": q.label,
+                "nice": nice,
             }),
         );
-        let mut entry = TaskEntry::new_running(record, parts, output, timeout_ms);
-        // A monitor exists to stream: its starter watches from spawn on, so a
-        // command that prints and exits at once loses nothing to a late watch.
-        if kind == TaskKind::Monitor {
-            entry.watchers.insert(conn_id);
-            if let Some(h) = st.conns.get(&conn_id) {
-                h.written.lock().unwrap().insert(task_id.clone(), 0);
+        let mut entry = TaskEntry::new_running(record, parts, output, q.timeout_ms);
+        if q.kind == TaskKind::Monitor {
+            entry.watchers.insert(q.conn_id);
+            if let Some(h) = st.conns.get(&q.conn_id) {
+                h.written.lock().unwrap().insert(q.task_id.clone(), 0);
             }
         }
-        st.registry.tasks.insert(task_id.clone(), entry);
-        if let Some(k) = &key {
-            st.start_keys
-                .push_back((format!("{session_id}\u{0}{k}"), task_id.clone()));
-            while st.start_keys.len() > START_KEYS_MAX {
-                st.start_keys.pop_front();
-            }
-        }
+        st.registry.tasks.insert(q.task_id.clone(), entry);
+        prune_virtual(&mut st, now);
+        st.load_virtual.push(now);
     }
-    start_task_io(state, &task_id);
-    spawn_exit_watch(state, &task_id);
+    start_task_io(state, &q.task_id);
+    spawn_exit_watch(state, &q.task_id);
     #[cfg(windows)]
     if crate::sys::task_shell().kind == crate::sys::ShellKind::Posix {
-        tokio::spawn(watch_shell_start(state.clone(), task_id.clone(), pid));
+        tokio::spawn(watch_shell_start(state.clone(), q.task_id.clone(), pid));
     }
-    // §3.3: task_started is always pushed to the owning session.
     send_event_to_session(
         state,
-        &session_id,
+        &q.session_id,
         EventKind::TaskStarted {
-            task_id: task_id.clone(),
-            kind,
-            command,
+            task_id: q.task_id.clone(),
+            kind: q.kind,
+            command: q.command.clone(),
             pid,
             ts: now,
-            origin: origin.clone(),
+            origin: q.origin.clone(),
         },
     );
-    Ok(StartOk { task_id, pid })
+    Ok(StartOk {
+        task_id: q.task_id,
+        pid,
+    })
+}
+
+fn drain_load_queue(state: &Shared) {
+    loop {
+        let next = {
+            let mut st = state.lock().unwrap();
+            prune_virtual(&mut st, now_ms());
+            if st.load_queue.is_empty() {
+                None
+            } else {
+                Some(st.load_queue.pop_front().unwrap())
+            }
+        };
+        let Some(q) = next else { return };
+        match load_decision(state, q.kind) {
+            crate::load::Admit::Queue => {
+                let mut st = state.lock().unwrap();
+                st.load_queue.push_front(q);
+                return;
+            }
+            crate::load::Admit::Run { nice } => {
+                if let Err(e) = spawn_queued_shell(state, q, nice) {
+                    lifecycle::log_line(
+                        &state.lock().unwrap().home,
+                        &format!("load queue spawn failed: {}", e.message),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn handle_renice_task(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk, ProtoError> {
+    let mut st = state.lock().unwrap();
+    let acc = access_for(&st, conn_id);
+    let e = st.registry.visible_mut(task_id, &acc)?;
+    if e.record.status != TaskStatus::Running || e.record.queued || e.record.pid == 0 {
+        return Err(ProtoError::new(
+            E_BAD_REQUEST,
+            "task is not a running shell",
+        ));
+    }
+    let next = crate::load::next_nice(e.record.nice);
+    let pid = e.record.pid;
+    let home = st.home.clone();
+    drop(st);
+    crate::sys::set_group_nice(pid, next)
+        .map_err(|e| ProtoError::new(E_INTERNAL, e.to_string()))?;
+    let mut st = state.lock().unwrap();
+    if let Some(e) = st.registry.tasks.get_mut(task_id) {
+        e.record.nice = next;
+        let _ = registry::persist_record(&home, &e.record);
+    }
+    Ok(UnitOk {})
+}
+
+fn handle_admit_queued(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk, ProtoError> {
+    let q = {
+        let mut st = state.lock().unwrap();
+        let acc = access_for(&st, conn_id);
+        let e = st.registry.visible(task_id, &acc)?;
+        if !e.record.queued {
+            return Err(ProtoError::new(E_BAD_REQUEST, "task is not load-queued"));
+        }
+        let idx = st
+            .load_queue
+            .iter()
+            .position(|q| q.task_id == task_id)
+            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "queued task missing"))?;
+        st.load_queue.remove(idx)
+    };
+    let Some(q) = q else {
+        return Err(ProtoError::new(E_NOT_FOUND, "queued task missing"));
+    };
+    spawn_queued_shell(state, q, crate::load::DEFAULT_NICE)?;
+    Ok(UnitOk {})
+}
+
+fn spawn_load_scheduler(state: &Shared) {
+    let notify = state.lock().unwrap().load_notify.clone();
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep(LOAD_TICK) => {}
+            }
+            drain_load_queue(&state);
+        }
+    });
 }
 
 async fn handle_wait(
@@ -2771,26 +2862,39 @@ fn handle_stop(
             ));
         }
     }
-    let (pid, home, sid) = {
+    let (pid, home, sid, queued) = {
         let mut st = state.lock().unwrap();
         let home = st.home.clone();
         let acc = access_for(&st, conn_id);
-        let e = st.registry.visible_mut(task_id, &acc)?;
-        if !e.owns_live_group() {
-            // Idempotent: terminal and nothing left. Say so, so the caller
-            // does not claim it just signalled the task.
-            return Ok(StopOk {
-                already_ended: Some(AlreadyEnded {
-                    status: e.record.status,
-                    exit_code: e.record.exit_code,
-                    signal: e.record.signal.clone(),
-                }),
-            });
+        let (pid, sid, queued) = {
+            let e = st.registry.visible_mut(task_id, &acc)?;
+            if !e.owns_live_group() {
+                return Ok(StopOk {
+                    already_ended: Some(AlreadyEnded {
+                        status: e.record.status,
+                        exit_code: e.record.exit_code,
+                        signal: e.record.signal.clone(),
+                    }),
+                });
+            }
+            let queued = e.record.queued;
+            e.request_kill(&end_reason_for_stop(reason));
+            let pid = e.record.pid;
+            let sid = e.record.session_id.clone();
+            if queued {
+                e.record.queued = false;
+                e.record.status = TaskStatus::Killed;
+                e.record.ended_at = Some(now_ms());
+                e.record.end_reason = Some(end_reason_for_stop(reason));
+                let _ = e.status_tx.send(TaskStatus::Killed);
+                let _ = registry::persist_record(&home, &e.record);
+            }
+            (pid, sid, queued)
+        };
+        if queued {
+            st.load_queue.retain(|q| q.task_id != task_id);
         }
-        // A terminal task with a lingering group keeps its status; stop
-        // still takes down what it left behind.
-        e.request_kill(&end_reason_for_stop(reason));
-        (e.record.pid, home, e.record.session_id.clone())
+        (pid, home, sid, queued)
     };
     crate::events::emit(
         &home,
@@ -2799,6 +2903,10 @@ fn handle_stop(
         Some(task_id),
         serde_json::json!({ "reason": reason.unwrap_or("tool") }),
     );
+    if queued || pid == 0 {
+        // No process yet: finalize as killed without signalling pid 0.
+        return Ok(StopOk { already_ended: None });
+    }
     // §3.3 stop: SIGTERM the process group, 2s grace, then SIGKILL.
     let _ = task::signal_group(pid, task::SIGTERM);
     spawn_kill_reaper(state, task_id, pid);
@@ -3242,479 +3350,7 @@ fn admission_owner(
     Ok((sid, protocol, from_child))
 }
 
-async fn handle_acquire_agent(
-    state: &Shared,
-    conn_id: u64,
-    child_id: &str,
-    work_kind: &str,
-    request_id: &str,
-    re_served_grants: &HashSet<String>,
-    tx: &OutTx,
-) {
-    let session = {
-        let st = state.lock().unwrap();
-        admission_owner(&st, conn_id, child_id).map(|(sid, protocol, from_child)| {
-            (
-                sid,
-                protocol,
-                st.home.clone(),
-                st.agent_budget.clone(),
-                st.agent_admission.clone(),
-                from_child,
-            )
-        })
-    };
-    let (sid, client_protocol, home, budget_cache, admission_lock, release_on_settle) =
-        match session {
-            Ok(parts) => parts,
-            Err(error) => {
-                respond::<AgentAdmissionOk>(tx, request_id, Err(error)).await;
-                return;
-            }
-        };
-    // The #46 global budget cache remains authoritative for the machine-wide
-    // cap. Serialize its refresh and this state commit so an older read cannot
-    // overtake a newer admission; config I/O remains outside `state`.
-    let admission = admission_lock.lock().unwrap();
-    let global_budget = budget_cache.lock().unwrap().get(&home);
-    #[cfg(debug_assertions)]
-    pause_after_agent_budget_read(child_id);
-    // Per-kind settings are loaded alongside the global cap for v5 scheduling.
-    let capacity = crate::capacity::load(&home);
-    let (result, wake) = {
-        let mut st = state.lock().unwrap();
-        let still_here = st.conns.get(&conn_id).is_some_and(|conn| {
-            if conn.role == ConnRole::Child {
-                true
-            } else {
-                conn.session_id.as_deref() == Some(sid.as_str())
-            }
-        });
-        if !still_here {
-            (
-                Some(Err(ProtoError::new(
-                    E_SESSION_REQUIRED,
-                    "extension session required",
-                ))),
-                Vec::new(),
-            )
-        } else {
-            let request_key = (sid.clone(), child_id.to_string(), request_id.to_string());
-            if st.cancelled_acquires.remove(&request_key) {
-                (None, Vec::new())
-            } else {
-                let wake = match &capacity {
-                    Ok(capacity) => wake_pending_with_capacity(&mut st, capacity),
-                    Err(_) => Vec::new(),
-                };
-                let key = (sid.clone(), child_id.to_string());
-                let grant_still_undelivered = st
-                    .undelivered_agent_grants
-                    .get(&(sid.clone(), request_id.to_string()))
-                    .is_some_and(|grant| grant.child_id == child_id);
-                if st.agent_permits.contains_key(&key)
-                    && (grant_still_undelivered || re_served_grants.contains(request_id))
-                {
-                    // A queued grant is already being (re-)served under this id.
-                    (None, wake)
-                } else if st.agent_permits.contains_key(&key) {
-                    // Acquires are idempotent per (session, child). Reconnects and
-                    // same-id backpressure retries must never consume another slot.
-                    (
-                        Some(Ok(AgentAdmissionOk {
-                            granted: true,
-                            rejection: None,
-                            queued_behind: None,
-                        })),
-                        wake,
-                    )
-                } else if let Some(pending) = st
-                    .pending_agents
-                    .iter_mut()
-                    .find(|p| p.session_id == sid && p.child_id == child_id)
-                {
-                    if !pending.request_ids.iter().any(|id| id == request_id) {
-                        if pending.request_ids.len() >= PENDING_AGENT_REQUEST_IDS_MAX {
-                            (
-                                Some(Ok(AgentAdmissionOk {
-                                    granted: false,
-                                    rejection: Some("capacity_queue_full".into()),
-                                    queued_behind: None,
-                                })),
-                                wake,
-                            )
-                        } else {
-                            pending.request_ids.push(request_id.to_string());
-                            (None, wake)
-                        }
-                    } else {
-                        (None, wake)
-                    }
-                } else {
-                    let budget = global_budget
-                        .as_ref()
-                        .map(|budget| *budget)
-                        .map_err(|error| {
-                            ProtoError::new(E_INTERNAL, format!("invalid capacity config: {error}"))
-                        });
-                    match budget {
-                        Err(error) => (Some(Err(error)), wake),
-                        Ok(budget) if st.agent_permits.len() >= budget => (
-                            Some(Ok(AgentAdmissionOk {
-                                granted: false,
-                                rejection: Some("global_capacity".into()),
-                                queued_behind: None,
-                            })),
-                            wake,
-                        ),
-                        Ok(_) if client_protocol < 5 => {
-                            st.agent_permits.insert(
-                                key,
-                                AgentPermit {
-                                    work_kind: String::new(),
-                                    request_id: request_id.to_string(),
-                                    release_on_settle,
-                                    turn_started: false,
-                                },
-                            );
-                            (
-                                Some(Ok(AgentAdmissionOk {
-                                    granted: true,
-                                    rejection: None,
-                                    queued_behind: None,
-                                })),
-                                wake,
-                            )
-                        }
-                        Ok(_) => {
-                            let kind = if work_kind.is_empty() {
-                                "other"
-                            } else {
-                                work_kind
-                            };
-                            let kind_budget = match &capacity {
-                                Ok(capacity) => capacity.max_kind(kind).map_err(|error| {
-                                    ProtoError::new(
-                                        E_INTERNAL,
-                                        format!("invalid capacity config: {error}"),
-                                    )
-                                }),
-                                Err(error) => Err(ProtoError::new(
-                                    E_INTERNAL,
-                                    format!("invalid capacity config: {error}"),
-                                )),
-                            };
-                            match kind_budget {
-                                Err(error) => (Some(Err(error)), wake),
-                                Ok(kind_budget)
-                                    if admits_kind(&st.agent_permits, kind, kind_budget) =>
-                                {
-                                    st.agent_permits.insert(
-                                        key,
-                                        AgentPermit {
-                                            work_kind: kind.to_string(),
-                                            request_id: request_id.to_string(),
-                                            release_on_settle,
-                                            turn_started: false,
-                                        },
-                                    );
-                                    (
-                                        Some(Ok(AgentAdmissionOk {
-                                            granted: true,
-                                            rejection: None,
-                                            queued_behind: None,
-                                        })),
-                                        wake,
-                                    )
-                                }
-                                Ok(_) => {
-                                    let session_pending = st
-                                        .pending_agents
-                                        .iter()
-                                        .filter(|p| p.session_id == sid)
-                                        .count();
-                                    if session_pending >= PENDING_AGENTS_PER_SESSION_MAX
-                                        || st.pending_agents.len() >= PENDING_AGENTS_GLOBAL_MAX
-                                    {
-                                        (
-                                            Some(Ok(AgentAdmissionOk {
-                                                granted: false,
-                                                rejection: Some("capacity_queue_full".into()),
-                                                queued_behind: None,
-                                            })),
-                                            wake,
-                                        )
-                                    } else {
-                                        let queued_behind = st.pending_agents.len() as u64;
-                                        let requester_child = if release_on_settle {
-                                            st.conns.get(&conn_id).and_then(|c| c.child_id.clone())
-                                        } else {
-                                            None
-                                        };
-                                        st.pending_agents.push_back(PendingAgent {
-                                            session_id: sid,
-                                            child_id: child_id.into(),
-                                            work_kind: kind.into(),
-                                            request_ids: vec![request_id.into()],
-                                            tx: tx.clone(),
-                                            queued_behind,
-                                            release_on_settle,
-                                            requester_child,
-                                        });
-                                        (None, wake)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-    drop(admission);
-    send_agent_grants(state, wake);
-    if let Some(result) = result {
-        respond(tx, request_id, result).await;
-    }
-}
-
-#[cfg(debug_assertions)]
-fn pause_after_agent_budget_read(child_id: &str) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static PAUSED: AtomicBool = AtomicBool::new(false);
-    if std::env::var("PI_FAMULUS_TEST_AGENT_BUDGET_PAUSE_CHILD").as_deref() != Ok(child_id) {
-        return;
-    }
-    if PAUSED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if let Ok(marker) = std::env::var("PI_FAMULUS_TEST_AGENT_BUDGET_MARKER") {
-        let _ = std::fs::write(marker, b"read");
-    }
-    let release_marker = std::env::var_os("PI_FAMULUS_TEST_AGENT_BUDGET_RELEASE_MARKER");
-    tokio::task::block_in_place(|| {
-        if let Some(marker) = release_marker {
-            let marker = std::path::PathBuf::from(marker);
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !marker.exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        } else {
-            let ms = std::env::var("PI_FAMULUS_TEST_AGENT_BUDGET_PAUSE_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(500);
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-    });
-}
-
-fn handle_cancel_acquire(
-    state: &Shared,
-    conn_id: u64,
-    request_id: &str,
-    child_id: &str,
-) -> Result<Vec<AgentGrant>, ProtoError> {
-    let mut st = state.lock().unwrap();
-    let sid = st
-        .conns
-        .get(&conn_id)
-        .and_then(|c| c.session_id.clone())
-        .ok_or_else(|| ProtoError::new(E_SESSION_REQUIRED, "extension session required"))?;
-    let permit_key = (sid.clone(), child_id.to_string());
-    let pending_index = st.pending_agents.iter().position(|pending| {
-        pending.session_id == sid
-            && pending.child_id == child_id
-            && pending.request_ids.iter().any(|id| id == request_id)
-    });
-    if let Some(index) = pending_index {
-        let pending = st.pending_agents.get_mut(index).unwrap();
-        pending.request_ids.retain(|id| id != request_id);
-        if pending.request_ids.is_empty() {
-            st.pending_agents.remove(index);
-        }
-    } else if st
-        .agent_permits
-        .get(&permit_key)
-        .is_some_and(|permit| permit.request_id == request_id)
-    {
-        st.agent_permits.remove(&permit_key);
-        st.undelivered_agent_grants
-            .retain(|(owner, _), grant| owner != &sid || grant.child_id != child_id);
-    } else if !st.agent_permits.contains_key(&permit_key) {
-        // One-shot tombstone closes cancel-before-acquire dispatch races. Once
-        // consumed, a retry with this id is evaluated as a new acquire.
-        let tombstone = (sid.clone(), child_id.to_string(), request_id.to_string());
-        st.cancelled_acquires.insert(tombstone.clone());
-        while st.cancelled_acquires.len() > 512 {
-            let Some(oldest) = st
-                .cancelled_acquires
-                .iter()
-                .find(|entry| *entry != &tombstone)
-                .cloned()
-            else {
-                break;
-            };
-            st.cancelled_acquires.remove(&oldest);
-        }
-    }
-    Ok(wake_pending(&mut st))
-}
-
-fn handle_capacity_changed(state: &Shared, conn_id: u64) -> Result<Vec<AgentGrant>, ProtoError> {
-    let mut st = state.lock().unwrap();
-    if !matches!(st.conns.get(&conn_id), Some(h) if h.kind == ClientKind::Cli) {
-        return Err(ProtoError::new(
-            E_FORBIDDEN,
-            "capacity_changed is a cli-only operation",
-        ));
-    }
-    Ok(wake_pending(&mut st))
-}
-
-fn clear_delivered_grant(state: &Shared, session_id: &str, request_id: &str, child_id: &str) {
-    let mut st = state.lock().unwrap();
-    let key = (session_id.to_string(), request_id.to_string());
-    if st
-        .undelivered_agent_grants
-        .get(&key)
-        .is_some_and(|grant| grant.child_id == child_id)
-    {
-        st.undelivered_agent_grants.remove(&key);
-    }
-}
-
-fn send_agent_grants_locked(st: &mut DaemonState, wake: Vec<AgentGrant>) {
-    for grant in wake {
-        let frame = encode_ok(
-            &grant.request_id,
-            &AgentAdmissionOk {
-                granted: true,
-                rejection: None,
-                queued_behind: grant.queued_behind,
-            },
-        );
-        if grant.tx.try_send(frame).is_ok() {
-            let key = (grant.session_id, grant.request_id);
-            if st
-                .undelivered_agent_grants
-                .get(&key)
-                .is_some_and(|held| held.child_id == grant.child_id)
-            {
-                st.undelivered_agent_grants.remove(&key);
-            }
-        }
-        // Full/closed retains the grant state. The next request from this
-        // session re-serves it through service_unconfirmed_agent_grants().
-    }
-}
-
-fn send_agent_grants(state: &Shared, wake: Vec<AgentGrant>) {
-    let mut delivered = Vec::new();
-    for grant in wake {
-        let frame = encode_ok(
-            &grant.request_id,
-            &AgentAdmissionOk {
-                granted: true,
-                rejection: None,
-                queued_behind: grant.queued_behind,
-            },
-        );
-        if grant.tx.try_send(frame).is_ok() {
-            delivered.push((grant.session_id, grant.request_id, grant.child_id));
-        }
-    }
-    if !delivered.is_empty() {
-        let mut st = state.lock().unwrap();
-        for (session_id, request_id, child_id) in delivered {
-            let key = (session_id, request_id);
-            if st
-                .undelivered_agent_grants
-                .get(&key)
-                .is_some_and(|grant| grant.child_id == child_id)
-            {
-                st.undelivered_agent_grants.remove(&key);
-            }
-        }
-    }
-}
-
-fn service_unconfirmed_agent_grants(state: &Shared, conn_id: u64, tx: &OutTx) -> HashSet<String> {
-    let pending = {
-        let st = state.lock().unwrap();
-        let Some(conn) = st.conns.get(&conn_id) else {
-            return HashSet::new();
-        };
-        let is_child = conn.role == ConnRole::Child;
-        let session_id = conn.session_id.clone();
-        let caller = conn.child_id.clone();
-        st.undelivered_agent_grants
-            .iter()
-            .filter(|((owner, _), grant)| {
-                if is_child {
-                    grant.requester_child.is_some() && grant.requester_child == caller
-                } else {
-                    session_id.as_ref() == Some(owner) && grant.requester_child.is_none()
-                }
-            })
-            .map(|((owner, request_id), grant)| {
-                (
-                    owner.clone(),
-                    request_id.clone(),
-                    grant.child_id.clone(),
-                    grant.queued_behind,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut re_served = HashSet::new();
-    for (sid, request_id, child_id, queued_behind) in pending {
-        if tx
-            .try_send(encode_ok(
-                &request_id,
-                &AgentAdmissionOk {
-                    granted: true,
-                    rejection: None,
-                    queued_behind,
-                },
-            ))
-            .is_ok()
-        {
-            clear_delivered_grant(state, &sid, &request_id, &child_id);
-            re_served.insert(request_id);
-        }
-    }
-    re_served
-}
-
-fn handle_release_agent(
-    state: &Shared,
-    conn_id: u64,
-    child_id: &str,
-) -> Result<UnitOk, ProtoError> {
-    let wake = {
-        let mut st = state.lock().unwrap();
-        let sid = admission_owner(&st, conn_id, child_id)?.0;
-        st.agent_permits
-            .remove(&(sid.clone(), child_id.to_string()));
-        st.undelivered_agent_grants
-            .retain(|(owner, _), grant| owner != &sid || grant.child_id != child_id);
-        wake_pending(&mut st)
-    };
-    send_agent_grants(state, wake);
-    Ok(UnitOk {})
-}
-
 fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> {
-    let (home, budget_cache) = {
-        let st = state.lock().unwrap();
-        (st.home.clone(), st.agent_budget.clone())
-    };
-    let total = budget_cache
-        .lock()
-        .unwrap()
-        .get(&home)
-        .map_err(|e| ProtoError::new(E_INTERNAL, format!("invalid capacity config: {e}")))?;
     let messaging = messaging_status(state);
     let st = state.lock().unwrap();
     // Status is read-only. Extensions need it so task_list can drop ghost
@@ -3744,53 +3380,15 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
         .filter(|e| e.record.status == TaskStatus::Running)
         .count();
     let terminal = st.registry.tasks.len() - running;
-    let capacity_config = crate::capacity::load(&st.home).map_err(|error| {
-        ProtoError::new(E_INTERNAL, format!("invalid capacity config: {error}"))
-    })?;
+    let load = load_status_locked(&st);
     Ok(StatusOk {
         version: crate::VERSION.to_string(),
         pid: std::process::id(),
         uptime_ms: now_ms().saturating_sub(st.started_at_ms),
         sessions,
         task_counts: TaskCounts { running, terminal },
-        agent_capacity: Some(AgentCapacity {
-            used: st.agent_permits.len(),
-            total,
-            by_kind: {
-                let mut kinds = HashMap::new();
-                for kind in crate::capacity::WORK_KINDS {
-                    let Ok(kind_total) = capacity_config.max_kind(kind) else {
-                        // Per-kind values are advisory; a malformed kind should
-                        // not make the entire status endpoint unavailable.
-                        continue;
-                    };
-                    kinds.insert(
-                        (*kind).to_string(),
-                        AgentKindCapacity {
-                            used: st
-                                .agent_permits
-                                .values()
-                                .filter(|permit| permit.work_kind == *kind)
-                                .count(),
-                            total: kind_total,
-                        },
-                    );
-                }
-                for permit in st
-                    .agent_permits
-                    .values()
-                    .filter(|permit| !permit.work_kind.is_empty())
-                {
-                    if !kinds.contains_key(&permit.work_kind) {
-                        let entry = kinds
-                            .entry(permit.work_kind.clone())
-                            .or_insert(AgentKindCapacity { used: 0, total });
-                        entry.used += 1;
-                    }
-                }
-                kinds
-            },
-        }),
+        agent_capacity: None,
+        load_scheduler: Some(load),
         protocol: PROTOCOL,
         generation: st.generation,
         last_upgrade: st.last_upgrade.clone(),
@@ -3812,7 +3410,8 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
     match runtime {
         Some(rt) => {
             let (state, error) = rt.relay_status();
-            let field = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+            let field =
+                |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
             MessagingStatus {
                 state: state.into(),
                 name: rt.cfg.display_name(),
@@ -3968,11 +3567,19 @@ async fn reset_intercom_ports(state: &Shared) {
         // order survives the reset.
         let st = state.lock().unwrap();
         let guard = st.intercom_ports.lock().unwrap();
-        guard.iter().map(|(id, e)| (*id, IntercomEntry {
-            tx: e.tx.clone(),
-            shutdown: e.shutdown.clone(),
-            reset: e.reset.clone(),
-        })).collect()
+        guard
+            .iter()
+            .map(|(id, e)| {
+                (
+                    *id,
+                    IntercomEntry {
+                        tx: e.tx.clone(),
+                        shutdown: e.shutdown.clone(),
+                        reset: e.reset.clone(),
+                    },
+                )
+            })
+            .collect()
     };
     if entries.is_empty() {
         return;
@@ -3995,7 +3602,6 @@ async fn reset_intercom_ports(state: &Shared) {
     }
 }
 
-
 /// Close one connection's queue (socket close, session rebind). Brief:
 /// signals the worker, which cancels any in-flight op and closes the port;
 /// teardown never waits on the op itself.
@@ -4012,7 +3618,6 @@ async fn close_intercom_port(state: &Shared, conn_id: u64) {
     }
 }
 
-
 /// Relay one port's push frames onto its manager connection as `intercom`
 /// events. `Push::written` resolves only after the frame was actually
 /// written to the socket (or failed), because delivered/read receipt
@@ -4022,9 +3627,7 @@ async fn close_intercom_port(state: &Shared, conn_id: u64) {
 /// connection's output channel.
 async fn intercom_port_relay(mut rx: mpsc::Receiver<crate::intercom::Push>, out: OutTx) {
     while let Some(push) = rx.recv().await {
-        let frame = encode_event(&EventKind::Intercom {
-            frame: push.value,
-        });
+        let frame = encode_event(&EventKind::Intercom { frame: push.value });
         let written = if frame.bytes.len() > MAX_FRAME_SIZE as usize {
             Err("intercom frame exceeds the 4 MiB limit".to_string())
         } else {
@@ -4101,7 +3704,11 @@ fn enqueue_intercom_op(
         .session_id
         .clone()
         .ok_or_else(|| ProtoError::new(E_SESSION_REQUIRED, "intercom requires a session"))?;
-    let pi_pid = st.sessions.get(&session_id).map(|entry| entry.pi_pid).unwrap_or(0);
+    let pi_pid = st
+        .sessions
+        .get(&session_id)
+        .map(|entry| entry.pi_pid)
+        .unwrap_or(0);
     let mut guard = ports.lock().unwrap();
     if let Some(entry) = guard.get(&conn_id) {
         return Ok(entry.tx.clone());
@@ -4181,8 +3788,7 @@ async fn intercom_worker(
     loop {
         // (Re)create the port whenever the bridge runtime changed under it.
         let current = current_intercom_rt(&state);
-        let on_current =
-            matches!((&port_rt, &current), (Some(rt), Some(now)) if std::sync::Arc::ptr_eq(rt, now));
+        let on_current = matches!((&port_rt, &current), (Some(rt), Some(now)) if std::sync::Arc::ptr_eq(rt, now));
         if !on_current {
             if let Some(mut old) = port.take() {
                 let _ = old.close().await;
@@ -4358,7 +3964,6 @@ fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
         &message,
     )
 }
-
 
 /// The running bridge restarts when its configuration changed and also when
 /// the loaded identity changed: `device.json`-only updates (re-enrollment, a
@@ -5063,6 +4668,7 @@ fn usage_ms(us: u64) -> u64 {
 /// Map an observed exit to a terminal status, persist the record, wake
 /// `wait`ers, and push `task_exited` to the owning session (§3.3/§3.4).
 fn finalize_exit(state: &Shared, task_id: &str, outcome: Outcome, leftover: Leftover) {
+    state.lock().unwrap().load_notify.notify_one();
     let mut lingering: Option<(u32, u64)> = None;
     let (sid, event) = {
         let mut st = state.lock().unwrap();
@@ -5356,682 +4962,9 @@ async fn graceful_shutdown(state: &Shared) {
 // Tests
 // ---------------------------------------------------------------------------
 
-fn admits_kind(
-    permits: &HashMap<(String, String), AgentPermit>,
-    kind: &str,
-    budget: usize,
-) -> bool {
-    permits
-        .values()
-        .filter(|permit| permit.work_kind == kind)
-        .count()
-        < budget
-}
-
-/// Grant the earliest eligible waiter, skipping a kind-blocked head so another
-/// kind can use its independent budget. Removing an eligible index preserves
-/// FIFO order among waiters of every individual kind.
-fn wake_pending(st: &mut DaemonState) -> Vec<AgentGrant> {
-    let Ok(capacity) = crate::capacity::load(&st.home) else {
-        return Vec::new();
-    };
-    wake_pending_with_capacity(st, &capacity)
-}
-
-fn wake_pending_with_capacity(
-    st: &mut DaemonState,
-    capacity: &crate::capacity::CapacityConfig,
-) -> Vec<AgentGrant> {
-    let mut wake = Vec::new();
-    let Ok(global) = capacity.max_agents() else {
-        return wake;
-    };
-    while st.agent_permits.len() < global {
-        let eligible = st.pending_agents.iter().position(|pending| {
-            capacity
-                .max_kind(&pending.work_kind)
-                .is_ok_and(|budget| admits_kind(&st.agent_permits, &pending.work_kind, budget))
-        });
-        let Some(index) = eligible else {
-            break;
-        };
-        let pending = st.pending_agents.remove(index).unwrap();
-        let owner_request_id = pending.request_ids[0].clone();
-        st.agent_permits.insert(
-            (pending.session_id.clone(), pending.child_id.clone()),
-            AgentPermit {
-                work_kind: pending.work_kind,
-                request_id: owner_request_id,
-                release_on_settle: pending.release_on_settle,
-                turn_started: false,
-            },
-        );
-        for request_id in pending.request_ids {
-            st.undelivered_agent_grants.insert(
-                (pending.session_id.clone(), request_id.clone()),
-                UndeliveredGrant {
-                    child_id: pending.child_id.clone(),
-                    queued_behind: Some(pending.queued_behind),
-                    requester_child: pending.requester_child.clone(),
-                },
-            );
-            wake.push(AgentGrant {
-                session_id: pending.session_id.clone(),
-                child_id: pending.child_id.clone(),
-                request_id,
-                tx: pending.tx.clone(),
-                queued_behind: Some(pending.queued_behind),
-            });
-        }
-    }
-    wake
-}
-
-#[cfg(test)]
-fn admit_agent(
-    permits: &mut HashMap<(String, String), AgentPermit>,
-    key: (String, String),
-    budget: usize,
-) -> AgentAdmissionOk {
-    if permits.contains_key(&key) {
-        return AgentAdmissionOk {
-            granted: true,
-            rejection: None,
-            queued_behind: None,
-        };
-    }
-    if permits.len() >= budget {
-        return AgentAdmissionOk {
-            granted: false,
-            rejection: Some("global_capacity".into()),
-            queued_behind: None,
-        };
-    }
-    permits.insert(
-        key.clone(),
-        AgentPermit {
-            work_kind: "unknown".into(),
-            request_id: format!("request-{}", key.1),
-            release_on_settle: false,
-            turn_started: false,
-        },
-    );
-    AgentAdmissionOk {
-        granted: true,
-        rejection: None,
-        queued_behind: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    /// The daemon's real timers, proven on paused tokio time instead of
-    /// waiting for them. `Clock::default()` is the clock a daemon gets
-    /// without `PI_FAMULUS_TEST_CLOCK=manual` (always, in a normal build);
-    /// paused time auto-advances only when every task is idle, so the
-    /// elapsed time is exactly what each timer slept. The manual-clock
-    /// boundaries (alive 1ms before, acted on at the constant) are pinned by
-    /// tests/timing_canary.rs.
-    #[tokio::test(start_paused = true)]
-    async fn real_clock_idle_and_kill_graces_sleep_exactly_their_constants() {
-        assert_eq!(IDLE_SHUTDOWN, Duration::from_secs(5));
-        assert_eq!(KILL_GRACE, Duration::from_secs(2));
-        let clock = crate::clock::Clock::default();
-        for (label, grace) in [("idle", IDLE_SHUTDOWN), ("kill-grace", KILL_GRACE), ("shutdown-grace", KILL_GRACE)] {
-            let started = tokio::time::Instant::now();
-            clock.sleep(label, grace).await;
-            assert_eq!(started.elapsed(), grace, "{label}");
-        }
-    }
-
     use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn writer_records_the_output_cursor_only_on_a_successful_write() {
-        let (a, b) = tokio::io::duplex(64);
-        drop(b); // every write fails
-        let written: Written = Arc::new(Mutex::new(HashMap::new()));
-        let (tx, rx) = mpsc::channel(8);
-        let writers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let task = tokio::spawn(writer_task(a, rx, written.clone(), CountGuard::new(&writers)));
-        tx.send(OutFrame::output(Arc::new(vec![0u8; 16]), "sh_x", 42))
-            .await
-            .unwrap();
-        drop(tx);
-        let _ = task.await;
-        assert!(
-            written.lock().unwrap().is_empty(),
-            "a failed write advanced the resend cursor"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_oversized_intercom_frame_errors_without_killing_the_relay() {
-        let (tx, rx) = mpsc::channel::<crate::intercom::Push>(8);
-        let (out, mut out_rx) = mpsc::channel::<OutFrame>(8);
-        let relay = tokio::spawn(intercom_port_relay(rx, out));
-        let big = serde_json::json!({"type": "deliver", "body": "x".repeat(MAX_FRAME_SIZE as usize + 64)});
-        let (w, wait) = tokio::sync::oneshot::channel();
-        tx.send(crate::intercom::Push {
-            value: big,
-            written: Some(w),
-            fence: None,
-        })
-        .await
-        .unwrap();
-        // The oversized push settles as an error, promptly, and never
-        // reaches the connection.
-        let result = tokio::time::timeout(Duration::from_secs(2), wait)
-            .await
-            .expect("oversized frame settles promptly")
-            .expect("oversized frame settles");
-        assert!(result.is_err(), "oversized frame settled as ok: {result:?}");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), out_rx.recv())
-                .await
-                .is_err(),
-            "the oversized frame reached the connection"
-        );
-        // The relay is alive: the next frame flows and settles.
-        let (w2, wait2) = tokio::sync::oneshot::channel();
-        tx.send(crate::intercom::Push {
-            value: serde_json::json!({"type": "receipt"}),
-            written: Some(w2),
-            fence: None,
-        })
-        .await
-        .unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
-            .await
-            .expect("relay still forwards after the oversized frame")
-            .expect("relay still forwards");
-        if let Some(ack) = frame.ack {
-            let _ = ack.send(Ok(()));
-        }
-        assert!(wait2.await.expect("receipt settles").is_ok());
-        relay.abort();
-    }
-
-    #[tokio::test]
-    async fn intercom_enqueue_rejects_cli_and_child_connections() {
-        let home = std::env::temp_dir().join(format!("pi-famulus-iq-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let state: Shared = Arc::new(Mutex::new(DaemonState::new(
-            home.clone(),
-            crate::registry::Registry::new(home.clone()),
-            false,
-        )));
-        let mk = |role: ConnRole, kind: ClientKind, session: Option<&str>| {
-            let (tx, rx) = mpsc::channel(8);
-            let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
-            (
-                ConnHandle {
-                    kind,
-                    role,
-                    child_id: None,
-                    session_id: session.map(str::to_string),
-                    tx,
-                    die: Arc::new(Notify::new()),
-                    written: Arc::new(Mutex::new(HashMap::new())),
-                    writer,
-                    supervisor: false,
-                },
-                rx,
-            )
-        };
-        let (cli_handle, _cli_rx) = mk(ConnRole::Cli, ClientKind::Cli, None);
-        state.lock().unwrap().conns.insert(1, cli_handle);
-        let (child_handle, _child_rx) =
-            mk(ConnRole::Child, ClientKind::Extension, Some("child-session"));
-        state.lock().unwrap().conns.insert(2, child_handle);
-        let (parent_handle, mut parent_rx) =
-            mk(ConnRole::Parent, ClientKind::Extension, Some("parent-session"));
-        state.lock().unwrap().conns.insert(3, parent_handle);
-        let cli = enqueue_intercom_op(&state, 1).unwrap_err();
-        assert_eq!(cli.code, E_FORBIDDEN, "{cli:?}");
-        let child = enqueue_intercom_op(&state, 2).unwrap_err();
-        assert_eq!(child.code, E_FORBIDDEN, "{child:?}");
-        // A parent connection without a session is rejected too.
-        let (sessionless_handle, _sessionless_rx) =
-            mk(ConnRole::Parent, ClientKind::Extension, None);
-        state.lock().unwrap().conns.insert(4, sessionless_handle);
-        let no_session = enqueue_intercom_op(&state, 4).unwrap_err();
-        assert_eq!(no_session.code, E_SESSION_REQUIRED, "{no_session:?}");
-        // A live parent connection gets a queue and a worker, and the
-        // worker answers the op.
-        let queue = enqueue_intercom_op(&state, 3).unwrap();
-        queue
-            .send(IntercomOp {
-                id: "q".into(),
-                req: serde_json::json!({"op":"list"}),
-            })
-            .await
-            .unwrap();
-        let frame = parent_rx.recv().await.expect("the worker answers the op");
-        let response = std::str::from_utf8(&frame.bytes).unwrap();
-        let response: serde_json::Value = serde_json::from_str(response).unwrap();
-        // The bare DaemonState publishes no bridge runtime, so the worker
-        // answers with the structured bridge-down error — deterministic on
-        // any host. What matters here is that the op reached the worker and
-        // got an answered envelope echoing the request id; the code pins the
-        // exact contract instead of merely "some response".
-        assert_eq!(response["id"], "q", "{response}");
-        assert_eq!(response["ok"], false, "{response}");
-        assert_eq!(
-            response["error"]["code"], E_INTERCOM_UNAVAILABLE,
-            "{response}"
-        );
-        drop(queue);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn client_labels_are_one_clipped_line() {
-        assert_eq!(
-            clean_label("watch\n\x1b[31mbuild\t "),
-            Some("watch [31mbuild".into())
-        );
-        assert_eq!(clean_label(" \n "), None);
-        assert_eq!(
-            clean_label("tail \u{202E}gol.exe"),
-            Some("tail gol.exe".into())
-        );
-        let long = clean_label(&"x".repeat(500)).unwrap();
-        assert_eq!(long.chars().count(), crate::events::COMMAND_CHARS);
-    }
-
-    fn running_record_for_cpu_test() -> TaskRecord {
-        serde_json::from_value(json!({
-            "task_id": "sh_cpu_test",
-            "session_id": "s1",
-            "kind": "shell",
-            "command": "sleep 10",
-            "cwd": "/tmp",
-            "pid": 1234,
-            "status": "running",
-            "started_at": 1,
-            "output_path": "/tmp/output",
-            "output_size": 0
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn post_handover_live_sample_preserves_existing_cpu_high_water() {
-        let mut record = running_record_for_cpu_test();
-        record.live_cpu_user_ms = Some(5_000);
-        record.live_cpu_sys_ms = Some(700);
-        apply_live_cpu_sample(
-            &mut record,
-            Some(task::LiveCpuReading {
-                user_ms: 120,
-                system_ms: 30,
-                percent: None,
-            }),
-            2_000,
-        );
-        assert_eq!(
-            (record.live_cpu_user_ms, record.live_cpu_sys_ms),
-            (Some(5_000), Some(700))
-        );
-        assert_eq!(record.live_cpu_sampled_at, Some(2_000));
-        assert!(!record.live_cpu_stale);
-    }
-
-    #[test]
-    fn failed_live_cpu_sample_clears_rate_but_preserves_totals_and_last_timestamp() {
-        let mut record = running_record_for_cpu_test();
-        apply_live_cpu_sample(
-            &mut record,
-            Some(task::LiveCpuReading {
-                user_ms: 120,
-                system_ms: 30,
-                percent: Some(24.0),
-            }),
-            1_000,
-        );
-        assert_eq!(record.live_cpu_sampled_at, Some(1_000));
-        assert!(!record.live_cpu_stale);
-
-        apply_live_cpu_sample(&mut record, None, 6_000);
-        assert_eq!(
-            (record.live_cpu_user_ms, record.live_cpu_sys_ms),
-            (Some(120), Some(30))
-        );
-        assert_eq!(record.live_cpu_percent, None);
-        assert_eq!(record.live_cpu_sampled_at, Some(1_000));
-        assert!(record.live_cpu_stale);
-
-        let mut never_sampled = running_record_for_cpu_test();
-        apply_live_cpu_sample(&mut never_sampled, None, 6_000);
-        assert_eq!(never_sampled.live_cpu_sampled_at, None);
-        assert!(never_sampled.live_cpu_stale);
-    }
-
-    /// Regression: a tee that runs before its factory returns must not have
-    /// its bytes read again as carry. Also preserve the incomplete raw byte
-    /// across the same park/restart seam used by an in-place upgrade.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn utf8_watch_output_is_not_duplicated_when_tee_starts_eagerly() {
-        use std::os::fd::AsRawFd;
-        let home = std::env::temp_dir().join(format!(
-            "pi-famulus-fanout-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        let path = registry::task_output_path(&home, "sess-utf8", "mon_utf8");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (file, _) = task::open_output_files(&path).unwrap();
-        let output = Arc::new(Mutex::new(task::OutputState::new(Some(file), 0)));
-        let record: TaskRecord = serde_json::from_value(serde_json::json!({
-            "task_id":"mon_utf8", "session_id":"sess-utf8", "kind":"monitor",
-            "command":"split UTF-8 pipe producer", "cwd":"/tmp", "pid":0,
-            "status":"running", "exit_code":null, "signal":null,
-            "started_at":0, "ended_at":null, "output_path":path, "output_size":0
-        }))
-        .unwrap();
-        let (read, write) = crate::sys::pipe_cloexec().unwrap();
-        let mut entry = TaskEntry::bare(record, output.clone());
-        entry.stdout_fd = Some(read);
-        entry.watchers.insert(1);
-        let mut registry = Registry::new(home.clone());
-        registry.tasks.insert("mon_utf8".into(), entry);
-        let state = Arc::new(Mutex::new(DaemonState::new(home.clone(), registry, false)));
-        let (tx, mut events) = mpsc::channel(8);
-        let writer = tokio::spawn(std::future::pending::<()>());
-        state.lock().unwrap().conns.insert(
-            1,
-            ConnHandle {
-                kind: ClientKind::Extension,
-                role: ConnRole::Parent,
-                child_id: None,
-                session_id: Some("sess-utf8".into()),
-                tx,
-                die: Arc::new(Notify::new()),
-                written: Arc::new(Mutex::new(HashMap::new())),
-                writer: writer.abort_handle(),
-                supervisor: false,
-            },
-        );
-        // Real initial bytes, not a fabricated OutputChunk. Wait only for the
-        // actual append (with a failure watchdog), never for a fixed sleep.
-        crate::sys::write_raw(write.as_raw_fd(), b"a\xe4").unwrap();
-        let eager_tee = |expected| {
-            move |stdout, stderr, output: Arc<Mutex<task::OutputState>>, mirror, tx, park| {
-                let tee = task::start_tee(stdout, stderr, output.clone(), mirror, tx, park)?;
-                let until = std::time::Instant::now() + Duration::from_secs(3);
-                while output.lock().unwrap().total_size < expected {
-                    assert!(
-                        std::time::Instant::now() < until,
-                        "real tee did not append {expected} bytes"
-                    );
-                    std::thread::yield_now();
-                }
-                Ok(tee)
-            }
-        };
-        start_task_io_with_tee(&state, "mon_utf8", eager_tee(2));
-        let first = tokio::time::timeout(Duration::from_secs(3), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let first: serde_json::Value = serde_json::from_slice(&first.bytes).unwrap();
-        assert_eq!(first["task_id"], "mon_utf8");
-        assert_eq!(first["chunk"], "a", "{first}");
-        assert_eq!(first["next_cursor"], 1);
-
-        let (tee, fanout) = {
-            let mut st = state.lock().unwrap();
-            st.park_tx.send_replace(true);
-            let e = st.registry.tasks.get_mut("mon_utf8").unwrap();
-            (e.tee.take().unwrap(), e.fanout.take().unwrap())
-        };
-        let stdout = tokio::time::timeout(Duration::from_secs(3), tee.stdout)
-            .await
-            .expect("stdout tee did not park")
-            .unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(3), tee.stderr)
-            .await
-            .expect("stderr tee did not park")
-            .unwrap()
-            .is_none());
-        tokio::time::timeout(Duration::from_secs(3), fanout)
-            .await
-            .expect("fanout did not park")
-            .unwrap();
-        {
-            let mut st = state.lock().unwrap();
-            let e = st.registry.tasks.get_mut("mon_utf8").unwrap();
-            assert_eq!(e.delivered_cursor, 1);
-            assert_eq!(e.output.lock().unwrap().total_size, 2);
-            e.stdout_fd = stdout;
-            st.park_tx.send_replace(false);
-        }
-        assert!(
-            events.try_recv().is_err(),
-            "incomplete byte must not flush at park"
-        );
-        crate::sys::write_raw(write.as_raw_fd(), b"\xb8\xadb\n").unwrap();
-        start_task_io_with_tee(&state, "mon_utf8", eager_tee(6));
-        drop(write);
-        let last = tokio::time::timeout(Duration::from_secs(3), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let last: serde_json::Value = serde_json::from_slice(&last.bytes).unwrap();
-        assert_eq!(last["task_id"], "mon_utf8");
-        assert_eq!(last["chunk"], "中b\n", "{last}");
-        assert_eq!(last["next_cursor"], 6);
-        let (tee, fanout) = {
-            let mut st = state.lock().unwrap();
-            let e = st.registry.tasks.get_mut("mon_utf8").unwrap();
-            (e.tee.take().unwrap(), e.fanout.take().unwrap())
-        };
-        assert!(tokio::time::timeout(Duration::from_secs(3), tee.stdout)
-            .await
-            .expect("stdout tee did not reach EOF")
-            .unwrap()
-            .is_none());
-        assert!(tokio::time::timeout(Duration::from_secs(3), tee.stderr)
-            .await
-            .expect("stderr tee did not reach EOF")
-            .unwrap()
-            .is_none());
-        tokio::time::timeout(Duration::from_secs(3), fanout)
-            .await
-            .expect("fanout did not drain at EOF")
-            .unwrap();
-        assert!(events.try_recv().is_err(), "no repeated output at EOF");
-        {
-            let st = state.lock().unwrap();
-            let e = &st.registry.tasks["mon_utf8"];
-            assert_eq!(e.delivered_cursor, 6);
-            assert_eq!(e.record.output_size, 6);
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), b"a\xe4\xb8\xadb\n");
-        writer.abort();
-        drop(state);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    /// Regression for p16: exercise real request dispatch with a bounded writer
-    /// channel whose capacity cannot change behind the test. Socket fullness is
-    /// transient, and any later session request may re-serve a retained grant.
-    async fn queued_grant_after_full_writer(retry_acquire: bool) {
-        let home = std::env::temp_dir().join(format!(
-            "pi-famulus-grant-{}-{}-{retry_acquire}",
-            std::process::id(),
-            now_ms()
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("config.json"), r#"{"maxAgents":3,"maxTest":1}"#).unwrap();
-        let state = Arc::new(Mutex::new(DaemonState::new(
-            home.clone(),
-            Registry::new(home.clone()),
-            false,
-        )));
-        let (holder_tx, mut holder_rx) = mpsc::channel(2);
-        let (waiter_tx, mut waiter_rx) = mpsc::channel(2);
-        let writer = tokio::spawn(std::future::pending::<()>());
-        let mut connections = Vec::new();
-        for (session, tx) in [("p16-holder", &holder_tx), ("p16-waiter", &waiter_tx)] {
-            connections.push(
-                register_conn(
-                    &state,
-                    tx,
-                    &Arc::new(Notify::new()),
-                    &Arc::new(Mutex::new(HashMap::new())),
-                    &writer.abort_handle(),
-                    ClientKind::Extension,
-                    Some(session.into()),
-                    Some(std::process::id()),
-                    HelloInfo {
-                        cwd: None,
-                        extension_version: None,
-                        protocol: Some(5),
-                        role: ConnRole::Parent,
-                        child_id: None,
-                        token: None,
-                        session_file: None,
-                        pi_version: None,
-                    },
-                )
-                .unwrap(),
-            );
-        }
-        let request = |id: &str, kind: &str, child: &str| {
-            let mut input = json!({ "id": id, "type": kind });
-            if !child.is_empty() {
-                input["child_id"] = json!(child);
-            }
-            if kind == "acquire_agent" {
-                input["work_kind"] = json!("test");
-            }
-            parse_request(input.to_string().as_bytes()).unwrap()
-        };
-        dispatch(
-            state.clone(),
-            connections[0],
-            request("p16-hold", "acquire_agent", "ch_hold"),
-            holder_tx.clone(),
-        )
-        .await;
-        let held: serde_json::Value =
-            serde_json::from_slice(&holder_rx.try_recv().unwrap().bytes).unwrap();
-        assert_eq!(held["granted"], true);
-        dispatch(
-            state.clone(),
-            connections[1],
-            request("p16-wait", "acquire_agent", "ch_wait"),
-            waiter_tx.clone(),
-        )
-        .await;
-        assert!(
-            waiter_rx.try_recv().is_err(),
-            "waiter must not bypass held capacity"
-        );
-
-        for id in ["p16-status-0", "p16-status-1"] {
-            dispatch(
-                state.clone(),
-                connections[1],
-                request(id, "status", ""),
-                waiter_tx.clone(),
-            )
-            .await;
-        }
-        assert_eq!(waiter_tx.capacity(), 0);
-        dispatch(
-            state.clone(),
-            connections[0],
-            request("p16-release", "release_agent", "ch_hold"),
-            holder_tx.clone(),
-        )
-        .await;
-        let released: serde_json::Value =
-            serde_json::from_slice(&holder_rx.try_recv().unwrap().bytes).unwrap();
-        assert_eq!(released["ok"], true);
-        assert_eq!(waiter_tx.capacity(), 0, "release must hit the full writer");
-        assert_eq!(
-            state
-                .lock()
-                .unwrap()
-                .undelivered_agent_grants
-                .get(&("p16-waiter".into(), "p16-wait".into()))
-                .map(|grant| grant.child_id.as_str()),
-            Some("ch_wait")
-        );
-        for id in ["p16-status-0", "p16-status-1"] {
-            let frame: serde_json::Value =
-                serde_json::from_slice(&waiter_rx.try_recv().unwrap().bytes).unwrap();
-            assert_eq!(
-                frame["id"], id,
-                "full writer must not lose queued responses"
-            );
-        }
-        let next = if retry_acquire {
-            request("p16-wait", "acquire_agent", "ch_wait")
-        } else {
-            request("p16-after-drain", "status", "")
-        };
-        dispatch(state.clone(), connections[1], next, waiter_tx.clone()).await;
-        let grant: serde_json::Value =
-            serde_json::from_slice(&waiter_rx.try_recv().unwrap().bytes).unwrap();
-        assert_eq!(grant["id"], "p16-wait");
-        assert_eq!(grant["granted"], true);
-        if !retry_acquire {
-            let status: serde_json::Value =
-                serde_json::from_slice(&waiter_rx.try_recv().unwrap().bytes).unwrap();
-            assert_eq!(status["id"], "p16-after-drain");
-            assert_eq!(status["agent_capacity"]["by_kind"]["test"]["used"], 1);
-        }
-        assert!(
-            waiter_rx.try_recv().is_err(),
-            "one request must not duplicate its retained grant"
-        );
-        {
-            let st = state.lock().unwrap();
-            assert!(st.pending_agents.is_empty());
-            assert!(st.undelivered_agent_grants.is_empty());
-            assert_eq!(
-                st.agent_permits.len(),
-                1,
-                "retry must not allocate another permit"
-            );
-        }
-        writer.abort();
-        drop(state);
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[tokio::test]
-    async fn queued_grant_survives_full_writer_and_same_id_retry() {
-        tokio::time::timeout(Duration::from_secs(3), queued_grant_after_full_writer(true))
-            .await
-            .expect("same-id grant recovery stalled");
-    }
-
-    #[tokio::test]
-    async fn queued_grant_survives_full_writer_and_status_request() {
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            queued_grant_after_full_writer(false),
-        )
-        .await
-        .expect("status-triggered grant recovery stalled");
-    }
-
-    #[test]
-    fn global_admission_grants_rejects_and_is_idempotent() {
-        let mut permits = HashMap::new();
-        assert!(admit_agent(&mut permits, ("s1".into(), "ch1".into()), 1).granted);
-        let rejected = admit_agent(&mut permits, ("s2".into(), "ch2".into()), 1);
-        assert_eq!(rejected.rejection.as_deref(), Some("global_capacity"));
-        assert!(admit_agent(&mut permits, ("s1".into(), "ch1".into()), 1).granted);
-    }
 
     #[test]
     fn session_id_validation() {

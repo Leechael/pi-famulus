@@ -86,7 +86,14 @@ fn stdio_only(limit: i32) -> io::Result<()> {
     // Linux ≥ 5.11: one syscall. Older kernels (ENOSYS / EINVAL) fall back.
     #[cfg(target_os = "linux")]
     {
-        let r = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) };
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
         if r == 0 {
             return Ok(());
         }
@@ -139,7 +146,9 @@ pub fn apply_runner_setup_tokio(cmd: &mut tokio::process::Command, lifeline: i32
     unsafe {
         cmd.pre_exec(move || {
             new_session()?;
-            if libc::dup2(lifeline, RUNNER_LIFELINE_FD) < 0 || libc::dup2(status, RUNNER_STATUS_FD) < 0 {
+            if libc::dup2(lifeline, RUNNER_LIFELINE_FD) < 0
+                || libc::dup2(status, RUNNER_STATUS_FD) < 0
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -245,13 +254,18 @@ pub fn group_members(pgid: u32) -> io::Result<Vec<u32>> {
         let bytes = (buf.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
         // SAFETY: the kernel writes at most `bytes` into `buf`. libproc
         // returns a pid count here (it divides the byte count itself).
-        let n = unsafe { libc::proc_listpgrppids(pgid as libc::pid_t, buf.as_mut_ptr().cast(), bytes) };
+        let n =
+            unsafe { libc::proc_listpgrppids(pgid as libc::pid_t, buf.as_mut_ptr().cast(), bytes) };
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
         let count = n as usize;
         if count < buf.len() {
-            return Ok(buf[..count].iter().filter(|p| **p > 0).map(|p| *p as u32).collect());
+            return Ok(buf[..count]
+                .iter()
+                .filter(|p| **p > 0)
+                .map(|p| *p as u32)
+                .collect());
         }
         buf.resize(buf.len() * 2, 0);
     }
@@ -272,7 +286,12 @@ pub fn group_members(pgid: u32) -> io::Result<Vec<u32>> {
         let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
             continue;
         };
-        if rest.split_whitespace().nth(2).and_then(|g| g.parse::<u32>().ok()) == Some(pgid) {
+        if rest
+            .split_whitespace()
+            .nth(2)
+            .and_then(|g| g.parse::<u32>().ok())
+            == Some(pgid)
+        {
             out.push(pid);
         }
     }
@@ -570,7 +589,10 @@ pub fn kill_pid(pid: u32, sig: i32) -> io::Result<()> {
 fn fd_scan_limit() -> i32 {
     const CAP: i64 = 1 << 16;
     const SLACK: i64 = 64;
-    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     let soft = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
         i64::try_from(rl.rlim_cur).unwrap_or(CAP).min(CAP)
     } else {
@@ -701,7 +723,11 @@ pub fn children_usage() -> io::Result<(u64, u64, u64)> {
     };
     let us = |tv: libc::timeval| (tv.tv_sec.max(0) as u64) * 1_000_000 + tv.tv_usec.max(0) as u64;
     let rss = usage.ru_maxrss.max(0) as u64;
-    let rss_kb = if cfg!(target_os = "macos") || cfg!(target_os = "ios") { rss / 1024 } else { rss };
+    let rss_kb = if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
+        rss / 1024
+    } else {
+        rss
+    };
     Ok((us(usage.ru_utime), us(usage.ru_stime), rss_kb))
 }
 
@@ -730,6 +756,16 @@ pub fn max_rss_bytes() -> u64 {
     }
 }
 
+/// Renice a process group. Non-root Unix nice is one-way (`0 -> 10 -> 19`).
+pub fn set_group_nice(pgid: u32, nice: i32) -> io::Result<()> {
+    let rc = unsafe { libc::setpriority(libc::PRIO_PGRP, pgid as libc::id_t, nice) };
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,7 +779,12 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         // SAFETY: F_SETFL on an fd we just created.
         unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
-        unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) }
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        }
     }
 
     fn eof_within(mut rd: std::fs::File, timeout: std::time::Duration) -> bool {
@@ -795,16 +836,24 @@ mod tests {
         plain.arg("30").kill_on_drop(true);
         let mut runner = command_tokio("/bin/sh");
         runner
-            .args(["-c", "[ -e /dev/fd/3 ] && [ -e /dev/fd/4 ] && echo passed; exec /bin/sleep 30"])
+            .args([
+                "-c",
+                "[ -e /dev/fd/3 ] && [ -e /dev/fd/4 ] && echo passed; exec /bin/sleep 30",
+            ])
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true);
-        apply_runner_setup_tokio(&mut runner, life_write.as_raw_fd(), status_write.as_raw_fd());
+        apply_runner_setup_tokio(
+            &mut runner,
+            life_write.as_raw_fd(),
+            status_write.as_raw_fd(),
+        );
         let mut plain = plain.spawn().unwrap();
         let mut runner = runner.spawn().unwrap();
         drop(wr);
-        let eof = tokio::task::spawn_blocking(move || eof_within(rd, std::time::Duration::from_secs(3)))
-            .await
-            .unwrap();
+        let eof =
+            tokio::task::spawn_blocking(move || eof_within(rd, std::time::Duration::from_secs(3)))
+                .await
+                .unwrap();
         let mut line = String::new();
         let mut stdout = tokio::io::BufReader::new(runner.stdout.take().unwrap());
         let read = tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line);
@@ -812,7 +861,10 @@ mod tests {
         let _ = plain.kill().await;
         let _ = runner.kill().await;
         assert!(eof, "a command_tokio child kept the pipe's write end open");
-        assert_eq!(line, "passed\n", "the runner setup must still pass fds 3 and 4");
+        assert_eq!(
+            line, "passed\n",
+            "the runner setup must still pass fds 3 and 4"
+        );
     }
 
     /// A process we start in a fresh group shows up as that group's member
@@ -826,7 +878,11 @@ mod tests {
         let pid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while group_members(pid).unwrap() != vec![pid] {
-            assert!(std::time::Instant::now() < deadline, "members: {:?}", group_members(pid));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "members: {:?}",
+                group_members(pid)
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         signal_group(pid, SIGKILL).unwrap();
@@ -848,7 +904,10 @@ mod tests {
         let pgid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while group_members(pgid).unwrap().is_empty() {
-            assert!(std::time::Instant::now() < deadline, "busy child never joined its group");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "busy child never joined its group"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let first = group_cpu_ticks_by_pgid(&[pgid]).unwrap();
@@ -857,7 +916,10 @@ mod tests {
         signal_group(pgid, SIGKILL).unwrap();
         let _ = child.wait();
         let (u1, s1) = first.get(&pgid).copied().unwrap_or((0, 0));
-        let (u2, s2) = second.get(&pgid).copied().expect("second sample should see the group");
+        let (u2, s2) = second
+            .get(&pgid)
+            .copied()
+            .expect("second sample should see the group");
         assert!(
             u2.saturating_add(s2) > u1.saturating_add(s1),
             "cpu ticks should grow: {first:?} -> {second:?}"

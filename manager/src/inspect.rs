@@ -80,7 +80,10 @@ pub fn agent_status_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "interrupted")
 }
 
-pub fn agent_output_tokens_per_second(tokens_output: Option<u64>, llm_ms: Option<u64>) -> Option<f64> {
+pub fn agent_output_tokens_per_second(
+    tokens_output: Option<u64>,
+    llm_ms: Option<u64>,
+) -> Option<f64> {
     match (tokens_output, llm_ms) {
         (Some(tokens), Some(ms)) if ms > 0 => Some(tokens as f64 * 1000.0 / ms as f64),
         _ => None,
@@ -99,25 +102,40 @@ pub fn rate_pair(tokens_output: Option<u64>, llm_ms: Option<u64>) -> Option<(u64
 }
 
 /// Pooled output tok/s over [`rate_pair`]s: total tokens / total LLM time.
-pub fn pooled_output_tokens_per_second(pairs: impl IntoIterator<Item = Option<(u64, u64)>>) -> Option<f64> {
+pub fn pooled_output_tokens_per_second(
+    pairs: impl IntoIterator<Item = Option<(u64, u64)>>,
+) -> Option<f64> {
     let (tokens, ms) = pairs
         .into_iter()
         .flatten()
-        .fold((0u64, 0u64), |(t, m), (pt, pm)| (t.saturating_add(pt), m.saturating_add(pm)));
+        .fold((0u64, 0u64), |(t, m), (pt, pm)| {
+            (t.saturating_add(pt), m.saturating_add(pm))
+        });
     agent_output_tokens_per_second(Some(tokens), Some(ms))
 }
 
 fn token_count_label(value: Option<u64>) -> String {
-    value.map(|n| n.to_string()).unwrap_or_else(|| "unavailable".into())
+    value
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "unavailable".into())
 }
 
-fn sum_agent_field(agents: &[AgentRecord], field: impl Fn(&AgentRecord) -> Option<u64>) -> Option<u64> {
-    agents.iter().try_fold(0u64, |sum, agent| sum.checked_add(field(agent)?))
+fn sum_agent_field(
+    agents: &[AgentRecord],
+    field: impl Fn(&AgentRecord) -> Option<u64>,
+) -> Option<u64> {
+    agents
+        .iter()
+        .try_fold(0u64, |sum, agent| sum.checked_add(field(agent)?))
 }
 
 impl AgentRecord {
     pub fn title(&self) -> String {
-        let model = self.model.as_deref().map(|m| format!(" {m}")).unwrap_or_default();
+        let model = self
+            .model
+            .as_deref()
+            .map(|m| format!(" {m}"))
+            .unwrap_or_default();
         format!("{} ({}){model}", self.name, self.agent)
     }
 
@@ -182,10 +200,19 @@ fn warm_hosted_ids(home: &Path) -> HashSet<String> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let residency = value.get("residency").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(child_id) = value.get("child_id").and_then(|v| v.as_str()) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let residency = value
+            .get("residency")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let Some(child_id) = value.get("child_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
         if residency == "warm" {
             out.insert(child_id.to_string());
         }
@@ -212,7 +239,9 @@ pub fn load_agent_records(home: &Path, connected: &HashSet<String>) -> Vec<Agent
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&p) else { continue };
+            let Ok(bytes) = std::fs::read(&p) else {
+                continue;
+            };
             let Ok(mut rec) = serde_json::from_slice::<AgentRecord>(&bytes) else {
                 continue;
             };
@@ -304,7 +333,11 @@ pub async fn snapshot(home: &Path, live: Live) -> Result<Snapshot, String> {
     let mut tasks = tasks;
     if daemon.is_some() {
         let known: HashSet<String> = tasks.iter().map(|t| t.task_id.clone()).collect();
-        tasks.extend(registry::load_all_records(home).into_iter().filter(|t| !known.contains(&t.task_id)));
+        tasks.extend(
+            registry::load_all_records(home)
+                .into_iter()
+                .filter(|t| !known.contains(&t.task_id)),
+        );
     }
     let connected: HashSet<String> = daemon
         .as_ref()
@@ -368,11 +401,19 @@ fn session_views(home: &Path, daemon: Option<&StatusOk>) -> BTreeMap<String, Ses
                 }
                 v.last_seen = Some(v.last_seen.map_or(e.ts, |l| l.max(e.ts)));
                 if e.ty == "session.connect" {
-                    v.pi_pid = e.raw.get("pi_pid").and_then(|x| x.as_u64()).map(|x| x as u32);
+                    v.pi_pid = e
+                        .raw
+                        .get("pi_pid")
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as u32);
                     if let Some(c) = e.raw.get("cwd").and_then(|x| x.as_str()) {
                         v.cwd = Some(c.to_string());
                     }
-                    v.protocol = e.raw.get("protocol").and_then(|x| x.as_u64()).map(|x| x as u32);
+                    v.protocol = e
+                        .raw
+                        .get("protocol")
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as u32);
                     v.extension_version = e
                         .raw
                         .get("extension_version")
@@ -385,10 +426,12 @@ fn session_views(home: &Path, daemon: Option<&StatusOk>) -> BTreeMap<String, Ses
     }
     if let Some(d) = daemon {
         for s in &d.sessions {
-            let v = out.entry(s.session_id.clone()).or_insert_with(|| SessionView {
-                session_id: s.session_id.clone(),
-                ..Default::default()
-            });
+            let v = out
+                .entry(s.session_id.clone())
+                .or_insert_with(|| SessionView {
+                    session_id: s.session_id.clone(),
+                    ..Default::default()
+                });
             v.pi_pid = Some(s.pi_pid);
             if s.cwd.is_some() {
                 v.cwd = s.cwd.clone();
@@ -526,7 +569,10 @@ fn incident_folder_title(cmd: &str) -> Option<String> {
     for part in cmd.split('/') {
         let part = part.trim();
         let b = part.as_bytes();
-        if b.len() > 11 && b[4] == b'-' && b[7] == b'-' && b[10] == b'-'
+        if b.len() > 11
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[10] == b'-'
             && b[..4].iter().all(|c| c.is_ascii_digit())
             && b[5..7].iter().all(|c| c.is_ascii_digit())
             && b[8..10].iter().all(|c| c.is_ascii_digit())
@@ -548,7 +594,11 @@ fn ssh_watch_title(cmd: &str) -> Option<String> {
         .split_whitespace()
         .find(|w| w.contains('@'))
         .map(|w| w.rsplit('@').next().unwrap_or(w))?;
-    let remote = cmd.split('\'').nth(1).or_else(|| cmd.split('"').nth(1)).unwrap_or("");
+    let remote = cmd
+        .split('\'')
+        .nth(1)
+        .or_else(|| cmd.split('"').nth(1))
+        .unwrap_or("");
     let hint = remote_watch_hint(remote);
     Some(match hint {
         Some(h) => format!("{h} @{host}"),
@@ -574,7 +624,11 @@ fn heartbeat_title(cmd: &str) -> Option<String> {
         return None;
     }
     let after = cmd.split("sleep").nth(1)?;
-    let n: u64 = after.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()?;
+    let n: u64 = after
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())?
+        .parse()
+        .ok()?;
     if n >= 60 && n.is_multiple_of(60) {
         Some(format!("tick every {}m", n / 60))
     } else {
@@ -584,7 +638,10 @@ fn heartbeat_title(cmd: &str) -> Option<String> {
 
 fn compact_command_head(line: &str) -> String {
     let mut toks = line.split_whitespace().peekable();
-    while toks.peek().is_some_and(|t| t.contains('=') && !t.starts_with('-')) {
+    while toks
+        .peek()
+        .is_some_and(|t| t.contains('=') && !t.starts_with('-'))
+    {
         toks.next();
     }
     let rest: Vec<&str> = toks.take(4).collect();
@@ -652,7 +709,12 @@ pub fn task_row(t: &TaskRecord, now: u64) -> Row {
 /// `active_at` is the caller's choice: `a.started_at` is cheap and right for
 /// rows that will not survive filtering, `agent_active_at` (a transcript
 /// read) is right for rows about to be shown.
-pub fn agent_row(a: &AgentRecord, sessions: &BTreeMap<String, SessionView>, now: u64, active_at: Option<u64>) -> Row {
+pub fn agent_row(
+    a: &AgentRecord,
+    sessions: &BTreeMap<String, SessionView>,
+    now: u64,
+    active_at: Option<u64>,
+) -> Row {
     let end = a.ended_at.unwrap_or(now);
     Row {
         id: a.child_id.clone(),
@@ -666,7 +728,10 @@ pub fn agent_row(a: &AgentRecord, sessions: &BTreeMap<String, SessionView>, now:
         duration_ms: a.started_at.map(|s| end.saturating_sub(s)),
         exit_code: None,
         signal: None,
-        end_reason: a.end_reason.clone().or_else(|| a.stale.then(|| "session-gone".to_string())),
+        end_reason: a
+            .end_reason
+            .clone()
+            .or_else(|| a.stale.then(|| "session-gone".to_string())),
         title: a.title(),
         work_kind: None,
         cpu_user_ms: None,
@@ -693,14 +758,22 @@ pub fn agent_row(a: &AgentRecord, sessions: &BTreeMap<String, SessionView>, now:
 /// (`sort_rows`) so a transcript is read once per row actually shown.
 pub fn all_rows(snap: &Snapshot) -> Vec<Row> {
     let mut rows: Vec<Row> = snap.tasks.iter().map(|t| task_row(t, snap.now)).collect();
-    rows.extend(snap.agents.iter().map(|a| agent_row(a, &snap.sessions, snap.now, a.started_at)));
+    rows.extend(
+        snap.agents
+            .iter()
+            .map(|a| agent_row(a, &snap.sessions, snap.now, a.started_at)),
+    );
     rows
 }
 
 /// Running first, then finished; each newest first.
 pub fn sort_rows(rows: &mut [Row]) {
     rows.sort_by(|a, b| {
-        (!a.running, std::cmp::Reverse(a.active_at), &a.id).cmp(&(!b.running, std::cmp::Reverse(b.active_at), &b.id))
+        (!a.running, std::cmp::Reverse(a.active_at), &a.id).cmp(&(
+            !b.running,
+            std::cmp::Reverse(b.active_at),
+            &b.id,
+        ))
     });
 }
 
@@ -748,7 +821,12 @@ pub struct LsOpts {
 /// Terminal columns when stdout is a tty (COLUMNS env wins over TIOCGWINSZ).
 fn term_width() -> Option<usize> {
     let tty = crate::sys::stdout_tty_columns()?;
-    Some(std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(tty))
+    Some(
+        std::env::var("COLUMNS")
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(tty),
+    )
 }
 
 pub fn normalize_dir(d: &str) -> String {
@@ -792,7 +870,11 @@ pub fn filter_rows(
     let mut rows: Vec<Row> = rows
         .into_iter()
         .filter(|r| r.running || (o.all && connected.contains(&r.session_id)))
-        .filter(|r| o.session.as_ref().is_none_or(|p| r.session_id.starts_with(p.as_str())))
+        .filter(|r| {
+            o.session
+                .as_ref()
+                .is_none_or(|p| r.session_id.starts_with(p.as_str()))
+        })
         .filter(|r| match (&dir, &r.cwd) {
             (None, _) => true,
             (Some(d), Some(c)) => under_dir(c, d),
@@ -800,7 +882,8 @@ pub fn filter_rows(
         })
         .collect();
     if rows.iter().any(|r| r.kind == "agent") {
-        let by_id: HashMap<&str, &AgentRecord> = agents.iter().map(|a| (a.child_id.as_str(), a)).collect();
+        let by_id: HashMap<&str, &AgentRecord> =
+            agents.iter().map(|a| (a.child_id.as_str(), a)).collect();
         for r in rows.iter_mut().filter(|r| r.kind == "agent") {
             if let Some(a) = by_id.get(r.id.as_str()) {
                 r.active_at = agent_active_at(a, home);
@@ -812,14 +895,20 @@ pub fn filter_rows(
 }
 
 pub const LS_COLUMNS: [&str; 14] = [
-    "ID", "KIND", "SESSION", "CWD", "STATUS", "TIME", "DUR", "CPU", "CORES", "NOW", "SAMPLE", "EXIT", "REASON", "TITLE",
+    "ID", "KIND", "SESSION", "CWD", "STATUS", "TIME", "DUR", "CPU", "CORES", "NOW", "SAMPLE",
+    "EXIT", "REASON", "TITLE",
 ];
 /// Columns before TITLE.
 const LS_FIXED: usize = LS_COLUMNS.len() - 1;
 
 /// Render the ls table. TITLE is truncated to fit `width` (display columns,
 /// CJK-aware); without a terminal it is capped at 60 columns.
-pub fn render_ls(rows: &[Row], prefixes: &HashMap<String, String>, now: u64, width: Option<usize>) -> Vec<String> {
+pub fn render_ls(
+    rows: &[Row],
+    prefixes: &HashMap<String, String>,
+    now: u64,
+    width: Option<usize>,
+) -> Vec<String> {
     let cells: Vec<[String; LS_FIXED]> = rows
         .iter()
         .map(|r| {
@@ -831,22 +920,37 @@ pub fn render_ls(rows: &[Row], prefixes: &HashMap<String, String>, now: u64, wid
             [
                 r.id.clone(),
                 r.kind.clone(),
-                prefixes.get(&r.session_id).cloned().unwrap_or_else(|| r.session_id.clone()),
+                prefixes
+                    .get(&r.session_id)
+                    .cloned()
+                    .unwrap_or_else(|| r.session_id.clone()),
                 fmt::truncate_width_left(&fmt::tilde(r.cwd.as_deref().unwrap_or("-")), 24),
                 r.status.clone(),
-                r.active_at.map(|s| fmt::short_time(s, now)).unwrap_or_else(|| "-".into()),
-                r.duration_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into()),
+                r.active_at
+                    .map(|s| fmt::short_time(s, now))
+                    .unwrap_or_else(|| "-".into()),
+                r.duration_ms
+                    .map(fmt::human_duration)
+                    .unwrap_or_else(|| "-".into()),
                 cpu_text(cpu),
                 cores_text(cpu, r.duration_ms.unwrap_or(0)),
                 if r.live_cpu_stale {
                     "stale".into()
                 } else {
-                    r.live_cpu_percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "-".into())
+                    r.live_cpu_percent
+                        .map(|p| format!("{p:.0}%"))
+                        .unwrap_or_else(|| "-".into())
                 },
                 if r.running {
                     r.live_cpu_sampled_at
                         .map(|t| fmt::short_time(t, now))
-                        .unwrap_or_else(|| if r.live_cpu_stale { "never".into() } else { "-".into() })
+                        .unwrap_or_else(|| {
+                            if r.live_cpu_stale {
+                                "never".into()
+                            } else {
+                                "-".into()
+                            }
+                        })
                 } else {
                     "-".into()
                 },
@@ -855,7 +959,10 @@ pub fn render_ls(rows: &[Row], prefixes: &HashMap<String, String>, now: u64, wid
             ]
         })
         .collect();
-    let mut widths: Vec<usize> = LS_COLUMNS[..LS_FIXED].iter().map(|h| fmt::display_width(h)).collect();
+    let mut widths: Vec<usize> = LS_COLUMNS[..LS_FIXED]
+        .iter()
+        .map(|h| fmt::display_width(h))
+        .collect();
     for c in &cells {
         for (i, v) in c.iter().enumerate() {
             widths[i] = widths[i].max(fmt::display_width(v));
@@ -888,21 +995,36 @@ pub fn render_ls(rows: &[Row], prefixes: &HashMap<String, String>, now: u64, wid
 pub async fn cmd_ls(home: &Path, o: LsOpts) -> Result<(), String> {
     let snap = snapshot(home, Live::Spawn).await?;
     warn_if_older_daemon(&snap);
-    let mut rows = filter_rows(all_rows(&snap), &o, snap.now, &snap.connected, &snap.agents, home)?;
+    let mut rows = filter_rows(
+        all_rows(&snap),
+        &o,
+        snap.now,
+        &snap.connected,
+        &snap.agents,
+        home,
+    )?;
     sort_rows(&mut rows);
     if o.json {
         outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
         return Ok(());
     }
     if rows.is_empty() {
-        match (o.all, o.session.is_some() || o.cwd.is_some() || o.since.is_some()) {
+        match (
+            o.all,
+            o.session.is_some() || o.cwd.is_some() || o.since.is_some(),
+        ) {
             (false, _) => outln!("nothing running (--all adds finished work)"),
             (true, true) => outln!("no tasks"),
             (true, false) => outln!("no tasks in connected sessions"),
         }
         return Ok(());
     }
-    let prefixes = session_prefixes(snap.sessions.keys().map(|s| s.as_str()).chain(rows.iter().map(|r| r.session_id.as_str())));
+    let prefixes = session_prefixes(
+        snap.sessions
+            .keys()
+            .map(|s| s.as_str())
+            .chain(rows.iter().map(|r| r.session_id.as_str())),
+    );
     for l in render_ls(&rows, &prefixes, snap.now, term_width()) {
         outln!("{l}");
     }
@@ -922,7 +1044,11 @@ pub enum Target {
 pub fn resolve(snap: &Snapshot, typed: &str) -> Result<Target, String> {
     let mut known: Vec<String> = snap.tasks.iter().map(|t| t.task_id.clone()).collect();
     known.extend(snap.agents.iter().map(|a| a.child_id.clone()));
-    let mut runs: Vec<String> = snap.agents.iter().filter_map(|a| a.run_id.clone()).collect();
+    let mut runs: Vec<String> = snap
+        .agents
+        .iter()
+        .filter_map(|a| a.run_id.clone())
+        .collect();
     runs.sort();
     runs.dedup();
     known.extend(runs.iter().cloned());
@@ -949,7 +1075,11 @@ pub fn resolve(snap: &Snapshot, typed: &str) -> Result<Target, String> {
 /// Events of every session mentioning `id` (as `id`, in `ids[]`, or as
 /// `child_id`), time-ordered.
 fn events_for(home: &Path, id: &str) -> Vec<EventLine> {
-    let mut out: Vec<EventLine> = read_all_events(home, None).0.into_iter().filter(|e| event_mentions(e, id)).collect();
+    let mut out: Vec<EventLine> = read_all_events(home, None)
+        .0
+        .into_iter()
+        .filter(|e| event_mentions(e, id))
+        .collect();
     out.sort_by_key(|e| e.ts);
     out
 }
@@ -969,7 +1099,10 @@ fn last_lines(path: &Path, n: usize) -> Vec<String> {
     };
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(n)..].iter().map(|s| s.to_string()).collect()
+    lines[lines.len().saturating_sub(n)..]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn kv(k: &str, v: impl AsRef<str>) {
@@ -1041,7 +1174,11 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
             kv("id", &t.task_id);
             kv("kind", &r.kind);
             kv("work", work_kind(&t));
-            let exit = if r.running { String::new() } else { format!(" ({})", exit_col(&r)) };
+            let exit = if r.running {
+                String::new()
+            } else {
+                format!(" ({})", exit_col(&r))
+            };
             kv("status", format!("{}{exit}", r.status));
             if let Some(reason) = &t.end_reason {
                 kv("reason", reason);
@@ -1053,7 +1190,9 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
                     "{} ({}, pi pid {})",
                     t.session_id,
                     s.map(|s| s.state.as_str()).unwrap_or("unknown"),
-                    s.and_then(|s| s.pi_pid).map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+                    s.and_then(|s| s.pi_pid)
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".into())
                 ),
             );
             let mut lines = t.command.lines();
@@ -1063,13 +1202,23 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
             }
             kv("cwd", fmt::tilde(&t.cwd));
             kv("pid", t.pid.to_string());
-            kv("started", format!("{} ({})", fmt::datetime(t.started_at), fmt::ago(t.started_at, now)));
+            kv(
+                "started",
+                format!(
+                    "{} ({})",
+                    fmt::datetime(t.started_at),
+                    fmt::ago(t.started_at, now)
+                ),
+            );
             if let Some(e) = t.ended_at {
                 kv("ended", fmt::datetime(e));
             }
             kv("duration", fmt::human_duration(r.duration_ms.unwrap_or(0)));
             if r.running {
-                let last_sample = t.live_cpu_sampled_at.map(fmt::datetime).unwrap_or_else(|| "never".into());
+                let last_sample = t
+                    .live_cpu_sampled_at
+                    .map(fmt::datetime)
+                    .unwrap_or_else(|| "never".into());
                 let sample_state = if t.live_cpu_stale {
                     "unavailable"
                 } else if t.live_cpu_sampled_at.is_some() {
@@ -1078,7 +1227,10 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
                     "not sampled yet"
                 };
                 if let Some(c) = cpu_ms(t.live_cpu_user_ms, t.live_cpu_sys_ms) {
-                    let current = t.live_cpu_percent.map(|p| format!(", now {p:.0}%")).unwrap_or_default();
+                    let current = t
+                        .live_cpu_percent
+                        .map(|p| format!(", now {p:.0}%"))
+                        .unwrap_or_default();
                     kv(
                         "cpu",
                         format!(
@@ -1089,7 +1241,10 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
                         ),
                     );
                 }
-                kv("cpu sample", format!("{sample_state} (last successful sample {last_sample})"));
+                kv(
+                    "cpu sample",
+                    format!("{sample_state} (last successful sample {last_sample})"),
+                );
             } else {
                 match cpu_ms(t.cpu_user_ms, t.cpu_sys_ms) {
                     Some(c) => kv(
@@ -1107,7 +1262,13 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
                 }
             }
             if let Some(b) = t.backgrounded_at {
-                kv("backgrounded", format!("after {}", fmt::human_duration(b.saturating_sub(t.started_at))));
+                kv(
+                    "backgrounded",
+                    format!(
+                        "after {}",
+                        fmt::human_duration(b.saturating_sub(t.started_at))
+                    ),
+                );
             }
             if let Some(o) = &t.origin {
                 let by = match (&o.child_id, &o.run_id) {
@@ -1117,7 +1278,10 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
                 };
                 kv("spawned by", by);
             }
-            kv("output", format!("{} ({} bytes)", fmt::tilde(&t.output_path), t.output_size));
+            kv(
+                "output",
+                format!("{} ({} bytes)", fmt::tilde(&t.output_path), t.output_size),
+            );
             kv("stderr", fmt::tilde(&err_path.to_string_lossy()));
             if let Some(w) = wake_summary(&evs) {
                 kv("wake", w);
@@ -1131,7 +1295,10 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
             let shells: Vec<&TaskRecord> = snap
                 .tasks
                 .iter()
-                .filter(|t| t.origin.as_ref().and_then(|o| o.child_id.as_deref()) == Some(a.child_id.as_str()))
+                .filter(|t| {
+                    t.origin.as_ref().and_then(|o| o.child_id.as_deref())
+                        == Some(a.child_id.as_str())
+                })
                 .collect();
             let transcript = a.transcript_path(home);
             let evs = events_for(home, &a.child_id);
@@ -1153,17 +1320,27 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
             if let Some(run) = &a.run_id {
                 kv("run", run);
             }
-            let reason = r.end_reason.as_deref().map(|x| format!(" ({x})")).unwrap_or_default();
+            let reason = r
+                .end_reason
+                .as_deref()
+                .map(|x| format!(" ({x})"))
+                .unwrap_or_default();
             kv("status", format!("{}{reason}", a.status));
             if a.stale {
-                kv("note", "record says running but its session is gone; the child cannot be alive");
+                kv(
+                    "note",
+                    "record says running but its session is gone; the child cannot be alive",
+                );
             }
             if let Some(e) = &a.error {
                 kv("error", e);
             }
             kv("session", &a.session_id);
             if let Some(s) = a.started_at {
-                kv("started", format!("{} ({})", fmt::datetime(s), fmt::ago(s, now)));
+                kv(
+                    "started",
+                    format!("{} ({})", fmt::datetime(s), fmt::ago(s, now)),
+                );
             }
             if let Some(e) = a.ended_at {
                 kv("ended", fmt::datetime(e));
@@ -1174,19 +1351,42 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
             if let Some(n) = a.tool_calls {
                 kv("tool calls", n.to_string());
             }
-            if a.tokens_input.is_some() || a.tokens_output.is_some() || a.tokens_cache_read.is_some() || a.tokens_cache_write.is_some() {
+            if a.tokens_input.is_some()
+                || a.tokens_output.is_some()
+                || a.tokens_cache_read.is_some()
+                || a.tokens_cache_write.is_some()
+            {
                 let cache = if a.tokens_cache_read.is_some() || a.tokens_cache_write.is_some() {
-                    format!(" (cache read {} / write {})", token_count_label(a.tokens_cache_read), token_count_label(a.tokens_cache_write))
+                    format!(
+                        " (cache read {} / write {})",
+                        token_count_label(a.tokens_cache_read),
+                        token_count_label(a.tokens_cache_write)
+                    )
                 } else {
                     String::new()
                 };
                 let rate = agent_output_tokens_per_second(a.tokens_output, a.llm_ms)
                     .map(|v| format!(" ({v:.1} output tok/s of LLM time)"))
                     .unwrap_or_default();
-                kv("tokens", format!("{} input / {} output{cache}{rate}", token_count_label(a.tokens_input), token_count_label(a.tokens_output)));
+                kv(
+                    "tokens",
+                    format!(
+                        "{} input / {} output{cache}{rate}",
+                        token_count_label(a.tokens_input),
+                        token_count_label(a.tokens_output)
+                    ),
+                );
             }
-            if a.llm_ms.is_some() || a.tool_ms.is_some() || a.queue_ms.is_some() || a.wall_other_ms.is_some() {
-                let approx = if a.wall_approximate { " (approximate; unclassified segments are not attributed)" } else { "" };
+            if a.llm_ms.is_some()
+                || a.tool_ms.is_some()
+                || a.queue_ms.is_some()
+                || a.wall_other_ms.is_some()
+            {
+                let approx = if a.wall_approximate {
+                    " (approximate; unclassified segments are not attributed)"
+                } else {
+                    ""
+                };
                 kv(
                     "wall split",
                     format!(
@@ -1225,11 +1425,18 @@ pub async fn cmd_show(home: &Path, typed: &str, json_out: bool) -> Result<(), St
         }
         Target::Run(run, kids) => {
             if json_out {
-                outln!("{}", serde_json::to_string_pretty(&json!({"run_id": run, "children": kids})).unwrap());
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"run_id": run, "children": kids}))
+                        .unwrap()
+                );
                 return Ok(());
             }
             kv("run", &run);
-            let rows: Vec<Row> = kids.iter().map(|a| agent_row(a, &snap.sessions, now, agent_active_at(a, home))).collect();
+            let rows: Vec<Row> = kids
+                .iter()
+                .map(|a| agent_row(a, &snap.sessions, now, agent_active_at(a, home)))
+                .collect();
             let done = rows.iter().filter(|r| !r.running).count();
             kv("children", format!("{} ({} finished)", rows.len(), done));
             let prefixes = session_prefixes(rows.iter().map(|r| r.session_id.as_str()));
@@ -1258,10 +1465,23 @@ pub struct TranscriptTurn {
 
 /// Parse one transcript line. `None` hides it (system/preamble unless `full`).
 /// Transcript lines: {role, text, tool?, args?, isError?, ts?}.
-pub fn parse_transcript_line(line: &str, full: bool, prompt_head: Option<&str>, first_user: &mut bool) -> Option<TranscriptTurn> {
+pub fn parse_transcript_line(
+    line: &str,
+    full: bool,
+    prompt_head: Option<&str>,
+    first_user: &mut bool,
+) -> Option<TranscriptTurn> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
-    let role = v.get("role").and_then(|r| r.as_str()).unwrap_or("?").to_string();
-    let mut text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let role = v
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or("?")
+        .to_string();
+    let mut text = v
+        .get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
     let ts = v.get("ts").and_then(|t| t.as_u64());
     let error = v
         .get("isError")
@@ -1271,7 +1491,10 @@ pub fn parse_transcript_line(line: &str, full: bool, prompt_head: Option<&str>, 
     if !full && (role == "system" || v.get("preamble").and_then(|p| p.as_bool()) == Some(true)) {
         return None;
     }
-    let tool = v.get("tool").and_then(|t| t.as_str()).map(|s| s.to_string());
+    let tool = v
+        .get("tool")
+        .and_then(|t| t.as_str())
+        .map(|s| s.to_string());
     let args = match v.get("args") {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(other) if !other.is_null() => Some(other.to_string()),
@@ -1301,7 +1524,12 @@ pub fn parse_transcript_line(line: &str, full: bool, prompt_head: Option<&str>, 
 
 /// Render one transcript line. `None` hides it (system/preamble lines unless
 /// `full`). Transcript lines: {role, text, tool?, args?, isError?, ts?}.
-pub fn render_transcript_line(line: &str, full: bool, prompt_head: Option<&str>, first_user: &mut bool) -> Option<String> {
+pub fn render_transcript_line(
+    line: &str,
+    full: bool,
+    prompt_head: Option<&str>,
+    first_user: &mut bool,
+) -> Option<String> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let role = v.get("role").and_then(|r| r.as_str()).unwrap_or("?");
     let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
@@ -1325,7 +1553,11 @@ pub fn render_transcript_line(line: &str, full: bool, prompt_head: Option<&str>,
             None => String::new(),
         };
         let mark = if is_err { " ✗" } else { "" };
-        let body = if text.is_empty() { String::new() } else { format!(" → {text}") };
+        let body = if text.is_empty() {
+            String::new()
+        } else {
+            format!(" → {text}")
+        };
         return Some(format!("{ts}tool {tool}({args}){mark}{body}"));
     }
     let mut text = text.to_string();
@@ -1348,16 +1580,30 @@ pub async fn cmd_agent(home: &Path, typed: &str, full: bool, follow: bool) -> Re
     let a = match resolve(&snap, typed)? {
         Target::Agent(a) => a,
         Target::Task(t) => {
-            return Err(format!("{} is a {} task, not an agent (use `show` or `log`)", t.task_id, status_str(&t.kind)))
+            return Err(format!(
+                "{} is a {} task, not an agent (use `show` or `log`)",
+                t.task_id,
+                status_str(&t.kind)
+            ))
         }
-        Target::Run(r, _) => return Err(format!("{r} is a run; pick one of its children (`show {r}`)")),
+        Target::Run(r, _) => {
+            return Err(format!(
+                "{r} is a run; pick one of its children (`show {r}`)"
+            ))
+        }
     };
     print_transcript(home, &a, full, follow, usize::MAX).await
 }
 
 /// Render an agent transcript (last `lines` rendered lines), optionally
 /// following it as it grows.
-pub async fn print_transcript(home: &Path, a: &AgentRecord, full: bool, follow: bool, lines: usize) -> Result<(), String> {
+pub async fn print_transcript(
+    home: &Path,
+    a: &AgentRecord,
+    full: bool,
+    follow: bool,
+    lines: usize,
+) -> Result<(), String> {
     let path = a.transcript_path(home);
     let mut first_user = true;
     let mut offset = 0u64;
@@ -1372,12 +1618,18 @@ pub async fn print_transcript(home: &Path, a: &AgentRecord, full: bool, follow: 
         };
         pending.push_str(rest);
         for l in complete.lines() {
-            if let Some(r) = render_transcript_line(l, full, a.prompt_head.as_deref(), &mut first_user) {
+            if let Some(r) =
+                render_transcript_line(l, full, a.prompt_head.as_deref(), &mut first_user)
+            {
                 rendered.push(r);
             }
         }
     } else if !follow {
-        return Err(format!("no transcript for {} at {}", a.child_id, path.display()));
+        return Err(format!(
+            "no transcript for {} at {}",
+            a.child_id,
+            path.display()
+        ));
     }
     for r in &rendered[rendered.len().saturating_sub(lines)..] {
         outln!("{r}");
@@ -1387,17 +1639,22 @@ pub async fn print_transcript(home: &Path, a: &AgentRecord, full: bool, follow: 
     }
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
         if meta.len() <= offset {
             continue;
         }
-        let (bytes, next) = crate::task::read_file_range(&path, offset, (meta.len() - offset) as usize)
-            .map_err(|e| e.to_string())?;
+        let (bytes, next) =
+            crate::task::read_file_range(&path, offset, (meta.len() - offset) as usize)
+                .map_err(|e| e.to_string())?;
         offset = next;
         pending.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(i) = pending.find('\n') {
             let l: String = pending.drain(..=i).collect();
-            if let Some(r) = render_transcript_line(&l, full, a.prompt_head.as_deref(), &mut first_user) {
+            if let Some(r) =
+                render_transcript_line(&l, full, a.prompt_head.as_deref(), &mut first_user)
+            {
                 outln!("{r}");
             }
         }
@@ -1433,7 +1690,9 @@ fn read_all_events(
                 continue;
             }
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let evs = events::parse_bytes(&bytes[..complete], sid.as_deref());
         let lines = bytes[..complete].iter().filter(|b| **b == b'\n').count();
@@ -1498,7 +1757,10 @@ pub async fn cmd_events(home: &Path, o: EventsOpts) -> Result<(), String> {
     if bad > 0 {
         eprintln!("note: skipped {bad} malformed event line(s)");
     }
-    let mut sids: Vec<String> = events::all_event_files(home).into_iter().filter_map(|(_, s)| s).collect();
+    let mut sids: Vec<String> = events::all_event_files(home)
+        .into_iter()
+        .filter_map(|(_, s)| s)
+        .collect();
     let prefixes = session_prefixes(sids.iter().map(|s| s.as_str()));
     for e in evs.iter().filter(|e| keep(e)) {
         if o.json {
@@ -1517,11 +1779,16 @@ pub async fn cmd_events(home: &Path, o: EventsOpts) -> Result<(), String> {
         let mut batch = Vec::new();
         for (p, sid) in events::all_event_files(home) {
             if let Some(prefix) = &o.session {
-                if !sid.as_deref().is_some_and(|s| s.starts_with(prefix.as_str())) {
+                if !sid
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(prefix.as_str()))
+                {
                     continue;
                 }
             }
-            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
             let off = offsets.entry(p.clone()).or_insert(0);
             if meta.len() < *off {
                 *off = 0;
@@ -1529,11 +1796,17 @@ pub async fn cmd_events(home: &Path, o: EventsOpts) -> Result<(), String> {
             if meta.len() == *off {
                 continue;
             }
-            let Ok((bytes, _)) = crate::task::read_file_range(&p, *off, (meta.len() - *off) as usize) else {
+            let Ok((bytes, _)) =
+                crate::task::read_file_range(&p, *off, (meta.len() - *off) as usize)
+            else {
                 continue;
             };
             // Consume only complete lines; a partial last line waits.
-            let complete = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+            let complete = bytes
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
             *off += complete as u64;
             batch.extend(events::parse_bytes(&bytes[..complete], sid.as_deref()));
         }
@@ -1574,12 +1847,26 @@ pub async fn cmd_sessions(home: &Path, json_out: bool) -> Result<(), String> {
         .sessions
         .values()
         .map(|v| {
-            let tasks: Vec<&TaskRecord> = snap.tasks.iter().filter(|t| t.session_id == v.session_id).collect();
-            let agents: Vec<&AgentRecord> = snap.agents.iter().filter(|a| a.session_id == v.session_id).collect();
+            let tasks: Vec<&TaskRecord> = snap
+                .tasks
+                .iter()
+                .filter(|t| t.session_id == v.session_id)
+                .collect();
+            let agents: Vec<&AgentRecord> = snap
+                .agents
+                .iter()
+                .filter(|a| a.session_id == v.session_id)
+                .collect();
             SessionRow {
                 view: v,
-                running: tasks.iter().filter(|t| t.status == TaskStatus::Running).count()
-                    + agents.iter().filter(|a| !agent_status_terminal(&a.status)).count(),
+                running: tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Running)
+                    .count()
+                    + agents
+                        .iter()
+                        .filter(|a| !agent_status_terminal(&a.status))
+                        .count(),
                 tasks: tasks.len(),
                 agents: agents.len(),
             }
@@ -1598,19 +1885,44 @@ pub async fn cmd_sessions(home: &Path, json_out: bool) -> Result<(), String> {
         return Ok(());
     }
     let prefixes = session_prefixes(snap.sessions.keys().map(|s| s.as_str()));
-    let header = ["SESSION", "PI_PID", "STATE", "CWD", "SINCE", "LAST_SEEN", "RUNNING", "TASKS", "AGENTS"];
+    let header = [
+        "SESSION",
+        "PI_PID",
+        "STATE",
+        "CWD",
+        "SINCE",
+        "LAST_SEEN",
+        "RUNNING",
+        "TASKS",
+        "AGENTS",
+    ];
     let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
             vec![
-                prefixes.get(&r.view.session_id).cloned().unwrap_or_default(),
-                r.view.pi_pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                prefixes
+                    .get(&r.view.session_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                r.view
+                    .pi_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".into()),
                 r.view.state.clone(),
                 fmt::truncate_width_left(&fmt::tilde(r.view.cwd.as_deref().unwrap_or("-")), 32),
-                r.view.since.map(|s| fmt::short_time(s, snap.now)).unwrap_or_else(|| "-".into()),
+                r.view
+                    .since
+                    .map(|s| fmt::short_time(s, snap.now))
+                    .unwrap_or_else(|| "-".into()),
                 r.view
                     .last_seen
-                    .map(|s| if r.view.state == "connected" { "now".into() } else { fmt::ago(s, snap.now) })
+                    .map(|s| {
+                        if r.view.state == "connected" {
+                            "now".into()
+                        } else {
+                            fmt::ago(s, snap.now)
+                        }
+                    })
                     .unwrap_or_else(|| "-".into()),
                 r.running.to_string(),
                 r.tasks.to_string(),
@@ -1645,16 +1957,26 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
         .await
         .map_err(|_| "pi-famulus is not running".to_string())?;
     let st: StatusOk = conn.roundtrip(RequestKind::Status).await?;
-    let connected: HashSet<String> = st.sessions.iter().filter(|s| s.connected).map(|s| s.session_id.clone()).collect();
+    let connected: HashSet<String> = st
+        .sessions
+        .iter()
+        .filter(|s| s.connected)
+        .map(|s| s.session_id.clone())
+        .collect();
     let agents = load_agent_records(home, &connected);
-    let a_running = agents.iter().filter(|a| !agent_status_terminal(&a.status)).count();
+    let a_running = agents
+        .iter()
+        .filter(|a| !agent_status_terminal(&a.status))
+        .count();
     let a_done = agents.len() - a_running;
     let tokens_input = sum_agent_field(&agents, |a| a.tokens_input);
     let tokens_output = sum_agent_field(&agents, |a| a.tokens_output);
     let tokens_cache_read = sum_agent_field(&agents, |a| a.tokens_cache_read);
     let tokens_cache_write = sum_agent_field(&agents, |a| a.tokens_cache_write);
     let llm_ms = sum_agent_field(&agents, |a| a.llm_ms);
-    let tokens_per_second = pooled_output_tokens_per_second(agents.iter().map(|a| rate_pair(a.tokens_output, a.llm_ms)));
+    let tokens_per_second = pooled_output_tokens_per_second(
+        agents.iter().map(|a| rate_pair(a.tokens_output, a.llm_ms)),
+    );
     if json_out {
         let mut v = serde_json::to_value(&st).unwrap();
         v["agent_counts"] = json!({"running": a_running, "terminal": a_done});
@@ -1675,27 +1997,21 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
         outln!("binary:   {exe}");
     }
     outln!("uptime:   {}", fmt::human_duration(st.uptime_ms));
-    if st.protocol >= 4 {
-        if let Some(agent_capacity) = &st.agent_capacity {
-            outln!("agent slots: {}/{} used", agent_capacity.used, agent_capacity.total);
-            for kind in crate::capacity::WORK_KINDS {
-                if let Some(capacity) = agent_capacity.by_kind.get(*kind) {
-                    outln!("  {kind}: {}/{} used", capacity.used, capacity.total);
-                }
-            }
-            let mut unknown_kinds: Vec<_> = agent_capacity
-                .by_kind
-                .keys()
-                .filter(|kind| !crate::capacity::WORK_KINDS.contains(&kind.as_str()))
-                .collect();
-            unknown_kinds.sort();
-            for kind in unknown_kinds {
-                if let Some(capacity) = agent_capacity.by_kind.get(kind) {
-                    let escaped: String = kind.chars().flat_map(char::escape_default).collect();
-                    outln!("  {escaped}: {}/{} used", capacity.used, capacity.total);
-                }
-            }
-        }
+    if let Some(load) = &st.load_scheduler {
+        let max = load
+            .max_load
+            .map(|v| crate::load::format_load(v))
+            .unwrap_or_else(|| "off".into());
+        outln!(
+            "load:     {} / max {} ({})  ncpu {}  shells {} running, {} queued, {} reniced",
+            crate::load::format_load(load.effective_load),
+            max,
+            load.max_load_configured,
+            load.ncpu,
+            load.running_shells,
+            load.queued_shells,
+            load.reniced_shells
+        );
     }
     outln!(
         "sessions: {} ({} connected)",
@@ -1712,7 +2028,10 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
         a_done
     );
     // The caption's time is the time the rate was pooled over, not every agent's.
-    let rate_ms: u64 = agents.iter().filter_map(|a| rate_pair(a.tokens_output, a.llm_ms)).fold(0u64, |sum, (_, ms)| sum.saturating_add(ms));
+    let rate_ms: u64 = agents
+        .iter()
+        .filter_map(|a| rate_pair(a.tokens_output, a.llm_ms))
+        .fold(0u64, |sum, (_, ms)| sum.saturating_add(ms));
     let rate = tokens_per_second
         .map(|v| (v, rate_ms))
         .map(|(v, ms)| format!(" ({v:.1} output tok/s over {ms} ms of LLM time)"))
@@ -1835,7 +2154,9 @@ mod tests {
     #[test]
     fn guess_command_title_prefers_incident_ssh_and_tick() {
         assert_eq!(
-            guess_command_title("bash /Users/me/storage/2026-09-27-stripe-risk-block-cooldown/watch.sh"),
+            guess_command_title(
+                "bash /Users/me/storage/2026-09-27-stripe-risk-block-cooldown/watch.sh"
+            ),
             "stripe-risk-block-cooldown"
         );
         assert_eq!(
@@ -1875,7 +2196,10 @@ mod tests {
         };
         let connected = HashSet::new();
         let recs = load_agent_records(&dir, &connected);
-        let rec = recs.iter().find(|r| r.child_id == "ch_live").expect("record");
+        let rec = recs
+            .iter()
+            .find(|r| r.child_id == "ch_live")
+            .expect("record");
         assert_eq!(rec.status, "running");
         assert!(!rec.stale);
         let rows = filter_rows(
@@ -1895,7 +2219,10 @@ mod tests {
             &dir,
         )
         .unwrap();
-        assert!(rows.iter().any(|r| r.id == "ch_live" && r.running), "{rows:?}");
+        assert!(
+            rows.iter().any(|r| r.id == "ch_live" && r.running),
+            "{rows:?}"
+        );
         drop(guard);
         let offline = load_agent_records(&dir, &connected);
         assert_eq!(offline[0].status, "interrupted");
@@ -1905,7 +2232,12 @@ mod tests {
 
     #[test]
     fn prefixes_are_unique_and_at_least_8() {
-        let ids = ["0199aaaa-1111-7000", "0199aaaa-2222-7000", "abc", "zzzzzzzzzzzz"];
+        let ids = [
+            "0199aaaa-1111-7000",
+            "0199aaaa-2222-7000",
+            "abc",
+            "zzzzzzzzzzzz",
+        ];
         let p = session_prefixes(ids.iter().copied());
         assert_eq!(p["abc"], "abc");
         assert_eq!(p["zzzzzzzzzzzz"], "zzzzzzzz");
@@ -1957,8 +2289,14 @@ mod tests {
         let r = render_transcript_line(u, true, head, &mut first).unwrap();
         assert!(r.contains("You are a worker"));
         let t = r#"{"role":"tool","tool":"bash","args":"ls","isError":true,"text":"boom"}"#;
-        assert_eq!(render_transcript_line(t, false, head, &mut first).unwrap(), "tool bash(ls) ✗ → boom");
-        assert_eq!(render_transcript_line("not json", false, head, &mut first), None);
+        assert_eq!(
+            render_transcript_line(t, false, head, &mut first).unwrap(),
+            "tool bash(ls) ✗ → boom"
+        );
+        assert_eq!(
+            render_transcript_line("not json", false, head, &mut first),
+            None
+        );
     }
 
     #[test]

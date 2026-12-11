@@ -97,7 +97,6 @@ pub fn poll_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Opt
     }
 }
 
-
 pub fn poll_true(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     poll_until(timeout, || if f() { Some(()) } else { None }).is_some()
 }
@@ -166,7 +165,11 @@ pub struct DaemonChild {
 impl Drop for DaemonChild {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
-            self.reaper.children.lock().unwrap_or_else(|p| p.into_inner()).push(child);
+            self.reaper
+                .children
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(child);
         }
     }
 }
@@ -208,14 +211,17 @@ pub fn test_owner() -> String {
 
 impl Home {
     pub fn new(name: &str) -> Home {
-        let path = std::env::temp_dir().join(format!("pi-famulus-test-{}-{name}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("pi-famulus-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create test home");
         Home {
             path,
             extra_pids: Vec::new(),
             manual: MANUAL_CLOCK,
-            reaper: Arc::new(Reaper { children: Mutex::new(Vec::new()) }),
+            reaper: Arc::new(Reaper {
+                children: Mutex::new(Vec::new()),
+            }),
         }
     }
     /// A home whose daemons always use real time (timing canaries).
@@ -260,7 +266,9 @@ impl Home {
     /// Manual clock: client connections the daemon has accepted so far.
     pub fn accepted_connections(&self) -> u64 {
         assert!(self.manual, "accepted_connections needs the manual clock");
-        clock_request(&self.path, json!({"type":"clock_status"}))["accepted_connections"].as_u64().unwrap()
+        clock_request(&self.path, json!({"type":"clock_status"}))["accepted_connections"]
+            .as_u64()
+            .unwrap()
     }
     /// Manual clock: wait until `clients` more client processes have
     /// connected since `seen` (an `accepted_connections` reading). Each probe
@@ -272,7 +280,10 @@ impl Home {
             if self.accepted_connections() >= seen + k + clients {
                 return;
             }
-            assert!(Instant::now() < deadline, "{clients} client(s) never connected");
+            assert!(
+                Instant::now() < deadline,
+                "{clients} client(s) never connected"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -296,8 +307,9 @@ impl Home {
             clock_request(&self.path, json!({"type":"clock_status"}))["pending"]
                 .as_array()
                 .is_some_and(|p| {
-                    p.iter()
-                        .any(|t| t["label"] == label && t["due_in_ms"].as_u64().unwrap_or(0) >= min_due_ms)
+                    p.iter().any(|t| {
+                        t["label"] == label && t["due_in_ms"].as_u64().unwrap_or(0) >= min_due_ms
+                    })
                 })
         });
         assert!(
@@ -374,7 +386,9 @@ impl Home {
             for t in tasks.flatten() {
                 let p = t.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&fs::read(&p).unwrap_or_default()) {
+                    if let Ok(v) =
+                        serde_json::from_slice::<Value>(&fs::read(&p).unwrap_or_default())
+                    {
                         out.push(v);
                     }
                 }
@@ -404,6 +418,8 @@ impl Home {
             .arg(&self.path)
             .env("PI_FAMULUS_TEST_CLOCK", self.clock_env())
             .env("PI_FAMULUS_TEST_OWNER", test_owner())
+            .env("PI_FAMULUS_TEST_LOAD", "0")
+            .env("PI_FAMULUS_TEST_NCPU", "8")
             .arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -418,7 +434,10 @@ impl Home {
     pub fn adopt(&self, child: Child) -> DaemonChild {
         // Bind later Drop/kill_pid probes to this process handle (Windows PID reuse).
         track(child.id());
-        DaemonChild { child: Some(child), reaper: Arc::clone(&self.reaper) }
+        DaemonChild {
+            child: Some(child),
+            reaper: Arc::clone(&self.reaper),
+        }
     }
     /// A private copy of the binary under this home, so a test can replace
     /// it (in-place upgrade) without touching the one other tests use.
@@ -437,6 +456,8 @@ impl Home {
             .arg(&self.path)
             .env("PI_FAMULUS_TEST_CLOCK", self.clock_env())
             .env("PI_FAMULUS_TEST_OWNER", test_owner())
+            .env("PI_FAMULUS_TEST_LOAD", "0")
+            .env("PI_FAMULUS_TEST_NCPU", "8")
             .arg("daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -500,14 +521,21 @@ impl Home {
         child
     }
     pub fn connect(&self) -> Conn {
-        let s = poll_until(Duration::from_secs(3), || Transport::connect(&self.path).ok())
-            .expect("connect to the manager socket");
+        let s = poll_until(Duration::from_secs(3), || {
+            Transport::connect(&self.path).ok()
+        })
+        .expect("connect to the manager socket");
         Conn::new(s)
     }
     /// Run a CLI subcommand with a hard deadline.
     /// Run a CLI subcommand; a daemon it auto-spawns uses this home's clock.
     pub fn cli(&self, args: &[&str], timeout: Duration) -> CliOut {
-        run_cli_env(&self.path, args, timeout, &[("PI_FAMULUS_TEST_CLOCK", self.clock_env())])
+        run_cli_env(
+            &self.path,
+            args,
+            timeout,
+            &[("PI_FAMULUS_TEST_CLOCK", self.clock_env())],
+        )
     }
 }
 
@@ -588,13 +616,21 @@ impl Home {
         let mut table = process_table();
         poll_true(Duration::from_secs(1), || {
             table = process_table();
-            daemons.iter().all(|d| table.iter().all(|p| p.pid != *d || p.stat.starts_with(['T', 'Z'])))
+            daemons.iter().all(|d| {
+                table
+                    .iter()
+                    .all(|p| p.pid != *d || p.stat.starts_with(['T', 'Z']))
+            })
         });
         let mut groups: Vec<u32> = self
             .records()
             .iter()
             .filter_map(|r| r["pid"].as_u64().map(|p| p as u32))
-            .filter(|pid| table.iter().any(|p| p.pid == *pid && daemons.contains(&p.ppid)))
+            .filter(|pid| {
+                table
+                    .iter()
+                    .any(|p| p.pid == *pid && daemons.contains(&p.ppid))
+            })
             .collect();
         groups.sort_unstable();
         groups.dedup();
@@ -641,8 +677,15 @@ impl Home {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_else(|e| format!("tasklist: {e}"));
-        let groups: Vec<String> = self.records().iter().filter_map(|r| r["pid"].as_u64().map(|p| p.to_string())).collect();
-        let _ = fs::write(self.path.join("processes.txt"), format!("# task runners: {}\n{list}", groups.join(" ")));
+        let groups: Vec<String> = self
+            .records()
+            .iter()
+            .filter_map(|r| r["pid"].as_u64().map(|p| p.to_string()))
+            .collect();
+        let _ = fs::write(
+            self.path.join("processes.txt"),
+            format!("# task runners: {}\n{list}", groups.join(" ")),
+        );
     }
     #[cfg(unix)]
     fn dump_processes(&self) {
@@ -661,7 +704,8 @@ impl Home {
         let mut pids = Vec::new();
         for (i, line) in ps.lines().enumerate() {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            let hit = cols.len() > 2 && (groups.contains(&cols[2].to_string()) || daemon.as_deref() == Some(cols[0]));
+            let hit = cols.len() > 2
+                && (groups.contains(&cols[2].to_string()) || daemon.as_deref() == Some(cols[0]));
             if i == 0 || hit {
                 report.push_str(line);
                 report.push('\n');
@@ -674,12 +718,22 @@ impl Home {
             let lsof = command("lsof")
                 .args(["-a", "-p", pid, "-d", "0-2"])
                 .output()
-                .map(|o| format!("{}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                .map(|o| {
+                    format!(
+                        "{}\n{}{}",
+                        o.status,
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                })
                 .unwrap_or_else(|e| format!("lsof: {e}"));
             report.push_str(&format!("\n# lsof -p {pid} -d 0-2\n{lsof}"));
         }
         groups.sort();
-        let _ = fs::write(self.path.join("processes.txt"), format!("# task groups: {}\n{report}", groups.join(" ")));
+        let _ = fs::write(
+            self.path.join("processes.txt"),
+            format!("# task groups: {}\n{report}", groups.join(" ")),
+        );
     }
 }
 
@@ -688,13 +742,17 @@ impl Home {
 /// logs, per-session events and task records; files over 1 MiB (large task
 /// output) and sockets are skipped.
 pub fn keep_failed_home(home: &Path) {
-    let Some(dir) = std::env::var_os("PI_FAMULUS_TEST_ARTIFACTS") else { return };
+    let Some(dir) = std::env::var_os("PI_FAMULUS_TEST_ARTIFACTS") else {
+        return;
+    };
     let Some(name) = home.file_name() else { return };
     copy_small_files(home, &Path::new(&dir).join(name));
 }
 
 fn copy_small_files(src: &Path, dst: &Path) {
-    let Ok(entries) = fs::read_dir(src) else { return };
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
     let _ = fs::create_dir_all(dst);
     for e in entries.flatten() {
         let Ok(t) = e.file_type() else { continue };
@@ -743,12 +801,20 @@ pub fn replace_binary(dst: &Path, src: &Path) {
     const ETXTBSY: i32 = -1;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match command(&tmp).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status() {
+        match command(&tmp)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
             Err(e) if e.raw_os_error() == Some(ETXTBSY) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
-                panic!("{}: still ETXTBSY after 10 s of retries (a writer never exec'd?)", tmp.display())
+                panic!(
+                    "{}: still ETXTBSY after 10 s of retries (a writer never exec'd?)",
+                    tmp.display()
+                )
             }
             r => {
                 r.unwrap_or_else(|e| panic!("run the copied binary {}: {e}", tmp.display()));
@@ -769,6 +835,8 @@ pub fn run_cli_env(home: &Path, args: &[&str], timeout: Duration, env: &[(&str, 
         .arg(home)
         .args(args)
         .env("PI_FAMULUS_TEST_OWNER", test_owner())
+        .env("PI_FAMULUS_TEST_LOAD", "0")
+        .env("PI_FAMULUS_TEST_NCPU", "8")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -833,7 +901,8 @@ pub fn dead_socket(path: &Path) {
 /// One manual-clock debug request, sent as the first frame of a fresh
 /// connection (no hello), so it never counts as an active client.
 pub fn clock_request(home: &Path, req: Value) -> Value {
-    let s = poll_until(Duration::from_secs(3), || Transport::connect(home).ok()).expect("connect for clock request");
+    let s = poll_until(Duration::from_secs(3), || Transport::connect(home).ok())
+        .expect("connect for clock request");
     let mut c = Conn::new(s);
     c.request(req)
 }
@@ -940,12 +1009,14 @@ pub fn daemon_pids_for(home: &Path) -> Vec<u32> {
 
 #[cfg(windows)]
 mod win {
+    use super::command;
     use std::collections::HashMap;
     use std::path::Path;
-    use super::command;
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, TerminateProcess,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -1013,7 +1084,9 @@ mod win {
 
     pub fn kill_pid(pid: u32) {
         // SAFETY: valid handle with terminate access.
-        with_proc(pid, PROCESS_TERMINATE, |p| unsafe { TerminateProcess(p.0, 137) });
+        with_proc(pid, PROCESS_TERMINATE, |p| unsafe {
+            TerminateProcess(p.0, 137)
+        });
     }
 
     /// Terminate only through a handle opened while this test still knew the
@@ -1038,8 +1111,14 @@ mod win {
         tracked().lock().unwrap().insert(key, process);
         let killed = kill_if_tracked(pid);
         tracked().lock().unwrap().remove(&key);
-        assert!(!killed, "failed TerminateProcess must not suppress fallback cleanup");
-        assert!(!kill_if_tracked(pid), "an untracked pid must request fallback too");
+        assert!(
+            !killed,
+            "failed TerminateProcess must not suppress fallback cleanup"
+        );
+        assert!(
+            !kill_if_tracked(pid),
+            "an untracked pid must request fallback too"
+        );
     }
 
     pub fn working_set_bytes(pid: u32) -> Option<u64> {
@@ -1062,7 +1141,10 @@ mod win {
     /// User + kernel CPU time in milliseconds.
     pub fn cpu_ms(pid: u32) -> Option<u64> {
         let p = Proc::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let z = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut c, mut e, mut k, mut u) = (z, z, z, z);
         // SAFETY: valid handle, out pointers to locals.
         let ok = unsafe { GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) };
@@ -1166,11 +1248,18 @@ pub fn open_handles(pid: u32) -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let o = command("lsof").args(["-n", "-P", "-p", &pid.to_string()]).output().ok()?;
+        let o = command("lsof")
+            .args(["-n", "-P", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
         let n = String::from_utf8_lossy(&o.stdout)
             .lines()
             .skip(1)
-            .filter(|l| l.split_whitespace().nth(3).is_some_and(|fd| fd.starts_with(|c: char| c.is_ascii_digit())))
+            .filter(|l| {
+                l.split_whitespace()
+                    .nth(3)
+                    .is_some_and(|fd| fd.starts_with(|c: char| c.is_ascii_digit()))
+            })
             .count();
         Some(n as u64)
     }
@@ -1196,7 +1285,10 @@ pub fn cpu_time_ms(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         // `ps -o time=`: [[dd-]hh:]mm:ss.cc
-        let o = command("ps").args(["-o", "time=", "-p", &pid.to_string()]).output().ok()?;
+        let o = command("ps")
+            .args(["-o", "time=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
         let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
         let (rest, frac) = s.split_once('.').unwrap_or((&s, "0"));
         let mut secs = 0u64;
@@ -1254,11 +1346,15 @@ impl From<UnixStream> for Transport {
 impl Transport {
     #[cfg(unix)]
     pub fn connect(home: &Path) -> std::io::Result<Transport> {
-        Ok(Transport { stream: UnixStream::connect(home.join("manager.sock"))? })
+        Ok(Transport {
+            stream: UnixStream::connect(home.join("manager.sock"))?,
+        })
     }
     #[cfg(windows)]
     pub fn connect(home: &Path) -> std::io::Result<Transport> {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         let name = pipe_name(home);
         let pipe = {
             let _g = rt.enter();
@@ -1276,7 +1372,10 @@ impl Transport {
         {
             use tokio::io::AsyncWriteExt;
             let pipe = &mut self.pipe;
-            self.rt.block_on(async { pipe.write_all(bytes).await?; pipe.flush().await })
+            self.rt.block_on(async {
+                pipe.write_all(bytes).await?;
+                pipe.flush().await
+            })
         }
     }
     /// One read of at most `buf.len()` bytes, waiting up to `d`. Times out
@@ -1290,7 +1389,10 @@ impl Transport {
         {
             use tokio::io::AsyncReadExt;
             let pipe = &mut self.pipe;
-            match self.rt.block_on(async { tokio::time::timeout(d, pipe.read(buf)).await }) {
+            match self
+                .rt
+                .block_on(async { tokio::time::timeout(d, pipe.read(buf)).await })
+            {
                 Ok(Ok(n)) => Ok(n),
                 // The server closed its end: EOF, like a unix socket.
                 Ok(Err(e)) if e.raw_os_error() == Some(109) => Ok(0),
@@ -1357,7 +1459,9 @@ impl Transport {
     fn peek_or_read(&mut self, buf: &mut [u8], d: Duration, peek: bool) -> std::io::Result<usize> {
         #[cfg(unix)]
         {
-            self.stream.set_read_timeout(Some(d.max(Duration::from_millis(1)))).ok();
+            self.stream
+                .set_read_timeout(Some(d.max(Duration::from_millis(1))))
+                .ok();
             if peek {
                 // UnixStream::peek is unstable; MSG_PEEK via libc is the
                 // same syscall. SO_RCVTIMEO (set above) applies, so a
@@ -1445,7 +1549,10 @@ impl Conn {
                 if self.buf.len() >= 4 + n {
                     let body: Vec<u8> = self.buf.drain(..4 + n).skip(4).collect();
                     let v: Value = serde_json::from_slice(&body).unwrap_or_else(|e| {
-                        panic!("daemon sent non-JSON frame ({e}): {:?}", String::from_utf8_lossy(&body[..body.len().min(200)]))
+                        panic!(
+                            "daemon sent non-JSON frame ({e}): {:?}",
+                            String::from_utf8_lossy(&body[..body.len().min(200)])
+                        )
                     });
                     if v["type"] == "event" {
                         self.events.push(v.clone());
@@ -1461,10 +1568,16 @@ impl Conn {
                 return Recv::Timeout;
             }
             let mut chunk = vec![0u8; 64 * 1024];
-            match self.stream.read_timeout(&mut chunk, (deadline - now).min(Duration::from_millis(100))) {
+            match self
+                .stream
+                .read_timeout(&mut chunk, (deadline - now).min(Duration::from_millis(100)))
+            {
                 Ok(0) => {
                     self.closed = true;
-                    self.close_reason = format!("EOF from the daemon ({} bytes of a frame buffered)", self.buf.len());
+                    self.close_reason = format!(
+                        "EOF from the daemon ({} bytes of a frame buffered)",
+                        self.buf.len()
+                    );
                 }
                 Ok(k) => self.buf.extend_from_slice(&chunk[..k]),
                 Err(e)
@@ -1531,10 +1644,17 @@ impl Conn {
     /// plus 5 s, so a `wait` that legitimately runs out its budget answers
     /// `done:false` instead of looking like a daemon that stopped replying.
     pub fn request(&mut self, req: Value) -> Value {
-        let budget = req["budget_ms"].as_u64().map(|ms| Duration::from_millis(ms) + Duration::from_secs(5));
+        let budget = req["budget_ms"]
+            .as_u64()
+            .map(|ms| Duration::from_millis(ms) + Duration::from_secs(5));
         let limit = budget.unwrap_or_default().max(Duration::from_secs(10));
         let r = self.try_request(req.clone(), limit);
-        r.unwrap_or_else(|| panic!("no response to {req} within {limit:?} (closed={} {})", self.closed, self.close_reason))
+        r.unwrap_or_else(|| {
+            panic!(
+                "no response to {req} within {limit:?} (closed={} {})",
+                self.closed, self.close_reason
+            )
+        })
     }
 
     pub fn request_ok(&mut self, req: Value) -> Value {
@@ -1557,8 +1677,10 @@ impl Conn {
 
     /// Start a shell task; returns (task_id, pid).
     pub fn start(&mut self, command: &str) -> (String, u32) {
-        self.start_with(json!({"type":"start","kind":"shell","command":command,"cwd":task_cwd(),
-            "env":task_env(),"run_in_background":true}))
+        self.start_with(
+            json!({"type":"start","kind":"shell","command":command,"cwd":task_cwd(),
+            "env":task_env(),"run_in_background":true}),
+        )
     }
 
     pub fn start_with(&mut self, req: Value) -> (String, u32) {
@@ -1570,7 +1692,11 @@ impl Conn {
     }
 
     /// Wait for an event matching `pred`, looking at already-seen events first.
-    pub fn wait_event(&mut self, timeout: Duration, pred: impl Fn(&Value) -> bool) -> Option<Value> {
+    pub fn wait_event(
+        &mut self,
+        timeout: Duration,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
         if let Some(e) = self.events.iter().find(|e| pred(e)) {
             return Some(e.clone());
         }
@@ -1650,7 +1776,9 @@ impl Conn {
         let mut last;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            last = self.request_ok(json!({"type":"output","task_id":task_id,"cursor":cursor,"max_bytes":max_bytes}));
+            last = self.request_ok(
+                json!({"type":"output","task_id":task_id,"cursor":cursor,"max_bytes":max_bytes}),
+            );
             let chunk = last["chunk"].as_str().unwrap();
             text.push_str(chunk);
             let next = last["next_cursor"].as_u64().unwrap();
@@ -1753,8 +1881,10 @@ pub fn helper_main() {
     // Like Home::connect: the readiness probe may have just consumed the
     // only available Windows pipe instance. Wait for the accept loop to
     // replenish it rather than treating transient PIPE_BUSY as a crash.
-    let stream = poll_until(Duration::from_secs(3), || Transport::connect(Path::new(&home)).ok())
-        .expect("helper connect");
+    let stream = poll_until(Duration::from_secs(3), || {
+        Transport::connect(Path::new(&home)).ok()
+    })
+    .expect("helper connect");
     let mut c = Conn::new(stream);
     let h = c.hello_ext(&session);
     assert_eq!(h["ok"], json!(true), "helper hello: {h}");
@@ -1788,7 +1918,8 @@ pub fn wait_for_pids(c: &mut Conn, task_id: &str, n: usize) -> Vec<u32> {
 /// Like `wait_for_pids`, with an explicit deadline.
 pub fn wait_for_pids_for(c: &mut Conn, task_id: &str, n: usize, timeout: Duration) -> Vec<u32> {
     poll_until(timeout, || {
-        let r = c.request_ok(json!({"type":"output","task_id":task_id,"cursor":0,"max_bytes":65536}));
+        let r =
+            c.request_ok(json!({"type":"output","task_id":task_id,"cursor":0,"max_bytes":65536}));
         let p = pids_in(r["chunk"].as_str().unwrap_or(""));
         if p.len() >= n {
             Some(p.into_iter().map(track).collect())
@@ -1840,7 +1971,11 @@ pub fn tool_free_path() -> &'static std::ffi::OsStr {
         #[cfg(unix)]
         remove_dead_path_mirrors(&mirrors);
         let is_tool = |name: &std::ffi::OsStr| {
-            name.to_str().is_some_and(|name| HOST_TOOLS.iter().any(|tool| name.eq_ignore_ascii_case(tool)))
+            name.to_str().is_some_and(|name| {
+                HOST_TOOLS
+                    .iter()
+                    .any(|tool| name.eq_ignore_ascii_case(tool))
+            })
         };
         let mut dirs = Vec::new();
         for (index, dir) in std::env::split_paths(&host).enumerate() {
@@ -1874,12 +2009,23 @@ pub fn tool_free_path() -> &'static std::ffi::OsStr {
 /// Mirrors [`tool_free_path`] left by test processes that have exited.
 #[cfg(unix)]
 fn remove_dead_path_mirrors(own: &Path) {
-    let (Some(parent), Some(own_name)) = (own.parent(), own.file_name()) else { return };
-    let Ok(entries) = fs::read_dir(parent) else { return };
+    let (Some(parent), Some(own_name)) = (own.parent(), own.file_name()) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("pi-famulus-path-")) else { continue };
-        let Ok(pid) = pid.parse::<u32>() else { continue };
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("pi-famulus-path-"))
+        else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
         if name != own_name && !pid_alive(pid) {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -1909,7 +2055,11 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         // so one opened concurrently lands just above the highest one now.
         let highest = fs::read_dir("/dev/fd")
             .ok()
-            .and_then(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()).max())
+            .and_then(|d| {
+                d.flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+                    .max()
+            })
             .unwrap_or(1024);
         let limit = highest + 1 + 256;
         // SAFETY: the closure runs between fork and exec and calls only

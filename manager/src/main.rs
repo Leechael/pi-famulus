@@ -64,66 +64,45 @@ async fn async_main() {
         Sub::Status { json } => run_client(inspect::cmd_status(&home, json)).await,
         Sub::Config { action } => match action {
             cli::ConfigAction::Get { key } => {
-                let result = if key == "max-agents" {
-                    Some(capacity::max_agents(&home))
-                } else if let Some(kind) = key.strip_prefix("max-") {
-                    if capacity::is_work_kind(kind) {
-                        Some(capacity::max_kind(&home, kind))
-                    } else {
-                        eprintln!("unknown config key: {key}");
-                        None
-                    }
-                } else {
-                    eprintln!("unknown config key: {key}");
-                    None
-                };
-                match result {
-                    Some(Ok(n)) => {
-                        out::line(&n.to_string());
-                        0
-                    }
-                    Some(Err(e)) => {
-                        eprintln!("pi-famulus: invalid config: {e}");
-                        1
-                    }
-                    None => 1,
-                }
-            }
-            cli::ConfigAction::Set { key, value } => {
-                let kind = (key != "max-agents")
-                    .then(|| key.strip_prefix("max-"))
-                    .flatten();
-                if key != "max-agents" && !kind.is_some_and(capacity::is_work_kind) {
+                if key != "max-load" {
                     eprintln!("unknown config key: {key}");
                     1
                 } else {
-                    match value.parse::<usize>() {
-                        Ok(n) => {
-                            let result = if let Some(kind) = kind {
-                                capacity::set_max_kind(&home, kind, n)
-                            } else {
-                                capacity::set_max_agents(&home, n)
-                            };
-                            match result {
-                                Ok(_previous) => {
-                                    if let Ok(mut conn) =
-                                        client::connect_existing(&home, &client::HelloMode::Cli)
-                                            .await
-                                    {
-                                        let _: Result<proto::UnitOk, String> = conn
-                                            .roundtrip(proto::RequestKind::CapacityChanged)
-                                            .await;
-                                    }
-                                    0
-                                }
-                                Err(e) => {
-                                    eprintln!("pi-famulus: {e}");
-                                    1
-                                }
-                            }
+                    match load::max_load(&home) {
+                        Ok(setting) => {
+                            out::line(&setting.display());
+                            0
                         }
-                        Err(_) => {
-                            eprintln!("{key} must be a positive integer");
+                        Err(e) => {
+                            eprintln!("pi-famulus: invalid config: {e}");
+                            1
+                        }
+                    }
+                }
+            }
+            cli::ConfigAction::Set { key, value } => {
+                if key != "max-load" {
+                    eprintln!("unknown config key: {key}");
+                    1
+                } else {
+                    match load::MaxLoadSetting::parse(&value) {
+                        Ok(setting) => match load::set_max_load(&home, setting) {
+                            Ok(_previous) => {
+                                if let Ok(mut conn) =
+                                    client::connect_existing(&home, &client::HelloMode::Cli).await
+                                {
+                                    let _: Result<proto::UnitOk, String> =
+                                        conn.roundtrip(proto::RequestKind::CapacityChanged).await;
+                                }
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("pi-famulus: {e}");
+                                1
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("{e}");
                             1
                         }
                     }
@@ -172,7 +151,13 @@ async fn async_main() {
             cwd,
         } => {
             if !top::wants_interactive(json, once) {
-                run_client(stats::cmd_top(&home, json, session.as_deref(), cwd.as_deref())).await
+                run_client(stats::cmd_top(
+                    &home,
+                    json,
+                    session.as_deref(),
+                    cwd.as_deref(),
+                ))
+                .await
             } else {
                 match crate::fmt::parse_duration(&interval) {
                     Ok(ms) if ms > 0 => run_client(top::run(&home, ms, session, cwd, None)).await,
@@ -186,7 +171,7 @@ async fn async_main() {
                     }
                 }
             }
-        },
+        }
         Sub::Agent { id, full, follow } => {
             run_client(inspect::cmd_agent(&home, &id, full, follow)).await
         }

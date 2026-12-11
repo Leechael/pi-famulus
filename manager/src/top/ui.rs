@@ -570,10 +570,27 @@ pub fn overview_rows(state: &TopState, w: usize) -> Vec<Vec<Span<'static>>> {
 }
 
 fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
-    let block = panel_box(BOX_KINDS).title(Line::from(lead(BOX_KINDS, titled_seg(BOX_KINDS, "", "work kinds"))));
+    let block = panel_box(BOX_KINDS).title(Line::from(lead(BOX_KINDS, titled_seg(BOX_KINDS, "", "load"))));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines = kinds_lines(state, inner.width as usize, inner.height as usize);
+    let w = inner.width as usize;
+    let h = &state.header;
+    let max = h.max_load.map(crate::load::format_load).unwrap_or_else(|| "off".into());
+    let line1 = format!(
+        " load {} / max {} ({})  ncpu {}",
+        crate::load::format_load(h.effective_load),
+        max,
+        h.max_load_configured,
+        h.ncpu,
+    );
+    let line2 = format!(
+        " shells {} running  {} queued(load)  {} reniced   [ ] maxLoad  N nice/admit",
+        h.shells_running, h.shells_queued, h.shells_reniced,
+    );
+    let lines = vec![
+        Line::from(fit_spans(vec![sp(fg(TEXT), line1)], w)),
+        Line::from(fit_spans(vec![sp(fg(MUTED), line2)], w)),
+    ];
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -973,6 +990,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("s >  S <  I", "sort next · prev · invert"),
     ("/", "filter rows"),
     ("p Space  + -", "pause · refresh rate"),
+    ("[ ]", "maxLoad down / up"),
+    ("N", "renice 0→10→19 or admit queued"),
     ("x  Ctrl+X  F9", "stop task (y or ⏎)"),
     ("Esc", "clear filter / events"),
     ("q  Ctrl+C", "quit"),

@@ -6,7 +6,7 @@ pi-famulus uses one configuration file:
 ~/.pi/agent/pi-famulus/config.json
 ```
 
-Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to the CLI. Changes made by the extension require an extension reload. Daemon-owned settings require a daemon restart; `pi-famulus config set` applies capacity changes immediately.
+Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to the CLI. Changes made by the extension require an extension reload. Daemon-owned settings require a daemon restart; `pi-famulus config set max-load` applies immediately.
 
 ## Famulus settings
 
@@ -22,14 +22,7 @@ Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to th
 | `maxWarmAgents` | `4` | Daemon | Maximum number of warm hosted agents. |
 | `goneSessionRetention` | `"24h"` | Daemon | Retention for files belonging to disconnected sessions. |
 | `finishedTaskRetention` | `"24h"` | Daemon | Retention for finished task records and output. |
-| `maxAgents` | `8` | Daemon | Machine-wide concurrent subagent limit. |
-| `maxTestSuite` | `2` | Daemon | Concurrent test-suite subagent limit. |
-| `maxTest` | `2` | Daemon | Concurrent test subagent limit. |
-| `maxBuild` | `maxAgents` | Daemon | Concurrent build subagent limit. |
-| `maxLintType` | `maxAgents` | Daemon | Concurrent lint/type subagent limit. |
-| `maxOther` | `maxAgents` | Daemon | Concurrent general subagent limit. |
-| `maxGit` | `maxAgents` | Daemon | Concurrent Git subagent limit. |
-| `maxReadSearch` | `maxAgents` | Daemon | Concurrent read/search subagent limit. |
+| `maxLoad` | `auto` (CPU count) | Daemon | Host load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |
 
 Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`.
 
@@ -47,9 +40,6 @@ These keys belong in the `subagent` object unless noted otherwise.
 | `stallRetries` | `1` | Extension | Automatic retry count after a stall. |
 | `stallRetryDelayMs` | `5000` | Extension | Delay before retrying a stalled child. |
 | `decisionTimeoutMs` | `600000` | Extension | Maximum wait for a parent response to a decision request. |
-| `concurrency` | `4` | Extension | Default concurrency within one subagent call. |
-| `maxConcurrentChildren` | `8` | Extension | Concurrent children allowed in this Pi session. |
-| `spawnBudgetPerHour` | `32` | Extension | Maximum child sessions started per hour in this session. |
 | `piCommand` | `null` | Extension | Pi executable, shell command, or JSON argv array for hosted children. `PI_FAMULUS_PI` can also set it. |
 | `idleMinMs` | `120000` | Daemon | Minimum warm idle lifetime before parking. |
 | `idleGraceMs` | `15000` | Daemon | Grace period after the estimated prompt-cache expiry. |

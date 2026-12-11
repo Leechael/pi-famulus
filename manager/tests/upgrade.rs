@@ -18,17 +18,22 @@ fn s(secs: u64) -> Duration {
 }
 
 fn hello(c: &mut Conn, session: &str) {
-    c.request_ok(json!({"type":"hello","client_kind":"extension","session_id":session,
-        "pi_pid":std::process::id(),"cwd":"/tmp","protocol":2}));
+    c.request_ok(
+        json!({"type":"hello","client_kind":"extension","session_id":session,
+        "pi_pid":std::process::id(),"cwd":"/tmp","protocol":2}),
+    );
 }
 
 fn hello_v5(c: &mut Conn, session: &str) {
-    c.request_ok(json!({"type":"hello","client_kind":"extension","session_id":session,
-        "pi_pid":std::process::id(),"cwd":"/tmp","protocol":5}));
+    c.request_ok(
+        json!({"type":"hello","client_kind":"extension","session_id":session,
+        "pi_pid":std::process::id(),"cwd":"/tmp","protocol":5}),
+    );
 }
 
 fn start(c: &mut Conn, kind: &str, command: &str, extra: Value) -> (String, u32) {
-    let mut req = json!({"type":"start","kind":kind,"command":command,"cwd":"/tmp","env":{"PATH":PATH_ENV}});
+    let mut req =
+        json!({"type":"start","kind":kind,"command":command,"cwd":"/tmp","env":{"PATH":PATH_ENV}});
     for (k, v) in extra.as_object().unwrap() {
         req[k] = v.clone();
     }
@@ -39,7 +44,10 @@ fn status(home: &Home) -> Value {
     let out = home.cli(&["status", "--json"], s(10));
     serde_json::from_str(&out.stdout).unwrap_or_else(|e| {
         let log = std::fs::read_to_string(home.path.join("manager.log")).unwrap_or_default();
-        panic!("status --json ({e}): {} {}\nmanager.log:\n{log}", out.stdout, out.stderr)
+        panic!(
+            "status --json ({e}): {} {}\nmanager.log:\n{log}",
+            out.stdout, out.stderr
+        )
     })
 }
 
@@ -119,7 +127,11 @@ fn event_text(events: &[Value], task_id: &str) -> String {
 fn assert_sequential(text: &str, prefix: &str, what: &str) -> usize {
     let lines: Vec<&str> = text.split_whitespace().collect();
     for (i, l) in lines.iter().enumerate() {
-        assert_eq!(*l, format!("{prefix}-{i}"), "{what}: line {i} out of sequence in {text:?}");
+        assert_eq!(
+            *l,
+            format!("{prefix}-{i}"),
+            "{what}: line {i} out of sequence in {text:?}"
+        );
     }
     lines.len()
 }
@@ -134,7 +146,6 @@ fn u1_upgrade_keeps_every_task_running() {
     let mut c = home.connect();
     hello(&mut c, "sess-u1");
     c.request_ok(json!({"type":"acquire_agent","child_id":"ch-u1"}));
-    assert_eq!(status(&home)["agent_capacity"]["used"], 1);
 
     // Streams numbered lines for ~3 s, then exits 7.
     let (stream, stream_pid) = start(&mut c, "shell",
@@ -147,7 +158,10 @@ fn u1_upgrade_keeps_every_task_running() {
     let (leftover, leftover_pid) = start(&mut c, "shell", "sleep 300 & exit 0", json!({}));
     // Hard timeout 4 s after start, straddling the upgrade.
     let (timed, _) = start(&mut c, "shell", "sleep 300", json!({"timeout_ms": 4000}));
-    c.wait_event(s(5), |e| e["event"] == "task_exited" && e["task_id"] == leftover).expect("leftover task exits");
+    c.wait_event(s(5), |e| {
+        e["event"] == "task_exited" && e["task_id"] == leftover
+    })
+    .expect("leftover task exits");
     let sleeper_group = group(sleeper_pid);
     let leftover_group = group(leftover_pid);
     assert!(
@@ -162,24 +176,38 @@ fn u1_upgrade_keeps_every_task_running() {
     c.request_ok(json!({"type":"list"}));
 
     let out = upgrade(&home);
-    assert!(out.status.success(), "upgrade failed: {} {}", out.stdout, out.stderr);
+    assert!(
+        out.status.success(),
+        "upgrade failed: {} {}",
+        out.stdout,
+        out.stderr
+    );
     assert!(out.stdout.contains("upgraded in place"), "{}", out.stdout);
 
     // The old connection was closed; the in-flight wait got no answer (the
     // client resends it), certainly not an error.
     assert!(c.wait_closed(s(5)), "connection not closed by the upgrade");
-    assert!(c.pending.iter().all(|f| f["id"] != "inflight-wait"), "in-flight wait was answered: {:?}", c.pending);
+    assert!(
+        c.pending.iter().all(|f| f["id"] != "inflight-wait"),
+        "in-flight wait was answered: {:?}",
+        c.pending
+    );
 
     let after = status(&home);
     assert_eq!(after["pid"], before["pid"], "same pid");
     assert_eq!(after["generation"], 1);
-    assert_eq!(after["agent_capacity"]["used"], 1, "upgrade preserves active agent permits");
     assert_eq!(after["last_upgrade"]["ok"], true);
     assert_eq!(after["last_upgrade"]["trigger"], "cli");
     let human = home.cli(&["status"], s(10)).stdout;
     let v = before["version"].as_str().unwrap();
-    assert!(v.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")), "{v}");
-    assert!(human.contains(&format!("upgrades: 1 (last: {v} -> {v}, cli, ")), "{human}");
+    assert!(
+        v.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")),
+        "{v}"
+    );
+    assert!(
+        human.contains(&format!("upgrades: 1 (last: {v} -> {v}, cli, ")),
+        "{human}"
+    );
     for p in sleeper_group.iter().chain(&leftover_group) {
         assert!(pid_alive(*p), "pid {p} died in the upgrade");
     }
@@ -188,16 +216,18 @@ fn u1_upgrade_keeps_every_task_running() {
     // with what was missed, and continues.
     let mut c2 = home.connect();
     hello(&mut c2, "sess-u1");
-    assert_eq!(
-        status(&home)["agent_capacity"]["used"],
-        1,
-        "reconnect retains the live child permit"
-    );
     c2.request_ok(json!({"type":"release_agent","child_id":"ch-u1"}));
-    assert_eq!(status(&home)["agent_capacity"]["used"], 0);
     let w = c2.request_ok(json!({"type":"wait","task_id":stream,"budget_ms":15000}));
-    assert_eq!((w["done"].as_bool(), w["exit_code"].as_i64()), (Some(true), Some(7)), "real exit code: {w}");
-    let file = std::fs::read_to_string(home.path.join(format!("sessions/sess-u1/tasks/{stream}.output"))).unwrap();
+    assert_eq!(
+        (w["done"].as_bool(), w["exit_code"].as_i64()),
+        (Some(true), Some(7)),
+        "real exit code: {w}"
+    );
+    let file = std::fs::read_to_string(
+        home.path
+            .join(format!("sessions/sess-u1/tasks/{stream}.output")),
+    )
+    .unwrap();
     assert_eq!(assert_sequential(&file, "line", "stream output"), 300);
     assert!(!pid_alive(stream_pid) || group(stream_pid).is_empty());
 
@@ -206,21 +236,39 @@ fn u1_upgrade_keeps_every_task_running() {
     c2.wait_event(s(3), |e| e["event"] == "task_exited" && e["task_id"] == mon);
     let mut events = c.events.clone();
     events.extend(c2.events.clone());
-    let n = assert_sequential(&event_text(&events, &mon), "mon", "monitor events across the upgrade");
+    let n = assert_sequential(
+        &event_text(&events, &mon),
+        "mon",
+        "monitor events across the upgrade",
+    );
     assert_eq!(n, 250, "every monitor line delivered exactly once");
 
     // The timeout set before the upgrade still fires, from its original start.
     let t = c2.wait_terminal(&timed, s(8)).expect("timed task ends");
-    assert_eq!((t["status"].as_str(), t["end_reason"].as_str()), (Some("killed"), Some("timeout")), "{t}");
+    assert_eq!(
+        (t["status"].as_str(), t["end_reason"].as_str()),
+        (Some("killed"), Some("timeout")),
+        "{t}"
+    );
 
     // Stop still works, including on a guarded leftover group.
     c2.request_ok(json!({"type":"stop","task_id":sleeper}));
     c2.request_ok(json!({"type":"stop","task_id":leftover}));
     home.advance("kill-grace", 2_000);
     let t = c2.wait_terminal(&sleeper, s(5)).unwrap();
-    assert_eq!((t["status"].as_str(), t["end_reason"].as_str()), (Some("killed"), Some("stopped:tool")));
-    assert!(poll_true(s(5), || sleeper_group.iter().chain(&leftover_group).all(|p| !pid_running(*p))),
-        "stopped groups gone: {:?} {:?}", group(sleeper_pid), group(leftover_pid));
+    assert_eq!(
+        (t["status"].as_str(), t["end_reason"].as_str()),
+        (Some("killed"), Some("stopped:tool"))
+    );
+    assert!(
+        poll_true(s(5), || sleeper_group
+            .iter()
+            .chain(&leftover_group)
+            .all(|p| !pid_running(*p))),
+        "stopped groups gone: {:?} {:?}",
+        group(sleeper_pid),
+        group(leftover_pid)
+    );
 }
 
 /// Old extensions stay loaded in running pi processes after an upgrade:
@@ -277,18 +325,38 @@ fn u4_bad_binary_is_refused_before_anything_changes() {
     let _d = home.start_daemon_from(&bin, &[]);
     let mut c = home.connect();
     hello(&mut c, "sess-u4");
-    let (t, pid) = start(&mut c, "monitor", "i=0; while true; do echo m-$i; i=$((i+1)); sleep 0.05; done", json!({}));
+    let (t, pid) = start(
+        &mut c,
+        "monitor",
+        "i=0; while true; do echo m-$i; i=$((i+1)); sleep 0.05; done",
+        json!({}),
+    );
     let bad = home.path.join("bad");
     std::fs::write(&bad, "#!/bin/sh\nexit 3\n").unwrap();
     std::fs::set_permissions(&bad, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     replace_binary(&bin, &bad);
     let out = upgrade(&home);
     assert!(!out.status.success(), "{}", out.stdout);
-    assert!(out.stderr.contains("upgrade not done") && out.stderr.contains("not an upgrade target"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("upgrade not done") && out.stderr.contains("not an upgrade target"),
+        "{}",
+        out.stderr
+    );
     let st = status(&home);
-    assert_eq!((st["generation"].as_u64(), st["last_upgrade"]["ok"].as_bool()), (Some(0), Some(false)), "{st}");
+    assert_eq!(
+        (
+            st["generation"].as_u64(),
+            st["last_upgrade"]["ok"].as_bool()
+        ),
+        (Some(0), Some(false)),
+        "{st}"
+    );
     let human = home.cli(&["status"], s(10)).stdout;
-    assert!(human.contains("upgrades: 0 (last attempt failed") && human.contains("not an upgrade target"), "{human}");
+    assert!(
+        human.contains("upgrades: 0 (last attempt failed")
+            && human.contains("not an upgrade target"),
+        "{human}"
+    );
     // The same connection still works and still streams.
     let before = event_text(&c.events, &t).len();
     // More output arrives on the same connection (each round trip reads the
@@ -305,14 +373,22 @@ fn u4_bad_binary_is_refused_before_anything_changes() {
     std::fs::write(&bad, "#!/bin/sh\necho foreign-handover 1 0.1.0\n").unwrap();
     replace_binary(&bin, &bad);
     let out = upgrade(&home);
-    assert!(!out.status.success() && out.stderr.contains("gave no handover answer"), "{}", out.stderr);
+    assert!(
+        !out.status.success() && out.stderr.contains("gave no handover answer"),
+        "{}",
+        out.stderr
+    );
     assert_eq!(status(&home)["generation"], 0);
     assert!(pid_alive(pid));
     // A file that is not executable is refused the same way.
     replace_binary(&bin, std::path::Path::new(BIN));
     std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
     let out = upgrade(&home);
-    assert!(!out.status.success() && out.stderr.contains("cannot run"), "{}", out.stderr);
+    assert!(
+        !out.status.success() && out.stderr.contains("cannot run"),
+        "{}",
+        out.stderr
+    );
     assert_eq!(status(&home)["generation"], 0);
     assert!(pid_alive(pid));
 }
@@ -323,7 +399,10 @@ fn u4_bad_binary_is_refused_before_anything_changes() {
 fn u5_failed_exec_rolls_back() {
     let home = Home::new("u5");
     let bin = home.install_copy();
-    let _d = home.start_daemon_from(&bin, &[("PI_FAMULUS_TEST_EXEC_PATH", "/nonexistent/pi-famulus")]);
+    let _d = home.start_daemon_from(
+        &bin,
+        &[("PI_FAMULUS_TEST_EXEC_PATH", "/nonexistent/pi-famulus")],
+    );
     let mut c = home.connect();
     hello(&mut c, "sess-u5");
     let (t, pid) = start(&mut c, "monitor",
@@ -347,7 +426,10 @@ fn u5_failed_exec_rolls_back() {
     c2.wait_event(s(3), |e| e["event"] == "task_exited" && e["task_id"] == t);
     let mut events = c.events.clone();
     events.extend(c2.events.clone());
-    assert_eq!(assert_sequential(&event_text(&events, &t), "m", "events across a rollback"), 150);
+    assert_eq!(
+        assert_sequential(&event_text(&events, &t), "m", "events across a rollback"),
+        150
+    );
     let st = status(&home);
     assert_eq!(st["generation"], 0);
     assert_eq!(st["last_upgrade"]["ok"], false);
@@ -378,10 +460,18 @@ fn u6_failed_restore_cleans_up_like_a_crash() {
     );
     let out = upgrade(&home);
     assert!(!out.status.success(), "{}", out.stdout);
-    assert!(out.stderr.contains("exited during the upgrade"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("exited during the upgrade"),
+        "{}",
+        out.stderr
+    );
     let mut d = d;
     assert!(wait_child(&mut d, s(5)).is_some(), "daemon exited");
-    assert!(poll_true(s(5), || members.iter().all(|p| !pid_running(*p))), "left alive: {:?}", group(pid));
+    assert!(
+        poll_true(s(5), || members.iter().all(|p| !pid_running(*p))),
+        "left alive: {:?}",
+        group(pid)
+    );
 }
 
 /// Replacing the binary file is enough: the daemon notices and upgrades.
@@ -406,7 +496,12 @@ fn u7_replacing_the_binary_upgrades_by_itself() {
         if st["generation"] == 1 {
             break st;
         }
-        assert!(Instant::now() < deadline, "no automatic upgrade: {} {}", out.stdout, out.stderr);
+        assert!(
+            Instant::now() < deadline,
+            "no automatic upgrade: {} {}",
+            out.stdout,
+            out.stderr
+        );
     };
     assert_eq!(after["pid"], before["pid"]);
     assert_eq!(after["last_upgrade"]["trigger"], "binary-changed");
@@ -422,11 +517,20 @@ fn u8_kill_grace_carries_over() {
     let _d = home.start_daemon_from(&bin, &[]);
     let mut c = home.connect();
     hello(&mut c, "sess-u8");
-    let (t, pid) = start(&mut c, "shell", "trap '' TERM; sleep 300 & echo armed; wait; sleep 300", json!({}));
+    let (t, pid) = start(
+        &mut c,
+        "shell",
+        "trap '' TERM; sleep 300 & echo armed; wait; sleep 300",
+        json!({}),
+    );
     // The stop must find the trap installed: a fixed pause could send
     // SIGTERM to a shell that had not run `trap` yet on a loaded runner.
     assert!(
-        poll_true(s(10), || c.task(&t).and_then(|r| r["output_size"].as_u64()).unwrap_or(0) > 0),
+        poll_true(s(10), || c
+            .task(&t)
+            .and_then(|r| r["output_size"].as_u64())
+            .unwrap_or(0)
+            > 0),
         "task never armed its SIGTERM trap"
     );
     c.request_ok(json!({"type":"stop","task_id":t}));
@@ -445,11 +549,19 @@ fn u8_kill_grace_carries_over() {
     }
     // The new image re-armed the grace with what was left of it.
     home.advance_partial("kill-grace", 2_000);
-    assert!(poll_true(s(5), || members.iter().all(|p| !pid_running(*p))), "not killed: {:?}", group(pid));
+    assert!(
+        poll_true(s(5), || members.iter().all(|p| !pid_running(*p))),
+        "not killed: {:?}",
+        group(pid)
+    );
     let mut c2 = home.connect();
     hello(&mut c2, "sess-u8");
     let r = c2.wait_terminal(&t, s(5)).unwrap();
-    assert_eq!((r["status"].as_str(), r["end_reason"].as_str()), (Some("killed"), Some("stopped:tool")), "{r}");
+    assert_eq!(
+        (r["status"].as_str(), r["end_reason"].as_str()),
+        (Some("killed"), Some("stopped:tool")),
+        "{r}"
+    );
 }
 
 /// CLI commands in progress (`wait`, `output -f`) ride through an upgrade:
@@ -465,18 +577,31 @@ fn u9_cli_wait_and_follow_survive_an_upgrade() {
         "i=0; while [ $i -lt 60 ]; do echo f-$i; i=$((i+1)); if [ $((i % 2)) -eq 0 ]; then sleep 0.1; fi; done; exit 3", json!({}));
     let (h1, h2) = (home.path.clone(), home.path.clone());
     let (t1, t2) = (t.clone(), t.clone());
-    let seen = if home.manual { home.accepted_connections() } else { 0 };
-    let wait = std::thread::spawn(move || run_cli(&h1, &["wait", &t1, "--budget-ms", "20000"], s(30)));
+    let seen = if home.manual {
+        home.accepted_connections()
+    } else {
+        0
+    };
+    let wait =
+        std::thread::spawn(move || run_cli(&h1, &["wait", &t1, "--budget-ms", "20000"], s(30)));
     let follow = std::thread::spawn(move || run_cli(&h2, &["output", &t2, "-f"], s(30)));
     // Both CLIs are attached when the upgrade starts: manual-clock builds
     // wait until they connected.
     home.wait_accepted(seen, 2);
     assert!(upgrade(&home).status.success());
     let w = wait.join().unwrap();
-    assert!(w.status.success() && w.stdout.contains("done exit_code=3"), "wait: {} {}", w.stdout, w.stderr);
+    assert!(
+        w.status.success() && w.stdout.contains("done exit_code=3"),
+        "wait: {} {}",
+        w.stdout,
+        w.stderr
+    );
     let f = follow.join().unwrap();
     assert!(f.status.success(), "output -f: {}", f.stderr);
-    assert_eq!(assert_sequential(&f.stdout, "f", "output -f across the upgrade"), 60);
+    assert_eq!(
+        assert_sequential(&f.stdout, "f", "output -f across the upgrade"),
+        60
+    );
     assert_eq!(status(&home)["generation"], 1);
 }
 
@@ -495,14 +620,25 @@ fn u10_split_utf8_character_across_an_upgrade() {
     // produced until we explicitly release it after reconnecting.
     let command = format!("printf 'a'; printf '\\344'; while [ ! -e '{}' ]; do sleep 0.01; done; printf '\\270\\255b\\n'", release.display());
     let (t, _) = start(&mut c, "monitor", &command, json!({}));
-    let first = c.wait_event(s(3), |e| e["event"] == "output" && e["task_id"] == t).expect("first half");
+    let first = c
+        .wait_event(s(3), |e| e["event"] == "output" && e["task_id"] == t)
+        .expect("first half");
     assert_eq!(first["chunk"], "a", "{first:?}");
     assert_eq!(first["next_cursor"], 1);
-    let output_path = home.path.join("sessions/sess-u10/tasks").join(format!("{t}.output"));
-    assert!(poll_true(s(3), || std::fs::read(&output_path).ok().as_deref() == Some(&b"a\xe4"[..])),
-        "tee must consume the incomplete raw byte before the upgrade");
+    let output_path = home
+        .path
+        .join("sessions/sess-u10/tasks")
+        .join(format!("{t}.output"));
+    assert!(
+        poll_true(s(3), || std::fs::read(&output_path).ok().as_deref()
+            == Some(&b"a\xe4"[..])),
+        "tee must consume the incomplete raw byte before the upgrade"
+    );
     assert!(upgrade(&home).status.success());
-    assert!(c.wait_closed(s(5)), "old connection closed (and read to the end)");
+    assert!(
+        c.wait_closed(s(5)),
+        "old connection closed (and read to the end)"
+    );
     let mut c2 = home.connect();
     hello(&mut c2, "sess-u10");
     assert_eq!(std::fs::read(&output_path).unwrap(), b"a\xe4");
@@ -514,7 +650,10 @@ fn u10_split_utf8_character_across_an_upgrade() {
     assert_eq!(event_text(&events, &t), "a中b\n", "{events:?}");
     assert_eq!(std::fs::read(&output_path).unwrap(), b"a\xe4\xb8\xadb\n");
     let mut cursor = 0;
-    for event in events.iter().filter(|e| e["event"] == "output" && e["task_id"] == t) {
+    for event in events
+        .iter()
+        .filter(|e| e["event"] == "output" && e["task_id"] == t)
+    {
         cursor += event["chunk"].as_str().unwrap().len() as u64;
         assert_eq!(event["next_cursor"].as_u64(), Some(cursor), "{event:?}");
     }
@@ -534,7 +673,12 @@ fn u11_repeated_upgrades_under_output() {
     let mut events = Vec::new();
     for round in 1..=5u64 {
         let out = upgrade(&home);
-        assert!(out.status.success(), "round {round}: {} {}", out.stdout, out.stderr);
+        assert!(
+            out.status.success(),
+            "round {round}: {} {}",
+            out.stdout,
+            out.stderr
+        );
         assert!(c.wait_closed(s(5)));
         events.extend(c.events.clone());
         c = home.connect();
@@ -544,7 +688,10 @@ fn u11_repeated_upgrades_under_output() {
     c.request_ok(json!({"type":"wait","task_id":t,"budget_ms":15000}));
     c.drain(Duration::from_millis(300));
     events.extend(c.events.clone());
-    assert_eq!(assert_sequential(&event_text(&events, &t), "r", "five upgrades"), 400);
+    assert_eq!(
+        assert_sequential(&event_text(&events, &t), "r", "five upgrades"),
+        400
+    );
 }
 
 /// Right after the exec nobody is connected yet: the zero-connection idle
@@ -565,14 +712,26 @@ fn u12_idle_rule_waits_for_clients_after_an_upgrade() {
     // No client for longer than the idle grace.
     home.advance_now(6_000);
     home.settle();
-    assert!(pid_alive(pid), "task killed by the idle rule during the handover grace");
-    assert!(wait_child(&mut d, Duration::from_millis(10)).is_none(), "daemon exited during the handover grace");
+    assert!(
+        pid_alive(pid),
+        "task killed by the idle rule during the handover grace"
+    );
+    assert!(
+        wait_child(&mut d, Duration::from_millis(10)).is_none(),
+        "daemon exited during the handover grace"
+    );
     if home.manual {
         home.advance_partial("handover-grace", 30_000);
         home.advance("idle", 5_000);
         home.advance("shutdown-grace", 2_000);
-        assert!(wait_child(&mut d, s(10)).is_some(), "idle rule applies again after the grace");
-        assert!(poll_true(s(5), || !pid_running(pid)), "shutdown killed the task");
+        assert!(
+            wait_child(&mut d, s(10)).is_some(),
+            "idle rule applies again after the grace"
+        );
+        assert!(
+            poll_true(s(5), || !pid_running(pid)),
+            "shutdown killed the task"
+        );
     }
 }
 
@@ -588,7 +747,10 @@ fn serve_pre_upgrade_manager(home: &Home) -> std::thread::JoinHandle<()> {
     assert_eq!(unknown["ok"], json!(false), "{unknown}");
     c.request(json!({"type":"shutdown"}));
     drop(c);
-    assert!(poll_true(s(10), || !home.sock().exists()), "the real daemon went away");
+    assert!(
+        poll_true(s(10), || !home.sock().exists()),
+        "the real daemon went away"
+    );
 
     assert_eq!(status_ok["ok"], json!(true), "{status_ok}");
     status_ok["protocol"] = json!(2);
@@ -602,7 +764,8 @@ fn serve_pre_upgrade_manager(home: &Home) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
-            let (hello_ok, status_ok, upgrade_err) = (hello_ok.clone(), status_ok.clone(), upgrade_err.clone());
+            let (hello_ok, status_ok, upgrade_err) =
+                (hello_ok.clone(), status_ok.clone(), upgrade_err.clone());
             std::thread::spawn(move || {
                 let mut c = Conn::new(stream);
                 while let Recv::Frame(req) = c.recv(Instant::now() + s(30)) {
@@ -629,7 +792,11 @@ fn u13_upgrade_explains_a_manager_that_predates_it() {
     let out = upgrade(&home);
     assert_eq!(out.status.code(), Some(1), "{} {}", out.stdout, out.stderr);
     assert!(!out.stderr.contains("unknown variant"), "{}", out.stderr);
-    assert!(out.stderr.contains("predates in-place upgrade"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("predates in-place upgrade"),
+        "{}",
+        out.stderr
+    );
     assert!(out.stderr.contains("pi-famulus shutdown"), "{}", out.stderr);
 }
 
@@ -646,42 +813,33 @@ fn u14_upgrade_names_the_file_it_will_exec() {
     assert!(out.status.success(), "{} {}", out.stdout, out.stderr);
     // exe_path canonicalizes the invoked path (resolving macOS /tmp symlink
     // prefixes like /private/var), so the daemon names its canonical path.
-    let note = format!("upgrades to the file at its own path, {}", bin.canonicalize().unwrap().display());
+    let note = format!(
+        "upgrades to the file at its own path, {}",
+        bin.canonicalize().unwrap().display()
+    );
     assert!(out.stderr.contains(&note), "{}", out.stderr);
     assert!(out.stderr.contains(BIN), "names this CLI: {}", out.stderr);
 
     // The same subcommand, run from the daemon's own file.
-    let o = common::famulus_command(&bin).arg("--home").arg(&home.path).arg("upgrade").output().unwrap();
+    let o = common::famulus_command(&bin)
+        .arg("--home")
+        .arg(&home.path)
+        .arg("upgrade")
+        .output()
+        .unwrap();
     let own = (o.status, String::from_utf8_lossy(&o.stderr).into_owned());
     assert!(own.0.success(), "{}", own.1);
     assert!(!own.1.contains("upgrades to the file"), "{}", own.1);
 }
 
 #[test]
-fn u15_upgrade_reaps_disconnected_kind_and_wakes_queue_without_reaping_reconnected_owner() {
+fn u15_upgrade_still_grants_acquire_agent() {
     let home = Home::new("u15");
-    std::fs::write(
-        home.path.join("config.json"),
-        r#"{"maxAgents":3,"maxTest":1,"maxBuild":1}"#,
-    )
-    .unwrap();
     let bin = home.install_copy();
     let _d = home.start_daemon_from(&bin, &[]);
-    let mut abandoned = home.connect();
-    hello_v5(&mut abandoned, "sess-u15-never-reconnects");
-    abandoned.request_ok(json!({
-        "type":"acquire_agent","child_id":"ch-u15-abandoned","work_kind":"test"
-    }));
-    let mut retained = home.connect();
-    hello_v5(&mut retained, "sess-u15-reconnects");
-    retained.request_ok(json!({
-        "type":"acquire_agent","child_id":"ch-u15-retained","work_kind":"build"
-    }));
-    let before = status(&home);
-    assert_eq!(before["agent_capacity"]["used"], 2);
-    assert_eq!(before["agent_capacity"]["by_kind"]["test"]["used"], 1);
-    assert_eq!(before["agent_capacity"]["by_kind"]["build"]["used"], 1);
-
+    let mut c = home.connect();
+    hello_v5(&mut c, "sess-u15");
+    c.request_ok(json!({"type":"acquire_agent","child_id":"ch-u15","work_kind":"test"}));
     let out = upgrade(&home);
     assert!(
         out.status.success(),
@@ -689,50 +847,8 @@ fn u15_upgrade_reaps_disconnected_kind_and_wakes_queue_without_reaping_reconnect
         out.stdout,
         out.stderr
     );
-    assert!(abandoned.wait_closed(s(5)), "abandoned connection survived upgrade");
-    assert!(retained.wait_closed(s(5)), "retained connection survived upgrade");
-    drop(abandoned); // Deliberately never reconnect this permit-owning session.
-
-    let mut owner = home.connect();
-    hello_v5(&mut owner, "sess-u15-reconnects");
-    let mut waiter = home.connect();
-    hello_v5(&mut waiter, "sess-u15-kind-waiter");
-    waiter.send(&json!({
-        "v":1,"id":"u15-queued-test","type":"acquire_agent",
-        "child_id":"ch-u15-queued-test","work_kind":"test"
-    }));
-    assert!(
-        waiter.wait_id("u15-queued-test", Duration::from_millis(100)).is_none(),
-        "test-kind queue bypassed the abandoned owner's lease during grace"
-    );
-    assert_eq!(
-        status(&home)["agent_capacity"]["used"],
-        2,
-        "leases remain held during handover grace"
-    );
-
-    home.advance("handover-grace", 30_000);
-    let grant = waiter
-        .wait_id("u15-queued-test", s(3))
-        .expect("reaping abandoned test permit should wake the kind queue");
-    assert_eq!(grant["granted"], true, "{grant}");
-    let after = status(&home);
-    assert_eq!(after["agent_capacity"]["used"], 2, "{after}");
-    assert_eq!(after["agent_capacity"]["total"], 3, "{after}");
-    assert_eq!(after["agent_capacity"]["by_kind"]["test"]["used"], 1, "{after}");
-    assert_eq!(after["agent_capacity"]["by_kind"]["test"]["total"], 1, "{after}");
-    assert_eq!(after["agent_capacity"]["by_kind"]["build"]["used"], 1, "{after}");
-    assert_eq!(after["agent_capacity"]["by_kind"]["build"]["total"], 1, "{after}");
-
-    waiter.request_ok(json!({
-        "type":"release_agent","child_id":"ch-u15-queued-test"
-    }));
-    waiter.request_ok(json!({
-        "type":"acquire_agent","child_id":"ch-u15-replacement","work_kind":"test"
-    }));
-    assert_eq!(
-        status(&home)["agent_capacity"]["by_kind"]["test"]["used"],
-        1,
-        "reaped test-kind key still blocks a replacement"
-    );
+    assert!(c.wait_closed(s(5)));
+    let mut c2 = home.connect();
+    hello_v5(&mut c2, "sess-u15");
+    c2.request_ok(json!({"type":"acquire_agent","child_id":"ch-u15b","work_kind":"build"}));
 }
