@@ -37,9 +37,7 @@ impl By {
             "agent" => Ok(By::Agent),
             "kind" => Ok(By::Kind),
             "agent,kind" | "kind,agent" => Ok(By::AgentKind),
-            _ => Err(format!(
-                "bad --by {s:?} (expected agent, kind, or agent,kind)"
-            )),
+            _ => Err(format!("bad --by {s:?} (expected agent, kind, or agent,kind)")),
         }
     }
 }
@@ -182,16 +180,12 @@ fn cpu_now_label(percent: Option<f64>, stale: bool) -> String {
     if stale {
         "unavailable".into()
     } else {
-        percent
-            .map(|v| format!("{v:.1}%"))
-            .unwrap_or_else(|| "-".into())
+        percent.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "-".into())
     }
 }
 
 fn cpu_sample_label(sampled_at: Option<u64>) -> String {
-    sampled_at
-        .map(fmt::datetime)
-        .unwrap_or_else(|| "never".into())
+    sampled_at.map(fmt::datetime).unwrap_or_else(|| "never".into())
 }
 
 /// Group `tasks` (already filtered). `agent_names`: child_id -> name.
@@ -219,10 +213,7 @@ pub fn group(
                     (Some(label), Some(c.clone()), Some(t.session_id.clone()))
                 }
                 None => {
-                    let p = prefixes
-                        .get(&t.session_id)
-                        .cloned()
-                        .unwrap_or_else(|| t.session_id.clone());
+                    let p = prefixes.get(&t.session_id).cloned().unwrap_or_else(|| t.session_id.clone());
                     (Some(format!("main {p}")), None, Some(t.session_id.clone()))
                 }
             }
@@ -282,15 +273,7 @@ pub fn render(groups: &[Group], by: By) -> Vec<String> {
         head.push("KIND");
     }
     let lead = head.len();
-    head.extend([
-        "TASKS",
-        "WALL",
-        "CPU",
-        "CORES",
-        "UNMEASURED",
-        "KILLED",
-        "KILLED-WALL",
-    ]);
+    head.extend(["TASKS", "WALL", "CPU", "CORES", "UNMEASURED", "KILLED", "KILLED-WALL"]);
     let row = |g: &Group, label: Option<&str>| -> Vec<String> {
         let mut r = Vec::new();
         if let Some(l) = label {
@@ -345,58 +328,33 @@ pub fn render(groups: &[Group], by: By) -> Vec<String> {
         .collect()
 }
 
-pub async fn cmd_top(
-    home: &Path,
-    json: bool,
-    session: Option<&str>,
-    cwd: Option<&str>,
-) -> Result<(), String> {
+pub async fn cmd_top(home: &Path, json: bool, session: Option<&str>, cwd: Option<&str>) -> Result<(), String> {
     let mut snap = inspect::snapshot(home, Live::IfRunning).await?;
     inspect::warn_if_older_daemon(&snap);
     // The same --session / --cwd scope as the live view: tasks by their own
     // cwd, agents by their session's.
     // Names come from every agent: a kept task can belong to an agent whose
     // session is outside --cwd.
-    let names: HashMap<String, String> = snap
-        .agents
-        .iter()
-        .map(|a| (a.child_id.clone(), a.name.clone()))
-        .collect();
+    let names: HashMap<String, String> = snap.agents.iter().map(|a| (a.child_id.clone(), a.name.clone())).collect();
     let dir = cwd.map(inspect::normalize_dir);
     let session_ok = |sid: &str| session.is_none_or(|p| sid.starts_with(p));
-    snap.tasks.retain(|t| {
-        session_ok(&t.session_id) && dir.as_ref().is_none_or(|d| inspect::under_dir(&t.cwd, d))
-    });
-    let session_cwd: HashMap<String, Option<String>> = snap
-        .sessions
-        .iter()
-        .map(|(id, s)| (id.clone(), s.cwd.clone()))
-        .collect();
+    snap.tasks
+        .retain(|t| session_ok(&t.session_id) && dir.as_ref().is_none_or(|d| inspect::under_dir(&t.cwd, d)));
+    let session_cwd: HashMap<String, Option<String>> =
+        snap.sessions.iter().map(|(id, s)| (id.clone(), s.cwd.clone())).collect();
     snap.agents.retain(|a| {
         session_ok(&a.session_id)
             && dir.as_ref().is_none_or(|d| {
-                session_cwd
-                    .get(&a.session_id)
-                    .and_then(|c| c.as_deref())
-                    .is_some_and(|c| inspect::under_dir(c, d))
+                session_cwd.get(&a.session_id).and_then(|c| c.as_deref()).is_some_and(|c| inspect::under_dir(c, d))
             })
     });
     let tasks: Vec<&TaskRecord> = snap.tasks.iter().collect();
-    let prefixes = inspect::session_prefixes(
-        snap.sessions
-            .keys()
-            .map(|s| s.as_str())
-            .chain(tasks.iter().map(|t| t.session_id.as_str())),
-    );
+    let prefixes = inspect::session_prefixes(snap.sessions.keys().map(|s| s.as_str()).chain(tasks.iter().map(|t| t.session_id.as_str())));
     let agent_groups = group(&tasks, By::Agent, &names, &prefixes, snap.now);
     let kind_groups = group(&tasks, By::Kind, &names, &prefixes, snap.now);
     let groups_by_key: HashMap<(String, Option<String>), &Group> = agent_groups
         .iter()
-        .filter_map(|g| {
-            g.session_id
-                .as_ref()
-                .map(|sid| ((sid.clone(), g.child_id.clone()), g))
-        })
+        .filter_map(|g| g.session_id.as_ref().map(|sid| ((sid.clone(), g.child_id.clone()), g)))
         .collect();
     let mut seen = std::collections::HashSet::new();
     let mut agents = Vec::new();
@@ -413,20 +371,10 @@ pub async fn cmd_top(
     for g in &agent_groups {
         let key = (g.session_id.clone().unwrap_or_default(), g.child_id.clone());
         if seen.insert(key) {
-            agents.push(top_agent(
-                g.agent.clone().unwrap_or_else(|| "unknown agent".into()),
-                g.child_id.clone(),
-                Some(g),
-                None,
-            ));
+            agents.push(top_agent(g.agent.clone().unwrap_or_else(|| "unknown agent".into()), g.child_id.clone(), Some(g), None));
         }
     }
-    agents.sort_by(|a, b| {
-        b.cpu_ms
-            .unwrap_or(0)
-            .cmp(&a.cpu_ms.unwrap_or(0))
-            .then_with(|| a.agent.cmp(&b.agent))
-    });
+    agents.sort_by(|a, b| b.cpu_ms.unwrap_or(0).cmp(&a.cpu_ms.unwrap_or(0)).then_with(|| a.agent.cmp(&b.agent)));
     let work_kinds = kind_groups
         .iter()
         .map(|g| TopWorkKind {
@@ -454,21 +402,11 @@ pub async fn cmd_top(
         outln!("  none");
     }
     for a in &report.agents {
-        let cpu = a
-            .cpu_ms
-            .map(fmt::human_duration)
-            .unwrap_or_else(|| "-".into());
+        let cpu = a.cpu_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into());
         let now = cpu_now_label(a.cpu_now_percent, a.cpu_now_stale);
         let sampled = cpu_sample_label(a.cpu_sampled_at);
-        let rate = a
-            .output_tokens_per_second
-            .map(|v| format!("{v:.1} output tok/s"))
-            .unwrap_or_else(|| "- tok/s".into());
-        let approximate = if a.wall_approximate {
-            " (approximate)"
-        } else {
-            ""
-        };
+        let rate = a.output_tokens_per_second.map(|v| format!("{v:.1} output tok/s")).unwrap_or_else(|| "- tok/s".into());
+        let approximate = if a.wall_approximate { " (approximate)" } else { "" };
         outln!(
             "  {} | CPU {} total, {} now (sample {}) | {} task(s) | tokens {} in / {} out (cache read {} / write {}), {} | wall LLM {} / tool {} / queue {} / unclassified {}{}",
             a.agent,
@@ -493,42 +431,23 @@ pub async fn cmd_top(
         outln!("  none");
     }
     for k in &report.work_kinds {
-        let cpu = k
-            .cpu_ms
-            .map(fmt::human_duration)
-            .unwrap_or_else(|| "-".into());
+        let cpu = k.cpu_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into());
         let now = cpu_now_label(k.cpu_now_percent, k.cpu_now_stale);
         let sampled = cpu_sample_label(k.cpu_sampled_at);
-        outln!(
-            "  {} | {} task(s) | CPU {} total, {} now (sample {})",
-            k.kind,
-            k.tasks,
-            cpu,
-            now,
-            sampled
-        );
+        outln!("  {} | {} task(s) | CPU {} total, {} now (sample {})", k.kind, k.tasks, cpu, now, sampled);
     }
     Ok(())
 }
 
 fn token_count_label(value: Option<u64>) -> String {
-    value
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "unavailable".into())
+    value.map(|n| n.to_string()).unwrap_or_else(|| "unavailable".into())
 }
 
 fn duration_label(value: Option<u64>) -> String {
-    value
-        .map(fmt::human_duration)
-        .unwrap_or_else(|| "unavailable".into())
+    value.map(fmt::human_duration).unwrap_or_else(|| "unavailable".into())
 }
 
-fn top_agent(
-    agent: String,
-    child_id: Option<String>,
-    group: Option<&Group>,
-    record: Option<&inspect::AgentRecord>,
-) -> TopAgent {
+fn top_agent(agent: String, child_id: Option<String>, group: Option<&Group>, record: Option<&inspect::AgentRecord>) -> TopAgent {
     let tokens_input = record.and_then(|a| a.tokens_input);
     let tokens_output = record.and_then(|a| a.tokens_output);
     let tokens_cache_read = record.and_then(|a| a.tokens_cache_read);
@@ -567,25 +486,12 @@ pub async fn cmd_stats(home: &Path, o: StatsOpts) -> Result<(), String> {
     let tasks: Vec<&TaskRecord> = snap
         .tasks
         .iter()
-        .filter(|t| {
-            o.session
-                .as_ref()
-                .is_none_or(|p| t.session_id.starts_with(p.as_str()))
-        })
+        .filter(|t| o.session.as_ref().is_none_or(|p| t.session_id.starts_with(p.as_str())))
         .filter(|t| dir.as_ref().is_none_or(|d| inspect::under_dir(&t.cwd, d)))
         .filter(|t| since.is_none_or(|s| t.ended_at.unwrap_or(snap.now) >= s))
         .collect();
-    let names: HashMap<String, String> = snap
-        .agents
-        .iter()
-        .map(|a| (a.child_id.clone(), a.name.clone()))
-        .collect();
-    let prefixes = inspect::session_prefixes(
-        snap.sessions
-            .keys()
-            .map(|s| s.as_str())
-            .chain(tasks.iter().map(|t| t.session_id.as_str())),
-    );
+    let names: HashMap<String, String> = snap.agents.iter().map(|a| (a.child_id.clone(), a.name.clone())).collect();
+    let prefixes = inspect::session_prefixes(snap.sessions.keys().map(|s| s.as_str()).chain(tasks.iter().map(|t| t.session_id.as_str())));
     let groups = group(&tasks, by, &names, &prefixes, snap.now);
     if o.json {
         let rows: Vec<GroupJson> = groups
@@ -593,8 +499,7 @@ pub async fn cmd_stats(home: &Path, o: StatsOpts) -> Result<(), String> {
             .map(|g| GroupJson {
                 g,
                 cpu_ms: g.cpu_ms(),
-                avg_cores: (g.measured > 0 && g.measured_wall_ms > 0)
-                    .then(|| g.cpu_ms() as f64 / g.measured_wall_ms as f64),
+                avg_cores: (g.measured > 0 && g.measured_wall_ms > 0).then(|| g.cpu_ms() as f64 / g.measured_wall_ms as f64),
             })
             .collect();
         outln!("{}", serde_json::to_string_pretty(&rows).unwrap());
@@ -615,15 +520,7 @@ mod tests {
     use super::*;
     use crate::proto::{Origin, TaskKind};
 
-    fn rec(
-        id: &str,
-        sid: &str,
-        child: Option<&str>,
-        cmd: &str,
-        wall: u64,
-        cpu: Option<(u64, u64)>,
-        status: TaskStatus,
-    ) -> TaskRecord {
+    fn rec(id: &str, sid: &str, child: Option<&str>, cmd: &str, wall: u64, cpu: Option<(u64, u64)>, status: TaskStatus) -> TaskRecord {
         TaskRecord {
             task_id: id.into(),
             session_id: sid.into(),
@@ -638,11 +535,7 @@ mod tests {
             ended_at: Some(1_000 + wall),
             output_path: String::new(),
             output_size: 0,
-            origin: child.map(|c| Origin {
-                via: "child-bash".into(),
-                child_id: Some(c.into()),
-                run_id: None,
-            }),
+            origin: child.map(|c| Origin { via: "child-bash".into(), child_id: Some(c.into()), run_id: None }),
             backgrounded_at: None,
             end_reason: None,
             cpu_user_ms: cpu.map(|c| c.0),
@@ -667,51 +560,11 @@ mod tests {
     fn groups_by_agent_and_kind() {
         use TaskStatus::*;
         let t = [
-            rec(
-                "sh_1",
-                "s1",
-                Some("ch_a"),
-                "pytest -n 4",
-                10_000,
-                Some((30_000, 2_000)),
-                Completed,
-            ),
-            rec(
-                "sh_2",
-                "s1",
-                Some("ch_a"),
-                "pytest tests/x.py",
-                4_000,
-                None,
-                Killed,
-            ),
-            rec(
-                "sh_3",
-                "s1",
-                Some("ch_a"),
-                "rg foo",
-                100,
-                Some((50, 10)),
-                Completed,
-            ),
-            rec(
-                "sh_4",
-                "s1",
-                None,
-                "git status",
-                200,
-                Some((20, 20)),
-                Completed,
-            ),
-            rec(
-                "sh_5",
-                "s1",
-                Some("ch_b"),
-                "cargo build",
-                2_000,
-                Some((1_000, 0)),
-                Completed,
-            ),
+            rec("sh_1", "s1", Some("ch_a"), "pytest -n 4", 10_000, Some((30_000, 2_000)), Completed),
+            rec("sh_2", "s1", Some("ch_a"), "pytest tests/x.py", 4_000, None, Killed),
+            rec("sh_3", "s1", Some("ch_a"), "rg foo", 100, Some((50, 10)), Completed),
+            rec("sh_4", "s1", None, "git status", 200, Some((20, 20)), Completed),
+            rec("sh_5", "s1", Some("ch_b"), "cargo build", 2_000, Some((1_000, 0)), Completed),
         ];
         let refs: Vec<&TaskRecord> = t.iter().collect();
         let names = HashMap::from([("ch_a".to_string(), "alpha".to_string())]);
@@ -719,51 +572,20 @@ mod tests {
 
         let g = group(&refs, By::Agent, &names, &prefixes, 0);
         let labels: Vec<&str> = g.iter().map(|g| g.agent.as_deref().unwrap()).collect();
-        assert_eq!(
-            labels,
-            ["alpha (ch_a)", "ch_b", "main s1"],
-            "sorted by CPU; unnamed child keeps its id"
-        );
+        assert_eq!(labels, ["alpha (ch_a)", "ch_b", "main s1"], "sorted by CPU; unnamed child keeps its id");
         let a = &g[0];
-        assert_eq!(
-            (
-                a.tasks,
-                a.wall_ms,
-                a.cpu_ms(),
-                a.measured,
-                a.measured_wall_ms
-            ),
-            (3, 14_100, 32_060, 2, 10_100)
-        );
+        assert_eq!((a.tasks, a.wall_ms, a.cpu_ms(), a.measured, a.measured_wall_ms), (3, 14_100, 32_060, 2, 10_100));
         assert_eq!((a.killed, a.killed_wall_ms), (1, 4_000));
         let lines = render(&g, By::Agent);
-        let alpha: Vec<&str> = lines
-            .iter()
-            .find(|l| l.starts_with("alpha"))
-            .unwrap()
-            .split_whitespace()
-            .collect();
+        let alpha: Vec<&str> = lines.iter().find(|l| l.starts_with("alpha")).unwrap().split_whitespace().collect();
         // alpha (ch_a) | TASKS WALL CPU CORES UNMEASURED KILLED KILLED-WALL
-        assert_eq!(
-            alpha[2..],
-            ["3", "14s", "32.1s", "3.2", "1", "1", "4s"],
-            "the unmeasured kill must not dilute CORES"
-        );
+        assert_eq!(alpha[2..], ["3", "14s", "32.1s", "3.2", "1", "1", "4s"], "the unmeasured kill must not dilute CORES");
 
         let g = group(&refs, By::AgentKind, &names, &prefixes, 0);
-        let pairs: Vec<(&str, &str)> = g
-            .iter()
-            .map(|g| (g.agent.as_deref().unwrap(), g.kind.as_deref().unwrap()))
-            .collect();
+        let pairs: Vec<(&str, &str)> = g.iter().map(|g| (g.agent.as_deref().unwrap(), g.kind.as_deref().unwrap())).collect();
         assert_eq!(pairs[0], ("alpha (ch_a)", "test-suite"));
-        assert!(
-            pairs.contains(&("alpha (ch_a)", "test")) && pairs.contains(&("main s1", "git")),
-            "{pairs:?}"
-        );
-        let targeted = g
-            .iter()
-            .find(|g| g.kind.as_deref() == Some("test"))
-            .unwrap();
+        assert!(pairs.contains(&("alpha (ch_a)", "test")) && pairs.contains(&("main s1", "git")), "{pairs:?}");
+        let targeted = g.iter().find(|g| g.kind.as_deref() == Some("test")).unwrap();
         assert_eq!((targeted.measured, targeted.killed), (0, 1));
 
         let g = group(&refs, By::Kind, &names, &prefixes, 0);
@@ -774,30 +596,13 @@ mod tests {
 
     #[test]
     fn running_tasks_use_live_cpu_totals_and_recent_rate() {
-        let mut running = rec(
-            "sh_live",
-            "s1",
-            Some("ch_live"),
-            "pdm run test",
-            1_000,
-            None,
-            TaskStatus::Running,
-        );
+        let mut running = rec("sh_live", "s1", Some("ch_live"), "pdm run test", 1_000, None, TaskStatus::Running);
         running.ended_at = None;
         running.live_cpu_user_ms = Some(1_200);
         running.live_cpu_sys_ms = Some(300);
         running.live_cpu_percent = Some(75.5);
-        let g = group(
-            &[&running],
-            By::Agent,
-            &HashMap::new(),
-            &HashMap::new(),
-            2_000,
-        );
-        assert_eq!(
-            (g[0].cpu_ms(), g[0].measured, g[0].measured_wall_ms),
-            (1_500, 1, 1_000)
-        );
+        let g = group(&[&running], By::Agent, &HashMap::new(), &HashMap::new(), 2_000);
+        assert_eq!((g[0].cpu_ms(), g[0].measured, g[0].measured_wall_ms), (1_500, 1, 1_000));
         assert_eq!(g[0].cpu_now_percent, Some(75.5));
         let all = total(&g);
         assert_eq!(all.cpu_now_percent, Some(75.5));
@@ -807,46 +612,24 @@ mod tests {
     fn failed_live_cpu_sample_is_visible_as_stale_with_last_sample_time() {
         let sampled_at = 1_700_000_000_000;
         let now = sampled_at + 10_000;
-        let mut running = rec(
-            "sh_stale",
-            "s1",
-            Some("ch_stale"),
-            "sleep 10",
-            0,
-            None,
-            TaskStatus::Running,
-        );
+        let mut running = rec("sh_stale", "s1", Some("ch_stale"), "sleep 10", 0, None, TaskStatus::Running);
         running.ended_at = None;
         running.live_cpu_user_ms = Some(1_200);
         running.live_cpu_sys_ms = Some(300);
         running.live_cpu_sampled_at = Some(sampled_at);
         running.live_cpu_stale = true;
 
-        let groups = group(
-            &[&running],
-            By::Agent,
-            &HashMap::new(),
-            &HashMap::new(),
-            now,
-        );
+        let groups = group(&[&running], By::Agent, &HashMap::new(), &HashMap::new(), now);
         assert!(groups[0].cpu_now_stale);
         assert_eq!(groups[0].cpu_now_percent, None);
         assert_eq!(groups[0].cpu_sampled_at, Some(sampled_at));
-        let agent = top_agent(
-            "worker".into(),
-            Some("ch_stale".into()),
-            Some(&groups[0]),
-            None,
-        );
+        let agent = top_agent("worker".into(), Some("ch_stale".into()), Some(&groups[0]), None);
         let top = serde_json::to_value(agent).unwrap();
         assert_eq!(top["cpu_now_stale"], true);
         assert_eq!(top["cpu_now_percent"], serde_json::Value::Null);
         assert_eq!(top["cpu_sampled_at"], sampled_at);
         assert_eq!(cpu_now_label(None, true), "unavailable");
-        assert_eq!(
-            cpu_sample_label(Some(sampled_at)),
-            fmt::datetime(sampled_at)
-        );
+        assert_eq!(cpu_sample_label(Some(sampled_at)), fmt::datetime(sampled_at));
 
         let row = inspect::task_row(&running, now);
         let json = serde_json::to_value(&row).unwrap();
@@ -855,43 +638,17 @@ mod tests {
         let prefixes = HashMap::from([("s1".into(), "s1".into())]);
         let ls = inspect::render_ls(&[row], &prefixes, now, Some(200));
         assert!(ls[0].contains("SAMPLE"));
-        assert!(
-            ls[1].contains("stale") && ls[1].contains(&fmt::short_time(sampled_at, now)),
-            "{ls:?}"
-        );
+        assert!(ls[1].contains("stale") && ls[1].contains(&fmt::short_time(sampled_at, now)), "{ls:?}");
     }
 
     #[test]
     fn unmeasured_group_shows_dashes_not_zero() {
-        let t = [rec(
-            "sh_1",
-            "s1",
-            None,
-            "sleep 9",
-            9_000,
-            None,
-            TaskStatus::Killed,
-        )];
+        let t = [rec("sh_1", "s1", None, "sleep 9", 9_000, None, TaskStatus::Killed)];
         let refs: Vec<&TaskRecord> = t.iter().collect();
         let g = group(&refs, By::Kind, &HashMap::new(), &HashMap::new(), 0);
         let lines = render(&g, By::Kind);
-        assert_eq!(
-            lines[0].split_whitespace().collect::<Vec<_>>(),
-            [
-                "KIND",
-                "TASKS",
-                "WALL",
-                "CPU",
-                "CORES",
-                "UNMEASURED",
-                "KILLED",
-                "KILLED-WALL"
-            ]
-        );
-        assert_eq!(
-            lines[1].split_whitespace().collect::<Vec<_>>(),
-            ["other", "1", "9s", "-", "-", "1", "1", "9s"]
-        );
+        assert_eq!(lines[0].split_whitespace().collect::<Vec<_>>(), ["KIND", "TASKS", "WALL", "CPU", "CORES", "UNMEASURED", "KILLED", "KILLED-WALL"]);
+        assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>(), ["other", "1", "9s", "-", "-", "1", "1", "9s"]);
         assert!(lines[2].starts_with("TOTAL"), "{lines:?}");
     }
 

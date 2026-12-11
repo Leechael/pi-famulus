@@ -172,11 +172,7 @@ pub fn rotate_home_logs(home: &Path) {
 /// Rotation of this file is [`rotate_home_logs`]: rotating here would leave
 /// redirected stdio writing into the renamed inode.
 pub fn log_line(home: &Path, msg: &str) {
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path(home))
-    {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path(home)) {
         let _ = writeln!(f, "[{}] {msg}", now_ms());
     }
 }

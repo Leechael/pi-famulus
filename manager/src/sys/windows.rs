@@ -12,12 +12,12 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SYSTEMTIME, WAIT_OBJECT_0, DUPLICATE_SAME_ACCESS,
 };
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO,
-    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_ERROR_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
@@ -25,10 +25,9 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CREATE_UNICODE_ENVIRONMENT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
@@ -178,10 +177,7 @@ pub fn assign_job(pid: u32, process: RawHandle) -> io::Result<u64> {
             return Err(e);
         }
     }
-    let retained = RetainedJob {
-        job: Job(job),
-        runner,
-    };
+    let retained = RetainedJob { job: Job(job), runner };
     let mut table = jobs().lock().unwrap();
     match table.insert(pid, retained) {
         Ok(generation) => Ok(generation),
@@ -268,10 +264,7 @@ fn job_members(job: HANDLE) -> io::Result<Vec<u32>> {
                 capacity = next;
             }
             Ok(pids) => {
-                return Ok(pids
-                    .into_iter()
-                    .filter(|p| *p != 0 && !is_console_host(*p))
-                    .collect());
+                return Ok(pids.into_iter().filter(|p| *p != 0 && !is_console_host(*p)).collect());
             }
         }
     }
@@ -301,8 +294,7 @@ pub fn lock_named_mutex(name: &str, timeout_ms: u32) -> Option<NamedMutexGuard> 
     const WAIT_ABANDONED: u32 = 0x80;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let h =
-            windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        let h = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
         if h.is_null() {
             return None;
         }
@@ -407,57 +399,33 @@ pub fn resolve_task_shell(
 ) -> TaskShell {
     use std::path::{Path, PathBuf};
     let kind_of = |p: &Path| {
-        let stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase());
-        if stem.as_deref() == Some("cmd") {
-            ShellKind::Cmd
-        } else {
-            ShellKind::Posix
-        }
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase());
+        if stem.as_deref() == Some("cmd") { ShellKind::Cmd } else { ShellKind::Posix }
     };
     if let Some(s) = var("PI_FAMULUS_SHELL").filter(|s| !s.is_empty()) {
         let program = PathBuf::from(s);
-        return TaskShell {
-            kind: kind_of(&program),
-            program,
-        };
+        return TaskShell { kind: kind_of(&program), program };
     }
     for root in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(dir) = var(root) {
             let bash = Path::new(&dir).join("Git").join("bin").join("bash.exe");
             if exists(&bash) {
-                return TaskShell {
-                    program: bash,
-                    kind: ShellKind::Posix,
-                };
+                return TaskShell { program: bash, kind: ShellKind::Posix };
             }
         }
     }
     if let Some(path) = var("PATH") {
         for dir in std::env::split_paths(&path) {
             let bash = dir.join("bash.exe");
-            let lower = bash
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .replace('/', "\\");
-            let wsl =
-                lower.ends_with("\\system32\\bash.exe") || lower.ends_with("\\sysnative\\bash.exe");
+            let lower = bash.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+            let wsl = lower.ends_with("\\system32\\bash.exe") || lower.ends_with("\\sysnative\\bash.exe");
             if !wsl && exists(&bash) {
-                return TaskShell {
-                    program: bash,
-                    kind: ShellKind::Posix,
-                };
+                return TaskShell { program: bash, kind: ShellKind::Posix };
             }
         }
     }
-    let program = var("COMSPEC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cmd.exe"));
-    TaskShell {
-        program,
-        kind: ShellKind::Cmd,
-    }
+    let program = var("COMSPEC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cmd.exe"));
+    TaskShell { program, kind: ShellKind::Cmd }
 }
 
 pub fn group_has_others(pgid: u32) -> bool {
@@ -524,11 +492,7 @@ fn exit_code_for(sig: i32) -> u32 {
 pub fn waitpid_nohang(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
     use std::os::windows::process::ExitStatusExt;
     unsafe {
-        let h = OpenProcess(
-            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        );
+        let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             return Ok(None);
         }
@@ -639,9 +603,7 @@ pub fn stdout_tty_columns() -> Option<usize> {
 }
 
 pub fn random_bytes(buf: &mut [u8]) -> bool {
-    use windows_sys::Win32::Security::Cryptography::{
-        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-    };
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
     unsafe {
         BCryptGenRandom(
             std::ptr::null_mut(),
@@ -692,6 +654,7 @@ pub fn set_group_nice(pid: u32, nice: i32) -> io::Result<()> {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,72 +663,26 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn resolve(vars: &[(&str, &str)], files: &[&str]) -> TaskShell {
-        let vars: HashMap<String, OsString> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), OsString::from(v)))
-            .collect();
+        let vars: HashMap<String, OsString> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
-        resolve_task_shell(
-            |k| vars.get(k).cloned(),
-            |p: &Path| files.iter().any(|f| f == p),
-        )
+        resolve_task_shell(|k| vars.get(k).cloned(), |p: &Path| files.iter().any(|f| f == p))
     }
 
     #[test]
     fn task_shell_follows_pi() {
         let git = r"C:\Program Files\Git\bin\bash.exe";
-        let s = resolve(
-            &[
-                ("ProgramFiles", r"C:\Program Files"),
-                ("PATH", r"C:\msys64\usr\bin"),
-            ],
-            &[git, r"C:\msys64\usr\bin\bash.exe"],
-        );
+        let s = resolve(&[("ProgramFiles", r"C:\Program Files"), ("PATH", r"C:\msys64\usr\bin")], &[git, r"C:\msys64\usr\bin\bash.exe"]);
         assert_eq!((s.program, s.kind), (PathBuf::from(git), ShellKind::Posix));
 
-        let s = resolve(
-            &[("PATH", r"C:\Windows\System32;C:\msys64\usr\bin")],
-            &[
-                r"C:\Windows\System32\bash.exe",
-                r"C:\msys64\usr\bin\bash.exe",
-            ],
-        );
-        assert_eq!(
-            s.program,
-            PathBuf::from(r"C:\msys64\usr\bin\bash.exe"),
-            "WSL bash must be skipped"
-        );
+        let s = resolve(&[("PATH", r"C:\Windows\System32;C:\msys64\usr\bin")], &[r"C:\Windows\System32\bash.exe", r"C:\msys64\usr\bin\bash.exe"]);
+        assert_eq!(s.program, PathBuf::from(r"C:\msys64\usr\bin\bash.exe"), "WSL bash must be skipped");
 
-        let s = resolve(
-            &[
-                ("COMSPEC", r"C:\Windows\system32\cmd.exe"),
-                ("PATH", r"C:\Windows\System32"),
-            ],
-            &[r"C:\Windows\System32\bash.exe"],
-        );
-        assert_eq!(
-            (s.program, s.kind),
-            (
-                PathBuf::from(r"C:\Windows\system32\cmd.exe"),
-                ShellKind::Cmd
-            )
-        );
+        let s = resolve(&[("COMSPEC", r"C:\Windows\system32\cmd.exe"), ("PATH", r"C:\Windows\System32")], &[r"C:\Windows\System32\bash.exe"]);
+        assert_eq!((s.program, s.kind), (PathBuf::from(r"C:\Windows\system32\cmd.exe"), ShellKind::Cmd));
 
-        let s = resolve(
-            &[
-                ("PI_FAMULUS_SHELL", "cmd.exe"),
-                ("ProgramFiles", r"C:\Program Files"),
-            ],
-            &[git],
-        );
-        assert_eq!(
-            (s.program, s.kind),
-            (PathBuf::from("cmd.exe"), ShellKind::Cmd)
-        );
+        let s = resolve(&[("PI_FAMULUS_SHELL", "cmd.exe"), ("ProgramFiles", r"C:\Program Files")], &[git]);
+        assert_eq!((s.program, s.kind), (PathBuf::from("cmd.exe"), ShellKind::Cmd));
         let s = resolve(&[("PI_FAMULUS_SHELL", r"D:\tools\sh.exe")], &[]);
-        assert_eq!(
-            (s.program, s.kind),
-            (PathBuf::from(r"D:\tools\sh.exe"), ShellKind::Posix)
-        );
+        assert_eq!((s.program, s.kind), (PathBuf::from(r"D:\tools\sh.exe"), ShellKind::Posix));
     }
 }

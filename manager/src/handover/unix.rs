@@ -92,9 +92,7 @@ pub struct TaskSnap {
 
 impl TaskSnap {
     fn fds(&self) -> impl Iterator<Item = RawFd> {
-        [self.status_fd, self.stdout_fd, self.stderr_fd]
-            .into_iter()
-            .flatten()
+        [self.status_fd, self.stdout_fd, self.stderr_fd].into_iter().flatten()
     }
 }
 
@@ -114,12 +112,7 @@ pub async fn preflight(exe: &Path) -> Result<String, String> {
             .output(),
     )
     .await
-    .map_err(|_| {
-        format!(
-            "{} did not answer the handover check within 20s",
-            exe.display()
-        )
-    })?
+    .map_err(|_| format!("{} did not answer the handover check within 20s", exe.display()))?
     .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
     if !out.status.success() {
         return Err(format!(
@@ -131,9 +124,7 @@ pub async fn preflight(exe: &Path) -> Result<String, String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut it = text.split_whitespace();
     match (it.next(), it.next(), it.next()) {
-        (Some(CHECK_PREFIX), Some(fmt), Some(version)) if fmt == FORMAT.to_string() => {
-            Ok(version.to_string())
-        }
+        (Some(CHECK_PREFIX), Some(fmt), Some(version)) if fmt == FORMAT.to_string() => Ok(version.to_string()),
         (Some(CHECK_PREFIX), Some(fmt), _) => Err(format!(
             "{} speaks handover format {fmt}, this daemon {FORMAT}: stop the daemon to switch",
             exe.display()
@@ -168,11 +159,7 @@ pub fn request(state: &Shared, trigger: &str) -> bool {
         match checked {
             Ok((exe, to)) => {
                 let mut st = state.lock().unwrap();
-                st.upgrade_ready = Some(Ready {
-                    exe,
-                    to_version: to,
-                    trigger,
-                });
+                st.upgrade_ready = Some(Ready { exe, to_version: to, trigger });
                 st.upgrade_notify.notify_one();
             }
             Err(e) => {
@@ -187,21 +174,14 @@ pub fn request(state: &Shared, trigger: &str) -> bool {
 /// Perform a preflighted upgrade. Returns only when it did not happen (the
 /// error); on success the process image is replaced.
 pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: Ready) -> String {
-    let Ready {
-        exe,
-        to_version,
-        trigger,
-    } = ready;
+    let Ready { exe, to_version, trigger } = ready;
     let trigger = trigger.as_str();
     let (home, from_version) = {
         let mut st = state.lock().unwrap();
         st.upgrade_pending = false;
         (st.home.clone(), crate::VERSION.to_string())
     };
-    crate::lifecycle::log_line(
-        &home,
-        &format!("upgrade: {from_version} -> {to_version} ({trigger}); quiescing"),
-    );
+    crate::lifecycle::log_line(&home, &format!("upgrade: {from_version} -> {to_version} ({trigger}); quiescing"));
 
     // 1. Park: no request is served and no task is read from now on.
     {
@@ -242,26 +222,14 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     daemon::carry_watches(state, carried);
 
     // 3. Snapshot, hand the descriptors over, exec.
-    let snap = match snapshot(
-        state,
-        listener_fd,
-        lock_fd,
-        &from_version,
-        &to_version,
-        trigger,
-    ) {
+    let snap = match snapshot(state, listener_fd, lock_fd, &from_version, &to_version, trigger) {
         Ok(s) => s,
         Err(e) => {
             resume(state);
             return fail(state, &from_version, Some(to_version), trigger, e);
         }
     };
-    let mut fds: Vec<RawFd> = vec![
-        snap.listener_fd,
-        snap.lock_fd,
-        snap.lifeline_read_fd,
-        snap.lifeline_write_fd,
-    ];
+    let mut fds: Vec<RawFd> = vec![snap.listener_fd, snap.lock_fd, snap.lifeline_read_fd, snap.lifeline_write_fd];
     for t in &snap.tasks {
         fds.extend(t.fds());
     }
@@ -271,13 +239,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         .and_then(|b| write_atomic(&path, &b).map_err(|e| e.to_string()));
     if let Err(e) = written {
         resume(state);
-        return fail(
-            state,
-            &from_version,
-            Some(to_version),
-            trigger,
-            format!("write {}: {e}", path.display()),
-        );
+        return fail(state, &from_version, Some(to_version), trigger, format!("write {}: {e}", path.display()));
     }
     crate::events::emit(
         &home,
@@ -293,11 +255,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
         _ => exe.clone(),
     };
     let mut cmd = crate::sys::command_std(&exec_target);
-    cmd.arg("--home")
-        .arg(&home)
-        .arg("daemon")
-        .arg("--handover")
-        .arg(&path);
+    cmd.arg("--home").arg(&home).arg("daemon").arg("--handover").arg(&path);
     if snap.foreground {
         cmd.arg("--foreground");
     }
@@ -312,13 +270,7 @@ pub async fn perform(state: &Shared, listener_fd: RawFd, lock_fd: RawFd, ready: 
     }
     let _ = std::fs::remove_file(&path);
     resume(state);
-    fail(
-        state,
-        &from_version,
-        Some(to_version),
-        trigger,
-        format!("exec {}: {err}", exec_target.display()),
-    )
+    fail(state, &from_version, Some(to_version), trigger, format!("exec {}: {err}", exec_target.display()))
 }
 
 fn fail(state: &Shared, from: &str, to: Option<String>, trigger: &str, error: String) -> String {
@@ -338,12 +290,7 @@ fn fail(state: &Shared, from: &str, to: Option<String>, trigger: &str, error: St
 /// Wait for every task's pumps, fanout and exit watch to stop, collecting
 /// the pumps' descriptors back into the entries.
 /// A task being parked: id, its output tee, and the tee's reader tasks.
-type ParkedJob = (
-    String,
-    Option<task::Tee>,
-    Option<tokio::task::JoinHandle<()>>,
-    Option<tokio::task::JoinHandle<()>>,
-);
+type ParkedJob = (String, Option<task::Tee>, Option<tokio::task::JoinHandle<()>>, Option<tokio::task::JoinHandle<()>>);
 
 async fn park_all(state: &Shared) {
     // In-flight requests are cancelled at their next await; wait for them.
@@ -356,14 +303,7 @@ async fn park_all(state: &Shared) {
         st.registry
             .tasks
             .iter_mut()
-            .map(|(id, e)| {
-                (
-                    id.clone(),
-                    e.tee.take(),
-                    e.fanout.take(),
-                    e.exit_watch.take(),
-                )
-            })
+            .map(|(id, e)| (id.clone(), e.tee.take(), e.fanout.take(), e.exit_watch.take()))
             .collect()
     };
     for (id, tee, fanout, exit_watch) in jobs {
@@ -447,8 +387,7 @@ fn snapshot(
     for e in st.registry.tasks.values() {
         let has_runner = e.child.is_some() && e.exit_phase != ExitPhase::Done;
         let has_pipes = e.stdout_fd.is_some() || e.stderr_fd.is_some();
-        if !(has_runner || has_pipes || e.group_lingering || e.record.status == TaskStatus::Running)
-        {
+        if !(has_runner || has_pipes || e.group_lingering || e.record.status == TaskStatus::Running) {
             continue;
         }
         let runner_pid = match &e.child {
@@ -491,11 +430,7 @@ fn snapshot(
         lifeline_write_fd: lifeline.write.as_raw_fd(),
         sessions,
         tasks,
-        start_keys: st
-            .start_keys
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        start_keys: st.start_keys.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         clock_now_ms: st.clock.now_ms(),
         agent_permits: Vec::new(),
         agent_permit_details: Vec::new(),
@@ -512,11 +447,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut f = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
@@ -536,19 +467,14 @@ pub struct Restored {
 /// Read the handover file and take over the inherited descriptors. Any
 /// error means the daemon must exit (the lifeline then cleans up).
 pub fn restore(path: &Path) -> Result<Restored, String> {
-    if cfg!(debug_assertions) && std::env::var("PI_FAMULUS_TEST_FAIL_RESTORE").as_deref() == Ok("1")
-    {
+    if cfg!(debug_assertions) && std::env::var("PI_FAMULUS_TEST_FAIL_RESTORE").as_deref() == Ok("1") {
         return Err("PI_FAMULUS_TEST_FAIL_RESTORE=1".into());
     }
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let _ = std::fs::remove_file(path);
-    let snap: Snapshot =
-        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let snap: Snapshot = serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
     if snap.format != FORMAT {
-        return Err(format!(
-            "handover format {} (this binary speaks {FORMAT})",
-            snap.format
-        ));
+        return Err(format!("handover format {} (this binary speaks {FORMAT})", snap.format));
     }
     // SAFETY (for every from_raw_fd below): the numbers were inherited from
     // the previous image of this process, which owned them and passed them
@@ -560,15 +486,12 @@ pub fn restore(path: &Path) -> Result<Restored, String> {
         crate::sys::set_cloexec(fd).map_err(|e| format!("fd {fd}: {e}"))?;
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     };
-    let lock = crate::lifecycle::adopt_daemon_lock(own(snap.lock_fd)?)
-        .map_err(|e| format!("daemon lock: {e}"))?;
+    let lock = crate::lifecycle::adopt_daemon_lock(own(snap.lock_fd)?).map_err(|e| format!("daemon lock: {e}"))?;
     task::adopt_lifeline(own(snap.lifeline_read_fd)?, own(snap.lifeline_write_fd)?)
         .map_err(|e| format!("lifeline: {e}"))?;
     let listener = {
         let std_l = std::os::unix::net::UnixListener::from(own(snap.listener_fd)?);
-        std_l
-            .set_nonblocking(true)
-            .map_err(|e| format!("listener: {e}"))?;
+        std_l.set_nonblocking(true).map_err(|e| format!("listener: {e}"))?;
         let l = tokio::net::UnixListener::from_std(std_l).map_err(|e| format!("listener: {e}"))?;
         crate::ipc::Listener::from_unix(l)
     };
@@ -576,17 +499,11 @@ pub fn restore(path: &Path) -> Result<Restored, String> {
     for t in &snap.tasks {
         let output = {
             let path = Path::new(&t.record.output_path);
-            let (file, _) =
-                task::open_output_files(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let total = file
-                .metadata()
-                .map(|m| m.len())
-                .unwrap_or(t.record.output_size);
+            let (file, _) = task::open_output_files(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let total = file.metadata().map(|m| m.len()).unwrap_or(t.record.output_size);
             let mut out = task::OutputState::new(Some(file), total);
             let keep = task::RING_CAPACITY as u64;
-            if let Ok((tail, _)) =
-                task::read_file_range(path, total.saturating_sub(keep), task::RING_CAPACITY)
-            {
+            if let Ok((tail, _)) = task::read_file_range(path, total.saturating_sub(keep), task::RING_CAPACITY) {
                 out.ring.push(&tail);
             }
             Arc::new(Mutex::new(out))
@@ -607,8 +524,7 @@ pub fn restore(path: &Path) -> Result<Restored, String> {
         }
         e.status_rx = match t.status_fd {
             Some(fd) => Some(
-                tokio::net::unix::pipe::Receiver::from_owned_fd(own(fd)?)
-                    .map_err(|e| format!("status fd {fd}: {e}"))?,
+                tokio::net::unix::pipe::Receiver::from_owned_fd(own(fd)?).map_err(|e| format!("status fd {fd}: {e}"))?,
             ),
             None => None,
         };
@@ -619,21 +535,12 @@ pub fn restore(path: &Path) -> Result<Restored, String> {
         e.watch_sessions = t.watch_sessions.clone();
         entries.push(e);
     }
-    Ok(Restored {
-        snap,
-        listener,
-        lock,
-        entries,
-    })
+    Ok(Restored { snap, listener, lock, entries })
 }
 
 /// Task ids that come from the handover (not to be reloaded from disk).
 pub fn live_ids(r: &Restored) -> HashSet<String> {
-    r.snap
-        .tasks
-        .iter()
-        .map(|t| t.record.task_id.clone())
-        .collect()
+    r.snap.tasks.iter().map(|t| t.record.task_id.clone()).collect()
 }
 
 /// Re-arm what the old image had pending for a restored task: the rest of a
@@ -642,9 +549,7 @@ pub fn rearm_timers(state: &Shared, id: &str) {
     let (grace, lingering_unguarded, pid, job_generation) = {
         let st = state.lock().unwrap();
         let now = st.clock.now_ms();
-        let Some(e) = st.registry.tasks.get(id) else {
-            return;
-        };
+        let Some(e) = st.registry.tasks.get(id) else { return };
         (
             e.kill_grace_until_ms.map(|d| d.saturating_sub(now)),
             e.group_lingering && e.exit_phase == ExitPhase::Done,
@@ -675,10 +580,7 @@ mod tests {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_atomic(&path, b"{\"token\":\"secret\"}").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "handover snapshot readable by others: {mode:o}"
-        );
+        assert_eq!(mode, 0o600, "handover snapshot readable by others: {mode:o}");
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"token\":\"secret\"}");
         let _ = std::fs::remove_dir_all(&dir);
     }

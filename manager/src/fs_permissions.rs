@@ -144,16 +144,8 @@ mod unix {
             0o600,
         );
         expect_mode(&mut violations, &output, 0o600);
-        expect_mode(
-            &mut violations,
-            &crate::task::stderr_path_for(&output),
-            0o600,
-        );
-        expect_mode(
-            &mut violations,
-            &events::session_events_path(&home, "s1"),
-            0o600,
-        );
+        expect_mode(&mut violations, &crate::task::stderr_path_for(&output), 0o600);
+        expect_mode(&mut violations, &events::session_events_path(&home, "s1"), 0o600);
         expect_mode(&mut violations, &events::daemon_events_path(&home), 0o600);
 
         drop(listener);
@@ -168,9 +160,7 @@ mod unix {
     }
 
     #[tokio::test]
-    #[should_panic(
-        expected = "a 0777 home was locked and written without being rejected or tightened"
-    )]
+    #[should_panic(expected = "a 0777 home was locked and written without being rejected or tightened")]
     async fn preexisting_world_writable_home_is_rejected_or_fixed() {
         let _umask = UmaskGuard::set(0o022);
         let home = temp_home("open");

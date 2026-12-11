@@ -12,9 +12,7 @@ use crate::inspect::{self, AgentRecord, SessionView, Snapshot};
 use crate::proto::{now_ms, RequestKind, StatusOk, TaskRecord, TaskStatus};
 use crate::registry;
 use crate::task;
-use crate::top::model::{
-    compact_num, Chat, Detail, DetailBody, LogView, NodeKind, TaskInfo, TopState,
-};
+use crate::top::model::{compact_num, Chat, Detail, DetailBody, LogView, NodeKind, TaskInfo, TopState};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -103,9 +101,7 @@ impl Collector {
 
     pub async fn refresh_disk(&mut self) {
         let home = self.home.clone();
-        if let Ok(tasks) =
-            tokio::task::spawn_blocking(move || registry::load_all_records(&home)).await
-        {
+        if let Ok(tasks) = tokio::task::spawn_blocking(move || registry::load_all_records(&home)).await {
             self.disk_tasks = tasks;
         }
         self.last_disk = Some(Instant::now());
@@ -142,11 +138,7 @@ impl Collector {
         self.last_now = now;
         self.ext_versions = sessions
             .values()
-            .filter_map(|s| {
-                s.extension_version
-                    .clone()
-                    .map(|v| (s.session_id.clone(), v))
-            })
+            .filter_map(|s| s.extension_version.clone().map(|v| (s.session_id.clone(), v)))
             .collect();
         let snap = Snapshot {
             now,
@@ -169,12 +161,7 @@ impl Collector {
         }
     }
 
-    fn finish(
-        &self,
-        snap: Option<Snapshot>,
-        kind_slots: HashMap<String, (usize, usize)>,
-        view: &CollectView,
-    ) -> Tick {
+    fn finish(&self, snap: Option<Snapshot>, kind_slots: HashMap<String, (usize, usize)>, view: &CollectView) -> Tick {
         Tick {
             snap,
             events: self.events.clone(),
@@ -201,26 +188,17 @@ impl Collector {
     }
 
     fn detail_body(&self, view: &CollectView) -> Option<DetailBody> {
-        view.detail.as_ref().map(|d| {
-            tail_for(
-                &self.home,
-                &self.ext_versions,
-                &self.last_tasks,
-                &self.agents,
-                self.last_now,
-                Some(&d.id),
-                d.tab,
-            )
-        })
+        view.detail
+            .as_ref()
+            .map(|d| {
+                tail_for(&self.home, &self.ext_versions, &self.last_tasks, &self.agents, self.last_now, Some(&d.id), d.tab)
+            })
     }
 
     async fn refresh_agents(&mut self, connected: &HashSet<String>) {
         let home = self.home.clone();
         let connected = connected.clone();
-        if let Ok(agents) =
-            tokio::task::spawn_blocking(move || inspect::load_agent_records(&home, &connected))
-                .await
-        {
+        if let Ok(agents) = tokio::task::spawn_blocking(move || inspect::load_agent_records(&home, &connected)).await {
             self.agents = agents;
         }
     }
@@ -311,12 +289,10 @@ fn sessions_light(
     }
     if let Some(d) = daemon {
         for s in &d.sessions {
-            let v = out
-                .entry(s.session_id.clone())
-                .or_insert_with(|| SessionView {
-                    session_id: s.session_id.clone(),
-                    ..Default::default()
-                });
+            let v = out.entry(s.session_id.clone()).or_insert_with(|| SessionView {
+                session_id: s.session_id.clone(),
+                ..Default::default()
+            });
             v.pi_pid = Some(s.pi_pid);
             if s.cwd.is_some() {
                 v.cwd = s.cwd.clone();
@@ -335,13 +311,11 @@ fn sessions_light(
         }
     }
     for t in tasks {
-        let v = out
-            .entry(t.session_id.clone())
-            .or_insert_with(|| SessionView {
-                session_id: t.session_id.clone(),
-                state: "gone".into(),
-                ..Default::default()
-            });
+        let v = out.entry(t.session_id.clone()).or_insert_with(|| SessionView {
+            session_id: t.session_id.clone(),
+            state: "gone".into(),
+            ..Default::default()
+        });
         if v.cwd.is_none() {
             v.cwd = Some(t.cwd.clone());
         }
@@ -350,13 +324,11 @@ fn sessions_light(
         v.last_seen = Some(v.last_seen.map_or(last, |l| l.max(last)));
     }
     for a in agents {
-        let v = out
-            .entry(a.session_id.clone())
-            .or_insert_with(|| SessionView {
-                session_id: a.session_id.clone(),
-                state: "gone".into(),
-                ..Default::default()
-            });
+        let v = out.entry(a.session_id.clone()).or_insert_with(|| SessionView {
+            session_id: a.session_id.clone(),
+            state: "gone".into(),
+            ..Default::default()
+        });
         if let Some(s) = a.started_at {
             v.since = Some(v.since.map_or(s, |x| x.min(s)));
         }
@@ -368,20 +340,15 @@ fn sessions_light(
 }
 
 /// Live agent.usage and monitor labels from events overlay disk/daemon rows.
-fn overlay_live_signals(
-    agents: &mut [AgentRecord],
-    tasks: &mut [TaskRecord],
-    events: &[EventLine],
-) {
+fn overlay_live_signals(agents: &mut [AgentRecord], tasks: &mut [TaskRecord], events: &[EventLine]) {
     for e in events {
         if e.ty == "agent.usage" {
-            let id =
-                e.id.as_deref()
-                    .or_else(|| e.raw.get("child_id").and_then(|v| v.as_str()));
+            let id = e
+                .id
+                .as_deref()
+                .or_else(|| e.raw.get("child_id").and_then(|v| v.as_str()));
             let Some(id) = id else { continue };
-            let Some(a) = agents.iter_mut().find(|a| a.child_id == id) else {
-                continue;
-            };
+            let Some(a) = agents.iter_mut().find(|a| a.child_id == id) else { continue };
             if let Some(n) = e.raw.get("tokens_input").and_then(|v| v.as_u64()) {
                 a.tokens_input = Some(n);
             }
@@ -474,23 +441,13 @@ fn tail_for(
     };
     if let Some(t) = tasks.iter().find(|t| t.task_id == id) {
         return match tab {
-            1 => task_log(
-                t,
-                now,
-                &task::stderr_path_for(Path::new(&t.output_path)),
-                true,
-            ),
+            1 => task_log(t, now, &task::stderr_path_for(Path::new(&t.output_path)), true),
             _ => task_log(t, now, Path::new(&t.output_path), false),
         };
     }
     if let Some(a) = agents.iter().find(|a| a.child_id == id) {
         let _ = tab;
-        return agent_chat(
-            home,
-            a,
-            tasks,
-            ext_versions.get(&a.session_id).map(String::as_str),
-        );
+        return agent_chat(home, a, tasks, ext_versions.get(&a.session_id).map(String::as_str));
     }
     DetailBody::Empty
 }
@@ -509,10 +466,7 @@ fn task_log(t: &TaskRecord, now: u64, path: &Path, stderr: bool) -> DetailBody {
     } else {
         lines
     };
-    DetailBody::Log {
-        info: Box::new(task_info(t, now)),
-        lines,
-    }
+    DetailBody::Log { info: Box::new(task_info(t, now)), lines }
 }
 
 #[cfg(test)]
@@ -548,10 +502,7 @@ fn task_info(t: &TaskRecord, now: u64) -> TaskInfo {
         cpu_now: if running { t.live_cpu_percent } else { None },
         cpu_stale: running && t.live_cpu_stale,
         work_kind: inspect::work_kind(t).to_string(),
-        exit: t
-            .signal
-            .clone()
-            .or_else(|| t.exit_code.map(|c| c.to_string())),
+        exit: t.signal.clone().or_else(|| t.exit_code.map(|c| c.to_string())),
         reason: t.end_reason.clone(),
         output: absolute(Path::new(&t.output_path)),
         stderr: absolute(&task::stderr_path_for(Path::new(&t.output_path))),
@@ -576,10 +527,7 @@ fn tail_file(path: &Path) -> Vec<String> {
         Ok((bytes, _)) => {
             let text = String::from_utf8_lossy(&bytes);
             // `lines` strips one `\r` of a CRLF; pty output can carry a second.
-            let mut lines: Vec<String> = text
-                .lines()
-                .map(|s| s.trim_end_matches('\r').to_string())
-                .collect();
+            let mut lines: Vec<String> = text.lines().map(|s| s.trim_end_matches('\r').to_string()).collect();
             // A tail that starts mid-file starts mid-line: drop the fragment.
             if off > 0 && lines.len() > 1 {
                 lines.remove(0);
@@ -621,9 +569,7 @@ fn load_transcript(home: &Path, a: &AgentRecord) -> Vec<inspect::TranscriptTurn>
         if line.is_empty() {
             continue;
         }
-        if let Some(turn) =
-            inspect::parse_transcript_line(line, false, a.prompt_head.as_deref(), &mut first_user)
-        {
+        if let Some(turn) = inspect::parse_transcript_line(line, false, a.prompt_head.as_deref(), &mut first_user) {
             out.push(turn);
         }
     }
@@ -644,35 +590,18 @@ fn usage_note(a: &AgentRecord, ext_version: Option<&str>) -> Option<String> {
     })
 }
 
-fn agent_chat(
-    home: &Path,
-    a: &AgentRecord,
-    tasks: &[TaskRecord],
-    ext_version: Option<&str>,
-) -> DetailBody {
+fn agent_chat(home: &Path, a: &AgentRecord, tasks: &[TaskRecord], ext_version: Option<&str>) -> DetailBody {
     let shells = tasks
         .iter()
-        .filter(|t| {
-            t.origin.as_ref().and_then(|o| o.child_id.as_deref()) == Some(a.child_id.as_str())
-        })
+        .filter(|t| t.origin.as_ref().and_then(|o| o.child_id.as_deref()) == Some(a.child_id.as_str()))
         .count();
-    let tok_in = a
-        .tokens_input
-        .map(compact_num)
-        .unwrap_or_else(|| "-".into());
-    let tok_out = a
-        .tokens_output
-        .map(compact_num)
-        .unwrap_or_else(|| "-".into());
+    let tok_in = a.tokens_input.map(compact_num).unwrap_or_else(|| "-".into());
+    let tok_out = a.tokens_output.map(compact_num).unwrap_or_else(|| "-".into());
     let tps = inspect::agent_output_tokens_per_second(a.tokens_output, a.llm_ms)
         .map(|v| format!("{v:.1}"))
         .unwrap_or_else(|| "-".into());
     let shells_label = if shells == 1 { "shell" } else { "shells" };
-    let agent = [&a.name, &a.agent]
-        .into_iter()
-        .find(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_default();
+    let agent = [&a.name, &a.agent].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
     DetailBody::Conversation(Chat {
         turns: load_transcript(home, a),
         agent,
@@ -691,8 +620,7 @@ fn agent_chat(
 }
 
 fn dur(ms: Option<u64>) -> String {
-    ms.map(crate::fmt::human_duration)
-        .unwrap_or_else(|| "-".into())
+    ms.map(crate::fmt::human_duration).unwrap_or_else(|| "-".into())
 }
 
 pub fn detail_tabs(kind: NodeKind) -> Vec<String> {
@@ -750,11 +678,7 @@ mod tests {
             command: "echo".into(),
             cwd: "/tmp".into(),
             pid: 1,
-            status: if live {
-                TaskStatus::Running
-            } else {
-                TaskStatus::Completed
-            },
+            status: if live { TaskStatus::Running } else { TaskStatus::Completed },
             exit_code: None,
             signal: None,
             started_at: if live { 2 } else { 1 },
@@ -791,27 +715,18 @@ mod tests {
         )
         .unwrap();
         let home = std::env::temp_dir();
-        let DetailBody::Conversation(chat) = agent_chat(&home, &old, &[], Some("0.1.3")) else {
-            panic!("chat")
-        };
+        let DetailBody::Conversation(chat) = agent_chat(&home, &old, &[], Some("0.1.3")) else { panic!("chat") };
         let note = chat.note.expect("note");
         assert!(note.contains("0.1.3") && note.contains("0.1.4+"), "{note}");
-        let DetailBody::Conversation(chat) = agent_chat(&home, &old, &[], None) else {
-            panic!("chat")
-        };
+        let DetailBody::Conversation(chat) = agent_chat(&home, &old, &[], None) else { panic!("chat") };
         assert!(chat.note.is_some());
 
         let mut new = old.clone();
         new.tokens_input = Some(0);
         new.tokens_output = Some(0);
         new.llm_ms = Some(0);
-        let DetailBody::Conversation(chat) = agent_chat(&home, &new, &[], Some("0.1.7")) else {
-            panic!("chat")
-        };
-        assert_eq!(
-            chat.note, None,
-            "zeros are recorded usage, not missing usage"
-        );
+        let DetailBody::Conversation(chat) = agent_chat(&home, &new, &[], Some("0.1.7")) else { panic!("chat") };
+        assert_eq!(chat.note, None, "zeros are recorded usage, not missing usage");
     }
 
     #[test]
@@ -833,19 +748,10 @@ mod tests {
 
     #[test]
     fn cap_keeps_newest() {
-        let ev = |ts: u64| {
-            parse_line(
-                &format!(r#"{{"ts":{ts},"type":"x","id":"{ts}"}}"#),
-                Some("s"),
-            )
-            .unwrap()
-        };
+        let ev = |ts: u64| parse_line(&format!(r#"{{"ts":{ts},"type":"x","id":"{ts}"}}"#), Some("s")).unwrap();
         let mut events: Vec<EventLine> = (1..=10).map(ev).collect();
         cap_events(&mut events, 3);
-        assert_eq!(
-            events.iter().map(|e| e.ts).collect::<Vec<_>>(),
-            vec![8, 9, 10]
-        );
+        assert_eq!(events.iter().map(|e| e.ts).collect::<Vec<_>>(), vec![8, 9, 10]);
     }
 
     #[test]
@@ -857,11 +763,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("events.jsonl");
-        std::fs::write(
-            &path,
-            "{\"ts\":1,\"type\":\"a\"}\n{\"ts\":2,\"type\":\"b\"}\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "{\"ts\":1,\"type\":\"a\"}\n{\"ts\":2,\"type\":\"b\"}\n").unwrap();
         let (first, off) = read_new_events(&path, Some("s"), 0);
         assert_eq!(first.len(), 2);
         assert!(off > 0);
@@ -869,10 +771,7 @@ mod tests {
         assert!(again.is_empty());
         assert_eq!(off, off2);
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(f, r#"{{"ts":3,"type":"c"}}"#).unwrap();
         drop(f);
         let (more, _) = read_new_events(&path, Some("s"), off);
