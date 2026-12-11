@@ -2449,9 +2449,8 @@ fn load_decision(state: &Shared, kind: TaskKind) -> crate::load::Admit {
     let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
     let ncpu = crate::load::ncpu();
     let max = setting.effective(ncpu);
-    let load_1m = crate::load::loadavg_1m();
     let virtual_load = crate::load::virtual_load(&st.load_virtual, now);
-    let effective = load_1m + virtual_load;
+    let effective = crate::load::effective_load(virtual_load);
     crate::load::admit(
         effective,
         max,
@@ -2477,7 +2476,7 @@ fn load_status_locked(st: &DaemonState) -> LoadSchedulerStatus {
     LoadSchedulerStatus {
         load_1m,
         virtual_load,
-        effective_load: load_1m + virtual_load,
+        effective_load: crate::load::effective_load(virtual_load),
         max_load: setting.effective(ncpu),
         max_load_configured: setting.display(),
         ncpu,
@@ -2743,7 +2742,7 @@ fn maybe_auto_renice(state: &Shared) {
         let ncpu = crate::load::ncpu();
         let max = setting.effective(ncpu);
         let effective =
-            crate::load::loadavg_1m() + crate::load::virtual_load(&st.load_virtual, now);
+            crate::load::effective_load(crate::load::virtual_load(&st.load_virtual, now));
         if !crate::load::load_is_elevated(effective, max) {
             return;
         }
@@ -3477,39 +3476,6 @@ fn handle_shutdown_session(state: &Shared, conn_id: u64) -> Result<ShutdownSessi
             .map(|(t, _, _)| t)
             .collect(),
     })
-}
-
-/// Parent acquires use the connection's session. A hosted child acquires for a
-/// same-run sibling under that sibling's parent session, so the turn shares
-/// the machine permit with the parent.
-fn admission_owner(
-    st: &DaemonState,
-    conn_id: u64,
-    child_id: &str,
-) -> Result<(String, u32, bool), ProtoError> {
-    let conn = st
-        .conns
-        .get(&conn_id)
-        .ok_or_else(|| ProtoError::new(E_INTERNAL, "connection gone"))?;
-    let from_child = conn.role == ConnRole::Child;
-    let sid = if from_child {
-        let caller = conn.child_id.clone().unwrap_or_default();
-        st.hosted
-            .authorize("child", None, Some(&caller), child_id, true)?;
-        st.hosted
-            .parent_of(child_id)
-            .ok_or_else(|| ProtoError::new(E_NOT_FOUND, "unknown child"))?
-    } else {
-        conn.session_id
-            .clone()
-            .ok_or_else(|| ProtoError::new(E_SESSION_REQUIRED, "extension session required"))?
-    };
-    let protocol = st
-        .sessions
-        .get(&sid)
-        .and_then(|s| s.protocol)
-        .unwrap_or(if from_child { 6 } else { 0 });
-    Ok((sid, protocol, from_child))
 }
 
 fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> {

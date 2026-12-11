@@ -222,6 +222,30 @@ describe("FleetWidget", () => {
     expect(FLEET_WIDGET_KEY).toBe("pi-famulus-fleet");
   });
 
+  it("does not prefix a running dot when only warm idle agents remain", () => {
+    const ui = fakeUi();
+    const clock = new ManualClock(10_000);
+    const index = new WorkIndex({ clock });
+    index.upsert({
+      id: "ch_1",
+      kind: "agent",
+      status: "completed",
+      title: "remote-load-scheduler",
+      name: "remote-load-scheduler",
+      startedAt: 0,
+      endedAt: 1,
+      countsAsWorker: false,
+      residency: "warm",
+    });
+    const widget = new FleetWidget({ index, getUi: () => ui, clock });
+    widget.start();
+    const line = lastFactory(ui)!(80)[0];
+    expect(line).toContain("○ remote-load-scheduler");
+    expect(line).toContain("/tasks");
+    expect(line).not.toContain("●");
+    widget.dispose();
+  });
+
   it("annotates queued shells and keeps /tasks pinned", () => {
     const ui = fakeUi();
     const index = new WorkIndex();
@@ -264,6 +288,7 @@ describe("FleetWidget", () => {
     expect(warm).toContain("○ bravo");
     expect(warm).toContain("○ charlie");
     expect(warm).toContain("+1 more");
+    expect(warm).not.toContain("●");
     expect(warm).not.toMatch(/idle|1m|59s/);
     expect(warm).not.toContain("○ delta");
     index.patch("ch_1", { residency: "parked" });

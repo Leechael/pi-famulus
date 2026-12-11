@@ -116,6 +116,13 @@ pub fn ncpu() -> usize {
         .unwrap_or(1)
 }
 
+/// Tests that pin `PI_FAMULUS_TEST_LOAD` own the whole effective load; virtual
+/// spawn-burst is not added on top (otherwise a burst of NCPU shells queues
+/// later starts even when the test said the host is idle).
+pub fn test_load_pinned() -> bool {
+    std::env::var("PI_FAMULUS_TEST_LOAD").is_ok()
+}
+
 pub fn loadavg_1m() -> f64 {
     if let Ok(v) = std::env::var("PI_FAMULUS_TEST_LOAD") {
         if let Ok(n) = v.parse::<f64>() {
@@ -153,6 +160,16 @@ pub fn virtual_load(spawned_at: &[u64], now_ms: u64) -> f64 {
         .iter()
         .map(|t| virtual_remaining(*t, now_ms))
         .sum()
+}
+
+/// Host load plus spawn-burst, unless a test pinned `PI_FAMULUS_TEST_LOAD`.
+pub fn effective_load(virtual_load: f64) -> f64 {
+    let host = loadavg_1m();
+    if test_load_pinned() {
+        host
+    } else {
+        host + virtual_load
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -360,6 +377,19 @@ mod tests {
         let value = config_value(&dir.join("config.json")).unwrap();
         assert_eq!(value["maxLoad"], 0);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pinned_test_load_ignores_virtual_burst() {
+        let prev = std::env::var("PI_FAMULUS_TEST_LOAD").ok();
+        std::env::set_var("PI_FAMULUS_TEST_LOAD", "0");
+        assert_eq!(effective_load(8.0), 0.0);
+        std::env::set_var("PI_FAMULUS_TEST_LOAD", "10");
+        assert_eq!(effective_load(8.0), 10.0);
+        match prev {
+            Some(v) => std::env::set_var("PI_FAMULUS_TEST_LOAD", v),
+            None => std::env::remove_var("PI_FAMULUS_TEST_LOAD"),
+        }
     }
 
     #[test]

@@ -234,9 +234,13 @@ export class FleetWidget {
         : theme.fg("dim", `○ ${name}`));
     }
     if (parts.length === 0) return [];
+    const hasLive = counts.workers > 0 || counts.monitors > 0 || runningNames.length > 0;
     const live = statusGlyph("running");
     const sep = theme.fg("dim", " · ");
-    const left = `  ${theme.fg(live.color, live.glyph)} ${parts.join(sep)}`;
+    const body = parts.join(sep);
+    const left = hasLive
+      ? `  ${theme.fg(live.color, live.glyph)} ${body}`
+      : `  ${body}`;
     const suffix = `   ${theme.fg("dim", TASKS_HINT)}`;
     const suffixW = visibleWidth(`   ${TASKS_HINT}`);
     if (width <= suffixW) return [truncateToWidth(theme.fg("dim", TASKS_HINT), Math.max(1, width), "…")];
