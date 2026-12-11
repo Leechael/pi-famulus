@@ -21,7 +21,7 @@ import type { ChildRunRequest } from "../../src/subagent/types";
 import { SessionFactory, tick, WORKER_AGENT } from "./subagent-fakes";
 
 function makeStack() {
-  const registry = new SubagentRegistry({ maxConcurrentChildren: 8, spawnBudgetPerHour: 32 });
+  const registry = new SubagentRegistry({});
   const factory = new SessionFactory();
   const runner = new InProcessRunner({
     createSession: factory.fn,
@@ -50,8 +50,8 @@ const execTool = (tool: { execute: (...a: never[]) => Promise<unknown> }, params
   tool.execute("tc" as never, params as never, undefined as never, undefined as never, {} as never);
 
 describe("registry-host adapter over a real registry", () => {
-  it("send to a finished child says it is waiting when every slot is busy", async () => {
-    const registry = new SubagentRegistry({ maxConcurrentChildren: 1, spawnBudgetPerHour: 32 });
+  it("send to a finished child starts a new turn immediately", async () => {
+    const registry = new SubagentRegistry({});
     const factory = new SessionFactory();
     const runner = new InProcessRunner({
       createSession: factory.fn,
@@ -75,7 +75,7 @@ describe("registry-host adapter over a real registry", () => {
       details: { ok: boolean };
     };
     expect(res.details.ok).toBe(true);
-    expect(res.content[0].text).toContain("waiting for a machine slot");
+    expect(res.content[0].text).toMatch(/started|resumed|running|Message/i);
   });
 
   it("maps children by id and name; sameRun reflects lineage", async () => {
@@ -237,7 +237,7 @@ describe("subagent tool with the real agents loader", () => {
       projectDir: projectAgents,
     });
 
-    const registry = new SubagentRegistry({ maxConcurrentChildren: 8, spawnBudgetPerHour: 32 });
+    const registry = new SubagentRegistry({});
     const factory = new SessionFactory(); // autoComplete "done"
     const runner = new InProcessRunner({
       createSession: factory.fn,
@@ -250,7 +250,7 @@ describe("subagent tool with the real agents loader", () => {
       getNotifyCenter: () => null,
       budgetMs: () => 5000,
       defaultTimeoutMs: 60_000,
-      defaultConcurrency: 4,
+      rampDelayMs: 0,
       resolveAgent: (name) => resolveAgent(loader.reload().definitions, name),
     });
 
@@ -278,7 +278,7 @@ describe("subagent tool with the real agents loader", () => {
       getNotifyCenter: () => null,
       budgetMs: () => 5000,
       defaultTimeoutMs: 60_000,
-      defaultConcurrency: 4,
+      rampDelayMs: 0,
       resolveAgent: (name) => resolveAgent(loader.reload().definitions, name),
     });
     // resolveAgent throws before the registry is touched; assert via the loader directly.
@@ -294,7 +294,7 @@ describe('subagent action:"models"', () => {
       getNotifyCenter: () => null,
       budgetMs: () => 5000,
       defaultTimeoutMs: 60_000,
-      defaultConcurrency: 4,
+      rampDelayMs: 0,
       listModels: () => [
         { provider: "anthropic", id: "claude-opus-4-6", name: "Claude Opus 4.6", current: true, scoped: true },
         { provider: "openai", id: "gpt-5.2", current: false, scoped: true },
@@ -313,7 +313,7 @@ describe('subagent action:"models"', () => {
       getNotifyCenter: () => null,
       budgetMs: () => 5000,
       defaultTimeoutMs: 60_000,
-      defaultConcurrency: 4,
+      rampDelayMs: 0,
     });
     await expect(execTool(tool, { action: "models" })).rejects.toThrow(/not available/);
   });

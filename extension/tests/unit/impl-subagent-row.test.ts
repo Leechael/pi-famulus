@@ -100,7 +100,7 @@ describe("subagent transcript row", () => {
       getIndex: () => index,
       budgetMs: () => 45_000,
       defaultTimeoutMs: 1_000,
-      defaultConcurrency: 4,
+      rampDelayMs: 0,
       clock,
     });
     let invalidations = 0;

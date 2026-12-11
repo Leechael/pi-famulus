@@ -62,12 +62,6 @@ export interface FamulusSubagentConfig {
   stallRetryDelayMs?: number;
   /** need_decision wait for the parent (ms). Independent of stallMs and timeoutMs. */
   decisionTimeoutMs?: number;
-  /** Default per-run worker pool concurrency. */
-  concurrency?: number;
-  /** Global cap on concurrently running children across all runs. */
-  maxConcurrentChildren?: number;
-  /** Max child sessions spawned per hour. */
-  spawnBudgetPerHour?: number;
   /** pi command for hosted subagents: a path, or a JSON argv array. */
   piCommand?: string;
 }
@@ -83,9 +77,6 @@ export interface ResolvedSubagentConfig {
   stallRetries: number;
   stallRetryDelayMs: number;
   decisionTimeoutMs: number;
-  concurrency: number;
-  maxConcurrentChildren: number;
-  spawnBudgetPerHour: number;
   piCommand: string | null;
 }
 
@@ -108,9 +99,6 @@ export const DEFAULT_SUBAGENT_CONFIG: ResolvedSubagentConfig = {
   stallRetries: 1,
   stallRetryDelayMs: 5_000,
   decisionTimeoutMs: 600_000,
-  concurrency: 4,
-  maxConcurrentChildren: 8,
-  spawnBudgetPerHour: 32,
   piCommand: null,
 };
 
@@ -138,15 +126,6 @@ export function resolveSubagentConfig(config: FamulusConfig): ResolvedSubagentCo
   }
   if (typeof section.decisionTimeoutMs === "number" && section.decisionTimeoutMs > 0) {
     resolved.decisionTimeoutMs = section.decisionTimeoutMs;
-  }
-  if (typeof section.concurrency === "number" && section.concurrency >= 1) {
-    resolved.concurrency = Math.floor(section.concurrency);
-  }
-  if (typeof section.maxConcurrentChildren === "number" && section.maxConcurrentChildren >= 1) {
-    resolved.maxConcurrentChildren = Math.floor(section.maxConcurrentChildren);
-  }
-  if (typeof section.spawnBudgetPerHour === "number" && section.spawnBudgetPerHour >= 1) {
-    resolved.spawnBudgetPerHour = Math.floor(section.spawnBudgetPerHour);
   }
   if (typeof section.piCommand === "string" && section.piCommand.trim()) {
     resolved.piCommand = section.piCommand.trim();
@@ -285,15 +264,6 @@ export function loadConfig(home: string = getFamulusHome()): FamulusConfig {
     }
     if (typeof section.decisionTimeoutMs === "number" && section.decisionTimeoutMs > 0) {
       subagent.decisionTimeoutMs = section.decisionTimeoutMs;
-    }
-    if (typeof section.concurrency === "number" && section.concurrency >= 1) {
-      subagent.concurrency = section.concurrency;
-    }
-    if (typeof section.maxConcurrentChildren === "number" && section.maxConcurrentChildren >= 1) {
-      subagent.maxConcurrentChildren = section.maxConcurrentChildren;
-    }
-    if (typeof section.spawnBudgetPerHour === "number" && section.spawnBudgetPerHour >= 1) {
-      subagent.spawnBudgetPerHour = section.spawnBudgetPerHour;
     }
     if (Array.isArray(section.piCommand) && section.piCommand.length > 0 && section.piCommand.every((part) => typeof part === "string" && part.length > 0)) {
       subagent.piCommand = JSON.stringify(section.piCommand);

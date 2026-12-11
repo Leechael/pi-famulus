@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { ManagerClient, type ManagerEvent } from "../../src/manager-client";
-import { reregisterAgentLeases } from "../../src/subagent/admission";
 import { famulusPaths } from "../../src/config";
 
 const RUN = process.env.PI_FAMULUS_INTEG === "1";
@@ -99,7 +98,7 @@ describe.skipIf(!RUN || !HAS_BASH)("real pi-famulus integration", () => {
   });
 
   it("spawns the daemon on first connect (cold start, §3.1)", async () => {
-    writeFileSync(paths.config, JSON.stringify({ maxAgents: 1 }));
+    writeFileSync(paths.config, JSON.stringify({}));
     client = new ManagerClient({ home, sessionId: "integ", managerPath: BIN });
     client.onEvent((e) => events.push(e));
     const ok = await client.connect();
@@ -225,15 +224,12 @@ describe.skipIf(!RUN || !HAS_BASH)("real pi-famulus integration", () => {
     expect(status).toBe("killed");
   }, 15000);
 
-  it("re-registers a held child lease after the real daemon restarts", async () => {
+  it("reconnects after the real daemon restarts", async () => {
     const childId = "ch_reconnect01";
-    const leases = new Map([[childId, "test"]]);
     expect((await client.acquireAgent(childId, "test")).granted).toBe(true);
     let signal!: () => void;
     const reconnected = new Promise<void>((resolve) => { signal = resolve; });
-    client.onReconnect(() => {
-      void reregisterAgentLeases(client, leases).then(signal);
-    });
+    client.onReconnect(() => { signal(); });
     const pid = (JSON.parse(readFileSync(paths.pidFile, "utf8")) as { pid: number }).pid;
     process.kill(pid, "SIGKILL");
     let reconnectTimeout: ReturnType<typeof setTimeout> | undefined;

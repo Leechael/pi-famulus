@@ -31,10 +31,6 @@ Task prompt for this subagent. The child is a new process: it cannot see this co
 
 Display name (default: agent name + ordinal)
 
-# param: work_kind
-
-Explicit planned workload class for machine-wide admission (default: other)
-
 # param: chain
 
 Start a new sequential chain (always awaited). Use only when action is omitted. For any action call, omit chain entirely.
@@ -54,10 +50,6 @@ Label for referencing this step's output later
 # param: async
 
 Return immediately with a run_id; completion arrives via notification
-
-# param: concurrency
-
-Max parallel subagents for tasks (default 4)
 
 # param: fail_fast
 

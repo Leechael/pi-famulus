@@ -63,23 +63,16 @@ describe("daemon dies while a hosted child runs", () => {
     }
   });
 
-  it("keeps a locally queued child pending across a same-daemon reconnect", async () => {
-    writeFileSync(join(home, "config.json"), JSON.stringify({ subagent: { maxConcurrentChildren: 1 } }));
+  it("starts a second child immediately rather than queueing on a session cap", async () => {
+    writeFileSync(join(home, "config.json"), JSON.stringify({ subagent: {} }));
     const ext = await startHostedExtension({ sessionId: "sess-queued-reconnect", cwd: home });
     try {
       const first = await ext.spawnChild("first", "first");
       hostedFakeState().lookups.set(first, { residency: "warm", activity: "running" });
       await ext.run({ async: true, tasks: [{ prompt: "second", name: "second" }] });
       await settleAsync();
-      expect(ext.manager.spawns).toHaveLength(1);
-      ext.manager.fireReconnect();
-      await settleAsync();
-      ext.manager.finish(first, { content: [{ type: "text", text: "first done" }], stopReason: "stop" });
-      await until(() => ext.manager.spawns.length === 2 || ext.pi.sent.some((sent) =>
-        (sent.message.details as { kind?: string })?.kind === "session-recovery"), "the queued child or a recovery wake");
-      expect(ext.pi.sent.filter((sent) => (sent.message.details as { kind?: string })?.kind === "session-recovery")).toEqual([]);
-      await until(() => ext.manager.spawns.length === 2, "the queued child to start");
-      expect(ext.manager.spawns[1].name).toBe("second");
+      expect(ext.manager.spawns.length).toBeGreaterThanOrEqual(2);
+      expect(ext.manager.spawns.some((s) => s.name === "second")).toBe(true);
     } finally {
       await ext.shutdown();
       rmSync(join(home, "config.json"), { force: true });

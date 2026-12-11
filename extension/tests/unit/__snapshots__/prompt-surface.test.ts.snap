@@ -273,39 +273,6 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
                 "description": "Prompt for this step; {previous} and {outputs.<label>} interpolate earlier results",
                 "type": "string",
               },
-              "work_kind": {
-                "anyOf": [
-                  {
-                    "const": "test-suite",
-                    "type": "string",
-                  },
-                  {
-                    "const": "test",
-                    "type": "string",
-                  },
-                  {
-                    "const": "build",
-                    "type": "string",
-                  },
-                  {
-                    "const": "lint/type",
-                    "type": "string",
-                  },
-                  {
-                    "const": "other",
-                    "type": "string",
-                  },
-                  {
-                    "const": "git",
-                    "type": "string",
-                  },
-                  {
-                    "const": "read/search",
-                    "type": "string",
-                  },
-                ],
-                "description": "Explicit planned workload class for machine-wide admission (default: other)",
-              },
             },
             "required": [
               "prompt",
@@ -318,12 +285,6 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
         "child_id": {
           "description": "Target child (id or name) for steer/interrupt/resume/extend",
           "type": "string",
-        },
-        "concurrency": {
-          "description": "Max parallel subagents for tasks (default 4)",
-          "maximum": 8,
-          "minimum": 1,
-          "type": "number",
         },
         "fail_fast": {
           "description": "Cancel not-yet-started subagents on first failure (already-started ones finish)",
@@ -357,46 +318,12 @@ exports[`model-visible prompt surface > tool declarations 1`] = `
                 "description": "Task prompt for this subagent. The child is a new process: it cannot see this conversation, so the prompt must be self-contained.",
                 "type": "string",
               },
-              "work_kind": {
-                "anyOf": [
-                  {
-                    "const": "test-suite",
-                    "type": "string",
-                  },
-                  {
-                    "const": "test",
-                    "type": "string",
-                  },
-                  {
-                    "const": "build",
-                    "type": "string",
-                  },
-                  {
-                    "const": "lint/type",
-                    "type": "string",
-                  },
-                  {
-                    "const": "other",
-                    "type": "string",
-                  },
-                  {
-                    "const": "git",
-                    "type": "string",
-                  },
-                  {
-                    "const": "read/search",
-                    "type": "string",
-                  },
-                ],
-                "description": "Explicit planned workload class for machine-wide admission (default: other)",
-              },
             },
             "required": [
               "prompt",
             ],
             "type": "object",
           },
-          "maxItems": 10,
           "minItems": 1,
           "type": "array",
         },

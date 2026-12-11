@@ -33,7 +33,6 @@ import { formatDuration, formatExitFacts, formatMonitorTerminal, formatSubagentN
 import { EXTENSION_VERSION, ManagerClient, type ManagerEvent, type TaskRecord } from "./manager-client";
 import { registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
-import { admitAgentChild, reregisterAgentLeases } from "./subagent/admission";
 import { attachCompactRecovery, NotifyCenter } from "./notify";
 import { onWakeMessageEnd, registryStatusLookup } from "./wake-delivery";
 import { ChildShellTracker, createOverrunNotifier } from "./subagent/overrun";
@@ -196,31 +195,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
 
   let ctx: ExtensionContext | null = null;
   let client: ManagerClient | null = null;
-  const globalAgentLeases = new Map<string, string>();
-  const pendingAgentLeases = new Set<string>();
-  const pendingAgentReregistrations = new Map<string, AbortController>();
-  let leaseReconciliation: Promise<void> | null = null;
-  const reconcileAgentLeases = (manager: ManagerClient): Promise<void> => {
-    if (leaseReconciliation) return leaseReconciliation;
-    leaseReconciliation = reregisterAgentLeases(
-      manager,
-      globalAgentLeases,
-      undefined,
-      pendingAgentLeases,
-      pendingAgentReregistrations,
-    ).catch((err) => {
-      recordSessionWarn(WARN_CODE.RECONCILE_LEASES, err);
-    }).finally(() => {
-      leaseReconciliation = null;
-    });
-    return leaseReconciliation;
-  };
-  const capacityNotices = new Set<string>();
-  const capacityNotice = (reason: "manager unavailable" | "daemon too old"): void => {
-    if (capacityNotices.has(reason)) return;
-    capacityNotices.add(reason);
-    console.warn(`pi-famulus: machine-wide agent capacity inactive (${reason}); using per-session limit only`);
-  };
   let notifyCenter: NotifyCenter | null = null;
   let monitorRegistry: MonitorRegistry | null = null;
   let subagentRegistry: SubagentRegistry | null = null;
@@ -851,7 +825,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       getIndex: () => workIndex,
       budgetMs: () => subagentConfig.budgetMs,
       defaultTimeoutMs: subagentConfig.timeoutMs,
-      defaultConcurrency: subagentConfig.concurrency,
       clock,
       registerResumeWatch: (watch) => {
         watchResume = watch;
@@ -1177,10 +1150,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     comms.dispose(); // Release decision waiters before awaiting child aborts.
     await subagentRegistry?.disposeAll().catch(() => {});
     subagentRegistry = null;
-    for (const controller of pendingAgentReregistrations.values()) controller.abort();
-    pendingAgentReregistrations.clear();
-    globalAgentLeases.clear();
-    pendingAgentLeases.clear();
 
     client = new ManagerClient({
       home,
@@ -1352,22 +1321,11 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     });
     client.onReconnect(() => {
       if (client !== sessionClient) return;
-      // A daemon restart may drop permits; a same-session rebind may retain
-      // them. Keep each kind for idempotent re-registration and mark all local
-      // leases pending until the daemon confirms them.
-      for (const childId of globalAgentLeases.keys()) pendingAgentLeases.add(childId);
       void monitorRegistry?.rewatchAll().then(() => {
         if (client === sessionClient) return syncWithManager();
       });
       void (async () => {
         const manager = sessionClient;
-        if (manager.protocolLevel() < 4) {
-          capacityNotice("daemon too old");
-          return;
-        }
-        // The registry and its child ids survive socket reconnects in this
-        // extension process; held ids include resumable interrupted children.
-        await reconcileAgentLeases(manager);
         if (client !== manager) return;
         const sid = parentSessionId;
         const lost =
@@ -1390,11 +1348,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     });
 
     // M3: subagent registry + in-process runner + fleet widget. The runner's
-    // per-generation admission goes through the registry (global concurrency
-    // cap); the session factory resolves models/cwd lazily from ctx.
+    // per-generation admission goes through the registry; the session factory
+    // resolves models/cwd lazily from ctx.
     const registry = new SubagentRegistry({
-      maxConcurrentChildren: subagentConfig.maxConcurrentChildren,
-      spawnBudgetPerHour: subagentConfig.spawnBudgetPerHour,
       clock,
     });
     // M5: agent definitions, reloaded lazily (mtime-cached) per subagent call.
@@ -1444,17 +1400,16 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       stallRetryDelayMs: subagentConfig.stallRetryDelayMs,
       overrunRepeatMs: subagentConfig.overrunRepeatMs,
       hardTimeoutMs: subagentConfig.hardTimeoutMs,
-      acquire: (req, ticket) => admitAgentChild({
-        childId: req.childId,
-        workKind: req.workKind ?? "other",
-        reserveLocal: () => registry.reserveChildSlot(req.childId, ticket),
-        manager: client,
-        leases: globalAgentLeases,
-        pendingLeases: pendingAgentLeases,
-        pendingReregistrations: pendingAgentReregistrations,
-        ticket,
-        notice: capacityNotice,
-      }),
+      acquire: async (req, ticket) => {
+        const reservation = await registry.reserveChildSlot(req.childId, ticket);
+        try {
+          reservation.admit();
+        } catch (error) {
+          reservation.release();
+          throw error;
+        }
+        return reservation.release;
+      },
       onActivity: (childId) => {
         syncTranscript(childId);
         const handle = registry.handle(childId);

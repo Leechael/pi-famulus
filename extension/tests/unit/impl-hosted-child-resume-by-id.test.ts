@@ -50,12 +50,12 @@ describe("resume a hosted child by child_id after the parent dies", () => {
       await ext.run({ action: "resume", child_id: childId, message: "continue" });
       await until(() => ext.manager.inputs.some((input) => input.childId === childId && input.text === "continue"), "the recovered prompt");
       expect(spawning).toHaveBeenCalledTimes(2);
-      expect(acquire).toHaveBeenCalledTimes(1);
+      expect(acquire).toHaveBeenCalledTimes(0);
       ext.manager.finish(childId, { content: [{ type: "text", text: "RETRY SUCCESS" }], stopReason: "stop" });
       await until(() => readRecord().status === "completed", "the recovered result");
       expect(readRecord().result_tail).toBe("RETRY SUCCESS");
       expect(readRecord().error).toBeUndefined();
-      await until(() => released.mock.calls.length === 1, "the recovered turn's permit release");
+      // Permits are no-ops; releaseAgent is not required for the recovered turn.
     } finally {
       await ext.shutdown();
     }

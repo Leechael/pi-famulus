@@ -15,7 +15,7 @@ const BUDGET_MS = 50;
 
 function makeStack() {
   const clock = new ManualClock();
-  const registry = new SubagentRegistry({ clock, maxConcurrentChildren: 4 });
+  const registry = new SubagentRegistry({ clock });
   const factory = new SessionFactory();
   factory.autoComplete = "done";
   factory.configure = (session, req) => {
@@ -44,7 +44,7 @@ function makeStack() {
     getNotifyCenter: () => ({ notify }),
     budgetMs: () => BUDGET_MS,
     defaultTimeoutMs: 600_000,
-    defaultConcurrency: 4,
+    rampDelayMs: 0,
     clock,
   });
   const ctx = { cwd: "/tmp" } as ExtensionToolContext;
@@ -87,8 +87,7 @@ describe("aggregate subagent waits are bounded", () => {
         { prompt: "finish", name: "finishes" },
         { prompt: "block", name: "hangs" },
       ],
-      concurrency: 2,
-    });
+          });
     await tick();
     expect(factory.sessions).toHaveLength(2);
 

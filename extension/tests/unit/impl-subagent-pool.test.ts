@@ -25,7 +25,7 @@ describe("runTasks", () => {
   it("preserves tasks-array ordinal order regardless of completion order", async () => {
     const gates = [deferred<ChildResult>(), deferred<ChildResult>(), deferred<ChildResult>()];
     const promise = runTasks(["a", "b", "c"], {
-      concurrency: 3,
+      rampDelayMs: 0,
       failFast: false,
       startChild: (_task, ordinal) => gates[ordinal].promise,
     });
@@ -37,39 +37,47 @@ describe("runTasks", () => {
     expect(results.map((r) => r.text)).toEqual(["first", "second", "third"]);
   });
 
-  it("respects the concurrency limit", async () => {
-    let active = 0;
-    let maxActive = 0;
-    const gates = new Map<number, ReturnType<typeof deferred<ChildResult>>>();
-    const promise = runTasks([1, 2, 3, 4, 5], {
-      concurrency: 2,
+  it("starts the first rampStart tasks immediately, then staggers the rest", async () => {
+    const started: number[] = [];
+    const sleeps: number[] = [];
+    const gates = [1, 2, 3, 4, 5, 6, 7].map(() => deferred<ChildResult>());
+    const promise = runTasks([0, 1, 2, 3, 4, 5, 6], {
       failFast: false,
+      rampStart: 5,
+      rampDelayMs: 600,
+      sleep: async (ms) => { sleeps.push(ms); },
       startChild: (_task, ordinal) => {
-        active++;
-        maxActive = Math.max(maxActive, active);
-        const gate = deferred<ChildResult>();
-        gates.set(ordinal, gate);
-        return gate.promise.finally(() => active--);
+        started.push(ordinal);
+        return gates[ordinal].promise;
       },
     });
     await tick();
-    expect(active).toBe(2);
-    // Resolve one gate at a time: each freed slot starts the next task,
-    // whose gate only exists after microtasks flush.
-    for (let i = 0; i < 5; i++) {
-      gates.get(i)!.resolve(ok(`${i}`));
-      await tick();
-      expect(active).toBeLessThanOrEqual(2);
-    }
+    expect(started).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(sleeps).toEqual([600, 600]);
+    for (const g of gates) g.resolve(ok("ok"));
     await promise;
-    expect(maxActive).toBe(2);
+  });
+
+  it("uses an injectable sleep so tests do not wait on the default delay", async () => {
+    let slept = 0;
+    const results = await runTasks(["a", "b", "c"], {
+      failFast: false,
+      rampStart: 1,
+      rampDelayMs: 600,
+      sleep: async () => { slept += 1; },
+      startChild: (_task, ordinal) => Promise.resolve(ok(`${ordinal}`)),
+    });
+    expect(slept).toBe(2);
+    expect(results.map((r) => r.text)).toEqual(["0", "1", "2"]);
   });
 
   it("fail_fast cancels not-yet-started tasks and lets started ones finish", async () => {
     const started: number[] = [];
     const slow = deferred<ChildResult>();
     const promise = runTasks(["slow", "boom", "never-1", "never-2"], {
-      concurrency: 2,
+      rampStart: 2,
+      rampDelayMs: 1,
+      sleep: () => tick(),
       failFast: true,
       startChild: (_task, ordinal) => {
         started.push(ordinal);
@@ -78,7 +86,6 @@ describe("runTasks", () => {
       },
     });
     await tick();
-    // Task 2 failed; tasks 3 and 4 were never submitted.
     expect(started).toEqual([0, 1]);
     slow.resolve(ok("slow done"));
     const results = await promise;
@@ -92,7 +99,8 @@ describe("runTasks", () => {
     const cancelledSeen: boolean[] = [];
     const slow = deferred<ChildResult>();
     const promise = runTasks(["slow", "boom"], {
-      concurrency: 2,
+      rampDelayMs: 0,
+      rampStart: 5,
       failFast: true,
       startChild: (_task, ordinal, ctx) => {
         if (ordinal === 0) return slow.promise;
@@ -109,7 +117,7 @@ describe("runTasks", () => {
   it("without fail_fast every task runs despite failures", async () => {
     const started: number[] = [];
     const results = await runTasks(["a", "b", "c"], {
-      concurrency: 2,
+      rampDelayMs: 0,
       failFast: false,
       startChild: (_task, ordinal) => {
         started.push(ordinal);
@@ -122,7 +130,7 @@ describe("runTasks", () => {
 
   it("a throwing startChild becomes a failed result, not a rejection", async () => {
     const results = await runTasks(["a"], {
-      concurrency: 1,
+      rampDelayMs: 0,
       failFast: false,
       startChild: () => Promise.reject(new Error("registry exploded")),
     });
