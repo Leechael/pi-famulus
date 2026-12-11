@@ -782,7 +782,6 @@ export function createSubagentTool(
       if (typeof args?.action === "string" && /^[a-z]+$/.test(args.action)) summary.push(args.action);
       if (Array.isArray(args?.tasks)) summary.push(`${args.tasks.length} ${args.tasks.length === 1 ? "task" : "tasks"}`);
       if (Array.isArray(args?.chain)) summary.push(`chain · ${args.chain.length} ${args.chain.length === 1 ? "step" : "steps"}`);
-      if (typeof args?.concurrency === "number") summary.push(`concurrency ${args.concurrency}`);
 
       const state = context.state as { callHeader?: { piExpanded: boolean; expanded: boolean } };
       // When Pi changes its expansion state (e.g. Ctrl+O), drop the local override.

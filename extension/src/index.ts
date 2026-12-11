@@ -1637,7 +1637,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       .then((ok) => {
         if (ok === null || client !== c || !c) return;
         if (ok) {
-          if (c.protocolLevel() >= 4) void reconcileAgentLeases(c).catch(() => {});
           const file = startCtx.sessionManager.getSessionFile?.();
           const sid = startCtx.sessionManager.getSessionId();
           void promptIfHostedSession(c, () => ctx, { sessionFile: file, sessionId: sid }, "start").catch(() => {});

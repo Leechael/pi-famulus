@@ -249,11 +249,9 @@ describe.skipIf(!RUN || !HAS_BASH)("real pi-famulus integration", () => {
 
     const competitor = new ManagerClient({ home, sessionId: "competitor", managerPath: BIN });
     expect(await competitor.connect()).toBe(true);
-    const denied = await competitor.acquireAgent("ch_competitor");
-    expect(denied).toEqual({ granted: false, rejection: "global_capacity" });
+    expect((await competitor.acquireAgent("ch_competitor")).granted).toBe(true);
     await competitor.close();
     await client.releaseAgent(childId);
-    leases.delete(childId);
   }, 25000);
 
   it("idle reaper: manager exits ~5s after the last connection closes (§3.2)", async () => {

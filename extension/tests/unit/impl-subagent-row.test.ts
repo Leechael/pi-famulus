@@ -17,7 +17,6 @@ const callTool = createSubagentTool({
   getNotifyCenter: () => null,
   budgetMs: () => 45_000,
   defaultTimeoutMs: 1_000,
-  defaultConcurrency: 4,
 });
 
 type CallRenderer = NonNullable<typeof callTool.renderCall>;
@@ -50,21 +49,21 @@ function callRow(args: Parameters<CallRenderer>[0]) {
 describe("subagent transcript row", () => {
   it("opens and closes one call's arguments even before it has a result", () => {
     const args = {
-      model: "demo/model", concurrency: 2,
+      model: "demo/model",
       tasks: [{ prompt: "Compare the displayed totals" }, { prompt: "Check whether the labels match" }],
     };
     const row = callRow(args);
     const sibling = callRow(args);
-    expect(row.render()).toEqual(["▸ subagent · 2 tasks · concurrency 2"]);
+    expect(row.render()).toEqual(["▸ subagent · 2 tasks"]);
     expect(row.mouse(leftClick)?.handled).toBe(true);
-    expect(row.render()[0]).toBe("▾ subagent · 2 tasks · concurrency 2");
+    expect(row.render()[0]).toBe("▾ subagent · 2 tasks");
     expect(row.render().join("\n")).toContain('"model": "demo/model"');
     expect(row.render().join("\n")).toContain("Check whether the labels match");
-    expect(sibling.render()).toEqual(["▸ subagent · 2 tasks · concurrency 2"]);
+    expect(sibling.render()).toEqual(["▸ subagent · 2 tasks"]);
     row.refresh({ isPartial: false });
     expect(row.render().join("\n")).toContain("Check whether the labels match");
     expect(row.mouse(leftClick)?.handled).toBe(true);
-    expect(row.render()).toEqual(["▸ subagent · 2 tasks · concurrency 2"]);
+    expect(row.render()).toEqual(["▸ subagent · 2 tasks"]);
   });
 
   it("follows Pi's keyboard expansion changes after a local click", () => {
