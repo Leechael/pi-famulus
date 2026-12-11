@@ -1367,7 +1367,6 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                     if why == "closed" {
                         st.load_queue.retain(|q| q.session_id != *sid);
                     }
-                    }
                     let reason = disconnect_reason(why, s);
                     s.ended_clean = false;
                     crate::events::emit(
@@ -1695,7 +1694,7 @@ fn start_agent_loops(state: &Shared) {
                 break;
             }
             let home = {
-                let mut st = state.lock().unwrap();
+                let st = state.lock().unwrap();
                 let now = st.clock.now_ms();
                 for sid in st.hosted.tick(now) {
                     st.hosted.on_parent_closed(&sid);
@@ -2404,10 +2403,14 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
     };
     match load_decision(state, kind) {
         crate::load::Admit::Queue => {
+            maybe_auto_renice(state);
             enqueue_shell(state, queued)?;
             Ok(StartOk { task_id, pid: 0 })
         }
-        crate::load::Admit::Run { nice } => spawn_queued_shell(state, queued, nice),
+        crate::load::Admit::Run { nice } => {
+            maybe_auto_renice(state);
+            spawn_queued_shell(state, queued, nice)
+        }
     }
 }
 
@@ -2641,6 +2644,7 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
 }
 
 fn drain_load_queue(state: &Shared) {
+    maybe_auto_renice(state);
     loop {
         let next = {
             let mut st = state.lock().unwrap();
@@ -2659,15 +2663,101 @@ fn drain_load_queue(state: &Shared) {
                 return;
             }
             crate::load::Admit::Run { nice } => {
+                let id = q.task_id.clone();
+                let session = q.session_id.clone();
                 if let Err(e) = spawn_queued_shell(state, q, nice) {
                     lifecycle::log_line(
                         &state.lock().unwrap().home,
                         &format!("load queue spawn failed: {}", e.message),
                     );
+                    fail_queued_shell(state, &id, &session, &e.message);
                 }
             }
         }
     }
+}
+
+/// When host load is elevated, drop already-running shells to nice 10.
+fn maybe_auto_renice(state: &Shared) {
+    let (home, targets) = {
+        let st = state.lock().unwrap();
+        let now = now_ms();
+        let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
+        let ncpu = crate::load::ncpu();
+        let max = setting.effective(ncpu);
+        let effective =
+            crate::load::loadavg_1m() + crate::load::virtual_load(&st.load_virtual, now);
+        if !crate::load::load_is_elevated(effective, max) {
+            return;
+        }
+        let home = st.home.clone();
+        let targets: Vec<(String, u32)> = st
+            .registry
+            .tasks
+            .values()
+            .filter(|e| {
+                e.record.kind == TaskKind::Shell
+                    && e.record.status == TaskStatus::Running
+                    && !e.record.queued
+                    && e.record.pid != 0
+                    && e.record.nice < crate::load::ELEVATED_NICE
+            })
+            .map(|e| (e.record.task_id.clone(), e.record.pid))
+            .collect();
+        (home, targets)
+    };
+    for (task_id, pid) in targets {
+        if crate::sys::set_group_nice(pid, crate::load::ELEVATED_NICE).is_err() {
+            continue;
+        }
+        let mut st = state.lock().unwrap();
+        if let Some(e) = st.registry.tasks.get_mut(&task_id) {
+            e.record.nice = crate::load::ELEVATED_NICE;
+            let _ = registry::persist_record(&home, &e.record);
+        }
+    }
+}
+
+fn fail_queued_shell(state: &Shared, task_id: &str, session_id: &str, error: &str) {
+    let now = now_ms();
+    let (home, event, output_path, output_size) = {
+        let mut st = state.lock().unwrap();
+        let home = st.home.clone();
+        let Some(e) = st.registry.tasks.get_mut(task_id) else {
+            return;
+        };
+        e.record.queued = false;
+        e.record.status = TaskStatus::Failed;
+        e.record.ended_at = Some(now);
+        e.record.end_reason = Some("spawn-failed".into());
+        let _ = e.status_tx.send(TaskStatus::Failed);
+        let _ = registry::persist_record(&home, &e.record);
+        crate::events::emit(
+            &home,
+            Some(session_id),
+            "task.exit",
+            Some(task_id),
+            serde_json::json!({"status": "failed", "error": error, "end_reason": "spawn-failed"}),
+        );
+        let event = EventKind::TaskExited {
+            task_id: task_id.to_string(),
+            exit_code: None,
+            signal: None,
+            duration_ms: now.saturating_sub(e.record.started_at),
+            output_path: e.record.output_path.clone(),
+            output_size: e.record.output_size,
+            ts: now,
+            end_reason: e.record.end_reason.clone(),
+        };
+        (
+            home,
+            event,
+            e.record.output_path.clone(),
+            e.record.output_size,
+        )
+    };
+    let _ = (home, output_path, output_size);
+    send_event_to_session(state, session_id, event);
 }
 
 fn handle_renice_task(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk, ProtoError> {
@@ -2905,7 +2995,9 @@ fn handle_stop(
     );
     if queued || pid == 0 {
         // No process yet: finalize as killed without signalling pid 0.
-        return Ok(StopOk { already_ended: None });
+        return Ok(StopOk {
+            already_ended: None,
+        });
     }
     // §3.3 stop: SIGTERM the process group, 2s grace, then SIGKILL.
     let _ = task::signal_group(pid, task::SIGTERM);
@@ -5044,6 +5136,122 @@ mod tests {
             }
         }
         assert_eq!(accepted, 2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn sample_shell(home: &std::path::Path, task_id: &str, pid: u32, queued: bool) -> TaskRecord {
+        TaskRecord {
+            task_id: task_id.into(),
+            session_id: "sess".into(),
+            kind: TaskKind::Shell,
+            command: "sleep 30".into(),
+            cwd: "/tmp".into(),
+            pid,
+            status: TaskStatus::Running,
+            exit_code: None,
+            signal: None,
+            started_at: 1,
+            ended_at: None,
+            output_path: registry::task_output_path(home, "sess", task_id)
+                .to_string_lossy()
+                .into_owned(),
+            output_size: 0,
+            origin: None,
+            backgrounded_at: None,
+            end_reason: None,
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+            max_rss_kb: None,
+            live_cpu_user_ms: None,
+            live_cpu_sys_ms: None,
+            live_cpu_percent: None,
+            live_cpu_sampled_at: None,
+            live_cpu_stale: false,
+            live_rss_kb: None,
+            label: None,
+            nice: 0,
+            queued,
+        }
+    }
+
+    #[test]
+    fn auto_renice_drops_already_running_shells_when_load_rises() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-renice-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        std::fs::write(home.join("config.json"), r#"{"maxLoad":1}"#).unwrap();
+        let prev_load = std::env::var("PI_FAMULUS_TEST_LOAD").ok();
+        let prev_ncpu = std::env::var("PI_FAMULUS_TEST_NCPU").ok();
+        std::env::set_var("PI_FAMULUS_TEST_LOAD", "10");
+        std::env::set_var("PI_FAMULUS_TEST_NCPU", "1");
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let pid = {
+            #[cfg(unix)]
+            {
+                unsafe { libc::getpgrp() as u32 }
+            }
+            #[cfg(not(unix))]
+            {
+                std::process::id()
+            }
+        };
+        let rec = sample_shell(&home, "sh_renice", pid, false);
+        {
+            let mut st = state.lock().unwrap();
+            let output = std::sync::Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            st.registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::bare(rec, output));
+        }
+        maybe_auto_renice(&state);
+        let nice = state.lock().unwrap().registry.tasks["sh_renice"]
+            .record
+            .nice;
+        match prev_load {
+            Some(v) => std::env::set_var("PI_FAMULUS_TEST_LOAD", v),
+            None => std::env::remove_var("PI_FAMULUS_TEST_LOAD"),
+        }
+        match prev_ncpu {
+            Some(v) => std::env::set_var("PI_FAMULUS_TEST_NCPU", v),
+            None => std::env::remove_var("PI_FAMULUS_TEST_NCPU"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(nice, crate::load::ELEVATED_NICE);
+    }
+
+    #[test]
+    fn spawn_error_fails_a_queued_shell_instead_of_stranding_it() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-qfail-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let rec = sample_shell(&home, "sh_qfail", 0, true);
+        {
+            let mut st = state.lock().unwrap();
+            let output = std::sync::Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            st.registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::bare(rec, output));
+        }
+        fail_queued_shell(&state, "sh_qfail", "sess", "cannot spawn runner");
+        let e = &state.lock().unwrap().registry.tasks["sh_qfail"];
+        assert_eq!(e.record.status, TaskStatus::Failed);
+        assert!(!e.record.queued);
+        assert_eq!(e.record.end_reason.as_deref(), Some("spawn-failed"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

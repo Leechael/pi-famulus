@@ -525,7 +525,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
   "changed": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
 
 <pi-famulus-wake kind="subagent-done" run-id="run_1" status="completed" duration-ms="9000" status-now="running" as-of="2026-10-07T12:00:00Z">
-  <summary>1/1 subagents completed in 9000ms</summary>
+  <summary>1/1 subagents completed in 9000ms. Finished children stay idle and resumable by name or child_id (subagent resume / agent_message send).</summary>
   <changed-since-as-of>a (ch_1): completed → running. The run is active again; another subagent-done arrives when it finishes.</changed-since-as-of>
   <child id="ch_1" name="a" status="running" status-as-of="completed">
     <prompt>p</prompt>
@@ -535,7 +535,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
   "done": "System wake — not a new user message. Handle this <pi-famulus-wake> before other work.
 
 <pi-famulus-wake kind="subagent-done" run-id="run_1" status="completed" duration-ms="9000">
-  <summary>1/1 subagents completed in 9000ms</summary>
+  <summary>1/1 subagents completed in 9000ms. Finished children stay idle and resumable by name or child_id (subagent resume / agent_message send).</summary>
   <child id="ch_1" name="a" status="completed">
     <prompt>p</prompt>
     <result>r</result>
@@ -547,7 +547,7 @@ exports[`model-visible prompt surface > wakes 1`] = `
   <still-running>
     <item id="ch_2">b</item>
   </still-running>
-  <summary>a completed; 1 still running</summary>
+  <summary>a completed and is idle/resumable by name; 1 still running</summary>
   <prompt>p</prompt>
   <result>r</result>
 </pi-famulus-wake>",

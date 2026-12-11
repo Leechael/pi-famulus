@@ -166,6 +166,10 @@ pub enum Admit {
 /// `max_load == None` disables queueing and auto-renice.
 /// Monitors are never queued. If `running_managed_shells == 0`, shells are
 /// always admitted (deadlock guard) even when the host is overloaded.
+pub fn load_is_elevated(effective_load: f64, max_load: Option<f64>) -> bool {
+    max_load.is_some_and(|max| effective_load >= max * ELEVATED_FRACTION)
+}
+
 pub fn admit(
     effective_load: f64,
     max_load: Option<f64>,
@@ -377,6 +381,9 @@ mod tests {
         assert_eq!(admit(99.0, max, 0, false), Admit::Run { nice: 10 });
         assert_eq!(admit(99.0, max, 3, true), Admit::Run { nice: 10 });
         assert_eq!(admit(99.0, None, 3, false), Admit::Run { nice: 0 });
+        assert!(!load_is_elevated(6.9, Some(10.0)));
+        assert!(load_is_elevated(7.0, Some(10.0)));
+        assert!(!load_is_elevated(99.0, None));
     }
 
     #[test]

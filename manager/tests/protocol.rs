@@ -1182,6 +1182,7 @@ fn p7_high_load_queues_later_shells_but_admits_the_first() {
     );
 }
 
+#[test]
 fn t13_repeated_start_exit_stress() {
     let d = Daemon::start("stress");
     let mut c = d.connect();

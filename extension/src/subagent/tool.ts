@@ -590,12 +590,18 @@ export function createSubagentTool(
         return { content: [{ type: "text", text: "No subagent runs in this session." }], details: { runs: [] } };
       }
       const now = clock.now();
-      const lines = runs.map((run) => {
+      const lines = runs.flatMap((run) => {
         const counts = new Map<string, number>();
         for (const c of run.children) counts.set(c.status, (counts.get(c.status) ?? 0) + 1);
         const summary = [...counts.entries()].map(([s, n]) => `${n} ${s}`).join(", ");
         const ago = formatDurationMs(now - run.createdAt);
-        return `${run.runId} [${run.kind}] ${run.status} — ${run.children.length} children (${summary}), created ${ago} ago`;
+        const head = `${run.runId} [${run.kind}] ${run.status} — ${run.children.length} children (${summary}), created ${ago} ago`;
+        const kids = run.children.map((c) => {
+          const idle = c.status === "completed" || c.status === "failed" || c.status === "interrupted";
+          const label = idle ? "idle (resumable by name or child_id)" : c.status;
+          return `  ${c.name} (${c.childId}): ${label}`;
+        });
+        return [head, ...kids];
       });
       return {
         content: [{ type: "text", text: `${runs.length} run(s):\n${lines.join("\n")}` }],
@@ -608,7 +614,8 @@ export function createSubagentTool(
       : params.child_id
         ? resolveRunByChild(registry, params.child_id)
         : undefined;
-    if (params.child_id && !params.run_id && action === "resume" && deps.recoverChild &&
+    if (params.child_id && !params.run_id && deps.recoverChild &&
+      (action === "resume" || action === "steer" || action === "status" || action === "get") &&
       (!record || !registry.findChild(record.runId, params.child_id))) {
       record =
         await deps.recoverChild(params.child_id);
@@ -632,7 +639,9 @@ export function createSubagentTool(
       const now = clock.now();
       const lines = record.children.map((child) => {
         const elapsed = formatDurationMs((child.endedAt ?? now) - child.startedAt);
-        let line = `${child.name} (${child.childId}): ${child.status}, ${elapsed} elapsed`;
+        const idle = child.status === "completed" || child.status === "failed" || child.status === "interrupted";
+        const shown = idle ? `${child.status}, idle (resumable by name or child_id)` : child.status;
+        let line = `${child.name} (${child.childId}): ${shown}, ${elapsed} elapsed`;
         if (child.model) line += `, model ${child.model}`;
         if (child.status === "running" || child.status === "pending") {
           const last = registry.handle(child.childId)?.lastEventAt() ?? child.startedAt;

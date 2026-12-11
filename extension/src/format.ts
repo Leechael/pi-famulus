@@ -348,7 +348,7 @@ export interface SubagentHandoverInfo {
 /** Finished run: one <child> per child inside <pi-famulus-wake kind="subagent-done">. */
 export function formatSubagentNotification(info: SubagentNotificationInfo): FormattedWake {
   const completed = info.children.filter((c) => c.status === "completed").length;
-  const summary = `${completed}/${info.children.length} subagents completed in ${Math.round(info.durationMs)}ms`;
+  const summary = `${completed}/${info.children.length} subagents completed in ${Math.round(info.durationMs)}ms. Finished children stay idle and resumable by name or child_id (subagent resume / agent_message send).`;
   return formatFamulusWake({
     kind: "subagent-done",
     runId: info.runId,
@@ -375,7 +375,7 @@ export function formatSubagentNotification(info: SubagentNotificationInfo): Form
  * The parent must see the original prompt and the result, then keep working.
  */
 export function formatSubagentHandover(info: SubagentHandoverInfo): FormattedWake {
-  const summary = `${info.name} ${info.status}; ${info.stillRunning.length} still running`;
+  const summary = `${info.name} ${info.status} and is idle/resumable by name; ${info.stillRunning.length} still running`;
   return formatFamulusWake({
     kind: "subagent-handover",
     runId: info.runId,

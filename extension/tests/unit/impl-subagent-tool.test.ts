@@ -448,6 +448,7 @@ describe("subagent tool — management actions", () => {
     const text = listed.content[0].type === "text" ? listed.content[0].text : "";
     expect(text).toContain(runId);
     expect(text).toContain("completed");
+    expect(text).toContain("idle (resumable by name or child_id)");
   });
 
   it("get returns the full results of a run", async () => {
@@ -787,5 +788,23 @@ describe("subagent tool — resume starts without a session slot cap", () => {
     expect((resumed.details as { queued_behind: number | null }).queued_behind).toBeNull();
     expect(registry.get(runA)!.children[0].status).toBe("running");
     expect(factory.sessions[0].prompts).toEqual(["a", "more"]);
+  });
+
+  it("resumes a named child without run_id after its first turn finishes", async () => {
+    const { exec, registry, factory } = makeStack({ autoComplete: null });
+    await exec({ tasks: [{ prompt: "first turn", name: "researcher" }], async: true });
+    await flushMicrotasks();
+    factory.sessions[0].complete("first done");
+    await flushMicrotasks();
+    const listed = await exec({ action: "list" });
+    const listText = listed.content[0].type === "text" ? listed.content[0].text : "";
+    expect(listText).toContain("researcher");
+    expect(listText).toContain("idle (resumable by name or child_id)");
+    const resumed = await exec({ action: "resume", child_id: "researcher", message: "second turn" });
+    expect((resumed.details as { child_id?: string }).child_id).toBe(registry.list()[0].children[0].childId);
+    expect(factory.sessions[0].prompts).toEqual(["first turn", "second turn"]);
+    factory.sessions[0].complete("second done");
+    await flushMicrotasks();
+    expect(registry.list()[0].children[0].status).toBe("completed");
   });
 });
