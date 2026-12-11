@@ -14,9 +14,6 @@
 
 mod common;
 
-use common::{clock_request, poll_true, test_owner, MANUAL_CLOCK};
-
-use serde_json::Value;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -122,63 +119,6 @@ fn spawn_daemon(home: &Path) -> ReapedChild {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn pi-famulus daemon"),
-    ))
-}
-
-/// `spawn_daemon` on the manual test clock when the suite has the feature,
-/// so the test can read daemon state through `clock_status`.
-fn spawn_daemon_clocked(home: &Path) -> ReapedChild {
-    let mut command = famulus_command(BIN);
-    command.arg("daemon").env("PI_FAMULUS_HOME", home);
-    if MANUAL_CLOCK {
-        command
-            .env("PI_FAMULUS_TEST_CLOCK", "manual")
-            .env("PI_FAMULUS_TEST_OWNER", test_owner());
-    }
-    ReapedChild(Some(
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn pi-famulus daemon"),
-    ))
-}
-
-fn spawn_daemon_with_agent_budget_pause(
-    home: &Path,
-    marker: &Path,
-    release_marker: &Path,
-) -> ReapedChild {
-    ReapedChild(Some(
-        famulus_command(BIN)
-            .arg("daemon")
-            .env("PI_FAMULUS_HOME", home)
-            .env("PI_FAMULUS_TEST_AGENT_BUDGET_PAUSE_CHILD", "ch-old")
-            .env("PI_FAMULUS_TEST_AGENT_BUDGET_MARKER", marker)
-            .env(
-                "PI_FAMULUS_TEST_AGENT_BUDGET_RELEASE_MARKER",
-                release_marker,
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn pi-famulus daemon with budget pause"),
-    ))
-}
-
-fn spawn_daemon_with_writer_queue_marker(home: &Path, marker: &Path) -> ReapedChild {
-    ReapedChild(Some(
-        famulus_command(BIN)
-            .arg("daemon")
-            .env("PI_FAMULUS_HOME", home)
-            .env("PI_FAMULUS_TEST_WRITER_QUEUE_FULL_MARKER", marker)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn pi-famulus daemon with writer queue marker"),
     ))
 }
 
@@ -395,15 +335,6 @@ fn extract_num(json: &str, key: &str) -> Option<u64> {
 fn hello_ext(conn: &mut Conn, session_id: &str) -> String {
     conn.send(&format!(
         r#"{{"type":"hello","client_kind":"extension","session_id":"{session_id}","pi_pid":{}}}"#,
-        std::process::id()
-    ));
-    conn.read_frame(Instant::now() + Duration::from_secs(5))
-        .expect("hello response within 5s")
-}
-
-fn hello_ext_protocol(conn: &mut Conn, session_id: &str, protocol: u32) -> String {
-    conn.send(&format!(
-        r#"{{"type":"hello","client_kind":"extension","session_id":"{session_id}","pi_pid":{},"protocol":{protocol}}}"#,
         std::process::id()
     ));
     conn.read_frame(Instant::now() + Duration::from_secs(5))

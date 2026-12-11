@@ -5263,10 +5263,24 @@ mod tests {
     }
 
     fn spawn_dummy_pgrp() -> std::process::Child {
-        let mut cmd = crate::sys::command_std("sleep");
-        cmd.arg("30");
-        crate::sys::apply_new_session_std(&mut cmd);
-        cmd.spawn().expect("spawn dummy pgrp")
+        #[cfg(unix)]
+        {
+            let mut cmd = crate::sys::command_std("sleep");
+            cmd.arg("30");
+            crate::sys::apply_new_session_std(&mut cmd);
+            cmd.spawn().expect("spawn dummy pgrp")
+        }
+        #[cfg(windows)]
+        {
+            use std::process::Stdio;
+            crate::sys::command_std("cmd")
+                .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dummy process")
+        }
     }
 
     fn install_test_session(
