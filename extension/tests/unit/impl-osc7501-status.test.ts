@@ -156,4 +156,28 @@ describe("Osc7501StatusReporter", () => {
     reporter.onDecisionPending("ch_2");
     expect(sent).toHaveLength(n);
   });
+
+  it("emits done once and does not re-emit on later attachTerminal/update", () => {
+    const { reporter, sent } = harness();
+    reporter.attach("tui");
+    reporter.onRunsChanged([child("ch_1", "scout")]);
+    reporter.onRunsChanged([]);
+    expect(sent.filter((s) => s.state === "done")).toHaveLength(1);
+    reporter.attachTerminal({ terminal: { setProgramStatus: () => {} } });
+    reporter.onRunsChanged([]);
+    expect(sent.filter((s) => s.state === "done")).toHaveLength(1);
+  });
+
+  it("keeps the terminal across widget unmount so drain still delivers done", () => {
+    const { reporter } = harness();
+    const terminalSent: Osc7501Status[] = [];
+    reporter.attach("tui");
+    reporter.attachTerminal({
+      terminal: { setProgramStatus: (status) => terminalSent.push({ ...status }) },
+    });
+    reporter.onRunsChanged([child("ch_1", "scout")]);
+    reporter.attachTerminal(null);
+    reporter.onRunsChanged([]);
+    expect(terminalSent.map((s) => s.state)).toEqual(["working", "done"]);
+  });
 });

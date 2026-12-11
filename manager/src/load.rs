@@ -218,8 +218,6 @@ pub fn admit(
 pub fn next_nice(current: i32) -> i32 {
     if current < ELEVATED_NICE {
         ELEVATED_NICE
-    } else if current < LOWEST_NICE {
-        LOWEST_NICE
     } else {
         LOWEST_NICE
     }

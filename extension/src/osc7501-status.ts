@@ -71,6 +71,7 @@ export class Osc7501StatusReporter {
   private fleet = new Map<string, Osc7501Child>();
   private decisions = new Map<string, string>();
   private lastSentKey: string | undefined;
+  private reportedActive = false;
   private reassertTimer: unknown;
   private mainActive = false;
   private terminal: Osc7501Terminal | null = null;
@@ -97,8 +98,11 @@ export class Osc7501StatusReporter {
 
   /** Prefer pi-tui's capability-gated writer when the fleet widget mounts. */
   attachTerminal(tui: Osc7501Tui | null): void {
-    this.terminal = tui?.terminal ?? null;
-    if (this.active && this.terminal?.setProgramStatus) this.update(true);
+    // The process terminal outlives the fleet widget; ignore unmount/null so
+    // a trailing `done` can still reach setProgramStatus.
+    if (!tui?.terminal) return;
+    this.terminal = tui.terminal;
+    if (this.active && this.terminal.setProgramStatus) this.update(true);
   }
 
   onRunsChanged(children: Osc7501Child[]): void {
@@ -107,6 +111,9 @@ export class Osc7501StatusReporter {
     );
     for (const childId of [...this.decisions.keys()]) {
       if (!this.fleet.has(childId)) this.decisions.delete(childId);
+    }
+    if (this.fleet.size === 0 && this.decisions.size === 0 && this.mainActive) {
+      this.reportedActive = false;
     }
     this.update(false);
   }
@@ -168,7 +175,7 @@ export class Osc7501StatusReporter {
         message: `${n} subagent${n === 1 ? "" : "s"}: ${names.join(", ")}`,
       };
     }
-    if (this.lastSentKey !== undefined && !this.mainActive) {
+    if (this.reportedActive && !this.mainActive) {
       return { state: "done", app: OSC7501_APP };
     }
     return null;
@@ -181,6 +188,7 @@ export class Osc7501StatusReporter {
     const key = `${want.state}:${want.kind ?? ""}:${want.message ?? ""}`;
     if (!force && key === this.lastSentKey) return;
     this.lastSentKey = key;
+    this.reportedActive = want.state !== "done";
     this.emitHook?.(want);
     this.terminal?.setProgramStatus?.(want);
   }
