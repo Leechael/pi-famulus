@@ -33,6 +33,7 @@ export interface FleetTheme {
 
 export interface FleetTui {
   requestRender(): void;
+  terminal?: { setProgramStatus?: (status: unknown) => void };
 }
 
 export interface FleetWidgetComponent {
@@ -56,6 +57,7 @@ export interface FleetStatusDeps {
   index: WorkIndex;
   getUi: () => FleetUi | null;
   clock?: Clock;
+  onTui?: (tui: FleetTui | null) => void;
 }
 
 function countLabel(n: number, singular: string, plural?: string): string {
@@ -129,6 +131,7 @@ export class FleetWidget {
         (tui, theme) => {
           this.tui = tui;
           this.widgetRegistered = true;
+          this.deps.onTui?.(tui);
           // The ticker refuses to schedule while no component is mounted
           // (refresh may have run before the host invoked the factory).
           if (!this.ageTimer && this.deps.index.list(this.clock.now()).some((item) => item.kind === "agent" && isActive(item))) {
@@ -141,6 +144,7 @@ export class FleetWidget {
               if (this.tui === tui) {
                 this.tui = null;
                 this.widgetRegistered = false;
+                this.deps.onTui?.(null);
               }
             },
           };

@@ -55,6 +55,7 @@ import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { createHostedSessionFn } from "./subagent/hosted-session";
 import { HerdrStatusReporter } from "./herdr-status";
+import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
 import { openAttachView, registerAttachCommand } from "./tui/attach-command";
 import { SubagentRegistry } from "./subagent/registry";
@@ -200,6 +201,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let subagentRegistry: SubagentRegistry | null = null;
   let fleetWidget: FleetWidget | null = null;
   let herdrStatus: HerdrStatusReporter | null = null;
+  let osc7501: Osc7501StatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
   /** task_id -> metadata, for notifications and the original manager task start time. */
   const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number }>();
@@ -1091,6 +1093,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       index: workIndex,
       getUi: () => (ctx?.hasUI ? (ctx.ui as never) : null),
       clock,
+      onTui: (tui) => osc7501?.attachTerminal(tui),
     });
     fleetWidget.start();
   };
@@ -1101,11 +1104,16 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   // refresh immediately republishes the live fleet.
   const attachHerdrStatus = (mode: string | undefined) => {
     herdrStatus?.dispose();
+    osc7501?.dispose();
     herdrStatus = new HerdrStatusReporter({
       log: (note, fields) => logEvent("herdr.status", { note, ...fields }),
     });
+    osc7501 = new Osc7501StatusReporter();
     herdrStatus.attach(mode);
-    herdrStatus.refresh(subagentRegistry?.activeChildren() ?? []);
+    osc7501.attach(mode);
+    const children = subagentRegistry?.activeChildren() ?? [];
+    herdrStatus.refresh(children);
+    osc7501.onRunsChanged(children);
   };
 
   pi.on("session_start", async (event, startCtx) => {
@@ -1191,11 +1199,17 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       };
       if (hosted.event === "agent_comms" && hosted.child_id && hosted.request_id) {
         const reason = hosted.reason === "need_decision" ? "need_decision" : "progress_update";
-        if (reason === "need_decision") herdrStatus?.decisionPending(hosted.child_id);
+        if (reason === "need_decision") {
+          herdrStatus?.decisionPending(hosted.child_id);
+          osc7501?.onDecisionPending(hosted.child_id, hosted.name);
+        }
         void comms.contactSupervisor(hosted.child_id, reason, hosted.message ?? "").then((reply) => {
           if (reason === "need_decision") void client?.agentCommsReply(hosted.request_id!, hosted.child_id!, reply).catch(() => {});
         }).catch(() => {}).finally(() => {
-          if (reason === "need_decision") herdrStatus?.decisionResolved(hosted.child_id!);
+          if (reason === "need_decision") {
+            herdrStatus?.decisionResolved(hosted.child_id!);
+            osc7501?.onDecisionCleared(hosted.child_id!);
+          }
         });
         return;
       }
@@ -1226,6 +1240,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       if (hosted.event === "agent_detach" && hosted.child_id) {
         // The user took the child over directly; its pending question is theirs now.
         herdrStatus?.decisionResolved(hosted.child_id);
+        osc7501?.onDecisionCleared(hosted.child_id);
         sessionNotify?.notify({
           customType: "pi-famulus-wake",
           content: `System wake — not a new user message.\n\nThe user talked to ${hosted.name ?? hosted.child_id} directly.\n${hosted.last_text ?? ""}`,
@@ -1235,7 +1250,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       }
       if (hosted.event === "agent_state" && hosted.child_id) {
         // A dialog answer resumes the run; the child is no longer waiting.
-        if (hosted.activity === "running") herdrStatus?.decisionResolved(hosted.child_id);
+        if (hosted.activity === "running") {
+          herdrStatus?.decisionResolved(hosted.child_id);
+          osc7501?.onDecisionCleared(hosted.child_id);
+        }
         const handle = subagentRegistry?.handle(hosted.child_id) as { pauseStall?: () => void; resumeStall?: () => void } | undefined;
         if (hosted.driver === "user") handle?.pauseStall?.();
         else handle?.resumeStall?.();
@@ -1584,7 +1602,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         });
       }
       // The fleet view herdr reports is the union across runs, not this run.
-      herdrStatus?.refresh(subagentRegistry?.activeChildren() ?? []);
+      const liveChildren = subagentRegistry?.activeChildren() ?? [];
+      herdrStatus?.refresh(liveChildren);
+      osc7501?.onRunsChanged(liveChildren);
     });
     startFleetWidget(startCtx);
     let sessionRecovery: Promise<void> | null = null;
@@ -1652,6 +1672,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     fleetWidget = null;
     herdrStatus?.dispose();
     herdrStatus = null;
+    osc7501?.dispose();
+    osc7501 = null;
     comms.dispose(); // Release decision waiters before awaiting child aborts.
     await subagentRegistry?.disposeAll().catch(() => {});
     subagentRegistry = null;
@@ -1747,6 +1769,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
 
   pi.on("agent_start", async () => {
     herdrStatus?.mainStarted();
+    osc7501?.mainStarted();
   });
 
   pi.on("agent_settled", async () => {
@@ -1754,6 +1777,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     // The stock herdr integration just reported the main loop's idle (herdr
     // renders it done); reassert the fleet state so it wins the seq gate.
     herdrStatus?.mainSettled();
+    osc7501?.mainSettled();
   });
 
   installIdleTurnGuard(pi, {
