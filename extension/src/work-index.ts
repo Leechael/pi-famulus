@@ -52,6 +52,12 @@ export interface WorkItem {
   /** Last coded reconcile/delivery warning (shown in task_list). */
   reconcileError?: string;
   reconcileCode?: string;
+  /** Hosted-process residency for subagents. */
+  residency?: "warm" | "parked" | "none";
+  /** Daemon load-queue: the shell has a task id but has not spawned yet. */
+  queued?: boolean;
+  /** Unix nice / Windows equivalent of a running shell. */
+  nice?: number;
 }
 
 export interface WorkCounts {

@@ -118,7 +118,19 @@ function itemFromTask(task: TaskRecord): WorkItem {
     stderrPath: stderrPathFor(task.output_path),
     countsAsWorker: task.kind === "shell" && task.backgrounded_at !== undefined,
     ...(task.origin?.via === "child-bash" ? { runId: task.origin.run_id } : {}),
+    ...(task.queued ? { queued: true } : {}),
+    ...(typeof task.nice === "number" ? { nice: task.nice } : {}),
   };
+}
+
+function rowStatus(item: WorkItem): string {
+  if (item.queued) return "queued(load)";
+  const bits: string[] = [];
+  if (item.kind === "agent" && item.residency === "warm" && !isLive(item)) bits.push("warm");
+  else if (item.residency === "parked") bits.push("parked");
+  else bits.push(item.status);
+  if (typeof item.nice === "number" && item.nice > 0) bits.push(`ni:${item.nice}`);
+  return bits.join(" ");
 }
 
 function mergeItems(primary: readonly WorkItem[], extra: readonly WorkItem[]): WorkItem[] {
@@ -148,7 +160,8 @@ export function formatWorkRows(
       : item.signal ? ` ${item.signal}` : item.endReason ? ` ${item.endReason}` : "";
     const title = item.error ? `${item.title} · ${item.error}` : item.title;
     const kind = width >= 60 ? `${item.kind.padEnd(7)} ` : "";
-    return truncateToWidth(`${mark} ${glyph} ${kind}${item.status.padEnd(10)} ${age.padEnd(6)}${terminal} ${title}`, Math.max(1, width), "…");
+    const status = rowStatus(item);
+    return truncateToWidth(`${mark} ${glyph} ${kind}${status.padEnd(12)} ${age.padEnd(6)}${terminal} ${title}`, Math.max(1, width), "…");
   });
 }
 

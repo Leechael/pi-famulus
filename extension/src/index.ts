@@ -202,7 +202,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let herdrStatus: HerdrStatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
   /** task_id -> metadata, for notifications and the original manager task start time. */
-  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string }>();
+  const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number }>();
   /**
    * task_ids whose task_exited should wake the parent via <pi-famulus-wake kind="task">.
    * Parent bash only adds ids when it actually backgrounded the command.
@@ -222,6 +222,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   const patchExited = (taskId: string, event: ManagerEvent): void => {
     workIndex.patch(taskId, {
       status: toExitStatus(event),
+      queued: false,
       endedAt: clock.now(),
       exitCode: event.exit_code ?? null,
       ...(event.signal ? { signal: event.signal } : {}),
@@ -597,8 +598,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     return rec;
   };
 
-  const trackTask = (taskId: string, meta: { kind: string; command: string; cwd?: string }) => {
-    taskMeta.set(taskId, { ...meta, startedAt: taskMeta.get(taskId)?.startedAt });
+  const trackTask = (taskId: string, meta: { kind: string; command: string; cwd?: string; queued?: boolean; nice?: number }) => {
+    const prior = taskMeta.get(taskId);
+    taskMeta.set(taskId, { ...prior, ...meta, startedAt: prior?.startedAt });
   };
   const upsertBackgroundTask = (taskId: string, startedAt: number) => {
     const meta = taskMeta.get(taskId);
@@ -611,6 +613,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       cwd: meta?.cwd,
       startedAt,
       countsAsWorker: true,
+      ...(meta?.queued ? { queued: true } : { queued: false }),
+      ...(typeof meta?.nice === "number" ? { nice: meta.nice } : {}),
     });
   };
   const deliverExit = (taskId: string, event: ManagerEvent) => {
@@ -1235,6 +1239,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         const handle = subagentRegistry?.handle(hosted.child_id) as { pauseStall?: () => void; resumeStall?: () => void } | undefined;
         if (hosted.driver === "user") handle?.pauseStall?.();
         else handle?.resumeStall?.();
+        if (hosted.residency === "warm" || hosted.residency === "parked" || hosted.residency === "none") {
+          workIndex.patch(hosted.child_id, { residency: hosted.residency });
+        }
         return;
       }
       if (event.event === "task_started" && event.task_id) {
@@ -1258,6 +1265,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         }
         if (notifyOnExit.has(event.task_id) && typeof event.ts === "number") {
           upsertBackgroundTask(event.task_id, event.ts);
+          workIndex.patch(event.task_id, { queued: false });
         }
         if (event.kind === "monitor" && !workIndex.get(event.task_id)) {
           workIndex.upsert({
@@ -1506,6 +1514,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           });
         }
         previousAgentStatus.set(c.childId, c.status);
+        const hosting = registry.handle(c.childId)?.hosting?.();
+        const residency = hosting?.residency === "warm" || hosting?.residency === "parked" || hosting?.residency === "none"
+          ? hosting.residency
+          : undefined;
         const rec: AgentChildRecord = {
           v: 1,
           kind: "agent",
@@ -1567,6 +1579,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           ...(c.preamble !== undefined ? { preamble: c.preamble } : {}),
           ...(c.result?.text ? { text: c.result.text } : {}),
           ...(c.result?.error ? { error: c.result.error } : {}),
+          ...(endReason ? { endReason } : {}),
+          ...(residency ? { residency } : {}),
         });
       }
       // The fleet view herdr reports is the union across runs, not this run.

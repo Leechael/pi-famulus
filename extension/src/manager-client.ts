@@ -64,6 +64,8 @@ export interface StartRequest {
 export interface StartResponse {
   task_id: string;
   pid: number;
+  queued?: boolean;
+  nice?: number;
 }
 
 export interface WaitResponse {
@@ -96,6 +98,8 @@ export interface TaskRecord {
   origin?: TaskOrigin;
   backgrounded_at?: number;
   end_reason?: string;
+  queued?: boolean;
+  nice?: number;
 }
 
 /** Rust-framed logical output. Fingerprints cover full content, not the preview. */

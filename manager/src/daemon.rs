@@ -1360,13 +1360,14 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         }
         if let Some(sid) = &h.session_id {
             let home = st.home.clone();
+            let owns = st.sessions.get(sid).is_some_and(|s| s.conn_id == Some(conn_id));
+            if owns && why == "closed" {
+                finalize_queued_shells_for_session(st, sid, "session-closed");
+            }
             if let Some(s) = st.sessions.get_mut(sid) {
                 if s.conn_id == Some(conn_id) {
                     s.conn_id = None; // session now disconnected (§3.2)
                     s.last_seen = now_ms();
-                    if why == "closed" {
-                        st.load_queue.retain(|q| q.session_id != *sid);
-                    }
                     let reason = disconnect_reason(why, s);
                     s.ended_clean = false;
                     crate::events::emit(
@@ -2678,6 +2679,62 @@ fn drain_load_queue(state: &Shared) {
 }
 
 /// When host load is elevated, drop already-running shells to nice 10.
+fn event_end_reason(event: &EventKind) -> Option<String> {
+    match event {
+        EventKind::TaskExited { end_reason, .. } => end_reason.clone(),
+        _ => None,
+    }
+}
+
+fn queued_exit_event(state: &Shared, task_id: &str) -> Option<EventKind> {
+    let st = state.lock().unwrap();
+    let e = st.registry.tasks.get(task_id)?;
+    let now = now_ms();
+    Some(EventKind::TaskExited {
+        task_id: task_id.to_string(),
+        exit_code: e.record.exit_code,
+        signal: e.record.signal.clone(),
+        duration_ms: now.saturating_sub(e.record.started_at),
+        output_path: e.record.output_path.clone(),
+        output_size: e.record.output_size,
+        ts: now,
+        end_reason: e.record.end_reason.clone(),
+    })
+}
+
+fn finalize_queued_shells_for_session(st: &mut DaemonState, sid: &str, end_reason: &str) {
+    let queued_ids: Vec<String> = st
+        .load_queue
+        .iter()
+        .filter(|q| q.session_id == sid)
+        .map(|q| q.task_id.clone())
+        .collect();
+    st.load_queue.retain(|q| q.session_id != sid);
+    let now = now_ms();
+    let home = st.home.clone();
+    for tid in queued_ids {
+        let Some(e) = st.registry.tasks.get_mut(&tid) else {
+            continue;
+        };
+        if !e.record.queued {
+            continue;
+        }
+        e.record.queued = false;
+        e.record.status = TaskStatus::Killed;
+        e.record.ended_at = Some(now);
+        e.record.end_reason = Some(end_reason.into());
+        let _ = e.status_tx.send(TaskStatus::Killed);
+        let _ = registry::persist_record(&home, &e.record);
+        crate::events::emit(
+            &home,
+            Some(sid),
+            "task.exit",
+            Some(&tid),
+            serde_json::json!({"status": "killed", "end_reason": end_reason}),
+        );
+    }
+}
+
 fn maybe_auto_renice(state: &Shared) {
     let (home, targets) = {
         let st = state.lock().unwrap();
@@ -2995,6 +3052,19 @@ fn handle_stop(
     );
     if queued || pid == 0 {
         // No process yet: finalize as killed without signalling pid 0.
+        if let Some(event) = queued_exit_event(state, task_id) {
+            crate::events::emit(
+                &home,
+                Some(&sid),
+                "task.exit",
+                Some(task_id),
+                serde_json::json!({
+                    "status": "killed",
+                    "end_reason": event_end_reason(&event),
+                }),
+            );
+            send_event_to_session(state, &sid, event);
+        }
         return Ok(StopOk {
             already_ended: None,
         });
@@ -5185,6 +5255,20 @@ mod tests {
         std::fs::write(home.join("config.json"), r#"{"maxLoad":1}"#).unwrap();
         let prev_load = std::env::var("PI_FAMULUS_TEST_LOAD").ok();
         let prev_ncpu = std::env::var("PI_FAMULUS_TEST_NCPU").ok();
+        struct RestoreEnv(Option<String>, Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("PI_FAMULUS_TEST_LOAD", v),
+                    None => std::env::remove_var("PI_FAMULUS_TEST_LOAD"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("PI_FAMULUS_TEST_NCPU", v),
+                    None => std::env::remove_var("PI_FAMULUS_TEST_NCPU"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(prev_load, prev_ncpu);
         std::env::set_var("PI_FAMULUS_TEST_LOAD", "10");
         std::env::set_var("PI_FAMULUS_TEST_NCPU", "1");
         let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
@@ -5192,16 +5276,8 @@ mod tests {
             Registry::new(home.clone()),
             false,
         )));
-        let pid = {
-            #[cfg(unix)]
-            {
-                unsafe { libc::getpgrp() as u32 }
-            }
-            #[cfg(not(unix))]
-            {
-                std::process::id()
-            }
-        };
+        let mut child = spawn_dummy_pgrp();
+        let pid = child.id();
         let rec = sample_shell(&home, "sh_renice", pid, false);
         {
             let mut st = state.lock().unwrap();
@@ -5214,16 +5290,152 @@ mod tests {
         let nice = state.lock().unwrap().registry.tasks["sh_renice"]
             .record
             .nice;
-        match prev_load {
-            Some(v) => std::env::set_var("PI_FAMULUS_TEST_LOAD", v),
-            None => std::env::remove_var("PI_FAMULUS_TEST_LOAD"),
-        }
-        match prev_ncpu {
-            Some(v) => std::env::set_var("PI_FAMULUS_TEST_NCPU", v),
-            None => std::env::remove_var("PI_FAMULUS_TEST_NCPU"),
-        }
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(nice, crate::load::ELEVATED_NICE);
+    }
+
+    fn spawn_dummy_pgrp() -> std::process::Child {
+        let mut cmd = crate::sys::command_std("sleep");
+        cmd.arg("30");
+        crate::sys::apply_new_session_std(&mut cmd);
+        cmd.spawn().expect("spawn dummy pgrp")
+    }
+
+    fn install_test_session(
+        state: &Shared,
+        tx: OutTx,
+        writer: tokio::task::AbortHandle,
+    ) {
+        let mut st = state.lock().unwrap();
+        st.conns.insert(
+            1,
+            ConnHandle {
+                kind: crate::proto::ClientKind::Extension,
+                role: ConnRole::Parent,
+                child_id: None,
+                session_id: Some("sess".into()),
+                tx,
+                die: std::sync::Arc::new(Notify::new()),
+                written: std::sync::Arc::new(Mutex::new(HashMap::new())),
+                writer,
+                supervisor: false,
+            },
+        );
+        st.sessions.insert(
+            "sess".into(),
+            SessionEntry {
+                pi_pid: 1,
+                conn_id: Some(1),
+                cwd: None,
+                extension_version: None,
+                protocol: Some(7),
+                connected_at: 1,
+                last_seen: 1,
+                ended_clean: false,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_queued_shell_emits_task_exited() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-qstop-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let (tx, mut rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
+        let rec = sample_shell(&home, "sh_qstop", 0, true);
+        {
+            let mut st = state.lock().unwrap();
+            let output = std::sync::Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            st.registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::bare(rec, output));
+            st.load_queue.push_back(QueuedShell {
+                task_id: "sh_qstop".into(),
+                session_id: "sess".into(),
+                conn_id: 1,
+                kind: TaskKind::Shell,
+                command: "sleep 30".into(),
+                cwd: "/tmp".into(),
+                env: HashMap::new(),
+                timeout_ms: None,
+                origin: None,
+                key: None,
+                label: None,
+                out_path: home.join("out"),
+                queued_at_ms: 1,
+            });
+        }
+        handle_stop(&state, 1, "sh_qstop", Some("tui")).unwrap();
+        let frame = rx.try_recv().expect("TaskExited frame");
+        let v: serde_json::Value = serde_json::from_slice(&frame.bytes).unwrap();
+        assert_eq!(v["event"], "task_exited", "{v}");
+        assert_eq!(v["task_id"], "sh_qstop");
+        assert_eq!(v["end_reason"], "stopped:tui");
+        let e = &state.lock().unwrap().registry.tasks["sh_qstop"];
+        assert_eq!(e.record.status, TaskStatus::Killed);
+        assert!(!e.record.queued);
+        writer.abort();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn closing_a_session_finalizes_its_queued_shells() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-qclose-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let rec = sample_shell(&home, "sh_qclose", 0, true);
+        {
+            let mut st = state.lock().unwrap();
+            let output = std::sync::Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            st.registry
+                .tasks
+                .insert(rec.task_id.clone(), TaskEntry::bare(rec, output));
+            st.load_queue.push_back(QueuedShell {
+                task_id: "sh_qclose".into(),
+                session_id: "sess".into(),
+                conn_id: 1,
+                kind: TaskKind::Shell,
+                command: "sleep 30".into(),
+                cwd: "/tmp".into(),
+                env: HashMap::new(),
+                timeout_ms: None,
+                origin: None,
+                key: None,
+                label: None,
+                out_path: home.join("out"),
+                queued_at_ms: 1,
+            });
+            finalize_queued_shells_for_session(&mut st, "sess", "session-closed");
+        }
+        {
+            let st = state.lock().unwrap();
+            let e = &st.registry.tasks["sh_qclose"];
+            assert_eq!(e.record.status, TaskStatus::Killed);
+            assert!(!e.record.queued);
+            assert_eq!(e.record.end_reason.as_deref(), Some("session-closed"));
+            assert!(st.load_queue.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

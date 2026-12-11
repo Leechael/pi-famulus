@@ -50,7 +50,7 @@ function lastFactory(ui: ReturnType<typeof fakeUi>): ((w: number) => string[]) |
 
 describe("FleetWidget", () => {
 
-  it("shows shells, monitors and named subagents on one line", () => {
+  it("shows tasks, monitors and named subagents on one line", () => {
     const ui = fakeUi();
     const clock = new ManualClock(10_000);
     const index = new WorkIndex({ clock });
@@ -61,10 +61,10 @@ describe("FleetWidget", () => {
     widget.start();
     const lines = lastFactory(ui)!(80);
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("● 1 shell · 1 monitor · worker-1 10s");
+    expect(lines[0]).toContain("● 1 task · 1 monitor · worker-1 10s");
     expect(lines[0]).toContain("/tasks");
-    expect(lines.join("\n")).not.toMatch(/\d+ tasks|worker ·/);
-    expect(summaryLabel(1, 1, 1)).toBe("1 shell · 1 subagent · 1 monitor");
+    expect(lines.join("\n")).not.toMatch(/\d+ shells|worker ·/);
+    expect(summaryLabel(1, 1, 1)).toBe("1 task · 1 subagent · 1 monitor");
     widget.dispose();
   });
 
@@ -197,7 +197,7 @@ describe("FleetWidget", () => {
     widget.start();
     index.patch("ch_1", { status: "failed", endedAt: 900, error: "boom" });
     const line = lastFactory(ui)?.(80).join("\n") ?? "";
-    expect(line).toContain("1 shell");
+    expect(line).toContain("1 task");
     expect(line).not.toContain("alpha");
     expect(line).not.toMatch(/failed|✗/);
     index.patch("sh_1", { status: "killed", endedAt: 950 });
@@ -220,5 +220,57 @@ describe("FleetWidget", () => {
 
   it("exports the widget key", () => {
     expect(FLEET_WIDGET_KEY).toBe("pi-famulus-fleet");
+  });
+
+  it("annotates queued shells and keeps /tasks pinned", () => {
+    const ui = fakeUi();
+    const index = new WorkIndex();
+    index.upsert({ id: "sh_1", kind: "shell", status: "running", title: "sleep 1", startedAt: 0, countsAsWorker: true });
+    index.upsert({ id: "sh_2", kind: "shell", status: "running", title: "sleep 2", startedAt: 0, countsAsWorker: true, queued: true });
+    const widget = new FleetWidget({ index, getUi: () => ui });
+    widget.start();
+    const line = lastFactory(ui)!(80)[0];
+    expect(line).toContain("2 tasks (1 queued)");
+    expect(line.endsWith("/tasks")).toBe(true);
+    widget.dispose();
+  });
+
+  it("shows warm idle as a dim circle without idle/age, and collapses extras", () => {
+    const ui = fakeUi();
+    const clock = new ManualClock(60_000);
+    const index = new WorkIndex({ clock });
+    for (const [id, name, startedAt] of [
+      ["ch_1", "alpha", 0],
+      ["ch_2", "bravo", 1000],
+      ["ch_3", "charlie", 2000],
+      ["ch_4", "delta", 3000],
+    ] as const) {
+      index.upsert({ id, kind: "agent", status: "running", title: name, name, startedAt, countsAsWorker: false });
+    }
+    const widget = new FleetWidget({ index, getUi: () => ui, clock });
+    widget.start();
+    const running = lastFactory(ui)!(120)[0];
+    expect(running).toContain("alpha 1m0s");
+    expect(running).toContain("bravo 59s");
+    expect(running).toContain("charlie 58s");
+    expect(running).toContain("+1 more");
+    expect(running).not.toContain("delta");
+    index.patch("ch_1", { status: "completed", endedAt: 50_000, residency: "warm" });
+    index.patch("ch_2", { status: "completed", endedAt: 50_000, residency: "warm" });
+    index.patch("ch_3", { status: "completed", endedAt: 50_000, residency: "warm" });
+    index.patch("ch_4", { status: "completed", endedAt: 50_000, residency: "warm" });
+    const warm = lastFactory(ui)!(120)[0];
+    expect(warm).toContain("○ alpha");
+    expect(warm).toContain("○ bravo");
+    expect(warm).toContain("○ charlie");
+    expect(warm).toContain("+1 more");
+    expect(warm).not.toMatch(/idle|1m|59s/);
+    expect(warm).not.toContain("○ delta");
+    index.patch("ch_1", { residency: "parked" });
+    index.patch("ch_2", { residency: "parked" });
+    index.patch("ch_3", { residency: "parked" });
+    index.patch("ch_4", { residency: "parked" });
+    expect(ui.widgets.at(-1)).toEqual({ kind: "clear" });
+    widget.dispose();
   });
 });
