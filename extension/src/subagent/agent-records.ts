@@ -287,7 +287,11 @@ export function loadAgentChildRecords(
 /** One child by id or name, across every session under home. */
 export function findAgentChildRecord(home: string, childIdOrName: string): AgentChildRecord | undefined {
   const recs = loadAgentChildRecords(home, { includeTerminal: true });
-  return recs.find((rec) => rec.child_id === childIdOrName) ?? recs.find((rec) => rec.name === childIdOrName);
+  const byId = recs.find((rec) => rec.child_id === childIdOrName);
+  if (byId) return byId;
+  const named = recs.filter((rec) => rec.name === childIdOrName);
+  if (named.length === 0) return undefined;
+  return named.reduce((best, rec) => (rec.started_at >= best.started_at ? rec : best));
 }
 
 export function isAgentStatusActive(status: AgentChildRecord["status"]): boolean {

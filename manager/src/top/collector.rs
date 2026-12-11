@@ -423,18 +423,8 @@ fn read_new_events(path: &Path, sid: Option<&str>, offset: u64) -> (Vec<EventLin
     (evs, start + skip as u64 + complete as u64)
 }
 
-fn kind_slots(home: &Path, daemon: Option<&StatusOk>) -> HashMap<String, (usize, usize)> {
-    if let Some(cap) = daemon.and_then(|d| d.agent_capacity.as_ref()) {
-        return cap
-            .by_kind
-            .iter()
-            .map(|(k, v)| (k.clone(), (v.used, v.total)))
-            .collect();
-    }
-    crate::capacity::WORK_KINDS
-        .iter()
-        .filter_map(|k| crate::capacity::max_kind(home, k).ok().map(|total| ((*k).to_string(), (0, total))))
-        .collect()
+fn kind_slots(_home: &Path, _daemon: Option<&StatusOk>) -> HashMap<String, (usize, usize)> {
+    HashMap::new()
 }
 
 fn tail_for(
@@ -712,6 +702,8 @@ mod tests {
             live_cpu_stale: false,
             live_rss_kb: None,
             label: None,
+            nice: 0,
+            queued: false,
         }
     }
 

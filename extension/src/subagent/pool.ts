@@ -1,9 +1,11 @@
 /**
  * Execution engines for the subagent tool (design doc §4.6):
  *
- * - `runTasks`: parallel worker pool — `concurrency` slots, results preserved
- *   in tasks-array ordinal order, `failFast` stops only not-yet-started tasks
- *   (already-started ones run to completion).
+ * - `runTasks`: zero-config startup ramp — the first `rampStart` tasks
+ *   launch immediately, then each subsequent task is delayed by
+ *   `rampDelayMs`. Results are preserved in tasks-array ordinal order.
+ *   `failFast` stops only not-yet-started tasks (already-started ones run
+ *   to completion).
  * - `runChain`: sequential execution with `{previous}` / `{outputs.<label>}`
  *   interpolation. Unknown label references are rejected up front (before any
  *   child starts). A failed step aborts the chain; remaining steps are marked
@@ -13,19 +15,29 @@
  */
 import type { ChildResult } from "./types";
 
+export const DEFAULT_RAMP_START = 5;
+export const DEFAULT_RAMP_DELAY_MS = 600;
+
 export interface StartChildContext {
   /**
    * True once a fail_fast cancellation is in effect. Checked by the registry
-   * after global admission, so children queued for a concurrency slot are
-   * still cancelled before they spawn a session.
+   * after admission, so children that have not started yet are cancelled
+   * before they spawn a session.
    */
   cancelled: () => boolean;
 }
 
+export type SleepFn = (ms: number) => Promise<void>;
+
 export interface RunTasksOptions<T> {
-  concurrency: number; // worker slots, >= 1
   failFast: boolean;
   startChild: (task: T, ordinal: number, ctx: StartChildContext) => Promise<ChildResult>;
+  /** How many tasks to start immediately (default 5). */
+  rampStart?: number;
+  /** Delay before each task after `rampStart` (default 600ms). */
+  rampDelayMs?: number;
+  /** Injectable delay so unit tests run without waiting. */
+  sleep?: SleepFn;
 }
 
 function cancelledResult(): ChildResult {
@@ -41,38 +53,46 @@ function failureResult(err: unknown): ChildResult {
   };
 }
 
-/** Run all tasks through a worker pool; the result array follows task order. */
+const defaultSleep: SleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Run all tasks through a startup ramp; the result array follows task order. */
 export async function runTasks<T>(
   tasks: readonly T[],
   opts: RunTasksOptions<T>,
 ): Promise<ChildResult[]> {
   const results = new Array<ChildResult>(tasks.length);
-  const workerCount = Math.max(1, Math.min(Math.floor(opts.concurrency), tasks.length));
-  let next = 0;
+  const rampStart = Math.max(0, Math.floor(opts.rampStart ?? DEFAULT_RAMP_START));
+  const delay = Math.max(0, opts.rampDelayMs ?? DEFAULT_RAMP_DELAY_MS);
+  const sleep = opts.sleep ?? defaultSleep;
   let failed = false;
 
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const ordinal = next++;
-      if (ordinal >= tasks.length) return;
-      if (opts.failFast && failed) {
-        // Never submitted: the registry reconciles the pending record via
-        // finalizeRun; here we only fill the result slot.
-        results[ordinal] = cancelledResult();
-        continue;
-      }
-      try {
-        results[ordinal] = await opts.startChild(tasks[ordinal], ordinal, {
-          cancelled: () => opts.failFast && failed,
-        });
-      } catch (err) {
-        results[ordinal] = failureResult(err);
-      }
-      if (results[ordinal].status !== "completed") failed = true;
+  const launch = async (ordinal: number): Promise<void> => {
+    if (opts.failFast && failed) {
+      results[ordinal] = cancelledResult();
+      return;
     }
+    try {
+      results[ordinal] = await opts.startChild(tasks[ordinal], ordinal, {
+        cancelled: () => opts.failFast && failed,
+      });
+    } catch (err) {
+      results[ordinal] = failureResult(err);
+    }
+    if (results[ordinal].status !== "completed") failed = true;
   };
 
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  const pending: Promise<void>[] = [];
+  for (let i = 0; i < tasks.length; i++) {
+    if (i >= rampStart && delay > 0) {
+      await sleep(delay);
+    }
+    if (opts.failFast && failed) {
+      results[i] = cancelledResult();
+      continue;
+    }
+    pending.push(launch(i));
+  }
+  await Promise.all(pending);
   return results;
 }
 
@@ -133,13 +153,10 @@ export function interpolateChainPrompt(
   return prompt.replace(REF_PATTERN, (whole, label: string | undefined) => {
     if (whole === "{previous}") return previous ?? "";
     if (label === undefined) {
-      // Should be unreachable: the pattern only matches {previous} or
-      // {outputs.<label>}; fail loudly rather than silently.
       throw new Error(`invalid chain reference ${whole}`);
     }
     const text = outputs.get(label);
     if (text === undefined) {
-      // Should be unreachable after validateChainSteps; fail loudly anyway.
       throw new Error(`unknown label reference {outputs.${label}}`);
     }
     return text;
@@ -188,3 +205,4 @@ export async function runChain<T extends ChainStep>(
   }
   return results;
 }
+

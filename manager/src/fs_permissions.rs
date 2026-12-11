@@ -84,6 +84,8 @@ mod unix {
             live_cpu_stale: false,
             live_rss_kb: None,
             label: None,
+            nice: 0,
+            queued: false,
         }
     }
 

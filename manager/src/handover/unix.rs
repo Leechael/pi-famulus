@@ -432,27 +432,9 @@ fn snapshot(
         tasks,
         start_keys: st.start_keys.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         clock_now_ms: st.clock.now_ms(),
-        agent_permits: st.agent_permits.keys().cloned().collect(),
-        agent_permit_details: st
-            .agent_permits
-            .iter()
-            .map(|((session_id, child_id), permit)| {
-                (
-                    session_id.clone(),
-                    child_id.clone(),
-                    permit.work_kind.clone(),
-                    permit.request_id.clone(),
-                )
-            })
-            .collect(),
-        agent_permit_flags: st
-            .agent_permits
-            .iter()
-            .filter(|(_, permit)| permit.release_on_settle || permit.turn_started)
-            .map(|((session_id, child_id), permit)| {
-                (session_id.clone(), child_id.clone(), permit.release_on_settle, permit.turn_started)
-            })
-            .collect(),
+        agent_permits: Vec::new(),
+        agent_permit_details: Vec::new(),
+        agent_permit_flags: Vec::new(),
     })
 }
 

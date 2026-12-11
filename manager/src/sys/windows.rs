@@ -629,6 +629,32 @@ pub fn group_usage_by_pgid(_pgids: &[u32]) -> io::Result<std::collections::HashM
     Ok(std::collections::HashMap::new())
 }
 
+pub fn set_group_nice(pid: u32, nice: i32) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
+    };
+    let class = if nice >= 19 {
+        IDLE_PRIORITY_CLASS
+    } else if nice >= 10 {
+        BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ok = unsafe { SetPriorityClass(h, class) };
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

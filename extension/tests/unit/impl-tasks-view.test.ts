@@ -84,6 +84,17 @@ describe("tasks view", () => {
     expect(formatWorkRows([failed], failed.id, 1000, 100)[0]).toContain("529 overloaded_error");
   });
 
+  it("surfaces queued(load), nice, warm, and parked in the status column", () => {
+    const queued = { ...item("sh_q", "running"), queued: true };
+    const niced = { ...item("sh_n", "running"), nice: 10 };
+    const warm = { ...item("ch_w", "completed"), kind: "agent" as const, residency: "warm" as const };
+    const parked = { ...item("ch_p", "completed"), kind: "agent" as const, residency: "parked" as const };
+    expect(formatWorkRows([queued], queued.id, 1000, 100)[0]).toContain("queued(load)");
+    expect(formatWorkRows([niced], niced.id, 1000, 100)[0]).toContain("ni:10");
+    expect(formatWorkRows([warm], warm.id, 1000, 100)[0]).toContain("warm");
+    expect(formatWorkRows([parked], parked.id, 1000, 100)[0]).toContain("parked");
+  });
+
   it("keeps subagent detail tabs in keyboard shortcut order", () => {
     expect(visibleDetailTabs({ info: () => "", conversation: () => "", result: () => "" }))
       .toEqual(["conversation", "result", "info"]);

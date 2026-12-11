@@ -18,7 +18,7 @@ describe("formatSubagentNotification", () => {
     expect(text).toContain("System wake");
     expect(text).toContain('run-id="run_a1b2c3d4"');
     expect(text).toContain('status="completed"');
-    expect(text).toContain("<summary>2/2 subagents completed in 41234ms</summary>");
+    expect(text).toContain("<summary>2/2 subagents completed in 41234ms. Finished children stay idle and resumable by name or child_id (subagent resume / agent_message send).</summary>");
     expect(text).toContain('<child id="ch_1" name="worker-1" status="completed">');
     expect(text).toContain('<child id="ch_2" name="worker-2" status="completed">');
     expect(text).toContain("<result>result one</result>");
@@ -34,7 +34,7 @@ describe("formatSubagentNotification", () => {
         { childId: "ch_b", name: "b", status: "failed", text: "", error: "boom" },
       ],
     }).content;
-    expect(text).toContain("1/2 subagents completed in 100ms");
+    expect(text).toContain("1/2 subagents completed in 100ms. Finished children stay idle");
     expect(text).toContain('<child id="ch_b" name="b" status="failed">');
     expect(text).toContain("<error>boom</error>");
   });

@@ -51,7 +51,7 @@ describe("the same session reopened after pi crashed", () => {
         return [{ task_id: "sh_old_recovery", session_id: "sess-old", kind: "shell", status: "killed", end_reason: "manager-shutdown" }];
       };
       connect();
-      await until(() => lists >= 2, "old background sync and recovery lists");
+      await settleAsync();
       await ext.pi.emit("session_shutdown", { reason: "new" }, ext.ctx);
       hostedFakeState().connectGate = null;
       const nextCtx = fakeHostCtx("sess-new", home);
@@ -77,7 +77,7 @@ describe("the same session reopened after pi crashed", () => {
       let lists = 0;
       ext.manager.list = async () => { lists++; await gate; return []; };
       connect();
-      await until(() => lists >= 2, "old background sync and recovery lists");
+      await settleAsync();
       await ext.pi.emit("session_shutdown", { reason: "new" }, ext.ctx);
       hostedFakeState().connectGate = null;
       hostedFakeState().tasks = [{
@@ -147,7 +147,7 @@ describe("the same session reopened after pi crashed", () => {
         return [{ task_id: "sh_reload_history", session_id: sessionId, kind: "shell", status: "killed", end_reason: "manager-shutdown" }];
       };
       connect();
-      await until(() => lists >= 2, "background sync and recovery waiting on list");
+      await settleAsync();
       await ext.pi.emit("session_shutdown", { reason: "reload" }, ext.ctx);
       activePi = fakeHostPi();
       const { default: extension } = await import("../../src/index");

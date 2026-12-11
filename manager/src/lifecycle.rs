@@ -774,6 +774,8 @@ mod tests {
             live_cpu_stale: false,
             live_rss_kb: None,
             label: None,
+            nice: 0,
+            queued: false,
         };
         registry::persist_record(&home, &rec).unwrap();
         let mut reg = Registry::new(home.clone());
@@ -823,6 +825,8 @@ mod tests {
             live_cpu_stale: false,
             live_rss_kb: None,
             label: None,
+            nice: 0,
+            queued: false,
         };
         registry::persist_record(&home, &rec).unwrap();
         fs::write(&out, b"1\n2\n3\n").unwrap();

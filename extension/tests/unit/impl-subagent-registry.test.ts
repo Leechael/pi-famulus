@@ -5,11 +5,9 @@ import { InProcessRunner } from "../../src/subagent/runner";
 import type { ChildRunRequest } from "../../src/subagent/types";
 import { SessionFactory, tick, WORKER_AGENT } from "./subagent-fakes";
 
-function makeStack(opts: { maxConcurrentChildren?: number; spawnBudgetPerHour?: number } = {}) {
+function makeStack(_opts: Record<string, never> = {}) {
   const clock = new ManualClock();
   const registry = new SubagentRegistry({
-    maxConcurrentChildren: opts.maxConcurrentChildren ?? 8,
-    spawnBudgetPerHour: opts.spawnBudgetPerHour ?? 32,
     clock,
   });
   const factory = new SessionFactory();
@@ -106,54 +104,33 @@ describe("SubagentRegistry", () => {
     expect(record.children.map((c) => c.status)).toEqual(["completed", "failed"]);
   });
 
-  it("enforces the global concurrency cap with queueing (no rejection)", async () => {
-    const { registry, factory } = makeStack({ maxConcurrentChildren: 2 });
-    factory.autoComplete = null; // manual completion
+  it("starts every child without a concurrency cap", async () => {
+    const { registry, factory } = makeStack();
+    factory.autoComplete = null;
     const run = registry.createRun("tasks");
     const h1 = await registry.startChild(addReq(registry, run.runId, "a"));
     const h2 = await registry.startChild(addReq(registry, run.runId, "b"));
-    // Third child queues for a slot: startChild does not resolve yet.
-    let thirdStarted = false;
-    const p3 = registry.startChild(addReq(registry, run.runId, "c")).then((h) => {
-      thirdStarted = true;
-      return h;
-    });
-    await tick();
-    expect(thirdStarted).toBe(false);
-    expect(factory.sessions).toHaveLength(2);
-    expect(registry.activeChildren().map((c) => c.name)).toEqual(["a", "b", "c"]);
-
-    factory.sessions[0].complete("done-a");
-    await h1.result;
-    const h3 = await p3;
-    expect(thirdStarted).toBe(true);
+    const h3 = await registry.startChild(addReq(registry, run.runId, "c"));
     expect(factory.sessions).toHaveLength(3);
-    expect(h2.status()).toBe("running");
-    expect(h3.status()).toBe("running");
+    expect(registry.activeChildren().map((c) => c.name)).toEqual(["a", "b", "c"]);
+    factory.sessions[0].complete("done-a");
     factory.sessions[1].complete();
     factory.sessions[2].complete();
-    await Promise.all([h2.result, h3.result]);
+    await Promise.all([h1.result, h2.result, h3.result]);
   });
 
-  it("reports initial admission wait before the child handle is attached", async () => {
-    const { registry, factory, clock } = makeStack({ maxConcurrentChildren: 1 });
+  it("does not queue children behind a session concurrency cap", async () => {
+    const { registry, factory } = makeStack();
     factory.autoComplete = null;
     const run = registry.createRun("tasks");
     const first = await registry.startChild(addReq(registry, run.runId, "first"));
-    const queued = registry.startChild(addReq(registry, run.runId, "queued"));
-    await tick();
-
-    clock.advanceBy(777);
-    const snapshot = registry.get(run.runId)!.children.find((child) => child.name === "queued")!;
-    expect(snapshot.status).toBe("pending");
-    expect(snapshot.wallUsage?.queueMs).toBe(777);
-
+    const second = await registry.startChild(addReq(registry, run.runId, "queued"));
+    expect(first.status()).toBe("running");
+    expect(second.status()).toBe("running");
+    expect(factory.sessions).toHaveLength(2);
     factory.sessions[0].complete("first done");
-    await first.result;
-    const second = await queued;
-    expect(registry.get(run.runId)!.children.find((child) => child.name === "queued")!.wallUsage?.queueMs).toBe(777);
     factory.sessions[1].complete("second done");
-    await second.result;
+    await Promise.all([first.result, second.result]);
   });
 
   it("reports post-admission session startup as approximate other wall time before handle attachment", async () => {
@@ -185,21 +162,17 @@ describe("SubagentRegistry", () => {
     await handle.result;
   });
 
-  it("enforces the session spawn budget per hour", async () => {
-    const { registry, factory } = makeStack({ spawnBudgetPerHour: 2 });
+  it("does not enforce a session spawn budget", async () => {
+    const { registry, factory } = makeStack();
     const run = registry.createRun("tasks");
     const h1 = await registry.startChild(addReq(registry, run.runId, "a"));
     const h2 = await registry.startChild(addReq(registry, run.runId, "b"));
     const h3 = await registry.startChild(addReq(registry, run.runId, "c"));
-    const r3 = await h3.result;
-    expect(r3.status).toBe("failed");
-    expect(r3.error).toContain("spawn budget exhausted");
-    expect(factory.sessions).toHaveLength(2); // no third session was created
-    await Promise.all([h1.result, h2.result]);
+    expect(factory.sessions).toHaveLength(3);
+    await Promise.all([h1.result, h2.result, h3.result]);
     await tick();
     const record = registry.get(run.runId)!;
-    expect(record.children[2].status).toBe("failed");
-    expect(record.status).toBe("partial");
+    expect(record.children.every((c) => c.status === "completed")).toBe(true);
   });
 
   it("findChild resolves by id and by name; lineage is runId equality", async () => {
@@ -280,25 +253,20 @@ describe("SubagentRegistry", () => {
     expect(frozen.wallUsage).toMatchObject({ queueMs: queueAtFinalize, otherMs: 0 });
   });
 
-  it("a queued child cancelled via shouldStart settles as interrupted", async () => {
-    const { registry, factory } = makeStack({ maxConcurrentChildren: 1 });
+  it("a child cancelled via shouldStart before admit settles as interrupted", async () => {
+    const { registry, factory } = makeStack();
     factory.autoComplete = null;
     const run = registry.createRun("tasks");
     const h1 = await registry.startChild(addReq(registry, run.runId, "a"));
-    let cancelled = false;
-    const p2 = registry.startChild(addReq(registry, run.runId, "b"), {
-      shouldStart: () => !cancelled,
+    const h2 = await registry.startChild(addReq(registry, run.runId, "b"), {
+      shouldStart: () => false,
     });
-    await tick();
-    expect(factory.sessions).toHaveLength(1);
-    cancelled = true;
-    factory.sessions[0].complete("done-a"); // frees the slot -> admission re-checks
-    await h1.result;
-    const h2 = await p2;
     const r2 = await h2.result;
     expect(r2.status).toBe("interrupted");
     expect(r2.error).toContain("fail_fast");
     expect(factory.sessions).toHaveLength(1); // never spawned
+    factory.sessions[0].complete("done-a");
+    await h1.result;
   });
 
   it("resume re-runs the child and the registry tracks the new generation", async () => {

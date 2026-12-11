@@ -4,7 +4,7 @@
  * - run/child id generation ("run_xxxxxxxx" / "ch_xxxxxxxx", crypto random);
  * - child status transitions with onTransition callbacks (fleet widget,
  *   notifications);
- * - global concurrency admission (default 8 across all runs; excess children
+ * - per-generation admission (no session concurrency cap; excess children
  *   queue instead of being rejected);
  * - session spawn budget (default 32 child sessions per hour);
  * - lineage: v1 = same runId.
@@ -84,10 +84,6 @@ export interface RunRegistry {
 // ---------------------------------------------------------------------------
 
 export interface SubagentRegistryOptions {
-  /** Global cap on concurrently running children (default 8). */
-  maxConcurrentChildren?: number;
-  /** Max child sessions created per hour (default 32). */
-  spawnBudgetPerHour?: number;
   /** Shared time source. */
   clock?: Clock;
 }
@@ -215,21 +211,14 @@ class FailedChildHandle implements ChildHandle {
 }
 
 export class SubagentRegistry implements RunRegistry {
-  private readonly maxChildren: number;
-  private readonly spawnBudget: number;
   private readonly clock: Clock;
 
   private runner: ChildRunner | null = null;
   private readonly runs = new Map<string, InternalRun>();
   private readonly children = new Map<string, InternalChild>();
   private readonly transitionCbs = new Set<(run: RunRecord) => void>();
-  private activeSlots = 0;
-  private readonly slotWaiters: (() => void)[] = [];
-  private spawnTimes: number[] = [];
 
   constructor(opts: SubagentRegistryOptions = {}) {
-    this.maxChildren = opts.maxConcurrentChildren ?? 8;
-    this.spawnBudget = opts.spawnBudgetPerHour ?? 32;
     this.clock = opts.clock ?? realClock;
   }
 
@@ -484,8 +473,8 @@ export class SubagentRegistry implements RunRegistry {
   }
 
   /**
-   * Start a previously added child: consume spawn budget, launch via the
-   * runner (which passes through admission), and wire status transitions.
+   * Start a previously added child: launch via the runner (which passes
+   * through admission) and wire status transitions.
    * Never throws for expected failures — they are recorded as child results.
    */
   async startChild(req: ChildRunRequest, opts?: StartChildOptions): Promise<ChildHandle> {
@@ -500,11 +489,6 @@ export class SubagentRegistry implements RunRegistry {
     const runner = this.runner;
     if (!runner) {
       return this.failWithoutSession(child, "subagent runner is not initialized");
-    }
-    try {
-      this.consumeSpawnBudget();
-    } catch (err) {
-      return this.failWithoutSession(child, (err as Error).message);
     }
 
     child.queueStartedAt = this.now();
@@ -545,21 +529,18 @@ export class SubagentRegistry implements RunRegistry {
   }
 
   /**
-   * Admission hook invoked by the runner once per generation. Waits for a
-   * global concurrency slot, re-checks shouldStart, marks the child running,
-   * and wires result settlement for resumed generations. Returns the slot
-   * releaser.
+   * Admission hook invoked by the runner once per generation. Re-checks
+   * shouldStart, marks the child running, and wires result settlement for
+   * resumed generations. Returns a no-op slot releaser (no concurrency cap).
    */
   async reserveChildSlot(
     childId: string,
     ticket?: { current: () => boolean },
   ): Promise<{ admit: () => void; release: () => void }> {
-    await this.acquireSlot();
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
-      this.releaseSlot();
     };
     const child = this.children.get(childId);
     if (!child) {
@@ -625,7 +606,7 @@ export class SubagentRegistry implements RunRegistry {
     if (!child) throw new Error(`unknown child ${childId}`);
     const handle = child.handle;
     if (!handle) throw new Error(`subagent ${childId} has no live session to resume`);
-    const queuedBehind = this.activeSlots >= this.maxChildren ? this.slotWaiters.length : null;
+    const queuedBehind = null;
     const previous = {
       status: child.status,
       result: child.result,
@@ -830,36 +811,6 @@ export class SubagentRegistry implements RunRegistry {
     }
   }
 
-  private consumeSpawnBudget(): void {
-    const cutoff = this.now() - 3_600_000;
-    this.spawnTimes = this.spawnTimes.filter((t) => t > cutoff);
-    if (this.spawnTimes.length >= this.spawnBudget) {
-      throw new Error(
-        `subagent spawn budget exhausted (${this.spawnBudget} sessions per hour); try again later`,
-      );
-    }
-    this.spawnTimes.push(this.now());
-  }
-
-  private acquireSlot(): Promise<void> {
-    if (this.activeSlots < this.maxChildren) {
-      this.activeSlots++;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.slotWaiters.push(resolve);
-    });
-  }
-
-  private releaseSlot(): void {
-    const next = this.slotWaiters.shift();
-    if (next) {
-      // Hand the slot off directly; the count stays at the cap.
-      next();
-    } else {
-      this.activeSlots = Math.max(0, this.activeSlots - 1);
-    }
-  }
 }
 
 function snapshot(run: InternalRun, now: number): RunRecord {

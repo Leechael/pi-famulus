@@ -1,22 +1,30 @@
 /**
  * Passive fleet line below the editor — live work only, no keyboard hooks.
  *
- * Format: `● 2 shells · 1 monitor · scout 12s   /tasks`
- *   shells   = backgrounded shell tasks (not sync-waited)
+ * Format: `● 2 tasks (1 queued) · 1 monitor · scout 12s · ○ idle-name   /tasks`
+ *   tasks    = backgrounded shell tasks (not sync-waited), plus queued count
  *   monitors = active monitors
  *   then each running subagent by name with its age
+ *   then warm idle hosted children as dim `○ name` (no age)
  *
  * Driven by WorkIndex changes. Does not poll the manager.
  */
 import { realClock, type Clock, type ClockTimer } from "../clock";
 import { formatAge, nextAgeBoundary, type WorkIndex, type WorkItem } from "../work-index";
-import { truncateToWidth } from "../tui/pi-tui-load";
+import { truncateToWidth, visibleWidth } from "../tui/pi-tui-load";
 import { statusGlyph } from "../tui/tool-component";
 
 export const FLEET_WIDGET_KEY = "pi-famulus-fleet";
 
+const NAME_LIMIT = 3;
+const TASKS_HINT = "/tasks";
+
 function isActive(item: WorkItem): boolean {
   return item.status === "pending" || item.status === "running";
+}
+
+function isWarmIdle(item: WorkItem): boolean {
+  return item.kind === "agent" && item.residency === "warm" && !isActive(item);
 }
 
 export interface FleetTheme {
@@ -25,6 +33,7 @@ export interface FleetTheme {
 
 export interface FleetTui {
   requestRender(): void;
+  terminal?: { setProgramStatus?: (status: unknown) => void };
 }
 
 export interface FleetWidgetComponent {
@@ -48,16 +57,25 @@ export interface FleetStatusDeps {
   index: WorkIndex;
   getUi: () => FleetUi | null;
   clock?: Clock;
+  onTui?: (tui: FleetTui | null) => void;
 }
 
 function countLabel(n: number, singular: string, plural?: string): string {
   return `${n} ${n === 1 ? singular : (plural ?? `${singular}s`)}`;
 }
 
-/** Counts part of the fleet line. "shell" = a backgrounded bash command. */
-export function summaryLabel(shells: number, subagents: number, monitors: number): string {
+function collapseNames(names: string[], limit = NAME_LIMIT): string[] {
+  if (names.length <= limit) return names;
+  return [...names.slice(0, limit), `+${names.length - limit} more`];
+}
+
+/** Counts part of the fleet line. "task" = a backgrounded bash command. */
+export function summaryLabel(shells: number, subagents: number, monitors: number, queued = 0): string {
   const parts: string[] = [];
-  if (shells > 0) parts.push(countLabel(shells, "shell"));
+  if (shells > 0) {
+    const base = countLabel(shells, "task");
+    parts.push(queued > 0 ? `${base} (${queued} queued)` : base);
+  }
   if (subagents > 0) parts.push(countLabel(subagents, "subagent"));
   if (monitors > 0) parts.push(countLabel(monitors, "monitor"));
   return parts.join(" · ");
@@ -94,7 +112,8 @@ export class FleetWidget {
     const items = this.deps.index.list(this.clock.now());
     const counts = this.deps.index.counts();
     const activeAgents = items.filter((item) => item.kind === "agent" && isActive(item));
-    const total = counts.workers + counts.subagents + counts.monitors;
+    const warmIdle = items.filter(isWarmIdle);
+    const total = counts.workers + counts.monitors + activeAgents.length + warmIdle.length;
     // Always reschedule: an item added while a timeout is pending may have
     // an earlier boundary, and a removed item must not tick for stale state.
     if (activeAgents.length > 0) {
@@ -112,6 +131,7 @@ export class FleetWidget {
         (tui, theme) => {
           this.tui = tui;
           this.widgetRegistered = true;
+          this.deps.onTui?.(tui);
           // The ticker refuses to schedule while no component is mounted
           // (refresh may have run before the host invoked the factory).
           if (!this.ageTimer && this.deps.index.list(this.clock.now()).some((item) => item.kind === "agent" && isActive(item))) {
@@ -124,6 +144,7 @@ export class FleetWidget {
               if (this.tui === tui) {
                 this.tui = null;
                 this.widgetRegistered = false;
+                this.deps.onTui?.(null);
               }
             },
           };
@@ -192,25 +213,41 @@ export class FleetWidget {
   }
 
   /**
-   * One line: `● 2 shells · 1 monitor · alpha 12s · beta 8s   /tasks`.
-   * Live work only: anything that exited, failed, or was killed drops out (its
-   * wake pill and /tasks already report it), and the line clears when idle.
+   * One line: `● 2 tasks (1 queued) · 1 monitor · alpha 12s · ○ warm   /tasks`.
+   * Live work only: anything that exited, failed, or was killed drops out
+   * unless it is a warm hosted child. `/tasks` stays pinned at the right.
    */
   private renderLine(width: number, theme: FleetTheme): string[] {
     const now = this.clock.now();
     const items = this.deps.index.list(now);
     const counts = this.deps.index.counts();
+    const queued = items.filter((item) => item.kind === "shell" && item.queued && isActive(item)).length;
     const parts: string[] = [];
-    const summary = summaryLabel(counts.workers, 0, counts.monitors);
+    const summary = summaryLabel(counts.workers, 0, counts.monitors, queued);
     if (summary) parts.push(theme.fg("muted", summary));
-    for (const item of items.filter((i) => i.kind === "agent" && isActive(i))) {
-      const name = item.name ?? item.title;
-      parts.push(`${name} ${theme.fg("dim", formatAge(item.startedAt, item.endedAt, now))}`);
+    const runningNames = items
+      .filter((item) => item.kind === "agent" && isActive(item))
+      .map((item) => `${item.name ?? item.title} ${theme.fg("dim", formatAge(item.startedAt, item.endedAt, now))}`);
+    parts.push(...collapseNames(runningNames).map((name) =>
+      name.startsWith("+") ? theme.fg("dim", name) : name,
+    ));
+    const warmNames = items.filter(isWarmIdle).map((item) => item.name ?? item.title);
+    for (const name of collapseNames(warmNames)) {
+      parts.push(name.startsWith("+")
+        ? theme.fg("dim", name)
+        : theme.fg("dim", `○ ${name}`));
     }
     if (parts.length === 0) return [];
+    const hasLive = counts.workers > 0 || counts.monitors > 0 || runningNames.length > 0;
     const live = statusGlyph("running");
-    const line = `  ${theme.fg(live.color, live.glyph)} ${parts.join(theme.fg("dim", " · "))}   ${theme.fg("dim", "/tasks")}`;
-    return [truncateToWidth(line, Math.max(1, width), "…")];
+    const sep = theme.fg("dim", " · ");
+    const body = parts.join(sep);
+    const left = hasLive
+      ? `  ${theme.fg(live.color, live.glyph)} ${body}`
+      : `  ${body}`;
+    const suffix = `   ${theme.fg("dim", TASKS_HINT)}`;
+    const suffixW = visibleWidth(`   ${TASKS_HINT}`);
+    if (width <= suffixW) return [truncateToWidth(theme.fg("dim", TASKS_HINT), Math.max(1, width), "…")];
+    return [truncateToWidth(left, Math.max(1, width - suffixW), "…") + suffix];
   }
 }
-

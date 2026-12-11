@@ -104,7 +104,7 @@ describe("subagent wakes re-check statuses when the model sees them", () => {
    */
   async function staleDone() {
     const clock = new ManualClock(T0);
-    const registry = new SubagentRegistry({ clock, maxConcurrentChildren: 1 });
+    const registry = new SubagentRegistry({ clock });
     const factory = new SessionFactory();
     factory.autoComplete = null;
     const runner = new InProcessRunner({
@@ -121,7 +121,7 @@ describe("subagent wakes re-check statuses when the model sees them", () => {
       getNotifyCenter: () => center,
       budgetMs: () => 45_000,
       defaultTimeoutMs: 600_000,
-      defaultConcurrency: 4,
+      rampDelayMs: 0,
       clock,
     });
     const exec = (params: Record<string, unknown>) =>
@@ -129,15 +129,15 @@ describe("subagent wakes re-check statuses when the model sees them", () => {
     const started = await exec({ tasks: [{ prompt: "a", name: "alpha" }, { prompt: "b", name: "beta" }], async: true });
     const runId = (started.details as { run_id: string }).run_id;
     await tick();
-    factory.sessions[0].complete("alpha done"); // beta still queued → handover for alpha
+    factory.sessions[0].complete("alpha done"); // beta still running → handover for alpha
     await tick();
     factory.sessions[1].complete("beta done"); // run-level subagent-done
     await tick();
     expect(sent.map((m) => (m.details as { kind: string }).kind)).toEqual(["subagent-handover", "subagent-done"]);
 
     clock.advanceBy(800_000); // the parent is busy elsewhere meanwhile
-    await exec({ action: "resume", run_id: runId, child_id: "alpha", message: "more" }); // gets the slot
-    await exec({ action: "resume", run_id: runId, child_id: "beta", message: "more" }); // queued
+    await exec({ action: "resume", run_id: runId, child_id: "alpha", message: "more" });
+    await exec({ action: "resume", run_id: runId, child_id: "beta", message: "more" });
     await tick();
     const lookup = registryStatusLookup(registry);
     const inject = (m: (typeof sent)[number]) =>
@@ -153,17 +153,17 @@ describe("subagent wakes re-check statuses when the model sees them", () => {
     expect(out.content).toContain('status="completed"');
     expect(out.content).toMatch(/status-now="running" as-of="2026-10-05T12:27:26Z" age-ms="800000">/);
     expect(out.content).toContain(
-      `<changed-since-as-of>alpha (${alpha}): completed → running; beta (${beta}): completed → pending. ` +
+      `<changed-since-as-of>alpha (${alpha}): completed → running; beta (${beta}): completed → running. ` +
         "The run is active again; another subagent-done arrives when it finishes.</changed-since-as-of>",
     );
     expect(out.content).toContain(`<child id="${alpha}" name="alpha" status="running" status-as-of="completed">`);
-    expect(out.content).toContain(`<child id="${beta}" name="beta" status="pending" status-as-of="completed">`);
+    expect(out.content).toContain(`<child id="${beta}" name="beta" status="running" status-as-of="completed">`);
     expect(out.content).toContain("<result>alpha done</result>"); // the snapshot's results are kept
     expect(out.details).toMatchObject({
       runStatusNow: "running",
       children: [
         { childId: alpha, status: "running", statusAsOf: "completed" },
-        { childId: beta, status: "pending", statusAsOf: "completed" },
+        { childId: beta, status: "running", statusAsOf: "completed" },
       ],
     });
   });

@@ -730,6 +730,17 @@ pub fn max_rss_bytes() -> u64 {
     }
 }
 
+/// Renice a process group. Non-root Unix nice is one-way (`0 -> 10 -> 19`).
+pub fn set_group_nice(pgid: u32, nice: i32) -> io::Result<()> {
+    let rc = unsafe { libc::setpriority(libc::PRIO_PGRP, pgid as libc::id_t, nice) };
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

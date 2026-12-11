@@ -3,9 +3,7 @@
 //! `<home>/sessions/<session_id>/tasks/<task_id>.json` and are written
 //! atomically (tmp file + rename).
 
-use crate::proto::{
-    ProtoError, TaskKind, TaskRecord, TaskStatus, E_FORBIDDEN, E_NOT_FOUND,
-};
+use crate::proto::{ProtoError, TaskKind, TaskRecord, TaskStatus, E_FORBIDDEN, E_NOT_FOUND};
 use crate::task::{OutputState, RunnerProc, StatusRx, TeeSource};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -169,6 +167,13 @@ impl TaskEntry {
             group_lingering: false,
             job_generation: 0,
         }
+    }
+
+    /// A load-queued shell: no process yet.
+    pub fn new_queued(record: TaskRecord, output: Arc<Mutex<OutputState>>) -> Self {
+        let mut e = TaskEntry::bare(record, output);
+        e.exit_phase = ExitPhase::AwaitReport;
+        e
     }
 
     /// A freshly spawned task: runner, status pipe, and the stdout / stderr
@@ -400,6 +405,8 @@ mod tests {
             live_cpu_stale: false,
             live_rss_kb: None,
             label: None,
+            nice: 0,
+            queued: false,
         }
     }
 
@@ -483,23 +490,11 @@ mod tests {
     fn state_machine_mapping() {
         // §3.4: running -> completed (exit 0) / failed (exit!=0 or signal) /
         // killed (stop) / orphaned (after a manager crash, set by lifecycle).
-        assert_eq!(
-            terminal_status(false, Some(0), None),
-            TaskStatus::Completed
-        );
+        assert_eq!(terminal_status(false, Some(0), None), TaskStatus::Completed);
         assert_eq!(terminal_status(false, Some(1), None), TaskStatus::Failed);
-        assert_eq!(
-            terminal_status(false, None, Some(15)),
-            TaskStatus::Failed
-        );
-        assert_eq!(
-            terminal_status(true, Some(0), None),
-            TaskStatus::Killed
-        );
-        assert_eq!(
-            terminal_status(true, None, Some(9)),
-            TaskStatus::Killed
-        );
+        assert_eq!(terminal_status(false, None, Some(15)), TaskStatus::Failed);
+        assert_eq!(terminal_status(true, Some(0), None), TaskStatus::Killed);
+        assert_eq!(terminal_status(true, None, Some(9)), TaskStatus::Killed);
         // No observable status -> completed.
         assert_eq!(terminal_status(false, None, None), TaskStatus::Completed);
     }

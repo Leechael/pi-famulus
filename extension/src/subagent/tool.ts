@@ -27,7 +27,7 @@ import type { WorkIndex } from "../work-index";
 import { fill, PROMPTS } from "../prompts.generated";
 import { runChain, runTasks, validateChainSteps } from "./pool";
 import type { RunRecord, SubagentRegistry } from "./registry";
-import { AGENT_WORK_KINDS, type AgentDefinition, type AgentWorkKind, type ChildHandle, type ChildResult, type ChildRunRequest } from "./types";
+import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest } from "./types";
 
 
 /** Overall result text cap (§4.6: truncateTail 512 lines / 48KB). */
@@ -41,36 +41,27 @@ const MIN_TIMEOUT_MS = 1_000;
 // Schema (§4.6 field-name contract)
 // ---------------------------------------------------------------------------
 
-const workKindSchema = Type.Union(AGENT_WORK_KINDS.map((kind) => Type.Literal(kind)), {
-  description: PROMPTS["tools.subagent.param.work_kind"],
-});
-
 const taskItem = Type.Object({
   agent: Type.Optional(Type.String({ description: PROMPTS["tools.subagent.param.tasks.agent"] })),
   prompt: Type.String({ description: PROMPTS["tools.subagent.param.tasks.prompt"] }),
   name: Type.Optional(Type.String({ description: PROMPTS["tools.subagent.param.tasks.name"] })),
-  work_kind: Type.Optional(workKindSchema),
 });
 
 const chainItem = Type.Object({
   agent: Type.Optional(Type.String({ description: PROMPTS["tools.subagent.param.chain.agent"] })),
   prompt: Type.String({ description: PROMPTS["tools.subagent.param.chain.prompt"] }),
   label: Type.Optional(Type.String({ description: PROMPTS["tools.subagent.param.chain.label"] })),
-  work_kind: Type.Optional(workKindSchema),
 });
 
 const subagentParameters = Type.Object({
   tasks: Type.Optional(
-    Type.Array(taskItem, { minItems: 1, maxItems: 10, description: PROMPTS["tools.subagent.param.tasks"] }),
+    Type.Array(taskItem, { minItems: 1, description: PROMPTS["tools.subagent.param.tasks"] }),
   ),
   chain: Type.Optional(
     Type.Array(chainItem, { minItems: 1, description: PROMPTS["tools.subagent.param.chain"] }),
   ),
   async: Type.Optional(
     Type.Boolean({ description: PROMPTS["tools.subagent.param.async"] }),
-  ),
-  concurrency: Type.Optional(
-    Type.Number({ minimum: 1, maximum: 8, description: PROMPTS["tools.subagent.param.concurrency"] }),
   ),
   fail_fast: Type.Optional(
     Type.Boolean({ description: PROMPTS["tools.subagent.param.fail_fast"] }),
@@ -109,10 +100,9 @@ const subagentParameters = Type.Object({
 });
 
 type SubagentParams = {
-  tasks?: { agent?: string; prompt: string; name?: string; work_kind?: AgentWorkKind }[];
-  chain?: { agent?: string; prompt: string; label?: string; work_kind?: AgentWorkKind }[];
+  tasks?: { agent?: string; prompt: string; name?: string }[];
+  chain?: { agent?: string; prompt: string; label?: string }[];
   async?: boolean;
-  concurrency?: number;
   fail_fast?: boolean;
   model?: string;
   timeout_ms?: number;
@@ -133,8 +123,10 @@ export interface SubagentToolDeps {
   budgetMs: () => number;
   /** Default per-child hard timeout in ms. */
   defaultTimeoutMs: number;
-  /** Default tasks worker-pool concurrency. */
-  defaultConcurrency: number;
+  /** Injectable task-ramp (tests). */
+  rampStart?: number;
+  rampDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   clock?: Clock;
   /** Live background work; lets a backgrounded run's row redraw as children finish. */
   getIndex?: () => WorkIndex | null;
@@ -423,10 +415,6 @@ export function createSubagentTool(
     if (kind === "chain") validateChainSteps(items);
 
     const timeoutMs = clampTimeout(params.timeout_ms, deps.defaultTimeoutMs);
-    const concurrency = Math.min(
-      8,
-      Math.max(1, Math.round(params.concurrency ?? deps.defaultConcurrency)),
-    );
     const failFast = params.fail_fast === true;
 
     const resolved = items.map((item, i) => {
@@ -434,12 +422,12 @@ export function createSubagentTool(
       const label = "name" in item ? item.name : undefined;
       const chainLabel = "label" in item ? item.label : undefined;
       const name = label ?? chainLabel ?? `${agent.name}-${i + 1}`;
-      return { agent, name, prompt: item.prompt, workKind: item.work_kind ?? "other" };
+      return { agent, name, prompt: item.prompt };
     });
 
     const run = registry.createRun(kind);
     const childIds = resolved.map((r) =>
-      registry.addChild(run.runId, { name: r.name, agent: r.agent.name, workKind: r.workKind }),
+      registry.addChild(run.runId, { name: r.name, agent: r.agent.name }),
     );
 
     const makeRequest = (ordinal: number, prompt: string): ChildRunRequest => ({
@@ -450,7 +438,6 @@ export function createSubagentTool(
       taskPrompt: prompt,
       agent: resolved[ordinal].agent,
       model: params.model,
-      workKind: resolved[ordinal].workKind,
       timeoutMs,
       depth: 1,
     });
@@ -475,8 +462,10 @@ export function createSubagentTool(
     const completion: Promise<ChildResult[]> =
       kind === "tasks"
         ? runTasks(items, {
-            concurrency,
             failFast,
+            rampStart: deps.rampStart,
+            rampDelayMs: deps.rampDelayMs,
+            sleep: deps.sleep,
             startChild: (_task, ordinal, ctx) =>
               watchChild(
                 ordinal,
@@ -601,12 +590,18 @@ export function createSubagentTool(
         return { content: [{ type: "text", text: "No subagent runs in this session." }], details: { runs: [] } };
       }
       const now = clock.now();
-      const lines = runs.map((run) => {
+      const lines = runs.flatMap((run) => {
         const counts = new Map<string, number>();
         for (const c of run.children) counts.set(c.status, (counts.get(c.status) ?? 0) + 1);
         const summary = [...counts.entries()].map(([s, n]) => `${n} ${s}`).join(", ");
         const ago = formatDurationMs(now - run.createdAt);
-        return `${run.runId} [${run.kind}] ${run.status} — ${run.children.length} children (${summary}), created ${ago} ago`;
+        const head = `${run.runId} [${run.kind}] ${run.status} — ${run.children.length} children (${summary}), created ${ago} ago`;
+        const kids = run.children.map((c) => {
+          const idle = c.status === "completed" || c.status === "failed" || c.status === "interrupted";
+          const label = idle ? "idle (resumable by name or child_id)" : c.status;
+          return `  ${c.name} (${c.childId}): ${label}`;
+        });
+        return [head, ...kids];
       });
       return {
         content: [{ type: "text", text: `${runs.length} run(s):\n${lines.join("\n")}` }],
@@ -619,7 +614,8 @@ export function createSubagentTool(
       : params.child_id
         ? resolveRunByChild(registry, params.child_id)
         : undefined;
-    if (params.child_id && !params.run_id && action === "resume" && deps.recoverChild &&
+    if (params.child_id && !params.run_id && deps.recoverChild &&
+      (action === "resume" || action === "steer" || action === "status" || action === "get") &&
       (!record || !registry.findChild(record.runId, params.child_id))) {
       record =
         await deps.recoverChild(params.child_id);
@@ -643,7 +639,9 @@ export function createSubagentTool(
       const now = clock.now();
       const lines = record.children.map((child) => {
         const elapsed = formatDurationMs((child.endedAt ?? now) - child.startedAt);
-        let line = `${child.name} (${child.childId}): ${child.status}, ${elapsed} elapsed`;
+        const idle = child.status === "completed" || child.status === "failed" || child.status === "interrupted";
+        const shown = idle ? `${child.status}, idle (resumable by name or child_id)` : child.status;
+        let line = `${child.name} (${child.childId}): ${shown}, ${elapsed} elapsed`;
         if (child.model) line += `, model ${child.model}`;
         if (child.status === "running" || child.status === "pending") {
           const last = registry.handle(child.childId)?.lastEventAt() ?? child.startedAt;
@@ -784,7 +782,6 @@ export function createSubagentTool(
       if (typeof args?.action === "string" && /^[a-z]+$/.test(args.action)) summary.push(args.action);
       if (Array.isArray(args?.tasks)) summary.push(`${args.tasks.length} ${args.tasks.length === 1 ? "task" : "tasks"}`);
       if (Array.isArray(args?.chain)) summary.push(`chain · ${args.chain.length} ${args.chain.length === 1 ? "step" : "steps"}`);
-      if (typeof args?.concurrency === "number") summary.push(`concurrency ${args.concurrency}`);
 
       const state = context.state as { callHeader?: { piExpanded: boolean; expanded: boolean } };
       // When Pi changes its expansion state (e.g. Ctrl+O), drop the local override.

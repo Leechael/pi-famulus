@@ -12,17 +12,43 @@ export interface AttachCommandDeps {
   getRegistry: () => SubagentRegistry | null;
 }
 
+export interface AttachChild {
+  childId: string;
+  name?: string;
+}
+
+/** Completions prefer the display name; the label always shows `name (childId)`. */
+export function attachChildCompletions(children: readonly AttachChild[]): { value: string; label: string }[] {
+  return children.map((child) => {
+    const name = child.name?.trim();
+    if (name) return { value: name, label: `${name} (${child.childId})` };
+    return { value: child.childId, label: child.childId };
+  });
+}
+
+/** Resolve `/attach` args by childId first, then unique/most-recent name. */
+export function resolveAttachChildId(children: readonly AttachChild[], arg: string): string | undefined {
+  const trimmed = arg.trim();
+  if (!trimmed) return undefined;
+  const byId = children.find((child) => child.childId === trimmed);
+  if (byId) return byId.childId;
+  const named = children.filter((child) => child.name === trimmed);
+  if (named.length === 0) return undefined;
+  return named[named.length - 1]!.childId;
+}
+
 export function registerAttachCommand(pi: ExtensionAPI, deps: AttachCommandDeps): void {
   pi.registerCommand("attach", {
-    description: "Talk to a hosted subagent (child id)",
+    description: "Talk to a hosted subagent (name or child id)",
     getArgumentCompletions: () => {
-      const children = deps.getRegistry()?.list().flatMap((run) => run.children.map((child) => child.childId)) ?? [];
-      return children.map((id) => ({ value: id, label: id }));
+      const children = deps.getRegistry()?.list().flatMap((run) => run.children) ?? [];
+      return attachChildCompletions(children);
     },
     handler: async (args, ctx) => {
-      const childId = args.trim();
+      const children = deps.getRegistry()?.list().flatMap((run) => run.children) ?? [];
+      const childId = resolveAttachChildId(children, args) ?? args.trim();
       if (!childId) {
-        ctx.ui.notify("Usage: /attach <child id>", "warning");
+        ctx.ui.notify("Usage: /attach <name or child id>", "warning");
         return;
       }
       const client = deps.getClient();
