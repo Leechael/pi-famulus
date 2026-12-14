@@ -162,14 +162,14 @@ impl Desktop {
                                 break;
                             }
                         }
-                        "thread-stream-following-changed" => {
-                            if request["params"]["following"] == true {
-                                revision += 1;
-                                if desktop_write(&mut stream, &state_snapshot(live_busy, revision))
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                        "thread-stream-following-changed"
+                            if request["params"]["following"] == true =>
+                        {
+                            revision += 1;
+                            if desktop_write(&mut stream, &state_snapshot(live_busy, revision))
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                         "thread-follower-start-turn" | "thread-follower-steer-turn" => {

@@ -159,10 +159,20 @@ jobs:
       # wall-clock suites still run alone. macOS and Windows keep plain cargo
       # test: with overlap, darwin-x64 twice left a test process that never
       # exited, and Windows suites are short with racy Git Bash start-up.
-      - run: node ../scripts/cargo-test-parallel.mjs --locked --features test-clock
+      - name: Test with the simulated clock (parallel binaries)
         if: runner.os == 'Linux'
-      - run: cargo test --locked --features test-clock
+        run: node ../scripts/cargo-test-parallel.mjs --locked --features test-clock
+      - name: Test with the simulated clock
         if: runner.os != 'Linux'
+        run: cargo test --locked --features test-clock
+      - name: Test the default-feature library
+        # The lib tests spawn the package binary; a filtered test command does
+        # not build it, so build the matching default-feature binary first.
+        run: cargo build --locked && cargo test --locked --lib
+      - name: Run Rust relay conformance cases
+        env:
+          PI_FAMULUS_RELAY_CONFORMANCE: 1
+        run: cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1
       - uses: actions/upload-artifact@v5
         if: failure()
         with:

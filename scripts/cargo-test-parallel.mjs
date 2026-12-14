@@ -8,9 +8,9 @@
 // with the same arguments and then executed exactly as cargo runs it (from
 // the package root, no filters or skips). Any binary that exits unsuccessfully fails
 // the run. Unit tests are the library's harness (`pi_famulus`, kind lib); the
-// binary's own harness (`pi-famulus`, kind bin) has no tests. Doctests are not
-// built by `--no-run` and so are not run here: the library has none today
-// (`cargo test --doc` runs 0), and one added later needs its own step.
+// binary's own harness (`pi-famulus`, kind bin) has no tests. Because doctests
+// are not built by `--no-run`, a separate `cargo test --doc` with the same
+// Cargo arguments runs after the test binaries.
 //
 // Coverage is identical to `cargo test`; only scheduling differs:
 // - ordinary binaries start longest-first, at most PI_FAMULUS_TEST_JOBS at a
@@ -88,6 +88,16 @@ function build(args) {
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.on('error', reject);
     child.on('close', code => (code === 0 ? resolve(testBinaries(stdout.split('\n'))) : reject(new Error(`cargo test --no-run exited ${code}`))));
+  });
+}
+
+export function runDoctests(args, spawnCargo = spawn) {
+  return new Promise((resolve, reject) => {
+    const child = spawnCargo('cargo', ['test', ...args, '--doc'], {
+      cwd: manager, stdio: 'inherit',
+    });
+    child.on('error', reject);
+    child.on('close', code => (code === 0 ? resolve() : reject(new Error(`cargo test --doc exited ${code}`))));
   });
 }
 
@@ -204,6 +214,8 @@ async function main(args) {
   }, 120_000);
   const results = [...await pool(parallel, jobs, b => run(b)), ...await pool(solo, 1, b => run(b))];
   clearInterval(heartbeat);
+  console.log('\n===== doctests');
+  await runDoctests(args);
   const wall = (Date.now() - started) / 1000;
   const failed = results.filter(r => !passed(r));
 

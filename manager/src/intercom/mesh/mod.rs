@@ -1,0 +1,10 @@
+pub mod commands;
+pub mod handshake;
+pub mod identity;
+pub(super) mod transport;
+
+/// Concurrent pre-admission TCP handshakes. See `transport::PRE_ADMISSION_LIMIT`.
+pub const PRE_ADMISSION_LIMIT: usize = transport::PRE_ADMISSION_LIMIT;
+pub const PING_INTERVAL_MS: u64 = transport::PING_INTERVAL_MS;
+pub const PONG_WAIT_MS: u64 = transport::PONG_WAIT_MS;
+pub const FIRST_BYTE_MS: u64 = transport::FIRST_BYTE_MS;

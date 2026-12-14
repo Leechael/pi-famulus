@@ -40,6 +40,14 @@ fn section_has_command(section: &str, name: &str) -> bool {
 }
 
 #[test]
+fn relay_serve_requires_an_explicit_config() {
+    let output = run(&["relay", "serve"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--config"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn concurrent_max_load_config_sets_preserve_fields_and_valid_json() {
     let home = std::env::temp_dir().join(format!("pi-famulus-config-race-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);

@@ -32,8 +32,11 @@ pub const HOST_PATH_ENV: &str = "PI_FAMULUS_TEST_HOST_PATH";
 /// Programs a test must never reach on the host.
 pub const HOST_TOOLS: [&str; 4] = ["claude", "pi", "herdr", "codex"];
 /// Host variables a test binary keeps: the toolchain's and CI's own knobs,
-/// where scratch files go, and who the user is.
-pub const KEPT: [&str; 11] = [
+/// where scratch files go, and who the user is. `PI_FAMULUS_TEST_LOAD` and
+/// `PI_FAMULUS_TEST_NCPU` are test knobs too: sibling unit tests set them
+/// in-process (env mutation is process-global), so the guard would race
+/// them; they also let CI pin the load the scheduler tests see.
+pub const KEPT: [&str; 13] = [
     "TMPDIR",
     "USER",
     "LOGNAME",
@@ -43,6 +46,8 @@ pub const KEPT: [&str; 11] = [
     "LLVM_PROFILE_FILE",
     "GITHUB_STEP_SUMMARY",
     "PI_FAMULUS_TEST_ARTIFACTS",
+    "PI_FAMULUS_TEST_LOAD",
+    "PI_FAMULUS_TEST_NCPU",
     "PI_FAMULUS_BENCH",
     "PI_FAMULUS_BENCH_OUT",
 ];

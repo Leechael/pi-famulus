@@ -25,8 +25,8 @@ mod native;
 mod pi_port;
 #[path = "intercom_contracts/network.rs"]
 mod network;
-#[path = "intercom_contracts/wss.rs"]
-mod wss;
+#[path = "intercom_contracts/mesh.rs"]
+mod mesh;
 
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -55,7 +55,7 @@ const IDLE_SETTLED_MS: u64 = 1000;
 /// Outlasts the daemon's 3s relay snapshot, Desktop reconnect and webhook
 /// retry cadence (daemon time on the manual clock).
 const RESEND_QUIET_MS: u64 = 3500;
-/// The daemon's relay directory snapshot period (`RELAY_SNAPSHOT_MS`).
+/// The legacy fixture's directory snapshot period.
 const RELAY_SNAPSHOT_MS: u64 = 3000;
 static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
 
@@ -267,7 +267,6 @@ impl Fixture {
                     "--mcp-listen" => "mcp_listen",
                     "--mcp-token" => "mcp_token",
                     "--sock" => "sock",
-                    "--server" => "server",
                     "--token" => "token",
                     "--name" => "name",
                     "--remote-messages" => "remote_messages",
@@ -1164,12 +1163,11 @@ fn existing_state_directory_and_symlink_target_permissions_are_preserved() {
         if symlink {
             std::os::unix::fs::symlink(&target, fixture.root.join("state")).unwrap();
         }
-        let output = fixture.run(&["device"]);
-        assert_cli_ok(&output);
+        fixture.start();
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o750,
-            "device chmodded existing state directory (symlink={symlink})"
+            "serve chmodded existing state directory (symlink={symlink})"
         );
         assert_eq!(
             fs::metadata(target.join("device.json"))
@@ -1178,12 +1176,6 @@ fn existing_state_directory_and_symlink_target_permissions_are_preserved() {
                 .mode()
                 & 0o777,
             0o600
-        );
-        fixture.start();
-        assert_eq!(
-            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o750,
-            "serve chmodded existing state directory (symlink={symlink})"
         );
         if symlink {
             assert!(fs::symlink_metadata(fixture.root.join("state"))
@@ -1779,7 +1771,8 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
         );
         let mut manager = manager_status_connection(&fixture);
         let status = manager.request_ok(json!({"type":"status"}));
-        assert_eq!(status["messaging"]["state"], "disabled", "{status}");
+        assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+        assert_eq!(status["messaging"]["connected_peers"], 0, "{status}");
         assert!(
             status["messaging"]["error"]
                 .as_str()
@@ -1803,28 +1796,7 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
 }
 
 #[test]
-fn hosted_enabled_without_enrollment_reports_an_actionable_failure() {
-    let mut fixture = Fixture::with_private_binary();
-    let config = fs::read_to_string(fixture.root.join("client.toml"))
-        .unwrap()
-        .replace("local_only = true", "local_only = false");
-    fs::write(fixture.root.join("client.toml"), config).unwrap();
-    fixture.spawn_serve(&[], &[]);
-    let mut manager = manager_status_connection(&fixture);
-    let status = manager.request_ok(json!({"type":"status"}));
-    assert_eq!(status["messaging"]["state"], "unavailable", "{status}");
-    assert!(
-        status["messaging"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("enroll"),
-        "{status}"
-    );
-    assert!(!fixture.root.join("state/device.json").exists());
-}
-
-#[test]
-fn manager_status_reports_the_relay_link_and_device_name() {
+fn manager_status_reports_local_only_mesh_and_device_name() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut manager = common::Conn::new(
@@ -1834,7 +1806,7 @@ fn manager_status_reports_the_relay_link_and_device_name() {
     let status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(
         status["messaging"],
-        json!({"state":"local_only","name":"fixture-host"}),
+        json!({"state":"localOnly","name":"fixture-host","connected_peers":0}),
         "{status}"
     );
 }

@@ -143,6 +143,35 @@ fn register_send_deliver_receipt_between_two_pi_connections() {
 
 }
 
+/// Regression: a raw manager request cannot restore removed send-as provenance.
+#[test]
+fn manager_send_as_is_refused_without_reaching_the_target() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let mut alice = pi_conn(&fixture, "alice-session");
+    let mut bob = pi_conn(&fixture, "bob-session");
+    register(&mut alice, "alice-session", "alice");
+    register(&mut bob, "bob-session", "bob");
+
+    let refused = intercom(
+        &mut alice,
+        json!({"op":"send","to":"pi/bob-session","body":"spoof","as":"webhook/source"}),
+    );
+    assert_ne!(refused["ok"], true, "send as= accepted: {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("send as= is no longer supported")),
+        "{refused}"
+    );
+    assert!(
+        bob.wait_event(Duration::from_millis(250), |event| event["event"] == "intercom")
+            .is_none(),
+        "refused send reached target: {:?}",
+        bob.events
+    );
+}
+
 #[test]
 fn intercom_exchanges_with_a_client_sock_peer() {
     let mut fixture = Fixture::new();
@@ -389,8 +418,9 @@ fn bridge_restart_pushes_intercom_reset_and_the_port_reregisters() {
         .unwrap_or_else(|| panic!("no intercom_reset; events: {:?}", alice.events));
     assert_eq!(reset["event"], "intercom_reset");
 
-    // The port belonged to the old runtime; a fresh register on the same
-    // manager connection lands on the new bridge.
+    // The port belonged to the old runtime; the reset event is emitted by
+    // the worker only after it fenced the old port and queued operations, so
+    // a fresh register on the same connection lands on the new bridge.
     register(&mut alice, "alice-session", "alice-again");
     fixture.wait_session_field("pi/alice-session", "name", "alice-again");
     let mut bob = fixture.plugin("bob-legacy", "idle");
@@ -567,15 +597,30 @@ fn a_bridge_reset_finishes_the_in_flight_op_and_answers_queued_ops() {
     let send = wait_id_stepping(&fixture, &mut alice, "s1", Duration::from_secs(20))
         .expect("in-flight send answered");
     assert_eq!(send["ok"], true, "{send}");
+    assert!(
+        !alice.events.iter().any(|event| event["event"] == "intercom_reset"),
+        "reset was published before the in-flight op finished"
+    );
     // Then every queued op gets a deterministic, ordered reset answer.
     let r2 = wait_id_stepping(&fixture, &mut alice, "r2", Duration::from_secs(15))
         .expect("queued op r2 answered promptly");
     assert_eq!(r2["error"]["code"], "E_INTERCOM_RESET", "{r2}");
+    assert!(
+        !alice.events.iter().any(|event| event["event"] == "intercom_reset"),
+        "reset was published before the queued ops were fenced"
+    );
     let r3 = wait_id_stepping(&fixture, &mut alice, "r3", Duration::from_secs(15))
         .expect("queued op r3 answered promptly");
     assert_eq!(r3["error"]["code"], "E_INTERCOM_RESET", "{r3}");
-    // Wire order across the reset: r2's answer precedes r3's (wait_id
-    // reads the socket in order, so reaching both asserts FIFO).
+    assert!(
+        !alice.events.iter().any(|event| event["event"] == "intercom_reset"),
+        "reset was published before the final queued op was fenced"
+    );
+    // Wire order across the reset: r2's answer precedes r3's, followed by
+    // the completion event (wait_id reads the socket in FIFO order).
+    alice
+        .wait_event(TIMEOUT, |event| event["event"] == "intercom_reset")
+        .expect("reset completion event after queued answers");
 
     // One worker served everything: the same connection re-registers and
     // messaging works end to end.
@@ -875,7 +920,7 @@ fn reregistration_and_pre_upgrade_receipts_survive_an_in_place_upgrade() {
     drop(manager); // it dies with the exec
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !manager_status_generation(&fixture).is_some_and(|g| g > generation) {
+    while manager_status_generation(&fixture).is_none_or(|g| g <= generation) {
         assert!(
             Instant::now() < deadline,
             "the new image never appeared: {}",

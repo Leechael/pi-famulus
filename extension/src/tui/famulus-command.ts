@@ -1,9 +1,8 @@
 /**
  * /famulus — which pi-famulus binary this session uses, which versions run,
- * whether messaging reaches its relay, and the settings pages.
+ * whether messaging reaches its mesh, and the settings pages.
  */
 import { execFile } from "node:child_process";
-import { dirname } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { ManagerError, type ManagerClient, type MessagingStatus } from "../manager-client";
@@ -21,8 +20,6 @@ export interface FamulusCommandDeps {
   messagingEnabled?: boolean;
   /** `<binary> --version`; null when it cannot be run. */
   binaryVersion?: (path: string) => Promise<string | null>;
-  /** Exchange an enrollment token using the current messaging configuration. */
-  enrollMessagingToken?: (token: string) => Promise<void>;
 }
 
 export interface FamulusInfo {
@@ -37,11 +34,11 @@ export interface FamulusInfo {
   messaging: MessagingStatus | null;
 }
 
-const RELAY_STATES: Record<string, string> = {
-  disabled: "disabled",
-  connected: "connected",
-  disconnected: "disconnected",
-  local_only: "local-only",
+const MESH_STATES: Record<string, string> = {
+  inactive: "inactive",
+  localOnly: "local-only",
+  active: "active",
+  unavailable: "unavailable",
 };
 
 function singleLine(text: string): string {
@@ -51,29 +48,11 @@ function singleLine(text: string): string {
 export function formatMessaging(info: FamulusInfo): string {
   const m = info.messaging;
   if (!m) return info.daemon ? "not reported by this manager" : "unknown (manager not connected)";
-  const state = RELAY_STATES[m.state] ?? "unavailable";
-  let label = m.name && RELAY_STATES[m.state] ? `${state} · ${singleLine(m.name)}` : state;
-  if (m.state === "disconnected" && typeof m.retry_at_ms === "number") {
-    const seconds = Math.ceil((m.retry_at_ms - Date.now()) / 1000);
-    label += seconds > 0 ? ` · retry in ${seconds}s` : " · retrying";
-  }
+  const state = MESH_STATES[m.state] ?? "unavailable";
+  const peers = m.state === "active" ? ` · ${m.connected_peers ?? 0} peer${m.connected_peers === 1 ? "" : "s"}` : "";
+  const name = m.name && MESH_STATES[m.state] ? ` · ${singleLine(m.name)}` : "";
   const error = singleLine(m.error ?? "");
-  const count = m.conflicts?.length ?? 0;
-  const conflicts = count ? ` · ${count} session${count === 1 ? "" : "s"} unpublished` : "";
-  return `${label}${conflicts}${error ? ` (${error})` : ""}`;
-}
-
-/** Why some local sessions are invisible to peers, one entry per session. */
-export function formatConflicts(m: MessagingStatus | null): string {
-  if (!m?.conflicts?.length) return "";
-  const rows = m.conflicts.map((c) => {
-    const id = singleLine(c.id);
-    const name = singleLine(c.name);
-    const who = name && name !== id ? `${name} (${id})` : id;
-    const owner = singleLine(c.owner);
-    return owner ? `${who} owned by ${owner}` : `${who} not listed`;
-  });
-  return `Unpublished: the relay assigns these sessions to another device, so peers cannot reach them until they restart: ${rows.join("; ")}`;
+  return `${state}${peers}${name}${error ? ` (${error})` : ""}`;
 }
 
 export function formatFamulusInfo(info: FamulusInfo): string {
@@ -99,17 +78,6 @@ export function readBinaryVersion(path: string): Promise<string | null> {
       // "pi-famulus 0.1.6+<sha>"
       resolve(stdout.trim().replace(/^pi-famulus\s+/, "") || null);
     });
-  });
-}
-
-export function exchangeMessagingToken(managerPath: string | null, configPath: string, token: string): Promise<void> {
-  if (!managerPath) return Promise.reject(new Error("pi-famulus binary is unavailable."));
-  return new Promise((resolve, reject) => {
-    execFile(managerPath, ["--home", dirname(configPath), "intercom", "enroll", "--token", token],
-      { timeout: 25_000, windowsHide: true }, (error, _stdout, stderr) => {
-        if (error) reject(new Error(stderr.trim() || `Device enrollment failed (${error.code ?? "command failed"}).`));
-        else resolve();
-      });
   });
 }
 
@@ -140,7 +108,7 @@ export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<Famu
     daemon: connected ? client?.managerInfo() ?? null : null,
     daemonError: connected ? "" : client?.lastError() ?? "",
     messaging: deps.messagingEnabled === false
-      ? { state: "disabled", name: "" }
+      ? { state: "inactive", name: "", connected_peers: 0 }
       : connected && client ? await readMessaging(client) : null,
   };
 }
@@ -148,9 +116,9 @@ export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<Famu
 type OverviewChoice = "reload" | "reconnect" | undefined;
 
 /** Whether "Reconnect messaging now" makes sense for what the manager reported. */
-const canReconnect = (m: MessagingStatus | null) => m?.state === "disconnected" || m?.state === "unavailable";
+const canReconnect = (m: MessagingStatus | null) => m?.state === "active";
 
-/** Ask the manager to retry the relay now; the notice text says how that went. */
+/** Ask the manager to wake mesh dialers now; the notice text says how that went. */
 export async function requestMessagingReconnect(client: ManagerClient | null): Promise<{ text: string; error: boolean }> {
   if (!client?.isAvailable()) return { text: "The manager is not connected.", error: true };
   try {
@@ -171,7 +139,6 @@ function showOverview(
   ctx: ExtensionCommandContext,
   info: FamulusInfo,
   configPath: string,
-  enrollMessagingToken: (token: string) => Promise<void>,
 ): Promise<OverviewChoice> {
   const piTui = loadPiTui();
   if (!piTui) {
@@ -184,8 +151,6 @@ function showOverview(
       tui: piTui,
       theme,
       configPath,
-      messaging: info.messaging,
-      enrollMessagingToken,
       requestRender: () => tui.requestRender(),
       notice: (text: string, error = false) => {
         notice = theme.fg(error ? "error" : "success", text);
@@ -202,7 +167,7 @@ function showOverview(
       ...(canReconnect(info.messaging) ? [{
         id: "reconnect",
         label: "Reconnect messaging now",
-        description: "Retry the relay connection immediately instead of waiting for the next attempt",
+        description: "Wake mesh dialers immediately instead of waiting for the next backoff",
         currentValue: "",
         values: [""],
       }] : []),
@@ -229,8 +194,6 @@ function showOverview(
         })];
         const error = singleLine(info.messaging?.error ?? "");
         if (error) lines.push(...wrapTextWithAnsi(theme.fg("error", `Messaging error: ${error}`), width));
-        const conflicts = formatConflicts(info.messaging);
-        if (conflicts) lines.push(...wrapTextWithAnsi(theme.fg("warning", conflicts), width));
         lines.push("", ...list.render(width));
         if (notice) lines.push("", ...wrapTextWithAnsi(notice, width));
         return lines.map((line) => truncateToWidth(line, width));
@@ -254,8 +217,7 @@ export function registerFamulusCommand(pi: ExtensionAPI, deps: FamulusCommandDep
         return;
       }
       while (true) {
-        const action = await showOverview(ctx, await collectFamulusInfo(deps), deps.configPath,
-          deps.enrollMessagingToken ?? ((token) => exchangeMessagingToken(deps.managerPath, deps.configPath, token)));
+        const action = await showOverview(ctx, await collectFamulusInfo(deps), deps.configPath);
         if (action === "reconnect") {
           const outcome = await requestMessagingReconnect(deps.getClient());
           ctx.ui.notify(outcome.text, outcome.error ? "error" : "info");

@@ -39,7 +39,6 @@ async function runInteractive(
   extra: {
     messaging?: MessagingStatus | (() => MessagingStatus);
     messagingReconnect?: () => Promise<void>;
-    enrollMessagingToken?: FamulusCommandDeps["enrollMessagingToken"];
   } = {},
 ) {
   let handler: ((args: string, ctx: unknown) => Promise<void>) | undefined;
@@ -55,10 +54,9 @@ async function runInteractive(
     describeSearch: () => "PATH",
     getClient: () => client(
       true, "",
-      (typeof extra.messaging === "function" ? extra.messaging() : extra.messaging) ?? { state: "connected", name: "castle" },
+      (typeof extra.messaging === "function" ? extra.messaging() : extra.messaging) ?? { state: "active", name: "castle", connected_peers: 1 },
       extra.messagingReconnect,
     ),
-    enrollMessagingToken: extra.enrollMessagingToken,
   });
   const notify = vi.fn();
   const reload = vi.fn(async () => {});
@@ -93,10 +91,10 @@ function type(screen: Component, text: string) {
   for (const ch of text) screen.handleInput(ch);
 }
 
-function openMessagingToken(screen: Component) {
+function openMessagingMcpToken(screen: Component) {
   press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
-  press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // token
-  expect(screen.render(160).join("\n")).toContain("messaging.token");
+  press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // mcpToken
+  expect(screen.render(160).join("\n")).toContain("messaging.mcpToken");
 }
 
 describe("/famulus status", () => {
@@ -106,7 +104,7 @@ describe("/famulus status", () => {
       configPath: "/home/user/.pi/agent/pi-famulus/config.json",
       managerPath: "/opt/bin/pi-famulus",
       describeSearch: () => "unused",
-      getClient: () => client(true, "", { state: "connected", name: "castle" }),
+      getClient: () => client(true, "", { state: "active", name: "castle", connected_peers: 1 }),
       binaryVersion: async () => "0.1.6+def",
     });
     expect(formatFamulusInfo(info)).toBe(
@@ -114,26 +112,21 @@ describe("/famulus status", () => {
         "pi-famulus extension 0.1.6",
         "CLI binary: /opt/bin/pi-famulus (0.1.6+def)",
         "Manager: 0.1.6+abc (pid 4242)",
-        "Messaging: connected · castle",
+        "Messaging: active · 1 peer · castle",
         "Config: /home/user/.pi/agent/pi-famulus/config.json",
       ].join("\n"),
     );
   });
 
   it.each([
-    [{ state: "disabled", name: "" }, "Messaging: disabled"],
-    [{ state: "disconnected", name: "castle", error: "relay TLS certificate rejected" }, "Messaging: disconnected · castle (relay TLS certificate rejected)"],
-    [{ state: "disconnected", name: "castle" }, "Messaging: disconnected · castle"],
-    [{ state: "local_only", name: "castle" }, "Messaging: local-only · castle"],
-    [
-      { state: "connected", name: "castle", conflicts: [{ id: "claude/a", name: "a", owner: "Cube" }, { id: "pi/b", name: "", owner: "" }] },
-      "Messaging: connected · castle · 2 sessions unpublished",
-    ],
-    [{ state: "connected", name: "castle", conflicts: [{ id: "claude/a", name: "a", owner: "Cube" }] }, "Messaging: connected · castle · 1 session unpublished"],
-    [{ state: "unavailable", name: "", error: "disabled by PI_FAMULUS_NO_INTERCOM" }, "Messaging: unavailable (disabled by PI_FAMULUS_NO_INTERCOM)"],
+    [{ state: "inactive", name: "", connected_peers: 0 }, "Messaging: inactive"],
+    [{ state: "localOnly", name: "castle", connected_peers: 0 }, "Messaging: local-only · castle"],
+    [{ state: "active", name: "castle", connected_peers: 1 }, "Messaging: active · 1 peer · castle"],
+    [{ state: "active", name: "castle", connected_peers: 2 }, "Messaging: active · 2 peers · castle"],
+    [{ state: "unavailable", name: "", connected_peers: 0, error: "mesh identity unavailable" }, "Messaging: unavailable (mesh identity unavailable)"],
     [undefined, "Messaging: not reported by this manager"],
     [new Error("rejected"), "Messaging: not reported by this manager"],
-  ])("reports the relay link %#", async (messaging, line) => {
+  ])("reports the mesh state %#", async (messaging, line) => {
     const info = await collectFamulusInfo({
       extensionVersion: "0.1.6",
       configPath: "/c.json",
@@ -144,14 +137,14 @@ describe("/famulus status", () => {
     expect(formatFamulusInfo(info).split("\n")).toContain(line);
   });
 
-  it("reports a disabled plugin even when the daemon has messaging enabled", async () => {
-    const manager = client(true, "", { state: "connected", name: "castle" });
+  it("reports an inactive plugin even when the daemon has messaging enabled", async () => {
+    const manager = client(true, "", { state: "active", name: "castle", connected_peers: 1 });
     const status = vi.spyOn(manager, "status");
     const info = await collectFamulusInfo({
       extensionVersion: "0.2.1", configPath: "/c.json", managerPath: null,
       describeSearch: () => "PATH", getClient: () => manager, messagingEnabled: false,
     });
-    expect(formatFamulusInfo(info)).toContain("Messaging: disabled");
+    expect(formatFamulusInfo(info)).toContain("Messaging: inactive");
     expect(status).not.toHaveBeenCalled();
   });
 
@@ -205,46 +198,26 @@ describe("/famulus settings", () => {
       press(screen, KEY.esc);
     });
     const at = (text: string) => shown.indexOf(text);
-    expect(at("Messaging:  connected · castle")).toBeGreaterThan(0);
+    expect(at("Messaging:  active · 1 peer · castle")).toBeGreaterThan(0);
     for (const row of ["Extension", "Subagents", "Manager daemon", "Messaging", "Reload extension"]) {
       expect(shown).toContain(row);
     }
     expect(at("Messaging:")).toBeLessThan(at("Reload extension"));
   });
 
-  it("names the sessions the relay assigns to another device", async () => {
-    let lines: string[] = [];
-    let wide = "";
-    await runInteractive(freshConfig(), (screen) => {
-      lines = screen.render(60);
-      wide = screen.render(100).join("\n");
-      press(screen, KEY.esc);
-    }, { messaging: {
-      state: "connected", name: "castle",
-      conflicts: [{ id: "claude/0fe3c5c0", name: "grok\u001b[31m", owner: "Cube" }, { id: "pi/b", name: "", owner: "" }],
-    } });
-    expect(wide).toContain("Messaging:  connected · castle · 2 sessions unpublished");
-    const shown = lines.join("\n").replace(/\s+/g, " ");
-    expect(shown).toContain("Unpublished: the relay assigns these sessions to another device");
-    expect(shown).toContain("grok (claude/0fe3c5c0) owned by Cube");
-    expect(shown).toContain("pi/b not listed");
-    expect(shown).not.toContain("\u001b[31m");
-    expect(lines.every((line) => visibleWidth(line) <= 60)).toBe(true);
-  });
-
-  it("wraps the concrete relay HTTP error at narrow widths without treating body newlines as UI rows", async () => {
+  it("wraps a mesh startup error at narrow widths without treating body newlines as UI rows", async () => {
     let lines: string[] = [];
     await runInteractive(freshConfig(), (screen) => {
       lines = screen.render(42);
       press(screen, KEY.esc);
     }, { messaging: {
-      state: "disconnected", name: "a-device-name-long-enough-to-fill-the-summary",
-      error: 'relay websocket connection failed:\nHTTP 401\r\n{"error":"device credential required"}',
+      state: "unavailable", name: "a-device-name-long-enough-to-fill-the-summary", connected_peers: 0,
+      error: 'mesh identity failed:\npermission denied\r\n{"error":"credential unreadable"}',
     } });
     const shown = lines.join("\n");
     expect(shown).toContain("Messaging error:");
-    expect(shown).toContain("HTTP 401");
-    expect(shown.replace(/\s+/g, " ")).toContain('"device credential required"');
+    expect(shown).toContain("permission denied");
+    expect(shown.replace(/\s+/g, " ")).toContain('"credential unreadable"');
     expect(lines.every((line) => visibleWidth(line) <= 42)).toBe(true);
   });
 
@@ -311,151 +284,73 @@ describe("/famulus settings", () => {
     await runInteractive(configPath, (screen) => {
       press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
       section = screen.render(120).join("\n");
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // localOnly: false → true
+      press(screen, KEY.down, KEY.down, KEY.enter); // localOnly: false → true
       press(screen, KEY.esc, KEY.esc);
     });
     expect(section).toMatch(new RegExp(`name\\s+${hostname().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { localOnly: true } });
   });
 
-  it("shows enrollment on the token row instead of 'not set'", async () => {
+  it("shows only whether the MCP token is set", async () => {
     const rows: string[] = [];
-    for (const messaging of [
-      { state: "connected", name: "castle", device_id: "0123456789abcdef" },
-      { state: "disconnected", name: "castle", device_id: "" },
-      { state: "disconnected", name: "castle" },
-    ]) {
-      await runInteractive(freshConfig(), (screen) => {
-        press(screen, KEY.down, KEY.down, KEY.down, KEY.enter, KEY.down, KEY.down, KEY.down);
+    for (const config of [undefined, '{"messaging":{"mcpToken":"private-mcp-token"}}\n']) {
+      await runInteractive(freshConfig(config), (screen) => {
+        press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
+        press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
         rows.push(screen.render(200).join("\n"));
         press(screen, KEY.esc, KEY.esc);
-      }, { messaging });
+      });
     }
-    expect(rows[0]).toMatch(/token\s+enrolled · device 01234567\b/);
-    expect(rows[0]).not.toContain("89abcdef");
-    expect(rows[0]).toContain("Entering a token re-enrolls");
-    for (const row of rows.slice(1)) {
-      expect(row).toMatch(/token\s+not enrolled/);
-      expect(row).not.toContain("not set");
-      expect(row).toContain("Entering a token enrolls");
-    }
+    expect(rows[0]).toMatch(/mcpToken\s+generated/);
+    expect(rows[1]).toMatch(/mcpToken\s+set/);
+    expect(rows.join("\n")).not.toContain("private-mcp-token");
+    expect(rows.join("\n")).not.toContain("enroll");
   });
 
   it("never shows a stored secret", async () => {
-    const configPath = freshConfig('{"messaging":{"token":"s3cret-token"}}\n');
+    const configPath = freshConfig('{"messaging":{"mcpToken":"s3cret-token"}}\n');
     let screens: string[] = [];
     await runInteractive(configPath, (screen) => {
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter, KEY.down, KEY.down, KEY.down);
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
       screens.push(screen.render(120).join("\n"));
       press(screen, KEY.enter);
       screens.push(screen.render(120).join("\n"));
-      press(screen, KEY.enter); // empty keeps the token
+      press(screen, KEY.enter);
       press(screen, KEY.esc, KEY.esc);
     });
     expect(screens.join("\n")).not.toContain("s3cret-token");
-    expect(screens[0]).toMatch(/token\s+not enrolled/);
-    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { token: "s3cret-token" } });
+    expect(screens[0]).toMatch(/mcpToken\s+set/);
+    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { mcpToken: "s3cret-token" } });
   });
 
-  it("exchanges a token immediately, shows pending state, and ignores duplicate submissions", async () => {
-    const configPath = freshConfig('{"foregroundBudgetMs":12345}\n');
-    const original = readFileSync(configPath, "utf8");
-    const token = "pending-enrollment-secret";
-    let finish!: () => void;
-    const enroll = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
-    const { notify } = await runInteractive(configPath, async (screen) => {
-      openMessagingToken(screen);
-      type(screen, token);
-      press(screen, KEY.enter);
-      await vi.waitFor(() => expect(enroll).toHaveBeenCalledWith(token));
-      expect(screen.render(160).join("\n")).toContain("Exchanging token...");
-      expect(readFileSync(configPath, "utf8")).toBe(original);
-      press(screen, KEY.enter, KEY.enter);
-      expect(enroll).toHaveBeenCalledOnce();
-      finish();
-      await vi.waitFor(() => expect(screen.render(160).join("\n")).toContain("Device enrolled"));
-      const saved = screen.render(160).join("\n");
-      expect(saved).toMatch(/enabled\s+false/);
-      expect(saved).not.toContain(token);
-      expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ foregroundBudgetMs: 12345 });
-      press(screen, KEY.esc, KEY.esc);
-    }, { enrollMessagingToken: enroll });
-    expect(JSON.stringify(notify.mock.calls)).not.toContain(token);
+  it("cancelling the token prompt leaves configuration untouched", async () => {
+    const original = '{"messaging":{"enabled":false,"mcpToken":"existing-mcp-token"},"logLevel":"debug"}\n';
+    const configPath = freshConfig(original);
+    await runInteractive(configPath, (screen) => {
+      openMessagingMcpToken(screen);
+      type(screen, "replacement-that-must-not-be-saved");
+      press(screen, KEY.esc, KEY.esc, KEY.esc);
+    });
+    expect(readFileSync(configPath, "utf8")).toBe(original);
   });
 
-  it.each([undefined, false, true])("removes a legacy token after enrollment without changing enabled=%s or unrelated settings", async (enabled) => {
-    const messaging = {
-      ...(enabled === undefined ? {} : { enabled }),
-      token: "legacy-device-token",
-      name: "my-device",
-      remoteMessages: "refuse",
-    };
-    const configPath = freshConfig(JSON.stringify({ foregroundBudgetMs: 9000, messaging }));
-    const enroll = vi.fn(async (_token: string) => {});
-    await runInteractive(configPath, async (screen) => {
-      openMessagingToken(screen);
-      type(screen, "new-enrollment-token");
+  it("stores an entered MCP token directly without displaying it", async () => {
+    const configPath = freshConfig('{"messaging":{"enabled":false},"logLevel":"debug"}\n');
+    const credential = "private-mcp-token";
+    await runInteractive(configPath, (screen) => {
+      openMessagingMcpToken(screen);
+      type(screen, credential);
       press(screen, KEY.enter);
-      await vi.waitFor(() => expect(screen.render(160).join("\n")).toContain("Device enrolled"));
-      expect(enroll).toHaveBeenCalledExactlyOnceWith("new-enrollment-token");
-      expect(screen.render(160).join("\n")).not.toContain("new-enrollment-token");
+      const rendered = screen.render(160).join("\n");
+      expect(rendered).toMatch(/mcpToken\s+set/);
+      expect(rendered).not.toContain(credential);
       press(screen, KEY.esc, KEY.esc);
-    }, { enrollMessagingToken: enroll });
-    const { token: _legacy, ...remaining } = messaging;
-    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ foregroundBudgetMs: 9000, messaging: remaining });
-  });
-
-  it("keeps failed enrollment editable, preserves existing files, redacts notices, and allows retry", async () => {
-    const configPath = freshConfig('{"messaging":{"enabled":false,"token":"existing-token"},"logLevel":"debug"}\n');
-    const credentialPath = join(configPath, "..", "device.json");
-    writeFileSync(credentialPath, '{"credential":"existing-private-credential"}\n', { mode: 0o600 });
-    const originalConfig = readFileSync(configPath, "utf8");
-    const originalCredential = readFileSync(credentialPath, "utf8");
-    const token = "rejected-enrollment-secret";
-    const enroll = vi.fn<(token: string) => Promise<void>>()
-      .mockRejectedValueOnce(new Error(`HTTP 401: fixture enrollment rejected for ${token}`))
-      .mockResolvedValueOnce(undefined);
-    const { notify } = await runInteractive(configPath, async (screen) => {
-      openMessagingToken(screen);
-      type(screen, token);
-      press(screen, KEY.enter);
-      await vi.waitFor(() => expect(screen.render(200).join("\n")).toContain("HTTP 401"));
-      const lines = screen.render(200);
-      expect(lines.join("\n")).toContain("fixture enrollment rejected");
-      expect(lines.join("\n")).toContain("messaging.token");
-      expect(lines.filter((line) => line.includes("HTTP 401")).join("\n")).not.toContain(token);
-      expect(readFileSync(configPath, "utf8")).toBe(originalConfig);
-      expect(readFileSync(credentialPath, "utf8")).toBe(originalCredential);
-      press(screen, "\x15"); // Clear the rejected token before retrying.
-      type(screen, "retry-enrollment-token");
-      press(screen, KEY.enter);
-      await vi.waitFor(() => expect(screen.render(160).join("\n")).toContain("Device enrolled"));
-      expect(enroll.mock.calls).toEqual([[token], ["retry-enrollment-token"]]);
-      press(screen, KEY.esc, KEY.esc);
-    }, { enrollMessagingToken: enroll });
-    expect(JSON.stringify(notify.mock.calls)).not.toContain(token);
-    expect(JSON.stringify(notify.mock.calls)).not.toContain("retry-enrollment-token");
-    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { enabled: false }, logLevel: "debug" });
-  });
-
-  it.each(["blank", "cancel"])("does not enroll or write configuration on %s token submission", async (action) => {
-    const configPath = freshConfig('{"messaging":{"token":"existing-token","enabled":false}}\n');
-    const original = readFileSync(configPath, "utf8");
-    const enroll = vi.fn(async (_token: string) => {});
-    await runInteractive(configPath, async (screen) => {
-      openMessagingToken(screen);
-      if (action === "cancel") {
-        type(screen, "cancelled-enrollment-token");
-        press(screen, KEY.esc);
-      } else {
-        type(screen, "   ");
-        press(screen, KEY.enter);
-      }
-      await Promise.resolve();
-      expect(enroll).not.toHaveBeenCalled();
-      expect(readFileSync(configPath, "utf8")).toBe(original);
-      press(screen, KEY.esc, KEY.esc);
-    }, { enrollMessagingToken: enroll });
+    });
+    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({
+      messaging: { enabled: false, mcpToken: credential },
+      logLevel: "debug",
+    });
   });
 
   it("refuses to change a key when config.json is not valid JSON", async () => {
@@ -479,48 +374,44 @@ describe("/famulus settings", () => {
 });
 
 describe("/famulus messaging status and reconnect", () => {
-  const down = (extra: Partial<MessagingStatus> = {}): MessagingStatus => ({
-    state: "disconnected", name: "castle", error: "IO error: Connection reset by peer (os error 104)", ...extra,
+  const active = (connected_peers = 0): MessagingStatus => ({
+    state: "active", name: "castle", connected_peers,
   });
 
-  it("states the link and its retry countdown once, and the error once", async () => {
-    vi.spyOn(Date, "now").mockReturnValue(5_000_000);
+  it("states the active mesh and connected peer count", async () => {
     let shown = "";
     await runInteractive(freshConfig(), (screen) => {
       shown = screen.render(120).join("\n");
       press(screen, KEY.esc);
-    }, { messaging: down({ retry_at_ms: 5_012_000 }) });
-    vi.restoreAllMocks();
-    expect(shown).toContain("Messaging:  disconnected · castle · retry in 12s");
-    expect(shown.match(/os error 104/g)).toHaveLength(1);
-    expect(shown).toContain("Messaging error: IO error");
+    }, { messaging: active(2) });
+    expect(shown).toContain("Messaging:  active · 2 peers · castle");
   });
 
-  it("offers reconnect only while the relay is disconnected or unavailable", async () => {
+  it("offers reconnect only when the daemon accepts it", async () => {
     const offered: Record<string, boolean> = {};
-    for (const state of ["connected", "disconnected", "unavailable", "local_only", "disabled"]) {
+    for (const state of ["active", "inactive", "unavailable", "localOnly"]) {
       await runInteractive(freshConfig(), (screen) => {
         offered[state] = screen.render(120).join("\n").includes("Reconnect messaging now");
         press(screen, KEY.esc);
-      }, { messaging: { state, name: "castle" } });
+      }, { messaging: { state, name: "castle", connected_peers: state === "active" ? 1 : 0 } });
     }
-    expect(offered).toEqual({ connected: false, disconnected: true, unavailable: true, local_only: false, disabled: false });
+    expect(offered).toEqual({ active: true, inactive: false, unavailable: false, localOnly: false });
   });
 
-  it("requests a reconnect, reports it, and shows the refreshed status", async () => {
-    let state = "disconnected";
-    const reconnect = vi.fn(async () => { state = "connected"; });
+  it("requests a reconnect, reports it, and shows the refreshed peer count", async () => {
+    let peers = 0;
+    const reconnect = vi.fn(async () => { peers = 1; });
     const screens: string[] = [];
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
       screens.push(screen.render(120).join("\n"));
       if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
       else press(screen, KEY.esc);
-    }, { messaging: () => ({ state, name: "castle" }), messagingReconnect: reconnect });
+    }, { messaging: () => active(peers), messagingReconnect: reconnect });
     expect(reconnect).toHaveBeenCalledOnce();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining("Reconnect requested"), "info");
-    expect(screens[0]).toContain("disconnected");
-    expect(screens[1]).toContain("Messaging:  connected");
-    expect(screens[1]).not.toContain("Reconnect messaging now");
+    expect(screens[0]).toContain("active · 0 peers");
+    expect(screens[1]).toContain("Messaging:  active · 1 peer");
+    expect(screens[1]).toContain("Reconnect messaging now");
   });
 
   it.each([
@@ -530,7 +421,7 @@ describe("/famulus messaging status and reconnect", () => {
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
       if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
       else press(screen, KEY.esc);
-    }, { messaging: down(), messagingReconnect: async () => { throw error; } });
+    }, { messaging: active(), messagingReconnect: async () => { throw error; } });
     expect(notify).toHaveBeenCalledWith(expect.stringContaining(text), "error");
   });
 });

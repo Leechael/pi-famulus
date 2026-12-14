@@ -208,9 +208,9 @@ pub struct DaemonState {
 pub(crate) struct IntercomEntry {
     tx: mpsc::Sender<IntercomOp>,
     shutdown: tokio::sync::watch::Sender<bool>,
-    /// Bumped by reset_intercom_ports: the worker drops its port and
-    /// answers queued ops with E_INTERCOM_RESET. Keeping the entry (and
-    /// the worker) preserves wire order across the reset.
+    /// Bumped by reset_intercom_ports: the worker drops its port, answers
+    /// queued ops with E_INTERCOM_RESET, then publishes intercom_reset as the
+    /// completion fence. Keeping the worker preserves wire order.
     reset: tokio::sync::watch::Sender<u64>,
 }
 
@@ -974,7 +974,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         hello.kind,
         RequestKind::ClockStatus | RequestKind::ClockAdvance { .. }
     ) {
-        respond(&tx, &hello.id, handle_clock(&state, &hello.kind)).await;
+        respond(&tx, &hello.id, handle_clock(&state, &hello.kind).await).await;
         return;
     }
     #[cfg(feature = "test-clock")]
@@ -2102,7 +2102,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::Upgrade => respond(&tx, &id, handle_upgrade(&state, conn_id)).await,
         #[cfg(feature = "test-clock")]
         ref k @ (RequestKind::ClockStatus | RequestKind::ClockAdvance { .. }) => {
-            respond(&tx, &id, handle_clock(&state, k)).await
+            respond(&tx, &id, handle_clock(&state, k).await).await
         }
         #[cfg(feature = "test-clock")]
         RequestKind::DebugCrash => std::process::exit(101),
@@ -2134,7 +2134,7 @@ fn spawn_test_owner_watch(home: &std::path::Path) {
 
 /// Test-only: inspect or advance the manual clock (`test-clock` feature).
 #[cfg(feature = "test-clock")]
-fn handle_clock(
+async fn handle_clock(
     state: &Shared,
     req: &RequestKind,
 ) -> Result<crate::clock::ClockStatus, ProtoError> {
@@ -2146,7 +2146,14 @@ fn handle_clock(
         ));
     };
     let mut status = match req {
-        RequestKind::ClockAdvance { ms } => m.advance(*ms),
+        RequestKind::ClockAdvance { ms } => {
+            let status = m.advance(*ms);
+            if let Some(rt) = current_intercom_rt(state) {
+                rt.collect_ingress_for_test_clock().await
+                    .map_err(|message| ProtoError::new(E_INTERNAL, message))?;
+            }
+            status
+        },
         _ => m.status(),
     };
     status.dropped_oversized_frames = OVERSIZED_DROPPED.load(std::sync::atomic::Ordering::SeqCst);
@@ -3527,7 +3534,7 @@ fn handle_status(state: &Shared, _conn_id: u64) -> Result<StatusOk, ProtoError> 
     })
 }
 
-/// The bridge's relay link. Takes the state lock only to clone the bridge
+/// The bridge's mesh state. Takes the state lock only to clone the bridge
 /// slots, never while a slot lock is held.
 fn messaging_status(state: &Shared) -> MessagingStatus {
     let (rt_slot, error_slot) = {
@@ -3537,43 +3544,29 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
     let runtime = rt_slot.lock().unwrap().clone();
     match runtime {
         Some(rt) => {
-            let (state, error) = rt.relay_status();
-            let field =
-                |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+            let (mesh_state, connected_peers, error) = rt.messaging_status();
             MessagingStatus {
-                state: state.into(),
+                state: mesh_state.into(),
                 name: rt.cfg.display_name(),
+                connected_peers,
                 error,
-                retry_at_ms: rt.relay_retry_at(),
-                device_id: rt.enrolled_device_id(),
-                conflicts: rt
-                    .relay_conflicts()
-                    .iter()
-                    .map(|v| crate::proto::RelayConflict {
-                        id: field(v, "id"),
-                        name: field(v, "name"),
-                        owner: field(v, "owner"),
-                    })
-                    .collect(),
             }
         }
         None => {
             let error = error_slot.lock().unwrap().clone().unwrap_or_default();
             let disabled = error.starts_with("disabled by");
             MessagingStatus {
-                state: if disabled { "disabled" } else { "unavailable" }.into(),
+                state: if disabled { "inactive" } else { "unavailable" }.into(),
                 name: String::new(),
+                connected_peers: 0,
                 error: if disabled { String::new() } else { error },
-                retry_at_ms: None,
-                device_id: String::new(),
-                conflicts: Vec::new(),
             }
         }
     }
 }
 
-/// Wake the relay out of its backoff. Refuses when there is no relay to
-/// wake: messaging off, failed to start, or local-only.
+/// Wake mesh dialers out of backoff. Refuses when mesh is inactive,
+/// messaging failed to start, or messaging is local-only.
 fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
     let (rt_slot, error_slot) = {
         let st = state.lock().unwrap();
@@ -3583,10 +3576,16 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
     match runtime {
         Some(rt) if rt.cfg.local_only => Err(ProtoError::new(
             E_INTERCOM_DISABLED,
-            "messaging is local-only; there is no relay to reconnect",
+            "messaging is local-only; there is no mesh to reconnect",
         )),
         Some(rt) => {
-            rt.relay_reconnect_now();
+            if rt.mesh_is_inactive() {
+                return Err(ProtoError::new(
+                    E_INTERCOM_DISABLED,
+                    "mesh is inactive; there is nothing to reconnect",
+                ));
+            }
+            rt.mesh_reconnect_now();
             Ok(UnitOk {})
         }
         None => {
@@ -3675,9 +3674,10 @@ fn publish_bridge(
 }
 
 /// The bridge changed (restarted or stopped): existing ports belong to the
-/// old runtime. Push `intercom_reset` to their connections so the extension
-/// re-registers, as if its socket had closed, then close the ports. A
-/// supervision lease flip without a bridge restart leaves ports alone.
+/// old runtime. Signal each worker to close its old port, fence queued ops,
+/// then publish `intercom_reset` so the extension re-registers as if its
+/// socket had closed. A supervision lease flip without a restart leaves
+/// ports alone.
 async fn bridge_changed(
     state: &Shared,
     intercom: &Option<crate::intercom::Running>,
@@ -3689,43 +3689,19 @@ async fn bridge_changed(
 }
 
 async fn reset_intercom_ports(state: &Shared) {
-    let entries: Vec<(u64, IntercomEntry)> = {
+    let entries: Vec<IntercomEntry> = {
         // Both locks, brief: same order as enqueue_intercom_op. Entries
         // STAY in the map: each connection keeps its one worker, so wire
         // order survives the reset.
         let st = state.lock().unwrap();
         let guard = st.intercom_ports.lock().unwrap();
-        guard
-            .iter()
-            .map(|(id, e)| {
-                (
-                    *id,
-                    IntercomEntry {
-                        tx: e.tx.clone(),
-                        shutdown: e.shutdown.clone(),
-                        reset: e.reset.clone(),
-                    },
-                )
-            })
-            .collect()
+        guard.values().map(|e| IntercomEntry {
+            tx: e.tx.clone(),
+            shutdown: e.shutdown.clone(),
+            reset: e.reset.clone(),
+        }).collect()
     };
-    if entries.is_empty() {
-        return;
-    }
-    // Best-effort reset notice; the worker ALSO bumps the reset watch, so
-    // queued ops are answered deterministically even when this event is
-    // lost (full out-queue).
-    {
-        let st = state.lock().unwrap();
-        for (conn_id, _) in &entries {
-            if let Some(handle) = st.conns.get(conn_id) {
-                let _ = handle
-                    .tx
-                    .try_send(encode_event(&EventKind::IntercomReset {}));
-            }
-        }
-    }
-    for (_, entry) in entries {
+    for entry in entries {
         entry.reset.send_modify(|generation| *generation += 1);
     }
 }
@@ -3846,7 +3822,11 @@ fn enqueue_intercom_op(
     // Bumped on every bridge restart so the worker drops its (dead-runtime)
     // port and answers queued ops deterministically instead of racing a
     // replacement worker.
-    let (reset, reset_rx) = tokio::sync::watch::channel(0u64);
+    let (reset, mut reset_rx) = tokio::sync::watch::channel(0u64);
+    // Mark only the initial generation seen before spawning. A reset that
+    // lands after this point must remain visible even if the worker has not
+    // reached its first poll yet.
+    let _ = reset_rx.borrow_and_update();
     let out = handle.tx.clone();
     let worker_state = state.clone();
     tokio::spawn(intercom_worker(
@@ -3912,7 +3892,6 @@ async fn intercom_worker(
     let mut port_rt: Option<crate::intercom::Shared> = None;
     let (mut unpublished_tx, mut unpublished) = idle_watch();
     let _ = &unpublished_tx;
-    let _ = reset.borrow_and_update();
     loop {
         // (Re)create the port whenever the bridge runtime changed under it.
         let current = current_intercom_rt(&state);
@@ -3961,15 +3940,21 @@ async fn intercom_worker(
             Wake::Shutdown => break,
             Wake::Op(None) => break,
             Wake::Unpublished => {
-                // The session was unpublished remotely: tell the extension
-                // to re-register. Its next op lands on a fresh, unbound
-                // port and gets a clear error until it is restored.
-                let _ = out.try_send(encode_event(&EventKind::IntercomReset {}));
+                // The session was unpublished remotely. Close the old port
+                // before publishing the reset so observing the event fences
+                // this transition and the next op uses a fresh, unbound port.
                 if let Some(mut old) = port.take() {
                     let _ = old.close().await;
                 }
                 port_rt = None;
                 (unpublished_tx, unpublished) = idle_watch();
+                if out
+                    .send(encode_event(&EventKind::IntercomReset {}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
                 continue;
             }
             Wake::Reset => {
@@ -3997,6 +3982,16 @@ async fn intercom_worker(
                     {
                         break;
                     }
+                }
+                // Publish the reset only after the old port is closed and
+                // every pre-reset queued op is fenced. A client that observes
+                // this event can immediately register on the fresh runtime.
+                if out
+                    .send(encode_event(&EventKind::IntercomReset {}))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
                 continue;
             }
@@ -4095,8 +4090,8 @@ fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
 
 /// The running bridge restarts when its configuration changed and also when
 /// the loaded identity changed: `device.json`-only updates (re-enrollment, a
-/// new identity) never touch the configuration file, but the bridge's relay
-/// credential and device id came from the identity loaded at start.
+/// new identity) never touch the configuration file, but the bridge's device
+/// id came from the identity loaded at start.
 fn bridge_stale(
     current: &crate::intercom::Running,
     fresh: &crate::intercom::config::Config,
@@ -4105,18 +4100,21 @@ fn bridge_stale(
         return true;
     }
     identity_changed_since(&current.runtime.identity, &fresh.state_dir)
+        || mesh_identity_changed(current, &fresh.state_dir)
+}
+
+fn mesh_identity_changed(
+    current: &crate::intercom::Running,
+    state_dir: &std::path::Path,
+) -> bool {
+    current.runtime.mesh_identity_changed(state_dir)
 }
 fn identity_changed_since(
     current: &crate::intercom::config::Identity,
     state_dir: &std::path::Path,
 ) -> bool {
     match crate::intercom::config::Identity::load(state_dir) {
-        Ok(loaded) => {
-            loaded.device_id != current.device_id
-                || loaded.tenant_id != current.tenant_id
-                || loaded.credential != current.credential
-                || loaded.server != current.server
-        }
+        Ok(loaded) => loaded.device_id != current.device_id,
         Err(_) => false,
     }
 }
@@ -5462,22 +5460,16 @@ mod intercom_bridge_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let enrolled = crate::intercom::config::Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            credential: "credential-one".into(),
-            server: "https://relay.invalid".into(),
-            ..Default::default()
         };
         enrolled.save(&dir).unwrap();
         assert!(
             !identity_changed_since(&enrolled, &dir),
             "an unchanged device.json must not restart the bridge"
         );
-        // Re-enrollment rotates the credential and device id in device.json
-        // alone; the configuration file never changes.
+        // Re-enrollment rotates the device id in device.json alone; the
+        // configuration file never changes.
         let rotated = crate::intercom::config::Identity {
             device_id: uuid::Uuid::new_v4().to_string(),
-            credential: "credential-two".into(),
-            server: "https://relay.invalid".into(),
-            ..Default::default()
         };
         rotated.save(&dir).unwrap();
         assert!(
