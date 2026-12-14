@@ -2570,7 +2570,28 @@ fn mesh_reconnect_skips_dial_backoff() {
     );
     leaf.start();
     expect_dial("missing initial dial");
-    wait_peer_state(&leaf, "backoff");
+    // "backoff" is published before dialer_loop arms wake.notified() and
+    // clock.sleep("intercom-mesh-dial"). Wait for that sleeper on wall time so
+    // messaging_reconnect cannot lose the wakeup or step the frozen clock.
+    let armed_by = Instant::now() + TIMEOUT;
+    loop {
+        let status = common::clock_request(
+            &leaf.root.join("manager"),
+            json!({"type":"clock_status"}),
+        );
+        if status["pending"].as_array().is_some_and(|pending| {
+            pending
+                .iter()
+                .any(|timer| timer["label"] == "intercom-mesh-dial")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < armed_by,
+            "backoff sleeper never armed: {status}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 
     // Observe an actual second connection without advancing daemon time.
     // Reconnect resets the jitter range, so both retryAt values can be identical.
