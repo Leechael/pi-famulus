@@ -695,15 +695,24 @@ async fn policy_empty_delivery_page_does_not_back_off_new_work() {
 
         let (arrived, release) = f.faults.delivery_candidates.arm();
         arrived.await.unwrap();
+        // Arm the next scan before releasing the empty page so a denied-scan
+        // backoff would miss this 575ms window. Claim and websocket push stay
+        // on TEST_LIMIT; Windows FULL flushes made that path miss 575ms.
+        let (next_arrived, next_release) = f.faults.delivery_candidates.arm();
         release.send(true).unwrap();
-        tokio::task::yield_now().await;
 
         assert!(matches!(origin.call(device_send(
             &root, &sender.device, credential.as_bytes(), &f.device(), "after-empty-page",
         )).await.unwrap(), Outcome::Accepted { .. }));
-        let Push::Deliver(delivery) = timeout(
-            Duration::from_millis(575), recipient.next_push(),
-        ).await.unwrap().unwrap() else { panic!("expected promptly polled delivery") };
+        timeout(Duration::from_millis(575), next_arrived)
+            .await
+            .expect("empty delivery page waited for denied-scan backoff")
+            .unwrap();
+        next_release.send(true).unwrap();
+        let Push::Deliver(delivery) = timeout(TEST_LIMIT, recipient.next_push())
+            .await
+            .unwrap()
+            .unwrap() else { panic!("expected promptly polled delivery") };
         assert_eq!(delivery.routing.message_id, "after-empty-page");
         f.stop().await;
     }).await.unwrap();
