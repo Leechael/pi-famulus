@@ -3013,11 +3013,31 @@ fn mesh_early_receipt_before_ack_keeps_exact_message_id() {
     });
     let (sent, mut sender) = send_thread.join().expect("send RPC thread");
     assert_eq!(sent["message_id"], mid, "{sent}");
-    let receipt = sender.event_stepping(&root, "receipt", 5_000);
-    assert_eq!(receipt["message_id"], mid, "{receipt}");
-    assert_eq!(receipt["status"], "held", "{receipt}");
-    let status = sender.ok(json!({"op":"message_status","message_id":mid}));
-    assert_eq!(status["status"], "held", "{status}");
+    // The send ack is applied on the incoming task; the held receipt is queued
+    // to a worker. The plugin can observe held (or an earlier accepted ack)
+    // before consider() commits the ledger.
+    loop {
+        let receipt = sender.event_stepping(&root, "receipt", 5_000);
+        assert_eq!(receipt["message_id"], mid, "{receipt}");
+        match receipt["status"].as_str() {
+            Some("held") => break,
+            Some("accepted") => continue,
+            other => panic!("unexpected receipt status {other:?}: {receipt}"),
+        }
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = sender.ok(json!({"op":"message_status","message_id":mid}));
+        if status["status"] == "held" {
+            break;
+        }
+        assert_eq!(status["status"], "accepted", "{status}");
+        assert!(
+            Instant::now() < deadline,
+            "held receipt never committed: {status}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
