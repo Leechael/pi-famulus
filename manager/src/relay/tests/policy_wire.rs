@@ -421,7 +421,7 @@ impl Authorizer for DenyReceiptScan {
 
 #[tokio::test]
 async fn policy_denied_receipts_scan_one_page_per_poll() {
-    timeout(TEST_LIMIT, async {
+    let (f, checks, baseline, release, _origin) = timeout(TEST_LIMIT, async {
         let (temp, mesh) = Fixture::mesh();
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = EnrolledTenants::default();
@@ -459,10 +459,14 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
         drop(recipient);
         while f.events.recv().await != Some(Phase::ConnectionEnded) {}
 
-        let db = rusqlite::Connection::open(&f.db).unwrap();
+        let mut db = rusqlite::Connection::open(&f.db).unwrap();
+        db.busy_timeout(Duration::from_secs(2)).unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
         for index in 0..64 {
             let message_id = format!("receipt-scan-{index:03}");
-            db.execute(
+            tx.execute(
                 "INSERT INTO messages(
                     tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
@@ -481,7 +485,7 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
                  FROM messages WHERE message_id = 'receipt-scan-seed'",
                 [&message_id],
             ).unwrap();
-            db.execute(
+            tx.execute(
                 "INSERT INTO message_events(
                     tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
                     origin_device_id, recipient_proof
@@ -492,53 +496,58 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
                 [&message_id],
             ).unwrap();
         }
+        tx.commit().unwrap();
         drop(db);
 
         let baseline = f.faults.receipt_candidate_calls.load(Ordering::Relaxed);
         let (arrived, release) = f.faults.receipt_candidates.arm();
-        let _origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
+        let origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
         arrived.await.unwrap();
-        let (delivery_arrived, delivery_release) = f.faults.delivery_candidates.arm();
-        tokio::time::pause();
-        release.send(true).unwrap();
-        while checks.load(Ordering::Relaxed) < 64 {
-            tokio::task::yield_now().await;
-        }
-        delivery_arrived.await.unwrap();
-        assert_eq!(checks.load(Ordering::Relaxed), 64);
-        assert_eq!(
-            f.faults.receipt_candidate_calls.load(Ordering::Relaxed),
-            baseline + 1,
-            "receipt scan fetched more than one page in one poll",
-        );
-
-        let (second_arrived, second_release) = f.faults.receipt_candidates.arm();
-        delivery_release.send(true).unwrap();
-        tokio::time::advance(Duration::from_millis(250)).await;
-        second_arrived.await.unwrap();
-        let (second_delivery_arrived, second_delivery_release) = f.faults.delivery_candidates.arm();
-        second_release.send(true).unwrap();
-        while checks.load(Ordering::Relaxed) < 65 {
-            tokio::task::yield_now().await;
-        }
-        second_delivery_arrived.await.unwrap();
-        let completed_calls = f.faults.receipt_candidate_calls.load(Ordering::Relaxed);
-        let (rescan_arrived, rescan_release) = f.faults.receipt_candidates.arm();
-        second_delivery_release.send(true).unwrap();
-        tokio::time::advance(Duration::from_millis(750)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(checks.load(Ordering::Relaxed), 65);
-        assert_eq!(
-            f.faults.receipt_candidate_calls.load(Ordering::Relaxed),
-            completed_calls,
-            "completed denied receipt scan ignored backoff",
-        );
-        tokio::time::advance(Duration::from_millis(250)).await;
-        rescan_arrived.await.unwrap();
-        rescan_release.send(true).unwrap();
-        tokio::time::resume();
-        f.stop().await;
+        (f, checks, baseline, release, origin)
     }).await.unwrap();
+
+    // Keep tokio::time::timeout outside the paused-clock section so auto-advance
+    // while spawn_blocking SQLite queries run cannot trip TEST_LIMIT.
+    let (delivery_arrived, delivery_release) = f.faults.delivery_candidates.arm();
+    tokio::time::pause();
+    release.send(true).unwrap();
+    while checks.load(Ordering::Relaxed) < 64 {
+        tokio::task::yield_now().await;
+    }
+    delivery_arrived.await.unwrap();
+    assert_eq!(checks.load(Ordering::Relaxed), 64);
+    assert_eq!(
+        f.faults.receipt_candidate_calls.load(Ordering::Relaxed),
+        baseline + 1,
+        "receipt scan fetched more than one page in one poll",
+    );
+
+    let (second_arrived, second_release) = f.faults.receipt_candidates.arm();
+    delivery_release.send(true).unwrap();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    second_arrived.await.unwrap();
+    let (second_delivery_arrived, second_delivery_release) = f.faults.delivery_candidates.arm();
+    second_release.send(true).unwrap();
+    while checks.load(Ordering::Relaxed) < 65 {
+        tokio::task::yield_now().await;
+    }
+    second_delivery_arrived.await.unwrap();
+    let completed_calls = f.faults.receipt_candidate_calls.load(Ordering::Relaxed);
+    let (rescan_arrived, rescan_release) = f.faults.receipt_candidates.arm();
+    second_delivery_release.send(true).unwrap();
+    tokio::time::advance(Duration::from_millis(750)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(checks.load(Ordering::Relaxed), 65);
+    assert_eq!(
+        f.faults.receipt_candidate_calls.load(Ordering::Relaxed),
+        completed_calls,
+        "completed denied receipt scan ignored backoff",
+    );
+    tokio::time::advance(Duration::from_millis(250)).await;
+    rescan_arrived.await.unwrap();
+    rescan_release.send(true).unwrap();
+    tokio::time::resume();
+    timeout(TEST_LIMIT, f.stop()).await.unwrap();
 }
 
 struct DenyFirstReceipt;
@@ -894,7 +903,7 @@ impl Authorizer for DynamicDeliveryGate {
 
 #[tokio::test]
 async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy() {
-    timeout(TEST_LIMIT, async {
+    let (f, allow, checks, _origin, mut recipient) = timeout(TEST_LIMIT, async {
         let (temp, mesh) = Fixture::mesh();
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = EnrolledTenants::default();
@@ -920,12 +929,48 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
             }
         }).await.unwrap();
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
-        for index in 0..64 {
+        assert!(matches!(origin.call(device_send(
+            &root, &sender.device, credential.as_bytes(), &f.device(), "denied-000",
+        )).await.unwrap(), Outcome::Accepted { status, .. } if status == "queued"));
+        let mut db = rusqlite::Connection::open(&f.db).unwrap();
+        db.busy_timeout(Duration::from_secs(2)).unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        for index in 1..64 {
             let message_id = format!("denied-{index:03}");
-            assert!(matches!(origin.call(device_send(
-                &root, &sender.device, credential.as_bytes(), &f.device(), &message_id,
-            )).await.unwrap(), Outcome::Accepted { status, .. } if status == "queued"));
+            tx.execute(
+                "INSERT INTO messages(
+                    tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms, attempts,
+                    delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
+                    receipt_cursor_event_id
+                 ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms, attempts,
+                    delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
+                    receipt_cursor_event_id
+                 FROM messages WHERE message_id = 'denied-000'",
+                [&message_id],
+            ).unwrap();
+            tx.execute(
+                "INSERT INTO message_events(
+                    tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id, recipient_proof
+                 ) SELECT tenant_id, ?1, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id, recipient_proof
+                 FROM message_events
+                 WHERE message_id = 'denied-000' AND status = 'queued'",
+                [&message_id],
+            ).unwrap();
         }
+        tx.commit().unwrap();
+        drop(db);
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         timeout(Duration::from_secs(2), async {
@@ -933,22 +978,26 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
                 tokio::task::yield_now().await;
             }
         }).await.unwrap();
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(250)).await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(750)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(checks.load(Ordering::Relaxed), 64,
-            "all-denied queue was rescanned before continuation backoff elapsed");
-
-        allow.store(true, Ordering::Relaxed);
-        tokio::time::advance(Duration::from_millis(250)).await;
-        let Push::Deliver(delivery) = timeout(Duration::from_secs(3), recipient.next_push()).await.unwrap().unwrap()
-        else { panic!("expected delivery after dynamic policy allowance") };
-        assert_eq!(delivery.routing.message_id, "denied-000");
-        tokio::time::resume();
-        f.stop().await;
+        (f, allow, checks, origin, recipient)
     }).await.unwrap();
+
+    // Keep tokio::time::timeout outside the paused-clock section so auto-advance
+    // while spawn_blocking SQLite queries run cannot trip TEST_LIMIT.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(750)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(checks.load(Ordering::Relaxed), 64,
+        "all-denied queue was rescanned before continuation backoff elapsed");
+
+    allow.store(true, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::time::resume();
+    let Push::Deliver(delivery) = timeout(Duration::from_secs(3), recipient.next_push()).await.unwrap().unwrap()
+    else { panic!("expected delivery after dynamic policy allowance") };
+    assert_eq!(delivery.routing.message_id, "denied-000");
+    timeout(TEST_LIMIT, f.stop()).await.unwrap();
 }
 
 struct GateDeliveries {
