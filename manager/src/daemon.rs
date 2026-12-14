@@ -2616,6 +2616,11 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
             }),
         );
         let mut entry = TaskEntry::new_running(record, parts, output, q.timeout_ms);
+        // Admission starts the process, not a new task. Keep the channel
+        // that foreground waiters subscribed to while the shell was queued.
+        if let Some(queued) = st.registry.tasks.get(&q.task_id) {
+            entry.status_tx = queued.status_tx.clone();
+        }
         if q.kind == TaskKind::Monitor {
             entry.watchers.insert(q.conn_id);
             if let Some(h) = st.conns.get(&q.conn_id) {
@@ -2889,49 +2894,26 @@ async fn handle_wait(
     task_id: &str,
     budget_ms: u64,
 ) -> Result<WaitOk, ProtoError> {
-    let mut rx = {
-        let st = state.lock().unwrap();
-        let acc = access_for(&st, conn_id);
-        let e = st.registry.visible(task_id, &acc)?;
-        if e.record.status.is_terminal() {
-            return Ok(WaitOk {
-                done: true,
-                exit_code: e.record.exit_code,
-            });
-        }
-        e.status_tx.subscribe()
-    };
-    // Re-check after subscribing (finalize may have raced the subscribe).
-    if rx.borrow().is_terminal() {
-        let ec = state
-            .lock()
-            .unwrap()
-            .registry
-            .tasks
-            .get(task_id)
-            .and_then(|e| e.record.exit_code);
-        return Ok(WaitOk {
-            done: true,
-            exit_code: ec,
-        });
-    }
-    // §3.3: wait is a *budget* wait — on expiry the task keeps running.
+    // A watch notification (including channel closure) is only a reason to
+    // recheck the registry. Subscribe under the same lock as the status read
+    // so we cannot miss an exit, and keep one deadline across rechecks.
     let deadline = tokio::time::sleep(Duration::from_millis(budget_ms));
     tokio::pin!(deadline);
     loop {
-        tokio::select! {
-            changed = rx.changed() => {
-                if changed.is_err() || rx.borrow().is_terminal() {
-                    let ec = state
-                        .lock()
-                        .unwrap()
-                        .registry
-                        .tasks
-                        .get(task_id)
-                        .and_then(|e| e.record.exit_code);
-                    return Ok(WaitOk { done: true, exit_code: ec });
-                }
+        let mut rx = {
+            let st = state.lock().unwrap();
+            let acc = access_for(&st, conn_id);
+            let e = st.registry.visible(task_id, &acc)?;
+            if e.record.status.is_terminal() {
+                return Ok(WaitOk {
+                    done: true,
+                    exit_code: e.record.exit_code,
+                });
             }
+            e.status_tx.subscribe()
+        };
+        tokio::select! {
+            _ = rx.changed() => {}
             _ = &mut deadline => return Ok(WaitOk { done: false, exit_code: None }),
         }
     }
@@ -5314,6 +5296,86 @@ mod tests {
                 ended_clean: false,
             },
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_shell_wait_keeps_its_budget_if_the_channel_closes() {
+        let home = std::env::temp_dir();
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let id = "sh_qbudget";
+        let replace_entry = |pid| {
+            let record = sample_shell(&home, id, pid, pid == 0);
+            let output = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            let entry = TaskEntry::bare(record, output);
+            state.lock().unwrap().registry.tasks.insert(id.into(), entry);
+        };
+        replace_entry(0);
+        let start = tokio::time::Instant::now();
+        let (wait, ()) = tokio::join!(
+            biased;
+            handle_wait(&state, 1, id, 100),
+            async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                // Simulate losing the old sender while the task is still live.
+                replace_entry(123);
+            }
+        );
+        assert!(!wait.unwrap().done);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_shell_wait_returns_the_real_exit_after_admission() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-qwait-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        for code in [0, 7] {
+            let id = format!("sh_qwait_{code}");
+            let out_path = registry::task_output_path(&home, "sess", &id);
+            std::fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+            let shell = QueuedShell {
+                task_id: id.clone(),
+                session_id: "sess".into(),
+                conn_id: 1,
+                kind: TaskKind::Shell,
+                command: format!("printf hello; exit {code}"),
+                cwd: home.to_string_lossy().into_owned(),
+                env: HashMap::new(),
+                timeout_ms: None,
+                origin: None,
+                key: None,
+                label: None,
+                out_path,
+                queued_at_ms: now_ms(),
+            };
+            enqueue_shell(&state, shell).unwrap();
+
+            // Poll wait first, then admit without yielding to the runner's exit watcher.
+            let wait = handle_wait(&state, 1, &id, 10_000);
+            tokio::pin!(wait);
+            tokio::select! {
+                biased;
+                _ = &mut wait => panic!("queued task finished before admission"),
+                _ = std::future::ready(()) => handle_admit_queued(&state, 1, &id).unwrap(),
+            };
+            let result = wait.await.unwrap();
+            assert!(result.done);
+            assert_eq!(result.exit_code, Some(code));
+            assert_eq!(handle_output(&state, 1, &id, 0, 100).unwrap().chunk, "hello");
+        }
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[tokio::test]

@@ -41,6 +41,7 @@ import {
   timedOutStatus,
   SHELL_MAX_BYTES,
   SHELL_MAX_LINES,
+  waitForShell,
   withAbort,
 } from "./shell-exec";
 
@@ -390,7 +391,7 @@ export function createBashOverride(
       // Foreground: wait up to the budget, then move to background.
       let waitResult;
       try {
-        waitResult = await withAbort(client.wait(start.task_id, deps.config.foregroundBudgetMs), signal, () => {
+        waitResult = await withAbort(waitForShell(client, start.task_id, deps.config.foregroundBudgetMs), signal, () => {
           client.stop(start.task_id, "tool").catch(() => {});
         });
       } catch (err) {

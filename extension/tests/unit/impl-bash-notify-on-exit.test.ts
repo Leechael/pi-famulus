@@ -65,6 +65,23 @@ describe("parent bash markNotifyOnExit", () => {
     expect(deps.markNotifyOnExit).toHaveBeenCalledWith("sh_parent01");
   });
 
+  it("backgrounds the original task if admission looks like a null exit but output is still running", async () => {
+    const client = fakeClient({
+      start: vi.fn(async () => ({ task_id: "sh_parent01", pid: 0 })),
+      wait: vi.fn(async () => ({ done: true, exit_code: null })),
+      output: vi.fn(async () => ({
+        chunk: "", next_cursor: 0, status: "running", exit_code: null, total_size: 0,
+      })),
+    });
+    const deps = makeDeps(client);
+    const tool = createBashOverride(deps);
+    const result = await tool.execute("tc", { command: "echo hello" }, undefined, undefined, ctx);
+    expect(result.details).toMatchObject({ backgrounded: true, task_id: "sh_parent01" });
+    expect(deps.markNotifyOnExit).toHaveBeenCalledExactlyOnceWith("sh_parent01");
+    expect(client.start).toHaveBeenCalledTimes(1);
+    expect(client.stop).not.toHaveBeenCalled();
+  });
+
   it("marks notify when the foreground budget expires (auto-background)", async () => {
     const client = fakeClient({
       wait: vi.fn(async () => ({ done: false })),

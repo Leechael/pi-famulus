@@ -75,6 +75,21 @@ describe("child bash (no-background variant)", () => {
     expect((result.details as { task_id?: string }).task_id).toBe("sh_test1234");
   });
 
+  it("keeps waiting on the same queued shell if admission looks like a null exit", async () => {
+    const client = fakeClient();
+    vi.mocked(client.start).mockResolvedValueOnce({ task_id: "sh_test1234", pid: 0 });
+    vi.mocked(client.wait).mockResolvedValueOnce({ done: true, exit_code: null });
+    vi.mocked(client.output).mockResolvedValueOnce({
+      chunk: "", next_cursor: 0, status: "running", exit_code: null, total_size: 0,
+    });
+    const tool = createChildBashTool(makeDeps(client));
+    const result = await tool.execute("tc", { command: "echo hello" }, undefined, undefined, ctx);
+    expect(result.content[0]).toMatchObject({ text: "hello\n" });
+    expect(client.wait).toHaveBeenCalledTimes(2);
+    expect(client.start).toHaveBeenCalledTimes(1);
+    expect(client.stop).not.toHaveBeenCalled();
+  });
+
   it("throws on non-zero exit with the output attached", async () => {
     const client = fakeClient({
       wait: vi.fn(async () => ({ done: true, exit_code: 3 })),

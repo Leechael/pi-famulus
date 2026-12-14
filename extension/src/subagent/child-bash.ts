@@ -37,6 +37,7 @@ import {
   timedOutStatus,
   SHELL_MAX_BYTES,
   SHELL_MAX_LINES,
+  waitForShell,
   withAbort,
 } from "../shell-exec";
 
@@ -146,7 +147,7 @@ export function createChildBashTool(
               ? WAIT_SLICE_MS
               : Math.min(WAIT_SLICE_MS, Math.max(1, deadline - clock.now()));
           try {
-            waitResult = await withAbort(client.wait(start.task_id, budget), signal, () => {
+            waitResult = await withAbort(waitForShell(client, start.task_id, budget), signal, () => {
               client.stop(start.task_id, "tool").catch(() => {});
             });
           } catch (err) {
