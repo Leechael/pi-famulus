@@ -18,7 +18,7 @@ function run(record: Partial<TaskRecord>, params: { command: string; timeout?: n
     ensureAvailable: vi.fn(async () => true),
     start: vi.fn(async () => ({ task_id: "sh_1", pid: 1 })),
     wait: vi.fn(async () => ({ done: true, exit_code: null })),
-    output: vi.fn(async () => ({ chunk: "generating...\n", next_cursor: 14, status: outputStatus, exit_code: null, total_size: 14 })),
+    output: vi.fn(async () => ({ chunk: "generating...\n", next_cursor: 14, status: outputStatus, exit_code: record.exit_code ?? null, total_size: 14 })),
     list: vi.fn(async () => [{ task_id: "sh_1", status: "killed", exit_code: null, ...record }]),
     stop: vi.fn(async () => {}),
   } as unknown as ManagerClient;
@@ -47,6 +47,11 @@ describe("bash on the manager path, command killed", () => {
   it("returns a completed task with no exit code as a success", async () => {
     const res = await run({ status: "completed" }, { command: "./gen.sh" }, "completed");
     expect((res.content[0] as { text: string }).text).toContain("generating...");
+  });
+
+  it("uses the actual exit if a shell failed between a premature null exit and the output probe", async () => {
+    const result = await run({ status: "failed", exit_code: 7 }, { command: "./gen.sh" }, "failed");
+    expect(result).toMatchObject({ isError: true, structuredContent: { exit_code: 7 } });
   });
 
   it("reports any other kill as killed, with the signal", async () => {

@@ -5,7 +5,7 @@
 import type { BashToolDetails } from "@earendil-works/pi-coding-agent";
 import { shellStartStatus } from "./shell-start";
 import { truncateTail } from "./format";
-import type { ManagerClient } from "./manager-client";
+import type { ManagerClient, WaitResponse } from "./manager-client";
 import { fill } from "./prompts.generated";
 
 export const SHELL_MAX_LINES = 2000;
@@ -54,6 +54,18 @@ export function withAbort<T>(
       },
     );
   });
+}
+
+/** Older managers can close a queued task's wait channel on admission.
+ * Check a null exit against the task itself before reporting a kill. */
+export async function waitForShell(client: ManagerClient, taskId: string, budgetMs: number): Promise<WaitResponse> {
+  const result = await client.wait(taskId, budgetMs);
+  if (!result.done || result.exit_code != null) return result;
+
+  const probe = await client.output(taskId, 0, 1);
+  if (probe.status === "running") return { done: false };
+  // The process may have exited between the premature wait and this probe.
+  return { done: true, exit_code: probe.exit_code };
 }
 
 export interface CollectedOutput {
