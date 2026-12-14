@@ -1057,8 +1057,9 @@ async fn sqlite_store_retries_whole_transaction_after_busy() {
 async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
     let path = TestPath::new("concurrent-cap");
     let clock = clock_at(1_000);
+    const CAP: usize = 20;
     let policy = Policy {
-        per_session_cap: 20,
+        per_session_cap: CAP,
         ..Policy::default()
     };
     let store = SqliteStore::open(&path.0, clock.clone(), policy.clone())
@@ -1109,34 +1110,31 @@ async fn sqlite_store_concurrent_submissions_cannot_exceed_cap() {
         "domain transaction did not wait at BEGIN IMMEDIATE"
     );
 
-    let outcomes = futures_util::future::join_all((0..40).map(|index| {
-        let store = if index % 2 == 0 {
-            first.clone()
-        } else {
-            second.clone()
-        };
-        let sender = sender.clone();
-        async move {
-            store
-                .submit(
-                    &sender,
-                    message(&format!("concurrent-{index}"), "pi/recipient", b"opaque"),
-                )
-                .await
+    // Race both independent writers for the last slot. With a full queue of
+    // writes on each connection, one can monopolize the WAL writer lock across
+    // enough slow FULL commits to exhaust the other's busy timeout.
+    let submit = |index| {
+        let store = if index % 2 == 0 { &first } else { &second };
+        store.submit(
+            &sender,
+            message(&format!("concurrent-{index}"), "pi/recipient", b"opaque"),
+        )
+    };
+    let last_slot = CAP - 1;
+    for index in 0..last_slot {
+        submit(index).await.unwrap();
+    }
+    let outcomes = futures_util::future::join_all((last_slot..2 * CAP).map(submit)).await;
+    let mut admitted = 0;
+    let mut rejected = 0;
+    for (index, outcome) in (last_slot..).zip(outcomes) {
+        match outcome {
+            Ok(_) => admitted += 1,
+            Err(StoreError::Capacity) => rejected += 1,
+            Err(e) => panic!("unexpected error for concurrent-{index}: {e:?}"),
         }
-    }))
-    .await;
-    assert_eq!(
-        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
-        20
-    );
-    assert_eq!(
-        outcomes
-            .iter()
-            .filter(|outcome| **outcome == Err(StoreError::Capacity))
-            .count(),
-        20
-    );
+    }
+    assert_eq!((admitted, rejected), (1, CAP));
 }
 
 #[tokio::test]
