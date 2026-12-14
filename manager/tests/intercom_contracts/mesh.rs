@@ -2549,41 +2549,34 @@ fn mesh_reconnect_skips_dial_backoff() {
     let root = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let expect_dial = |why: &str| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match listener.accept() {
+                Ok(_) => return, // Drop the socket so the handshake fails.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("accept: {e}"),
+            }
+            assert!(Instant::now() < deadline, "{why}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
     configure_mesh(
         &leaf,
-        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:1'\n",
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n"),
     );
     leaf.start();
-    let deadline = leaf.deadline(TIMEOUT);
-    loop {
-        let status = daemon_status(&leaf);
-        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
-        if peers.iter().any(|p| p["state"] == "backoff") {
-            break;
-        }
-        assert!(deadline.alive(), "never backed off: {status}");
-        leaf.tick_within(&deadline);
-    }
-    let before = daemon_status(&leaf);
-    let retry_before = before["mesh"]["peers"][0]["retryAt"].clone();
+    expect_dial("missing initial dial");
+    wait_peer_state(&leaf, "backoff");
+
+    // Observe an actual second connection without advancing daemon time.
+    // Reconnect resets the jitter range, so both retryAt values can be identical.
     let mut conn = manager_conn(&leaf);
     conn.request_ok(json!({"type":"messaging_reconnect"}));
-    // Do not advance daemon time: the reconnect request itself must wake the
-    // dialer instead of waiting for the frozen backoff timer.
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let after = daemon_status(&leaf);
-        let retry = &after["mesh"]["peers"][0]["retryAt"];
-        let connecting = after["mesh"]["peers"][0]["state"] == "connecting";
-        if connecting || retry != &retry_before {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reconnect did not skip backoff without a clock advance: {after}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    expect_dial("reconnect did not skip backoff without a clock advance");
 }
 
 #[test]
