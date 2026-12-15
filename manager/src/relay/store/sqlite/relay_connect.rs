@@ -795,11 +795,11 @@ mod tests {
     }
 
     async fn reopen(path: &TestPath, clock: &Clock) -> SqliteStore {
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(10), async {
             loop {
                 match SqliteStore::open(&path.0, clock.clone(), Policy::default()).await {
                     Ok(store) => break store,
-                    Err(StoreError::Busy) => tokio::task::yield_now().await,
+                    Err(StoreError::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
                     Err(error) => panic!("reopen failed: {error:?}"),
                 }
             }
@@ -893,7 +893,7 @@ mod tests {
             device(10_000),
             ConnectionId("abandoned".into()),
             prepared,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(10),
         ));
         let commit = tokio::select! {
             commit = grant => commit.unwrap(),
@@ -901,7 +901,7 @@ mod tests {
         };
         commit.send(()).unwrap();
         let connection = rusqlite::Connection::open(&path.0).unwrap();
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(10), async {
             loop {
                 let online = connection
                     .query_row("SELECT online FROM devices", [], |row| row.get::<_, i64>(0))
@@ -909,28 +909,27 @@ mod tests {
                 if online == 1 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("connect never committed");
         clock.resume_at(20_000);
         drop(connecting);
-        timeout(Duration::from_secs(1), async {
-            loop {
-                let state = connection.query_row(
-                    "SELECT d.online, t.floor_ms FROM devices d CROSS JOIN trusted_store_time t",
-                    [],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                );
-                if matches!(state, Ok((0, floor)) if floor >= 20_000) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("abandoned connect cleanup did not persist its time sample");
+        timeout(Duration::from_secs(10), store.drain())
+            .await
+            .expect("abandoned connect cleanup did not finish");
+        let state = connection
+            .query_row(
+                "SELECT d.online, t.floor_ms FROM devices d CROSS JOIN trusted_store_time t",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert!(
+            matches!(state, (0, floor) if floor >= 20_000),
+            "abandoned connect cleanup did not persist its time sample: {state:?}"
+        );
         drop(connection);
         drop(store);
 

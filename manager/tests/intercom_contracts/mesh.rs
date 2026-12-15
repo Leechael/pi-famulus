@@ -2549,41 +2549,55 @@ fn mesh_reconnect_skips_dial_backoff() {
     let root = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let expect_dial = |why: &str| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match listener.accept() {
+                Ok(_) => return, // Drop the socket so the handshake fails.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("accept: {e}"),
+            }
+            assert!(Instant::now() < deadline, "{why}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
     configure_mesh(
         &leaf,
-        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:1'\n",
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n"),
     );
     leaf.start();
-    let deadline = leaf.deadline(TIMEOUT);
+    expect_dial("missing initial dial");
+    // "backoff" is published before dialer_loop arms wake.notified() and
+    // clock.sleep("intercom-mesh-dial"). Wait for that sleeper on wall time so
+    // messaging_reconnect cannot lose the wakeup or step the frozen clock.
+    let armed_by = Instant::now() + TIMEOUT;
     loop {
-        let status = daemon_status(&leaf);
-        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
-        if peers.iter().any(|p| p["state"] == "backoff") {
+        let status = common::clock_request(
+            &leaf.root.join("manager"),
+            json!({"type":"clock_status"}),
+        );
+        if status["pending"].as_array().is_some_and(|pending| {
+            pending
+                .iter()
+                .any(|timer| timer["label"] == "intercom-mesh-dial")
+        }) {
             break;
         }
-        assert!(deadline.alive(), "never backed off: {status}");
-        leaf.tick_within(&deadline);
+        assert!(
+            Instant::now() < armed_by,
+            "backoff sleeper never armed: {status}"
+        );
+        thread::sleep(Duration::from_millis(5));
     }
-    let before = daemon_status(&leaf);
-    let retry_before = before["mesh"]["peers"][0]["retryAt"].clone();
+
+    // Observe an actual second connection without advancing daemon time.
+    // Reconnect resets the jitter range, so both retryAt values can be identical.
     let mut conn = manager_conn(&leaf);
     conn.request_ok(json!({"type":"messaging_reconnect"}));
-    // Do not advance daemon time: the reconnect request itself must wake the
-    // dialer instead of waiting for the frozen backoff timer.
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let after = daemon_status(&leaf);
-        let retry = &after["mesh"]["peers"][0]["retryAt"];
-        let connecting = after["mesh"]["peers"][0]["state"] == "connecting";
-        if connecting || retry != &retry_before {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reconnect did not skip backoff without a clock advance: {after}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    expect_dial("reconnect did not skip backoff without a clock advance");
 }
 
 #[test]
@@ -2999,11 +3013,31 @@ fn mesh_early_receipt_before_ack_keeps_exact_message_id() {
     });
     let (sent, mut sender) = send_thread.join().expect("send RPC thread");
     assert_eq!(sent["message_id"], mid, "{sent}");
-    let receipt = sender.event_stepping(&root, "receipt", 5_000);
-    assert_eq!(receipt["message_id"], mid, "{receipt}");
-    assert_eq!(receipt["status"], "held", "{receipt}");
-    let status = sender.ok(json!({"op":"message_status","message_id":mid}));
-    assert_eq!(status["status"], "held", "{status}");
+    // The send ack is applied on the incoming task; the held receipt is queued
+    // to a worker. The plugin can observe held (or an earlier accepted ack)
+    // before consider() commits the ledger.
+    loop {
+        let receipt = sender.event_stepping(&root, "receipt", 5_000);
+        assert_eq!(receipt["message_id"], mid, "{receipt}");
+        match receipt["status"].as_str() {
+            Some("held") => break,
+            Some("accepted") => continue,
+            other => panic!("unexpected receipt status {other:?}: {receipt}"),
+        }
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = sender.ok(json!({"op":"message_status","message_id":mid}));
+        if status["status"] == "held" {
+            break;
+        }
+        assert_eq!(status["status"], "accepted", "{status}");
+        assert!(
+            Instant::now() < deadline,
+            "held receipt never committed: {status}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
