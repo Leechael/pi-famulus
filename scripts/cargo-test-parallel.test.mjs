@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { SOLO, defaultJobs, run, runDoctests, schedule, testBinaries } from './cargo-test-parallel.mjs';
+import { SOLO, defaultJobs, run, runDoctests, runWithRetries, schedule, testBinaries } from './cargo-test-parallel.mjs';
 
 const artifact = (name, kind, test, executable) => JSON.stringify({
   reason: 'compiler-artifact', target: { name, kind: [kind], src_path: `/m/${name}.rs` }, profile: { test }, executable,
@@ -105,4 +105,49 @@ test('a hung binary is killed and reported with its output and a process snapsho
   assert.ok(result.seconds < 30, `took ${result.seconds}s`);
   assert.match(result.output, /has been running for over 60 seconds/);
   assert.match(result.output, /timed out after 1s; state before the kill:\n--- processes\n/);
+});
+
+test('runWithRetries marks flaky passes, respects retry cap, and never retries timeouts', async () => {
+  const binary = { name: 'intercom', kind: 'test', src: '/m/intercom.rs', executable: '/bin/true' };
+  let calls = 0;
+  const clean = await runWithRetries(binary, {
+    retries: 1,
+    runner: async () => { calls++; return { ...binary, code: 0, signal: null, error: null, timedOut: false, seconds: 1, output: '' }; },
+  });
+  assert.equal(calls, 1);
+  assert.equal(clean.attempts, 1);
+  assert.equal(clean.flaky, false);
+
+  calls = 0;
+  const flaky = await runWithRetries(binary, {
+    retries: 1,
+    runner: async () => {
+      calls++;
+      return { ...binary, code: calls === 1 ? 101 : 0, signal: null, error: null, timedOut: false, seconds: 1, output: '' };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(flaky.attempts, 2);
+  assert.equal(flaky.flaky, true);
+  assert.equal(flaky.code, 0);
+
+  calls = 0;
+  const hardFail = await runWithRetries(binary, {
+    retries: 1,
+    runner: async () => { calls++; return { ...binary, code: 101, signal: null, error: null, timedOut: false, seconds: 1, output: '' }; },
+  });
+  assert.equal(calls, 2);
+  assert.equal(hardFail.attempts, 2);
+  assert.equal(hardFail.flaky, false);
+  assert.equal(hardFail.code, 101);
+
+  calls = 0;
+  const timedOut = await runWithRetries(binary, {
+    retries: 2,
+    runner: async () => { calls++; return { ...binary, code: null, signal: 'SIGKILL', error: null, timedOut: true, seconds: 1, output: '' }; },
+  });
+  assert.equal(calls, 1);
+  assert.equal(timedOut.attempts, 1);
+  assert.equal(timedOut.flaky, false);
+  assert.equal(timedOut.timedOut, true);
 });

@@ -176,9 +176,35 @@ const actions = process.env.GITHUB_ACTIONS === 'true';
 const label = b => `${b.kind === 'bin' ? 'unittests' : 'tests'} ${relative(manager, b.src).replaceAll('\\', '/')}`;
 const passed = r => r.code === 0 && !r.signal && !r.error && !r.timedOut;
 
+/**
+ * Run a test binary with optional retries on non-timeout failure.
+ * Hangs/timeouts are never retried because they indicate a stuck process.
+ */
+export async function runWithRetries(
+  binary,
+  { args = [], timeoutS = TIMEOUT_S, retries = 0, runner = run, warn = console.warn } = {},
+) {
+  const maxAttempts = 1 + Math.max(0, retries);
+  let lastResult;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    lastResult = await runner(binary, args, timeoutS);
+    if (passed(lastResult)) {
+      const flaky = attempt > 1;
+      if (flaky && actions) {
+        warn(`::warning::Flaky test binary ${binary.name} passed on attempt ${attempt}`);
+      }
+      return { ...lastResult, attempts: attempt, flaky };
+    }
+    if (lastResult.timedOut) {
+      return { ...lastResult, attempts: attempt, flaky: false };
+    }
+  }
+  return { ...lastResult, attempts: maxAttempts, flaky: false };
+}
+
 function report(r) {
   const why = r.timedOut ? `timed out after ${TIMEOUT_S}s` : r.error?.message ?? (r.signal ? `signal ${r.signal}` : `exit ${r.code}`);
-  const status = passed(r) ? 'ok' : `FAILED (${why})`;
+  const status = passed(r) ? (r.flaky ? `ok (flaky, attempt ${r.attempts})` : 'ok') : `FAILED (${why})`;
   const title = `${label(r)}: ${status} in ${r.seconds.toFixed(1)}s`;
   // Failures stay expanded so the log opens on them.
   if (actions && passed(r)) process.stdout.write(`::group::${title}\n${r.output}\n::endgroup::\n`);
@@ -201,10 +227,11 @@ async function pool(items, jobs, each) {
 async function main(args) {
   live = true;
   const jobs = Number(process.env.PI_FAMULUS_TEST_JOBS) || defaultJobs();
+  const retries = Math.max(0, Number(process.env.PI_FAMULUS_TEST_RETRIES) || 0);
   const binaries = await build(args);
   if (binaries.length === 0) throw new Error('cargo reported no test binaries');
   const { parallel, solo } = schedule(binaries);
-  console.log(`Running ${parallel.length} test binaries, ${jobs} at a time; then ${solo.map(b => b.name).join(', ') || 'nothing'} alone, one by one.`);
+  console.log(`Running ${parallel.length} test binaries, ${jobs} at a time (retries=${retries}); then ${solo.map(b => b.name).join(', ') || 'nothing'} alone, one by one.`);
   const started = Date.now();
   // Output is printed per binary on completion; say what is still running.
   const heartbeat = setInterval(() => {
@@ -212,7 +239,10 @@ async function main(args) {
     const busy = [...running].map(([b, t]) => `${b.name} ${Math.round((now - t) / 1000)}s`).join(', ');
     console.log(`[${Math.round((now - started) / 1000)}s] still running: ${busy}`);
   }, 120_000);
-  const results = [...await pool(parallel, jobs, b => run(b)), ...await pool(solo, 1, b => run(b))];
+  const results = [
+    ...await pool(parallel, jobs, b => runWithRetries(b, { retries })),
+    ...await pool(solo, 1, b => runWithRetries(b, { retries })),
+  ];
   clearInterval(heartbeat);
   console.log('\n===== doctests');
   await runDoctests(args);
@@ -220,7 +250,7 @@ async function main(args) {
   const failed = results.filter(r => !passed(r));
 
   const rows = [...results].sort((a, b) => b.seconds - a.seconds)
-    .map(r => `| \`${label(r)}\` | ${passed(r) ? 'ok' : '**FAILED**'} | ${r.seconds.toFixed(1)} |`);
+    .map(r => `| \`${label(r)}\` | ${passed(r) ? (r.flaky ? 'ok (flaky)' : 'ok') : '**FAILED**'} | ${r.seconds.toFixed(1)} |`);
   const summary = [`### cargo test ${args.join(' ')}`.trimEnd(), '',
     `${results.length} binaries, ${failed.length} failed, ${wall.toFixed(1)}s wall (${jobs} parallel).`, '',
     '| Binary | Result | Seconds |', '|---|---|---:|', ...rows, ''].join('\n');
