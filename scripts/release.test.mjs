@@ -217,7 +217,7 @@ test('publication guards cannot be satisfied by comments or other jobs', () => {
 function assertExtensionSourceInstall(ci) {
   const job = ci.match(/^  extension-compat:\n([\s\S]*?)(?=^  [\w-]+:|(?![\s\S]))/m)?.[1] ?? '';
   assert.ok(job.includes('      - run: npm ci\n      - run: npx tsc --noEmit\n'), 'extension source job (extension-compat) must install full dependencies before typecheck');
-  assert.match(ci, /^  extension:\n    needs: \[pi-matrix, native-packages, clippy, extension-compat, extension-windows, extension-node26, e2e\]$/m, 'historical extension check must aggregate scope and all CI families');
+  assert.match(ci, /^  extension:\n    needs: \[pi-matrix, scripts, clippy, manager-tests, extension-compat, extension-node26, build-manager, e2e\]$/m, 'historical extension check must aggregate scope and all Linux PR CI families');
   assert.match(ci, /assert.equal\(scope.result, 'success'/);
   // Each family is required exactly when the scope selected it (see ci-scope.test.mjs).
   assert.match(ci, /const expected = run \? 'success' : 'skipped';/);
@@ -332,7 +332,7 @@ test('Windows npm package uses win, not win32, to avoid registry spam filters', 
     assert.deepEqual(windows && { os: windows.os, cpu: windows.arch }, { os: 'win32', cpu: arch });
   }
   const native = workflow('native-packages');
-  assert.match(native, /native_tgz=\$\(node scripts\/prepare-native\.mjs "\$PLATFORM" "\$RUNNER_TEMP\/packages"\)/);
+  assert.match(native, /native_tgz=\$\(node scripts\/prepare-native\.mjs "\$PLATFORM" "\$RUNNER_TEMP\/packages" \$cross_flag\)/);
   assert.match(native, /NATIVE_TGZ=\$native_tgz/);
   assert.match(
     native,
@@ -427,6 +427,32 @@ test('re-preparing a native package atomically replaces its executable inode', {
   assert.match(readFileSync(installed, 'utf8'), /\+second/);
 });
 
+test('prepareNative with cross=true verifies Mach-O target architecture without executing foreign binary', t => {
+  const { root, put } = fixture(t);
+  const darwinArm64 = PLATFORMS.find(p => p.id === 'darwin-arm64');
+  const binPath = `manager/target/${darwinArm64.target}/release/pi-famulus`;
+  const machOHeader = cpuType => {
+    const buf = Buffer.alloc(64);
+    buf.writeUInt32LE(0xfeedfacf, 0);
+    buf.writeUInt32LE(cpuType, 4);
+    return buf;
+  };
+  put(binPath, 'not-a-macho-binary');
+  chmodSync(join(root, binPath), 0o755);
+  assert.throws(() => prepareNative(root, darwinArm64.id, join(root, 'dist'), { cross: true }), /Mach-O/);
+
+  // x86_64 Mach-O header must be rejected for darwin-arm64.
+  writeFileSync(join(root, binPath), machOHeader(0x01000007));
+  chmodSync(join(root, binPath), 0o755);
+  assert.throws(() => prepareNative(root, darwinArm64.id, join(root, 'dist'), { cross: true }), /CPU mismatch/);
+
+  // arm64 Mach-O header succeeds without executing the binary.
+  writeFileSync(join(root, binPath), machOHeader(0x0100000c));
+  chmodSync(join(root, binPath), 0o755);
+  const artifact = prepareNative(root, darwinArm64.id, join(root, 'dist'), { cross: true });
+  assert.match(artifact, /pi-famulus-darwin-arm64-0\.1\.0\.tgz$/);
+});
+
 test('dry run uses all real packed candidates, natives first/root last, and never contacts registry', async t => {
   const { root } = packAll(t);
   const calls = [];
@@ -509,8 +535,8 @@ test('real npm publish dry-run validates all packed artifacts without publicatio
 });
 
 test('e2e redirects temp only on Windows so failure artifact paths match', () => {
-  const ci = workflow('ci');
-  const steps = ci.split(/(?=^      - )/m).filter(step => /^      - run: npm run test:e2e$/m.test(step));
+  const nightly = workflow('nightly');
+  const steps = nightly.split(/(?=^      - )/m).filter(step => /^      - run: npm run test:e2e$/m.test(step));
   assert.equal(steps.length, 2, 'separate Windows and Unix e2e steps');
   const unix = steps.find(step => step.includes("if: runner.os != 'Windows'"));
   const windows = steps.find(step => step.includes("if: runner.os == 'Windows'"));
@@ -538,18 +564,17 @@ test('workflow literal security, release graph and host/target contracts', () =>
   // Matrix rows come from one list; it must name exactly the released targets.
   const rows = JSON.parse(readFileSync(new URL('../.github/native-platforms.json', import.meta.url), 'utf8'));
   assert.deepEqual(rows.map(r => [r.platform, r.target]), PLATFORMS.map(p => [p.id, p.target]));
-  assert.deepEqual(rows.map(r => r.runner), ['ubuntu-24.04', 'ubuntu-24.04-arm', 'macos-15-intel', 'macos-15', 'windows-latest', 'windows-11-arm']);
-  for (const name of ['manager-tests', 'native']) {
-    const block = native.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|(?![\\s\\S]))`, 'm'))[1];
-    assert.match(block, /matrix: \$\{\{ fromJSON\(needs\.platforms\.outputs\.matrix\) \}\}/, name);
-    assert.match(block, /runs-on: \$\{\{ matrix\.runner \}\}/, name);
-  }
+  assert.deepEqual(rows.map(r => r.runner), ['ubuntu-24.04', 'ubuntu-24.04-arm', 'macos-15-intel', 'macos-15-intel', 'windows-latest', 'windows-11-arm']);
+  const nativeBlock = native.match(/^  native:\n([\s\S]*?)(?=^  [\w-]+:|(?![\s\S]))/m)[1];
+  assert.match(nativeBlock, /matrix: \$\{\{ fromJSON\(needs\.platforms\.outputs\.matrix\) \}\}/, 'native');
+  assert.match(nativeBlock, /runs-on: \$\{\{ matrix\.runner \}\}/, 'native');
+  const nightly = workflow('nightly');
   // One complete suite per platform on the simulated clock, plus the cheap
   // default-feature library lane and the seven in-process relay cases.
-  assert.ok(native.includes('cargo test --locked --features test-clock\n'));
-  assert.ok(native.includes('cargo test --locked --lib\n'));
-  assert.ok(native.includes('cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1\n'));
-  assert.ok(!/cargo test --locked\n/.test(native), 'the full suite must not rerun on the real clock');
+  assert.ok(nightly.includes('cargo test --locked --features test-clock\n'));
+  assert.ok(nightly.includes('cargo test --locked --lib\n'));
+  assert.ok(nightly.includes('cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1\n'));
+  assert.ok(!/cargo test --locked\n/.test(nightly), 'the full suite must not rerun on the real clock');
   assert.equal(
     (native.match(/shell: bash\n        run: node scripts\/bump-release\.mjs "\$RELEASE_VERSION"/g) ?? []).length,
     2,
@@ -559,7 +584,6 @@ test('workflow literal security, release graph and host/target contracts', () =>
   assert.match(windowsCrt, /\[target\.x86_64-pc-windows-msvc\]\s*rustflags = \["-C", "target-feature=\+crt-static"\]/);
   assert.ok(native.includes('$imports = & $dumpbin /dependents "manager/target/$env:TARGET/release/pi-famulus.exe"'));
   assert.ok(native.includes("throw 'Release binary must statically link the VC runtime'"));
-  assert.ok(native.includes('cargo test --locked --features test-clock'));
   assert.ok(native.includes('resolveManagerPath(DEFAULT_CONFIG'));
   assert.ok(native.includes("packages['node_modules/@earendil-works/pi-coding-agent'].version"));
   assert.ok(native.includes('"@earendil-works/pi-coding-agent@$pi_version"'));
@@ -568,18 +592,18 @@ test('workflow literal security, release graph and host/target contracts', () =>
   assert.ok(!ci.includes('npm ci --omit=optional'), 'source installs must retain TypeScript/Rollup native optional bindings');
   assertExtensionSourceInstall(ci);
   assert.ok(ci.includes('npm run test:graders'));
-  assert.ok(ci.includes("${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/manager.log"));
+  assert.ok(nightly.includes("${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/manager.log"));
   const publish = workflow('publish');
-  assert.ok(publish.includes('needs: [validate, tests]'));
-  assert.ok(publish.includes('uses: ./.github/workflows/ci.yml'));
+  assert.ok(publish.includes('needs: [validate, packages, tests]'));
+  assert.ok(publish.includes('uses: ./.github/workflows/native-packages.yml'));
   assert.ok(publish.includes('cancel-in-progress: false'));
   assertPublishingAuthority(publish);
   assert.ok(!/^  release:/m.test(publish), 'tag-triggered workflows cannot use the main-only publishing environment');
   const channelInput = publish.match(/^      channel:\n([\s\S]*?)(?=^      dry_run:)/m)?.[1] ?? '';
-  const dryRunInput = publish.match(/^      dry_run:\n([\s\S]*?)(?=^permissions:)/m)?.[1] ?? '';
+  const dryRunInput = publish.match(/^      dry_run:\n([\s\S]*?)(?=^      run_tests:)/m)?.[1] ?? '';
   assert.match(channelInput, /^        default: patch$/m, 'channel must default to patch');
   assert.match(dryRunInput, /^        default: false$/m, 'dry_run must default off');
-  assert.ok(!publish.includes('default: true'), 'dry_run must not default on');
+  assert.ok(!publish.includes('default: true'), 'dry_run and run_tests must not default on');
   assert.ok(publish.includes('type: choice'));
   for (const channel of ['beta', 'nightly', 'patch', 'minor', 'major']) {
     assert.match(publish, new RegExp(`^          - ${channel}$`, 'm'), channel);

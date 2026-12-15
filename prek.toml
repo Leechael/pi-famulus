@@ -1,0 +1,39 @@
+#:schema: https://www.schemastore.org/prek.json
+# Configuration file for `prek`, a git hook framework written in Rust.
+# See https://prek.j178.dev for more information.
+
+default_install_hook_types = ["pre-commit", "pre-push"]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "check-merge-conflict", stages = ["pre-commit"] },
+  { id = "check-added-large-files", stages = ["pre-commit"] },
+  { id = "check-json", stages = ["pre-commit"] },
+  { id = "check-toml", stages = ["pre-commit"] },
+  { id = "check-yaml", stages = ["pre-commit"] },
+  { id = "end-of-file-fixer", stages = ["pre-commit"] },
+  { id = "trailing-whitespace", stages = ["pre-commit"] },
+]
+
+[[repos]]
+repo = "local"
+hooks = [
+  # --- pre-commit: fast, incremental, path-scoped ---
+  { id = "readme-sync", name = "readme sync", entry = "node --test scripts/readme-sync.test.mjs", language = "system", files = "^(README\\.md|README_CN\\.md|extension/README\\.md|scripts/readme-sync\\.test\\.mjs)$", pass_filenames = false, stages = ["pre-commit"] },
+  { id = "actionlint", name = "actionlint", entry = "bash -c 'command -v actionlint >/dev/null 2>&1 && actionlint -ignore \"unexpected key \\\"queue\\\" for \\\"concurrency\\\" section\" || echo \"actionlint not installed; skipping\"'", language = "system", files = "^\\.github/workflows/.*\\.ya?ml$", pass_filenames = false, stages = ["pre-commit"] },
+  { id = "scripts-tests", name = "scripts tests", entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES node --test scripts/*.test.mjs", language = "system", files = "^(scripts/|\\.github/|npm/|prek\\.toml|extension/package\\.json|manager/Cargo\\.toml)", pass_filenames = false, stages = ["pre-commit"] },
+  { id = "rust-fmt", name = "rustfmt", entry = "rustfmt --edition 2021 --check", language = "system", files = "^manager/.*\\.rs$", pass_filenames = true, stages = ["pre-commit"] },
+  { id = "rust-clippy", name = "cargo clippy", entry = "cargo clippy --manifest-path manager/Cargo.toml --locked --all-targets --all-features -- -D warnings", language = "system", files = "^manager/(src/|tests/|Cargo\\.(toml|lock))", pass_filenames = false, stages = ["pre-commit"] },
+  { id = "extension-typecheck", name = "extension typecheck", entry = "npm --prefix extension run typecheck", language = "system", files = "^extension/(src/|tests/|tsconfig\\.json|package\\.json)", pass_filenames = false, stages = ["pre-commit"] },
+  { id = "eval-typecheck", name = "eval typecheck", entry = "npm --prefix eval run typecheck", language = "system", files = "^eval/.*\\.(ts|json)$", pass_filenames = false, stages = ["pre-commit"] },
+
+  # --- pre-push: local darwin-arm64 full guardrail ---
+  { id = "manager-tests-local", name = "manager tests (local)", entry = "scripts/local-manager-tests.sh", language = "system", files = "^manager/(src/|tests/|Cargo\\.(toml|lock))", pass_filenames = false, stages = ["pre-push"] },
+  { id = "extension-tests-local", name = "extension tests (local)", entry = "npm --prefix extension test", language = "system", files = "^extension/(src/|tests/|prompts/|package\\.json)", pass_filenames = false, stages = ["pre-push"] },
+  { id = "eval-unit-local", name = "eval unit & graders (local)", entry = "bash -c 'npm --prefix eval run test:unit && npm --prefix eval run test:graders'", language = "system", files = "^eval/", pass_filenames = false, stages = ["pre-push"] },
+  { id = "scripts-tests-push", name = "scripts tests (pre-push)", entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES node --test scripts/*.test.mjs", language = "system", files = "^(scripts/|\\.github/|npm/|prek\\.toml)", pass_filenames = false, stages = ["pre-push"] },
+
+  # --- manual: opt-in full release-like E2E on darwin-arm64 ---
+  { id = "local-e2e", name = "local e2e (release)", entry = "scripts/local-e2e.sh", language = "system", pass_filenames = false, always_run = true, stages = ["manual"] },
+]

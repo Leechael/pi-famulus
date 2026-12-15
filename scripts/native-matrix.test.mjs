@@ -11,14 +11,20 @@ test('every OS keeps exactly one primary architecture', () => {
   for (const os of oses) {
     assert.equal(rows.filter(r => r.platform.startsWith(`${os}-`) && r.primary === true).length, 1, os);
   }
-  for (const row of rows) assert.equal(typeof row.primary, 'boolean', row.platform);
+  for (const row of rows) {
+    assert.equal(typeof row.primary, 'boolean', row.platform);
+    assert.equal(typeof row.cross, 'boolean', row.platform);
+  }
+  const darwinArm64 = rows.find(r => r.platform === 'darwin-arm64');
+  assert.equal(darwinArm64?.runner, 'macos-15-intel');
+  assert.equal(darwinArm64?.cross, true);
 });
 
 test('all architectures selects every row; otherwise only primaries, without the flag', () => {
   assert.equal(matrix('true').include.length, platforms().length);
   const primaries = matrix('false').include;
   assert.deepEqual(primaries.map(r => r.platform), platforms().filter(r => r.primary).map(r => r.platform));
-  for (const row of [...primaries, ...matrix('true').include]) assert.deepEqual(Object.keys(row), ['platform', 'runner', 'target']);
+  for (const row of [...primaries, ...matrix('true').include]) assert.deepEqual(Object.keys(row), ['platform', 'runner', 'target', 'cross']);
 });
 
 test('anything but the literal text true/false is rejected, never a silent full or empty matrix', () => {

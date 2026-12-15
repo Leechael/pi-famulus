@@ -6,26 +6,31 @@ inputs:
     description: Set to 'true' to require code checks regardless of changed paths
     required: false
     default: 'false'
-# Every output is 'true' for forced and non-diff events. Otherwise a change
-# outside manager/, extension/ and eval/ (workflows, scripts, npm packaging,
-# root files) is shared infrastructure and selects every family: fail closed.
+# Every output is 'true' for forced and non-diff events. Otherwise, known areas
+# map precisely to their check families; ci_core and unmapped paths fail closed.
 outputs:
   code:
     description: Whether any code checks must run ('true' or 'false')
     value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || steps.changes.outputs.code }}
+  scripts:
+    description: Whether scripts/workflow checks must run ('true' or 'false')
+    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || (steps.changes.outputs.code == 'true' && 'true' || 'false') }}
   rust:
-    description: Whether the Rust manager changed ('true' or 'false')
-    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.rust == 'true' || steps.changes.outputs.shared == 'true')) && 'true' || 'false') }}
+    description: Whether Rust clippy and manager tests must run ('true' or 'false')
+    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.rust == 'true' || steps.areas.outputs.ci_core == 'true' || steps.changes.outputs.unmapped == 'true')) && 'true' || 'false') }}
+  rust_src:
+    description: Whether Rust manager source/manifest changed (requires release build + e2e) ('true' or 'false')
+    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.rust_src == 'true' || steps.areas.outputs.ci_core == 'true' || steps.changes.outputs.unmapped == 'true')) && 'true' || 'false') }}
   extension:
     description: Whether the pi extension changed ('true' or 'false')
-    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.extension == 'true' || steps.changes.outputs.shared == 'true')) && 'true' || 'false') }}
+    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.extension == 'true' || steps.areas.outputs.ci_core == 'true' || steps.changes.outputs.unmapped == 'true')) && 'true' || 'false') }}
   eval:
     description: Whether the eval harness changed ('true' or 'false')
-    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.eval == 'true' || steps.changes.outputs.shared == 'true')) && 'true' || 'false') }}
+    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.eval == 'true' || steps.areas.outputs.ci_core == 'true' || steps.changes.outputs.unmapped == 'true')) && 'true' || 'false') }}
 runs:
   using: composite
   steps:
-    - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+    - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
       id: changes
       if: ${{ inputs.force != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
       with:
@@ -45,17 +50,22 @@ runs:
             - '!manager/MONITOR_OUTPUT.md'
             - '!eval/*.md'
             - '!eval/ablation/fixtures/README.md'
-          # Any code path outside the three component trees.
-          shared:
+          # Unknown top-level files/directories fail closed and trigger all families.
+          unmapped:
             - '!manager/**'
             - '!extension/**'
             - '!eval/**'
+            - '!scripts/**'
+            - '!npm/**'
+            - '!.github/**'
+            - '!docs/**'
+            - '!assets/**'
             - '!README.md'
             - '!README_CN.md'
-            - '!docs/**'
-            - '!npm/**/README.md'
-            - '!npm/CONTEXT.md'
-    - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+            - '!LICENSE'
+            - '!.gitignore'
+            - '!prek.toml'
+    - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
       id: areas
       if: ${{ inputs.force != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
       with:
@@ -63,10 +73,22 @@ runs:
         filters: |
           rust:
             - 'manager/**'
+            - 'scripts/cargo-test-parallel.mjs'
+          rust_src:
+            - 'manager/src/**'
+            - 'manager/Cargo.toml'
+            - 'manager/Cargo.lock'
+            - 'manager/.cargo/**'
+            - 'manager/build.rs'
           extension:
             - 'extension/**'
+            - '.github/pi-compat.json'
+            - 'scripts/install-pi-compat.sh'
           eval:
             - 'eval/**'
+          ci_core:
+            - '.github/workflows/ci.yml'
+            - '.github/actions/ci-scope/**'
     - name: Check README synchronization and links on docs-only changes
       if: ${{ steps.changes.outputs.code == 'false' }}
       shell: bash
