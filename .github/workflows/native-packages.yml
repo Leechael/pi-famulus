@@ -41,7 +41,7 @@ jobs:
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - id: select
@@ -52,10 +52,10 @@ jobs:
   root-package:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Apply computed release version
@@ -71,7 +71,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/packages"
           npm pack --pack-destination "$RUNNER_TEMP/packages"
         working-directory: extension
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-root
           path: ${{ runner.temp }}/packages/*.tgz
@@ -92,10 +92,10 @@ jobs:
       # Avoid making the macOS runner's version the implicit runtime minimum.
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -251,13 +251,13 @@ jobs:
           ./node_modules/.bin/pi-famulus --home "$manager_home" output "$id" | grep -F native-package-roundtrip
           ./node_modules/.bin/pi-famulus --home "$manager_home" status --json
           ./node_modules/.bin/pi-famulus --home "$manager_home" shutdown
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-${{ matrix.platform }}
           # Exact path from prepare-native (not matrix.platform); Windows is win-<arch>.
           path: ${{ env.NATIVE_TGZ }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: manager-logs-${{ matrix.platform }}

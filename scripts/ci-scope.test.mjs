@@ -75,7 +75,7 @@ test('force and non-diff events always require code checks; PRs use their full d
   const action = read(actionPath);
   assert.match(action, /force:\n(?:[^\n]*\n)*?    default: 'false'/);
   assert.match(action, /using: composite/);
-  assert.match(action, /uses: dorny\/paths-filter@[0-9a-f]{40} # v3/);
+  assert.match(action, /uses: dorny\/paths-filter@[0-9a-f]{40} # v4/);
   const output = expression(action, 'value');
   const filterIf = expression(action, 'if');
   const base = expression(action, 'base');

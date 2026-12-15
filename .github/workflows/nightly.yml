@@ -25,7 +25,7 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: decide
@@ -79,7 +79,7 @@ jobs:
       run:
         working-directory: manager
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -112,7 +112,7 @@ jobs:
       run:
         working-directory: manager
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -128,7 +128,7 @@ jobs:
         env:
           PI_FAMULUS_RELAY_CONFORMANCE: 1
         run: cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: manager-logs-${{ matrix.platform }}
@@ -144,8 +144,8 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -172,12 +172,12 @@ jobs:
       PI_FAMULUS_EVAL_KEEP: "1"
       PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: manager
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -212,7 +212,7 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-sandboxes-${{ matrix.os }}
@@ -234,7 +234,7 @@ jobs:
         os: [ubuntu-24.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -246,7 +246,7 @@ jobs:
         env:
           PI_FAMULUS_BENCH: '1'
           PI_FAMULUS_BENCH_OUT: ${{ runner.temp }}/bench-${{ matrix.os }}.json
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: resource-bench-${{ matrix.os }}

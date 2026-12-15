@@ -38,7 +38,7 @@ jobs:
       extension: ${{ steps.scope.outputs.extension }}
       eval: ${{ steps.scope.outputs.eval }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
       - uses: ./.github/actions/ci-scope
@@ -53,16 +53,21 @@ jobs:
     if: needs.pi-matrix.outputs.scripts == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - run: node scripts/validate-release.mjs
       - run: node --test scripts/*.test.mjs
-      - uses: taiki-e/install-action@actionlint
-      - run: actionlint -ignore 'unexpected key "queue" for "concurrency" section'
+      - name: Lint GitHub Actions workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v1.7.12 --repo rhysd/actionlint --pattern 'actionlint_1.7.12_linux_amd64.tar.gz' -O - | tar -xz -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -ignore 'unexpected key "queue" for "concurrency" section'
 
   # Lint gate: clippy warnings fail the build. Cross-OS cfg branches and
   # Windows/macOS runners are covered by nightly.yml; PRs stay fast on Linux.
@@ -75,7 +80,7 @@ jobs:
       run:
         working-directory: manager
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@stable
@@ -102,10 +107,10 @@ jobs:
       run:
         working-directory: manager
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: dtolnay/rust-toolchain@stable
@@ -123,7 +128,7 @@ jobs:
         env:
           PI_FAMULUS_RELAY_CONFORMANCE: 1
         run: cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: manager-logs-linux-x64
@@ -142,10 +147,10 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -175,10 +180,10 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: npm
@@ -193,7 +198,7 @@ jobs:
     if: needs.pi-matrix.outputs.rust_src == 'true' || needs.pi-matrix.outputs.extension == 'true' || needs.pi-matrix.outputs.eval == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@stable
@@ -205,7 +210,7 @@ jobs:
       - run: cargo build --locked --release
         working-directory: manager
       - run: test -x manager/target/release/pi-famulus
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: manager-linux-x64
           path: manager/target/release/pi-famulus
@@ -227,17 +232,17 @@ jobs:
       PI_FAMULUS_EVAL_KEEP: "1"
       PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: manager-linux-x64
           path: manager/target/release
       - run: |
           chmod +x "$PI_FAMULUS_MANAGER_PATH"
           test -x "$PI_FAMULUS_MANAGER_PATH"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -260,7 +265,7 @@ jobs:
         working-directory: eval
       - run: npm run test:e2e
         working-directory: eval
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-sandboxes-ubuntu-24.04
