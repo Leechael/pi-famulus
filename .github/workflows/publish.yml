@@ -21,10 +21,15 @@ on:
         required: true
         type: boolean
         default: false
+      run_tests:
+        description: Also run full Linux CI before publishing (off by default because PR CI already ran)
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  # Required by the reusable CI's path classifier (forced full for releases).
+  # Required if run_tests is enabled (reusable CI's path classifier).
   pull-requests: read
 
 # Serialize publication, retaining up to 100 pending runs (not just the latest).
@@ -76,19 +81,27 @@ jobs:
       - id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  # Same full PR/main pipeline: manager real+manual clocks on four hosts,
-  # extension tests, real pi e2e, tarball install smoke tests, all five packs.
-  # `version` rewrites release metadata in the CI working tree so artifacts
-  # match the computed version without committing to main.
-  tests:
+  # Build and smoke-test all 6 native packages + root tarball with the computed
+  # release version, decoupled from full PR/nightly test suites.
+  packages:
     needs: validate
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/native-packages.yml
     with:
       ref: ${{ needs.validate.outputs.sha }}
       version: ${{ needs.validate.outputs.version }}
+      all-architectures: ${{ 'true' }}
+
+  # Optional full Linux CI gate when explicitly requested via run_tests=true.
+  tests:
+    needs: validate
+    if: ${{ inputs.run_tests }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.validate.outputs.sha }}
 
   publish:
-    needs: [validate, tests]
+    needs: [validate, packages, tests]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.packages.result == 'success' && (needs.tests.result == 'success' || needs.tests.result == 'skipped') }}
     runs-on: ubuntu-24.04
     # npm trust must require this environment. Its external deployment policy
     # allows only the main branch, so editing a non-main workflow cannot bypass it.
@@ -150,11 +163,7 @@ jobs:
 
   # Record a successful stable publish in source. The publish job already
   # created the tag and GitHub Release, so a failure here never affects the
-  # published artifacts; re-run this job to retry. It edits only version
-  # fields on the latest main (no rebase of the tagged commit), and the
-  # script is a no-op if main already carries this or a newer version.
-  # Pushes made with GITHUB_TOKEN do not start workflows: the release commit
-  # touches only version fields that the release pipeline just tested.
+  # published artifacts; re-run this job to retry.
   record-version:
     needs: [validate, publish]
     if: needs.validate.outputs.dry_run == 'false'
@@ -174,16 +183,11 @@ jobs:
         with:
           node-version: 24
       - name: Commit the release version to main
-        # No `shell:` is set, so GitHub runs `bash -e {0}` (no pipefail).
-        # The script's exit code must reach the step, so it is not piped
-        # and pipefail is set explicitly.
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           for attempt in 1 2; do
-            # A failing script aborts the step here (set -e). Only a
-            # successful "skip:" run leaves a clean tree.
             node scripts/writeback-release.mjs "$RELEASE_VERSION"
             if git diff --quiet; then
               echo "Nothing to commit: main already records v$RELEASE_VERSION or newer."
@@ -198,7 +202,6 @@ jobs:
               echo "::error::main moved twice while recording v$RELEASE_VERSION; re-run this job."
               exit 1
             fi
-            # main moved: drop our commit and redo the version edit on the new tip.
             git fetch origin main
             git reset --hard origin/main
           done

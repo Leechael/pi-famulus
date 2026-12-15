@@ -1,0 +1,254 @@
+name: Nightly cross-platform regression
+
+on:
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Run even if main has no new non-docs commits since the last successful nightly
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_RUN: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FORCE_RUN" == "true" ]]; then
+            echo "Forced run via workflow_dispatch."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""' || true)
+          head_sha=$(git rev-parse HEAD)
+          if [[ -z "$last_sha" ]]; then
+            echo "No previous successful nightly run found; running."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$last_sha" == "$head_sha" ]]; then
+            echo "HEAD ($head_sha) already passed nightly; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "$last_sha^{commit}" 2>/dev/null; then
+            echo "Previous nightly SHA ($last_sha) not in history; running."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$last_sha" "$head_sha" -- ':!README.md' ':!README_CN.md' ':!docs/**' ':!*.md' || true)
+          if [[ -z "$changed" ]]; then
+            echo "Only docs changed between $last_sha and $head_sha; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Non-docs changes detected since $last_sha; running."
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+  clippy:
+    needs: check-changes
+    if: needs.check-changes.outputs.run == 'true'
+    name: clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: manager
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+          key: clippy
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --release -- -D warnings
+
+  manager-tests:
+    needs: check-changes
+    if: needs.check-changes.outputs.run == 'true'
+    name: manager (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-x64
+            runner: macos-15-intel
+          - platform: win32-x64
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: manager
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+          shared-key: manager-tests-${{ matrix.platform }}
+          cache-on-failure: true
+          cache-bin: false
+      - name: Test with the simulated clock
+        run: cargo test --locked --features test-clock
+      - name: Test the default-feature library
+        run: cargo build --locked && cargo test --locked --lib
+      - name: Run Rust relay conformance cases
+        env:
+          PI_FAMULUS_RELAY_CONFORMANCE: 1
+        run: cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: manager-logs-${{ matrix.platform }}
+          path: pi-famulus-test-artifacts
+          if-no-files-found: ignore
+
+  extension-windows:
+    needs: check-changes
+    if: needs.check-changes.outputs.run == 'true'
+    name: extension (windows-latest)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+
+  e2e:
+    needs: check-changes
+    if: needs.check-changes.outputs.run == 'true'
+    name: e2e (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PI_FAMULUS_MANAGER_PATH: ${{ github.workspace }}/manager/target/release/pi-famulus${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      PI_BIN: ${{ github.workspace }}/eval/node_modules/${{ startsWith(matrix.os, 'windows') && '@earendil-works/pi-coding-agent/dist/bundle/cli.js' || '.bin/pi' }}
+      PI_FAMULUS_EVAL_KEEP: "1"
+      PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            eval/package-lock.json
+      - run: cargo build --release
+        working-directory: manager
+      - run: test -x "$PI_FAMULUS_MANAGER_PATH"
+      - run: npm ci
+        working-directory: extension
+      - run: npm ci
+        working-directory: eval
+      - run: npx vitest run tests/integration/real-manager.test.ts tests/integration/contract-startup-lock-gap.test.ts
+        working-directory: extension
+        env:
+          PI_FAMULUS_INTEG: "1"
+      - run: npm run test:unit
+        working-directory: eval
+        if: runner.os != 'Windows'
+      - run: npm run test:graders
+        working-directory: eval
+        if: runner.os != 'Windows'
+      - run: npm run test:e2e
+        working-directory: eval
+        if: runner.os != 'Windows'
+      # Windows: keep the sandboxes on the workspace drive; upload-artifact
+      # cannot collect files from another drive. Unix keeps /tmp.
+      - run: npm run test:e2e
+        working-directory: eval
+        if: runner.os == 'Windows'
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: e2e-sandboxes-${{ matrix.os }}
+          path: |
+            pi-famulus-test-artifacts/
+            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/manager.log
+            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/events.jsonl
+            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/config.json
+            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/faux-trace.jsonl
+          if-no-files-found: ignore
+
+  resource-bench:
+    needs: check-changes
+    if: needs.check-changes.outputs.run == 'true'
+    name: resource-bench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+          key: bench-${{ matrix.os }}
+          cache-bin: false
+      - run: cargo test --locked --release --test resource_bench
+        working-directory: manager
+        env:
+          PI_FAMULUS_BENCH: '1'
+          PI_FAMULUS_BENCH_OUT: ${{ runner.temp }}/bench-${{ matrix.os }}.json
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: resource-bench-${{ matrix.os }}
+          path: ${{ runner.temp }}/bench-${{ matrix.os }}.json
+          if-no-files-found: ignore

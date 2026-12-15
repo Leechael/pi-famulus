@@ -22,7 +22,7 @@ export function matrix(allArchitectures, rows = platforms()) {
   }
   const include = rows
     .filter(row => allArchitectures === 'true' || row.primary)
-    .map(({ platform, runner, target }) => ({ platform, runner, target }));
+    .map(({ platform, runner, target, cross }) => ({ platform, runner, target, cross: Boolean(cross) }));
   if (include.length === 0) throw new Error('no platforms selected');
   return { include };
 }

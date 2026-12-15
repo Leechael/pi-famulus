@@ -1,11 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
-  # Manual trigger from any branch, mirroring the roamresearch-cli pattern:
-  # pick a ref (branch, tag, or SHA) and run the full CI suite against it.
   workflow_dispatch:
     inputs:
       ref:
@@ -18,67 +14,70 @@ on:
         description: Git ref to build and test
         type: string
         default: ''
-      version:
-        description: If set, rewrite release metadata to this version before packing
-        type: string
-        default: ''
 
 permissions:
   contents: read
   pull-requests: read
 
 # Only PR updates share a group. A unique group for every other run also
-# prevents GitHub's single pending slot from replacing an older main commit.
+# prevents GitHub's single pending slot from replacing an older run.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Package validation always runs for code changes; the expensive manager
-  # suites only when the manager changed, release packaging only when a
-  # packaged component (manager or extension) changed.
-  native-packages:
-    needs: pi-matrix
-    if: needs.pi-matrix.outputs.code == 'true'
-    uses: ./.github/workflows/native-packages.yml
-    with:
-      ref: ${{ inputs.ref || '' }}
-      version: ${{ inputs.version || '' }}
-      # Nested workflow_call can deliver a boolean comparison as false even
-      # when the output is 'true'. Pass the explicit 'true'/'false' text that
-      # native-packages.yml compares with format('{0}', input) == 'true'.
-      manager-tests: ${{ needs.pi-matrix.outputs.rust }}
-      all-architectures: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
-      packages: ${{ (needs.pi-matrix.outputs.rust == 'true' || needs.pi-matrix.outputs.extension == 'true') && 'true' || 'false' }}
+  # Matrix and pins live in .github/pi-compat.json, shared with upstream-drift.yml.
+  pi-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+      code: ${{ steps.scope.outputs.code }}
+      scripts: ${{ steps.scope.outputs.scripts }}
+      rust: ${{ steps.scope.outputs.rust }}
+      rust_src: ${{ steps.scope.outputs.rust_src }}
+      extension: ${{ steps.scope.outputs.extension }}
+      eval: ${{ steps.scope.outputs.eval }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - uses: ./.github/actions/ci-scope
+        id: scope
+        with:
+          force: ${{ inputs.ref != '' || github.event_name == 'workflow_dispatch' }}
+      - id: read
+        run: echo "matrix=$(jq -c . .github/pi-compat.json)" >> "$GITHUB_OUTPUT"
 
-  # Lint gate: clippy warnings fail the build. Each OS compiles its own cfg
-  # branches (Unix handover, macOS proc_pidinfo, Windows job objects), so a
-  # Linux-only run would miss most of the platform code.
-  # macOS lints on Intel for every event: the manager has no target_arch cfg,
-  # so ARM64 would lint the same code, and hosted ARM64 jobs are sometimes
-  # never acquired by a runner (GitHub cancels them after 15 minutes).
+  scripts:
+    needs: pi-matrix
+    if: needs.pi-matrix.outputs.scripts == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node scripts/validate-release.mjs
+      - run: node --test scripts/*.test.mjs
+      - uses: taiki-e/install-action@actionlint
+      - run: actionlint -ignore 'unexpected key "queue" for "concurrency" section'
+
+  # Lint gate: clippy warnings fail the build. Cross-OS cfg branches and
+  # Windows/macOS runners are covered by nightly.yml; PRs stay fast on Linux.
   clippy:
     needs: pi-matrix
     if: needs.pi-matrix.outputs.rust == 'true'
-    name: clippy (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
-    # Share one hosted macOS slot per run (PR number for PRs, run id otherwise,
-    # so a push and a publish of the same commit do not queue behind each
-    # other); Linux and Windows stay parallel.
-    concurrency:
-      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.run_id) || format('clippy-{0}-{1}', github.run_id, matrix.os) }}
-      queue: max
+    name: clippy (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: manager
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -89,29 +88,48 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --locked --release -- -D warnings
 
-  # Matrix and pins live in .github/pi-compat.json, shared with upstream-drift.yml.
-  pi-matrix:
+  manager-tests:
+    needs: pi-matrix
+    if: needs.pi-matrix.outputs.rust == 'true'
+    name: manager (linux-x64)
     runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.read.outputs.matrix }}
-      code: ${{ steps.scope.outputs.code }}
-      rust: ${{ steps.scope.outputs.rust }}
-      extension: ${{ steps.scope.outputs.extension }}
-      eval: ${{ steps.scope.outputs.eval }}
+    timeout-minutes: 30
+    env:
+      PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
+      PI_FAMULUS_TEST_RETRIES: '1'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: manager
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || '' }}
-      - uses: ./.github/actions/ci-scope
-        id: scope
+      - uses: actions/setup-node@v6
         with:
-          force: ${{ inputs.ref != '' || inputs.version != '' }}
-      - id: read
-        run: echo "matrix=$(jq -c . .github/pi-compat.json)" >> "$GITHUB_OUTPUT"
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+          shared-key: manager-tests-linux-x64
+          cache-on-failure: true
+          cache-bin: false
+      - name: Test with the simulated clock (parallel binaries)
+        run: node ../scripts/cargo-test-parallel.mjs --locked --features test-clock
+      - name: Test the default-feature library
+        run: cargo build --locked && cargo test --locked --lib
+      - name: Run Rust relay conformance cases
+        env:
+          PI_FAMULUS_RELAY_CONFORMANCE: 1
+        run: cargo test --locked --features test-clock --test relay_conformance rust_relay_ -- --ignored --test-threads=1
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: manager-logs-linux-x64
+          path: pi-famulus-test-artifacts
+          if-no-files-found: ignore
 
-  # The manager's Windows suites run in the native-packages matrix (win32-*).
-  # Pi-version compatibility stays on Ubuntu; Windows gets the locked-suite unit tests.
-  # Pins keep this job about pi-famulus; upstream-drift.yml checks unpinned installs.
   extension-compat:
     name: extension (pi ${{ matrix.pi-version }})
     needs: pi-matrix
@@ -132,57 +150,22 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: extension/package-lock.json
-      # First-party natives use local lock links before registry bootstrap.
-      # Do not omit all optionals: TypeScript and Rollup need native bindings.
-      # The locked source tree is identical in every compatibility lane. Check
-      # it once here; each selected pi version is still typechecked below.
       - run: npm ci
       - run: npx tsc --noEmit
         if: matrix.pi-version == '1.0.0'
-      # Run the full suite with the locked local native package links once.
       - run: npx vitest run
         if: matrix.pi-version == '1.0.0'
-      # Test the minimum, a known later release, and the current registry release.
       - name: Install and verify selected pi version
-        # PI_PINS is unquoted on purpose: empty adds nothing, otherwise one spec per word.
-        run: ../scripts/install-pi-compat.sh "$PI_VERSION" $PI_PINS
+        run: |
+          # PI_PINS is unquoted on purpose: empty adds nothing, otherwise one spec per word.
+          # shellcheck disable=SC2086
+          ../scripts/install-pi-compat.sh "$PI_VERSION" $PI_PINS
         env:
           PI_VERSION: ${{ matrix.pi-version }}
           PI_PINS: ${{ matrix.pi-pins }}
       - run: npx tsc --noEmit
-      # Real-SDK coverage guards inherited config and isolated child resources.
-      # test:compat is a fixed file list: npm install can resolve registry natives
-      # instead of local lock links, changing unrelated binary-search fixtures.
       - run: npm run test:compat
 
-  extension-windows:
-    needs: pi-matrix
-    if: needs.pi-matrix.outputs.extension == 'true'
-    name: extension (windows-latest)
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: extension
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.ref || '' }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-      # First-party natives use local lock links before registry bootstrap.
-      # Do not omit all optionals: TypeScript and Rollup need native bindings.
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npx vitest run
-
-  # `engines` allows node >=22.19.0, so developers run majors newer than the
-  # pinned 24. Node-only behaviour changes must fail here, not on a user's
-  # laptop: node 26.1 made resume() a no-op on a destroyed stream and left the
-  # suite green in CI while it was red locally for months. Platform coverage
-  # stays with extension-windows; this lane is only about the runtime.
   extension-node26:
     needs: pi-matrix
     if: needs.pi-matrix.outputs.extension == 'true'
@@ -200,19 +183,98 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: extension/package-lock.json
-      # First-party natives use local lock links before registry bootstrap.
-      # Do not omit all optionals: TypeScript and Rollup need native bindings.
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx vitest run
 
-  # Keep the historical required check name, now covering the entire pipeline.
-  # Require this stable aggregate, not conditional matrix names: docs-only
-  # matrix jobs are skipped before their individual check names are expanded.
+  # Build the release binary once on Linux so e2e skips Rust compilation.
+  build-manager:
+    needs: pi-matrix
+    if: needs.pi-matrix.outputs.rust_src == 'true' || needs.pi-matrix.outputs.extension == 'true' || needs.pi-matrix.outputs.eval == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+          key: e2e-release
+          cache-bin: false
+      - run: cargo build --locked --release
+        working-directory: manager
+      - run: test -x manager/target/release/pi-famulus
+      - uses: actions/upload-artifact@v5
+        with:
+          name: manager-linux-x64
+          path: manager/target/release/pi-famulus
+          retention-days: 1
+          if-no-files-found: error
+
+  # Real pi + real pi-famulus + the extension, driven by the faux model.
+  e2e:
+    needs: [pi-matrix, build-manager]
+    if: needs.pi-matrix.outputs.rust_src == 'true' || needs.pi-matrix.outputs.extension == 'true' || needs.pi-matrix.outputs.eval == 'true'
+    name: e2e (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      PI_FAMULUS_MANAGER_PATH: ${{ github.workspace }}/manager/target/release/pi-famulus
+      PI_BIN: ${{ github.workspace }}/eval/node_modules/.bin/pi
+      PI_FAMULUS_EVAL_KEEP: "1"
+      PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: manager-linux-x64
+          path: manager/target/release
+      - run: |
+          chmod +x "$PI_FAMULUS_MANAGER_PATH"
+          test -x "$PI_FAMULUS_MANAGER_PATH"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            eval/package-lock.json
+      - run: npm ci
+        working-directory: extension
+      - run: npm ci
+        working-directory: eval
+      - run: npx vitest run tests/integration/real-manager.test.ts tests/integration/contract-startup-lock-gap.test.ts
+        working-directory: extension
+        env:
+          PI_FAMULUS_INTEG: "1"
+      - run: npm run typecheck
+        working-directory: eval
+      - run: npm run test:unit
+        working-directory: eval
+      - run: npm run test:graders
+        working-directory: eval
+      - run: npm run test:e2e
+        working-directory: eval
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: e2e-sandboxes-ubuntu-24.04
+          path: |
+            pi-famulus-test-artifacts/
+            /tmp/eval-*/h/manager.log
+            /tmp/eval-*/h/events.jsonl
+            /tmp/eval-*/h/config.json
+            /tmp/eval-*/faux-trace.jsonl
+          if-no-files-found: ignore
+
+  # Keep the historical required check name, now covering the Linux PR pipeline.
   extension:
-    needs: [pi-matrix, native-packages, clippy, extension-compat, extension-windows, extension-node26, e2e]
-    # Unlike always(), this does not keep superseded runs alive just to report
-    # a failed aggregate. Ordinary upstream failures still reach this gate.
+    needs: [pi-matrix, scripts, clippy, manager-tests, extension-compat, extension-node26, build-manager, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
@@ -231,119 +293,25 @@ jobs:
             return value === 'true';
           };
           const code = decision('code');
+          const scripts = decision('scripts');
           const rust = decision('rust');
+          const rustSrc = decision('rust_src');
           const extension = decision('extension');
           const evalHarness = decision('eval');
-          assert.ok(code || !(rust || extension || evalHarness), 'docs-only scope cannot select a component');
+          assert.ok(code || !(scripts || rust || rustSrc || extension || evalHarness), 'docs-only scope cannot select a component');
+          assert.ok(rust || !rustSrc, 'rust_src requires rust');
+          const needsRelease = rustSrc || extension || evalHarness;
           const wanted = {
-            'native-packages': code,
+            scripts,
             clippy: rust,
+            'manager-tests': rust,
             'extension-compat': extension,
-            'extension-windows': extension,
             'extension-node26': extension,
-            e2e: rust || extension || evalHarness,
+            'build-manager': needsRelease,
+            e2e: needsRelease,
           };
-          // A cancelled family stays fatal: non-PR runs are the only ARM64
-          // macOS coverage and publish needs the darwin-arm64 package. Name the
-          // likely cause so the remedy (re-run failed jobs) is obvious.
           for (const [name, run] of Object.entries(wanted)) {
             const expected = run ? 'success' : 'skipped';
-            const hint = results[name]?.result === 'cancelled'
-              ? ' (got cancelled: if a macOS job shows "not acquired by Runner", GitHub had no hosted runner for it; re-run failed jobs)'
-              : '';
-            assert.equal(results[name]?.result, expected, `${name} must be ${expected}${hint}`);
+            assert.equal(results[name]?.result, expected, `${name} must be ${expected}`);
           }
           NODE
-
-  # Real pi + real pi-famulus + the extension, driven by the faux model.
-  # No model credentials, no network: pi runs with --offline.
-  # Drives the real manager, the extension and the eval harness together.
-  e2e:
-    needs: [pi-matrix, native-packages]
-    if: needs.pi-matrix.outputs.rust == 'true' || needs.pi-matrix.outputs.extension == 'true' || needs.pi-matrix.outputs.eval == 'true'
-    name: e2e (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      # Required macOS E2E stays on Intel for every event. Hosted ARM64
-      # runners are often never acquired, which cancelled publish.
-      matrix:
-        os: [macos-15-intel, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"}]' || '[]') }}
-    runs-on: ${{ matrix.os }}
-    concurrency:
-      group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.run_id) || format('e2e-{0}-{1}', github.run_id, matrix.os) }}
-      queue: max
-    defaults:
-      run:
-        shell: bash
-    env:
-      PI_FAMULUS_MANAGER_PATH: ${{ github.workspace }}/manager/target/release/pi-famulus${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
-      # pi's own entry point on Windows: node_modules/.bin/pi is a .cmd shim there.
-      PI_BIN: ${{ github.workspace }}/eval/node_modules/${{ startsWith(matrix.os, 'windows') && '@earendil-works/pi-coding-agent/dist/bundle/cli.js' || '.bin/pi' }}
-      # Keep every sandbox (eval-* under the temp dir) so a failure can be uploaded.
-      PI_FAMULUS_EVAL_KEEP: "1"
-      # real-manager integration uses its own home, not an eval sandbox.
-      PI_FAMULUS_TEST_ARTIFACTS: ${{ github.workspace }}/pi-famulus-test-artifacts
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.ref || '' }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: manager
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: |
-            extension/package-lock.json
-            eval/package-lock.json
-      - run: cargo build --release
-        working-directory: manager
-      # Require the exact release artifact before running real integration;
-      # a missing or misnamed binary must not pass as green.
-      - run: test -x "$PI_FAMULUS_MANAGER_PATH"
-      - run: npm ci
-        working-directory: extension
-      - run: npm ci
-        working-directory: eval
-      - run: npx vitest run tests/integration/real-manager.test.ts tests/integration/contract-startup-lock-gap.test.ts
-        working-directory: extension
-        env:
-          PI_FAMULUS_INTEG: "1"
-      # This pure TypeScript check has the same inputs on every host. Runtime
-      # integration, Unix unit tests and graders retain their OS coverage.
-      - run: npm run typecheck
-        working-directory: eval
-        if: matrix.os == 'ubuntu-latest'
-      # Eval-internal unit and grader tests drive /bin/sh fixtures; the
-      # product scenarios (integration + faux e2e) run on every OS.
-      - run: npm run test:unit
-        working-directory: eval
-        if: runner.os != 'Windows'
-      - run: npm run test:graders
-        working-directory: eval
-        if: runner.os != 'Windows'
-      - run: npm run test:e2e
-        working-directory: eval
-        if: runner.os != 'Windows'
-      # Windows: keep the sandboxes on the workspace drive; upload-artifact
-      # cannot collect files from another drive. Unix keeps /tmp.
-      - run: npm run test:e2e
-        working-directory: eval
-        if: runner.os == 'Windows'
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-      - uses: actions/upload-artifact@v5
-        if: failure()
-        with:
-          name: e2e-sandboxes-${{ matrix.os }}
-          path: |
-            pi-famulus-test-artifacts/
-            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/manager.log
-            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/events.jsonl
-            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/h/config.json
-            ${{ runner.os == 'Windows' && runner.temp || '/tmp' }}/eval-*/faux-trace.jsonl
-          if-no-files-found: ignore
