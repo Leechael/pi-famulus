@@ -264,11 +264,11 @@ jobs:
     name: e2e (${{ matrix.os }})
     strategy:
       fail-fast: false
-      # PRs use Intel for every macOS check so no required job depends on
-      # the ARM64 runner pool. Non-PR E2E stays on ARM64.
+      # Required macOS E2E stays on Intel for every event. Hosted ARM64
+      # runners are often never acquired, which cancelled publish.
       matrix:
-        os: [macos-15, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"},{"os":"ubuntu-24.04-arm"}]' || '[{"os":"macos-15-intel"}]') }}
+        os: [macos-15-intel, ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04-arm"}]' || '[]') }}
     runs-on: ${{ matrix.os }}
     concurrency:
       group: ${{ startsWith(matrix.os, 'macos') && format('macos-hosted-{0}-{1}', github.repository, github.event.pull_request.number || github.run_id) || format('e2e-{0}-{1}', github.run_id, matrix.os) }}

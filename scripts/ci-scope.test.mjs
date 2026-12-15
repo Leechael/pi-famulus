@@ -378,7 +378,7 @@ test('required extension check gates every CI family and does not prolong cancel
 
 // clippy lints macOS on Intel for every event: the manager has no target_arch
 // cfg, and hosted ARM64 jobs are sometimes never acquired by a runner.
-test('PR checks use Intel macOS throughout; main, dispatches and releases keep ARM64 runtime lanes', async () => {
+test('required macOS jobs stay on Intel; main, dispatches and releases keep ARM64 native and Linux lanes', async () => {
   const { matrix } = await import('./native-matrix.mjs');
   const ci = read('.github/workflows/ci.yml');
   const native = read('.github/workflows/native-packages.yml');
@@ -407,9 +407,8 @@ test('PR checks use Intel macOS throughout; main, dispatches and releases keep A
       const ran = matrix(text).include.map(row => row.platform);
       assert.deepEqual(ran, pr ? ['linux-x64', 'darwin-x64', 'win32-x64'] : platforms, `${event} (${typeof delivered})`);
     }
-    const mac = pr ? 'macos-15-intel' : 'macos-15';
     assert.deepEqual(runners('clippy', event), ['ubuntu-24.04', 'macos-15-intel', 'windows-latest'], `clippy ${event}`);
-    assert.deepEqual(runners('e2e', event), [mac, 'ubuntu-latest', ...(pr ? [] : ['ubuntu-24.04-arm']), 'windows-latest'], `e2e ${event}`);
+    assert.deepEqual(runners('e2e', event), ['macos-15-intel', 'ubuntu-latest', ...(pr ? [] : ['ubuntu-24.04-arm']), 'windows-latest'], `e2e ${event}`);
   }
   assert.doesNotMatch(job(native, 'root-package'), /needs:|matrix/);
 });
