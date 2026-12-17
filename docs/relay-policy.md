@@ -1,7 +1,9 @@
 # Standalone relay and hosted policy
 
-Run `pi-famulus relay serve --config /path/to/relay.json` as a separate
-process. Starting the manager never starts a relay.
+Run `pi-famulus relay serve` as a separate process for zero-config operation
+(default `<home>/relay`, `0.0.0.0:7443`, auto-generated `relay.pkcs8`, SQLite store,
+and auto-enrolled local mesh root), or pass `--config /path/to/relay.json` for
+explicit policy and limits. Starting the manager never starts a relay.
 
 ```json
 {

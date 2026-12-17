@@ -4,7 +4,7 @@
  * Config file: <famulus-home>/config.json
  * Base directory resolution: PI_FAMULUS_HOME env > ~/.pi/agent/pi-famulus
  */
-import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, win32 } from "node:path";
 import { describeNativeLookup, resolveNativeManagerPath } from "./native-manager.js";
@@ -17,8 +17,8 @@ export interface FamulusConfig {
   /** Explicit path to the pi-famulus binary, or null for auto-resolution. */
   managerPath: string | null;
   logLevel: "debug" | "info" | "warn" | "error";
-  /** Cross-session messaging requires explicit opt-in. */
-  messaging?: { enabled: boolean };
+  /** Cross-session messaging (auto-enabled once mesh identity exists unless explicitly false). */
+  messaging?: { enabled?: boolean };
   /** End a run that keeps making only no-op/status calls (src/idle-turn-guard.ts). */
   idleTurnGuard?: boolean;
   /** Block bash that waits (`sleep N`, sleep loops) or detaches (`&`, nohup); src/wait-guard.ts. */
@@ -138,7 +138,7 @@ export const DEFAULT_CONFIG: FamulusConfig = {
   subagentBudgetMs: 45000,
   managerPath: null,
   logLevel: "info",
-  messaging: { enabled: false },
+  messaging: {},
   idleTurnGuard: true,
   waitGuard: true,
   pollGuard: true,
@@ -214,7 +214,8 @@ export function loadConfig(home: string = getFamulusHome()): FamulusConfig {
   const obj = raw as Record<string, unknown>;
   const config = { ...DEFAULT_CONFIG };
   if (typeof obj.messaging === "object" && obj.messaging !== null) {
-    config.messaging = { enabled: (obj.messaging as Record<string, unknown>).enabled === true };
+    const rawEnabled = (obj.messaging as Record<string, unknown>).enabled;
+    config.messaging = typeof rawEnabled === "boolean" ? { enabled: rawEnabled } : {};
   }
   if (obj.idleTurnGuard === false) config.idleTurnGuard = false;
   if (obj.waitGuard === false) config.waitGuard = false;
@@ -341,6 +342,16 @@ export function resolveManagerPath(
     if (managerCandidateProblem(candidate) === null) return candidate;
   }
   return null;
+}
+
+/** Mirror manager's Config::effective_enabled(): auto-enable once mesh identity exists unless explicitly false. */
+export function effectiveMessagingEnabled(home: string, config: FamulusConfig): boolean {
+  if (config.messaging?.enabled === false) return false;
+  if (config.messaging?.enabled === true) return true;
+  return (
+    existsSync(join(home, "mesh", "device.pkcs8")) ||
+    existsSync(join(home, "mesh", "membership"))
+  );
 }
 
 /** Close the socket on shutdown without aborting hosted work or stopping tasks. */

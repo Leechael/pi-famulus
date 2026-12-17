@@ -92,8 +92,8 @@ function type(screen: Component, text: string) {
 }
 
 function openMessagingMcpToken(screen: Component) {
-  press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
-  press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // mcpToken
+  press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // Advanced messaging
+  press(screen, KEY.down, KEY.enter); // mcpToken
   expect(screen.render(160).join("\n")).toContain("messaging.mcpToken");
 }
 
@@ -199,7 +199,7 @@ describe("/famulus settings", () => {
     });
     const at = (text: string) => shown.indexOf(text);
     expect(at("Messaging:  active · 1 peer · castle")).toBeGreaterThan(0);
-    for (const row of ["Extension", "Subagents", "Manager daemon", "Messaging", "Reload extension"]) {
+    for (const row of ["Extension", "Subagents", "Manager daemon", "Network (Mesh & Relay)", "Advanced messaging", "Hot-reload mesh & relay", "Reload extension"]) {
       expect(shown).toContain(row);
     }
     expect(at("Messaging:")).toBeLessThan(at("Reload extension"));
@@ -272,9 +272,9 @@ describe("/famulus settings", () => {
       saved = screen.render(160).join("\n");
       press(screen, KEY.esc, KEY.esc);
     });
-    expect(section).toMatch(/enabled\s+false/);
-    expect(saved).toContain("reload the extension");
-    expect(saved).toContain("restart the manager daemon");
+    expect(section).toMatch(/enabled\s+auto/);
+    expect(saved).toContain("reload extension");
+    expect(saved).toContain("pi-famulus reload");
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { enabled: true } });
   });
 
@@ -295,8 +295,8 @@ describe("/famulus settings", () => {
     const rows: string[] = [];
     for (const config of [undefined, '{"messaging":{"mcpToken":"private-mcp-token"}}\n']) {
       await runInteractive(freshConfig(config), (screen) => {
-        press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
-        press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
+        press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+        press(screen, KEY.down);
         rows.push(screen.render(200).join("\n"));
         press(screen, KEY.esc, KEY.esc);
       });
@@ -311,8 +311,8 @@ describe("/famulus settings", () => {
     const configPath = freshConfig('{"messaging":{"mcpToken":"s3cret-token"}}\n');
     let screens: string[] = [];
     await runInteractive(configPath, (screen) => {
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down);
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      press(screen, KEY.down);
       screens.push(screen.render(120).join("\n"));
       press(screen, KEY.enter);
       screens.push(screen.render(120).join("\n"));
@@ -404,7 +404,7 @@ describe("/famulus messaging status and reconnect", () => {
     const screens: string[] = [];
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
       screens.push(screen.render(120).join("\n"));
-      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
       else press(screen, KEY.esc);
     }, { messaging: () => active(peers), messagingReconnect: reconnect });
     expect(reconnect).toHaveBeenCalledOnce();
@@ -419,7 +419,7 @@ describe("/famulus messaging status and reconnect", () => {
     [new ManagerError("E_BAD_REQUEST", "messaging is disabled"), "messaging is disabled"],
   ])("reports a failed reconnect as an error (%#)", async (error, text) => {
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
-      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
       else press(screen, KEY.esc);
     }, { messaging: active(), messagingReconnect: async () => { throw error; } });
     expect(notify).toHaveBeenCalledWith(expect.stringContaining(text), "error");

@@ -73,21 +73,22 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `false` | Opt in to the plugin messaging features and daemon bridge. |
+| `enabled` | `auto` | Auto-enabled once mesh keys exist; set `true`/`false` to override. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus intercom status --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
+| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus status --tools --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
 | `mcpToken` | `""` | MCP bearer token. When empty, the daemon generates and privately stores a stable token. |
 | `mcpAllowNonLoopback` | `false` | Explicitly permit a non-loopback MCP listener. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
-| `localOnly` | `false` | Use only local sessions; no mesh listen or dial. Requires `enabled: true`. |
+| `localOnly` | `false` | Use only local sessions; no mesh listen or dial. |
 | `eventLogSize` | `4096` | Maximum retained bridge event-log entries. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
-| `mesh` | omitted | Optional mesh. Absent or no local identity: mesh is off and no extra port is bound. Reload is a daemon restart, same as other messaging keys. Identity files are under `stateDir/mesh/`. |
-| `mesh.listen` | `""` | `host:port` to accept mesh connections. Use brackets around IPv6 addresses, e.g. `[::1]:7443`. Empty means dial only. |
-| `mesh.peers` | `[]` | `{ "address": "host:port", "key": "<fingerprint or SPKI hex>" }`. Duplicate addresses and port `0` are refused. A missing `key` is unpinned (the dialer reveals its presentation to whoever answers). |
+| `mesh` | auto when keys exist | Mesh networking. Auto-starts once local identity exists under `stateDir/mesh/`. Use `pi-famulus reload` (or `pi-famulus config set ...`) to hot-reload without restarting the daemon. |
+| `mesh.listen` | `0.0.0.0:7447` | `host:port` to accept mesh connections. Use brackets around IPv6 addresses, e.g. `[::1]:7447`. Empty means dial only; port conflicts return an explicit error. |
+| `mesh.lanDiscovery` | `true` | Broadcast and listen for LAN peers on UDP `239.255.74.47:7447`. |
+| `mesh.peers` | `[]` | `{ "address": "host:port", "key": "<fingerprint or SPKI hex>" }`. Duplicate addresses and port `0` are refused. |
 
 Each webhook endpoint has:
 

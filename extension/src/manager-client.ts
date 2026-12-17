@@ -146,6 +146,56 @@ export interface ManagerEvent {
   frame?: Record<string, unknown>;
 }
 
+export interface MeshDetailStatus {
+  state: string;
+  reason?: string;
+  mesh_id?: string;
+  device_fp?: string;
+  is_root?: boolean;
+  credential_kind?: string;
+  credential_not_after_ms?: number;
+  listen?: string;
+  advertised_addrs?: string[];
+  lan_discovery?: string;
+}
+
+export interface RelayDetailStatus {
+  url: string;
+  pin: string;
+  state: string;
+  reason?: string;
+  retry_at_ms?: number;
+}
+
+export interface PeerDetailStatus {
+  name: string;
+  fingerprint: string;
+  address: string;
+  source: string;
+  state: string;
+  reason?: string;
+  pinned: boolean;
+  configured: boolean;
+  remote_sessions: number;
+}
+
+export interface NetworkStatusOk {
+  enabled: boolean;
+  state: string;
+  local_only: boolean;
+  name: string;
+  machine: string;
+  error?: string;
+  mesh?: MeshDetailStatus;
+  relay?: RelayDetailStatus;
+  peers: PeerDetailStatus[];
+}
+
+export interface ReloadMessagingOk {
+  state: string;
+  error?: string;
+}
+
 export class ManagerError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -680,6 +730,16 @@ export class ManagerClient {
   /** Ask the daemon to wake configured mesh dialers now. */
   async messagingReconnect(): Promise<void> {
     await this.request({ type: "messaging_reconnect" });
+  }
+
+  /** Detailed network (mesh & relay) status. */
+  async networkStatus(): Promise<NetworkStatusOk> {
+    return (await this.request({ type: "network_status" })) as unknown as NetworkStatusOk;
+  }
+
+  /** Hot-reload messaging/mesh/relay config in the running daemon. */
+  async reloadMessaging(): Promise<ReloadMessagingOk> {
+    return (await this.request({ type: "reload_messaging" })) as unknown as ReloadMessagingOk;
   }
 
   /** Connected sessions (status). Older managers may reject this for extension clients. */

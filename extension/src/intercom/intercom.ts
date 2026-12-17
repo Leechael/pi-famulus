@@ -369,7 +369,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         { deliverAs: "steer", triggerTurn: false },
       );
     } catch (e) {
-      notify(`intercom receipt failed: ${(e as Error).message}`, "error");
+      notify(`messaging receipt failed: ${(e as Error).message}`, "error");
     }
   }
 
@@ -389,7 +389,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         { deliverAs: "steer", triggerTurn: true },
       );
     } catch (e) {
-      notify(`intercom idle notice failed: ${(e as Error).message}`, "error");
+      notify(`messaging idle notice failed: ${(e as Error).message}`, "error");
     }
   }
 
@@ -432,7 +432,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
         { deliverAs: "steer", triggerTurn: true },
       );
     } catch (e) {
-      notify(`intercom inject failed: ${(e as Error).message}`, "error");
+      notify(`messaging inject failed: ${(e as Error).message}`, "error");
     }
   }
 
@@ -500,7 +500,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
       try {
         pi.sendMessage(entry.message, { triggerTurn: false });
       } catch (e) {
-        notify(`intercom restore failed: ${(e as Error).message}`, "error");
+        notify(`messaging restore failed: ${(e as Error).message}`, "error");
         continue;
       }
       // An idle append lands in the context synchronously but emits no
@@ -509,7 +509,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
       restored++;
     }
     if (restored > 0) {
-      notify(`pi-famulus intercom: restored ${restored} peer message${restored > 1 ? "s" : ""} cleared by the abort`, "info");
+      notify(`pi-famulus messaging: restored ${restored} peer message${restored > 1 ? "s" : ""} cleared by the abort`, "info");
     }
   }
 
