@@ -251,6 +251,7 @@ fn apply_tick(state: &mut TopState, tick: Tick) {
             state.message = None;
         }
     }
+    state.apply_network(tick.network);
     state.preview_body = tick.preview_body;
     let body = tick.detail_body;
     let live = state.composer.as_ref().map(|c| c.connected).unwrap_or(false);
@@ -1010,7 +1011,11 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
     }
     match key.code {
         KeyCode::Char('q') => return Ok(true),
-        KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') | KeyCode::Char('4') => {
+        KeyCode::Char('1')
+        | KeyCode::Char('2')
+        | KeyCode::Char('3')
+        | KeyCode::Char('4')
+        | KeyCode::Char('5') => {
             if let KeyCode::Char(c) = key.code {
                 if let Some(tab) = Tab::from_digit(c) {
                     state.set_tab(tab);
@@ -1019,8 +1024,69 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
         }
         KeyCode::Tab => state.set_tab(state.tab.next()),
         KeyCode::BackTab => state.set_tab(state.tab.prev()),
-        KeyCode::Up | KeyCode::Char('k') => state.move_sel(-1),
-        KeyCode::Down | KeyCode::Char('j') => state.move_sel(1),
+        KeyCode::Up | KeyCode::Char('k') => {
+            if state.tab == Tab::Network {
+                state.move_network_sel(-1);
+            } else {
+                state.move_sel(-1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if state.tab == Tab::Network {
+                state.move_network_sel(1);
+            } else {
+                state.move_sel(1);
+            }
+        }
+        KeyCode::Char('r') if state.tab == Tab::Network => {
+            let msg = match client::connect_existing(home, &HelloMode::Cli).await {
+                Ok(mut conn) => match conn
+                    .roundtrip::<serde_json::Value>(RequestKind::Intercom {
+                        op: serde_json::json!({"op":"mesh_reconnect"}),
+                    })
+                    .await
+                {
+                    Ok(_) => "mesh & relay reconnect triggered".to_string(),
+                    Err(e) => format!("reconnect failed: {e}"),
+                },
+                Err(e) => format!("reconnect failed: {e}"),
+            };
+            state.message = Some(msg);
+            state.want_refresh = true;
+        }
+        KeyCode::Char('R') if state.tab == Tab::Network => {
+            let msg = match client::reload_messaging(home).await {
+                Ok(Some(res)) if res.error.is_empty() => format!("reloaded ({})", res.state),
+                Ok(Some(res)) => format!("reload error: {}", res.error),
+                Ok(None) => "daemon is not running".to_string(),
+                Err(e) => format!("reload failed: {e}"),
+            };
+            state.message = Some(msg);
+            state.want_refresh = true;
+        }
+        KeyCode::Char('c') if state.tab == Tab::Network => {
+            if let Some(net) = &state.network {
+                let text = if let Some(peer) = net.peers.get(state.network_sel) {
+                    if !peer.address.is_empty() {
+                        peer.address.clone()
+                    } else {
+                        peer.fingerprint.clone()
+                    }
+                } else if let Some(m) = &net.mesh {
+                    m.advertised_addrs
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| m.device_fp.clone())
+                } else {
+                    String::new()
+                };
+                if text.is_empty() {
+                    state.message = Some("nothing to copy".into());
+                } else {
+                    state.message = Some(copy_notice("network", &text).await);
+                }
+            }
+        }
         KeyCode::Left | KeyCode::Char('h') => state.fold(),
         KeyCode::Right | KeyCode::Char('l') => state.unfold(),
         KeyCode::PageUp => state.page(-1, 16),

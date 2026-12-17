@@ -29,6 +29,7 @@ const DISK_RESYNC: Duration = Duration::from_secs(5);
 pub struct Tick {
     /// `None` on a tails-only refresh (preview/detail follow).
     pub snap: Option<Snapshot>,
+    pub network: Option<crate::proto::NetworkStatusOk>,
     pub events: Vec<EventLine>,
     pub kind_slots: HashMap<String, (usize, usize)>,
     pub preview_body: DetailBody,
@@ -109,7 +110,8 @@ impl Collector {
 
     pub async fn tick(&mut self, view: &CollectView) -> Result<Tick, String> {
         let now = now_ms();
-        let (daemon, live_tasks) = live_daemon(&self.home).await;
+        let (daemon, live_tasks, live_net) = live_daemon(&self.home).await;
+        let network = live_net.unwrap_or_else(|| crate::intercom::offline_network_status(&self.home, ""));
         let connected: HashSet<String> = daemon
             .as_ref()
             .map(|d| {
@@ -148,12 +150,13 @@ impl Collector {
             sessions,
             connected,
         };
-        Ok(self.finish(Some(snap), kind_slots, view))
+        Ok(self.finish(Some(snap), Some(network), kind_slots, view))
     }
 
     pub fn tails(&self, view: &CollectView) -> Tick {
         Tick {
             snap: None,
+            network: None,
             events: Vec::new(),
             kind_slots: HashMap::new(),
             preview_body: self.preview_body(view),
@@ -161,9 +164,16 @@ impl Collector {
         }
     }
 
-    fn finish(&self, snap: Option<Snapshot>, kind_slots: HashMap<String, (usize, usize)>, view: &CollectView) -> Tick {
+    fn finish(
+        &self,
+        snap: Option<Snapshot>,
+        network: Option<crate::proto::NetworkStatusOk>,
+        kind_slots: HashMap<String, (usize, usize)>,
+        view: &CollectView,
+    ) -> Tick {
         Tick {
             snap,
+            network,
             events: self.events.clone(),
             kind_slots,
             preview_body: self.preview_body(view),
@@ -225,16 +235,25 @@ impl Collector {
     }
 }
 
-async fn live_daemon(home: &Path) -> (Option<StatusOk>, Vec<TaskRecord>) {
+async fn live_daemon(
+    home: &Path,
+) -> (
+    Option<StatusOk>,
+    Vec<TaskRecord>,
+    Option<crate::proto::NetworkStatusOk>,
+) {
     let Ok(mut c) = client::connect_existing(home, &HelloMode::Cli).await else {
-        return (None, Vec::new());
+        return (None, Vec::new(), None);
     };
     let st = c.roundtrip(RequestKind::Status).await.ok();
-    let tasks = match &st {
-        Some(_) => client::list_tasks(&mut c, None).await.unwrap_or_default(),
-        None => Vec::new(),
+    let (tasks, net) = match &st {
+        Some(_) => (
+            client::list_tasks(&mut c, None).await.unwrap_or_default(),
+            c.roundtrip(RequestKind::NetworkStatus).await.ok(),
+        ),
+        None => (Vec::new(), None),
     };
-    (st, tasks)
+    (st, tasks, net)
 }
 
 /// Live daemon records win; disk fills in tasks the daemon has already forgotten.
@@ -633,6 +652,61 @@ pub fn detail_tabs(kind: NodeKind) -> Vec<String> {
 }
 
 pub fn open_detail(state: &TopState) -> Option<Detail> {
+    if state.tab == crate::top::model::Tab::Network {
+        let net = state.network.as_ref()?;
+        let p = net.peers.get(state.network_sel)?;
+        let title = format!("peer · {}", if p.name.is_empty() { &p.fingerprint } else { &p.name });
+        let mut lines = vec![
+            format!("name:            {}", if p.name.is_empty() { "-" } else { &p.name }),
+            format!("fingerprint:     {}", if p.fingerprint.is_empty() { "-" } else { &p.fingerprint }),
+            format!("state:           {}", p.state),
+            format!("active address:  {}", if p.address.is_empty() { "-" } else { &p.address }),
+            format!("source:          {}", if p.source.is_empty() { "-" } else { &p.source }),
+            format!("pinned:          {}", p.pinned),
+            format!("configured:      {}", p.configured),
+            format!("remote sessions: {}", p.remote_sessions),
+        ];
+        if !p.reason.is_empty() {
+            lines.push(format!("error/reason:    {}", p.reason));
+        }
+        lines.push(String::new());
+        lines.push("recorded addresses:".to_string());
+        if p.all_addrs.is_empty() {
+            lines.push("  (none)".to_string());
+        } else {
+            for a in &p.all_addrs {
+                lines.push(format!("  {}  ({})", a.addr, a.source));
+            }
+        }
+        return Some(Detail {
+            id: format!("peer:{}", p.fingerprint),
+            tab: 0,
+            follow: false,
+            hold: false,
+            scroll: 0,
+            title,
+            tabs: vec!["peer".into()],
+            body: DetailBody::Log {
+                info: Box::new(TaskInfo {
+                    id: p.name.clone(),
+                    kind: "peer".into(),
+                    status: p.state.clone(),
+                    running: p.state.starts_with("connected"),
+                    ..Default::default()
+                }),
+                lines,
+            },
+            wrap_len: 0,
+            view_h: 0,
+            tools_expanded: false,
+            open: HashSet::new(),
+            hits: Vec::new(),
+            log: LogView::default(),
+            fold_count: 0,
+            cmd_full: false,
+            notice: None,
+        });
+    }
     let n = state.selected_node()?;
     if matches!(n.kind, NodeKind::Session | NodeKind::Main | NodeKind::Run) {
         return None;

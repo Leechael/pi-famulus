@@ -17,6 +17,7 @@ pub enum Tab {
     Agents,
     Tasks,
     Events,
+    Network,
 }
 
 impl Tab {
@@ -25,16 +26,18 @@ impl Tab {
             Tab::Tree => Tab::Agents,
             Tab::Agents => Tab::Tasks,
             Tab::Tasks => Tab::Events,
-            Tab::Events => Tab::Tree,
+            Tab::Events => Tab::Network,
+            Tab::Network => Tab::Tree,
         }
     }
 
     pub fn prev(self) -> Tab {
         match self {
-            Tab::Tree => Tab::Events,
+            Tab::Tree => Tab::Network,
             Tab::Agents => Tab::Tree,
             Tab::Tasks => Tab::Agents,
             Tab::Events => Tab::Tasks,
+            Tab::Network => Tab::Events,
         }
     }
 
@@ -44,6 +47,7 @@ impl Tab {
             '2' => Some(Tab::Agents),
             '3' => Some(Tab::Tasks),
             '4' => Some(Tab::Events),
+            '5' => Some(Tab::Network),
             _ => None,
         }
     }
@@ -702,6 +706,8 @@ pub struct TopState {
     pub task_index: HashMap<String, usize>,
     pub preview_body: DetailBody,
     pub header: Header,
+    pub network: Option<crate::proto::NetworkStatusOk>,
+    pub network_sel: usize,
     pub visible: Vec<VisibleRow>,
     pub now: u64,
     pub want_refresh: bool,
@@ -795,6 +801,8 @@ impl TopState {
             task_index: HashMap::new(),
             preview_body: DetailBody::Empty,
             header: Header::default(),
+            network: None,
+            network_sel: 0,
             visible: Vec::new(),
             now: 0,
             want_refresh: false,
@@ -964,6 +972,15 @@ impl TopState {
             Tab::Agents => self.visible = self.flatten_agents(),
             Tab::Tasks => self.visible = self.flatten_tasks(),
             Tab::Events => self.visible = self.flatten_events(),
+            Tab::Network => {
+                self.visible.clear();
+                let n = self.network.as_ref().map(|net| net.peers.len()).unwrap_or(0);
+                if n == 0 {
+                    self.network_sel = 0;
+                } else {
+                    self.network_sel = self.network_sel.min(n - 1);
+                }
+            }
         }
         self.stabilize_cursor(prev.as_deref());
     }
@@ -1453,7 +1470,33 @@ impl TopState {
                 })
                 .count(),
             Tab::Events => self.events.len(),
+            Tab::Network => self
+                .network
+                .as_ref()
+                .map(|n| n.peers.iter().filter(|p| p.state.starts_with("connected")).count())
+                .unwrap_or(0),
         }
+    }
+
+    pub fn apply_network(&mut self, net: Option<crate::proto::NetworkStatusOk>) {
+        if let Some(net) = net {
+            let n = net.peers.len();
+            self.network = Some(net);
+            if n == 0 {
+                self.network_sel = 0;
+            } else {
+                self.network_sel = self.network_sel.min(n - 1);
+            }
+        }
+    }
+
+    pub fn move_network_sel(&mut self, delta: isize) {
+        let n = self.network.as_ref().map(|net| net.peers.len()).unwrap_or(0);
+        if n == 0 {
+            self.network_sel = 0;
+            return;
+        }
+        self.network_sel = (self.network_sel as isize + delta).clamp(0, n as isize - 1) as usize;
     }
 }
 
