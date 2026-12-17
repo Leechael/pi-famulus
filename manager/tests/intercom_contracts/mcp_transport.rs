@@ -180,7 +180,7 @@ fn start_env(mut fixture: Fixture, env: &[(&str, &str)]) -> (Fixture, SocketAddr
     fixture.start_with(&["--mcp-listen", "127.0.0.1:0", "--mcp-token", TOKEN], env);
     let deadline = Instant::now() + TIMEOUT;
     let url = loop {
-        let output = fixture.run(&["status", "--json"]);
+        let output = fixture.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
         if status["mcp_status"] == "running" {
             break reqwest::Url::parse(status["mcp_url"].as_str().unwrap()).unwrap();

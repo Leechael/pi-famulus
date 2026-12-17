@@ -269,7 +269,7 @@ async fn zero_config_relay_init_roots_info_and_serve_work_without_config_file() 
     let init_mesh = common::command(BIN)
         .args(["--home"])
         .arg(&home)
-        .args(["intercom", "mesh", "create", "--name", "rooty"])
+        .args(["mesh", "create", "--name", "rooty"])
         .output()
         .unwrap();
     assert!(init_mesh.status.success(), "{init_mesh:?}");
@@ -277,7 +277,7 @@ async fn zero_config_relay_init_roots_info_and_serve_work_without_config_file() 
     let pubkey_out = common::command(BIN)
         .args(["--home"])
         .arg(&home)
-        .args(["intercom", "mesh", "pubkey"])
+        .args(["mesh", "pubkey"])
         .output()
         .unwrap();
     assert!(pubkey_out.status.success(), "{pubkey_out:?}");

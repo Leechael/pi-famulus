@@ -123,60 +123,296 @@ async fn async_main() {
                 }
             }
         },
-        Sub::Intercom { options, action } => {
-            run_client(intercom::cli::run(home, options, action)).await
+        Sub::Mesh { action } => run_client(intercom::cli::run_mesh_cli(home, action)).await,
+        Sub::Agents {
+            query,
+            json,
+            offline,
+            harness,
+            machine,
+            cwd,
+        } => {
+            let mut opts = intercom::cli::Options::without_overrides();
+            opts.sock = cli.sock;
+            run_client(intercom::cli::run(
+                home,
+                opts,
+                intercom::cli::Command::Agents {
+                    query,
+                    json,
+                    offline,
+                    harness,
+                    machine,
+                    cwd,
+                },
+            ))
+            .await
+        }
+        Sub::Send {
+            to,
+            message,
+            reply_to,
+        } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::Send {
+                    to,
+                    message,
+                    reply_to,
+                },
+            ))
+            .await
+        }
+        Sub::NotifyIdle { to, from } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::NotifyIdle { to, from },
+            ))
+            .await
+        }
+        Sub::IdleStatus { subscription_id } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::IdleStatus { subscription_id },
+            ))
+            .await
+        }
+        Sub::Session { action } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::Session { action },
+            ))
+            .await
+        }
+        Sub::Workspace { action } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::Workspace { action },
+            ))
+            .await
+        }
+        Sub::Codex { action } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::Codex { action },
+            ))
+            .await
+        }
+        Sub::Message { id } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::Message { id },
+            ))
+            .await
+        }
+        Sub::Service { action } => {
+            run_client(intercom::cli::run_command(
+                home,
+                intercom::cli::Command::Service { action },
+            ))
+            .await
+        }
+        Sub::Reload => {
+            run_client(async move {
+                match client::reload_messaging(&home).await? {
+                    Some(res) if res.error.is_empty() => {
+                        out::line(&format!("reloaded ({})", res.state));
+                        Ok(())
+                    }
+                    Some(res) => Err(format!("reload failed ({}): {}", res.state, res.error)),
+                    None => Err("pi-famulus is not running".into()),
+                }
+            })
+            .await
         }
         Sub::Daemon {
             foreground,
             handover,
         } => daemon::run(home, foreground, handover).await,
-        Sub::Status { json } => run_client(inspect::cmd_status(&home, json)).await,
+        Sub::Status {
+            json,
+            machine,
+            tools,
+        } => {
+            if tools || machine.is_some() {
+                run_client(intercom::cli::run_command(
+                    home,
+                    intercom::cli::Command::Status { json, machine },
+                ))
+                .await
+            } else {
+                run_client(inspect::cmd_status(&home, json)).await
+            }
+        }
         Sub::Config { action } => match action {
-            cli::ConfigAction::Get { key } => {
-                if key != "max-load" {
-                    eprintln!("unknown config key: {key}");
-                    1
-                } else {
-                    match load::max_load(&home) {
-                        Ok(setting) => {
-                            out::line(&setting.display());
+            cli::ConfigAction::Get { key } => match key.as_str() {
+                "max-load" => match load::max_load(&home) {
+                    Ok(setting) => {
+                        out::line(&setting.display());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("pi-famulus: invalid config: {e}");
+                        1
+                    }
+                },
+                "messaging.enabled" | "mesh.listen" | "mesh.lan-discovery" | "relay.url"
+                | "relay.key" => {
+                    match intercom::config::Config::load(
+                        &home,
+                        &intercom::cli::Options::without_overrides(),
+                    ) {
+                        Ok(cfg) => {
+                            let val = match key.as_str() {
+                                "messaging.enabled" => match cfg.enabled {
+                                    Some(b) => b.to_string(),
+                                    None => format!(
+                                        "auto (effective={})",
+                                        cfg.effective_enabled()
+                                    ),
+                                },
+                                "mesh.listen" => cfg.effective_mesh_listen().to_string(),
+                                "mesh.lan-discovery" => cfg.lan_discovery_enabled().to_string(),
+                                "relay.url" => cfg
+                                    .relay
+                                    .as_ref()
+                                    .and_then(|r| match r {
+                                        intercom::config::RelaySection::Valid(v) => {
+                                            Some(v.url().to_string())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| "unset".into()),
+                                "relay.key" => cfg
+                                    .relay
+                                    .as_ref()
+                                    .and_then(|r| match r {
+                                        intercom::config::RelaySection::Valid(v) => {
+                                            Some(v.key().to_string())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_else(|| "unset".into()),
+                                _ => unreachable!(),
+                            };
+                            out::line(&val);
                             0
                         }
                         Err(e) => {
-                            eprintln!("pi-famulus: invalid config: {e}");
+                            eprintln!("pi-famulus: {e}");
                             1
                         }
                     }
                 }
-            }
-            cli::ConfigAction::Set { key, value } => {
-                if key != "max-load" {
-                    eprintln!("unknown config key: {key}");
+                _ => {
+                    eprintln!(
+                        "unknown config key: {key} (supported: max-load, messaging.enabled, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
+                    );
                     1
-                } else {
-                    match load::MaxLoadSetting::parse(&value) {
-                        Ok(setting) => match load::set_max_load(&home, setting) {
-                            Ok(_previous) => {
-                                if let Ok(mut conn) =
-                                    client::connect_existing(&home, &client::HelloMode::Cli).await
-                                {
-                                    let _: Result<proto::UnitOk, String> =
-                                        conn.roundtrip(proto::RequestKind::CapacityChanged).await;
-                                }
-                                0
+                }
+            },
+            cli::ConfigAction::Set { key, value } => match key.as_str() {
+                "max-load" => match load::MaxLoadSetting::parse(&value) {
+                    Ok(setting) => match load::set_max_load(&home, setting) {
+                        Ok(_previous) => {
+                            if let Ok(mut conn) =
+                                client::connect_existing(&home, &client::HelloMode::Cli).await
+                            {
+                                let _: Result<proto::UnitOk, String> =
+                                    conn.roundtrip(proto::RequestKind::CapacityChanged).await;
                             }
-                            Err(e) => {
-                                eprintln!("pi-famulus: {e}");
-                                1
-                            }
-                        },
+                            0
+                        }
                         Err(e) => {
-                            eprintln!("{e}");
+                            eprintln!("pi-famulus: {e}");
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                },
+                "messaging.enabled" | "mesh.listen" | "mesh.lan-discovery" | "relay.url"
+                | "relay.key" => {
+                    let res = intercom::mesh::commands::update_config_messaging(&home, |m| {
+                        match key.as_str() {
+                            "messaging.enabled" => {
+                                if value == "auto" {
+                                    m.remove("enabled");
+                                } else {
+                                    let b = value.parse::<bool>().map_err(|_| {
+                                        "messaging.enabled must be true, false, or auto"
+                                            .to_string()
+                                    })?;
+                                    m.insert("enabled".into(), serde_json::json!(b));
+                                }
+                            }
+                            "mesh.listen" => {
+                                if value.trim().is_empty() || !value.contains(':') {
+                                    return Err("mesh.listen must be host:port".into());
+                                }
+                                let mesh = m
+                                    .entry("mesh")
+                                    .or_insert_with(|| serde_json::json!({}))
+                                    .as_object_mut()
+                                    .ok_or("messaging.mesh must be a JSON object")?;
+                                mesh.insert("listen".into(), serde_json::json!(value.trim()));
+                            }
+                            "mesh.lan-discovery" => {
+                                let b = value.parse::<bool>().map_err(|_| {
+                                    "mesh.lan-discovery must be true or false".to_string()
+                                })?;
+                                let mesh = m
+                                    .entry("mesh")
+                                    .or_insert_with(|| serde_json::json!({}))
+                                    .as_object_mut()
+                                    .ok_or("messaging.mesh must be a JSON object")?;
+                                mesh.insert("lanDiscovery".into(), serde_json::json!(b));
+                            }
+                            "relay.url" => {
+                                let norm = intercom::mesh::commands::normalize_relay_url(&value)?;
+                                let relay = m
+                                    .entry("relay")
+                                    .or_insert_with(|| serde_json::json!({}))
+                                    .as_object_mut()
+                                    .ok_or("messaging.relay must be a JSON object")?;
+                                relay.insert("url".into(), serde_json::json!(norm));
+                            }
+                            "relay.key" => {
+                                let pin = value.trim().to_ascii_lowercase();
+                                if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    return Err("relay.key must be 64 hex characters".into());
+                                }
+                                let relay = m
+                                    .entry("relay")
+                                    .or_insert_with(|| serde_json::json!({}))
+                                    .as_object_mut()
+                                    .ok_or("messaging.relay must be a JSON object")?;
+                                relay.insert("key".into(), serde_json::json!(pin));
+                            }
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    });
+                    match res {
+                        Ok(()) => {
+                            let _ = client::reload_messaging(&home).await;
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("pi-famulus: {e}");
                             1
                         }
                     }
                 }
-            }
+                _ => {
+                    eprintln!(
+                        "unknown config key: {key} (supported: max-load, messaging.enabled, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
+                    );
+                    1
+                }
+            },
         },
         Sub::Sessions { json } => run_client(inspect::cmd_sessions(&home, json)).await,
         Sub::List {
@@ -249,16 +485,32 @@ async fn async_main() {
             session,
             id,
             since,
+            messaging,
             json,
         } => {
-            let opts = inspect::EventsOpts {
-                follow,
-                session,
-                id,
-                since,
-                json,
-            };
-            run_client(inspect::cmd_events(&home, opts)).await
+            if messaging {
+                let since_ms = since
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                run_client(intercom::cli::run_command(
+                    home,
+                    intercom::cli::Command::Events {
+                        since: since_ms,
+                        follow,
+                    },
+                ))
+                .await
+            } else {
+                let opts = inspect::EventsOpts {
+                    follow,
+                    session,
+                    id,
+                    since,
+                    json,
+                };
+                run_client(inspect::cmd_events(&home, opts)).await
+            }
         }
         Sub::Output {
             task_id,

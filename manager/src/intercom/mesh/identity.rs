@@ -918,6 +918,38 @@ impl RootAuthority {
         Err(IdentityError::UnknownMember)
     }
 
+    pub fn resolve_member_fingerprint(&mut self, query: &str) -> Result<String, String> {
+        let wanted = query.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return Err("device name or fingerprint is required".into());
+        }
+        if is_fingerprint(&wanted) {
+            return Ok(wanted);
+        }
+        let _lock = RegistryLock::acquire(&self.dir).map_err(|e| e.to_string())?;
+        self.reload_registry().map_err(|e| e.to_string())?;
+        let mut matches = Vec::new();
+        for member in &self.registry.members {
+            let Some(spki) = hex_decode(&member.spki) else {
+                continue;
+            };
+            let fp = fingerprint(&spki);
+            if member.name.eq_ignore_ascii_case(query.trim()) || fp.starts_with(&wanted) {
+                matches.push((fp, member.name.clone()));
+            }
+        }
+        match matches.len() {
+            0 => Err(format!(
+                "unknown device {query:?}; pass a member name or 64-hex fingerprint"
+            )),
+            1 => Ok(matches.into_iter().next().unwrap().0),
+            _ => Err(format!(
+                "ambiguous device {query:?} (matches {} members); specify the 64-hex fingerprint",
+                matches.len()
+            )),
+        }
+    }
+
     pub fn revoke(&mut self, device_spki: &[u8]) -> Result<(), IdentityError> {
         raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
         self.revoke_fingerprint(&fingerprint(device_spki))

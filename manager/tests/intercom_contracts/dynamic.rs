@@ -32,7 +32,7 @@ fn mcp_bind_failure_keeps_the_bridge_working_and_reports_the_error() {
     let sent = sender
         .ok(json!({"op":"send","to":"pi/target","body":"degraded MCP keeps local transport"}));
     assert_eq!(target.event("deliver")["message_id"], sent["message_id"]);
-    let output = fixture.run(&["status", "--json"]);
+    let output = fixture.run(&["status", "--tools", "--json"]);
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
         status["mcp_status"]

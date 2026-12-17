@@ -231,9 +231,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = self.base_command();
-        command.arg("intercom");
-        command
+        self.base_command()
     }
 
     /// `pi-famulus serve`, which spawns this fixture's manager and keeps it
@@ -1804,11 +1802,9 @@ fn manager_status_reports_local_only_mesh_and_device_name() {
     );
     manager.hello_ext("status-session");
     let status = manager.request_ok(json!({"type":"status"}));
-    assert_eq!(
-        status["messaging"],
-        json!({"state":"localOnly","name":"fixture-host","connected_peers":0}),
-        "{status}"
-    );
+    assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+    assert_eq!(status["messaging"]["name"], "fixture-host", "{status}");
+    assert_eq!(status["messaging"]["connected_peers"], 0, "{status}");
 }
 
 #[test]
@@ -1851,7 +1847,7 @@ fn intercom_and_famulus_tasks_share_foreground_manager_pid_and_shutdown() {
         hello["pid"], serve_pid,
         "the bridge must run inside the manager, not a separate process"
     );
-    let status = fixture.run(&["status", "--json"]);
+    let status = fixture.run(&["status", "--tools", "--json"]);
     assert_cli_ok(&status);
     let report: Value = serde_json::from_slice(&status.stdout).expect("intercom status JSON");
     assert_eq!(

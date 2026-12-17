@@ -775,11 +775,8 @@ pub fn revoke(
             .map_err(|error| error.to_string())?;
         return Ok(CommandOutput::line(format!("revoked invite {invite_id}")));
     }
-    let device = device.ok_or_else(|| "device fingerprint or --invite is required".to_string())?;
-    let wanted = device.to_ascii_lowercase();
-    if !is_fingerprint(&wanted) {
-        return Err("device fingerprint must be 64 hex characters".into());
-    }
+    let device = device.ok_or_else(|| "device name, fingerprint, or --invite is required".to_string())?;
+    let wanted = authority.resolve_member_fingerprint(device)?;
     if wanted == fingerprint(loaded.device.spki()) {
         return Err("refusing to revoke this machine's device".into());
     }
@@ -787,6 +784,128 @@ pub fn revoke(
         .revoke_fingerprint(&wanted)
         .map_err(|error| error.to_string())?;
     Ok(CommandOutput::line(format!("revoked {wanted}")))
+}
+
+pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String> {
+    let book = super::peers::load_peers(&config.state_dir);
+    let configured = config
+        .mesh
+        .as_ref()
+        .map(|m| m.peers.as_slice())
+        .unwrap_or(&[]);
+    if as_json {
+        return Ok(CommandOutput::line(
+            json!({
+                "configured": configured,
+                "recorded": book.peers,
+            })
+            .to_string(),
+        ));
+    }
+    let mut lines = Vec::new();
+    if configured.is_empty() && book.peers.is_empty() {
+        lines.push("no configured or recorded mesh peers".to_string());
+    } else {
+        for peer in configured {
+            let fp = if peer.key.is_empty() {
+                "auto".to_string()
+            } else {
+                peer.key.chars().take(12).collect()
+            };
+            lines.push(format!("configured  {:<30}  fp={}", peer.address, fp));
+        }
+        for peer in &book.peers {
+            let fp: String = peer.fingerprint.chars().take(12).collect();
+            let addrs: Vec<String> = peer
+                .addresses
+                .iter()
+                .map(|a| format!("{} ({})", a.addr, a.source))
+                .collect();
+            lines.push(format!(
+                "recorded    {:<16}  fp={}  addrs={}",
+                if peer.name.is_empty() { "-" } else { &peer.name },
+                fp,
+                if addrs.is_empty() {
+                    "-".into()
+                } else {
+                    addrs.join(", ")
+                }
+            ));
+        }
+    }
+    Ok(CommandOutput::line(lines.join("\n")))
+}
+
+pub fn peers_add(home: &Path, addr: &str) -> Result<CommandOutput, String> {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.parse::<std::net::SocketAddr>().is_err() && !addr.contains(':') {
+        return Err(format!("invalid peer address {addr:?}; expected host:port"));
+    }
+    let mut added = false;
+    update_config_messaging(home, |messaging| {
+        let mesh = messaging
+            .entry("mesh")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| "messaging.mesh must be a JSON object".to_string())?;
+        let peers = mesh
+            .entry("peers")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| "messaging.mesh.peers must be a JSON array".to_string())?;
+        let already = peers.iter().any(|entry| {
+            entry.as_str() == Some(addr)
+                || entry.get("address").and_then(|v| v.as_str()) == Some(addr)
+        });
+        if !already {
+            peers.push(json!({ "address": addr }));
+            added = true;
+        }
+        Ok(())
+    })?;
+    if added {
+        Ok(CommandOutput::line(format!("added peer {addr}")))
+    } else {
+        Ok(CommandOutput::line(format!("peer {addr} already configured")))
+    }
+}
+
+pub fn peers_rm(home: &Path, config: &Config, addr: &str) -> Result<CommandOutput, String> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return Err("peer address is required".into());
+    }
+    let mut removed = false;
+    update_config_messaging(home, |messaging| {
+        if let Some(peers) = messaging
+            .get_mut("mesh")
+            .and_then(|m| m.as_object_mut())
+            .and_then(|m| m.get_mut("peers"))
+            .and_then(|p| p.as_array_mut())
+        {
+            let before = peers.len();
+            peers.retain(|entry| {
+                entry.as_str() != Some(addr)
+                    && entry.get("address").and_then(|v| v.as_str()) != Some(addr)
+            });
+            removed = peers.len() < before;
+        }
+        Ok(())
+    })?;
+    let book = super::peers::load_peers(&config.state_dir);
+    for peer in &book.peers {
+        if peer.addresses.iter().any(|a| a.addr == addr)
+            || peer.last_ip.as_deref() == Some(addr)
+        {
+            let _ = super::peers::remove_peer(&config.state_dir, &peer.fingerprint);
+            removed = true;
+        }
+    }
+    if removed {
+        Ok(CommandOutput::line(format!("removed peer {addr}")))
+    } else {
+        Err(format!("peer {addr:?} not found in config or peer book"))
+    }
 }
 
 pub fn leave(

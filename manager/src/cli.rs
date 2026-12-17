@@ -23,6 +23,9 @@ pub struct Cli {
     /// Never page output (else `PI_FAMULUS_PAGER` / `PAGER` / `less -FRX` on a TTY).
     #[usage(long, global, display_order = 2)]
     pub no_pager: bool,
+    /// Override the messaging bridge Unix socket path.
+    #[usage(long, global, hide)]
+    pub sock: Option<PathBuf>,
     #[usage(subcommand)]
     pub cmd: Sub,
 }
@@ -132,21 +135,88 @@ impl Sub {
 #[allow(clippy::large_enum_variant)]
 #[derive(usage::Subcommands)]
 pub enum Sub {
-    /// Cross-harness and cross-machine agent intercom client.
-    Intercom {
-        #[usage(flatten)]
-        options: crate::intercom::cli::Options,
+    /// Local mesh identity, invites, peers, and status.
+    #[usage(display_order = 148, help_heading = "Network")]
+    Mesh {
         #[usage(subcommand)]
-        action: crate::intercom::cli::Command,
+        action: crate::intercom::cli::MeshCommand,
     },
     /// External device messaging relay.
+    #[usage(display_order = 149, help_heading = "Network")]
     Relay {
         #[usage(subcommand)]
         action: RelayAction,
     },
-    /// Read or update runtime daemon configuration.
+    /// Reachable local and remote agent sessions.
+    #[usage(display_order = 150, help_heading = "Agents")]
+    Agents {
+        query: Option<String>,
+        #[usage(long)]
+        json: bool,
+        #[usage(long)]
+        offline: bool,
+        #[usage(long)]
+        harness: Option<String>,
+        #[usage(long)]
+        machine: Option<String>,
+        #[usage(long)]
+        cwd: Option<String>,
+    },
+    /// Send a message to a local or remote agent session.
+    #[usage(display_order = 151, help_heading = "Agents")]
+    Send {
+        to: String,
+        message: Vec<String>,
+        #[usage(long)]
+        reply_to: Option<String>,
+    },
+    /// Subscribe to a session's idle transition.
+    #[usage(display_order = 152, help_heading = "Agents")]
+    NotifyIdle {
+        to: String,
+        #[usage(long = "from")]
+        from: Option<String>,
+    },
+    /// Check an idle-notification subscription status.
+    #[usage(display_order = 153, help_heading = "Agents")]
+    IdleStatus {
+        subscription_id: String,
+    },
+    /// Manage published sessions and Herdr agent panes.
+    #[usage(display_order = 154, help_heading = "Agents")]
+    Session {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::SessionCommand,
+    },
+    /// Manage Herdr workspaces.
+    #[usage(display_order = 155, help_heading = "Agents")]
+    Workspace {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::WorkspaceCommand,
+    },
+    /// Codex integration hook and setup.
+    #[usage(display_order = 156, help_heading = "Agents")]
+    Codex {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::CodexCommand,
+    },
+    /// Inspect delivery status of a sent message by id.
+    #[usage(display_order = 157, help_heading = "Agents")]
+    Message {
+        id: String,
+    },
+    /// Read or update runtime daemon configuration (`max-load`, `mesh.listen`, `relay.url`, ...).
     #[usage(display_order = 165, help_heading = "Daemon")]
     Config { #[usage(subcommand)] action: ConfigAction },
+    /// Manage the background system service (launchd / systemd).
+    #[usage(display_order = 166, help_heading = "Daemon")]
+    Service {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::ServiceCommand,
+    },
+    /// Hot-reload mesh and relay configuration in the running daemon.
+    #[usage(display_order = 167, help_heading = "Daemon")]
+    Reload,
     /// Version, protocol, uptime, sessions, task and agent counts.
     ///
     /// Never starts the daemon ("pi-famulus is not running", exit 1).
@@ -155,6 +225,12 @@ pub enum Sub {
         /// Machine-readable JSON on stdout.
         #[usage(long)]
         json: bool,
+        /// Query a remote machine's status report.
+        #[usage(long)]
+        machine: Option<String>,
+        /// Show tool-probe and messaging bridge status report.
+        #[usage(long)]
+        tools: bool,
     },
     /// Connected pi sessions (and gone ones that still run work).
     ///
@@ -273,6 +349,9 @@ pub enum Sub {
         /// Only events within this long (e.g. 30s, 10m, 2h).
         #[usage(long)]
         since: Option<String>,
+        /// Read messaging/delivery events instead of task events.
+        #[usage(long)]
+        messaging: bool,
         /// One raw JSON object per line.
         #[usage(long)]
         json: bool,

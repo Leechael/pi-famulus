@@ -40,11 +40,22 @@ fn section_has_command(section: &str, name: &str) -> bool {
 }
 
 #[test]
-fn relay_serve_requires_an_explicit_config() {
-    let output = run(&["relay", "serve"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--config"));
-    assert!(output.stdout.is_empty());
+fn intercom_subcommand_is_removed() {
+    let output = run(&["intercom", "--help"]);
+    assert!(!output.status.success(), "intercom subcommand must be removed");
+}
+
+#[test]
+fn relay_serve_accepts_zero_config_flags_and_rejects_missing_config_file() {
+    let help = run(&["relay", "serve", "--help"]);
+    assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--bind"), "{text}");
+    assert!(text.contains("--root"), "{text}");
+
+    let missing = run(&["relay", "serve", "--config", "/nonexistent/relay.json"]);
+    assert!(!missing.status.success());
+    assert!(!String::from_utf8_lossy(&missing.stderr).is_empty());
 }
 
 #[test]
@@ -151,11 +162,25 @@ fn help_and_version_are_served_by_the_cli_framework() {
     let commands = help_section(&help, "Commands");
     let inspection = help_section(&help, "Inspection");
     let acting = help_section(&help, "Acting on tasks");
+    let network = help_section(&help, "Network");
+    let agents = help_section(&help, "Agents");
     let daemon = help_section(&help, "Daemon");
     assert!(
         commands.contains("completion") && commands.contains("help"),
         "ungrouped commands stay with the built-in help: {help}"
     );
+    for name in ["mesh", "relay"] {
+        assert!(
+            section_has_command(network, name),
+            "{name} should be under Network: {help}"
+        );
+    }
+    for name in ["agents", "send", "notify-idle", "idle-status", "session", "workspace", "codex"] {
+        assert!(
+            section_has_command(agents, name),
+            "{name} should be under Agents: {help}"
+        );
+    }
     for name in [
         "status", "sessions", "list", "show", "top", "stats", "agent", "events", "log", "tail",
         "doctor",
@@ -171,7 +196,7 @@ fn help_and_version_are_served_by_the_cli_framework() {
             "{name} should be under Acting on tasks: {help}"
         );
     }
-    for name in ["config", "shutdown", "upgrade", "daemon"] {
+    for name in ["config", "service", "reload", "shutdown", "upgrade", "daemon"] {
         assert!(
             section_has_command(daemon, name),
             "{name} should be under Daemon: {help}"

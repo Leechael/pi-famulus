@@ -905,7 +905,7 @@ fn start_mesh_root_leaf_with_other(
     let mut addr = String::new();
     let deadline = root.deadline(TIMEOUT);
     while addr.is_empty() {
-        let output = root.run(&["status", "--json"]);
+        let output = root.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
         if let Some(rest) = status["mesh"]["listener"].as_str().and_then(|s| s.strip_prefix("listening ")) {
             addr = rest.to_string();
@@ -921,7 +921,7 @@ fn start_mesh_root_leaf_with_other(
     leaf.start();
     let deadline = leaf.deadline(TIMEOUT);
     loop {
-        let output = leaf.run(&["status", "--json"]);
+        let output = leaf.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
         let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
         if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
@@ -1144,7 +1144,7 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     let herdr = Herdr::new(&root);
     let herdr_path = herdr.path.to_str().unwrap().to_string();
     start_mesh_root_leaf_with_other(&mut root, &mut leaf, Some(&other), &herdr_path);
-    let output = root.run(&["status", "--json"]);
+    let output = root.run(&["status", "--tools", "--json"]);
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
     let addr = status["mesh"]["listener"].as_str().unwrap().strip_prefix("listening ").unwrap();
     other.config(&format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
@@ -1154,7 +1154,7 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     other.start();
     let deadline = other.deadline(TIMEOUT);
     loop {
-        let output = other.run(&["status", "--json"]);
+        let output = other.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
         let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
         if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
