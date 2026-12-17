@@ -322,6 +322,9 @@ async fn drive(
                 push = client.next_push() => match push? {
                     Push::Deliver(deliver) => enqueue_relay_delivery(&deliveries, deliver)?,
                     Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
+                    Push::AuthorityRequest(req) => {
+                        handle_authority_request(&rt, &mut client, req).await?;
+                    }
                 },
                 failed = delivery_failed.recv() => relay_delivery_failed(failed)?,
                 done = posts.join_next(), if !posts.is_empty() => {
@@ -354,6 +357,68 @@ async fn drive(
                         publish(&rt, &handle, &mut client).await?;
                     }
                     list(&rt,&handle,&mut client).await?;
+                    let mesh_dir = rt.cfg.state_dir.join("mesh");
+                    if identity::renewal_due(&handle.config.credential, rt.clock.now_ms())
+                        .unwrap_or(false)
+                    {
+                        if identity::root_key_present(&mesh_dir) {
+                            let now = rt.clock.now_ms();
+                            let dir = mesh_dir.clone();
+                            let root_spki = handle.config.root.clone();
+                            let device_spki = handle.config.device.spki().to_vec();
+                            let pres = handle.config.credential.clone();
+                            let renewed = tokio::task::spawn_blocking(move || {
+                                let mut root = identity::RootAuthority::load(&dir).ok()?;
+                                let cred = root
+                                    .renew(
+                                        &pres,
+                                        &device_spki,
+                                        now,
+                                        crate::intercom::mesh::commands::DEFAULT_MEMBER_VALIDITY_MS,
+                                    )
+                                    .ok()?;
+                                identity::install_own_member(
+                                    &dir,
+                                    &root_spki,
+                                    &device_spki,
+                                    cred.as_bytes(),
+                                    now,
+                                    0,
+                                )
+                                .ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if renewed.is_some() {
+                                return Err(Invalid);
+                            }
+                        } else if let Ok(Outcome::Renewed { member }) = call(
+                            &mut client,
+                            Request::RenewMember {
+                                v: VERSION,
+                                id: rpc_id(),
+                            },
+                        )
+                        .await
+                        {
+                            if let Ok(bytes) = manifest::strict_base64(&member) {
+                                let now = rt.clock.now_ms();
+                                if identity::install_own_member(
+                                    &mesh_dir,
+                                    &handle.config.root,
+                                    handle.config.device.spki(),
+                                    &bytes,
+                                    now,
+                                    0,
+                                )
+                                .is_ok()
+                                {
+                                    return Err(Invalid);
+                                }
+                            }
+                        }
+                    }
                 },
                 _ = changed.notified() => {
                     publish(&rt, &handle, &mut client).await?;
@@ -387,6 +452,61 @@ async fn drive(
     {
         state.incoming.replay.relay = None;
     }
+}
+
+async fn handle_authority_request(
+    rt: &Shared,
+    client: &mut Client,
+    req: crate::relay::wire::AuthorityRequest,
+) -> Result<(), Invalid> {
+    let dir = rt.cfg.state_dir.join("mesh");
+    let now = rt.clock.now_ms();
+    let kind = req.kind.clone();
+    let device_spki_b64 = req.device_spki.clone();
+    let presentation_b64 = req.presentation.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let device_spki = manifest::strict_base64(&device_spki_b64)
+            .map_err(|_| "invalid device_spki".to_string())?;
+        let pres = manifest::strict_base64(&presentation_b64)
+            .map_err(|_| "invalid presentation".to_string())?;
+        let mut root = identity::RootAuthority::load(&dir).map_err(|e| e.to_string())?;
+        let member = match kind.as_str() {
+            "first" | "admit_first" => root.admit_first(
+                &pres,
+                &device_spki,
+                now,
+                crate::intercom::mesh::commands::DEFAULT_MEMBER_VALIDITY_MS,
+            ),
+            "renew" => root.renew(
+                &pres,
+                &device_spki,
+                now,
+                crate::intercom::mesh::commands::DEFAULT_MEMBER_VALIDITY_MS,
+            ),
+            _ => return Err("unsupported authority request".into()),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(base64_encode(member.as_bytes()))
+    })
+    .await
+    .unwrap_or_else(|_| Err("authority worker failed".into()));
+
+    let (member, error) = match res {
+        Ok(m) => (Some(m), None),
+        Err(e) => (None, Some(e)),
+    };
+    let _ = call(
+        client,
+        Request::AuthorityReply {
+            v: VERSION,
+            id: rpc_id(),
+            request_id: req.request_id,
+            member,
+            error,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn drain_posts<T: 'static>(posts: &mut tokio::task::JoinSet<T>) {

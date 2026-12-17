@@ -1601,6 +1601,11 @@ pub fn verify(
     }
 }
 
+/// Returns true when the presented bytes carry a Member credential bundle marker.
+pub fn is_member_bundle(presented: &[u8]) -> bool {
+    presented.first().copied() == Some(MEMBER_BUNDLE_KIND)
+}
+
 /// Member presentation with signature, mesh, and TLS binding checked, times not.
 /// First bundles and other kinds are [`VerifyError::Expired`] so the caller can refuse them.
 pub fn verify_member_ignore_expiry(

@@ -205,7 +205,14 @@ struct Relay<A, Z, T> {
     plaintext_endpoints: bool,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
+    authorities: SyncMutex<AuthoritySenderMap>,
+    pending_authority: SyncMutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
 }
+
+type AuthoritySenderMap = HashMap<
+    (String, String),
+    Vec<(ConnectionId, tokio::sync::mpsc::Sender<wire::AuthorityRequest>)>,
+>;
 
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,6 +301,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
                 plaintext_endpoints,
                 actors: SyncMutex::new(HashMap::new()),
+                authorities: SyncMutex::new(HashMap::new()),
+                pending_authority: SyncMutex::new(HashMap::new()),
             }),
             limits,
         }
@@ -471,7 +480,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         mut shutdown: watch::Receiver<Option<Instant>>,
     ) {
         let deadline = Instant::now() + HANDSHAKE_TIME;
-        let (mut socket, principal, verified) = tokio::select! {
+        let (mut socket, principal, verified, authority) = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
             result = timeout_at(deadline, self.admission(tcp, deadline)) => match result {
@@ -509,7 +518,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let id = ConnectionId(uuid::Uuid::new_v4().to_string());
         let (prepared, mut grant) = oneshot::channel();
         let connect = self.store.connect(
-            verified.into_device(tenant), id.clone(), prepared, deadline,
+            verified.into_device(tenant.clone()), id.clone(), prepared, deadline,
         );
         tokio::pin!(connect);
         self.observer.emit(Phase::ConnectWaiting);
@@ -594,6 +603,18 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         drop(actor);
         self.observer.emit(Phase::ActorPublished);
         drop(handshake);
+        let auth_rx = if authority {
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
+            self.authorities
+                .lock()
+                .unwrap()
+                .entry((tenant.clone(), principal.root().to_string()))
+                .or_default()
+                .push((id.clone(), tx));
+            Some(rx)
+        } else {
+            None
+        };
         let request_retired = retired.clone();
         let requests = AssertUnwindSafe(async {
             let socket = socket.into_established().await;
@@ -604,6 +625,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 &slot,
                 &id,
                 request_retired,
+                auth_rx,
             )
             .await;
         })
@@ -617,14 +639,160 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let _ = writeln!(io::stderr(), "relay connection task failed");
             },
         }
+        if authority {
+            let mut map = self.authorities.lock().unwrap();
+            if let Some(entries) = map.get_mut(&(tenant, principal.root().to_string())) {
+                entries.retain(|(conn_id, _)| conn_id != &id);
+                if entries.is_empty() {
+                    map.remove(&(principal.store_tenant(), principal.root().to_string()));
+                }
+            }
+        }
         self.disconnect(&slot, id, lease, shutdown).await;
+    }
+
+    async fn request_authority(
+        &self,
+        store_tenant: &str,
+        root: &str,
+        kind: &str,
+        device_spki: &[u8],
+        presentation: &[u8],
+    ) -> Result<String, (&'static str, String)> {
+        let targets: Vec<tokio::sync::mpsc::Sender<wire::AuthorityRequest>> = {
+            let map = self.authorities.lock().unwrap();
+            map.get(&(store_tenant.to_string(), root.to_string()))
+                .map(|v| v.iter().map(|(_, tx)| tx.clone()).collect())
+                .unwrap_or_default()
+        };
+        if targets.is_empty() {
+            return Err((
+                "root_offline",
+                "mesh root is not currently connected to this relay".into(),
+            ));
+        }
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_authority
+            .lock()
+            .unwrap()
+            .insert(req_id.clone(), tx);
+        let msg = wire::AuthorityRequest {
+            request_id: req_id.clone(),
+            kind: kind.to_string(),
+            device_spki: crate::intercom::mesh::handshake::base64_encode(device_spki),
+            presentation: crate::intercom::mesh::handshake::base64_encode(presentation),
+        };
+        let mut sent = false;
+        for target in targets {
+            if target.try_send(msg.clone()).is_ok() {
+                sent = true;
+                break;
+            }
+        }
+        if !sent {
+            self.pending_authority.lock().unwrap().remove(&req_id);
+            return Err(("root_offline", "mesh root is busy or unavailable".into()));
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        self.pending_authority.lock().unwrap().remove(&req_id);
+        match reply {
+            Ok(Ok(Ok(member_b64))) => Ok(member_b64),
+            Ok(Ok(Err(err))) => Err(("refused", err)),
+            _ => Err(("root_offline", "mesh root timed out responding".into())),
+        }
+    }
+
+    async fn handle_restricted_credential(
+        &self,
+        mut socket: PreWebSocket,
+        hello: Hello,
+        peer: &crate::intercom::mesh::handshake::VerifiedRelayPeer,
+        kind: &str,
+        deadline: Instant,
+    ) {
+        use crate::intercom::mesh::identity::{self, CredentialKind, VerifyError};
+        let Some(root_spki) = self.roots.get(&hello.root) else {
+            let _ = timeout_at(deadline, socket.send(wire::unauthenticated_close())).await;
+            return;
+        };
+        let Some(tenant) = self.policy.tenant_for_root(&hello.root) else {
+            let _ = timeout_at(deadline, socket.send(wire::unauthenticated_close())).await;
+            return;
+        };
+        let Ok(pres_bytes) = manifest::strict_base64(&hello.member) else {
+            let _ = timeout_at(deadline, socket.send(wire::unauthenticated_close())).await;
+            return;
+        };
+        let now = self.now();
+        let valid_pres = match kind {
+            "first" => matches!(
+                identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                Ok(m) if m.kind == CredentialKind::First
+            ),
+            "renew" => {
+                identity::is_member_bundle(&pres_bytes)
+                    && (matches!(
+                        identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                        Ok(m) if m.kind == CredentialKind::Member
+                    ) || matches!(
+                        identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                        Err(VerifyError::Expired)
+                    ))
+            }
+            _ => false,
+        };
+        if !valid_pres {
+            let _ = timeout_at(deadline, socket.send(wire::unauthenticated_close())).await;
+            return;
+        }
+        let store_tenant = if tenant == hello.root {
+            hello.root.clone()
+        } else {
+            format!("{}/{tenant}", hello.root)
+        };
+        let frame = match self
+            .request_authority(&store_tenant, &hello.root, kind, peer.spki(), &pres_bytes)
+            .await
+        {
+            Ok(member_b64) => {
+                let verified_member = manifest::strict_base64(&member_b64)
+                    .ok()
+                    .and_then(|b| manifest::member(root_spki, b, self.now()).ok())
+                    .filter(|m| m.spki == peer.spki());
+                if verified_member.is_some() {
+                    wire::frame(&serde_json::json!({
+                        "type": "relay_credential",
+                        "v": wire::VERSION,
+                        "member": member_b64,
+                    }))
+                } else {
+                    wire::frame(&serde_json::json!({
+                        "type": "relay_error",
+                        "v": wire::VERSION,
+                        "code": "refused",
+                        "message": "mesh root returned an invalid credential",
+                    }))
+                }
+            }
+            Err((code, msg)) => wire::frame(&serde_json::json!({
+                "type": "relay_error",
+                "v": wire::VERSION,
+                "code": code,
+                "message": msg,
+            })),
+        };
+        if let Some(frame) = frame {
+            let _ = timeout_at(deadline, socket.send(frame)).await;
+        }
+        let _ = timeout_at(deadline, socket.send(Message::Close(None))).await;
     }
 
     async fn admission(
         &self,
         tcp: TcpStream,
         deadline: Instant,
-    ) -> Option<(PreWebSocket, Principal, VerifiedAdmission)> {
+    ) -> Option<(PreWebSocket, Principal, VerifiedAdmission, bool)> {
         let tls = RelayTls::accept(tcp, self.tls.clone(), deadline)
             .await
             .ok()?;
@@ -636,12 +804,24 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             let _ = socket.send(wire::protocol_close()).await;
             return None;
         }
-        let verified = Hello::decode(frame)
-            .and_then(|hello| self.roots.admit(hello, &peer, self.now()).ok());
-        if let Some(verified) = verified {
+        let Some(hello) = Hello::decode(frame) else {
+            let _ = socket.send(wire::unauthenticated_close()).await;
+            return None;
+        };
+        if let Some(kind) = hello.presentation_kind.as_deref() {
+            if kind == "first" || kind == "renew" {
+                self.handle_restricted_credential(socket, hello.clone(), &peer, kind, deadline)
+                    .await;
+                return None;
+            }
+            let _ = socket.send(wire::unauthenticated_close()).await;
+            return None;
+        }
+        let authority = hello.authority;
+        if let Ok(verified) = self.roots.admit(hello, &peer, self.now()) {
             self.observer.emit(Phase::MemberVerified);
             if let Some(principal) = self.policy.admit(&verified) {
-                return Some((socket, principal, verified));
+                return Some((socket, principal, verified, authority));
             }
         }
         let _ = socket.send(wire::unauthenticated_close()).await;
@@ -740,6 +920,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn requests(
         &self,
         mut socket: MeshStream,
@@ -748,6 +929,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         slot: &PrincipalSlot,
         generation: &ConnectionId,
         retired: watch::Receiver<bool>,
+        mut auth_rx: Option<tokio::sync::mpsc::Receiver<wire::AuthorityRequest>>,
     ) {
         let mut poll_at = Instant::now() + POLL_TIME;
         let mut push_state = ConnectionPushState {
@@ -783,6 +965,24 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         return;
                     }
                     poll_at = Instant::now() + POLL_TIME;
+                    continue;
+                }
+                Some(auth_req) = async {
+                    match auth_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(frame) = wire::frame(&wire::Push::AuthorityRequest(auth_req)) else {
+                        continue;
+                    };
+                    if !self.generation_current(slot, generation).await
+                        || self.now() >= expires
+                        || !self.policy.active(principal)
+                        || !self.established_write(&mut socket, frame, &mut push_state.retired).await
+                    {
+                        return;
+                    }
                     continue;
                 }
                 frame = socket.next() => frame,
@@ -1138,6 +1338,61 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let root = self.roots.get(principal.root())?;
         let store = self.store.sqlite();
         match request {
+            Request::AuthorityReply {
+                request_id,
+                member,
+                error,
+                ..
+            } => {
+                if let Some(tx) = self.pending_authority.lock().unwrap().remove(&request_id) {
+                    let res = match (member, error) {
+                        (Some(m), _) => Ok(m),
+                        (None, Some(e)) => Err(e),
+                        (None, None) => Err("refused".into()),
+                    };
+                    let _ = tx.send(res);
+                }
+                Some(Outcome::AuthorityAck {})
+            }
+            Request::RenewMember { .. } => {
+                let pres = &lease.credential().signed_bytes;
+                let Ok(verified_cur) = manifest::member(root, pres.clone(), now) else {
+                    return Some(Outcome::Error {
+                        code: "unauthenticated".into(),
+                        message: "invalid current credential".into(),
+                    });
+                };
+                let device_spki = verified_cur.spki;
+                match self
+                    .request_authority(
+                        &principal.store_tenant(),
+                        principal.root(),
+                        "renew",
+                        &device_spki,
+                        pres,
+                    )
+                    .await
+                {
+                    Ok(member_b64) => {
+                        let valid = manifest::strict_base64(&member_b64)
+                            .ok()
+                            .and_then(|b| manifest::member(root, b, self.now()).ok())
+                            .is_some_and(|m| m.spki == device_spki);
+                        if valid {
+                            Some(Outcome::Renewed { member: member_b64 })
+                        } else {
+                            Some(Outcome::Error {
+                                code: "unavailable".into(),
+                                message: "root returned invalid renewal credential".into(),
+                            })
+                        }
+                    }
+                    Err((code, message)) => Some(Outcome::Error {
+                        code: code.into(),
+                        message,
+                    }),
+                }
+            }
             Request::EndpointFinish { .. } | Request::EndpointStatus { .. } if !self.plaintext_endpoints => {
                 wire::error(StoreError::NotFound, "")
             }
