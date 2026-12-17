@@ -252,6 +252,16 @@ async fn termination() {
     }
 }
 
+/// Ask an already-running daemon to hot-reload its messaging bridge.
+/// Returns `Ok(None)` when no daemon is running.
+pub async fn reload_messaging(home: &Path) -> Result<Option<ReloadMessagingOk>, String> {
+    let Ok(mut conn) = connect_existing(home, &HelloMode::Cli).await else {
+        return Ok(None);
+    };
+    let res: ReloadMessagingOk = conn.roundtrip(RequestKind::ReloadMessaging).await?;
+    Ok(Some(res))
+}
+
 /// Connect to a running daemon and say hello; never spawns one.
 pub async fn connect_existing(home: &Path, mode: &HelloMode) -> Result<Conn, String> {
     let sock = lifecycle::socket_path(home);

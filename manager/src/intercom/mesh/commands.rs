@@ -430,11 +430,7 @@ pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
         super::identity::CredentialKind::Member => "member",
         super::identity::CredentialKind::First => "first",
     };
-    let listen = config
-        .mesh
-        .as_ref()
-        .map(|mesh| mesh.listen.as_str())
-        .unwrap_or("");
+    let listen = config.effective_mesh_listen();
     let peers: Vec<serde_json::Value> = config
         .mesh
         .as_ref()
@@ -816,11 +812,12 @@ mod tests {
 
         let mut with_mesh = root_cfg.clone();
         with_mesh.mesh = Some(MeshConfig {
-            listen: "127.0.0.1:7443".into(),
+            listen: Some("127.0.0.1:7443".into()),
             peers: vec![MeshPeer {
                 address: "192.0.2.9:9".into(),
                 key: String::new(),
             }],
+            ..MeshConfig::default()
         });
         create(&with_mesh, Some("again"), now).unwrap();
         let shown = status(&with_mesh, false).unwrap().stdout;

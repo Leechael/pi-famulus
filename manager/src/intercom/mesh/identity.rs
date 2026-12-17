@@ -1216,6 +1216,12 @@ fn identity_marker_present(dir: &Path) -> bool {
     .any(|name| dir.join(name).exists())
 }
 
+/// Returns true when local mesh credentials or root authority exist under `state_dir/mesh`.
+pub fn has_mesh_identity(state_dir: &Path) -> bool {
+    let dir = state_dir.join("mesh");
+    dir.join(MEMBERSHIP_FILE).exists() || dir.join(ROOT_KEY_FILE).exists()
+}
+
 fn membership_fields(
     bytes: &[u8],
 ) -> Result<(Vec<u8>, String, u64, CredentialKind), IdentityError> {

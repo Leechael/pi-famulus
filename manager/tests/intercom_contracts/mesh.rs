@@ -4390,7 +4390,7 @@ fn removing_listen_stops_accepting_but_keeps_outbound() {
     root.stop();
     configure_mesh(
         &root,
-        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+        &format!("[mesh]\nlisten = ''\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
     );
     root.start();
     wait_peer_state(&root, "connected");

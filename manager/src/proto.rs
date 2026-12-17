@@ -501,11 +501,14 @@ pub enum RequestKind {
         /// The op request object, e.g. `{"op":"send","to":"…","body":"…"}`.
         op: serde_json::Value,
     },
-    /// Wake configured mesh dialers now. Answers ok with an empty body;
-    /// `E_INTERCOM_DISABLED` / `E_INTERCOM_UNAVAILABLE` when mesh is inactive,
+    /// Wake configured mesh/relay dialers now. Answers ok with an empty body;
+    /// `E_INTERCOM_DISABLED` / `E_INTERCOM_UNAVAILABLE` when messaging is inactive,
     /// local-only, or unavailable. Managers that predate it answer with a
     /// bad-request error for the unknown type.
     MessagingReconnect,
+    /// Hot-reload the messaging bridge configuration and identity without
+    /// restarting the daemon or interrupting running tasks.
+    ReloadMessaging,
     /// Test-only (`test-clock` feature): pending manual-clock timers. Sent
     /// as the first frame of a connection, without hello, so it never counts
     /// as an active connection.
@@ -756,6 +759,14 @@ pub struct StatusOk {
     /// The messaging bridge's mesh state; absent from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messaging: Option<MessagingStatus>,
+}
+
+/// Outcome of `ReloadMessaging`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReloadMessagingOk {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 /// Mesh state of the messaging bridge, as `status` reports it.

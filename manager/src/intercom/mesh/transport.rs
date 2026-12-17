@@ -213,7 +213,7 @@ pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) 
 }
 
 pub(in crate::intercom) fn mesh_configured(cfg: &crate::intercom::config::Config) -> bool {
-    cfg.mesh.is_some()
+    cfg.mesh.is_some() || identity::has_mesh_identity(&cfg.state_dir)
 }
 
 /// Residual DoS: a many-source attacker can still fill PRE_ADMISSION_LIMIT.
@@ -325,9 +325,13 @@ async fn wait_stamp_or_stop(
 }
 
 async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
-    let Some(mesh) = rt.cfg.mesh.clone() else {
-        return;
-    };
+    let listen = rt.cfg.effective_mesh_listen().to_string();
+    let peers = rt
+        .cfg
+        .mesh
+        .as_ref()
+        .map(|mesh| mesh.peers.clone())
+        .unwrap_or_default();
     {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
@@ -339,13 +343,12 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 );
             }
         }
-        state.mesh.listener = if mesh.listen.is_empty() {
+        state.mesh.listener = if listen.is_empty() {
             "unbound".into()
         } else {
             "binding".into()
         };
-        state.mesh.peers = mesh
-            .peers
+        state.mesh.peers = peers
             .iter()
             .map(|peer| PeerLive {
                 address: peer.address.clone(),
@@ -360,17 +363,17 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     let inbound = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
     let mut stop = rt.stop.subscribe();
     let mut tasks = Vec::new();
-    if !mesh.listen.is_empty() {
+    if !listen.is_empty() {
         let rt = rt.clone();
         let local = local.clone();
-        let listen = mesh.listen.clone();
+        let listen = listen.clone();
         let inbound = inbound.clone();
         let work = work.clone();
         tasks.push(tokio::spawn(async move {
             listener_loop(rt, local, listen, inbound, work).await;
         }));
     }
-    for peer in mesh.peers {
+    for peer in peers {
         let rt = rt.clone();
         let local = local.clone();
         let work = work.clone();
@@ -510,9 +513,13 @@ async fn listener_loop(
             Err(error) => {
                 let (wait, next) = engine::next_backoff(delay);
                 let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
+                let msg = format!(
+                    "bind failed: {listen}: {error} (set messaging.mesh.listen or run 'pi-famulus config set mesh.listen host:port')"
+                );
+                mesh_log(&msg);
                 {
                     let mut state = rt.state.lock().unwrap();
-                    state.mesh.listener = format!("bind failed: {error}");
+                    state.mesh.listener = msg;
                     state.mesh.listener_retry_at_ms = Some(retry_at);
                 }
                 delay = next;
@@ -3942,7 +3949,7 @@ mod tests {
     async fn identity_reload_releases_pending_source_slots() {
         let (mut rt, local, temp) = root_runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
-            listen: "127.0.0.1:0".into(), ..Default::default()
+            listen: Some("127.0.0.1:0".into()), ..Default::default()
         });
         let peer = first_member(&rt, &temp);
         let peer_local = super::LocalIdentity::from_loaded(peer);

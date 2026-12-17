@@ -49,9 +49,9 @@ pub fn bridge_config(home: &std::path::Path) -> Result<Config, String> {
         return Err(format!("disabled by {DISABLE_ENV}"));
     }
     let config = Config::load(home, &cli::Options::without_overrides())?;
-    if !config.enabled {
+    if !config.effective_enabled() {
         return Err(
-            "disabled by messaging.enabled; set messaging.enabled=true to enable messaging".into(),
+            "disabled by messaging.enabled; set messaging.enabled=true or create a mesh identity to enable messaging".into(),
         );
     }
     if cfg!(windows) {
@@ -378,7 +378,7 @@ impl Runtime {
     }
     /// Skip the current mesh dial backoff and attempt configured peers now.
     pub fn mesh_is_inactive(&self) -> bool {
-        self.state.lock().unwrap().mesh.state != "active"
+        self.state.lock().unwrap().mesh.state != "active" && self.cfg.relay.is_none()
     }
 
     pub fn mesh_reconnect_now(&self) {
@@ -402,7 +402,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     cfg.validate()?;
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
-    let mesh_cfg = mesh::transport::mesh_configured(&cfg);
     let identity = Identity::load(&cfg.state_dir)?;
     let mut mcp_token_error = None;
     if !cfg.mcp_listen.is_empty() && cfg.mcp_token.trim().is_empty() {
@@ -509,17 +508,15 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         let mut state = runtime.state.lock().unwrap();
         state.mesh.stamp = mesh_snapshot.stamp.clone();
         state.mesh.local_not_after = mesh_snapshot.not_after;
-        if mesh_cfg {
-            if runtime.cfg.local_only {
-                state.mesh.state = "inactive".into();
-                state.mesh.reason = "local_only".into();
-            } else if mesh_snapshot.local.is_none() {
-                state.mesh.state = "inactive".into();
-                state.mesh.reason = mesh_snapshot.reason.into();
-            }
+        if runtime.cfg.local_only {
+            state.mesh.state = "inactive".into();
+            state.mesh.reason = "local_only".into();
+        } else if mesh_snapshot.local.is_none() {
+            state.mesh.state = "inactive".into();
+            state.mesh.reason = mesh_snapshot.reason.into();
         }
     }
-    if mesh_cfg && !runtime.cfg.local_only {
+    if !runtime.cfg.local_only {
         let rt = runtime.clone();
         running.tasks.push(tokio::spawn(async move {
             mesh::transport::supervise(rt).await;
@@ -574,7 +571,9 @@ impl Runtime {
         let mut remote = Vec::with_capacity(routed.len());
         for (link_id, row) in routed {
             if plaintext_target(&row)
-                && !row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| self.clock.now_ms() < end)
+                && row["endpoint_expires_at_ms"]
+                    .as_u64()
+                    .is_none_or(|end| self.clock.now_ms() >= end)
             {
                 continue;
             }
@@ -1149,7 +1148,7 @@ impl Runtime {
         {
             let state = self.state.lock().unwrap();
             let ingress = &state.incoming.replay;
-            if mesh::transport::mesh_configured(&self.cfg) || ingress.unavailable || ingress.direct_only_fallback {
+            if mesh::transport::mesh_configured(&self.cfg) || mesh::identity::has_mesh_identity(&self.cfg.state_dir) || ingress.unavailable || ingress.direct_only_fallback {
                 report["mesh"] = state.mesh.report();
                 if ingress.direct_only_fallback {
                     report["mesh"]["ingressError"] = json!("durable ingress unavailable; using direct-only dedup until restart");
@@ -1674,8 +1673,10 @@ mod tests {
 
     #[test]
     fn hosted_messaging_defaults_to_disabled() {
-        let cfg = serde_json::to_value(Config::default()).unwrap();
-        assert_eq!(cfg["enabled"], false);
+        let def = Config::default();
+        assert!(!def.effective_enabled());
+        let cfg = serde_json::to_value(&def).unwrap();
+        assert!(cfg["enabled"].is_null());
     }
 
 }

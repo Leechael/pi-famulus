@@ -107,9 +107,9 @@ impl Runtime {
         reporter: &str,
         status: &str,
     ) -> bool {
-        if !local_id
+        if local_id
             .strip_prefix(LOCAL_PREFIX)
-            .is_some_and(|x| uuid::Uuid::parse_str(x).is_ok())
+            .is_none_or(|x| uuid::Uuid::parse_str(x).is_err())
         {
             return false;
         }
