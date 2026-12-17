@@ -53,9 +53,76 @@ async fn async_main() {
         None
     };
     let code = match cli.cmd {
-        Sub::Relay {
-            action: cli::RelayAction::Serve { config },
-        } => run_client(relay::serve_from_config(&config)).await,
+        Sub::Relay { action } => match action {
+            cli::RelayAction::Serve {
+                config,
+                dir,
+                bind,
+                roots,
+                plaintext_endpoints,
+            } => run_client(relay::serve_with_options(
+                &home,
+                relay::RelayServeOptions {
+                    config,
+                    dir,
+                    bind,
+                    roots,
+                    plaintext_endpoints,
+                },
+            ))
+            .await,
+            cli::RelayAction::Init { dir, bind, roots } => {
+                match relay::init_relay(&home, dir.as_deref(), bind.as_deref(), &roots) {
+                    Ok(text) => {
+                        out::line(&text);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("pi-famulus: {e}");
+                        1
+                    }
+                }
+            }
+            cli::RelayAction::Root { action } => {
+                let res = match action {
+                    cli::RelayRootAction::List { dir } => {
+                        relay::manage_roots(&home, dir.as_deref(), "ls", None, None)
+                    }
+                    cli::RelayRootAction::Add { spec, tenant, dir } => relay::manage_roots(
+                        &home,
+                        dir.as_deref(),
+                        "add",
+                        Some(&spec),
+                        tenant.as_deref(),
+                    ),
+                    cli::RelayRootAction::Rm { target, dir } => {
+                        relay::manage_roots(&home, dir.as_deref(), "rm", Some(&target), None)
+                    }
+                };
+                match res {
+                    Ok(text) => {
+                        out::line(&text);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("pi-famulus: {e}");
+                        1
+                    }
+                }
+            }
+            cli::RelayAction::Info { dir, json } => {
+                match relay::info_relay(&home, dir.as_deref(), json) {
+                    Ok(text) => {
+                        out::line(&text);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("pi-famulus: {e}");
+                        1
+                    }
+                }
+            }
+        },
         Sub::Intercom { options, action } => {
             run_client(intercom::cli::run(home, options, action)).await
         }

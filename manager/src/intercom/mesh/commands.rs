@@ -1,7 +1,7 @@
 use super::identity::{
-    encode_invite_peer, encode_invite_relay, fingerprint, forget_mesh, is_fingerprint, join_local,
-    load_mesh, parse_invite_hints, restore_root, root_key_present, LoadedMesh, MeshIdentity,
-    RegistryLock, RootAuthority, RootBackup,
+    encode_invite_peer, encode_invite_relay, encode_root_pubkey, fingerprint, forget_mesh,
+    hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints, restore_root,
+    root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
 };
 use crate::intercom::config::Config;
 use serde_json::json;
@@ -671,6 +671,93 @@ pub fn import_root(
         "imported mesh {}",
         fingerprint(imported.root_spki())
     )))
+}
+
+pub fn pubkey(config: &Config, format: &str, out: Option<&Path>) -> Result<CommandOutput, String> {
+    let loaded = ready(config)?;
+    match format {
+        "text" => {
+            let encoded = encode_root_pubkey(&loaded.root_spki);
+            if let Some(path) = out {
+                std::fs::write(path, format!("{encoded}\n")).map_err(|e| e.to_string())?;
+                return Ok(CommandOutput::line(format!("wrote {}", path.display())));
+            }
+            Ok(CommandOutput::line(encoded))
+        }
+        "hex" => {
+            let encoded = hex_encode(&loaded.root_spki);
+            if let Some(path) = out {
+                std::fs::write(path, format!("{encoded}\n")).map_err(|e| e.to_string())?;
+                return Ok(CommandOutput::line(format!("wrote {}", path.display())));
+            }
+            Ok(CommandOutput::line(encoded))
+        }
+        "der" => {
+            let path = out.ok_or_else(|| "binary DER format requires --out <path>".to_string())?;
+            std::fs::write(path, &loaded.root_spki).map_err(|e| e.to_string())?;
+            Ok(CommandOutput::line(format!("wrote {}", path.display())))
+        }
+        other => Err(format!("unknown format {other:?}; expected text, hex, or der")),
+    }
+}
+
+pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("relay URL is required (e.g. wss://relay.example.com:7443)".into());
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("wss://{trimmed}")
+    };
+    let mut url = reqwest::Url::parse(&with_scheme)
+        .map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
+    if url.scheme() != "wss" {
+        return Err(format!("relay URL must use wss:// (got {}://)", url.scheme()));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("relay URL {raw:?} is missing a host"));
+    }
+    if url.port_or_known_default().is_none_or(|p| p == 0) {
+        return Err(format!("relay URL {raw:?} must have a nonzero port"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("relay URL must not contain credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("relay URL must not contain query parameters or fragments".into());
+    }
+    if url.path().is_empty() || url.path() == "/" {
+        url.set_path("/relay/v1");
+    } else if url.path() != "/relay/v1" {
+        return Err(format!(
+            "relay URL path must be /relay/v1 (got {:?})",
+            url.path()
+        ));
+    }
+    Ok(url.into())
+}
+
+pub fn relay_set(home: &Path, raw_url: &str, pin: &str) -> Result<CommandOutput, String> {
+    let url = normalize_relay_url(raw_url)?;
+    let pin = pin.trim().to_ascii_lowercase();
+    if !is_fingerprint(&pin) {
+        return Err("relay --pin must be a 64-character hex SHA-256 SPKI fingerprint".into());
+    }
+    update_config_messaging(home, |messaging| {
+        messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+        Ok(())
+    })?;
+    Ok(CommandOutput::line(format!("configured relay {url} (pin {pin})")))
+}
+
+pub fn relay_clear(home: &Path) -> Result<CommandOutput, String> {
+    update_config_messaging(home, |messaging| {
+        messaging.remove("relay");
+        Ok(())
+    })?;
+    Ok(CommandOutput::line("cleared relay configuration"))
 }
 
 pub fn revoke(

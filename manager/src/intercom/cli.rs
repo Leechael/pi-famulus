@@ -254,6 +254,18 @@ pub enum MeshCommand {
         #[usage(long)]
         json: bool,
     },
+    /// Export the mesh root public key (`pi-mesh-root-pub-v1...`, hex, or DER).
+    Pubkey {
+        #[usage(long, default = "text")]
+        format: String,
+        #[usage(long)]
+        out: Option<PathBuf>,
+    },
+    /// Configure or inspect the client's relay connection.
+    Relay {
+        #[usage(subcommand)]
+        action: MeshRelayCommand,
+    },
     /// Write a root backup. Never writes into the identity directory.
     ExportRoot {
         path: String,
@@ -284,19 +296,82 @@ pub enum MeshCommand {
     },
 }
 
-fn run_mesh(cfg: &Config, action: MeshCommand) -> Result<(), String> {
+#[derive(usage::Subcommands)]
+pub enum MeshRelayCommand {
+    /// Set relay URL (auto-completes wss:// and /relay/v1) and SPKI pin, then hot-reload.
+    Set {
+        url: String,
+        #[usage(long)]
+        pin: String,
+    },
+    /// Remove relay configuration and hot-reload.
+    Clear,
+    /// Show configured relay status.
+    Status {
+        #[usage(long)]
+        json: bool,
+    },
+}
+
+async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> Result<(), String> {
     let now_ms = crate::proto::now_ms();
+    let mut should_reload = false;
     let output = match action {
         MeshCommand::Create { name } => {
+            should_reload = true;
             super::mesh::commands::create(cfg, name.as_deref(), now_ms)?
         }
         MeshCommand::Invite { ttl, json } => {
             super::mesh::commands::invite(cfg, ttl.as_deref(), json, now_ms)?
         }
         MeshCommand::Join { token, name } => {
-            super::mesh::commands::join(cfg, &token, name.as_deref(), now_ms)?
+            should_reload = true;
+            super::mesh::commands::join_with_home(Some(home), cfg, &token, name.as_deref(), now_ms)?
         }
         MeshCommand::Status { json } => super::mesh::commands::status(cfg, json)?,
+        MeshCommand::Pubkey { format, out } => {
+            super::mesh::commands::pubkey(cfg, &format, out.as_deref())?
+        }
+        MeshCommand::Relay { action } => match action {
+            MeshRelayCommand::Set { url, pin } => {
+                should_reload = true;
+                super::mesh::commands::relay_set(home, &url, &pin)?
+            }
+            MeshRelayCommand::Clear => {
+                should_reload = true;
+                super::mesh::commands::relay_clear(home)?
+            }
+            MeshRelayCommand::Status { json } => {
+                let text = match &cfg.relay {
+                    Some(super::config::RelaySection::Valid(r)) => {
+                        if json {
+                            json!({"configured": true, "url": r.url(), "pin": r.key()}).to_string()
+                        } else {
+                            format!("relay {}\npin   {}", r.url(), r.key())
+                        }
+                    }
+                    Some(super::config::RelaySection::Invalid(_)) => {
+                        if json {
+                            json!({"configured": true, "valid": false}).to_string()
+                        } else {
+                            "relay invalid (use 'pi-famulus mesh relay set <url> --pin <hex>')".into()
+                        }
+                    }
+                    None => {
+                        if json {
+                            json!({"configured": false}).to_string()
+                        } else {
+                            "relay not configured".into()
+                        }
+                    }
+                };
+                super::mesh::commands::CommandOutput {
+                    stdout: text,
+                    stderr: String::new(),
+                    secret: false,
+                }
+            }
+        },
         MeshCommand::ExportRoot {
             path,
             passphrase_file,
@@ -319,8 +394,14 @@ fn run_mesh(cfg: &Config, action: MeshCommand) -> Result<(), String> {
             yes,
             forget_root,
             force,
-        } => super::mesh::commands::leave(cfg, yes, forget_root, force)?,
+        } => {
+            should_reload = true;
+            super::mesh::commands::leave(cfg, yes, forget_root, force)?
+        }
     };
+    if should_reload {
+        let _ = crate::client::reload_messaging(home).await;
+    }
     if !output.stderr.is_empty() {
         eprintln!("{}", output.stderr);
     }
@@ -345,7 +426,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         let Command::Mesh { action } = action else {
             unreachable!("matched mesh")
         };
-        return run_mesh(&cfg, action);
+        return run_mesh(&home, &cfg, action).await;
     }
     let (as_json, collection) = match &action {
         Command::Status { json, .. } => (*json, "report"),

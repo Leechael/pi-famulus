@@ -28,12 +28,78 @@ pub struct Cli {
 }
 
 #[derive(usage::Subcommands)]
-pub enum RelayAction {
-    /// Run a standalone pinned-TLS relay (does not start the manager).
-    Serve {
-        /// Required relay JSON configuration file.
+pub enum RelayRootAction {
+    /// List enrolled mesh roots.
+    #[usage(alias = "ls")]
+    List {
+        /// Relay data directory (default `<home>/relay`).
         #[usage(long)]
-        config: PathBuf,
+        dir: Option<PathBuf>,
+    },
+    /// Enroll a mesh root public key (file path, `pi-mesh-root-pub-v1...`, or `local`).
+    Add {
+        spec: String,
+        /// Optional tenant name (default: root fingerprint).
+        #[usage(long)]
+        tenant: Option<String>,
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Remove an enrolled mesh root by fingerprint prefix or tenant.
+    Rm {
+        target: String,
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(usage::Subcommands)]
+pub enum RelayAction {
+    /// Run a standalone pinned-TLS relay (zero-config by default; does not start the manager).
+    Serve {
+        /// Optional relay JSON configuration file (overrides zero-config defaults).
+        #[usage(long)]
+        config: Option<PathBuf>,
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+        /// Listen address (default `0.0.0.0:7443`).
+        #[usage(long)]
+        bind: Option<String>,
+        /// Enroll mesh root(s) on startup (`pi-mesh-root-pub-v1...`, DER file, or `local`).
+        #[usage(long = "root")]
+        roots: Vec<String>,
+        /// Allow plaintext webhook endpoints over the relay.
+        #[usage(long = "plaintext-endpoints")]
+        plaintext_endpoints: bool,
+    },
+    /// Initialize relay keys and directory without starting the listener.
+    Init {
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+        /// Default listen address to record (default `0.0.0.0:7443`).
+        #[usage(long)]
+        bind: Option<String>,
+        /// Enroll mesh root(s) (`pi-mesh-root-pub-v1...`, DER file, or `local`).
+        #[usage(long = "root")]
+        roots: Vec<String>,
+    },
+    /// Manage enrolled mesh roots for the zero-config relay.
+    Root {
+        #[usage(subcommand)]
+        action: RelayRootAction,
+    },
+    /// Show relay SPKI pin, enrolled roots, and client connect command.
+    Info {
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+        /// Machine-readable JSON on stdout.
+        #[usage(long)]
+        json: bool,
     },
 }
 

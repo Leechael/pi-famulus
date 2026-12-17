@@ -2185,6 +2185,33 @@ pub(crate) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
         .filter(|raw| raw.len() == 32)
 }
 
+pub const ROOT_PUBKEY_PREFIX: &str = "pi-mesh-root-pub-v1.";
+
+pub fn encode_root_pubkey(spki: &[u8]) -> String {
+    format!(
+        "{ROOT_PUBKEY_PREFIX}{}",
+        super::handshake::base64_encode(spki)
+    )
+}
+
+pub fn parse_root_pubkey(spec: &str) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if let Some(b64) = trimmed.strip_prefix(ROOT_PUBKEY_PREFIX) {
+        let bytes = super::handshake::base64_decode(b64)
+            .ok_or_else(|| "invalid root pubkey base64".to_string())?;
+        if raw_from_spki(&bytes).is_none() {
+            return Err("invalid Ed25519 SPKI in root pubkey".into());
+        }
+        return Ok(bytes);
+    }
+    if let Some(bytes) = hex_decode(trimmed) {
+        if raw_from_spki(&bytes).is_some() {
+            return Ok(bytes);
+        }
+    }
+    Err("expected 'pi-mesh-root-pub-v1.<base64>' or 88-char hex Ed25519 SPKI".into())
+}
+
 pub(crate) fn mesh_id(root_spki: &[u8]) -> [u8; 32] {
     let digest = ring::digest::digest(&ring::digest::SHA256, root_spki);
     digest.as_ref().try_into().expect("sha256 length")
@@ -2607,7 +2634,7 @@ pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityErr
     sync_directory(dir)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
