@@ -47,6 +47,14 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
         if !self.valid() {
             return None;
@@ -554,7 +562,7 @@ pub fn generated_mcp_token(dir: &Path) -> Result<String, String> {
     }
     Ok(token.into())
 }
-pub fn private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -564,7 +572,7 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
     }
     builder.create(path).map_err(|error| error.to_string())
 }
-fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);

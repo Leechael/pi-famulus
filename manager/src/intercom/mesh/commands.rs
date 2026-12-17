@@ -1,6 +1,7 @@
 use super::identity::{
-    fingerprint, forget_mesh, is_fingerprint, join_local, load_mesh, restore_root,
-    root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
+    encode_invite_peer, encode_invite_relay, fingerprint, forget_mesh, is_fingerprint, join_local,
+    load_mesh, parse_invite_hints, restore_root, root_key_present, LoadedMesh, MeshIdentity,
+    RegistryLock, RootAuthority, RootBackup,
 };
 use crate::intercom::config::Config;
 use serde_json::json;
@@ -331,6 +332,17 @@ pub fn invite(
     json: bool,
     now_ms: u64,
 ) -> Result<CommandOutput, String> {
+    invite_with_options(config, ttl, None, false, json, now_ms)
+}
+
+pub fn invite_with_options(
+    config: &Config,
+    ttl: Option<&str>,
+    addr: Option<&str>,
+    no_relay: bool,
+    json: bool,
+    now_ms: u64,
+) -> Result<CommandOutput, String> {
     let loaded = ready(config)?;
     require_root(&loaded)?;
     let ttl_ms = match ttl {
@@ -340,10 +352,25 @@ pub fn invite(
     if ttl_ms > DEFAULT_INVITE_TTL_MS {
         return Err("invite TTL must not exceed 24h".into());
     }
+    let device_fp = fingerprint(loaded.device.spki());
+    let mut peer_hints = Vec::new();
+    if let Some(explicit) = addr.map(str::trim).filter(|s| !s.is_empty()) {
+        peer_hints.push(encode_invite_peer(explicit, &device_fp, &loaded.name));
+    } else {
+        let listen = config.effective_mesh_listen();
+        for adv in super::net::advertised_addrs(listen, None) {
+            peer_hints.push(encode_invite_peer(&adv, &device_fp, &loaded.name));
+        }
+    }
+    if !no_relay {
+        if let Some(crate::intercom::config::RelaySection::Valid(relay)) = &config.relay {
+            peer_hints.push(encode_invite_relay(relay.url(), relay.key()));
+        }
+    }
     let mut authority =
         RootAuthority::load(&identity_dir(config)).map_err(|error| error.to_string())?;
     let token = authority
-        .create_invite(now_ms, ttl_ms, Vec::new())
+        .create_invite(now_ms, ttl_ms, peer_hints)
         .map_err(|error| error.to_string())?;
     let id = authority
         .last_invite_id()
@@ -362,7 +389,38 @@ pub fn invite(
     Ok(output)
 }
 
+pub fn update_config_messaging(
+    home: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = crate::intercom::config::unified_path(home);
+    let mut root = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+            .map_err(|e| format!("parse {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let entry = root
+        .entry("messaging")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let messaging = entry
+        .as_object_mut()
+        .ok_or_else(|| format!("{} messaging must be a JSON object", path.display()))?;
+    mutate(messaging)?;
+    crate::intercom::config::write_json(&path, &root)
+}
+
 pub fn join(
+    config: &Config,
+    token: &str,
+    name: Option<&str>,
+    now_ms: u64,
+) -> Result<CommandOutput, String> {
+    join_with_home(None, config, token, name, now_ms)
+}
+
+pub fn join_with_home(
+    home: Option<&Path>,
     config: &Config,
     token: &str,
     name: Option<&str>,
@@ -379,12 +437,35 @@ pub fn join(
             .read_to_string(&mut body)
             .map_err(|error| error.to_string())?;
         body.trim().to_string()
+    } else if token.is_empty() {
+        #[cfg(unix)]
+        {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                eprint!("Invite token: ");
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|error| error.to_string())?;
+                line.trim().to_string()
+            } else {
+                let mut body = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut body)
+                    .map_err(|error| error.to_string())?;
+                body.trim().to_string()
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            String::new()
+        }
     } else {
         token.to_string()
     };
     if token.is_empty() {
         return Err(
-            "invite token is required (passing it as an argument stores it in shell history)"
+            "invite token is required (pass '-' to read stdin, or run without args on a TTY)"
                 .into(),
         );
     }
@@ -394,11 +475,52 @@ pub fn join(
         .unwrap_or_else(|| config.display_name());
     let joined = join_local(&identity_dir(config), &token, &name, now_ms)
         .map_err(|error| error.to_string())?;
-    Ok(CommandOutput::line(format!(
+    let hints = parse_invite_hints(&joined.peers);
+    for peer in &hints.peers {
+        let _ = super::peers::upsert_peer_addr(
+            &config.state_dir,
+            &peer.key,
+            &peer.name,
+            &peer.address,
+            "invite",
+            now_ms,
+        );
+    }
+    let mut relay_saved = false;
+    if let (Some(home), Some((url, pin))) = (home, &hints.relay) {
+        if config.relay.is_none() {
+            let url = url.clone();
+            let pin = pin.clone();
+            if update_config_messaging(home, |messaging| {
+                if !messaging.contains_key("relay") {
+                    messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                relay_saved = true;
+            }
+        }
+    }
+    let mut summary = format!(
         "joined mesh {} as {}",
         fingerprint(&joined.root_spki),
         fingerprint(joined.device.spki())
-    )))
+    );
+    if !hints.peers.is_empty() {
+        summary.push_str(&format!(
+            "\nrecorded {} peer address(es) from invite",
+            hints.peers.len()
+        ));
+    }
+    if relay_saved {
+        summary.push_str("\nconfigured relay from invite");
+    }
+    if config.enabled == Some(false) {
+        summary.push_str("\nnote: messaging.enabled is explicitly false in config.json");
+    }
+    Ok(CommandOutput::line(summary))
 }
 
 pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
@@ -1370,5 +1492,41 @@ mod tests {
         assert_eq!(parse_duration_ms("1h").unwrap(), 3_600_000);
         assert!(parse_duration_ms("0s").is_err());
         assert!(parse_duration_ms("x").is_err());
+    }
+
+    #[test]
+    fn self_contained_invite_and_join_persists_peers_and_relay() {
+        let now = 5_000_000;
+        let root_dir = temp("sc-root");
+        let mut root_cfg = config_at(&root_dir);
+        let pin = "a".repeat(64);
+        root_cfg.relay = Some(crate::intercom::config::RelaySection::Valid(
+            serde_json::from_value(json!({
+                "url": "wss://relay.example.com:7443/relay/v1",
+                "key": pin,
+            }))
+            .unwrap(),
+        ));
+        create(&root_cfg, Some("root-node"), now).unwrap();
+        let token = invite_with_options(&root_cfg, Some("1h"), Some("192.168.1.50:7447"), false, false, now)
+            .unwrap()
+            .stdout;
+
+        let leaf_home = temp("sc-leaf-home");
+        let leaf_cfg = config_at(&leaf_home);
+        let out = join_with_home(Some(&leaf_home), &leaf_cfg, &token, Some("leaf-node"), now).unwrap();
+        assert!(out.stdout.contains("recorded 1 peer address(es) from invite"), "{}", out.stdout);
+        assert!(out.stdout.contains("configured relay from invite"), "{}", out.stdout);
+
+        let book = super::super::peers::load_peers(&leaf_cfg.state_dir);
+        assert_eq!(book.peers.len(), 1);
+        assert_eq!(book.peers[0].name, "root-node");
+        assert_eq!(book.peers[0].addresses[0].addr, "192.168.1.50:7447");
+        assert_eq!(book.peers[0].addresses[0].source, "invite");
+
+        let saved_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved_cfg["messaging"]["relay"]["url"], "wss://relay.example.com:7443/relay/v1");
+        assert_eq!(saved_cfg["messaging"]["relay"]["key"], pin);
     }
 }

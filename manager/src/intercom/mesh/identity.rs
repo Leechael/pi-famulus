@@ -2098,6 +2098,62 @@ fn parse_invite(token: &str) -> Result<InviteData, IdentityError> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvitePeerHint {
+    pub address: String,
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InviteHints {
+    pub peers: Vec<InvitePeerHint>,
+    pub relay: Option<(String, String)>,
+}
+
+pub fn encode_invite_peer(addr: &str, fp: &str, name: &str) -> String {
+    format!("peer:{addr}#{fp}@{name}")
+}
+
+pub fn encode_invite_relay(url: &str, pin: &str) -> String {
+    format!("relay:{url}#{pin}")
+}
+
+pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
+    let mut hints = InviteHints::default();
+    for raw in entries {
+        if let Some(rest) = raw.strip_prefix("peer:") {
+            let (addr, meta) = rest.split_once('#').unwrap_or((rest, ""));
+            let (fp, name) = meta.split_once('@').unwrap_or((meta, ""));
+            if !addr.is_empty() {
+                hints.peers.push(InvitePeerHint {
+                    address: addr.to_string(),
+                    key: if is_fingerprint(fp) {
+                        fp.to_ascii_lowercase()
+                    } else {
+                        String::new()
+                    },
+                    name: name.to_string(),
+                });
+            }
+        } else if let Some(rest) = raw.strip_prefix("relay:") {
+            if let Some((url, pin)) = rest.split_once('#') {
+                if !url.is_empty() && is_fingerprint(pin) {
+                    hints.relay = Some((url.to_string(), pin.to_ascii_lowercase()));
+                }
+            }
+        } else if !raw.is_empty() {
+            // Legacy plain address entry
+            hints.peers.push(InvitePeerHint {
+                address: raw.clone(),
+                key: String::new(),
+                name: String::new(),
+            });
+        }
+    }
+    hints
+}
+
 fn encode_statement(statement: &SignedStatement) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + statement.payload.len() + SIGNATURE_LEN);
     out.extend_from_slice(&(statement.payload.len() as u32).to_be_bytes());
