@@ -2872,6 +2872,7 @@ mod tests {
             connected_peers: 2,
             name: "long-device-name-that-does-not-fit".into(),
             error: String::new(),
+            ..Default::default()
         });
         let narrow = render(100, 30, &mut state);
         assert!(narrow.contains("msg active · 2 peers"), "{narrow}");

@@ -20,9 +20,9 @@ use tokio::{
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::intercom) struct LinkStatus {
-    state: &'static str,
-    reason: &'static str,
-    retry_at: Option<u64>,
+    pub(in crate::intercom) state: &'static str,
+    pub(in crate::intercom) reason: &'static str,
+    pub(in crate::intercom) retry_at: Option<u64>,
 }
 
 impl LinkStatus {

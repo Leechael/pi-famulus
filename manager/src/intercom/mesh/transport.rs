@@ -75,7 +75,7 @@ pub(in crate::intercom) struct MeshLive {
     pub renewal_due_at: Option<u64>,
     pub stamp: MeshStamp,
     live_identity: Option<Arc<std::sync::RwLock<Arc<LocalIdentity>>>>,
-    is_root: bool,
+    pub is_root: bool,
     pub identity_gate: Arc<std::sync::Mutex<()>>,
     bundle: HashMap<String, Vec<u8>>,
 }
@@ -180,7 +180,7 @@ pub(in crate::intercom) struct MeshSnapshot {
     pub kind: Option<CredentialKind>,
     pub renewal_due_at: Option<u64>,
     pub stamp: MeshStamp,
-    is_root: bool,
+    pub is_root: bool,
 }
 
 pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) -> MeshSnapshot {

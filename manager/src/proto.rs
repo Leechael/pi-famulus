@@ -509,6 +509,8 @@ pub enum RequestKind {
     /// Hot-reload the messaging bridge configuration and identity without
     /// restarting the daemon or interrupting running tasks.
     ReloadMessaging,
+    /// Detailed network status (mesh identity, peers, relay, remote sessions).
+    NetworkStatus,
     /// Test-only (`test-clock` feature): pending manual-clock timers. Sent
     /// as the first frame of a connection, without hello, so it never counts
     /// as an active connection.
@@ -769,8 +771,8 @@ pub struct ReloadMessagingOk {
     pub error: String,
 }
 
-/// Mesh state of the messaging bridge, as `status` reports it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Mesh & relay state of the messaging bridge, as `status` reports it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MessagingStatus {
     /// `inactive`, `localOnly`, `active`, or `unavailable` when startup failed.
     pub state: String,
@@ -783,6 +785,121 @@ pub struct MessagingStatus {
     /// Bridge startup failure. Empty for healthy inactive/local-only/active states.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Direct mesh state (`active`, `inactive`, `localOnly`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mesh_state: String,
+    /// Configured/bound mesh listen address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen: String,
+    /// Locally detected LAN addresses for this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advertised_addrs: Vec<String>,
+    /// Total known peers (configured + discovered).
+    #[serde(default)]
+    pub known_peers: usize,
+    /// Relay link state (`connected`, `connecting`, `retrying`, `disabled`, `off`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_state: String,
+    /// Configured relay URL, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_url: String,
+    /// Relay link reason/error, if any.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NetworkStatusOk {
+    pub enabled: bool,
+    pub state: String,
+    pub local_only: bool,
+    pub name: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshDetailStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayDetailStatus>,
+    #[serde(default)]
+    pub peers: Vec<PeerDetailStatus>,
+    #[serde(default)]
+    pub remote_sessions: Vec<RemoteSessionStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MeshDetailStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mesh_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device_fp: String,
+    pub is_root: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_not_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_due_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen: String,
+    #[serde(default)]
+    pub advertised_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lan_discovery: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerAddrInfo {
+    pub addr: String,
+    pub source: String,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerDetailStatus {
+    pub name: String,
+    pub fingerprint: String,
+    pub address: String,
+    #[serde(default)]
+    pub all_addrs: Vec<PeerAddrInfo>,
+    pub source: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    pub pinned: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<u64>,
+    #[serde(default)]
+    pub remote_sessions: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RelayDetailStatus {
+    pub url: String,
+    pub pin: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RemoteSessionStatus {
+    pub id: String,
+    pub name: String,
+    pub harness: String,
+    pub machine_id: String,
+    pub machine_name: String,
+    pub status: String,
+    pub cwd: String,
+    pub via: String,
 }
 
 /// Outcome of an in-place upgrade attempt.
