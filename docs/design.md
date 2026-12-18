@@ -387,6 +387,22 @@ Dependencies: tokio (full), usage-rs (derive CLI parser), serde + serde_json, in
 - Connection map / sessions grow and shrink with connections; terminal task entries remain for list/output until `finishedTaskRetention` (default 24h) removes them (not unbounded growth in the running tee)
 - Zero active connections → kill tasks → remove socket/pid → exit (§3.2)
 
+### 3.7 Mesh, Relay, and Post-Quantum Cryptography
+
+- **Pure-Rust hybrid PQC transport (`X25519MLKEM768`)**:
+  - Mesh peer-to-peer mTLS and relay TLS 1.3 connections use `X25519MLKEM768` (`0x11ec`, `manager/src/intercom/mesh/pqc_kx.rs`), combining `ml-kem` (ML-KEM-768) with `rustls::crypto::ring::kx_group::X25519` in pure Rust with zero `aws-lc-rs`, C, or CMake dependencies.
+  - `pqc_ring_provider()` orders `X25519MLKEM768` first, followed by `X25519`, `SECP256R1`, and `SECP384R1`, so classical peers automatically negotiate `X25519` fallback. The negotiated group is surfaced as `tls_kx`.
+- **Hybrid PQC Relay E2EE (`X-Wing`)**:
+  - Relay prekey announcements (`manager/src/intercom/prekey.rs`) and HPKE sealed envelopes (`manager/src/intercom/envelope.rs`, `ChaCha20Poly1305` + `HkdfSha256`) default to `X-Wing` (`SUITE_ID = SUITE_XWING = 0x0002`, 1216-byte public key, 1120-byte encapped key).
+  - `SUITE_X25519` (`0x0001`, 32-byte public and encapped keys) remains supported for verifying legacy prekey declarations and decrypting legacy envelopes.
+- **WebSocket Ping/Pong RTT probes**:
+  - Both mesh peer links (`manager/src/intercom/mesh/transport.rs`) and relay links (`manager/src/intercom/relay_link.rs`, `manager/src/relay/client.rs`) send WebSocket `Ping` frames carrying an 8-byte big-endian `u64` sequence payload.
+  - On real clocks, an initial probe runs 500 ms after connect and repeats every 10 s; matching `Pong` frames update `rtt_ms` while preserving the existing 20 s liveness ping/pong timeouts (`PING_INTERVAL_MS = 20_000`, `PONG_WAIT_MS = 20_000`).
+- **2-phase atomic Mesh Root Transfer**:
+  - Live transfer (`pi-famulus mesh transfer-root <peer>`) runs over an authenticated mTLS peer link:
+    1. **Phase 1 (target promotion)**: The root sends `root_transfer` (`v: 1`, `root_pkcs8`, `registry`) and waits for `root_transfer_ack`. The target runs `install_transferred_root` (`manager/src/intercom/mesh/identity.rs`), which validates the root key and registry, writes the registry and refreshed membership credential, and publishes `mesh-root.pk8` last (rolling back on error) before reloading its live identity and replying `root_transfer_ack` (`ok: true`).
+    2. **Phase 2 (source demotion)**: Only after `root_transfer_ack` succeeds does the old root run `demote_root`, which issues a member credential for itself, writes `mesh-trust.json` first (preserving `root_spki` verification for `load_mesh`), and then removes `mesh-root.pk8` (plus `mesh-registry.json` and `mesh-issued.json`) before reloading its live identity.
+
 ## 4. pi extension (TypeScript)
 
 Directory: `extension/`; `package.json` declares `"pi": {"extensions": ["./src/index.ts"]}`.
