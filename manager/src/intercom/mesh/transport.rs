@@ -67,6 +67,7 @@ pub(in crate::intercom) struct MeshLive {
     arbitration: HashMap<[u8; 32], Arbitration>,
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
+    pub(in crate::intercom) peers_wake: Arc<Notify>,
     pub(in crate::intercom) reconnect_epoch: u64,
     pub bound_port: Option<u16>,
     pub lan_discovery: String,
@@ -96,6 +97,7 @@ impl Default for MeshLive {
             arbitration: HashMap::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
+            peers_wake: Arc::new(Notify::new()),
             reconnect_epoch: 0,
             bound_port: None,
             lan_discovery: String::new(),
@@ -344,7 +346,10 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         state.mesh.state = "active".into();
         state.mesh.reason.clear();
         state.mesh.bound_port = None;
-        state.mesh.lan_discovery = if rt.cfg.lan_discovery_enabled() && !super::net::lan_discovery_disabled_by_env() {
+        state.mesh.lan_discovery = if rt.cfg.lan_discovery_enabled()
+            && !super::net::lan_discovery_disabled_by_env()
+            && !rt.clock.is_manual()
+        {
             "starting".into()
         } else {
             "off".into()
@@ -403,7 +408,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     }
     if rt.cfg.lan_discovery_enabled()
         && !super::net::lan_discovery_disabled_by_env()
-        && rt.clock.manual().is_none()
+        && !rt.clock.is_manual()
     {
         let rt = rt.clone();
         let local = local.clone();
@@ -417,7 +422,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             renew_loop(rt).await;
         }));
     }
-    let wake = rt.state.lock().unwrap().mesh.wake.clone();
+    let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
     loop {
         if *stop.borrow() {
             break;
@@ -432,7 +437,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         }
         tokio::select! {
             _ = stop.changed() => break,
-            _ = wake.notified() => {
+            _ = peers_wake.notified() => {
                 sync_dynamic_dialers(&rt, &local, &static_peers, &own_fp, work, &mut dialers);
             }
             _ = rt.clock.sleep("intercom-mesh-stamp", Duration::from_millis(250)) => {}
@@ -553,11 +558,11 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
                             let peer_addr = super::net::format_host_port(src.ip(), peer_port);
                             let state_dir = rt.cfg.state_dir.clone();
                             let now_ms = rt.clock.now_ms();
-                            let wake = rt.state.lock().unwrap().mesh.wake.clone();
+                            let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = super::peers::upsert_runtime_peer_addr(&state_dir, "", "", &peer_addr, "lan", now_ms);
                             }).await;
-                            wake.notify_waiters();
+                            peers_wake.notify_waiters();
                         }
                     }
                 }
@@ -1028,6 +1033,10 @@ async fn inbound_handshake(
     drop(source);
     match established {
         Ok(established) => {
+            if !rt.state.lock().unwrap().mesh.is_root && local_expired(&rt) {
+                receive_renewal_credential(&rt, established.stream).await;
+                return;
+            }
             admit(&rt, &local, established, None, Some(ip), true, &work).await;
         }
         Err(error) => {
@@ -1111,6 +1120,9 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
             DialOutcome::Lost { peer_id } => {
                 wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
             }
+            DialOutcome::Renewed => {
+                delay = BACKOFF_MIN;
+            }
             DialOutcome::SelfConnection => {
                 mesh_log("self-connection; not retrying this peer until restart");
                 set_peer(&rt, &peer.address, |row| {
@@ -1138,22 +1150,14 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                     delay = BACKOFF_MIN;
                     continue;
                 }
-                let sleep = rt.clock.sleep("intercom-mesh-dial", wait);
-                tokio::pin!(sleep);
-                loop {
-                    tokio::select! {
-                        _ = stop.changed() => return,
-                        _ = wake.notified() => {
-                            if rt.state.lock().unwrap().mesh.reconnect_epoch != epoch {
-                                delay = BACKOFF_MIN;
-                                break;
-                            }
-                            if active_peer_id(&rt, &peer).is_some() {
-                                break;
-                            }
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = wake.notified() => {
+                        if active_peer_id(&rt, &peer).is_none() {
+                            delay = BACKOFF_MIN;
                         }
-                        _ = &mut sleep => break,
                     }
+                    _ = rt.clock.sleep("intercom-mesh-dial", wait) => {}
                 }
             }
         }
@@ -1185,24 +1189,11 @@ async fn wait_before_redial(
     }
     let wait = (*delay).max(BACKOFF_MIN);
     let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
-    let (wake, epoch) = {
-        let state = rt.state.lock().unwrap();
-        (state.mesh.wake.clone(), state.mesh.reconnect_epoch)
-    };
-    let sleep = rt.clock.sleep("intercom-mesh-dial", wait);
-    tokio::pin!(sleep);
-    loop {
-        tokio::select! {
-            _ = stop.changed() => break,
-            _ = wake.notified() => {
-                if rt.state.lock().unwrap().mesh.reconnect_epoch != epoch
-                    || winner_up(rt, peer_id)
-                {
-                    break;
-                }
-            }
-            _ = &mut sleep => break,
-        }
+    let wake = rt.state.lock().unwrap().mesh.wake.clone();
+    tokio::select! {
+        _ = stop.changed() => {},
+        _ = wake.notified() => {},
+        _ = rt.clock.sleep("intercom-mesh-dial", wait) => {}
     }
     let _ = retry_at;
 }
@@ -1227,6 +1218,7 @@ fn local_expired(rt: &Shared) -> bool {
 enum DialOutcome {
     Up { lived_ms: u64, peer_id: [u8; 32] },
     Lost { peer_id: [u8; 32] },
+    Renewed,
     SelfConnection,
     Failed(String),
 }
@@ -1256,8 +1248,11 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
     match connect_result {
         Ok(established) => {
             let peer_id = mesh_id(&established.admitted.peer_spki);
-            if local_expired(rt) {
+            if !rt.state.lock().unwrap().mesh.is_root && local_expired(rt) {
                 receive_renewal_credential(rt, established.stream).await;
+                if !local_expired(rt) {
+                    return DialOutcome::Renewed;
+                }
                 return DialOutcome::Lost { peer_id };
             }
             match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, false, work).await {
@@ -1710,7 +1705,7 @@ async fn receive_renewal_credential(
                     }
                     // Clock skew can make the root admit us as a normal
                     // member and publish a snapshot before the renewal.
-                    "snapshot" | "" => {}
+                    "snapshot" | "mesh_endpoints" | "" => {}
                     _ => break,
                 }
             }
@@ -1831,11 +1826,12 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
     let now = rt.clock.now_ms();
     let installed = tokio::task::spawn_blocking({
         let rt = rt.clone();
+        let live = live.clone();
         let dir = local.identity_dir().to_path_buf();
         let root = local.root_spki().to_vec();
         let device = local.device_spki().to_vec();
         move || {
-            write_membership_under_gate(&rt, &dir, || {
+            let (presentation, not_after) = write_membership_under_gate(&rt, &dir, || {
                 let state = rt.state.lock().unwrap();
                 let current = if state.mesh.local_kind.as_deref() == Some("first") {
                     0
@@ -1844,26 +1840,28 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
                 };
                 drop(state);
                 install_own_member(&dir, &root, &device, &bytes, now, current)
-            })
+            })?;
+            {
+                let mut slot = live.write().unwrap();
+                *slot = slot.with_replaced_presentation(presentation.clone());
+            }
+            {
+                let mut state = rt.state.lock().unwrap();
+                state.mesh.local_not_after = Some(not_after);
+                state.mesh.local_kind = Some("member".into());
+                state.mesh.renewal_due_at = renewal_due_at(&presentation).ok();
+                if state.mesh.reason.starts_with("first credential:") {
+                    state.mesh.reason.clear();
+                }
+                state.mesh.wake.notify_waiters();
+            }
+            Ok::<_, identity::IdentityError>(presentation)
         }
     })
     .await;
-    let Ok(Ok((presentation, not_after))) = installed else {
+    let Ok(Ok(presentation)) = installed else {
         return;
     };
-    {
-        let mut slot = live.write().unwrap();
-        *slot = slot.with_replaced_presentation(presentation.clone());
-    }
-    {
-        let mut state = rt.state.lock().unwrap();
-        state.mesh.local_not_after = Some(not_after);
-        state.mesh.local_kind = Some("member".into());
-        state.mesh.renewal_due_at = renewal_due_at(&presentation).ok();
-        if state.mesh.reason.starts_with("first credential:") {
-            state.mesh.reason.clear();
-        }
-    }
     broadcast_presentation(rt, &presentation);
 }
 
@@ -2726,7 +2724,7 @@ async fn handle_mesh_endpoints(
     .await
     .unwrap_or(false);
     if changed {
-        rt.state.lock().unwrap().mesh.wake.notify_waiters();
+        rt.state.lock().unwrap().mesh.peers_wake.notify_waiters();
     }
 }
 

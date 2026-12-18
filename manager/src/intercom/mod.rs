@@ -712,12 +712,13 @@ impl Runtime {
     }
 
     pub fn mesh_reconnect_now(&self) {
-        let mesh = {
+        let (wake, peers_wake) = {
             let mut state = self.state.lock().unwrap();
             state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
-            state.mesh.wake.clone()
+            (state.mesh.wake.clone(), state.mesh.peers_wake.clone())
         };
-        mesh.notify_waiters();
+        peers_wake.notify_waiters();
+        wake.notify_waiters();
     }
     /// Stop admitting work and settle idle watches as `unavailable` while
     /// the native bridges and the watching processes are still alive; only

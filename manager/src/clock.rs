@@ -97,6 +97,18 @@ impl Clock {
     pub fn manual(&self) -> Option<&manual::Manual> {
         self.manual.as_deref()
     }
+
+    /// Whether this clock is backed by a deterministic test manual clock.
+    pub fn is_manual(&self) -> bool {
+        #[cfg(any(test, feature = "test-clock"))]
+        {
+            self.manual.is_some()
+        }
+        #[cfg(not(any(test, feature = "test-clock")))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-clock"))]
