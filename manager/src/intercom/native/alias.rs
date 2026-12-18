@@ -1748,7 +1748,8 @@ impl PrivatePipe {
         {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        tokio::io::unix::AsyncFd::new(file)
+        // SAFETY: `file` owns a duplicated valid non-blocking fd and is never replaced or closed while owned by `AsyncFd`.
+        unsafe { tokio::io::unix::AsyncFd::register(file) }
             .map(Self)
             .map_err(|e| e.to_string())
     }

@@ -56,6 +56,7 @@ fn independent_relay_key() -> Arc<CertifiedKey> {
 }
 
 fn relay_key(pkcs8: Vec<u8>) -> Arc<CertifiedKey> {
+    #[allow(deprecated)]
     let key = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(PrivatePkcs8KeyDer::from(pkcs8).into())
