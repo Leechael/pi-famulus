@@ -539,8 +539,13 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
         } else {
             &r.pin[..r.pin.len().min(12)]
         };
+        let kx = if r.tls_kx.is_empty() {
+            String::new()
+        } else {
+            format!(", kx: {}", r.tls_kx)
+        };
         lines.push(format!(
-            "relay:    {} (url: {}, pin: {})",
+            "relay:    {} (url: {}, pin: {}{kx})",
             r.state,
             if r.url.is_empty() { "-" } else { &r.url },
             pin
@@ -558,12 +563,17 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
         for p in &net.peers {
             let name = if p.name.is_empty() { "-" } else { &p.name };
             let addr = if p.address.is_empty() { "-" } else { &p.address };
+            let kx = if p.tls_kx.is_empty() {
+                String::new()
+            } else {
+                format!("  kx={}", p.tls_kx)
+            };
             let err = if p.reason.is_empty() {
                 String::new()
             } else {
                 format!("  err={}", p.reason)
             };
-            lines.push(format!("  {name:<16}  {:<12}  {addr}{err}", p.state));
+            lines.push(format!("  {name:<16}  {:<12}  {addr}{kx}{err}", p.state));
         }
     }
     if !net.remote_sessions.is_empty() {

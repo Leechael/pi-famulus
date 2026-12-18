@@ -30,8 +30,7 @@ impl RelayIdentity {
     pub fn load(path: &Path) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid relay TLS identity");
         let key = read_file(path, MAX_KEY, true).map_err(|_| invalid())?;
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::intercom::mesh::pqc_kx::pqc_ring_provider();
         let signing_key = provider
             .key_provider
             .load_private_key(PrivatePkcs8KeyDer::from(key).into())

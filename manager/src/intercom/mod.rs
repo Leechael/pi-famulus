@@ -130,6 +130,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 last_seen_ms: t.last_seen_ms,
                 retry_at_ms: None,
                 remote_sessions: 0,
+                tls_kx: String::new(),
             }
         })
         .collect();
@@ -140,6 +141,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             state: "offline".into(),
             reason: String::new(),
             retry_at_ms: None,
+            tls_kx: String::new(),
         }),
         Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
             url: String::new(),
@@ -147,6 +149,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             state: "disabled".into(),
             reason: "InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin".into(),
             retry_at_ms: None,
+            tls_kx: String::new(),
         }),
         None => None,
     };
@@ -488,7 +491,7 @@ impl Runtime {
         let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
-            let relay_status = state.incoming.replay.relay_status;
+            let relay_status = state.incoming.replay.relay_status.clone();
             if self.cfg.local_only {
                 ("localOnly".to_string(), 0, 0, None, String::new(), false, relay_status)
             } else if mesh.state == "active" {
@@ -659,17 +662,19 @@ impl Runtime {
                 last_seen_ms,
                 retry_at_ms: p.retry_at_ms,
                 remote_sessions: remote_count,
+                tls_kx: p.tls_kx.clone(),
             });
         }
         let relay = match &self.cfg.relay {
             Some(config::RelaySection::Valid(r)) => {
-                let rs = self.state.lock().unwrap().incoming.replay.relay_status;
+                let rs = self.state.lock().unwrap().incoming.replay.relay_status.clone();
                 Some(crate::proto::RelayDetailStatus {
                     url: r.url().to_string(),
                     pin: r.key().to_string(),
                     state: summary.relay_state.clone(),
                     reason: summary.relay_reason.clone(),
                     retry_at_ms: rs.retry_at,
+                    tls_kx: rs.tls_kx,
                 })
             }
             Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
@@ -678,6 +683,7 @@ impl Runtime {
                 state: "disabled".into(),
                 reason: summary.relay_reason.clone(),
                 retry_at_ms: None,
+                tls_kx: String::new(),
             }),
             None => None,
         };

@@ -75,7 +75,7 @@ fn relay_manifest_rejects_document_outliving_its_prekey() {
         spki: base64_encode(mesh.device.spki()), credential_hash: digest(credential), seq: 1,
         expires_at_ms: key.not_after_ms() + 1, rows: vec![row("pi/target")],
         prekey_id: Some(key.prekey_id()), hpke: Some(Hpke { suite: key.suite(),
-            public_key: *key.public_key(), announcement: base64_encode(&announcement) }),
+            public_key: key.public_key().to_vec(), announcement: base64_encode(&announcement) }),
     }, &mesh.device).unwrap();
     assert!(verify(root, signed, credential.to_vec(), now).is_err());
 }

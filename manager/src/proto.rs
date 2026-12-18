@@ -877,6 +877,8 @@ pub struct PeerDetailStatus {
     pub retry_at_ms: Option<u64>,
     #[serde(default)]
     pub remote_sessions: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_kx: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -888,6 +890,8 @@ pub struct RelayDetailStatus {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_kx: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

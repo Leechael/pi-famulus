@@ -3,6 +3,7 @@ pub mod handshake;
 pub mod identity;
 pub mod net;
 pub mod peers;
+pub mod pqc_kx;
 pub(super) mod transport;
 
 /// Concurrent pre-admission TCP handshakes. See `transport::PRE_ADMISSION_LIMIT`.

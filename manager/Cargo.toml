@@ -31,7 +31,8 @@ hmac = "0.12"
 sha2 = "0.10"
 percent-encoding = "2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
-hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha"] }
+ml-kem = { version = "0.3", features = ["getrandom"] }
 zeroize = "1.8"
 
 # Tests only: paused tokio time proves the real clock's timers without
