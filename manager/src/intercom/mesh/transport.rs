@@ -2087,59 +2087,8 @@ async fn drive_session(
             }
         }
     }
-    let mut endpoint_tasks = JoinSet::new();
     if redeemed_first {
         broadcast_bundle(&rt);
-    }
-    if remote_ip.is_some() || configured_address.is_some() {
-        let rt_ep = rt.clone();
-        let out_ep = out_tx.clone();
-        let fp_ep = fp.clone();
-        let peer_name_ep = sanitise_peer_name(&admitted.peer_name);
-        let cfg_addr_ep = configured_address.clone();
-        let remote_ip_str = remote_ip.map(|ip| ip.to_string());
-        let bound_port = rt.state.lock().unwrap().mesh.bound_port;
-        let now_ep = rt.clock.now_ms();
-        endpoint_tasks.spawn(async move {
-            let state_dir = rt_ep.cfg.state_dir.clone();
-            let listen = rt_ep.cfg.effective_mesh_listen().to_string();
-            let (addrs, known): (Vec<String>, Vec<Value>) = tokio::task::spawn_blocking(move || {
-                let initial_addrs: Vec<String> = cfg_addr_ep.into_iter().collect();
-                let _ = super::peers::record_connected(
-                    &state_dir,
-                    &fp_ep,
-                    &peer_name_ep,
-                    remote_ip_str.as_deref(),
-                    &initial_addrs,
-                    "handshake",
-                    now_ep,
-                );
-                let addrs = super::net::advertised_addrs(&listen, bound_port);
-                let book = super::peers::load_peers(&state_dir);
-                let known = book
-                    .peers
-                    .into_iter()
-                    .take(32)
-                    .map(|p| {
-                        let p_addrs: Vec<String> =
-                            p.addresses.into_iter().take(4).map(|a| a.addr).collect();
-                        json!({"fp": p.fingerprint, "name": p.name, "addrs": p_addrs})
-                    })
-                    .collect();
-                (addrs, known)
-            })
-            .await
-            .unwrap_or_default();
-            let listen_port = bound_port.unwrap_or(0);
-            let frame = json!({
-                "type": "mesh_endpoints",
-                "v": 1,
-                "listen_port": listen_port,
-                "addrs": addrs,
-                "known": known,
-            });
-            let _ = out_ep.try_send(Message::Text(frame.to_string().into()));
-        });
     }
     let (control_tx, mut control_rx) = mpsc::channel::<Value>(64);
     let mut control_worker = JoinSet::new();
@@ -2200,6 +2149,59 @@ async fn drive_session(
     {
         teardown(&rt, id, peer_id, &fp, generation, &mut rx);
         return;
+    }
+    let mut endpoint_tasks = JoinSet::new();
+    if remote_ip.is_some() || configured_address.is_some() {
+        let rt_ep = rt.clone();
+        let out_ep = out_tx.clone();
+        let fp_ep = fp.clone();
+        let peer_name_ep = sanitise_peer_name(&admitted.peer_name);
+        let cfg_addr_ep = configured_address.clone();
+        let remote_ip_str = remote_ip.map(|ip| ip.to_string());
+        let bound_port = rt.state.lock().unwrap().mesh.bound_port;
+        let now_ep = rt.clock.now_ms();
+        endpoint_tasks.spawn(async move {
+            let state_dir = rt_ep.cfg.state_dir.clone();
+            let listen = rt_ep.cfg.effective_mesh_listen().to_string();
+            let (addrs, known): (Vec<String>, Vec<Value>) = tokio::task::spawn_blocking(move || {
+                let initial_addrs: Vec<String> = cfg_addr_ep.into_iter().collect();
+                let _ = super::peers::record_connected(
+                    &state_dir,
+                    &fp_ep,
+                    &peer_name_ep,
+                    remote_ip_str.as_deref(),
+                    &initial_addrs,
+                    "handshake",
+                    now_ep,
+                );
+                let addrs = super::net::advertised_addrs(&listen, bound_port);
+                let book = super::peers::load_peers(&state_dir);
+                let known = book
+                    .peers
+                    .into_iter()
+                    .take(32)
+                    .map(|p| {
+                        let p_addrs: Vec<String> =
+                            p.addresses.into_iter().take(4).map(|a| a.addr).collect();
+                        json!({"fp": p.fingerprint, "name": p.name, "addrs": p_addrs})
+                    })
+                    .collect();
+                (addrs, known)
+            })
+            .await
+            .unwrap_or_default();
+            let listen_port = bound_port.unwrap_or(0);
+            let frame = json!({
+                "type": "mesh_endpoints",
+                "v": 1,
+                "listen_port": listen_port,
+                "addrs": addrs,
+                "known": known,
+            });
+            if !stale_generation(&rt_ep, peer_id, generation) {
+                let _ = out_ep.try_send(Message::Text(frame.to_string().into()));
+            }
+        });
     }
     if admitted.kind == CredentialKind::Member
         && root_key_present(local.identity_dir())
