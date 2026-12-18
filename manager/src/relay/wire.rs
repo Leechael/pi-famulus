@@ -61,6 +61,19 @@ pub(crate) enum Request {
         status: String,
         proof: String,
     },
+    AuthorityReply {
+        v: u8,
+        id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    RenewMember {
+        v: u8,
+        id: String,
+    },
 }
 
 impl Request {
@@ -73,7 +86,9 @@ impl Request {
             | Self::EndpointClaim { id, .. }
             | Self::EndpointFinish { id, .. }
             | Self::EndpointStatus { id, .. }
-            | Self::Receipt { id, .. } => id,
+            | Self::Receipt { id, .. }
+            | Self::AuthorityReply { id, .. }
+            | Self::RenewMember { id, .. } => id,
         }
     }
 
@@ -90,7 +105,9 @@ impl Request {
             | Self::EndpointClaim { v, .. }
             | Self::EndpointFinish { v, .. }
             | Self::EndpointStatus { v, .. }
-            | Self::Receipt { v, .. } => *v,
+            | Self::Receipt { v, .. }
+            | Self::AuthorityReply { v, .. }
+            | Self::RenewMember { v, .. } => *v,
         };
         let id = request.id();
         (v == VERSION
@@ -160,6 +177,10 @@ pub(crate) enum Outcome {
         message_id: String,
         status: String,
     },
+    AuthorityAck {},
+    Renewed {
+        member: String,
+    },
     Error {
         code: String,
         message: String,
@@ -217,6 +238,16 @@ pub(crate) fn frame(value: &impl Serialize) -> Option<Message> {
 pub(crate) enum Push {
     Deliver(Deliver),
     Receipt(ReceiptPush),
+    AuthorityRequest(AuthorityRequest),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuthorityRequest {
+    pub request_id: String,
+    pub kind: String,
+    pub device_spki: String,
+    pub presentation: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -308,7 +339,7 @@ pub(crate) fn protocol_close() -> Message {
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hello {
     #[serde(rename = "type")]
@@ -316,9 +347,13 @@ pub(crate) struct Hello {
     v: u8,
     pub(crate) root: String,
     pub(crate) member: String,
+    #[serde(default)]
+    pub(crate) presentation_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) authority: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 enum HelloKind {
     #[serde(rename = "relay_hello")]
     RelayHello,

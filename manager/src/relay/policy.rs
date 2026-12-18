@@ -232,6 +232,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayPolicy<A, Z, T> {
         }
     }
 
+    pub(super) fn tenant_for_root(&self, root: &str) -> Option<TenantId> {
+        let tenant = checked(self.tenants.active_tenant(root), "tenant lookup")??;
+        valid_tenant(&tenant).then_some(tenant)
+    }
+
     pub(super) fn admit(&self, verified: &VerifiedAdmission) -> Option<Principal> {
         let tenant = checked(self.tenants.active_tenant(verified.root()), "tenant lookup")??;
         if !valid_tenant(&tenant) {

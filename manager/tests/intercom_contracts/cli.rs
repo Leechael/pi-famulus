@@ -141,7 +141,7 @@ fn list_and_send_without_a_daemon_never_open_a_network_connection() {
 #[test]
 fn inspection_without_discovery_fails_without_starting_a_separate_service() {
     let fixture = Fixture::new();
-    for args in [vec!["events"], vec!["message", "missing-message"]] {
+    for args in [vec!["events", "--messaging"], vec!["message", "missing-message"]] {
         let output = fixture.run(&args);
         assert!(
             !output.status.success(),
@@ -366,7 +366,7 @@ fn status_tool(fixture: &Fixture, name: &str, version: &str) {
 }
 
 fn status_report(fixture: &Fixture, environment: &[(&str, &str)]) -> Value {
-    let output = fixture.run_env(&["status", "--json"], environment);
+    let output = fixture.run_env(&["status", "--tools", "--json"], environment);
     assert_cli_ok(&output);
     serde_json::from_slice(&output.stdout).unwrap()
 }

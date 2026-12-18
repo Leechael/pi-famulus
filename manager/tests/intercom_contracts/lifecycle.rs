@@ -226,7 +226,7 @@ fn a_lease_rereads_the_bridge_configuration_a_self_managed_manager_started_with(
         UnixStream::connect(&fixture.sock).is_ok()
     });
     let machine = |fixture: &Fixture| {
-        let output = fixture.run(&["status", "--json"]);
+        let output = fixture.run(&["status", "--tools", "--json"]);
         serde_json::from_slice::<Value>(&output.stdout).unwrap_or_default()["machine"]
             .as_str()
             .unwrap_or_default()
@@ -265,7 +265,7 @@ fn the_service_entry_point_still_supervises_with_shared_configuration() {
         .unwrap();
     fixture.child = Some(child);
     fixture.wait_supervised();
-    let output = fixture.run(&["status", "--json"]);
+    let output = fixture.run(&["status", "--tools", "--json"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["supervised"], true, "{report}");
     assert!(

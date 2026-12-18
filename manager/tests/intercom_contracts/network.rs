@@ -249,7 +249,7 @@ fn mcp_without_a_configured_token_requires_a_generated_private_one() {
         json!({"from":"pi/sender","to":"pi/target","message":"authenticated"}),
     );
     target.event("deliver");
-    let output = fixture.run(&["status", "--json"]);
+    let output = fixture.run(&["status", "--tools", "--json"]);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         report["mcp_token_file"],

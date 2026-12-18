@@ -32,7 +32,7 @@ fn mcp_bind_failure_keeps_the_bridge_working_and_reports_the_error() {
     let sent = sender
         .ok(json!({"op":"send","to":"pi/target","body":"degraded MCP keeps local transport"}));
     assert_eq!(target.event("deliver")["message_id"], sent["message_id"]);
-    let output = fixture.run(&["status", "--json"]);
+    let output = fixture.run(&["status", "--tools", "--json"]);
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
         status["mcp_status"]
@@ -146,4 +146,24 @@ fn shutdown_is_bounded_with_32_idle_notices_and_backpressured_nonreading_watcher
         !fixture.sock.exists(),
         "bounded shutdown leaked the intercom listener"
     );
+}
+
+#[test]
+fn reload_messaging_applies_changes_without_restarting_daemon() {
+    let mut fixture = Fixture::with_private_binary();
+    fixture.start();
+    let pid_before = fixture.daemon_pid();
+
+    let cfg_path = fixture.root.join("manager/config.json");
+    let mut cfg_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg_val["messaging"]["name"] = json!("reloaded-node");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_val).unwrap()).unwrap();
+
+    let mut control = manager(&fixture);
+    let reloaded = control.request_ok(json!({"type":"reload_messaging"}));
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+    let status = control.request_ok(json!({"type":"status"}));
+    assert_eq!(status["pid"], pid_before);
+    assert_eq!(status["messaging"]["name"], "reloaded-node", "{status}");
 }

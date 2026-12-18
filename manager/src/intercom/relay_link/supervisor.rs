@@ -20,9 +20,9 @@ use tokio::{
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::intercom) struct LinkStatus {
-    state: &'static str,
-    reason: &'static str,
-    retry_at: Option<u64>,
+    pub(in crate::intercom) state: &'static str,
+    pub(in crate::intercom) reason: &'static str,
+    pub(in crate::intercom) retry_at: Option<u64>,
 }
 
 impl LinkStatus {
@@ -121,7 +121,17 @@ async fn supervise(
                     next_delay(&mut backoff, failures),
                 )
             }
+            Err(Failure::Onboarded) => {
+                backoff = SHORT;
+                failures = 0;
+                continue;
+            }
             Err(Failure::Local(reason)) => ("disabled", reason, SHORT),
+            Err(Failure::RootOffline) => (
+                "retrying",
+                "waiting for mesh root to come online on relay",
+                next_delay(&mut backoff, failures),
+            ),
             Err(Failure::Renewal) => (
                 "retrying",
                 "mesh Member expired; waiting for renewal",
@@ -177,6 +187,8 @@ fn next_delay(backoff: &mut Duration, failures: u32) -> Duration {
 }
 
 enum Failure {
+    Onboarded,
+    RootOffline,
     Local(&'static str),
     Renewal,
     Dial(DialError),
@@ -201,14 +213,90 @@ async fn open(
             ))
         }
     };
-    if loaded.kind != identity::CredentialKind::Member {
-        return Err(Failure::Local("root-signed mesh Member required"));
-    }
     let now =
         e2ee::local_now(rt).map_err(|_| Failure::Local("private ingress ledger unavailable"))?;
-    if now >= loaded.not_after {
-        return Err(Failure::Renewal);
+    if loaded.kind == identity::CredentialKind::First {
+        if now >= loaded.not_after {
+            return Err(Failure::Local("mesh invite expired before admission"));
+        }
+        status(rt, "connecting", "requesting mesh Member admission via relay", None);
+        let cred_bytes = Client::request_credential(
+            url,
+            pin,
+            &loaded.root_spki,
+            &loaded.device,
+            loaded.presentation.as_bytes(),
+            "first",
+        )
+        .await
+        .map_err(|e| match e {
+            crate::relay::client::OnboardingError::Pin => Failure::Dial(DialError::Pin),
+            crate::relay::client::OnboardingError::RootOffline => Failure::RootOffline,
+            crate::relay::client::OnboardingError::Refused(_) => Failure::Dial(DialError::Admission),
+            crate::relay::client::OnboardingError::Transport => Failure::Dial(DialError::Transport),
+        })?;
+        identity::install_own_member(
+            dir,
+            &loaded.root_spki,
+            loaded.device.spki(),
+            &cred_bytes,
+            now,
+            0,
+        )
+        .map_err(|_| Failure::Local("relay returned invalid Member credential"))?;
+        return Err(Failure::Onboarded);
     }
+    if now >= loaded.not_after {
+        if loaded.root.is_some() {
+            let mut root = identity::RootAuthority::load(dir)
+                .map_err(|_| Failure::Local("mesh root authority unavailable for self-renewal"))?;
+            let cred = root
+                .renew(
+                    loaded.presentation.as_bytes(),
+                    loaded.device.spki(),
+                    now,
+                    crate::intercom::mesh::commands::DEFAULT_MEMBER_VALIDITY_MS,
+                )
+                .map_err(|_| Failure::Renewal)?;
+            identity::install_own_member(
+                dir,
+                &loaded.root_spki,
+                loaded.device.spki(),
+                cred.as_bytes(),
+                now,
+                0,
+            )
+            .map_err(|_| Failure::Renewal)?;
+            return Err(Failure::Onboarded);
+        }
+        status(rt, "connecting", "renewing expired mesh Member via relay", None);
+        let cred_bytes = Client::request_credential(
+            url,
+            pin,
+            &loaded.root_spki,
+            &loaded.device,
+            loaded.presentation.as_bytes(),
+            "renew",
+        )
+        .await
+        .map_err(|e| match e {
+            crate::relay::client::OnboardingError::Pin => Failure::Dial(DialError::Pin),
+            crate::relay::client::OnboardingError::RootOffline => Failure::Renewal,
+            crate::relay::client::OnboardingError::Refused(_) => Failure::Dial(DialError::Admission),
+            crate::relay::client::OnboardingError::Transport => Failure::Dial(DialError::Transport),
+        })?;
+        identity::install_own_member(
+            dir,
+            &loaded.root_spki,
+            loaded.device.spki(),
+            &cred_bytes,
+            now,
+            0,
+        )
+        .map_err(|_| Failure::Renewal)?;
+        return Err(Failure::Onboarded);
+    }
+    let is_root = loaded.root.is_some();
     let config = Arc::new(LinkConfig {
         root: loaded.root_spki,
         device: Arc::new(loaded.device),
@@ -264,7 +352,7 @@ async fn open(
     };
     status(rt, "connecting", "authenticating pinned relay", None);
     let p = &handle.config;
-    let mut client = Client::dial(url, pin, &p.root, &p.device, &p.credential)
+    let mut client = Client::dial_with_authority(url, pin, &p.root, &p.device, &p.credential, is_root)
         .await
         .map_err(Failure::Dial)?;
     let result = async {

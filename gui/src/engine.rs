@@ -330,7 +330,7 @@ fn keys(hints: &[ui::KeyHint]) -> Vec<Key> {
 }
 
 fn tabs(state: &TopState) -> Vec<TabItem> {
-    [Tab::Tree, Tab::Agents, Tab::Tasks, Tab::Events]
+    [Tab::Tree, Tab::Agents, Tab::Tasks, Tab::Events, Tab::Network]
         .into_iter()
         .map(|tab| {
             let (name, count) = match tab {
@@ -338,6 +338,7 @@ fn tabs(state: &TopState) -> Vec<TabItem> {
                 Tab::Agents => ("agents", Some(state.count_tab(Tab::Agents))),
                 Tab::Tasks => ("tasks", Some(state.count_tab(Tab::Tasks))),
                 Tab::Events => ("events", None),
+                Tab::Network => ("network", Some(state.count_tab(Tab::Network))),
             };
             // `e` narrows events to one id; say so, Esc clears it.
             let label = match (&state.events_id, tab) {

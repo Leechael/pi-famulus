@@ -1,5 +1,6 @@
 use super::identity::{
-    fingerprint, forget_mesh, is_fingerprint, join_local, load_mesh, restore_root,
+    encode_invite_peer, encode_invite_relay, encode_root_pubkey, fingerprint, forget_mesh,
+    hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints, restore_root,
     root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
 };
 use crate::intercom::config::Config;
@@ -331,6 +332,17 @@ pub fn invite(
     json: bool,
     now_ms: u64,
 ) -> Result<CommandOutput, String> {
+    invite_with_options(config, ttl, None, false, json, now_ms)
+}
+
+pub fn invite_with_options(
+    config: &Config,
+    ttl: Option<&str>,
+    addr: Option<&str>,
+    no_relay: bool,
+    json: bool,
+    now_ms: u64,
+) -> Result<CommandOutput, String> {
     let loaded = ready(config)?;
     require_root(&loaded)?;
     let ttl_ms = match ttl {
@@ -340,10 +352,25 @@ pub fn invite(
     if ttl_ms > DEFAULT_INVITE_TTL_MS {
         return Err("invite TTL must not exceed 24h".into());
     }
+    let device_fp = fingerprint(loaded.device.spki());
+    let mut peer_hints = Vec::new();
+    if let Some(explicit) = addr.map(str::trim).filter(|s| !s.is_empty()) {
+        peer_hints.push(encode_invite_peer(explicit, &device_fp, &loaded.name));
+    } else {
+        let listen = config.effective_mesh_listen();
+        for adv in super::net::advertised_addrs(listen, None) {
+            peer_hints.push(encode_invite_peer(&adv, &device_fp, &loaded.name));
+        }
+    }
+    if !no_relay {
+        if let Some(crate::intercom::config::RelaySection::Valid(relay)) = &config.relay {
+            peer_hints.push(encode_invite_relay(relay.url(), relay.key()));
+        }
+    }
     let mut authority =
         RootAuthority::load(&identity_dir(config)).map_err(|error| error.to_string())?;
     let token = authority
-        .create_invite(now_ms, ttl_ms, Vec::new())
+        .create_invite(now_ms, ttl_ms, peer_hints)
         .map_err(|error| error.to_string())?;
     let id = authority
         .last_invite_id()
@@ -362,7 +389,38 @@ pub fn invite(
     Ok(output)
 }
 
+pub fn update_config_messaging(
+    home: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = crate::intercom::config::unified_path(home);
+    let mut root = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+            .map_err(|e| format!("parse {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let entry = root
+        .entry("messaging")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let messaging = entry
+        .as_object_mut()
+        .ok_or_else(|| format!("{} messaging must be a JSON object", path.display()))?;
+    mutate(messaging)?;
+    crate::intercom::config::write_json(&path, &root)
+}
+
 pub fn join(
+    config: &Config,
+    token: &str,
+    name: Option<&str>,
+    now_ms: u64,
+) -> Result<CommandOutput, String> {
+    join_with_home(None, config, token, name, now_ms)
+}
+
+pub fn join_with_home(
+    home: Option<&Path>,
     config: &Config,
     token: &str,
     name: Option<&str>,
@@ -379,12 +437,35 @@ pub fn join(
             .read_to_string(&mut body)
             .map_err(|error| error.to_string())?;
         body.trim().to_string()
+    } else if token.is_empty() {
+        #[cfg(unix)]
+        {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                eprint!("Invite token: ");
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|error| error.to_string())?;
+                line.trim().to_string()
+            } else {
+                let mut body = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut body)
+                    .map_err(|error| error.to_string())?;
+                body.trim().to_string()
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            String::new()
+        }
     } else {
         token.to_string()
     };
     if token.is_empty() {
         return Err(
-            "invite token is required (passing it as an argument stores it in shell history)"
+            "invite token is required (pass '-' to read stdin, or run without args on a TTY)"
                 .into(),
         );
     }
@@ -394,11 +475,52 @@ pub fn join(
         .unwrap_or_else(|| config.display_name());
     let joined = join_local(&identity_dir(config), &token, &name, now_ms)
         .map_err(|error| error.to_string())?;
-    Ok(CommandOutput::line(format!(
+    let hints = parse_invite_hints(&joined.peers);
+    for peer in &hints.peers {
+        let _ = super::peers::upsert_peer_addr(
+            &config.state_dir,
+            &peer.key,
+            &peer.name,
+            &peer.address,
+            "invite",
+            now_ms,
+        );
+    }
+    let mut relay_saved = false;
+    if let (Some(home), Some((url, pin))) = (home, &hints.relay) {
+        if config.relay.is_none() {
+            let url = url.clone();
+            let pin = pin.clone();
+            if update_config_messaging(home, |messaging| {
+                if !messaging.contains_key("relay") {
+                    messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+                }
+                Ok(())
+            })
+            .is_ok()
+            {
+                relay_saved = true;
+            }
+        }
+    }
+    let mut summary = format!(
         "joined mesh {} as {}",
         fingerprint(&joined.root_spki),
         fingerprint(joined.device.spki())
-    )))
+    );
+    if !hints.peers.is_empty() {
+        summary.push_str(&format!(
+            "\nrecorded {} peer address(es) from invite",
+            hints.peers.len()
+        ));
+    }
+    if relay_saved {
+        summary.push_str("\nconfigured relay from invite");
+    }
+    if config.enabled == Some(false) {
+        summary.push_str("\nnote: messaging.enabled is explicitly false in config.json");
+    }
+    Ok(CommandOutput::line(summary))
 }
 
 pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
@@ -430,11 +552,7 @@ pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
         super::identity::CredentialKind::Member => "member",
         super::identity::CredentialKind::First => "first",
     };
-    let listen = config
-        .mesh
-        .as_ref()
-        .map(|mesh| mesh.listen.as_str())
-        .unwrap_or("");
+    let listen = config.effective_mesh_listen();
     let peers: Vec<serde_json::Value> = config
         .mesh
         .as_ref()
@@ -555,6 +673,93 @@ pub fn import_root(
     )))
 }
 
+pub fn pubkey(config: &Config, format: &str, out: Option<&Path>) -> Result<CommandOutput, String> {
+    let loaded = ready(config)?;
+    match format {
+        "text" => {
+            let encoded = encode_root_pubkey(&loaded.root_spki);
+            if let Some(path) = out {
+                std::fs::write(path, format!("{encoded}\n")).map_err(|e| e.to_string())?;
+                return Ok(CommandOutput::line(format!("wrote {}", path.display())));
+            }
+            Ok(CommandOutput::line(encoded))
+        }
+        "hex" => {
+            let encoded = hex_encode(&loaded.root_spki);
+            if let Some(path) = out {
+                std::fs::write(path, format!("{encoded}\n")).map_err(|e| e.to_string())?;
+                return Ok(CommandOutput::line(format!("wrote {}", path.display())));
+            }
+            Ok(CommandOutput::line(encoded))
+        }
+        "der" => {
+            let path = out.ok_or_else(|| "binary DER format requires --out <path>".to_string())?;
+            std::fs::write(path, &loaded.root_spki).map_err(|e| e.to_string())?;
+            Ok(CommandOutput::line(format!("wrote {}", path.display())))
+        }
+        other => Err(format!("unknown format {other:?}; expected text, hex, or der")),
+    }
+}
+
+pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("relay URL is required (e.g. wss://relay.example.com:7443)".into());
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("wss://{trimmed}")
+    };
+    let mut url = reqwest::Url::parse(&with_scheme)
+        .map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
+    if url.scheme() != "wss" {
+        return Err(format!("relay URL must use wss:// (got {}://)", url.scheme()));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("relay URL {raw:?} is missing a host"));
+    }
+    if url.port_or_known_default().is_none_or(|p| p == 0) {
+        return Err(format!("relay URL {raw:?} must have a nonzero port"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("relay URL must not contain credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("relay URL must not contain query parameters or fragments".into());
+    }
+    if url.path().is_empty() || url.path() == "/" {
+        url.set_path("/relay/v1");
+    } else if url.path() != "/relay/v1" {
+        return Err(format!(
+            "relay URL path must be /relay/v1 (got {:?})",
+            url.path()
+        ));
+    }
+    Ok(url.into())
+}
+
+pub fn relay_set(home: &Path, raw_url: &str, pin: &str) -> Result<CommandOutput, String> {
+    let url = normalize_relay_url(raw_url)?;
+    let pin = pin.trim().to_ascii_lowercase();
+    if !is_fingerprint(&pin) {
+        return Err("relay --pin must be a 64-character hex SHA-256 SPKI fingerprint".into());
+    }
+    update_config_messaging(home, |messaging| {
+        messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+        Ok(())
+    })?;
+    Ok(CommandOutput::line(format!("configured relay {url} (pin {pin})")))
+}
+
+pub fn relay_clear(home: &Path) -> Result<CommandOutput, String> {
+    update_config_messaging(home, |messaging| {
+        messaging.remove("relay");
+        Ok(())
+    })?;
+    Ok(CommandOutput::line("cleared relay configuration"))
+}
+
 pub fn revoke(
     config: &Config,
     device: Option<&str>,
@@ -570,11 +775,8 @@ pub fn revoke(
             .map_err(|error| error.to_string())?;
         return Ok(CommandOutput::line(format!("revoked invite {invite_id}")));
     }
-    let device = device.ok_or_else(|| "device fingerprint or --invite is required".to_string())?;
-    let wanted = device.to_ascii_lowercase();
-    if !is_fingerprint(&wanted) {
-        return Err("device fingerprint must be 64 hex characters".into());
-    }
+    let device = device.ok_or_else(|| "device name, fingerprint, or --invite is required".to_string())?;
+    let wanted = authority.resolve_member_fingerprint(device)?;
     if wanted == fingerprint(loaded.device.spki()) {
         return Err("refusing to revoke this machine's device".into());
     }
@@ -582,6 +784,128 @@ pub fn revoke(
         .revoke_fingerprint(&wanted)
         .map_err(|error| error.to_string())?;
     Ok(CommandOutput::line(format!("revoked {wanted}")))
+}
+
+pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String> {
+    let book = super::peers::load_peers(&config.state_dir);
+    let configured = config
+        .mesh
+        .as_ref()
+        .map(|m| m.peers.as_slice())
+        .unwrap_or(&[]);
+    if as_json {
+        return Ok(CommandOutput::line(
+            json!({
+                "configured": configured,
+                "recorded": book.peers,
+            })
+            .to_string(),
+        ));
+    }
+    let mut lines = Vec::new();
+    if configured.is_empty() && book.peers.is_empty() {
+        lines.push("no configured or recorded mesh peers".to_string());
+    } else {
+        for peer in configured {
+            let fp = if peer.key.is_empty() {
+                "auto".to_string()
+            } else {
+                peer.key.chars().take(12).collect()
+            };
+            lines.push(format!("configured  {:<30}  fp={}", peer.address, fp));
+        }
+        for peer in &book.peers {
+            let fp: String = peer.fingerprint.chars().take(12).collect();
+            let addrs: Vec<String> = peer
+                .addresses
+                .iter()
+                .map(|a| format!("{} ({})", a.addr, a.source))
+                .collect();
+            lines.push(format!(
+                "recorded    {:<16}  fp={}  addrs={}",
+                if peer.name.is_empty() { "-" } else { &peer.name },
+                fp,
+                if addrs.is_empty() {
+                    "-".into()
+                } else {
+                    addrs.join(", ")
+                }
+            ));
+        }
+    }
+    Ok(CommandOutput::line(lines.join("\n")))
+}
+
+pub fn peers_add(home: &Path, addr: &str) -> Result<CommandOutput, String> {
+    let addr = addr.trim();
+    if addr.is_empty() || addr.parse::<std::net::SocketAddr>().is_err() && !addr.contains(':') {
+        return Err(format!("invalid peer address {addr:?}; expected host:port"));
+    }
+    let mut added = false;
+    update_config_messaging(home, |messaging| {
+        let mesh = messaging
+            .entry("mesh")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| "messaging.mesh must be a JSON object".to_string())?;
+        let peers = mesh
+            .entry("peers")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| "messaging.mesh.peers must be a JSON array".to_string())?;
+        let already = peers.iter().any(|entry| {
+            entry.as_str() == Some(addr)
+                || entry.get("address").and_then(|v| v.as_str()) == Some(addr)
+        });
+        if !already {
+            peers.push(json!({ "address": addr }));
+            added = true;
+        }
+        Ok(())
+    })?;
+    if added {
+        Ok(CommandOutput::line(format!("added peer {addr}")))
+    } else {
+        Ok(CommandOutput::line(format!("peer {addr} already configured")))
+    }
+}
+
+pub fn peers_rm(home: &Path, config: &Config, addr: &str) -> Result<CommandOutput, String> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return Err("peer address is required".into());
+    }
+    let mut removed = false;
+    update_config_messaging(home, |messaging| {
+        if let Some(peers) = messaging
+            .get_mut("mesh")
+            .and_then(|m| m.as_object_mut())
+            .and_then(|m| m.get_mut("peers"))
+            .and_then(|p| p.as_array_mut())
+        {
+            let before = peers.len();
+            peers.retain(|entry| {
+                entry.as_str() != Some(addr)
+                    && entry.get("address").and_then(|v| v.as_str()) != Some(addr)
+            });
+            removed = peers.len() < before;
+        }
+        Ok(())
+    })?;
+    let book = super::peers::load_peers(&config.state_dir);
+    for peer in &book.peers {
+        if peer.addresses.iter().any(|a| a.addr == addr)
+            || peer.last_ip.as_deref() == Some(addr)
+        {
+            let _ = super::peers::remove_peer(&config.state_dir, &peer.fingerprint);
+            removed = true;
+        }
+    }
+    if removed {
+        Ok(CommandOutput::line(format!("removed peer {addr}")))
+    } else {
+        Err(format!("peer {addr:?} not found in config or peer book"))
+    }
 }
 
 pub fn leave(
@@ -816,11 +1140,12 @@ mod tests {
 
         let mut with_mesh = root_cfg.clone();
         with_mesh.mesh = Some(MeshConfig {
-            listen: "127.0.0.1:7443".into(),
+            listen: Some("127.0.0.1:7443".into()),
             peers: vec![MeshPeer {
                 address: "192.0.2.9:9".into(),
                 key: String::new(),
             }],
+            ..MeshConfig::default()
         });
         create(&with_mesh, Some("again"), now).unwrap();
         let shown = status(&with_mesh, false).unwrap().stdout;
@@ -1373,5 +1698,41 @@ mod tests {
         assert_eq!(parse_duration_ms("1h").unwrap(), 3_600_000);
         assert!(parse_duration_ms("0s").is_err());
         assert!(parse_duration_ms("x").is_err());
+    }
+
+    #[test]
+    fn self_contained_invite_and_join_persists_peers_and_relay() {
+        let now = 5_000_000;
+        let root_dir = temp("sc-root");
+        let mut root_cfg = config_at(&root_dir);
+        let pin = "a".repeat(64);
+        root_cfg.relay = Some(crate::intercom::config::RelaySection::Valid(
+            serde_json::from_value(json!({
+                "url": "wss://relay.example.com:7443/relay/v1",
+                "key": pin,
+            }))
+            .unwrap(),
+        ));
+        create(&root_cfg, Some("root-node"), now).unwrap();
+        let token = invite_with_options(&root_cfg, Some("1h"), Some("192.168.1.50:7447"), false, false, now)
+            .unwrap()
+            .stdout;
+
+        let leaf_home = temp("sc-leaf-home");
+        let leaf_cfg = config_at(&leaf_home);
+        let out = join_with_home(Some(&leaf_home), &leaf_cfg, &token, Some("leaf-node"), now).unwrap();
+        assert!(out.stdout.contains("recorded 1 peer address(es) from invite"), "{}", out.stdout);
+        assert!(out.stdout.contains("configured relay from invite"), "{}", out.stdout);
+
+        let book = super::super::peers::load_peers(&leaf_cfg.state_dir);
+        assert_eq!(book.peers.len(), 1);
+        assert_eq!(book.peers[0].name, "root-node");
+        assert_eq!(book.peers[0].addresses[0].addr, "192.168.1.50:7447");
+        assert_eq!(book.peers[0].addresses[0].source, "invite");
+
+        let saved_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved_cfg["messaging"]["relay"]["url"], "wss://relay.example.com:7443/relay/v1");
+        assert_eq!(saved_cfg["messaging"]["relay"]["key"], pin);
     }
 }

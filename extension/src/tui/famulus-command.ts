@@ -5,7 +5,7 @@
 import { execFile } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { ManagerError, type ManagerClient, type MessagingStatus } from "../manager-client";
+import { ManagerError, type ManagerClient, type MessagingStatus, type NetworkStatusOk } from "../manager-client";
 import { SETTINGS_SECTIONS, listTheme, sectionPage } from "./famulus-settings";
 import { loadPiTui, truncateToWidth, wrapTextWithAnsi } from "./pi-tui-load";
 
@@ -32,6 +32,7 @@ export interface FamulusInfo {
   daemonError: string;
   /** Null when the manager is not connected or did not report it. */
   messaging: MessagingStatus | null;
+  network?: NetworkStatusOk | null;
 }
 
 const MESH_STATES: Record<string, string> = {
@@ -62,11 +63,19 @@ export function formatFamulusInfo(info: FamulusInfo): string {
   const manager = info.daemon
     ? `${info.daemon.version} (pid ${info.daemon.pid})`
     : `not connected${info.daemonError ? ` (${info.daemonError})` : ""}`;
+  const meshLine = info.network?.mesh
+    ? `${info.network.mesh.state}${info.network.mesh.listen ? ` · ${info.network.mesh.listen}` : ""}${info.network.mesh.reason && info.network.mesh.state !== "active" ? ` (${singleLine(info.network.mesh.reason)})` : ""}`
+    : null;
+  const relayLine = info.network?.relay
+    ? `${info.network.relay.state} · ${info.network.relay.url}${info.network.relay.reason ? ` (${singleLine(info.network.relay.reason)})` : ""}`
+    : null;
   return [
     `pi-famulus extension ${info.extensionVersion}`,
     `CLI binary: ${binary}`,
     `Manager: ${manager}`,
     `Messaging: ${formatMessaging(info)}`,
+    ...(meshLine ? [`Mesh: ${meshLine}`] : []),
+    ...(relayLine ? [`Relay: ${relayLine}`] : []),
     `Config: ${info.configPath}`,
   ].join("\n");
 }
@@ -96,9 +105,26 @@ async function readMessaging(client: ManagerClient): Promise<MessagingStatus | n
   }
 }
 
+async function readNetwork(client: ManagerClient): Promise<NetworkStatusOk | null> {
+  if (typeof client.networkStatus !== "function") return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), STATUS_TIMEOUT_MS);
+  });
+  try {
+    const net = client.networkStatus().then((n) => n, () => null);
+    return await Promise.race([net, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<FamulusInfo> {
   const client = deps.getClient();
   const connected = client?.isAvailable() ?? false;
+  const [messaging, network] = connected && client && deps.messagingEnabled !== false
+    ? await Promise.all([readMessaging(client), readNetwork(client)])
+    : [deps.messagingEnabled === false ? { state: "inactive", name: "", connected_peers: 0 } : null, null];
   return {
     extensionVersion: deps.extensionVersion,
     configPath: deps.configPath,
@@ -107,13 +133,12 @@ export async function collectFamulusInfo(deps: FamulusCommandDeps): Promise<Famu
     binaryVersion: deps.managerPath ? await (deps.binaryVersion ?? readBinaryVersion)(deps.managerPath) : null,
     daemon: connected ? client?.managerInfo() ?? null : null,
     daemonError: connected ? "" : client?.lastError() ?? "",
-    messaging: deps.messagingEnabled === false
-      ? { state: "inactive", name: "", connected_peers: 0 }
-      : connected && client ? await readMessaging(client) : null,
+    messaging,
+    network,
   };
 }
 
-type OverviewChoice = "reload" | "reconnect" | undefined;
+type OverviewChoice = "reload" | "reconnect" | "reload_network" | undefined;
 
 /** Whether "Reconnect messaging now" makes sense for what the manager reported. */
 const canReconnect = (m: MessagingStatus | null) => m?.state === "active";
@@ -167,10 +192,11 @@ function showOverview(
       ...(canReconnect(info.messaging) ? [{
         id: "reconnect",
         label: "Reconnect messaging now",
-        description: "Wake mesh dialers immediately instead of waiting for the next backoff",
+        description: "Wake mesh dialers and relay immediately instead of waiting for backoff",
         currentValue: "",
         values: [""],
       }] : []),
+      { id: "reload_network", label: "Hot-reload mesh & relay", description: "Apply config.json network changes in the running daemon", currentValue: "", values: [""] },
       { id: "reload", label: "Reload extension", description: "Apply extension settings now", currentValue: "", values: [""] },
     ];
     const list = new piTui.SettingsList(
@@ -178,7 +204,7 @@ function showOverview(
       10,
       listTheme(theme),
       (id) => {
-        if (id === "reload" || id === "reconnect") done(id);
+        if (id === "reload" || id === "reconnect" || id === "reload_network") done(id);
       },
       () => done(undefined),
     );
@@ -221,6 +247,23 @@ export function registerFamulusCommand(pi: ExtensionAPI, deps: FamulusCommandDep
         if (action === "reconnect") {
           const outcome = await requestMessagingReconnect(deps.getClient());
           ctx.ui.notify(outcome.text, outcome.error ? "error" : "info");
+          continue;
+        }
+        if (action === "reload_network") {
+          const client = deps.getClient();
+          if (!client?.isAvailable()) {
+            ctx.ui.notify("The manager is not connected.", "error");
+          } else {
+            try {
+              const res = await client.reloadMessaging();
+              ctx.ui.notify(
+                res.error ? `Network reload error: ${res.error}` : `Network reloaded (${res.state})`,
+                res.error ? "error" : "info",
+              );
+            } catch (err) {
+              ctx.ui.notify(`Network reload failed: ${(err as Error).message}`, "error");
+            }
+          }
           continue;
         }
         if (action === "reload") {

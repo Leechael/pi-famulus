@@ -147,7 +147,7 @@ fn initially_degraded_base_recovers_owned_previous_kernel_incarnation_without_an
         .file_type()
         .is_socket());
     fixture.start();
-    let status = fixture.run(&["status", "--json"]);
+    let status = fixture.run(&["status", "--tools", "--json"]);
     assert_cli_ok(&status);
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     let pid = status["pid"].as_u64().unwrap() as u32;
@@ -808,7 +808,7 @@ fn failed_namespace_bind_preserves_old_alias_and_revokes_idle_before_retry() {
         );
         fixture.tick_within(&deadline);
     }
-    let report = fixture.run(&["status", "--json"]);
+    let report = fixture.run(&["status", "--tools", "--json"]);
     assert_cli_ok(&report);
     assert_eq!(
         serde_json::from_slice::<Value>(&report.stdout).unwrap()["pid"],

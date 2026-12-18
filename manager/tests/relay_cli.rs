@@ -258,3 +258,98 @@ async fn relay_serve_starts_real_sqlite_listener_and_joins_on_sigterm() {
         assert!(TcpStream::connect(addr).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn zero_config_relay_init_roots_info_and_serve_work_without_config_file() {
+    let fixture = Setup::new();
+    let home = fixture.dir.join("home");
+    let relay_dir = fixture.dir.join("zero-relay");
+
+    // Create a local mesh root and export its pubkey
+    let init_mesh = common::command(BIN)
+        .args(["--home"])
+        .arg(&home)
+        .args(["mesh", "create", "--name", "rooty"])
+        .output()
+        .unwrap();
+    assert!(init_mesh.status.success(), "{init_mesh:?}");
+
+    let pubkey_out = common::command(BIN)
+        .args(["--home"])
+        .arg(&home)
+        .args(["mesh", "pubkey"])
+        .output()
+        .unwrap();
+    assert!(pubkey_out.status.success(), "{pubkey_out:?}");
+    let pubkey = String::from_utf8(pubkey_out.stdout).unwrap().trim().to_string();
+    assert!(pubkey.starts_with("pi-mesh-root-pub-v1."), "{pubkey}");
+
+    // relay init + info + root ls
+    let init_relay = common::command(BIN)
+        .args(["--home"])
+        .arg(&home)
+        .args(["relay", "init", "--dir"])
+        .arg(&relay_dir)
+        .args(["--bind", "127.0.0.1:0", "--root", &pubkey])
+        .output()
+        .unwrap();
+    assert!(init_relay.status.success(), "{init_relay:?}");
+    let init_text = String::from_utf8(init_relay.stdout).unwrap();
+    assert!(init_text.contains("spki_pin:"), "{init_text}");
+    assert!(init_text.contains("pi-famulus mesh relay set"), "{init_text}");
+
+    let info_out = common::command(BIN)
+        .args(["--home"])
+        .arg(&home)
+        .args(["relay", "info", "--dir"])
+        .arg(&relay_dir)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert!(info_out.status.success(), "{info_out:?}");
+    let info_json: Value = serde_json::from_slice(&info_out.stdout).unwrap();
+    assert_eq!(info_json["roots"].as_array().unwrap().len(), 1);
+
+    let roots_ls = common::command(BIN)
+        .args(["--home"])
+        .arg(&home)
+        .args(["relay", "root", "ls", "--dir"])
+        .arg(&relay_dir)
+        .output()
+        .unwrap();
+    assert!(roots_ls.status.success(), "{roots_ls:?}");
+    assert!(!roots_ls.stdout.is_empty());
+
+    // Zero-config relay serve
+    let mut command = tokio::process::Command::from(common::command(BIN));
+    command
+        .args(["--home"])
+        .arg(&home)
+        .args(["relay", "serve", "--dir"])
+        .arg(&relay_dir)
+        .args(["--bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let pid = child.id().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = timeout(DEADLINE, stdout.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let addr: SocketAddr = ready["listen"].as_str().unwrap().parse().unwrap();
+    assert!(TcpStream::connect(addr).await.is_ok());
+
+    assert_eq!(
+        unsafe { libc::kill(pid.try_into().unwrap(), libc::SIGTERM) },
+        0
+    );
+    assert!(timeout(DEADLINE, child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}

@@ -133,8 +133,9 @@ pub struct QueuedShell {
 }
 
 /// Asks the accept loop to make the messaging bridge match the current
-/// leases (Supervised iff some connection holds one).
+/// leases (Supervised iff some connection holds one), or to hot-reload it.
 struct SupervisionRequest {
+    reload: bool,
     reply: Option<tokio::sync::oneshot::Sender<String>>,
 }
 
@@ -599,6 +600,12 @@ async fn serve(
                 }
             },
             Some(request) = supervision_rx.recv(), if shutdown_task.is_none() => {
+                if request.reload {
+                    if let Some(current) = intercom.take() {
+                        crate::intercom::carry_dedup(current.shutdown_for_handover().await);
+                    }
+                    (intercom, bridge_error) = start_bridge(&home, intercom_clock.clone()).await;
+                }
                 let status = apply_supervision(&state, &mut intercom, &mut bridge_error).await;
                 bridge_changed(&state, &intercom, &bridge_error).await;
                 if let Some(reply) = request.reply {
@@ -1339,7 +1346,7 @@ fn register_conn(
 fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
     if let Some(h) = st.conns.remove(&conn_id) {
         if h.supervisor {
-            let _ = st.supervision.send(SupervisionRequest { reply: None });
+            let _ = st.supervision.send(SupervisionRequest { reload: false, reply: None });
         }
         st.hosted.drop_conn(conn_id);
         if h.role != ConnRole::Child {
@@ -2097,6 +2104,12 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         }
         RequestKind::MessagingReconnect => {
             respond(&tx, &id, handle_messaging_reconnect(&state)).await
+        }
+        RequestKind::ReloadMessaging => {
+            respond(&tx, &id, handle_reload_messaging(&state).await).await
+        }
+        RequestKind::NetworkStatus => {
+            respond(&tx, &id, handle_network_status(&state).await).await
         }
         RequestKind::Shutdown => respond(&tx, &id, handle_shutdown(&state, conn_id)).await,
         RequestKind::Upgrade => respond(&tx, &id, handle_upgrade(&state, conn_id)).await,
@@ -3525,26 +3538,30 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
     };
     let runtime = rt_slot.lock().unwrap().clone();
     match runtime {
-        Some(rt) => {
-            let (mesh_state, connected_peers, error) = rt.messaging_status();
-            MessagingStatus {
-                state: mesh_state.into(),
-                name: rt.cfg.display_name(),
-                connected_peers,
-                error,
-            }
-        }
+        Some(rt) => rt.messaging_status(),
         None => {
             let error = error_slot.lock().unwrap().clone().unwrap_or_default();
             let disabled = error.starts_with("disabled by");
             MessagingStatus {
                 state: if disabled { "inactive" } else { "unavailable" }.into(),
-                name: String::new(),
-                connected_peers: 0,
                 error: if disabled { String::new() } else { error },
+                ..Default::default()
             }
         }
     }
+}
+
+async fn handle_network_status(state: &Shared) -> Result<NetworkStatusOk, ProtoError> {
+    let (rt_slot, error_slot, home) = {
+        let st = state.lock().unwrap();
+        (st.intercom_rt.clone(), st.intercom_error.clone(), st.home.clone())
+    };
+    let runtime = rt_slot.lock().unwrap().clone();
+    if let Some(rt) = runtime {
+        return Ok(rt.network_status().await);
+    }
+    let error = error_slot.lock().unwrap().clone().unwrap_or_default();
+    Ok(crate::intercom::offline_network_status(&home, &error))
 }
 
 /// Wake mesh dialers out of backoff. Refuses when mesh is inactive,
@@ -3610,12 +3627,40 @@ async fn handle_supervise(state: &Shared, conn_id: u64) -> Result<SuperviseOk, P
     };
     let (reply, response) = tokio::sync::oneshot::channel();
     sender
-        .send(SupervisionRequest { reply: Some(reply) })
+        .send(SupervisionRequest { reload: false, reply: Some(reply) })
         .map_err(|_| ProtoError::new(E_INTERNAL, "manager stopped before supervising"))?;
     let intercom = response
         .await
         .map_err(|_| ProtoError::new(E_INTERNAL, "manager stopped before supervising"))?;
     Ok(SuperviseOk { intercom })
+}
+
+async fn handle_reload_messaging(state: &Shared) -> Result<ReloadMessagingOk, ProtoError> {
+    let sender = {
+        let st = state.lock().unwrap();
+        if st.shutdown || st.upgrading {
+            return Err(ProtoError::new(
+                E_INTERNAL,
+                "manager is shutting down or upgrading",
+            ));
+        }
+        st.supervision.clone()
+    };
+    let (reply, response) = tokio::sync::oneshot::channel();
+    sender
+        .send(SupervisionRequest {
+            reload: true,
+            reply: Some(reply),
+        })
+        .map_err(|_| ProtoError::new(E_INTERNAL, "manager stopped before reloading messaging"))?;
+    let _ = response
+        .await
+        .map_err(|_| ProtoError::new(E_INTERNAL, "manager stopped before reloading messaging"))?;
+    let status = messaging_status(state);
+    Ok(ReloadMessagingOk {
+        state: status.state,
+        error: status.error,
+    })
 }
 
 // ---------------------------------------------------------------------------

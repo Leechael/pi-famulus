@@ -2,13 +2,12 @@
 #[cfg(test)]
 use super::{
     directory::Target,
-    manifest,
     store::recipient_receipt::Binding,
     submission::{self, Routing, Submission},
     wire::Deliver,
 };
 use super::{
-    manifest::Invalid,
+    manifest::{self, Invalid},
     wire::{self, Outcome, Push, Request, VERSION},
 };
 use crate::intercom::mesh::{
@@ -98,6 +97,14 @@ pub(crate) enum DialError {
     Admission,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum OnboardingError {
+    Transport,
+    Pin,
+    RootOffline,
+    Refused(#[allow(dead_code)] String),
+}
+
 impl Client {
     #[cfg(test)]
     pub(crate) async fn connect(
@@ -113,6 +120,7 @@ impl Client {
             .map_err(|_| Invalid)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn dial(
         url: &reqwest::Url,
         pin: [u8; 32],
@@ -120,8 +128,19 @@ impl Client {
         device: &DeviceIdentity,
         credential: &[u8],
     ) -> Result<Self, DialError> {
+        Self::dial_with_authority(url, pin, root, device, credential, false).await
+    }
+
+    pub(crate) async fn dial_with_authority(
+        url: &reqwest::Url,
+        pin: [u8; 32],
+        root: &[u8],
+        device: &DeviceIdentity,
+        credential: &[u8],
+        authority: bool,
+    ) -> Result<Self, DialError> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let authority = url
+        let authority_host = url
             .as_str()
             .strip_prefix("wss://")
             .and_then(|s| s.strip_suffix(url.path()))
@@ -130,11 +149,17 @@ impl Client {
             let host = url.host_str().ok_or(DialError::Transport)?.trim_matches(['[', ']']);
             let port = url.port_or_known_default().ok_or(DialError::Transport)?;
             let tcp = TcpStream::connect((host, port)).await.map_err(|_| DialError::Transport)?;
-            let mut ws = dial_pinned_relay(tcp, device, pin, authority, deadline).await.map_err(|err| {
+            let mut ws = dial_pinned_relay(tcp, device, pin, authority_host, deadline).await.map_err(|err| {
                 if matches!(err, HandshakeError::UnexpectedPeer) { DialError::Pin } else { DialError::Transport }
             })?;
             let root = identity::fingerprint(root);
-            ws.send(wire::frame(&serde_json::json!({"type":"relay_hello", "v": VERSION, "root":root, "member":base64_encode(credential)})).ok_or(DialError::Admission)?).await.map_err(|_| DialError::Transport)?;
+            ws.send(wire::frame(&serde_json::json!({
+                "type": "relay_hello",
+                "v": VERSION,
+                "root": root,
+                "member": base64_encode(credential),
+                "authority": authority,
+            })).ok_or(DialError::Admission)?).await.map_err(|_| DialError::Transport)?;
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Ready { #[serde(rename = "type")] kind: String, v: u8, root: String, device: String }
@@ -147,6 +172,52 @@ impl Client {
                 in_flight: false,
             })
         }).await.map_err(|_| DialError::Transport)?
+    }
+
+    pub(crate) async fn request_credential(
+        url: &reqwest::Url,
+        pin: [u8; 32],
+        root: &[u8],
+        device: &DeviceIdentity,
+        credential: &[u8],
+        presentation_kind: &str,
+    ) -> Result<Vec<u8>, OnboardingError> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let authority_host = url
+            .as_str()
+            .strip_prefix("wss://")
+            .and_then(|s| s.strip_suffix(url.path()))
+            .ok_or(OnboardingError::Transport)?;
+        timeout_at(deadline, async {
+            let host = url.host_str().ok_or(OnboardingError::Transport)?.trim_matches(['[', ']']);
+            let port = url.port_or_known_default().ok_or(OnboardingError::Transport)?;
+            let tcp = TcpStream::connect((host, port)).await.map_err(|_| OnboardingError::Transport)?;
+            let mut ws = dial_pinned_relay(tcp, device, pin, authority_host, deadline).await.map_err(|err| {
+                if matches!(err, HandshakeError::UnexpectedPeer) { OnboardingError::Pin } else { OnboardingError::Transport }
+            })?;
+            let root_fp = identity::fingerprint(root);
+            ws.send(wire::frame(&serde_json::json!({
+                "type": "relay_hello",
+                "v": VERSION,
+                "root": root_fp,
+                "member": base64_encode(credential),
+                "presentation_kind": presentation_kind,
+            })).ok_or(OnboardingError::Transport)?).await.map_err(|_| OnboardingError::Transport)?;
+            #[derive(Deserialize)]
+            #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+            enum CredentialReply {
+                RelayCredential { v: u8, member: String },
+                RelayError { #[allow(dead_code)] v: u8, code: String, message: String },
+            }
+            match read::<CredentialReply>(&mut ws).await.map_err(|_| OnboardingError::Transport)? {
+                CredentialReply::RelayCredential { v, member } if v == VERSION => {
+                    manifest::strict_base64(&member).map_err(|_| OnboardingError::Refused("invalid credential encoding".into()))
+                }
+                CredentialReply::RelayError { code, .. } if code == "root_offline" => Err(OnboardingError::RootOffline),
+                CredentialReply::RelayError { message, .. } => Err(OnboardingError::Refused(message)),
+                _ => Err(OnboardingError::Transport),
+            }
+        }).await.map_err(|_| OnboardingError::Transport)?
     }
 
     pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {

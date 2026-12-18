@@ -63,13 +63,13 @@ The retention keys take a duration such as `"30m"` or `"0s"` and are read when t
 
 ## Messaging bridge keys
 
-The messaging bridge reads only the `messaging` object in this same file. It is disabled by default, including the plugin's messaging tools and hooks. Set `messaging.enabled` to `true` to opt in. `PI_FAMULUS_NO_INTERCOM` also disables it. See [messaging bridge settings](config.md#messaging-bridge-settings).
+The messaging bridge reads only the `messaging` object in this same file. It auto-enables once mesh identity keys exist under `stateDir/mesh/`, or when `messaging.enabled` is set to `true`. `PI_FAMULUS_NO_INTERCOM` disables it. See [messaging bridge settings](config.md#messaging-bridge-settings).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `false` | Enable the plugin messaging features and daemon bridge. Reload the extension and restart the daemon after changing it. |
+| `enabled` | `auto` | Auto-enabled once mesh keys exist; set `true`/`false` to override. Run `pi-famulus reload` (or reload the extension) after changing it. |
 | `name` | `""` | Device name shown by messaging status surfaces; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Parsed and ignored. Never dialed. Names that were set appear in the top-level `legacyRelayIgnored` array from `pi-famulus intercom status --json`. |
+| `server` / `token` / `tlsInsecure` | leftover | Parsed and ignored. Never dialed. Names that were set appear in the top-level `legacyRelayIgnored` array from `pi-famulus status --tools --json`. |
 | `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket. |
 | `stateDir` | `"~/.pi/agent/pi-famulus/messaging"` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
@@ -79,15 +79,16 @@ The messaging bridge reads only the `messaging` object in this same file. It is 
 | `localOnly` | `false` | Local sessions only; no mesh or relay. Requires `enabled: true`. |
 | `eventLogSize` | `4096` | Maximum retained bridge events. |
 | `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), `auth` (default `"hmac"`), and `relayPlaintext` (default `false`). Secret-bearing webhooks require HTTPS or a loopback URL. |
-| `mesh.listen` | `""` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |
+| `mesh.listen` | `0.0.0.0:7447` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |
+| `mesh.lanDiscovery` | `true` | Broadcast and listen for LAN peers on UDP `239.255.74.47:7447`. |
 | `mesh.peers` | `[]` | Peers with `address` (nonzero port required) and optional `key`. Pin `key` to the remote machine's device fingerprint or SPKI hex. |
 | `relay` | unset | External device relay: `{ "url": "wss://host[:port]/relay/v1", "key": "<64 hex digits>" }`. The key is the relay's SHA-256 TLS SPKI fingerprint, not a token or the mesh root. |
 
-See the [two-machine walkthrough](cli.md#two-machine-walkthrough) for mesh enrollment and direct connections. The optional external relay requires a current root-signed mesh Member on each device. Use `session-id@device-fingerprint` for a relay-only destination; relay listings alone do not authorize a bare name. Device message bodies travel in end-to-end encrypted envelopes, without a plaintext fallback. The relay can see routing metadata and receipt proofs. The manager connects to an external relay.
+See the [two-step LAN walkthrough](cli.md#two-step-lan-walkthrough) for mesh enrollment and direct connections. The optional external relay supports both existing root-signed mesh Members and restricted `First -> Member` onboarding / renewal while the mesh root is connected to the relay. Use `session-id@device-fingerprint` for a relay-only destination; relay listings alone do not authorize a bare name. Device message bodies travel in end-to-end encrypted envelopes, without a plaintext fallback. The relay can see routing metadata and receipt proofs. The manager connects to an external relay.
 
 A webhook is a separate plaintext exception. A manager advertises it to the relay only if that endpoint sets `relayPlaintext = true`, and the relay server must also allow plaintext endpoints (`plaintext_endpoints`). Use the exact `webhook/<name>@<owner-device-fingerprint>` to send through the relay. The relay can read the body and hold it in an inbox until the owner claims it or the item expires; the webhook URL and secret stay with the owner. `queued` with `authority: "relay"` means the relay accepted the item into its inbox, not that the webhook received a POST. A timeout or uncertain HTTP outcome remains unsigned `unknown`; it is not proof that nothing was sent. `last_hop: "unencrypted"` identifies the hop outside end-to-end protection, even when the POST uses HTTPS. The opt-in does not change local or direct mesh webhook behavior.
 
-`pi-famulus intercom status --json` reports the relay connection state, failure reason, and retry time separately from mesh. A malformed relay setting, a missing Member, or a pin mismatch does not disable the local bridge. If the persisted ingress clock advanced by more than five minutes in one step, status reports the largest observed delta as `ingress_floor_forward_jump_ms`.
+`pi-famulus mesh status --json` and `pi-famulus status --tools --json` report the relay connection state, failure reason, and retry time separately from mesh. A malformed relay setting, a missing Member, or a pin mismatch does not disable the local bridge. If the persisted ingress clock advanced by more than five minutes in one step, status reports the largest observed delta as `ingress_floor_forward_jump_ms`.
 
 ## Environment variables
 

@@ -252,6 +252,16 @@ async fn termination() {
     }
 }
 
+/// Ask an already-running daemon to hot-reload its messaging bridge.
+/// Returns `Ok(None)` when no daemon is running.
+pub async fn reload_messaging(home: &Path) -> Result<Option<ReloadMessagingOk>, String> {
+    let Ok(mut conn) = connect_existing(home, &HelloMode::Cli).await else {
+        return Ok(None);
+    };
+    let res: ReloadMessagingOk = conn.roundtrip(RequestKind::ReloadMessaging).await?;
+    Ok(Some(res))
+}
+
 /// Connect to a running daemon and say hello; never spawns one.
 pub async fn connect_existing(home: &Path, mode: &HelloMode) -> Result<Conn, String> {
     let sock = lifecycle::socket_path(home);
@@ -1073,6 +1083,95 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                     "protocol",
                     format!("session {} did not announce a protocol (older extension); manager speaks {}", s.session_id, st.protocol),
                 ),
+            }
+        }
+    }
+
+    // Network (Mesh & Relay) checks.
+    match crate::intercom::config::Config::load(
+        home,
+        &crate::intercom::cli::Options::without_overrides(),
+    ) {
+        Ok(mcfg) => {
+            r.ok(
+                "messaging config",
+                format!(
+                    "effective_enabled={}, listen={}",
+                    mcfg.effective_enabled(),
+                    mcfg.effective_mesh_listen()
+                ),
+            );
+        }
+        Err(e) => r.fail("messaging config", e),
+    }
+    let mesh_dir = home.join("mesh");
+    match crate::intercom::mesh::identity::load_mesh(&mesh_dir) {
+        crate::intercom::mesh::identity::MeshIdentity::Ready(loaded) => {
+            let now = now_ms();
+            let role = if loaded.root.is_some() { "root" } else { "member" };
+            if now >= loaded.not_after {
+                r.fail(
+                    "mesh identity",
+                    format!(
+                        "{} ({role}) credential expired; bring root online or re-enroll",
+                        loaded.name
+                    ),
+                );
+            } else {
+                r.ok(
+                    "mesh identity",
+                    format!(
+                        "{} ({role}, expires in {})",
+                        loaded.name,
+                        crate::fmt::human_duration(loaded.not_after - now)
+                    ),
+                );
+            }
+        }
+        crate::intercom::mesh::identity::MeshIdentity::Absent => {
+            r.ok(
+                "mesh identity",
+                "absent (run 'pi-famulus mesh init' or 'pi-famulus mesh join <token>')",
+            );
+        }
+        crate::intercom::mesh::identity::MeshIdentity::Corrupt(e) => {
+            r.fail("mesh identity", format!("corrupt: {e}"));
+        }
+    }
+    if daemon_running {
+        if let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await {
+            if let Ok(net) = c.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await {
+                if !net.error.is_empty() {
+                    r.fail("messaging bridge", net.error.clone());
+                }
+                if let Some(m) = &net.mesh {
+                    if m.state == "active" {
+                        r.ok(
+                            "mesh listener",
+                            format!(
+                                "listening on {} ({} peer(s))",
+                                if m.listen.is_empty() { "-" } else { &m.listen },
+                                net.peers.len()
+                            ),
+                        );
+                    } else if net.enabled
+                        && !net.local_only
+                        && !m.reason.is_empty()
+                        && m.reason != "absent"
+                        && m.reason != "local_only"
+                    {
+                        r.fail("mesh listener", m.reason.clone());
+                    }
+                }
+                if let Some(relay) = &net.relay {
+                    if relay.state == "connected" {
+                        r.ok("relay", format!("connected to {}", relay.url));
+                    } else if !relay.reason.is_empty() {
+                        r.fail("relay", format!("{} ({})", relay.state, relay.reason));
+                    } else {
+                        r.ok("relay", relay.state.clone());
+                    }
+                }
             }
         }
     }

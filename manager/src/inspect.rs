@@ -1645,6 +1645,7 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
         .await
         .map_err(|_| "pi-famulus is not running".to_string())?;
     let st: StatusOk = conn.roundtrip(RequestKind::Status).await?;
+    let net: Option<NetworkStatusOk> = conn.roundtrip(RequestKind::NetworkStatus).await.ok();
     let connected: HashSet<String> = st.sessions.iter().filter(|s| s.connected).map(|s| s.session_id.clone()).collect();
     let agents = load_agent_records(home, &connected);
     let a_running = agents.iter().filter(|a| !agent_status_terminal(&a.status)).count();
@@ -1666,6 +1667,9 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
             "llm_ms": llm_ms,
             "output_tokens_per_second": tokens_per_second,
         });
+        if let Some(net) = &net {
+            v["network"] = serde_json::to_value(net).unwrap();
+        }
         outln!("{}", serde_json::to_string_pretty(&v).unwrap());
         return Ok(());
     }
@@ -1718,6 +1722,42 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
         token_count_label(tokens_cache_read),
         token_count_label(tokens_cache_write),
     );
+    if let Some(net) = &net {
+        if let Some(m) = &net.mesh {
+            let mesh_err = if m.reason.is_empty() {
+                String::new()
+            } else {
+                format!("  err={}", m.reason)
+            };
+            outln!(
+                "mesh:     {} (peers={}, listen={}){}",
+                m.state,
+                net.peers.iter().filter(|p| p.state == "connected").count(),
+                if m.listen.is_empty() { "-" } else { &m.listen },
+                mesh_err
+            );
+        } else {
+            outln!("mesh:     {}", net.state);
+        }
+        if let Some(r) = &net.relay {
+            let relay_err = if r.reason.is_empty() {
+                String::new()
+            } else {
+                format!("  err={}", r.reason)
+            };
+            outln!(
+                "relay:    {} ({}){}",
+                r.state,
+                if r.url.is_empty() { "-" } else { &r.url },
+                relay_err
+            );
+        } else {
+            outln!("relay:    off");
+        }
+        if !net.error.is_empty() {
+            outln!("net err:  {}", net.error);
+        }
+    }
     if let Some(line) = upgrade_line(&st, now_ms()) {
         outln!("{line}");
     }

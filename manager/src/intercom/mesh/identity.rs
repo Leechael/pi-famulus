@@ -918,6 +918,38 @@ impl RootAuthority {
         Err(IdentityError::UnknownMember)
     }
 
+    pub fn resolve_member_fingerprint(&mut self, query: &str) -> Result<String, String> {
+        let wanted = query.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return Err("device name or fingerprint is required".into());
+        }
+        if is_fingerprint(&wanted) {
+            return Ok(wanted);
+        }
+        let _lock = RegistryLock::acquire(&self.dir).map_err(|e| e.to_string())?;
+        self.reload_registry().map_err(|e| e.to_string())?;
+        let mut matches = Vec::new();
+        for member in &self.registry.members {
+            let Some(spki) = hex_decode(&member.spki) else {
+                continue;
+            };
+            let fp = fingerprint(&spki);
+            if member.name.eq_ignore_ascii_case(query.trim()) || fp.starts_with(&wanted) {
+                matches.push((fp, member.name.clone()));
+            }
+        }
+        match matches.len() {
+            0 => Err(format!(
+                "unknown device {query:?}; pass a member name or 64-hex fingerprint"
+            )),
+            1 => Ok(matches.into_iter().next().unwrap().0),
+            _ => Err(format!(
+                "ambiguous device {query:?} (matches {} members); specify the 64-hex fingerprint",
+                matches.len()
+            )),
+        }
+    }
+
     pub fn revoke(&mut self, device_spki: &[u8]) -> Result<(), IdentityError> {
         raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
         self.revoke_fingerprint(&fingerprint(device_spki))
@@ -1214,6 +1246,12 @@ fn identity_marker_present(dir: &Path) -> bool {
     ]
     .iter()
     .any(|name| dir.join(name).exists())
+}
+
+/// Returns true when local mesh credentials or root authority exist under `state_dir/mesh`.
+pub fn has_mesh_identity(state_dir: &Path) -> bool {
+    let dir = state_dir.join("mesh");
+    dir.join(MEMBERSHIP_FILE).exists() || dir.join(ROOT_KEY_FILE).exists()
 }
 
 fn membership_fields(
@@ -1593,6 +1631,11 @@ pub fn verify(
         Some(FIRST_BUNDLE_KIND) => verify_first(trusted_root_spki, bytes, tls_spki, now_ms),
         _ => Err(VerifyError::Malformed),
     }
+}
+
+/// Returns true when the presented bytes carry a Member credential bundle marker.
+pub fn is_member_bundle(presented: &[u8]) -> bool {
+    presented.first().copied() == Some(MEMBER_BUNDLE_KIND)
 }
 
 /// Member presentation with signature, mesh, and TLS binding checked, times not.
@@ -2092,6 +2135,62 @@ fn parse_invite(token: &str) -> Result<InviteData, IdentityError> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvitePeerHint {
+    pub address: String,
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InviteHints {
+    pub peers: Vec<InvitePeerHint>,
+    pub relay: Option<(String, String)>,
+}
+
+pub fn encode_invite_peer(addr: &str, fp: &str, name: &str) -> String {
+    format!("peer:{addr}#{fp}@{name}")
+}
+
+pub fn encode_invite_relay(url: &str, pin: &str) -> String {
+    format!("relay:{url}#{pin}")
+}
+
+pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
+    let mut hints = InviteHints::default();
+    for raw in entries {
+        if let Some(rest) = raw.strip_prefix("peer:") {
+            let (addr, meta) = rest.split_once('#').unwrap_or((rest, ""));
+            let (fp, name) = meta.split_once('@').unwrap_or((meta, ""));
+            if !addr.is_empty() {
+                hints.peers.push(InvitePeerHint {
+                    address: addr.to_string(),
+                    key: if is_fingerprint(fp) {
+                        fp.to_ascii_lowercase()
+                    } else {
+                        String::new()
+                    },
+                    name: name.to_string(),
+                });
+            }
+        } else if let Some(rest) = raw.strip_prefix("relay:") {
+            if let Some((url, pin)) = rest.split_once('#') {
+                if !url.is_empty() && is_fingerprint(pin) {
+                    hints.relay = Some((url.to_string(), pin.to_ascii_lowercase()));
+                }
+            }
+        } else if !raw.is_empty() {
+            // Legacy plain address entry
+            hints.peers.push(InvitePeerHint {
+                address: raw.clone(),
+                key: String::new(),
+                name: String::new(),
+            });
+        }
+    }
+    hints
+}
+
 fn encode_statement(statement: &SignedStatement) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + statement.payload.len() + SIGNATURE_LEN);
     out.extend_from_slice(&(statement.payload.len() as u32).to_be_bytes());
@@ -2121,6 +2220,33 @@ fn spki_from_raw(raw: &[u8]) -> Vec<u8> {
 pub(crate) fn raw_from_spki(spki: &[u8]) -> Option<&[u8]> {
     spki.strip_prefix(ED25519_SPKI_PREFIX)
         .filter(|raw| raw.len() == 32)
+}
+
+pub const ROOT_PUBKEY_PREFIX: &str = "pi-mesh-root-pub-v1.";
+
+pub fn encode_root_pubkey(spki: &[u8]) -> String {
+    format!(
+        "{ROOT_PUBKEY_PREFIX}{}",
+        super::handshake::base64_encode(spki)
+    )
+}
+
+pub fn parse_root_pubkey(spec: &str) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if let Some(b64) = trimmed.strip_prefix(ROOT_PUBKEY_PREFIX) {
+        let bytes = super::handshake::base64_decode(b64)
+            .ok_or_else(|| "invalid root pubkey base64".to_string())?;
+        if raw_from_spki(&bytes).is_none() {
+            return Err("invalid Ed25519 SPKI in root pubkey".into());
+        }
+        return Ok(bytes);
+    }
+    if let Some(bytes) = hex_decode(trimmed) {
+        if raw_from_spki(&bytes).is_some() {
+            return Ok(bytes);
+        }
+    }
+    Err("expected 'pi-mesh-root-pub-v1.<base64>' or 88-char hex Ed25519 SPKI".into())
 }
 
 pub(crate) fn mesh_id(root_spki: &[u8]) -> [u8; 32] {
@@ -2545,7 +2671,7 @@ pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityErr
     sync_directory(dir)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

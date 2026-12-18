@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod handshake;
 pub mod identity;
+pub mod net;
+pub mod peers;
 pub(super) mod transport;
 
 /// Concurrent pre-admission TCP handshakes. See `transport::PRE_ADMISSION_LIMIT`.

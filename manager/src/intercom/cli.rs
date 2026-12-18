@@ -230,9 +230,24 @@ pub enum ServiceCommand {
 }
 
 #[derive(usage::Subcommands)]
+pub enum MeshPeersCommand {
+    /// List configured and recorded mesh peer addresses.
+    #[usage(alias = "list")]
+    Ls {
+        #[usage(long)]
+        json: bool,
+    },
+    /// Add a peer address (`host:port`) to config and hot-reload.
+    Add { addr: String },
+    /// Remove a peer address from config and peer book, then hot-reload.
+    Rm { addr: String },
+}
+
+#[derive(usage::Subcommands)]
 pub enum MeshCommand {
-    /// Create a mesh root on this machine.
-    Create {
+    /// Create a mesh root on this machine (alias: `create`).
+    #[usage(alias = "create")]
+    Init {
         #[usage(long)]
         name: Option<String>,
     },
@@ -249,10 +264,29 @@ pub enum MeshCommand {
         #[usage(long)]
         name: Option<String>,
     },
-    /// Show local mesh identity and configured peers.
+    /// Show local mesh identity, live peer states, recorded IPs, and relay status.
     Status {
         #[usage(long)]
         json: bool,
+    },
+    /// Export the mesh root public key (`pi-mesh-root-pub-v1...`, hex, or DER).
+    Pubkey {
+        #[usage(long, default = "text")]
+        format: String,
+        #[usage(long)]
+        out: Option<PathBuf>,
+    },
+    /// List, add, or remove configured/recorded mesh peers.
+    Peers {
+        #[usage(subcommand)]
+        action: MeshPeersCommand,
+    },
+    /// Force an immediate reconnect attempt on mesh peers and relay.
+    Reconnect,
+    /// Configure or inspect the client's relay connection.
+    Relay {
+        #[usage(subcommand)]
+        action: MeshRelayCommand,
     },
     /// Write a root backup. Never writes into the identity directory.
     ExportRoot {
@@ -266,7 +300,7 @@ pub enum MeshCommand {
         #[usage(long = "passphrase-file")]
         passphrase_file: Option<PathBuf>,
     },
-    /// Revoke a device fingerprint or an invite id (root only).
+    /// Revoke a device (name or fingerprint) or an invite id (root only).
     /// Other members may accept that device until its credential expires (7 days by default).
     Revoke {
         device: Option<String>,
@@ -284,19 +318,139 @@ pub enum MeshCommand {
     },
 }
 
-fn run_mesh(cfg: &Config, action: MeshCommand) -> Result<(), String> {
+#[derive(usage::Subcommands)]
+pub enum MeshRelayCommand {
+    /// Set relay URL (auto-completes wss:// and /relay/v1) and SPKI pin, then hot-reload.
+    Set {
+        url: String,
+        #[usage(long)]
+        pin: String,
+    },
+    /// Remove relay configuration and hot-reload.
+    Clear,
+    /// Show configured relay status.
+    Status {
+        #[usage(long)]
+        json: bool,
+    },
+}
+
+pub async fn run_mesh_cli(home: PathBuf, action: MeshCommand) -> Result<(), String> {
+    let cfg = Config::load(&home, &Options::without_overrides())?;
+    run_mesh(&home, &cfg, action).await
+}
+
+async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> Result<(), String> {
     let now_ms = crate::proto::now_ms();
+    let mut should_reload = false;
     let output = match action {
-        MeshCommand::Create { name } => {
+        MeshCommand::Init { name } => {
+            should_reload = true;
             super::mesh::commands::create(cfg, name.as_deref(), now_ms)?
         }
         MeshCommand::Invite { ttl, json } => {
             super::mesh::commands::invite(cfg, ttl.as_deref(), json, now_ms)?
         }
         MeshCommand::Join { token, name } => {
-            super::mesh::commands::join(cfg, &token, name.as_deref(), now_ms)?
+            should_reload = true;
+            super::mesh::commands::join_with_home(Some(home), cfg, &token, name.as_deref(), now_ms)?
         }
-        MeshCommand::Status { json } => super::mesh::commands::status(cfg, json)?,
+        MeshCommand::Status { json } => {
+            let net = if let Ok(mut conn) =
+                crate::client::connect_existing(home, &crate::client::HelloMode::Cli).await
+            {
+                conn.roundtrip::<crate::proto::NetworkStatusOk>(
+                    crate::proto::RequestKind::NetworkStatus,
+                )
+                .await
+                .unwrap_or_else(|_| super::offline_network_status(home, ""))
+            } else {
+                super::offline_network_status(home, "")
+            };
+            let text = if json {
+                serde_json::to_string_pretty(&net).map_err(|e| e.to_string())?
+            } else {
+                format_network_status(&net)
+            };
+            super::mesh::commands::CommandOutput {
+                stdout: text,
+                stderr: String::new(),
+                secret: false,
+            }
+        }
+        MeshCommand::Pubkey { format, out } => {
+            super::mesh::commands::pubkey(cfg, &format, out.as_deref())?
+        }
+        MeshCommand::Peers { action } => match action {
+            MeshPeersCommand::Ls { json } => super::mesh::commands::peers_ls(cfg, json)?,
+            MeshPeersCommand::Add { addr } => {
+                should_reload = true;
+                super::mesh::commands::peers_add(home, &addr)?
+            }
+            MeshPeersCommand::Rm { addr } => {
+                should_reload = true;
+                super::mesh::commands::peers_rm(home, cfg, &addr)?
+            }
+        },
+        MeshCommand::Reconnect => {
+            let reply = super::localrpc::call_raw(cfg, json!({"op":"mesh_reconnect"}))
+                .await
+                .map_err(|e| {
+                    if no_daemon(&e) {
+                        "pi-famulus daemon is not running; start it with 'pi-famulus serve'".into()
+                    } else {
+                        e
+                    }
+                })?;
+            if !text(&reply, "error").is_empty() {
+                return Err(text(&reply, "error").into());
+            }
+            super::mesh::commands::CommandOutput {
+                stdout: "reconnect triggered".into(),
+                stderr: String::new(),
+                secret: false,
+            }
+        }
+        MeshCommand::Relay { action } => match action {
+            MeshRelayCommand::Set { url, pin } => {
+                should_reload = true;
+                super::mesh::commands::relay_set(home, &url, &pin)?
+            }
+            MeshRelayCommand::Clear => {
+                should_reload = true;
+                super::mesh::commands::relay_clear(home)?
+            }
+            MeshRelayCommand::Status { json } => {
+                let text = match &cfg.relay {
+                    Some(super::config::RelaySection::Valid(r)) => {
+                        if json {
+                            json!({"configured": true, "url": r.url(), "pin": r.key()}).to_string()
+                        } else {
+                            format!("relay {}\npin   {}", r.url(), r.key())
+                        }
+                    }
+                    Some(super::config::RelaySection::Invalid(_)) => {
+                        if json {
+                            json!({"configured": true, "valid": false}).to_string()
+                        } else {
+                            "relay invalid (use 'pi-famulus mesh relay set <url> --pin <hex>')".into()
+                        }
+                    }
+                    None => {
+                        if json {
+                            json!({"configured": false}).to_string()
+                        } else {
+                            "relay not configured".into()
+                        }
+                    }
+                };
+                super::mesh::commands::CommandOutput {
+                    stdout: text,
+                    stderr: String::new(),
+                    secret: false,
+                }
+            }
+        },
         MeshCommand::ExportRoot {
             path,
             passphrase_file,
@@ -319,8 +473,14 @@ fn run_mesh(cfg: &Config, action: MeshCommand) -> Result<(), String> {
             yes,
             forget_root,
             force,
-        } => super::mesh::commands::leave(cfg, yes, forget_root, force)?,
+        } => {
+            should_reload = true;
+            super::mesh::commands::leave(cfg, yes, forget_root, force)?
+        }
     };
+    if should_reload {
+        let _ = crate::client::reload_messaging(home).await;
+    }
     if !output.stderr.is_empty() {
         eprintln!("{}", output.stderr);
     }
@@ -330,6 +490,90 @@ fn run_mesh(cfg: &Config, action: MeshCommand) -> Result<(), String> {
         crate::out::line(&output.stdout);
     }
     Ok(())
+}
+
+fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
+    let mut lines = Vec::new();
+    if !net.error.is_empty() {
+        lines.push(format!("bridge err: {}", net.error));
+    }
+    if let Some(m) = &net.mesh {
+        let id_line = match m.state.as_str() {
+            "active" | "ready" | "error" if !m.device_fp.is_empty() => {
+                let role = if m.is_root { "root" } else { "member" };
+                let fp = &m.device_fp[..m.device_fp.len().min(12)];
+                let exp = m
+                    .credential_not_after_ms
+                    .map(|ts| {
+                        let now = crate::proto::now_ms();
+                        if ts <= now {
+                            "EXPIRED".to_string()
+                        } else {
+                            format!("expires in {}", crate::fmt::human_duration(ts - now))
+                        }
+                    })
+                    .unwrap_or_default();
+                format!("{} ({role}, fp={fp}, {exp})", net.name)
+            }
+            other => other.to_string(),
+        };
+        lines.push(format!("identity: {id_line}"));
+        lines.push(format!(
+            "mesh:     {} (listen: {}, lan-discovery: {})",
+            m.state,
+            if m.listen.is_empty() { "-" } else { &m.listen },
+            if m.lan_discovery.is_empty() { "off" } else { &m.lan_discovery }
+        ));
+        if !m.advertised_addrs.is_empty() {
+            lines.push(format!("addrs:    {}", m.advertised_addrs.join(", ")));
+        }
+        if !m.reason.is_empty() {
+            lines.push(format!("mesh err: {}", m.reason));
+        }
+    } else {
+        lines.push(format!("mesh:     {}", net.state));
+    }
+    if let Some(r) = &net.relay {
+        let pin = if r.pin.is_empty() {
+            "-"
+        } else {
+            &r.pin[..r.pin.len().min(12)]
+        };
+        lines.push(format!(
+            "relay:    {} (url: {}, pin: {})",
+            r.state,
+            if r.url.is_empty() { "-" } else { &r.url },
+            pin
+        ));
+        if !r.reason.is_empty() {
+            lines.push(format!("relay err: {}", r.reason));
+        }
+    } else {
+        lines.push("relay:    off (not configured)".to_string());
+    }
+    if net.peers.is_empty() {
+        lines.push("peers:    (none)".to_string());
+    } else {
+        lines.push(format!("peers:    {}", net.peers.len()));
+        for p in &net.peers {
+            let name = if p.name.is_empty() { "-" } else { &p.name };
+            let addr = if p.address.is_empty() { "-" } else { &p.address };
+            let err = if p.reason.is_empty() {
+                String::new()
+            } else {
+                format!("  err={}", p.reason)
+            };
+            lines.push(format!("  {name:<16}  {:<12}  {addr}{err}", p.state));
+        }
+    }
+    if !net.remote_sessions.is_empty() {
+        lines.push(format!("remote:   {} session(s)", net.remote_sessions.len()));
+    }
+    lines.join("\n")
+}
+
+pub async fn run_command(home: PathBuf, action: Command) -> Result<(), String> {
+    run(home, Options::without_overrides(), action).await
 }
 
 pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(), String> {
@@ -345,7 +589,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         let Command::Mesh { action } = action else {
             unreachable!("matched mesh")
         };
-        return run_mesh(&cfg, action);
+        return run_mesh(&home, &cfg, action).await;
     }
     let (as_json, collection) = match &action {
         Command::Status { json, .. } => (*json, "report"),
@@ -819,13 +1063,13 @@ fn help_text(path: &[String]) -> Result<String, String> {
             return Ok(text.to_owned());
         }
     }
-    let mut args = vec![OsStr::new("intercom")];
-    args.extend(path.iter().map(|arg| OsStr::new(arg.as_str())));
-    args.push(OsStr::new("--help"));
-    match crate::cli::Cli::parse_from(&args) {
+    let args: Vec<_> = path.iter().map(|arg| OsStr::new(arg.as_str())).collect();
+    let mut full_args = args;
+    full_args.push(OsStr::new("--help"));
+    match crate::cli::Cli::parse_from(&full_args) {
         Err(usage::Error::Help { cmd, long }) => {
             let mut text = crate::cli::Cli::render_help(cmd, long)
-                .ok_or_else(|| "could not render intercom command help".to_string())?;
+                .ok_or_else(|| "could not render command help".to_string())?;
             if path.is_empty() {
                 text.push_str("\nHelp topics: exit-codes, herdr, idle\n");
             }
@@ -1018,7 +1262,7 @@ mod tests {
         assert!(session_matches(&row, None, None, Some("alpha@host"), None));
         assert!(!session_matches(&row, None, None, Some("pha"), None));
         assert!(!session_matches(&row, Some("busy"), None, None, None));
-        let args = ["intercom", "session", "ls", "--agent", "CODEX", "--json"].map(OsStr::new);
+        let args = ["session", "ls", "--agent", "CODEX", "--json"].map(OsStr::new);
         assert!(crate::cli::Cli::parse_from(&args).is_ok());
     }
 
@@ -1095,7 +1339,7 @@ mod tests {
     #[test]
     fn session_and_workspace_accept_original_ls_aliases() {
         for group in ["session", "workspace"] {
-            let args = ["intercom", group, "ls", "--json"];
+            let args = [group, "ls", "--json"];
             let args: Vec<_> = args.iter().map(|arg| OsStr::new(*arg)).collect();
             assert!(crate::cli::Cli::parse_from(&args).is_ok());
         }

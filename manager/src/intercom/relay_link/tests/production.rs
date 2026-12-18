@@ -77,7 +77,7 @@ fn manager_config(f: &mut Fixture, name: &str, pin: [u8; 32]) -> (Config, String
     let socket = sockdir.join("s.sock");
     let endpoint = format!("wss://{}/relay/v1", f.addr);
     let key = pin.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    std::fs::write(state.join("config.json"), json!({"messaging":{"enabled":true,"sock":socket,"stateDir":state,"relay":{"url":endpoint,"key":key}}}).to_string()).unwrap();
+    std::fs::write(state.join("config.json"), json!({"messaging":{"enabled":true,"sock":socket,"stateDir":state,"mesh":{"listen":"","lanDiscovery":false},"relay":{"url":endpoint,"key":key}}}).to_string()).unwrap();
     let cfg = Config::load(&state, &cli::Options::without_overrides()).unwrap();
     (cfg, identity::fingerprint(joined.device.spki()))
 }
@@ -1040,5 +1040,97 @@ async fn production_expired_member_waits_for_renewal_on_short_backoff() {
     ));
     running.shutdown().await;
     std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
-    assert!(f.stop().await.is_empty());
+    let phases = f.stop().await;
+    assert!(
+        phases.iter().all(|phase| matches!(
+            phase,
+            crate::relay::serve::Phase::TlsProof | crate::relay::serve::Phase::ConnectionEnded
+        )),
+        "{phases:?}"
+    );
+}
+
+#[tokio::test]
+async fn production_first_onboards_and_renews_over_relay_only() {
+    let mut f = Fixture::start().await;
+    let endpoint = format!("wss://{}/relay/v1", f.addr);
+    let key: String = f.pin.iter().map(|b| format!("{b:02x}")).collect();
+
+    let root_sockdir = std::env::temp_dir().join(format!("m2-root-{}", &rpc_id()[..8]));
+    let root_sock = root_sockdir.join("s.sock");
+    std::fs::write(
+        f.temp.0.join("config.json"),
+        json!({
+            "messaging": {
+                "enabled": true,
+                "sock": root_sock,
+                "stateDir": f.temp.0,
+                "mesh": { "listen": "127.0.0.1:0" },
+                "relay": { "url": endpoint, "key": key }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let root_cfg = Config::load(&f.temp.0, &cli::Options::without_overrides()).unwrap();
+    let root_running = intercom::start(root_cfg.clone(), f.clock.clone()).await.unwrap();
+    relay_status(&root_cfg, |r| r["status"] == "connected").await;
+
+    let invite = f.mesh.authority.create_invite(NOW, 3_600_000, vec![]).unwrap();
+    let leaf_state = f.temp.0.join("leaf-relay-state");
+    let leaf_mesh = leaf_state.join("mesh");
+    identity::join_local(&leaf_mesh, invite.expose_secret(), "leaf-relay", NOW).unwrap();
+    let initial = match identity::load_mesh(&leaf_mesh) {
+        identity::MeshIdentity::Ready(loaded) => loaded,
+        _ => panic!("leaf identity missing"),
+    };
+    assert_eq!(initial.kind, identity::CredentialKind::First);
+
+    let leaf_sockdir = std::env::temp_dir().join(format!("m2-leaf-{}", &rpc_id()[..8]));
+    let leaf_sock = leaf_sockdir.join("s.sock");
+    std::fs::write(
+        leaf_state.join("config.json"),
+        json!({
+            "messaging": {
+                "enabled": true,
+                "sock": leaf_sock,
+                "stateDir": leaf_state,
+                "mesh": { "listen": "127.0.0.1:0" },
+                "relay": { "url": endpoint, "key": key }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let leaf_cfg = Config::load(&leaf_state, &cli::Options::without_overrides()).unwrap();
+    let leaf_running = intercom::start(leaf_cfg.clone(), f.clock.clone()).await.unwrap();
+    relay_status(&leaf_cfg, |r| r["status"] == "connected").await;
+
+    let onboarded = match identity::load_mesh(&leaf_mesh) {
+        identity::MeshIdentity::Ready(loaded) => loaded,
+        _ => panic!("leaf identity missing after onboarding"),
+    };
+    assert_eq!(onboarded.kind, identity::CredentialKind::Member);
+    assert!(onboarded.not_after > NOW);
+    leaf_running.shutdown().await;
+    root_running.shutdown().await;
+
+    // Advance relay + root + leaf clock past Member expiry and verify Relay-only renewal.
+    f.clock.resume_at(onboarded.not_after);
+    let root_running = intercom::start(root_cfg.clone(), f.clock.clone()).await.unwrap();
+    relay_status(&root_cfg, |r| r["status"] == "connected").await;
+    let leaf_renewing = intercom::start(leaf_cfg.clone(), f.clock.clone()).await.unwrap();
+    relay_status(&leaf_cfg, |r| r["status"] == "connected").await;
+    let renewed = match identity::load_mesh(&leaf_mesh) {
+        identity::MeshIdentity::Ready(loaded) => loaded,
+        _ => panic!("leaf identity missing after renewal"),
+    };
+    assert_eq!(renewed.kind, identity::CredentialKind::Member);
+    assert!(renewed.not_after > onboarded.not_after);
+
+    leaf_renewing.shutdown().await;
+    root_running.shutdown().await;
+    std::fs::remove_dir(leaf_sock.parent().unwrap()).unwrap();
+    std::fs::remove_dir(root_sock.parent().unwrap()).unwrap();
+    let _ = f.stop().await;
 }

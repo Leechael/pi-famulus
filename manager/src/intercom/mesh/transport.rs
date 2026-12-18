@@ -67,13 +67,16 @@ pub(in crate::intercom) struct MeshLive {
     arbitration: HashMap<[u8; 32], Arbitration>,
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
+    pub(in crate::intercom) peers_wake: Arc<Notify>,
     pub(in crate::intercom) reconnect_epoch: u64,
+    pub bound_port: Option<u16>,
+    pub lan_discovery: String,
     pub local_not_after: Option<u64>,
     pub local_kind: Option<String>,
     pub renewal_due_at: Option<u64>,
     pub stamp: MeshStamp,
     live_identity: Option<Arc<std::sync::RwLock<Arc<LocalIdentity>>>>,
-    is_root: bool,
+    pub is_root: bool,
     pub identity_gate: Arc<std::sync::Mutex<()>>,
     bundle: HashMap<String, Vec<u8>>,
 }
@@ -94,7 +97,10 @@ impl Default for MeshLive {
             arbitration: HashMap::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
+            peers_wake: Arc::new(Notify::new()),
             reconnect_epoch: 0,
+            bound_port: None,
+            lan_discovery: String::new(),
             local_not_after: None,
             local_kind: None,
             renewal_due_at: None,
@@ -176,7 +182,7 @@ pub(in crate::intercom) struct MeshSnapshot {
     pub kind: Option<CredentialKind>,
     pub renewal_due_at: Option<u64>,
     pub stamp: MeshStamp,
-    is_root: bool,
+    pub is_root: bool,
 }
 
 pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) -> MeshSnapshot {
@@ -213,7 +219,7 @@ pub(in crate::intercom) fn load_snapshot(cfg: &crate::intercom::config::Config) 
 }
 
 pub(in crate::intercom) fn mesh_configured(cfg: &crate::intercom::config::Config) -> bool {
-    cfg.mesh.is_some()
+    cfg.mesh.is_some() || identity::has_mesh_identity(&cfg.state_dir)
 }
 
 /// Residual DoS: a many-source attacker can still fill PRE_ADMISSION_LIMIT.
@@ -325,13 +331,29 @@ async fn wait_stamp_or_stop(
 }
 
 async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
-    let Some(mesh) = rt.cfg.mesh.clone() else {
-        return;
-    };
+    let listen = rt.cfg.effective_mesh_listen().to_string();
+    let static_peers = rt
+        .cfg
+        .mesh
+        .as_ref()
+        .map(|mesh| mesh.peers.clone())
+        .unwrap_or_default();
+    let own_fp = fingerprint(local.device_spki());
+    let book = super::peers::load_peers(&rt.cfg.state_dir);
+    let initial_targets = super::peers::merged_dial_targets(&static_peers, &book, &own_fp);
     {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
         state.mesh.reason.clear();
+        state.mesh.bound_port = None;
+        state.mesh.lan_discovery = if rt.cfg.lan_discovery_enabled()
+            && !super::net::lan_discovery_disabled_by_env()
+            && !rt.clock.is_manual()
+        {
+            "starting".into()
+        } else {
+            "off".into()
+        };
         if state.mesh.local_kind.as_deref() == Some("first") {
             if let Some(not_after) = state.mesh.local_not_after {
                 state.mesh.reason = format!(
@@ -339,18 +361,19 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 );
             }
         }
-        state.mesh.listener = if mesh.listen.is_empty() {
+        state.mesh.listener = if listen.is_empty() {
             "unbound".into()
         } else {
             "binding".into()
         };
-        state.mesh.peers = mesh
-            .peers
+        state.mesh.peers = initial_targets
             .iter()
-            .map(|peer| PeerLive {
-                address: peer.address.clone(),
-                pinned: !peer.key.is_empty(),
-                configured: true,
+            .map(|target| PeerLive {
+                address: target.peer.address.clone(),
+                pinned: !target.peer.key.is_empty(),
+                configured: target.configured,
+                fingerprint: target.peer.key.clone(),
+                name: target.name.clone(),
                 state: "connecting".into(),
                 ..PeerLive::default()
             })
@@ -360,22 +383,37 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     let inbound = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
     let mut stop = rt.stop.subscribe();
     let mut tasks = Vec::new();
-    if !mesh.listen.is_empty() {
+    if !listen.is_empty() {
         let rt = rt.clone();
         let local = local.clone();
-        let listen = mesh.listen.clone();
+        let listen = listen.clone();
         let inbound = inbound.clone();
         let work = work.clone();
         tasks.push(tokio::spawn(async move {
             listener_loop(rt, local, listen, inbound, work).await;
         }));
     }
-    for peer in mesh.peers {
+    let mut dialers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    for target in initial_targets {
+        let addr = target.peer.address.clone();
         let rt = rt.clone();
         let local = local.clone();
         let work = work.clone();
+        dialers.insert(
+            addr,
+            tokio::spawn(async move {
+                dialer_loop(rt, local, target.peer, work).await;
+            }),
+        );
+    }
+    if rt.cfg.lan_discovery_enabled()
+        && !super::net::lan_discovery_disabled_by_env()
+        && !rt.clock.is_manual()
+    {
+        let rt = rt.clone();
+        let local = local.clone();
         tasks.push(tokio::spawn(async move {
-            dialer_loop(rt, local, peer, work).await;
+            lan_discovery_loop(rt, local).await;
         }));
     }
     {
@@ -384,6 +422,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             renew_loop(rt).await;
         }));
     }
+    let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
     loop {
         if *stop.borrow() {
             break;
@@ -398,8 +437,15 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         }
         tokio::select! {
             _ = stop.changed() => break,
+            _ = peers_wake.notified() => {
+                sync_dynamic_dialers(&rt, &local, &static_peers, &own_fp, work, &mut dialers);
+            }
             _ = rt.clock.sleep("intercom-mesh-stamp", Duration::from_millis(250)) => {}
         }
+    }
+    for (_, task) in dialers {
+        task.abort();
+        let _ = task.await;
     }
     for task in tasks {
         task.abort();
@@ -409,6 +455,120 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     inbound.abort_all();
     while inbound.join_next().await.is_some() {}
     reset_aborted_links(&rt);
+}
+
+fn sync_dynamic_dialers(
+    rt: &Shared,
+    local: &Arc<LocalIdentity>,
+    static_peers: &[MeshPeer],
+    own_fp: &str,
+    work: &Arc<MeshWork>,
+    dialers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+) {
+    let book = super::peers::load_peers(&rt.cfg.state_dir);
+    let targets = super::peers::merged_dial_targets(static_peers, &book, own_fp);
+    let wanted: HashMap<String, super::peers::DialTarget> = targets
+        .into_iter()
+        .map(|t| (t.peer.address.clone(), t))
+        .collect();
+    dialers.retain(|addr, task| {
+        if wanted.contains_key(addr) {
+            true
+        } else {
+            task.abort();
+            false
+        }
+    });
+    {
+        let mut state = rt.state.lock().unwrap();
+        for (addr, target) in &wanted {
+            if !target.configured
+                && !target.peer.key.is_empty()
+                && state
+                    .mesh
+                    .peers
+                    .iter()
+                    .any(|p| p.fingerprint == target.peer.key && p.state.starts_with("connected"))
+            {
+                continue;
+            }
+            if !state.mesh.peers.iter().any(|p| p.address == *addr) {
+                state.mesh.peers.push(PeerLive {
+                    address: addr.clone(),
+                    pinned: !target.peer.key.is_empty(),
+                    configured: target.configured,
+                    fingerprint: target.peer.key.clone(),
+                    name: target.name.clone(),
+                    state: "connecting".into(),
+                    ..PeerLive::default()
+                });
+            }
+        }
+        state.mesh.peers.retain(|p| wanted.contains_key(&p.address) || p.state.starts_with("connected"));
+    }
+    for (addr, target) in wanted {
+        if let std::collections::hash_map::Entry::Vacant(e) = dialers.entry(addr) {
+            let rt = rt.clone();
+            let local = local.clone();
+            let work = work.clone();
+            e.insert(tokio::spawn(async move {
+                dialer_loop(rt, local, target.peer, work).await;
+            }));
+        }
+    }
+}
+
+async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
+    let mut stop = rt.stop.subscribe();
+    let sock = match super::net::bind_lan_udp() {
+        Ok(sock) => {
+            rt.state.lock().unwrap().mesh.lan_discovery = "active".into();
+            sock
+        }
+        Err(error) => {
+            rt.state.lock().unwrap().mesh.lan_discovery = format!("unavailable: {error}");
+            return;
+        }
+    };
+    let mesh_hex = fingerprint(local.root_spki());
+    let dev_hex = fingerprint(local.device_spki());
+    let mcast_dest = std::net::SocketAddr::from((super::net::LAN_DISCOVERY_GROUP, super::net::LAN_DISCOVERY_PORT));
+    let bcast_dest = std::net::SocketAddr::from((std::net::Ipv4Addr::BROADCAST, super::net::LAN_DISCOVERY_PORT));
+    let mut buf = [0u8; 512];
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let port = rt.state.lock().unwrap().mesh.bound_port;
+        if let Some(port) = port {
+            if let Some(beacon) = super::net::encode_beacon(&mesh_hex, &dev_hex, port) {
+                let _ = sock.send_to(&beacon, mcast_dest).await;
+                let _ = sock.send_to(&beacon, bcast_dest).await;
+            }
+        }
+        let sleep = rt.clock.sleep("intercom-mesh-lan", Duration::from_secs(5));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = &mut sleep => break,
+                res = sock.recv_from(&mut buf) => {
+                    if let Ok((n, src)) = res {
+                        if let Some(peer_port) = super::net::decode_beacon(&buf[..n], &mesh_hex, &dev_hex) {
+                            let peer_addr = super::net::format_host_port(src.ip(), peer_port);
+                            let state_dir = rt.cfg.state_dir.clone();
+                            let now_ms = rt.clock.now_ms();
+                            let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = super::peers::upsert_runtime_peer_addr(&state_dir, "", "", &peer_addr, "lan", now_ms);
+                            }).await;
+                            peers_wake.notify_waiters();
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn reset_aborted_links(rt: &Shared) {
@@ -456,13 +616,14 @@ async fn listener_loop(
         match TcpListener::bind(&listen).await {
             Ok(listener) => {
                 delay = BACKOFF_MIN;
-                let bound = listener
-                    .local_addr()
+                let local_addr = listener.local_addr().ok();
+                let bound = local_addr
                     .map(|addr| addr.to_string())
                     .unwrap_or(listen.clone());
                 {
                     let mut state = rt.state.lock().unwrap();
                     state.mesh.listener = format!("listening {bound}");
+                    state.mesh.bound_port = local_addr.map(|addr| addr.port());
                     state.mesh.listener_retry_at_ms = None;
                 }
                 loop {
@@ -510,9 +671,13 @@ async fn listener_loop(
             Err(error) => {
                 let (wait, next) = engine::next_backoff(delay);
                 let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
+                let msg = format!(
+                    "bind failed: {listen}: {error} (set messaging.mesh.listen or run 'pi-famulus config set mesh.listen host:port')"
+                );
+                mesh_log(&msg);
                 {
                     let mut state = rt.state.lock().unwrap();
-                    state.mesh.listener = format!("bind failed: {error}");
+                    state.mesh.listener = msg;
                     state.mesh.listener_retry_at_ms = Some(retry_at);
                 }
                 delay = next;
@@ -868,7 +1033,11 @@ async fn inbound_handshake(
     drop(source);
     match established {
         Ok(established) => {
-            admit(&rt, &local, established, None, true, &work).await;
+            if !rt.state.lock().unwrap().mesh.is_root && local_expired(&rt) {
+                receive_renewal_credential(&rt, established.stream).await;
+                return;
+            }
+            admit(&rt, &local, established, None, Some(ip), true, &work).await;
         }
         Err(error) => {
             log_refusal(
@@ -890,12 +1059,41 @@ async fn wait_client_hello(rt: &Shared, tcp: &TcpStream) -> bool {
     }
 }
 
+fn active_peer_id(rt: &Shared, peer: &MeshPeer) -> Option<[u8; 32]> {
+    let state = rt.state.lock().unwrap();
+    let fp = if !peer.key.is_empty() {
+        peer.key.as_str()
+    } else {
+        state
+            .mesh
+            .peers
+            .iter()
+            .find(|p| p.address == peer.address && !p.fingerprint.is_empty())
+            .map(|p| p.fingerprint.as_str())
+            .unwrap_or("")
+    };
+    if fp.is_empty() {
+        return None;
+    }
+    state.mesh.arbitration.iter().find_map(|(peer_id, row)| {
+        state
+            .links
+            .try_get(row.id)
+            .filter(|link| link.mesh_fingerprint == fp)
+            .map(|_| *peer_id)
+    })
+}
+
 async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work: Arc<MeshWork>) {
     let mut stop = rt.stop.subscribe();
     let mut delay = BACKOFF_MIN;
     loop {
         if *stop.borrow() {
             return;
+        }
+        if let Some(peer_id) = active_peer_id(&rt, &peer) {
+            wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
+            continue;
         }
         if local_expired(&rt) {
             delay = BACKOFF_MIN;
@@ -917,10 +1115,13 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 if lived_ms >= HEALTHY_SESSION_MS {
                     delay = BACKOFF_MIN;
                 }
-                wait_before_redial(&rt, &mut stop, peer_id, delay).await;
+                wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
             }
             DialOutcome::Lost { peer_id } => {
-                wait_before_redial(&rt, &mut stop, peer_id, delay.max(BACKOFF_MIN)).await;
+                wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
+            }
+            DialOutcome::Renewed => {
+                delay = BACKOFF_MIN;
             }
             DialOutcome::SelfConnection => {
                 mesh_log("self-connection; not retrying this peer until restart");
@@ -952,7 +1153,9 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 tokio::select! {
                     _ = stop.changed() => return,
                     _ = wake.notified() => {
-                        delay = BACKOFF_MIN;
+                        if active_peer_id(&rt, &peer).is_none() {
+                            delay = BACKOFF_MIN;
+                        }
                     }
                     _ = rt.clock.sleep("intercom-mesh-dial", wait) => {}
                 }
@@ -965,10 +1168,13 @@ async fn wait_before_redial(
     rt: &Shared,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     peer_id: [u8; 32],
-    delay: Duration,
+    delay: &mut Duration,
 ) {
+    let up_since = rt.clock.now_ms();
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
+    let mut was_up = false;
     while winner_up(rt, peer_id) {
+        was_up = true;
         tokio::select! {
             _ = stop.changed() => return,
             _ = wake.notified() => {}
@@ -978,7 +1184,10 @@ async fn wait_before_redial(
             return;
         }
     }
-    let wait = delay.max(BACKOFF_MIN);
+    if was_up && rt.clock.now_ms().saturating_sub(up_since) >= HEALTHY_SESSION_MS {
+        *delay = BACKOFF_MIN;
+    }
+    let wait = (*delay).max(BACKOFF_MIN);
     let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     tokio::select! {
@@ -1009,6 +1218,7 @@ fn local_expired(rt: &Shared) -> bool {
 enum DialOutcome {
     Up { lived_ms: u64, peer_id: [u8; 32] },
     Lost { peer_id: [u8; 32] },
+    Renewed,
     SelfConnection,
     Failed(String),
 }
@@ -1033,14 +1243,19 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
     let local = current_local(rt, &local);
     let expected = pin_bytes(&peer.key);
     let now = rt.clock.now_ms();
-    match dial(tcp, local.clone(), expected, now).await {
+    let remote_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
+    let connect_result = dial(tcp, local.clone(), expected, now).await;
+    match connect_result {
         Ok(established) => {
             let peer_id = mesh_id(&established.admitted.peer_spki);
-            if local_expired(rt) {
+            if !rt.state.lock().unwrap().mesh.is_root && local_expired(rt) {
                 receive_renewal_credential(rt, established.stream).await;
+                if !local_expired(rt) {
+                    return DialOutcome::Renewed;
+                }
                 return DialOutcome::Lost { peer_id };
             }
-            match admit(rt, &local, established, Some(peer.address.clone()), false, work).await {
+            match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, false, work).await {
                 AdmitEnd::Kept { lived_ms } => DialOutcome::Up { lived_ms, peer_id },
                 AdmitEnd::Lost => DialOutcome::Lost { peer_id },
             }
@@ -1081,11 +1296,13 @@ enum AdmitEnd {
     Lost,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn admit(
     rt: &Shared,
     local: &Arc<LocalIdentity>,
     established: super::handshake::Established,
     configured_address: Option<String>,
+    remote_ip: Option<IpAddr>,
     inbound: bool,
     work: &MeshWork,
 ) -> AdmitEnd {
@@ -1282,6 +1499,8 @@ async fn admit(
         local.clone(),
         admitted,
         first_member.is_some(),
+        configured_address,
+        remote_ip,
         work,
         initial_frame,
     )
@@ -1486,7 +1705,7 @@ async fn receive_renewal_credential(
                     }
                     // Clock skew can make the root admit us as a normal
                     // member and publish a snapshot before the renewal.
-                    "snapshot" | "" => {}
+                    "snapshot" | "mesh_endpoints" | "" => {}
                     _ => break,
                 }
             }
@@ -1607,11 +1826,12 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
     let now = rt.clock.now_ms();
     let installed = tokio::task::spawn_blocking({
         let rt = rt.clone();
+        let live = live.clone();
         let dir = local.identity_dir().to_path_buf();
         let root = local.root_spki().to_vec();
         let device = local.device_spki().to_vec();
         move || {
-            write_membership_under_gate(&rt, &dir, || {
+            let (presentation, not_after) = write_membership_under_gate(&rt, &dir, || {
                 let state = rt.state.lock().unwrap();
                 let current = if state.mesh.local_kind.as_deref() == Some("first") {
                     0
@@ -1620,26 +1840,28 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
                 };
                 drop(state);
                 install_own_member(&dir, &root, &device, &bytes, now, current)
-            })
+            })?;
+            {
+                let mut slot = live.write().unwrap();
+                *slot = slot.with_replaced_presentation(presentation.clone());
+            }
+            {
+                let mut state = rt.state.lock().unwrap();
+                state.mesh.local_not_after = Some(not_after);
+                state.mesh.local_kind = Some("member".into());
+                state.mesh.renewal_due_at = renewal_due_at(&presentation).ok();
+                if state.mesh.reason.starts_with("first credential:") {
+                    state.mesh.reason.clear();
+                }
+                state.mesh.wake.notify_waiters();
+            }
+            Ok::<_, identity::IdentityError>(presentation)
         }
     })
     .await;
-    let Ok(Ok((presentation, not_after))) = installed else {
+    let Ok(Ok(presentation)) = installed else {
         return;
     };
-    {
-        let mut slot = live.write().unwrap();
-        *slot = slot.with_replaced_presentation(presentation.clone());
-    }
-    {
-        let mut state = rt.state.lock().unwrap();
-        state.mesh.local_not_after = Some(not_after);
-        state.mesh.local_kind = Some("member".into());
-        state.mesh.renewal_due_at = renewal_due_at(&presentation).ok();
-        if state.mesh.reason.starts_with("first credential:") {
-            state.mesh.reason.clear();
-        }
-    }
     broadcast_presentation(rt, &presentation);
 }
 
@@ -1780,6 +2002,8 @@ async fn session(
     local: Arc<LocalIdentity>,
     admitted: super::handshake::Admitted,
     redeemed_first: bool,
+    configured_address: Option<String>,
+    remote_ip: Option<IpAddr>,
     work: &MeshWork,
     initial_frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
 ) {
@@ -1801,7 +2025,8 @@ async fn session(
         }
     });
     drive_session(
-        rt, id, peer_id, fp, generation, local, admitted, redeemed_first, work, &out_tx,
+        rt, id, peer_id, fp, generation, local, admitted, redeemed_first,
+        configured_address, remote_ip, work, &out_tx,
         futures_util::stream::iter(initial_frame).chain(incoming),
     ).await;
     drop(out_tx);
@@ -1820,6 +2045,8 @@ async fn drive_session(
     local: Arc<LocalIdentity>,
     admitted: super::handshake::Admitted,
     redeemed_first: bool,
+    configured_address: Option<String>,
+    remote_ip: Option<IpAddr>,
     work: &MeshWork,
     out_tx: &mpsc::Sender<Message>,
     mut incoming: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -1922,6 +2149,59 @@ async fn drive_session(
     {
         teardown(&rt, id, peer_id, &fp, generation, &mut rx);
         return;
+    }
+    let mut endpoint_tasks = JoinSet::new();
+    if remote_ip.is_some() || configured_address.is_some() {
+        let rt_ep = rt.clone();
+        let out_ep = out_tx.clone();
+        let fp_ep = fp.clone();
+        let peer_name_ep = sanitise_peer_name(&admitted.peer_name);
+        let cfg_addr_ep = configured_address.clone();
+        let remote_ip_str = remote_ip.map(|ip| ip.to_string());
+        let bound_port = rt.state.lock().unwrap().mesh.bound_port;
+        let now_ep = rt.clock.now_ms();
+        endpoint_tasks.spawn(async move {
+            let state_dir = rt_ep.cfg.state_dir.clone();
+            let listen = rt_ep.cfg.effective_mesh_listen().to_string();
+            let (addrs, known): (Vec<String>, Vec<Value>) = tokio::task::spawn_blocking(move || {
+                let initial_addrs: Vec<String> = cfg_addr_ep.into_iter().collect();
+                let _ = super::peers::record_connected(
+                    &state_dir,
+                    &fp_ep,
+                    &peer_name_ep,
+                    remote_ip_str.as_deref(),
+                    &initial_addrs,
+                    "handshake",
+                    now_ep,
+                );
+                let addrs = super::net::advertised_addrs(&listen, bound_port);
+                let book = super::peers::load_peers(&state_dir);
+                let known = book
+                    .peers
+                    .into_iter()
+                    .take(32)
+                    .map(|p| {
+                        let p_addrs: Vec<String> =
+                            p.addresses.into_iter().take(4).map(|a| a.addr).collect();
+                        json!({"fp": p.fingerprint, "name": p.name, "addrs": p_addrs})
+                    })
+                    .collect();
+                (addrs, known)
+            })
+            .await
+            .unwrap_or_default();
+            let listen_port = bound_port.unwrap_or(0);
+            let frame = json!({
+                "type": "mesh_endpoints",
+                "v": 1,
+                "listen_port": listen_port,
+                "addrs": addrs,
+                "known": known,
+            });
+            if !stale_generation(&rt_ep, peer_id, generation) {
+                let _ = out_ep.try_send(Message::Text(frame.to_string().into()));
+            }
+        });
     }
     if admitted.kind == CredentialKind::Member
         && root_key_present(local.identity_dir())
@@ -2104,6 +2384,23 @@ async fn drive_session(
                             }
                             continue;
                         }
+                        if kind == "mesh_endpoints" {
+                            let rt_ep = rt.clone();
+                            let fp_ep = fp.clone();
+                            let peer_name_ep = rt
+                                .state
+                                .lock()
+                                .unwrap()
+                                .links
+                                .try_get(id)
+                                .map(|l| l.mesh_raw_name.clone())
+                                .unwrap_or_default();
+                            endpoint_tasks.spawn(async move {
+                                handle_mesh_endpoints(&rt_ep, &fp_ep, &peer_name_ep, remote_ip, v).await;
+                            });
+                            continue;
+                        }
+                        let _ = &mut endpoint_tasks;
                         let slow = matches!(
                             kind,
                             "send"
@@ -2338,6 +2635,99 @@ async fn publish_snapshot(
     *last = encoded;
     *last_ms = now;
     true
+}
+
+fn valid_endpoint_addr(addr: &str, allow_loopback: bool) -> bool {
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return sock.port() != 0 && (allow_loopback || !sock.ip().is_loopback());
+    }
+    false
+}
+
+async fn handle_mesh_endpoints(
+    rt: &Shared,
+    peer_fp: &str,
+    peer_name: &str,
+    remote_ip: Option<IpAddr>,
+    frame: Value,
+) {
+    if frame["v"].as_u64() != Some(1) {
+        return;
+    }
+    let allow_loopback = remote_ip.is_some_and(|ip| ip.is_loopback());
+    let listen_port = frame["listen_port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(0);
+    let mut peer_addrs = Vec::new();
+    if let (Some(ip), true) = (remote_ip, listen_port > 0) {
+        if allow_loopback || !ip.is_loopback() {
+            peer_addrs.push(super::net::format_host_port(ip, listen_port));
+        }
+    }
+    if let Some(arr) = frame["addrs"].as_array() {
+        for item in arr.iter().take(16) {
+            if let Some(s) = item.as_str() {
+                if valid_endpoint_addr(s, allow_loopback) && !peer_addrs.contains(&s.to_string()) {
+                    peer_addrs.push(s.to_string());
+                }
+            }
+        }
+    }
+    let mut gossip_rows: Vec<(String, String, Vec<String>)> = Vec::new();
+    if let Some(known) = frame["known"].as_array() {
+        for entry in known.iter().take(64) {
+            let Some(kfp) = entry["fp"].as_str().filter(|s| identity::is_fingerprint(s)) else {
+                continue;
+            };
+            let kname = sanitise_peer_name(entry["name"].as_str().unwrap_or(""));
+            let mut kaddrs = Vec::new();
+            if let Some(arr) = entry["addrs"].as_array() {
+                for a in arr.iter().take(8) {
+                    if let Some(s) = a.as_str() {
+                        if valid_endpoint_addr(s, false) {
+                            kaddrs.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            if !kaddrs.is_empty() {
+                gossip_rows.push((kfp.to_ascii_lowercase(), kname, kaddrs));
+            }
+        }
+    }
+    let state_dir = rt.cfg.state_dir.clone();
+    let now_ms = rt.clock.now_ms();
+    let fp = peer_fp.to_string();
+    let name = peer_name.to_string();
+    let remote_ip_str = remote_ip.map(|ip| ip.to_string());
+    let changed = tokio::task::spawn_blocking(move || {
+        let mut any = false;
+        if !peer_addrs.is_empty() {
+            let _ = super::peers::record_connected(
+                &state_dir,
+                &fp,
+                &name,
+                remote_ip_str.as_deref(),
+                &peer_addrs,
+                "handshake",
+                now_ms,
+            );
+            any = true;
+        }
+        for (kfp, kname, kaddrs) in gossip_rows {
+            for kaddr in kaddrs {
+                let _ = super::peers::upsert_runtime_peer_addr(&state_dir, &kfp, &kname, &kaddr, "gossip", now_ms);
+                any = true;
+            }
+        }
+        any
+    })
+    .await
+    .unwrap_or(false);
+    if changed {
+        rt.state.lock().unwrap().mesh.peers_wake.notify_waiters();
+    }
 }
 
 fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
@@ -3138,7 +3528,7 @@ mod tests {
         let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
         let driver = async {
             tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
-                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, &work, &out, incoming,
+                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, &work, &out, incoming,
             )).await
         };
         let observe = async {
@@ -3198,7 +3588,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![],
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false, &work, &out, incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false, None, None, &work, &out, incoming).await;
         });
         (task, outgoing)
     }
@@ -3663,7 +4053,7 @@ mod tests {
         };
         let session = super::session(
             rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
-            admitted, false, &work, None,
+            admitted, false, None, None, &work, None,
         );
         tokio::pin!(session);
         assert!(futures_util::poll!(&mut session).is_pending());
@@ -3942,7 +4332,7 @@ mod tests {
     async fn identity_reload_releases_pending_source_slots() {
         let (mut rt, local, temp) = root_runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
-            listen: "127.0.0.1:0".into(), ..Default::default()
+            listen: Some("127.0.0.1:0".into()), ..Default::default()
         });
         let peer = first_member(&rt, &temp);
         let peer_local = super::LocalIdentity::from_loaded(peer);
@@ -4212,7 +4602,7 @@ mod tests {
                     async move {
                         super::drive_session(
                             rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false,
-                            &work, &out, futures_util::stream::pending(),
+                            None, None, &work, &out, futures_util::stream::pending(),
                         ).await;
                     }
                 });

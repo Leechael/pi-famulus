@@ -77,7 +77,7 @@ pub(crate) struct Fixture {
     shutdown_gate: Arc<Gate>,
     pub(crate) write_gate: Arc<Gate>,
     pub(crate) db: PathBuf,
-    clock: Clock,
+    pub(crate) clock: Clock,
     pub(crate) addr: SocketAddr,
     pub(crate) pin: [u8; 32],
     pub(crate) mesh: InitializedMesh,

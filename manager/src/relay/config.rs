@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 const MAX_CONFIG: u64 = 64 * 1024;
 const MAX_ROOTS: usize = 128;
 const MAX_KEY: u64 = 1024;
+pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:7443";
 
 /// A persistent Ed25519 TLS key, distinct from all enrolled mesh roots.
 /// No key bytes can be obtained from this interface.
@@ -55,6 +56,39 @@ impl RelayIdentity {
 
     pub(super) fn certified_key(&self) -> Arc<CertifiedKey> {
         self.key.clone()
+    }
+
+    pub fn generate_or_load(path: &Path) -> io::Result<Self> {
+        if path.exists() {
+            return Self::load(path);
+        }
+        use ring::signature::Ed25519KeyPair;
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| io::Error::other("failed to generate Ed25519 relay TLS key"))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(".relay-key-{}.tmp", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true).mode(0o600);
+            let mut f = opts.open(&tmp)?;
+            f.write_all(pkcs8.as_ref())?;
+            f.sync_all()?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, pkcs8.as_ref())?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Self::load(path)
     }
 }
 
@@ -179,37 +213,500 @@ pub(super) fn secure_sqlite(path: &Path) -> io::Result<()> {
     validate(false)
 }
 
+pub struct RelayServeOptions {
+    pub config: Option<PathBuf>,
+    pub dir: Option<PathBuf>,
+    pub bind: Option<String>,
+    pub roots: Vec<String>,
+    pub plaintext_endpoints: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRoot {
+    pubkey: String,
+    #[serde(default)]
+    tenant: String,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRootsFile {
+    #[serde(default)]
+    bind: Option<String>,
+    #[serde(default)]
+    plaintext_endpoints: Option<bool>,
+    #[serde(default)]
+    roots: Vec<StoredRoot>,
+}
+
+fn ensure_private_relay_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        let meta = dir.metadata()?;
+        let uid = unsafe { libc::geteuid() };
+        if !meta.is_dir() || !private_file_metadata(&meta, uid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "expected a private relay database and parent directory; run 'chmod 0700 {}'",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn resolve_root_bytes(spec: &str, base: &Path, home: &Path) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("local") {
+        let mesh_dir = home.join("messaging").join("mesh");
+        return match identity::load_mesh(&mesh_dir) {
+            identity::MeshIdentity::Ready(loaded) => Ok(loaded.root_spki),
+            identity::MeshIdentity::Absent => Err(format!(
+                "no local mesh identity found in {}; run 'pi-famulus mesh init' first",
+                mesh_dir.display()
+            )),
+            identity::MeshIdentity::Corrupt(r) => {
+                Err(format!("local mesh identity is corrupt: {r}"))
+            }
+        };
+    }
+    if trimmed.starts_with(identity::ROOT_PUBKEY_PREFIX)
+        || (trimmed.len() == 88 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return identity::parse_root_pubkey(trimmed);
+    }
+    let path = base.join(trimmed);
+    let bytes = read_file(&path, MAX_KEY, false).map_err(|e| {
+        format!(
+            "cannot read root_spki {}: {e} (expected a DER SPKI file, 'pi-mesh-root-pub-v1.<base64>', or 'local')",
+            path.display()
+        )
+    })?;
+    if identity::raw_from_spki(&bytes).is_none() {
+        return Err(format!(
+            "{} is not a valid Ed25519 SPKI DER public key (hint: do not pass a private .pk8 key; export public key with 'pi-famulus mesh pubkey')",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn load_stored_roots(dir: &Path) -> Result<StoredRootsFile, String> {
+    let path = dir.join("roots.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("invalid {}: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(StoredRootsFile::default()),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn save_stored_roots(dir: &Path, data: &StoredRootsFile) -> Result<(), String> {
+    let path = dir.join("roots.json");
+    let bytes = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write {}: {e}", path.display())
+    })
+}
+
+fn connect_hint(addr: SocketAddr, pin: &str) -> String {
+    let host = if addr.ip().is_unspecified() {
+        crate::intercom::mesh::net::detect_local_ips()
+            .into_iter()
+            .next()
+            .map(|ip| match ip {
+                std::net::IpAddr::V4(v4) => format!("{v4}:{}", addr.port()),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
+            })
+            .unwrap_or_else(|| format!("<your-host>:{}", addr.port()))
+    } else {
+        addr.to_string()
+    };
+    format!("pi-famulus mesh relay set wss://{host} --pin {pin}")
+}
+
+pub fn init_relay(
+    home: &Path,
+    dir: Option<&Path>,
+    bind: Option<&str>,
+    root_specs: &[String],
+) -> Result<String, String> {
+    let dir = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("relay"));
+    ensure_private_relay_dir(&dir).map_err(|e| e.to_string())?;
+    let key = RelayIdentity::generate_or_load(&dir.join("relay.pkcs8"))
+        .map_err(|e| format!("relay TLS key {}: {e}", dir.join("relay.pkcs8").display()))?;
+    let mut stored = load_stored_roots(&dir)?;
+    if let Some(b) = bind {
+        let _: SocketAddr = b
+            .parse()
+            .map_err(|e| format!("invalid --bind address {b:?}: {e}"))?;
+        stored.bind = Some(b.to_string());
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
+    for spec in root_specs {
+        let bytes = resolve_root_bytes(spec, &cwd, home)?;
+        let fp = identity::fingerprint(&bytes);
+        let encoded = identity::encode_root_pubkey(&bytes);
+        if !stored
+            .roots
+            .iter()
+            .any(|r| identity::parse_root_pubkey(&r.pubkey).ok().as_deref() == Some(bytes.as_slice()))
+        {
+            stored.roots.push(StoredRoot {
+                pubkey: encoded,
+                tenant: fp,
+            });
+        }
+    }
+    if stored.roots.is_empty() {
+        if let Ok(bytes) = resolve_root_bytes("local", &cwd, home) {
+            let fp = identity::fingerprint(&bytes);
+            stored.roots.push(StoredRoot {
+                pubkey: identity::encode_root_pubkey(&bytes),
+                tenant: fp,
+            });
+        }
+    }
+    save_stored_roots(&dir, &stored)?;
+    let bind_str = stored.bind.as_deref().unwrap_or(DEFAULT_RELAY_BIND);
+    let hint = bind_str
+        .parse::<SocketAddr>()
+        .map(|addr| connect_hint(addr, key.pin()))
+        .unwrap_or_else(|_| format!("pi-famulus mesh relay set wss://{bind_str} --pin {}", key.pin()));
+    Ok(format!(
+        "initialized relay in {}\nspki_pin: {}\nroots:    {}\nbind:     {}\nclient:   {hint}",
+        dir.display(),
+        key.pin(),
+        stored.roots.len(),
+        bind_str
+    ))
+}
+
+pub fn info_relay(home: &Path, dir: Option<&Path>, as_json: bool) -> Result<String, String> {
+    let dir = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("relay"));
+    let key_path = dir.join("relay.pkcs8");
+    if !key_path.exists() {
+        return Err(format!(
+            "relay not initialized in {} (run 'pi-famulus relay init' or 'pi-famulus relay serve')",
+            dir.display()
+        ));
+    }
+    let key = RelayIdentity::load(&key_path)
+        .map_err(|e| format!("cannot load {}: {e}", key_path.display()))?;
+    let stored = load_stored_roots(&dir)?;
+    let bind_str = stored.bind.as_deref().unwrap_or(DEFAULT_RELAY_BIND);
+    let hint = bind_str
+        .parse::<SocketAddr>()
+        .map(|addr| connect_hint(addr, key.pin()))
+        .unwrap_or_else(|_| format!("pi-famulus mesh relay set wss://{bind_str} --pin {}", key.pin()));
+    if as_json {
+        return Ok(serde_json::json!({
+            "dir": dir,
+            "bind": bind_str,
+            "spki_pin": key.pin(),
+            "plaintext_endpoints": stored.plaintext_endpoints.unwrap_or(false),
+            "roots": stored.roots.iter().map(|r| {
+                let fp = identity::parse_root_pubkey(&r.pubkey)
+                    .map(|b| identity::fingerprint(&b))
+                    .unwrap_or_default();
+                serde_json::json!({"fingerprint": fp, "tenant": r.tenant})
+            }).collect::<Vec<_>>(),
+            "connect_command": hint,
+        })
+        .to_string());
+    }
+    let mut lines = vec![
+        format!("dir:      {}", dir.display()),
+        format!("bind:     {bind_str}"),
+        format!("spki_pin: {}", key.pin()),
+        format!("roots:    {}", stored.roots.len()),
+        format!("client:   {hint}"),
+    ];
+    for r in &stored.roots {
+        let fp = identity::parse_root_pubkey(&r.pubkey)
+            .map(|b| identity::fingerprint(&b))
+            .unwrap_or_else(|_| "<invalid>".into());
+        lines.push(format!("  - {fp} (tenant: {})", if r.tenant.is_empty() { &fp } else { &r.tenant }));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub fn manage_roots(
+    home: &Path,
+    dir: Option<&Path>,
+    op: &str,
+    spec: Option<&str>,
+    tenant: Option<&str>,
+) -> Result<String, String> {
+    let dir = dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join("relay"));
+    ensure_private_relay_dir(&dir).map_err(|e| e.to_string())?;
+    let mut stored = load_stored_roots(&dir)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
+    match op {
+        "ls" => {
+            if stored.roots.is_empty() {
+                return Ok("no roots enrolled".into());
+            }
+            let lines: Vec<String> = stored
+                .roots
+                .iter()
+                .map(|r| {
+                    let fp = identity::parse_root_pubkey(&r.pubkey)
+                        .map(|b| identity::fingerprint(&b))
+                        .unwrap_or_else(|_| "<invalid>".into());
+                    format!("{fp}\t{}", if r.tenant.is_empty() { &fp } else { &r.tenant })
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "add" => {
+            let spec = spec.ok_or("root pubkey, file path, or 'local' is required")?;
+            let bytes = resolve_root_bytes(spec, &cwd, home)?;
+            let fp = identity::fingerprint(&bytes);
+            let tenant_name = tenant
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&fp)
+                .to_string();
+            if stored
+                .roots
+                .iter()
+                .any(|r| identity::parse_root_pubkey(&r.pubkey).ok().as_deref() == Some(bytes.as_slice()))
+            {
+                return Err(format!("root {fp} is already enrolled"));
+            }
+            stored.roots.push(StoredRoot {
+                pubkey: identity::encode_root_pubkey(&bytes),
+                tenant: tenant_name.clone(),
+            });
+            save_stored_roots(&dir, &stored)?;
+            Ok(format!("enrolled root {fp} (tenant {tenant_name})"))
+        }
+        "rm" => {
+            let target = spec.ok_or("root fingerprint or tenant name is required")?;
+            let before = stored.roots.len();
+            stored.roots.retain(|r| {
+                let fp = identity::parse_root_pubkey(&r.pubkey)
+                    .map(|b| identity::fingerprint(&b))
+                    .unwrap_or_default();
+                !fp.starts_with(&target.to_ascii_lowercase()) && r.tenant != target
+            });
+            if stored.roots.len() == before {
+                return Err(format!("no enrolled root matching {target:?}"));
+            }
+            save_stored_roots(&dir, &stored)?;
+            Ok(format!("removed {} root(s)", before - stored.roots.len()))
+        }
+        other => Err(format!("unknown root operation {other:?}")),
+    }
+}
+
+pub async fn serve_with_options(home: &Path, opts: RelayServeOptions) -> Result<(), String> {
+    if let Some(config_path) = opts.config {
+        return serve(&config_path).await.map_err(|e| e.to_string());
+    }
+    serve_zero_config(home, opts).await
+}
+
+async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), String> {
+    let dir = opts.dir.unwrap_or_else(|| home.join("relay"));
+    ensure_private_relay_dir(&dir).map_err(|e| e.to_string())?;
+    let key_path = dir.join("relay.pkcs8");
+    let key = RelayIdentity::generate_or_load(&key_path).map_err(|e| {
+        format!(
+            "relay TLS key {}: {e} (ensure file is owner-only mode 0600)",
+            key_path.display()
+        )
+    })?;
+    let mut stored = load_stored_roots(&dir)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
+    let mut root_entries: Vec<(Vec<u8>, String)> = Vec::new();
+    for entry in &stored.roots {
+        let bytes = identity::parse_root_pubkey(&entry.pubkey)
+            .map_err(|e| format!("invalid enrolled root in {}: {e}", dir.join("roots.json").display()))?;
+        let tenant = if entry.tenant.is_empty() {
+            identity::fingerprint(&bytes)
+        } else {
+            entry.tenant.clone()
+        };
+        root_entries.push((bytes, tenant));
+    }
+    for spec in &opts.roots {
+        let bytes = resolve_root_bytes(spec, &cwd, home)?;
+        let fp = identity::fingerprint(&bytes);
+        if !root_entries.iter().any(|(b, _)| b == &bytes) {
+            root_entries.push((bytes.clone(), fp.clone()));
+            stored.roots.push(StoredRoot {
+                pubkey: identity::encode_root_pubkey(&bytes),
+                tenant: fp,
+            });
+            save_stored_roots(&dir, &stored)?;
+        }
+    }
+    if root_entries.is_empty() {
+        if let Ok(bytes) = resolve_root_bytes("local", &cwd, home) {
+            let fp = identity::fingerprint(&bytes);
+            root_entries.push((bytes.clone(), fp.clone()));
+            stored.roots.push(StoredRoot {
+                pubkey: identity::encode_root_pubkey(&bytes),
+                tenant: fp,
+            });
+            save_stored_roots(&dir, &stored)?;
+        }
+    }
+    if root_entries.is_empty() {
+        return Err(
+            "no mesh root enrolled; run 'pi-famulus mesh init' on this machine or pass '--root <pubkey>' (export on your root machine with 'pi-famulus mesh pubkey')"
+                .into(),
+        );
+    }
+    let mut tenants = EnrolledTenants::default();
+    let mut roots = Vec::with_capacity(root_entries.len());
+    for (bytes, tenant) in root_entries {
+        tenants
+            .enroll(&bytes, tenant)
+            .map_err(|_| "duplicate root enrollment".to_string())?;
+        roots.push(bytes);
+    }
+    let bind_str = opts
+        .bind
+        .as_deref()
+        .or(stored.bind.as_deref())
+        .unwrap_or(DEFAULT_RELAY_BIND);
+    let bind_addr: SocketAddr = bind_str
+        .parse()
+        .map_err(|e| format!("invalid relay bind address {bind_str:?}: {e}"))?;
+    let policy = RelayPolicy::new(MemberAuthenticator, InNetwork, tenants);
+    let options = Options {
+        limits: Limits::default(),
+        plaintext_endpoints: opts.plaintext_endpoints || stored.plaintext_endpoints.unwrap_or(false),
+    };
+    let sqlite_path = dir.join("relay.sqlite3");
+    let server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
+        .await
+        .map_err(|e| format!("relay preparation failed ({}): {e}", sqlite_path.display()))?;
+    let stop = stop_signal().map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("cannot bind relay on {bind_addr}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    {
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "{{\"listen\":\"{addr}\",\"spki_pin\":\"{}\"}}",
+            key.pin()
+        )
+        .map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+    eprintln!(
+        "pi-famulus relay listening on {addr} (spki_pin: {})\nConnect client: {}",
+        key.pin(),
+        connect_hint(addr, key.pin())
+    );
+    server.run(listener, stop).await.map_err(|e| e.to_string())
+}
+
 pub async fn serve_from_config(path: &Path) -> Result<(), String> {
     serve(path).await.map_err(|e| e.to_string())
 }
 
 async fn serve(path: &Path) -> io::Result<()> {
-    let invalid = || io::Error::other("missing or invalid relay config");
-    let path = path.canonicalize().map_err(|_| invalid())?;
-    let base = path.parent().ok_or_else(invalid)?;
-    let bytes = read_file(&path, MAX_CONFIG, false).map_err(|_| invalid())?;
-    let config: Config = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let path = path.canonicalize().map_err(|e| {
+        io::Error::new(e.kind(), format!("relay config {}: {e}", path.display()))
+    })?;
+    let base = path
+        .parent()
+        .ok_or_else(|| io::Error::other(format!("relay config {} has no parent directory", path.display())))?;
+    let bytes = read_file(&path, MAX_CONFIG, false).map_err(|e| {
+        io::Error::new(e.kind(), format!("cannot read relay config {}: {e}", path.display()))
+    })?;
+    let config: Config = serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::other(format!("parse relay config {}: {e}", path.display())))?;
     config.limits.validate()?;
-    if config.roots.is_empty()
-        || config.roots.len() > MAX_ROOTS
-        || config.sqlite.as_os_str().is_empty()
-    {
-        return Err(invalid());
+    if config.roots.is_empty() {
+        return Err(io::Error::other(format!(
+            "relay config {}: 'roots' must contain at least one root enrollment",
+            path.display()
+        )));
+    }
+    if config.roots.len() > MAX_ROOTS {
+        return Err(io::Error::other(format!(
+            "relay config {}: 'roots' exceeds maximum of {MAX_ROOTS}",
+            path.display()
+        )));
+    }
+    if config.sqlite.as_os_str().is_empty() {
+        return Err(io::Error::other(format!(
+            "relay config {}: 'sqlite' path must not be empty",
+            path.display()
+        )));
     }
 
     let mut tenants = EnrolledTenants::default();
     let mut roots = Vec::with_capacity(config.roots.len());
-    for entry in config.roots {
-        let invalid_root = || io::Error::other("invalid relay root enrollment");
-        let key =
-            read_file(&base.join(entry.root_spki), MAX_KEY, false).map_err(|_| invalid_root())?;
-        tenants
-            .enroll(&key, entry.tenant)
-            .map_err(|_| invalid_root())?;
+    for (idx, entry) in config.roots.into_iter().enumerate() {
+        let key = resolve_root_bytes(
+            &entry.root_spki.to_string_lossy(),
+            base,
+            base,
+        )
+        .map_err(|e| io::Error::other(format!("relay config {} roots[{idx}]: {e}", path.display())))?;
+        tenants.enroll(&key, entry.tenant).map_err(|_| {
+            io::Error::other(format!(
+                "relay config {} roots[{idx}]: invalid or duplicate root/tenant enrollment",
+                path.display()
+            ))
+        })?;
         roots.push(key);
     }
 
-    let key = RelayIdentity::load(&base.join(config.tls_key))?;
+    let key_path = base.join(&config.tls_key);
+    let key = RelayIdentity::load(&key_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "invalid relay TLS identity at {}: {e} (must be owner-only mode 0600 Ed25519 PKCS#8 DER)",
+                key_path.display()
+            ),
+        )
+    })?;
     let policy = RelayPolicy::new(MemberAuthenticator, InNetwork, tenants);
     let options = Options { limits: config.limits, plaintext_endpoints: config.plaintext_endpoints };
     let server = RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;

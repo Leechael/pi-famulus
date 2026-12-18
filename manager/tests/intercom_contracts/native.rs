@@ -479,7 +479,7 @@ fn exec_upgrade_restarts_the_bridge_from_its_configuration_and_reaps_predecessor
     let sent =
         sender.ok(json!({"op":"send","to":"pi/post-upgrade-target","body":"upgrade kept config"}));
     assert_eq!(target.event("deliver")["message_id"], sent["message_id"]);
-    let status = fixture.run(&["status", "--json"]);
+    let status = fixture.run(&["status", "--tools", "--json"]);
     assert_cli_ok(&status);
     let report: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(report["pid"], pid);

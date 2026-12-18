@@ -23,17 +23,86 @@ pub struct Cli {
     /// Never page output (else `PI_FAMULUS_PAGER` / `PAGER` / `less -FRX` on a TTY).
     #[usage(long, global, display_order = 2)]
     pub no_pager: bool,
+    /// Override the messaging bridge Unix socket path.
+    #[usage(long, global, hide)]
+    pub sock: Option<PathBuf>,
     #[usage(subcommand)]
     pub cmd: Sub,
 }
 
 #[derive(usage::Subcommands)]
-pub enum RelayAction {
-    /// Run a standalone pinned-TLS relay (does not start the manager).
-    Serve {
-        /// Required relay JSON configuration file.
+pub enum RelayRootAction {
+    /// List enrolled mesh roots.
+    #[usage(alias = "ls")]
+    List {
+        /// Relay data directory (default `<home>/relay`).
         #[usage(long)]
-        config: PathBuf,
+        dir: Option<PathBuf>,
+    },
+    /// Enroll a mesh root public key (file path, `pi-mesh-root-pub-v1...`, or `local`).
+    Add {
+        spec: String,
+        /// Optional tenant name (default: root fingerprint).
+        #[usage(long)]
+        tenant: Option<String>,
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Remove an enrolled mesh root by fingerprint prefix or tenant.
+    Rm {
+        target: String,
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(usage::Subcommands)]
+pub enum RelayAction {
+    /// Run a standalone pinned-TLS relay (zero-config by default; does not start the manager).
+    Serve {
+        /// Optional relay JSON configuration file (overrides zero-config defaults).
+        #[usage(long)]
+        config: Option<PathBuf>,
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+        /// Listen address (default `0.0.0.0:7443`).
+        #[usage(long)]
+        bind: Option<String>,
+        /// Enroll mesh root(s) on startup (`pi-mesh-root-pub-v1...`, DER file, or `local`).
+        #[usage(long = "root")]
+        roots: Vec<String>,
+        /// Allow plaintext webhook endpoints over the relay.
+        #[usage(long = "plaintext-endpoints")]
+        plaintext_endpoints: bool,
+    },
+    /// Initialize relay keys and directory without starting the listener.
+    Init {
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+        /// Default listen address to record (default `0.0.0.0:7443`).
+        #[usage(long)]
+        bind: Option<String>,
+        /// Enroll mesh root(s) (`pi-mesh-root-pub-v1...`, DER file, or `local`).
+        #[usage(long = "root")]
+        roots: Vec<String>,
+    },
+    /// Manage enrolled mesh roots for the zero-config relay.
+    Root {
+        #[usage(subcommand)]
+        action: RelayRootAction,
+    },
+    /// Show relay SPKI pin, enrolled roots, and client connect command.
+    Info {
+        /// Relay data directory (default `<home>/relay`).
+        #[usage(long)]
+        dir: Option<PathBuf>,
+        /// Machine-readable JSON on stdout.
+        #[usage(long)]
+        json: bool,
     },
 }
 
@@ -66,21 +135,88 @@ impl Sub {
 #[allow(clippy::large_enum_variant)]
 #[derive(usage::Subcommands)]
 pub enum Sub {
-    /// Cross-harness and cross-machine agent intercom client.
-    Intercom {
-        #[usage(flatten)]
-        options: crate::intercom::cli::Options,
+    /// Local mesh identity, invites, peers, and status.
+    #[usage(display_order = 148, help_heading = "Network")]
+    Mesh {
         #[usage(subcommand)]
-        action: crate::intercom::cli::Command,
+        action: crate::intercom::cli::MeshCommand,
     },
     /// External device messaging relay.
+    #[usage(display_order = 149, help_heading = "Network")]
     Relay {
         #[usage(subcommand)]
         action: RelayAction,
     },
-    /// Read or update runtime daemon configuration.
+    /// Reachable local and remote agent sessions.
+    #[usage(display_order = 150, help_heading = "Agents")]
+    Agents {
+        query: Option<String>,
+        #[usage(long)]
+        json: bool,
+        #[usage(long)]
+        offline: bool,
+        #[usage(long)]
+        harness: Option<String>,
+        #[usage(long)]
+        machine: Option<String>,
+        #[usage(long)]
+        cwd: Option<String>,
+    },
+    /// Send a message to a local or remote agent session.
+    #[usage(display_order = 151, help_heading = "Agents")]
+    Send {
+        to: String,
+        message: Vec<String>,
+        #[usage(long)]
+        reply_to: Option<String>,
+    },
+    /// Subscribe to a session's idle transition.
+    #[usage(display_order = 152, help_heading = "Agents")]
+    NotifyIdle {
+        to: String,
+        #[usage(long = "from")]
+        from: Option<String>,
+    },
+    /// Check an idle-notification subscription status.
+    #[usage(display_order = 153, help_heading = "Agents")]
+    IdleStatus {
+        subscription_id: String,
+    },
+    /// Manage published sessions and Herdr agent panes.
+    #[usage(display_order = 154, help_heading = "Agents")]
+    Session {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::SessionCommand,
+    },
+    /// Manage Herdr workspaces.
+    #[usage(display_order = 155, help_heading = "Agents")]
+    Workspace {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::WorkspaceCommand,
+    },
+    /// Codex integration hook and setup.
+    #[usage(display_order = 156, help_heading = "Agents")]
+    Codex {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::CodexCommand,
+    },
+    /// Inspect delivery status of a sent message by id.
+    #[usage(display_order = 157, help_heading = "Agents")]
+    Message {
+        id: String,
+    },
+    /// Read or update runtime daemon configuration (`max-load`, `mesh.listen`, `relay.url`, ...).
     #[usage(display_order = 165, help_heading = "Daemon")]
     Config { #[usage(subcommand)] action: ConfigAction },
+    /// Manage the background system service (launchd / systemd).
+    #[usage(display_order = 166, help_heading = "Daemon")]
+    Service {
+        #[usage(subcommand)]
+        action: crate::intercom::cli::ServiceCommand,
+    },
+    /// Hot-reload mesh and relay configuration in the running daemon.
+    #[usage(display_order = 167, help_heading = "Daemon")]
+    Reload,
     /// Version, protocol, uptime, sessions, task and agent counts.
     ///
     /// Never starts the daemon ("pi-famulus is not running", exit 1).
@@ -89,6 +225,12 @@ pub enum Sub {
         /// Machine-readable JSON on stdout.
         #[usage(long)]
         json: bool,
+        /// Query a remote machine's status report.
+        #[usage(long)]
+        machine: Option<String>,
+        /// Show tool-probe and messaging bridge status report.
+        #[usage(long)]
+        tools: bool,
     },
     /// Connected pi sessions (and gone ones that still run work).
     ///
@@ -207,6 +349,9 @@ pub enum Sub {
         /// Only events within this long (e.g. 30s, 10m, 2h).
         #[usage(long)]
         since: Option<String>,
+        /// Read messaging/delivery events instead of task events.
+        #[usage(long)]
+        messaging: bool,
         /// One raw JSON object per line.
         #[usage(long)]
         json: bool,

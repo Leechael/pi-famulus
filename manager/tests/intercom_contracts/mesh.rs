@@ -55,9 +55,8 @@ pub(crate) fn join_from(root: &Fixture, member: &Fixture, name: &str) {
 }
 
 fn daemon_status(fixture: &Fixture) -> Value {
-    let output = fixture.run(&["status", "--json"]);
-    assert_cli_ok(&output);
-    serde_json::from_slice(&output.stdout).unwrap()
+    let mut peer = Peer::new(UnixStream::connect(&fixture.sock).unwrap());
+    peer.ok(json!({"op":"status"}))["report"].clone()
 }
 
 pub(crate) fn wait_listening(fixture: &Fixture) -> String {
@@ -86,11 +85,17 @@ pub(crate) fn wait_peer_state(fixture: &Fixture, needle: &str) {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        if peers.iter().any(|peer| {
-            peer["state"]
-                .as_str()
-                .is_some_and(|state| state.starts_with(needle))
-        }) {
+        if (needle == "disconnected"
+            && status["mesh"]["liveSockets"] == 0
+            && peers
+                .iter()
+                .all(|peer| !peer["state"].as_str().is_some_and(|s| s.starts_with("connected"))))
+            || peers.iter().any(|peer| {
+                peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with(needle))
+            })
+        {
             return;
         }
         assert!(
@@ -311,11 +316,9 @@ fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
     assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
     let mut manager = manager_status_connection(&leaf);
     let status = manager.request_ok(json!({"type":"status"}));
-    assert_eq!(
-        status["messaging"],
-        json!({"state":"active","name":"fixture-host","connected_peers":1}),
-        "{status}"
-    );
+    assert_eq!(status["messaging"]["state"], "active", "{status}");
+    assert_eq!(status["messaging"]["name"], "fixture-host", "{status}");
+    assert_eq!(status["messaging"]["connected_peers"], 1, "{status}");
     let bridge = daemon_status(&leaf);
     for removed in ["relay", "relay_error", "relay_retry_at", "relay_conflicts", "server"] {
         assert!(bridge.get(removed).is_none(), "legacy status field {removed}: {bridge}");
@@ -1024,7 +1027,7 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
     assert_ne!(new, old);
     leaf.start();
     assert_eq!(wait_listening(&leaf), addr.to_string());
-    wait_peer_state(&root, "connected-outbound");
+    wait_peer_state(&root, "connected");
 
     let reply = caller.call(json!({"op":"status","machine":"leaf"}));
     assert!(reply["ok"] == true, "replacement must uniquely route by name: {reply}");
@@ -3996,11 +3999,17 @@ fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        if peers.iter().any(|peer| {
-            peer["state"]
-                .as_str()
-                .is_some_and(|state| state.starts_with(needle))
-        }) {
+        if (needle == "disconnected"
+            && status["mesh"]["liveSockets"] == 0
+            && peers
+                .iter()
+                .all(|peer| !peer["state"].as_str().is_some_and(|s| s.starts_with("connected"))))
+            || peers.iter().any(|peer| {
+                peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with(needle))
+            })
+        {
             return;
         }
         assert!(
@@ -4074,11 +4083,17 @@ fn wait_peer_state_for(fixture: &Fixture, needle: &str, budget: Duration) {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        if peers.iter().any(|peer| {
-            peer["state"]
-                .as_str()
-                .is_some_and(|state| state.starts_with(needle))
-        }) {
+        if (needle == "disconnected"
+            && status["mesh"]["liveSockets"] == 0
+            && peers
+                .iter()
+                .all(|peer| !peer["state"].as_str().is_some_and(|s| s.starts_with("connected"))))
+            || peers.iter().any(|peer| {
+                peer["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with(needle))
+            })
+        {
             return;
         }
         assert!(
@@ -4390,7 +4405,7 @@ fn removing_listen_stops_accepting_but_keeps_outbound() {
     root.stop();
     configure_mesh(
         &root,
-        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+        &format!("[mesh]\nlisten = ''\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
     );
     root.start();
     wait_peer_state(&root, "connected");
@@ -4652,9 +4667,12 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     assert!(status["mesh"].get("legacyRelay").is_none(), "{status}");
     let mut manager = manager_status_connection(&fixture);
     let manager_status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(manager_status["messaging"]["state"], "inactive", "{manager_status}");
+    assert_eq!(manager_status["messaging"]["name"], "fixture-host", "{manager_status}");
+    assert_eq!(manager_status["messaging"]["connected_peers"], 0, "{manager_status}");
     assert_eq!(
-        manager_status["messaging"],
-        json!({"state":"inactive","name":"fixture-host","connected_peers":0,"error":"mesh identity is missing"}),
+        manager_status["messaging"]["error"],
+        "mesh identity is missing",
         "{manager_status}"
     );
     assert!(

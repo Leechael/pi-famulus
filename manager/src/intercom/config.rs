@@ -1,10 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_MESH_PORT: u16 = 7447;
+pub const DEFAULT_MESH_LISTEN: &str = "0.0.0.0:7447";
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
-    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     pub server: String,
     pub token: String,
     pub name: String,
@@ -39,6 +47,14 @@ pub struct RelayConfig {
 }
 
 impl RelayConfig {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
         if !self.valid() {
             return None;
@@ -79,13 +95,35 @@ fn relay_section<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Relay
     Ok(Some(section))
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MeshConfig {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub listen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<MeshPeer>,
+    #[serde(default = "default_true", rename = "lanDiscovery")]
+    pub lan_discovery: bool,
+}
+
+impl Default for MeshConfig {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            peers: Vec::new(),
+            lan_discovery: true,
+        }
+    }
+}
+
+impl MeshConfig {
+    pub fn effective_listen(&self) -> &str {
+        match self.listen.as_deref() {
+            Some("") | Some("off") => "",
+            Some(addr) => addr,
+            None => DEFAULT_MESH_LISTEN,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -130,7 +168,7 @@ impl Default for Config {
         #[cfg(test)]
         let sock = home.join("pi-famulus/client.sock");
         Self {
-            enabled: false,
+            enabled: None,
             server: String::new(),
             token: String::new(),
             name: String::new(),
@@ -182,8 +220,10 @@ pub fn webhook_url_allowed(url: &str, secret: &str) -> Result<(), String> {
     }
 }
 fn validate_mesh(mesh: &MeshConfig) -> Result<(), String> {
-    if !mesh.listen.is_empty() && host_port(&mesh.listen).is_none() {
-        return Err(format!("mesh.listen {:?} must be host:port", mesh.listen));
+    if let Some(listen) = mesh.listen.as_deref() {
+        if !listen.is_empty() && listen != "off" && host_port(listen).is_none() {
+            return Err(format!("mesh.listen {listen:?} must be host:port (or \"off\" / \"\")"));
+        }
     }
     for (index, peer) in mesh.peers.iter().enumerate() {
         if host_port(&peer.address).is_none_or(|port| port == 0) {
@@ -245,6 +285,36 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
 }
 
 impl Config {
+    /// Whether messaging is effectively enabled: explicit `enabled` wins,
+    /// otherwise auto-enables when mesh keys, relay, localOnly, mcpListen,
+    /// or webhook endpoints are present.
+    pub fn effective_enabled(&self) -> bool {
+        match self.enabled {
+            Some(enabled) => enabled,
+            None => {
+                super::mesh::identity::has_mesh_identity(&self.state_dir)
+                    || self.local_only
+                    || self.relay.is_some()
+                    || !self.mcp_listen.is_empty()
+                    || !self.endpoints.is_empty()
+            }
+        }
+    }
+
+    pub fn effective_mesh_listen(&self) -> &str {
+        if self.local_only {
+            return "";
+        }
+        self.mesh
+            .as_ref()
+            .map(MeshConfig::effective_listen)
+            .unwrap_or(DEFAULT_MESH_LISTEN)
+    }
+
+    pub fn lan_discovery_enabled(&self) -> bool {
+        !self.local_only && self.mesh.as_ref().is_none_or(|mesh| mesh.lan_discovery)
+    }
+
     /// The configured device name, or the hostname when none is set.
     pub fn display_name(&self) -> String {
         if self.name.is_empty() {
@@ -492,7 +562,7 @@ pub fn generated_mcp_token(dir: &Path) -> Result<String, String> {
     }
     Ok(token.into())
 }
-pub fn private_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -502,7 +572,7 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
     }
     builder.create(path).map_err(|error| error.to_string())
 }
-fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -871,8 +941,8 @@ mod tests {
 
         let mut config = Config {
             mesh: Some(MeshConfig {
-                listen: "not-an-address".into(),
-                peers: Vec::new(),
+                listen: Some("not-an-address".into()),
+                ..MeshConfig::default()
             }),
             ..Config::default()
         };
@@ -880,31 +950,34 @@ mod tests {
         assert!(error.contains("mesh.listen"), "{error}");
 
         config.mesh = Some(MeshConfig {
-            listen: "127.0.0.1:7443".into(),
+            listen: Some("127.0.0.1:7443".into()),
             peers: vec![MeshPeer {
                 address: String::new(),
                 key: String::new(),
             }],
+            ..MeshConfig::default()
         });
         let error = config.validate().unwrap_err();
         assert!(error.contains("mesh.peers[0].address"), "{error}");
 
         config.mesh = Some(MeshConfig {
-            listen: String::new(),
+            listen: Some(String::new()),
             peers: vec![MeshPeer {
                 address: "192.0.2.1:9".into(),
                 key: "zz".into(),
             }],
+            ..MeshConfig::default()
         });
         let error = config.validate().unwrap_err();
         assert!(error.contains("mesh.peers[0].key"), "{error}");
 
         config.mesh = Some(MeshConfig {
-            listen: "127.0.0.1:7443".into(),
+            listen: Some("127.0.0.1:7443".into()),
             peers: vec![MeshPeer {
                 address: "192.0.2.1:9".into(),
                 key: String::new(),
             }],
+            ..MeshConfig::default()
         });
         assert!(config.validate().is_ok());
         assert!(Config::default().mesh.is_none());
@@ -926,11 +999,12 @@ mod tests {
         for key in [long_key.as_str(), short_key.as_str()] {
             let config = Config {
                 mesh: Some(MeshConfig {
-                    listen: String::new(),
+                    listen: Some(String::new()),
                     peers: vec![MeshPeer {
                         address: "host:9".into(),
                         key: key.into(),
                     }],
+                    ..MeshConfig::default()
                 }),
                 ..Config::default()
             };
@@ -939,7 +1013,7 @@ mod tests {
         }
         let mut config = Config {
             mesh: Some(MeshConfig {
-                listen: String::new(),
+                listen: Some(String::new()),
                 peers: vec![
                     MeshPeer {
                         address: "host:9".into(),
@@ -950,6 +1024,7 @@ mod tests {
                         key: String::new(),
                     },
                 ],
+                ..MeshConfig::default()
             }),
             ..Config::default()
         };
@@ -958,5 +1033,30 @@ mod tests {
         config.mesh.as_mut().unwrap().peers[1].address = "host".into();
         let error = config.validate().unwrap_err();
         assert!(error.contains("host:port"), "{error}");
+    }
+
+    #[test]
+    fn effective_enabled_auto_enables_on_mesh_identity_and_defaults_listen_to_7447() {
+        let dir = crate::relay::tests::TempDir::new();
+        let mut cfg = Config {
+            state_dir: dir.0.clone(),
+            ..Config::default()
+        };
+        assert!(!cfg.effective_enabled());
+        assert_eq!(cfg.effective_mesh_listen(), DEFAULT_MESH_LISTEN);
+
+        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
+        std::fs::write(dir.0.join("mesh/mesh-membership.bin"), b"stub").unwrap();
+        assert!(cfg.effective_enabled());
+
+        cfg.enabled = Some(false);
+        assert!(!cfg.effective_enabled());
+
+        cfg.enabled = None;
+        cfg.mesh = Some(MeshConfig {
+            listen: Some("off".into()),
+            ..MeshConfig::default()
+        });
+        assert_eq!(cfg.effective_mesh_listen(), "");
     }
 }

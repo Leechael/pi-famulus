@@ -77,85 +77,56 @@ sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extensio
 
 ## Mesh identity and LAN connectivity
 
-Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowercase hex SHA-256 of the device or root DER SPKI (64 characters).
+Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowercase hex SHA-256 of the device or root DER SPKI (64 characters). Once mesh keys exist on disk, any running `pi-famulus` instance automatically starts the mesh on `0.0.0.0:7447` (unless `messaging.enabled` is explicitly `false`), detects and records host & peer IPs (`mesh-peers.json`), and discovers LAN peers via UDP multicast `239.255.74.47:7447`.
 
 ```bash
-pi-famulus intercom mesh create [--name NAME]
-pi-famulus intercom mesh invite [--ttl 24h] [--json]   # token on stdout; invite id on stderr
-pi-famulus intercom mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument is stored in shell history
-# First credential lasts at most 24h; connect to the root machine before it expires
-pi-famulus intercom mesh status [--json]
-pi-famulus intercom mesh export-root <path|'-'> [--passphrase-file FILE]
-pi-famulus intercom mesh import-root <path|'-'> [--passphrase-file FILE]
-pi-famulus intercom mesh revoke <fingerprint>
-pi-famulus intercom mesh revoke --invite <id>
-pi-famulus intercom mesh leave --yes [--forget-root] [--force]
+pi-famulus mesh init [--name NAME]            # alias: create
+pi-famulus mesh invite [--ttl 24h] [--json]   # self-contained token (LAN IPs + optional relay)
+pi-famulus mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument is stored in shell history
+pi-famulus mesh status [--json]               # identity, live peers, recorded IPs, relay status
+pi-famulus mesh pubkey [--format text|hex|der] [--out PATH]
+pi-famulus mesh peers ls|add|rm [ADDR]        # manage configured/recorded peers
+pi-famulus mesh reconnect                     # wake mesh dialers & relay immediately
+pi-famulus mesh relay set <url> --pin <hex>   # configure relay & hot-reload
+pi-famulus mesh relay clear                   # remove relay config & hot-reload
+pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE]
+pi-famulus mesh import-root <path|'-'> [--passphrase-file FILE]
+pi-famulus mesh revoke <name|fingerprint>
+pi-famulus mesh revoke --invite <id>
+pi-famulus mesh leave --yes [--forget-root] [--force]
 ```
 
 Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
 
-### Two-machine walkthrough
+### Two-step LAN walkthrough
 
-On the machine that will accept connections, create the mesh, record its **device** fingerprint, and create an invite:
-
-```bash
-pi-famulus intercom mesh create --name root
-ROOT_DEVICE=$(pi-famulus intercom mesh status --json | jq -r .device)
-pi-famulus intercom mesh invite --ttl 24h > invite.txt
-printf '%s\n' "$ROOT_DEVICE"
-```
-
-Transfer `invite.txt` and `ROOT_DEVICE` securely to the second machine. The invite is a secret. On that machine, join without putting the token in shell history:
+On the root machine:
 
 ```bash
-pi-famulus intercom mesh join - --name leaf < invite.txt
+pi-famulus mesh init --name root
+pi-famulus mesh invite --ttl 24h > invite.txt
 ```
 
-Then enable messaging and configure the accepting machine's reachable LAN address as `mesh.listen`:
-
-```json
-{
-  "messaging": {
-    "enabled": true,
-    "name": "root",
-    "mesh": { "listen": "192.168.1.10:7447", "peers": [] }
-  }
-}
-```
-
-On the joining machine, configure that address and pin it with the root machine's **device** fingerprint (the `.device` value above, not the `.mesh` root fingerprint):
-
-```json
-{
-  "messaging": {
-    "enabled": true,
-    "name": "leaf",
-    "mesh": {
-      "listen": "",
-      "peers": [
-        { "address": "192.168.1.10:7447", "key": "<ROOT_DEVICE>" }
-      ]
-    }
-  }
-}
-```
-
-Finish or stop running work before restarting the manager to load daemon-owned messaging changes, and reload the extension after changing `messaging.enabled`. Verify identity/configuration on each machine, then verify the live bridge:
+Transfer `invite.txt` securely to the second machine (the token is a secret and embeds the root's LAN addresses and any configured relay):
 
 ```bash
-pi-famulus intercom mesh status --json
-pi-famulus status --json | jq '.messaging'
+pi-famulus mesh join - --name leaf < invite.txt
 ```
 
-The live status becomes `active`; `connected_peers` becomes at least `1` after the link is admitted. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
+Both `pi-famulus` daemons auto-start the mesh on `0.0.0.0:7447` (explicit error on bind conflict), discover/exchange endpoints, and connect automatically. Verify status with:
+
+```bash
+pi-famulus mesh status
+pi-famulus status --json | jq '{messaging, network}'
+```
 
 ## Messaging status
 
-Messaging is disabled by default. Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
+Messaging auto-enables once mesh keys exist (or set `messaging.enabled: true` / `pi-famulus config set messaging.enabled true`). Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
 
-`pi-famulus status --json` exposes `messaging.state`, `messaging.connected_peers`, and `messaging.error` when the bridge or mesh fails to start or bind. `/famulus` shows those failures; disabled messaging is not an error. If leftover hosted keys are set, `pi-famulus intercom status --json` lists the ignored key names in its top-level `legacyRelayIgnored` array.
+`pi-famulus status --json` exposes `messaging` and `network` (`mesh`, `relay`, `peers`, `remote_sessions`). `/famulus` and `pi-famulus top` (`5 network` tab) display live mesh/relay state and errors.
 
-`pi-famulus intercom send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link. For a webhook hosted by a mesh peer, `accepted` means the host queued the POST, not that the endpoint received it; the final outcome is reported as a delivery receipt.
+`pi-famulus send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link. For a webhook hosted by a mesh peer, `accepted` means the host queued the POST, not that the endpoint received it; the final outcome is reported as a delivery receipt.
 
 ## Quick reference
 
@@ -482,9 +453,7 @@ Prints `task_id=sh_… pid=12345`.
 
 ## External relay
 
-`pi-famulus relay serve --config /path/to/relay.json` starts a standalone
-Rust relay, not the manager. See [Standalone relay and hosted policy](relay-policy.md)
-for the required TLS identity, root enrollment, SQLite path, limits, and SPKI pin.
+`pi-famulus relay serve` starts a standalone Rust relay immediately with zero configuration (defaulting to `<home>/relay`, `0.0.0.0:7443`, auto-generated Ed25519 TLS key, SQLite store, and auto-enrolled local mesh root when present). Pass `--config /path/to/relay.json` to supply explicit policy/limits. Use `pi-famulus relay init`, `pi-famulus relay root ls|add|rm`, and `pi-famulus relay info` to inspect or manage roots. See [Standalone relay and hosted policy](relay-policy.md).
 
 ## Daemon
 

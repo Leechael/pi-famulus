@@ -49,15 +49,139 @@ pub fn bridge_config(home: &std::path::Path) -> Result<Config, String> {
         return Err(format!("disabled by {DISABLE_ENV}"));
     }
     let config = Config::load(home, &cli::Options::without_overrides())?;
-    if !config.enabled {
+    if !config.effective_enabled() {
         return Err(
-            "disabled by messaging.enabled; set messaging.enabled=true to enable messaging".into(),
+            "disabled by messaging.enabled; set messaging.enabled=true or create a mesh identity to enable messaging".into(),
         );
     }
     if cfg!(windows) {
         return Err("intercom native adapters support Linux/macOS only".into());
     }
     Ok(config)
+}
+
+pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> crate::proto::NetworkStatusOk {
+    let cfg = Config::load(home, &cli::Options::without_overrides()).unwrap_or_default();
+    let name = cfg.display_name();
+    let machine = format!("{name}@{}", config::hostname());
+    let mesh_dir = cfg.state_dir.join("mesh");
+    let loaded = mesh::identity::load_mesh(&mesh_dir);
+    let (mesh_id, device_fp, is_root, cred_kind, not_after, reason) = match loaded {
+        mesh::identity::MeshIdentity::Ready(l) => (
+            mesh::identity::fingerprint(&l.root_spki),
+            mesh::identity::fingerprint(l.device.spki()),
+            l.root.is_some(),
+            match l.kind {
+                mesh::identity::CredentialKind::First => "first".into(),
+                mesh::identity::CredentialKind::Member => "member".into(),
+            },
+            Some(l.not_after),
+            String::new(),
+        ),
+        mesh::identity::MeshIdentity::Absent => (
+            String::new(),
+            String::new(),
+            false,
+            String::new(),
+            None,
+            "absent".into(),
+        ),
+        mesh::identity::MeshIdentity::Corrupt(r) => (
+            String::new(),
+            String::new(),
+            false,
+            String::new(),
+            None,
+            format!("corrupt: {r}"),
+        ),
+    };
+    let book = mesh::peers::load_peers(&cfg.state_dir);
+    let static_peers = cfg.mesh.as_ref().map(|m| m.peers.clone()).unwrap_or_default();
+    let targets = mesh::peers::merged_dial_targets(&static_peers, &book, &device_fp);
+    let peers = targets
+        .into_iter()
+        .map(|t| {
+            let recorded = book.peers.iter().find(|r| {
+                (!t.peer.key.is_empty() && r.fingerprint.eq_ignore_ascii_case(&t.peer.key))
+                    || r.addresses.iter().any(|a| a.addr == t.peer.address)
+            });
+            let all_addrs = recorded
+                .map(|r| {
+                    r.addresses
+                        .iter()
+                        .map(|a| crate::proto::PeerAddrInfo {
+                            addr: a.addr.clone(),
+                            source: a.source.clone(),
+                            last_seen_ms: a.last_seen_ms,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            crate::proto::PeerDetailStatus {
+                name: t.name,
+                fingerprint: t.peer.key.clone(),
+                address: t.peer.address,
+                all_addrs,
+                source: t.source,
+                state: "offline".into(),
+                reason: String::new(),
+                pinned: !t.peer.key.is_empty(),
+                configured: t.configured,
+                last_seen_ms: t.last_seen_ms,
+                retry_at_ms: None,
+                remote_sessions: 0,
+            }
+        })
+        .collect();
+    let relay = match &cfg.relay {
+        Some(config::RelaySection::Valid(r)) => Some(crate::proto::RelayDetailStatus {
+            url: r.url().to_string(),
+            pin: r.key().to_string(),
+            state: "offline".into(),
+            reason: String::new(),
+            retry_at_ms: None,
+        }),
+        Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
+            url: String::new(),
+            pin: String::new(),
+            state: "disabled".into(),
+            reason: "InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin".into(),
+            retry_at_ms: None,
+        }),
+        None => None,
+    };
+    let disabled = bridge_error.starts_with("disabled by");
+    let state = if cfg.local_only {
+        "localOnly"
+    } else if disabled || bridge_error.is_empty() {
+        "inactive"
+    } else {
+        "unavailable"
+    };
+    crate::proto::NetworkStatusOk {
+        enabled: cfg.effective_enabled(),
+        state: state.into(),
+        local_only: cfg.local_only,
+        name,
+        machine,
+        error: if disabled { String::new() } else { bridge_error.to_string() },
+        mesh: Some(crate::proto::MeshDetailStatus {
+            state: "inactive".into(),
+            reason,
+            mesh_id,
+            device_fp,
+            is_root,
+            credential_kind: cred_kind,
+            credential_not_after_ms: not_after,
+            renewal_due_at_ms: None,
+            listen: cfg.effective_mesh_listen().to_string(),
+            advertised_addrs: Vec::new(),
+            lan_discovery: if cfg.lan_discovery_enabled() { "enabled".into() } else { "off".into() },
+        }),
+        relay,
+        peers,
+        remote_sessions: Vec::new(),
+    }
 }
 pub use deliveries::CarriedInjection;
 /// Injection dedup entries carried across an in-place upgrade; the next `start`
@@ -353,41 +477,248 @@ impl Running {
     }
 }
 impl Runtime {
-    /// User-facing mesh state, connected peers, and any startup/listener error.
-    pub fn messaging_status(&self) -> (&'static str, usize, String) {
-        if self.cfg.local_only {
-            return ("localOnly", 0, String::new());
-        }
-        let state = self.state.lock().unwrap();
-        let mesh = &state.mesh;
-        if mesh.state == "active" {
-            let error = if mesh.listener.starts_with("bind failed:") {
-                format!("mesh listener {}", mesh.listener)
+    /// User-facing mesh & relay state, connected peers, and any startup/listener error.
+    pub fn messaging_status(&self) -> crate::proto::MessagingStatus {
+        let name = self.cfg.display_name();
+        let (relay_url, relay_invalid) = match &self.cfg.relay {
+            Some(config::RelaySection::Valid(r)) => (r.url().to_string(), false),
+            Some(config::RelaySection::Invalid(_)) => (String::new(), true),
+            None => (String::new(), false),
+        };
+        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status) = {
+            let state = self.state.lock().unwrap();
+            let mesh = &state.mesh;
+            let relay_status = state.incoming.replay.relay_status;
+            if self.cfg.local_only {
+                ("localOnly".to_string(), 0, 0, None, String::new(), false, relay_status)
+            } else if mesh.state == "active" {
+                let bind_failed = mesh.listener.starts_with("bind failed:");
+                let err = if bind_failed {
+                    format!("mesh listener {}", mesh.listener)
+                } else {
+                    String::new()
+                };
+                (
+                    "active".to_string(),
+                    mesh.mesh_links,
+                    mesh.peers.len(),
+                    mesh.bound_port,
+                    err,
+                    bind_failed,
+                    relay_status,
+                )
             } else {
-                String::new()
-            };
-            ("active", mesh.mesh_links, error)
+                let (err, fatal) = match mesh.reason.as_str() {
+                    "" => (String::new(), false),
+                    "absent" => ("mesh identity is missing".into(), false),
+                    reason => (format!("mesh identity unavailable: {reason}"), true),
+                };
+                ("inactive".to_string(), 0, mesh.peers.len(), None, err, fatal, relay_status)
+            }
+        };
+        let relay_state = if self.cfg.relay.is_none() {
+            "off".to_string()
+        } else if relay_status.state.is_empty() {
+            "starting".to_string()
         } else {
-            let error = match mesh.reason.as_str() {
-                "" => String::new(),
-                "absent" => "mesh identity is missing".into(),
-                reason => format!("mesh identity unavailable: {reason}"),
+            relay_status.state.to_string()
+        };
+        let relay_reason = if relay_invalid {
+            "InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin".to_string()
+        } else {
+            relay_status.reason.to_string()
+        };
+        let overall = if self.cfg.local_only {
+            "localOnly"
+        } else if mesh_state == "active" || relay_state == "connected" {
+            "active"
+        } else if relay_invalid || mesh_fatal {
+            "unavailable"
+        } else {
+            "inactive"
+        };
+        let error = if !mesh_error.is_empty() {
+            mesh_error
+        } else if relay_invalid || matches!(relay_state.as_str(), "disabled" | "retrying") {
+            relay_reason.clone()
+        } else {
+            String::new()
+        };
+        let listen = self.cfg.effective_mesh_listen().to_string();
+        let advertised_addrs = if mesh_state == "active" {
+            mesh::net::advertised_addrs(&listen, bound_port)
+        } else {
+            Vec::new()
+        };
+        crate::proto::MessagingStatus {
+            state: overall.into(),
+            name,
+            connected_peers,
+            error,
+            mesh_state,
+            listen,
+            advertised_addrs,
+            known_peers,
+            relay_state,
+            relay_url,
+            relay_reason,
+        }
+    }
+
+    pub async fn network_status(&self) -> crate::proto::NetworkStatusOk {
+        let summary = self.messaging_status();
+        let rows = self.directory().await;
+        let book = mesh::peers::load_peers(&self.cfg.state_dir);
+        let mesh_dir = self.cfg.state_dir.join("mesh");
+        let (mesh_id_hex, device_fp, is_root, cred_kind, not_after, renewal_due, lan_discovery, peers_live) = {
+            let state = self.state.lock().unwrap();
+            let mesh = &state.mesh;
+            let loaded = mesh::identity::load_mesh(&mesh_dir);
+            let (mid, dfp) = match &loaded {
+                mesh::identity::MeshIdentity::Ready(l) => (
+                    mesh::identity::fingerprint(&l.root_spki),
+                    mesh::identity::fingerprint(l.device.spki()),
+                ),
+                _ => (String::new(), String::new()),
             };
-            ("inactive", 0, error)
+            (
+                mid,
+                dfp,
+                mesh.is_root,
+                mesh.local_kind.clone().unwrap_or_default(),
+                mesh.local_not_after,
+                mesh.renewal_due_at,
+                mesh.lan_discovery.clone(),
+                mesh.peers.clone(),
+            )
+        };
+        let mut remote_counts: HashMap<String, usize> = HashMap::new();
+        let mut remote_sessions = Vec::new();
+        for row in &rows {
+            let machine_id = str_field(row, "machine_id");
+            if machine_id.is_empty() || machine_id == self.machine {
+                continue;
+            }
+            let machine_name = str_field(row, "machine_name");
+            let via = if row["via_relay"].as_bool().unwrap_or(false) {
+                "relay"
+            } else {
+                "mesh"
+            };
+            *remote_counts.entry(machine_name.to_string()).or_default() += 1;
+            remote_sessions.push(crate::proto::RemoteSessionStatus {
+                id: str_field(row, "id").to_string(),
+                name: str_field(row, "name").to_string(),
+                harness: str_field(row, "harness").to_string(),
+                machine_id: machine_id.to_string(),
+                machine_name: machine_name.to_string(),
+                status: str_field(row, "status").to_string(),
+                cwd: str_field(row, "cwd").to_string(),
+                via: via.into(),
+            });
+        }
+        let mut peers = Vec::new();
+        for p in &peers_live {
+            let recorded = book.peers.iter().find(|r| {
+                (!p.fingerprint.is_empty() && r.fingerprint.eq_ignore_ascii_case(&p.fingerprint))
+                    || r.addresses.iter().any(|a| a.addr == p.address)
+            });
+            let all_addrs = recorded
+                .map(|r| {
+                    r.addresses
+                        .iter()
+                        .map(|a| crate::proto::PeerAddrInfo {
+                            addr: a.addr.clone(),
+                            source: a.source.clone(),
+                            last_seen_ms: a.last_seen_ms,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let source = recorded
+                .and_then(|r| r.addresses.iter().find(|a| a.addr == p.address).map(|a| a.source.clone()))
+                .unwrap_or_else(|| if p.configured { "config".into() } else { String::new() });
+            let last_seen_ms = recorded.and_then(|r| {
+                r.last_connected_ms.or_else(|| r.addresses.first().map(|a| a.last_seen_ms))
+            });
+            let remote_count = if p.name.is_empty() {
+                0
+            } else {
+                remote_counts.get(&p.name).copied().unwrap_or(0)
+            };
+            peers.push(crate::proto::PeerDetailStatus {
+                name: p.name.clone(),
+                fingerprint: p.fingerprint.clone(),
+                address: p.address.clone(),
+                all_addrs,
+                source,
+                state: p.state.clone(),
+                reason: p.reason.clone(),
+                pinned: p.pinned,
+                configured: p.configured,
+                last_seen_ms,
+                retry_at_ms: p.retry_at_ms,
+                remote_sessions: remote_count,
+            });
+        }
+        let relay = match &self.cfg.relay {
+            Some(config::RelaySection::Valid(r)) => {
+                let rs = self.state.lock().unwrap().incoming.replay.relay_status;
+                Some(crate::proto::RelayDetailStatus {
+                    url: r.url().to_string(),
+                    pin: r.key().to_string(),
+                    state: summary.relay_state.clone(),
+                    reason: summary.relay_reason.clone(),
+                    retry_at_ms: rs.retry_at,
+                })
+            }
+            Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
+                url: String::new(),
+                pin: String::new(),
+                state: "disabled".into(),
+                reason: summary.relay_reason.clone(),
+                retry_at_ms: None,
+            }),
+            None => None,
+        };
+        crate::proto::NetworkStatusOk {
+            enabled: self.cfg.effective_enabled(),
+            state: summary.state.clone(),
+            local_only: self.cfg.local_only,
+            name: summary.name.clone(),
+            machine: self.machine.clone(),
+            error: summary.error.clone(),
+            mesh: Some(crate::proto::MeshDetailStatus {
+                state: summary.mesh_state.clone(),
+                reason: self.state.lock().unwrap().mesh.reason.clone(),
+                mesh_id: mesh_id_hex,
+                device_fp,
+                is_root,
+                credential_kind: cred_kind,
+                credential_not_after_ms: not_after,
+                renewal_due_at_ms: renewal_due,
+                listen: summary.listen.clone(),
+                advertised_addrs: summary.advertised_addrs.clone(),
+                lan_discovery,
+            }),
+            relay,
+            peers,
+            remote_sessions,
         }
     }
     /// Skip the current mesh dial backoff and attempt configured peers now.
     pub fn mesh_is_inactive(&self) -> bool {
-        self.state.lock().unwrap().mesh.state != "active"
+        self.state.lock().unwrap().mesh.state != "active" && self.cfg.relay.is_none()
     }
 
     pub fn mesh_reconnect_now(&self) {
-        let mesh = {
+        let (wake, peers_wake) = {
             let mut state = self.state.lock().unwrap();
             state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
-            state.mesh.wake.clone()
+            (state.mesh.wake.clone(), state.mesh.peers_wake.clone())
         };
-        mesh.notify_waiters();
+        peers_wake.notify_waiters();
+        wake.notify_waiters();
     }
     /// Stop admitting work and settle idle watches as `unavailable` while
     /// the native bridges and the watching processes are still alive; only
@@ -402,7 +733,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     cfg.validate()?;
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
-    let mesh_cfg = mesh::transport::mesh_configured(&cfg);
     let identity = Identity::load(&cfg.state_dir)?;
     let mut mcp_token_error = None;
     if !cfg.mcp_listen.is_empty() && cfg.mcp_token.trim().is_empty() {
@@ -509,17 +839,15 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         let mut state = runtime.state.lock().unwrap();
         state.mesh.stamp = mesh_snapshot.stamp.clone();
         state.mesh.local_not_after = mesh_snapshot.not_after;
-        if mesh_cfg {
-            if runtime.cfg.local_only {
-                state.mesh.state = "inactive".into();
-                state.mesh.reason = "local_only".into();
-            } else if mesh_snapshot.local.is_none() {
-                state.mesh.state = "inactive".into();
-                state.mesh.reason = mesh_snapshot.reason.into();
-            }
+        if runtime.cfg.local_only {
+            state.mesh.state = "inactive".into();
+            state.mesh.reason = "local_only".into();
+        } else if mesh_snapshot.local.is_none() {
+            state.mesh.state = "inactive".into();
+            state.mesh.reason = mesh_snapshot.reason.into();
         }
     }
-    if mesh_cfg && !runtime.cfg.local_only {
+    if !runtime.cfg.local_only {
         let rt = runtime.clone();
         running.tasks.push(tokio::spawn(async move {
             mesh::transport::supervise(rt).await;
@@ -574,7 +902,9 @@ impl Runtime {
         let mut remote = Vec::with_capacity(routed.len());
         for (link_id, row) in routed {
             if plaintext_target(&row)
-                && !row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| self.clock.now_ms() < end)
+                && row["endpoint_expires_at_ms"]
+                    .as_u64()
+                    .is_none_or(|end| self.clock.now_ms() >= end)
             {
                 continue;
             }
@@ -1149,7 +1479,7 @@ impl Runtime {
         {
             let state = self.state.lock().unwrap();
             let ingress = &state.incoming.replay;
-            if mesh::transport::mesh_configured(&self.cfg) || ingress.unavailable || ingress.direct_only_fallback {
+            if mesh::transport::mesh_configured(&self.cfg) || mesh::identity::has_mesh_identity(&self.cfg.state_dir) || ingress.unavailable || ingress.direct_only_fallback {
                 report["mesh"] = state.mesh.report();
                 if ingress.direct_only_fallback {
                     report["mesh"]["ingressError"] = json!("durable ingress unavailable; using direct-only dedup until restart");
@@ -1674,8 +2004,10 @@ mod tests {
 
     #[test]
     fn hosted_messaging_defaults_to_disabled() {
-        let cfg = serde_json::to_value(Config::default()).unwrap();
-        assert_eq!(cfg["enabled"], false);
+        let def = Config::default();
+        assert!(!def.effective_enabled());
+        let cfg = serde_json::to_value(&def).unwrap();
+        assert!(cfg["enabled"].is_null());
     }
 
 }

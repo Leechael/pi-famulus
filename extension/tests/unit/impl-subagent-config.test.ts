@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_SUBAGENT_CONFIG,
+  effectiveMessagingEnabled,
   loadConfig,
   MAX_TIMER_DELAY_MS,
   resolveSubagentConfig,
@@ -32,9 +33,22 @@ describe("messaging opt-in config", () => {
   ])("requires the literal enabled boolean: %j", (raw, enabled) => {
     const home = mkdtempSync(join(tmpdir(), "famulus-msg-cfg-"));
     try {
-      expect(loadConfig(home).messaging?.enabled).toBe(false);
+      expect(effectiveMessagingEnabled(home, loadConfig(home))).toBe(false);
       writeFileSync(join(home, "config.json"), JSON.stringify(raw));
-      expect(loadConfig(home).messaging?.enabled).toBe(enabled);
+      expect(effectiveMessagingEnabled(home, loadConfig(home))).toBe(enabled);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-enables messaging once mesh keys exist unless explicitly disabled", () => {
+    const home = mkdtempSync(join(tmpdir(), "famulus-msg-auto-"));
+    try {
+      mkdirSync(join(home, "mesh"), { recursive: true });
+      writeFileSync(join(home, "mesh", "device.pkcs8"), "dummy");
+      expect(effectiveMessagingEnabled(home, loadConfig(home))).toBe(true);
+      writeFileSync(join(home, "config.json"), JSON.stringify({ messaging: { enabled: false } }));
+      expect(effectiveMessagingEnabled(home, loadConfig(home))).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

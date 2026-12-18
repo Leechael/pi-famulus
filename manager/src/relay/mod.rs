@@ -2,7 +2,10 @@ pub mod store;
 
 mod admission;
 mod config;
-pub use config::{serve_from_config, RelayIdentity};
+pub use config::{
+    info_relay, init_relay, manage_roots, serve_from_config, serve_with_options, RelayIdentity,
+    RelayServeOptions,
+};
 #[cfg(feature = "test-clock")]
 #[doc(hidden)]
 pub mod conformance;

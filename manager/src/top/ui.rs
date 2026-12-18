@@ -576,7 +576,7 @@ pub fn overview_rows(state: &TopState, w: usize) -> Vec<Vec<Span<'static>>> {
 }
 
 fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
-    let block = panel_box(BOX_KINDS).title(Line::from(lead(BOX_KINDS, titled_seg(BOX_KINDS, "", "load"))));
+    let block = panel_box(BOX_KINDS).title(Line::from(lead(BOX_KINDS, titled_seg(BOX_KINDS, "", "load & network"))));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let w = inner.width as usize;
@@ -590,12 +590,50 @@ fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
         h.ncpu,
     );
     let line2 = format!(
-        " shells {} running  {} queued(load)  {} reniced   [ ] maxLoad  N nice/admit",
+        " shells {} running  {} queued(load)  {} reniced",
         h.shells_running, h.shells_queued, h.shells_reniced,
     );
+    let (mesh_text, mesh_color) = match state.network.as_ref().and_then(|n| n.mesh.as_ref()) {
+        Some(m) if !m.reason.is_empty() && m.state != "active" => (
+            format!(" mesh  {}: {}", m.state, m.reason),
+            ERR,
+        ),
+        Some(m) => {
+            let peers = state
+                .network
+                .as_ref()
+                .map(|n| n.peers.iter().filter(|p| p.state.starts_with("connected")).count())
+                .unwrap_or(0);
+            let listen = if m.listen.is_empty() { "-" } else { &m.listen };
+            let c = if m.state == "active" { OK } else { MUTED };
+            (format!(" mesh  {} ({peers} peers · {listen})", m.state), c)
+        }
+        None => match &h.messaging {
+            Some(m) if !m.error.is_empty() => (format!(" mesh  {}: {}", m.state, m.error), ERR),
+            Some(m) => (
+                format!(" mesh  {} ({} peers)", m.state, m.connected_peers),
+                if m.state == "active" { OK } else { MUTED },
+            ),
+            None => (" mesh  -".to_string(), DIM),
+        },
+    };
+    let (relay_text, relay_color) = match state.network.as_ref().and_then(|n| n.relay.as_ref()) {
+        Some(r) if r.state == "connected" => (format!(" relay connected · {}", r.url), OK),
+        Some(r) if !r.reason.is_empty() => (format!(" relay {}: {}", r.state, r.reason), WARN),
+        Some(r) => (format!(" relay {} · {}", r.state, r.url), MUTED),
+        None => match &h.messaging {
+            Some(m) if !m.relay_state.is_empty() && m.relay_state != "off" => {
+                let c = if m.relay_state == "connected" { OK } else { WARN };
+                (format!(" relay {}", m.relay_state), c)
+            }
+            _ => (" relay off".to_string(), DIM),
+        },
+    };
     let lines = vec![
         Line::from(fit_spans(vec![sp(fg(TEXT), line1)], w)),
         Line::from(fit_spans(vec![sp(fg(MUTED), line2)], w)),
+        Line::from(fit_spans(vec![sp(fg(mesh_color), mesh_text)], w)),
+        Line::from(fit_spans(vec![sp(fg(relay_color), relay_text)], w)),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -677,12 +715,13 @@ fn tab_segments(state: &TopState) -> (Vec<Span<'static>>, Vec<(u16, u16, TabHit)
     let mut spans = vec![sp(fg(BOX_MAIN), "─")];
     let mut hits = Vec::new();
     let mut x = 2usize; // after the corner and the lead dash
-    for (i, tab) in [Tab::Tree, Tab::Agents, Tab::Tasks, Tab::Events].into_iter().enumerate() {
+    for (i, tab) in [Tab::Tree, Tab::Agents, Tab::Tasks, Tab::Events, Tab::Network].into_iter().enumerate() {
         let (name, count) = match tab {
             Tab::Tree => ("tree", Some(state.count_tab(Tab::Tree))),
             Tab::Agents => ("agents", Some(state.count_tab(Tab::Agents))),
             Tab::Tasks => ("tasks", Some(state.count_tab(Tab::Tasks))),
             Tab::Events => ("events", None),
+            Tab::Network => ("network", Some(state.count_tab(Tab::Network))),
         };
         // `e` narrows events to one id; say so, Esc clears it.
         let name = match (&state.events_id, tab) {
@@ -691,7 +730,7 @@ fn tab_segments(state: &TopState) -> (Vec<Span<'static>>, Vec<(u16, u16, TabHit)
         };
         let name = name.as_str();
         let active = state.tab == tab;
-        let mut body = vec![sp(fg(HOT), ["¹", "²", "³", "⁴"][i].to_string())];
+        let mut body = vec![sp(fg(HOT), ["¹", "²", "³", "⁴", "⁵"][i].to_string())];
         body.push(if active {
             sp(fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED), name)
         } else {
@@ -755,6 +794,16 @@ pub fn main_keys(state: &TopState) -> Vec<KeyHint> {
     if state.confirm_stop.is_some() {
         return vec![("y ⏎", "confirm", 0), ("n esc", "cancel", 0)];
     }
+    if state.tab == Tab::Network {
+        return vec![
+            ("r", "reconnect", 0),
+            ("R", "reload", 0),
+            ("c", "copy", 0),
+            ("⏎", "details", 0),
+            ("?", "help", 0),
+            ("q", "quit", 0),
+        ];
+    }
     if state.filter_editing {
         return vec![("enter", "apply", 0), ("esc", "clear", 0)];
     }
@@ -813,6 +862,10 @@ fn draw_workspace(frame: &mut Frame, area: Rect, state: &mut TopState, wclass: W
 
     if state.tab == Tab::Events {
         draw_events(frame, inner, state);
+        return;
+    }
+    if state.tab == Tab::Network {
+        draw_network(frame, inner, state);
         return;
     }
     let cols = match state.tab {
@@ -927,6 +980,154 @@ pub fn event_spans(ev: &model::EventRow) -> Vec<Span<'static>> {
         sp(fg(TEXT), format!("{:<12} ", ev.id)),
         sp(fg(MUTED), ev.summary.clone()),
     ]
+}
+
+fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
+    let w = area.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let Some(net) = &state.network else {
+        lines.push(Line::from(sp(fg(DIM), "  loading network status…")));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    };
+    if !net.error.is_empty() {
+        lines.push(Line::from(fit_spans(
+            vec![sp(fg(ERR).add_modifier(Modifier::BOLD), format!("  bridge error: {}", net.error))],
+            w,
+        )));
+    }
+    if let Some(m) = &net.mesh {
+        let role = if m.is_root { "root" } else { "member" };
+        let fp = &m.device_fp[..m.device_fp.len().min(12)];
+        let exp = m
+            .credential_not_after_ms
+            .map(|ts| {
+                if ts <= state.now {
+                    "EXPIRED".to_string()
+                } else {
+                    format!("expires in {}", fmt::human_duration(ts - state.now))
+                }
+            })
+            .unwrap_or_else(|| "-".into());
+        lines.push(Line::from(fit_spans(
+            vec![
+                sp(fg(MUTED), "  node   "),
+                sp(fg(TEXT).add_modifier(Modifier::BOLD), net.name.clone()),
+                sp(fg(DIM), format!(" ({role}, fp={fp}, {exp})")),
+            ],
+            w,
+        )));
+        let mesh_color = if m.state == "active" {
+            OK
+        } else if !m.reason.is_empty() {
+            ERR
+        } else {
+            MUTED
+        };
+        lines.push(Line::from(fit_spans(
+            vec![
+                sp(fg(MUTED), "  mesh   "),
+                sp(fg(mesh_color), m.state.clone()),
+                sp(fg(DIM), format!(" · listen={} · lan-discovery={}", if m.listen.is_empty() { "-" } else { &m.listen }, if m.lan_discovery.is_empty() { "off" } else { &m.lan_discovery })),
+            ],
+            w,
+        )));
+        if !m.advertised_addrs.is_empty() {
+            lines.push(Line::from(fit_spans(
+                vec![sp(fg(MUTED), "  addrs  "), sp(fg(TEXT), m.advertised_addrs.join(", "))],
+                w,
+            )));
+        }
+        if !m.reason.is_empty() && m.state != "active" {
+            lines.push(Line::from(fit_spans(
+                vec![sp(fg(ERR), format!("  err    {}", m.reason))],
+                w,
+            )));
+        }
+    } else {
+        lines.push(Line::from(fit_spans(
+            vec![sp(fg(MUTED), "  mesh   "), sp(fg(DIM), net.state.clone())],
+            w,
+        )));
+    }
+    if let Some(r) = &net.relay {
+        let rc = if r.state == "connected" { OK } else if !r.reason.is_empty() { WARN } else { MUTED };
+        let pin = &r.pin[..r.pin.len().min(12)];
+        lines.push(Line::from(fit_spans(
+            vec![
+                sp(fg(MUTED), "  relay  "),
+                sp(fg(rc), r.state.clone()),
+                sp(fg(DIM), format!(" · {} · pin={pin}", r.url)),
+            ],
+            w,
+        )));
+        if !r.reason.is_empty() {
+            lines.push(Line::from(fit_spans(
+                vec![sp(fg(WARN), format!("         {}", r.reason))],
+                w,
+            )));
+        }
+    } else {
+        lines.push(Line::from(fit_spans(
+            vec![sp(fg(MUTED), "  relay  "), sp(fg(DIM), "off")],
+            w,
+        )));
+    }
+    lines.push(Line::from(sp(fg(RULE), "─".repeat(w.min(120)))));
+    lines.push(Line::from(fit_spans(
+        vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  PEERS ({})", net.peers.len()))],
+        w,
+    )));
+    if net.peers.is_empty() {
+        lines.push(Line::from(sp(fg(DIM), "    (no peers)")));
+    } else {
+        for (i, p) in net.peers.iter().enumerate() {
+            let sel = i == state.network_sel;
+            let pc = if p.state.starts_with("connected") {
+                OK
+            } else if !p.reason.is_empty() {
+                WARN
+            } else {
+                MUTED
+            };
+            let name = if p.name.is_empty() { "-" } else { &p.name };
+            let addr = if p.address.is_empty() { "-" } else { &p.address };
+            let mut row = vec![
+                marker(sel),
+                sp(fg(if sel { ACCENT } else { TEXT }), format!(" {name:<16} ")),
+                sp(fg(pc), format!("{:<16} ", p.state)),
+                sp(fg(TEXT), format!("{addr:<22} ")),
+                sp(fg(DIM), format!("src={} ", if p.source.is_empty() { "-" } else { &p.source })),
+            ];
+            if !p.reason.is_empty() {
+                row.push(sp(fg(WARN), p.reason.clone()));
+            }
+            let mut line = Line::from(fit_spans(row, w));
+            if sel {
+                line = line.style(Style::default().bg(SEL_BG));
+            }
+            lines.push(line);
+        }
+    }
+    if !net.remote_sessions.is_empty() {
+        lines.push(Line::from(sp(fg(RULE), "─".repeat(w.min(120)))));
+        lines.push(Line::from(fit_spans(
+            vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  REMOTE AGENTS ({})", net.remote_sessions.len()))],
+            w,
+        )));
+        for s in &net.remote_sessions {
+            lines.push(Line::from(fit_spans(
+                vec![
+                    sp(fg(TEXT), format!("    {:<18} ", fmt::truncate_width(&s.id, 18))),
+                    sp(fg(MUTED), format!("{:<8} ", s.harness)),
+                    sp(fg(ACCENT), format!("{:<14} ", fmt::truncate_width(&s.machine_name, 14))),
+                    sp(fg(DIM), format!("{:<8} {}", s.via, s.cwd)),
+                ],
+                w,
+            )));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_events(frame: &mut Frame, area: Rect, state: &mut TopState) {
@@ -2872,6 +3073,7 @@ mod tests {
             connected_peers: 2,
             name: "long-device-name-that-does-not-fit".into(),
             error: String::new(),
+            ..Default::default()
         });
         let narrow = render(100, 30, &mut state);
         assert!(narrow.contains("msg active · 2 peers"), "{narrow}");
@@ -3815,5 +4017,60 @@ mod tests {
         }
         state.detail = Some(d);
         state
+    }
+
+    #[test]
+    fn header_and_network_tab_render_mesh_and_relay_errors() {
+        let mut state = TopState::new(1000, None, None);
+        state.tab = Tab::Network;
+        state.network = Some(crate::proto::NetworkStatusOk {
+            enabled: true,
+            state: "active".into(),
+            local_only: false,
+            name: "alpha".into(),
+            machine: "alpha@lan".into(),
+            error: String::new(),
+            mesh: Some(crate::proto::MeshDetailStatus {
+                state: "error".into(),
+                reason: "bind failed: 0.0.0.0:7447: Address already in use".into(),
+                mesh_id: "m1".into(),
+                device_fp: "abcdef1234567890".into(),
+                is_root: true,
+                credential_kind: "member".into(),
+                credential_not_after_ms: Some(10_000),
+                renewal_due_at_ms: None,
+                listen: "0.0.0.0:7447".into(),
+                advertised_addrs: vec!["192.168.1.10:7447".into()],
+                lan_discovery: "active".into(),
+            }),
+            relay: Some(crate::proto::RelayDetailStatus {
+                url: "wss://relay.example/relay/v1".into(),
+                pin: "deadbeef1234".into(),
+                state: "retrying".into(),
+                reason: "relay SPKI pin mismatch".into(),
+                retry_at_ms: None,
+            }),
+            peers: vec![crate::proto::PeerDetailStatus {
+                name: "beta".into(),
+                fingerprint: "11223344".into(),
+                address: "192.168.1.20:7447".into(),
+                all_addrs: vec![],
+                source: "lan".into(),
+                state: "connected-outbound".into(),
+                reason: String::new(),
+                pinned: true,
+                configured: false,
+                last_seen_ms: None,
+                retry_at_ms: None,
+                remote_sessions: 1,
+            }],
+            remote_sessions: vec![],
+        });
+        let text = render(120, 30, &mut state);
+        assert!(text.contains("load & network"), "{text}");
+        assert!(text.contains("bind failed: 0.0.0.0:7447"), "{text}");
+        assert!(text.contains("relay SPKI pin mismatch"), "{text}");
+        assert!(text.contains("network"), "{text}");
+        assert!(text.contains("beta"), "{text}");
     }
 }

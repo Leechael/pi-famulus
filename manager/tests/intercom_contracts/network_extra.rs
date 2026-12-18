@@ -152,7 +152,7 @@ fn assert_native_base_refused(variant: &str) {
     start_relay(&mut fixture, &relay, "");
     let mut first = fixture.plugin("base-first", "busy");
     let mut second = fixture.plugin("base-second", "busy");
-    let status = fixture.run(&["status", "--json"]);
+    let status = fixture.run(&["status", "--tools", "--json"]);
     assert_cli_ok(&status);
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
     let pid = status["pid"].as_u64().unwrap();
@@ -596,7 +596,7 @@ fn native_remote_alias_policy_refuses_before_body_and_directory_withdrawal_retir
     );
     relay.outgoing.send(json!({"type":"snapshot","sessions":[]})).unwrap();
     fixture.wait_absent("pi/remote");
-    let report = fixture.run(&["status", "--json"]);
+    let report = fixture.run(&["status", "--tools", "--json"]);
     let report: Value = serde_json::from_slice(&report.stdout).unwrap();
     assert_eq!(report["mesh"]["liveSockets"], 1, "withdrawal must keep the TLS link live: {report}");
     let registry = fixture
