@@ -163,6 +163,7 @@ pub enum IdentityError {
     DelegationMisuse,
     WrongMesh,
     CorruptLocalIdentity,
+    NotRoot,
 }
 
 impl std::fmt::Display for IdentityError {
@@ -182,6 +183,7 @@ impl std::fmt::Display for IdentityError {
             Self::DelegationMisuse => "delegated credentials cannot perform this operation",
             Self::WrongMesh => "backup belongs to a different mesh",
             Self::CorruptLocalIdentity => "local mesh identity is corrupt",
+            Self::NotRoot => "this machine is not the mesh root",
         };
         f.write_str(text)
     }
@@ -607,11 +609,11 @@ struct TrustFile<'a> {
     peers: &'a [String],
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct StoredTrust {
     version: u8,
     root_spki: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[allow(dead_code)]
     peers: Vec<String>,
 }
@@ -744,18 +746,23 @@ impl RootAuthority {
         &self.spki
     }
 
-    pub fn export_root(&self, passphrase: &str) -> Result<RootBackup, IdentityError> {
-        if passphrase.is_empty() {
-            return Err(IdentityError::InvalidPassphrase);
-        }
+    pub fn export_root_raw(&self) -> Result<(Vec<u8>, Vec<u8>), IdentityError> {
         let _lock = RegistryLock::acquire(&self.dir)?;
         let registry: Registry = serde_json::from_slice(
             &std::fs::read(self.dir.join(REGISTRY_FILE)).map_err(|_| IdentityError::Io)?,
         )
         .map_err(|_| IdentityError::Malformed)?;
         validate_registry(&registry, &self.spki)?;
-        let registry = serde_json::to_vec(&registry).map_err(|_| IdentityError::Malformed)?;
-        encrypt_root_backup(&self.pkcs8, &registry, passphrase)
+        let registry_bytes = serde_json::to_vec(&registry).map_err(|_| IdentityError::Malformed)?;
+        Ok((self.pkcs8.clone(), registry_bytes))
+    }
+
+    pub fn export_root(&self, passphrase: &str) -> Result<RootBackup, IdentityError> {
+        if passphrase.is_empty() {
+            return Err(IdentityError::InvalidPassphrase);
+        }
+        let (pkcs8, registry) = self.export_root_raw()?;
+        encrypt_root_backup(&pkcs8, &registry, passphrase)
     }
 
     pub fn import_root(
@@ -1593,6 +1600,103 @@ pub fn restore_root(
         }
         MeshIdentity::Corrupt(_) => Err(IdentityError::CorruptLocalIdentity),
     }
+}
+
+/// Install a transferred root key and registry onto an existing non-root mesh member.
+pub fn install_transferred_root(
+    dir: &Path,
+    root_pkcs8: &[u8],
+    registry_json: &[u8],
+    now_ms: u64,
+    validity_ms: u64,
+) -> Result<RootAuthority, IdentityError> {
+    let root = Ed25519KeyPair::from_pkcs8(root_pkcs8).map_err(|_| IdentityError::Malformed)?;
+    let spki = spki_from_raw(root.public_key().as_ref());
+    let registry: Registry =
+        serde_json::from_slice(registry_json).map_err(|_| IdentityError::Malformed)?;
+    validate_registry(&registry, &spki)?;
+    let _lock = RegistryLock::acquire(dir)?;
+    let loaded = match load_mesh(dir) {
+        MeshIdentity::Absent => return Err(IdentityError::NotInitialized),
+        MeshIdentity::Corrupt(_) => return Err(IdentityError::CorruptLocalIdentity),
+        MeshIdentity::Ready(loaded) => loaded,
+    };
+    if loaded.root_spki != spki {
+        return Err(IdentityError::WrongMesh);
+    }
+    if loaded.root.is_some() {
+        return Err(IdentityError::AlreadyInitialized);
+    }
+    let root_path = dir.join(ROOT_KEY_FILE);
+    let registry_path = dir.join(REGISTRY_FILE);
+    let membership_path = dir.join(MEMBERSHIP_FILE);
+    match std::fs::symlink_metadata(&root_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(IdentityError::Io),
+        Ok(_) => return Err(IdentityError::CorruptLocalIdentity),
+    }
+    let mut authority = RootAuthority {
+        dir: dir.to_path_buf(),
+        pkcs8: root_pkcs8.to_vec(),
+        spki,
+        registry,
+    };
+    let credential = authority.register_restored_device(
+        loaded.device.spki(),
+        &loaded.name,
+        now_ms,
+        validity_ms,
+    )?;
+    let registry_bytes =
+        serde_json::to_vec(&authority.registry).map_err(|_| IdentityError::Malformed)?;
+    // Publish the root marker last. If any write fails, keep the
+    // previous non-root identity and remove any partial root state.
+    let result = (|| {
+        private_write(&registry_path, &registry_bytes)?;
+        private_write(&membership_path, credential.as_bytes())?;
+        private_write(&root_path, &authority.pkcs8)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&root_path);
+        let _ = std::fs::remove_file(&registry_path);
+        let _ = private_write(&membership_path, loaded.presentation.as_bytes());
+        return Err(error);
+    }
+    Ok(authority)
+}
+
+/// Demote the local root to a regular mesh member, preserving device key and trust.
+pub fn demote_root(dir: &Path, now_ms: u64, validity_ms: u64) -> Result<(), IdentityError> {
+    let _lock = RegistryLock::acquire(dir)?;
+    let loaded = match load_mesh(dir) {
+        MeshIdentity::Absent => return Err(IdentityError::NotInitialized),
+        MeshIdentity::Corrupt(_) => return Err(IdentityError::CorruptLocalIdentity),
+        MeshIdentity::Ready(loaded) => loaded,
+    };
+    let mut authority = loaded.root.ok_or(IdentityError::NotRoot)?;
+    let credential = authority.issue_member(
+        loaded.device.spki(),
+        &loaded.name,
+        now_ms,
+        validity_ms,
+    )?;
+    private_write(&dir.join(MEMBERSHIP_FILE), credential.as_bytes())?;
+    let trust = StoredTrust {
+        version: 1,
+        root_spki: hex_encode(&loaded.root_spki),
+        peers: Vec::new(),
+    };
+    let trust_bytes = serde_json::to_vec(&trust).map_err(|_| IdentityError::Malformed)?;
+    // Write mesh-trust.json before removing root files so load_mesh can always verify root_spki.
+    private_write(&dir.join(TRUST_FILE), &trust_bytes)?;
+    for file in [ROOT_KEY_FILE, REGISTRY_FILE, ISSUED_FILE] {
+        match std::fs::remove_file(dir.join(file)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(IdentityError::Io),
+        }
+    }
+    Ok(())
 }
 
 pub fn verify(
@@ -4345,5 +4449,153 @@ mod tests {
         let _ = bytes;
         std::fs::remove_dir_all(root_dir).ok();
         std::fs::remove_dir_all(join_dir).ok();
+    }
+
+    #[test]
+    fn demote_root_preserves_member_identity_and_rejects_non_root() {
+        let now = 20_000_000;
+        let root_dir = temp_dir("demote-root");
+        let initialized = RootAuthority::init(&root_dir, "founder", now, 86_400_000).unwrap();
+        let root_spki = initialized.authority.root_spki().to_vec();
+        let device_spki = initialized.device.spki().to_vec();
+
+        demote_root(&root_dir, now + 1000, 86_400_000).unwrap();
+
+        let MeshIdentity::Ready(loaded) = load_mesh(&root_dir) else {
+            panic!("demoted identity was not ready");
+        };
+        assert!(loaded.root.is_none());
+        assert_eq!(loaded.root_spki, root_spki);
+        assert_eq!(loaded.device.spki(), device_spki.as_slice());
+        assert_eq!(loaded.kind, CredentialKind::Member);
+        assert_eq!(loaded.name, "founder");
+        assert!(!root_dir.join(ROOT_KEY_FILE).exists());
+        assert!(!root_dir.join(REGISTRY_FILE).exists());
+        assert!(root_dir.join(TRUST_FILE).exists());
+
+        assert_eq!(
+            demote_root(&root_dir, now + 2000, 86_400_000).unwrap_err(),
+            IdentityError::NotRoot
+        );
+
+        std::fs::remove_dir_all(root_dir).ok();
+    }
+
+    #[test]
+    fn install_transferred_root_preserves_registry_and_rejects_invalid_states() {
+        let now = 30_000_000;
+        let root_dir = temp_dir("xfer-root");
+        let member_dir = temp_dir("xfer-member");
+        let other_dir = temp_dir("xfer-other");
+        let empty_dir = temp_dir("xfer-empty");
+
+        let mut initialized = RootAuthority::init(&root_dir, "alpha", now, 86_400_000).unwrap();
+        let used_invite = initialized
+            .authority
+            .create_invite(now, 60_000, Vec::new())
+            .unwrap();
+        let joined = join_local(&member_dir, used_invite.expose_secret(), "beta", now).unwrap();
+        let beta_cred = initialized
+            .authority
+            .admit_first(joined.credential.as_bytes(), joined.device.spki(), now, 86_400_000)
+            .unwrap();
+        install_own_member(
+            &member_dir,
+            &joined.root_spki,
+            joined.device.spki(),
+            beta_cred.as_bytes(),
+            now,
+            0,
+        )
+        .unwrap();
+
+        let revoked_invite = initialized
+            .authority
+            .create_invite(now, 60_000, Vec::new())
+            .unwrap();
+        let revoked_dir = temp_dir("xfer-revoked");
+        let revoked_joined =
+            join_local(&revoked_dir, revoked_invite.expose_secret(), "gamma", now).unwrap();
+        initialized
+            .authority
+            .admit_first(
+                revoked_joined.credential.as_bytes(),
+                revoked_joined.device.spki(),
+                now,
+                86_400_000,
+            )
+            .unwrap();
+        initialized
+            .authority
+            .revoke(revoked_joined.device.spki())
+            .unwrap();
+
+        let (root_pkcs8, registry_json) = initialized.authority.export_root_raw().unwrap();
+
+        // Absent mesh is rejected.
+        assert_eq!(
+            install_transferred_root(&empty_dir, &root_pkcs8, &registry_json, now, 86_400_000)
+                .err(),
+            Some(IdentityError::NotInitialized)
+        );
+
+        // Already-root is rejected.
+        assert_eq!(
+            install_transferred_root(&root_dir, &root_pkcs8, &registry_json, now, 86_400_000).err(),
+            Some(IdentityError::AlreadyInitialized)
+        );
+
+        // Wrong mesh is rejected.
+        RootAuthority::init(&other_dir, "other", now, 86_400_000).unwrap();
+        let other_member_dir = temp_dir("xfer-other-member");
+        let other_init = RootAuthority::load(&other_dir).unwrap();
+        let mut other_auth = other_init;
+        let other_invite = other_auth.create_invite(now, 60_000, Vec::new()).unwrap();
+        join_local(&other_member_dir, other_invite.expose_secret(), "other-m", now).unwrap();
+        assert_eq!(
+            install_transferred_root(
+                &other_member_dir,
+                &root_pkcs8,
+                &registry_json,
+                now,
+                86_400_000
+            )
+            .err(),
+            Some(IdentityError::WrongMesh)
+        );
+
+        // Happy path: install onto beta.
+        let new_auth =
+            install_transferred_root(&member_dir, &root_pkcs8, &registry_json, now + 100, 86_400_000)
+                .unwrap();
+        let members = new_auth.list();
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().any(|m| m.name == "alpha"));
+        assert!(members.iter().any(|m| m.name == "beta"));
+        assert!(new_auth.is_revoked(revoked_joined.device.spki()).unwrap());
+        // Used invite stays rejected for another device.
+        let dup_dir = temp_dir("xfer-dup");
+        let dup_joined = join_local(&dup_dir, revoked_invite.expose_secret(), "delta", now).unwrap();
+        assert_eq!(
+            RootAuthority::load(&member_dir)
+                .unwrap()
+                .admit_first(dup_joined.credential.as_bytes(), dup_joined.device.spki(), now + 100, 86_400_000)
+                .err(),
+            Some(IdentityError::InviteUsed)
+        );
+        let _ = std::fs::remove_dir_all(&dup_dir);
+
+        let MeshIdentity::Ready(loaded) = load_mesh(&member_dir) else {
+            panic!("transferred root was not ready");
+        };
+        assert!(loaded.root.is_some());
+        assert_eq!(loaded.kind, CredentialKind::Member);
+
+        std::fs::remove_dir_all(root_dir).ok();
+        std::fs::remove_dir_all(member_dir).ok();
+        std::fs::remove_dir_all(other_dir).ok();
+        std::fs::remove_dir_all(other_member_dir).ok();
+        std::fs::remove_dir_all(revoked_dir).ok();
+        std::fs::remove_dir_all(empty_dir).ok();
     }
 }

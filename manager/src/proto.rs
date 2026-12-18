@@ -511,6 +511,10 @@ pub enum RequestKind {
     ReloadMessaging,
     /// Detailed network status (mesh identity, peers, relay, remote sessions).
     NetworkStatus,
+    /// Transfer mesh root authority to a connected member device.
+    MeshTransferRoot {
+        target: String,
+    },
     /// Test-only (`test-clock` feature): pending manual-clock timers. Sent
     /// as the first frame of a connection, without hello, so it never counts
     /// as an active connection.
@@ -849,6 +853,12 @@ pub struct MeshDetailStatus {
     pub advertised_addrs: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lan_discovery: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MeshTransferRootOk {
+    pub target_name: String,
+    pub target_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

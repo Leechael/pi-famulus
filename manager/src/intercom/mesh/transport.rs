@@ -65,6 +65,7 @@ pub(in crate::intercom) struct MeshLive {
     last_refusal: HashMap<String, u64>,
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
+    admitted_members: std::collections::HashSet<[u8; 32]>,
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
     pub(in crate::intercom) peers_wake: Arc<Notify>,
@@ -95,6 +96,7 @@ impl Default for MeshLive {
             last_refusal: HashMap::new(),
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
+            admitted_members: std::collections::HashSet::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
             peers_wake: Arc::new(Notify::new()),
@@ -589,6 +591,7 @@ fn reset_aborted_links(rt: &Shared) {
         }
     }
     state.mesh.arbitration.clear();
+    state.mesh.admitted_members.clear();
     state.mesh.pending_by_ip.clear(); // All inbound tasks have been joined.
     state.mesh.live_sockets = 0;
     restamp_mesh_labels(&mut state);
@@ -1472,6 +1475,11 @@ async fn admit(
                     id,
                 },
             );
+            if admitted.kind == CredentialKind::Member || first_member.is_some() {
+                state.mesh.admitted_members.insert(peer_id);
+            } else {
+                state.mesh.admitted_members.remove(&peer_id);
+            }
             state.mesh.live_sockets = state.mesh.live_sockets.saturating_add(1);
             state.mesh.mesh_links = state.links.mesh_count();
             state.mesh.wake.notify_waiters();
@@ -1527,6 +1535,7 @@ fn claim_configured_address(state: &mut State, id: LinkId, address: String) {
         #[cfg(test)]
         let LinkId::Mesh(peer_id) = old else { unreachable!("only mesh links claim addresses") };
         if state.mesh.arbitration.remove(&peer_id).is_some() {
+            state.mesh.admitted_members.remove(&peer_id);
             settle_superseded(state, old);
         }
         if state.retains_mesh_link(old) {
@@ -1914,6 +1923,10 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
         }
     }
     let mut state = rt.state.lock().unwrap();
+    #[cfg_attr(not(test), allow(irrefutable_let_patterns))]
+    if let LinkId::Mesh(peer_id) = id {
+        state.mesh.admitted_members.insert(peer_id);
+    }
     let Some(link) = state.links.try_get_mut(id) else { return };
     let connection = &mut link.connection;
     if connection.generation == generation && connection.writer.is_some()
@@ -2462,6 +2475,14 @@ async fn drive_session(
                             });
                             continue;
                         }
+                        if kind == "root_transfer" {
+                            let rt_rt = rt.clone();
+                            let out_rt = out_tx.clone();
+                            endpoint_tasks.spawn(async move {
+                                handle_root_transfer(&rt_rt, &out_rt, v).await;
+                            });
+                            continue;
+                        }
                         let _ = &mut endpoint_tasks;
                         let slow = matches!(
                             kind,
@@ -2802,6 +2823,285 @@ fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
     });
     if let Some(tx) = pending {
         let _ = tx.send(reply);
+    }
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String> {
+    let loaded = match load_mesh(dir) {
+        MeshIdentity::Ready(loaded) => *loaded,
+        MeshIdentity::Absent => return Err("mesh identity absent after update".into()),
+        MeshIdentity::Corrupt(reason) => return Err(format!("mesh identity corrupt: {reason}")),
+    };
+    let is_root = loaded.root.is_some();
+    let not_after = loaded.not_after;
+    let kind = match loaded.kind {
+        CredentialKind::First => "first".into(),
+        CredentialKind::Member => "member".into(),
+    };
+    let renewal = renewal_due_at(loaded.presentation.as_bytes()).ok();
+    let new_local = LocalIdentity::from_loaded(loaded);
+    let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
+    let mut state = rt.state.lock().unwrap();
+    if let Some(slot) = state.mesh.live_identity.as_ref() {
+        if let Ok(mut guard) = slot.write() {
+            *guard = new_local;
+        }
+    } else {
+        state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(new_local)));
+    }
+    state.mesh.is_root = is_root;
+    state.mesh.local_not_after = Some(not_after);
+    state.mesh.local_kind = Some(kind);
+    state.mesh.renewal_due_at = renewal;
+    state.mesh.stamp = stamp;
+    state.mesh.wake.notify_waiters();
+    Ok(())
+}
+
+pub(in crate::intercom) async fn transfer_root(
+    rt: &Shared,
+    target: &str,
+) -> Result<(String, String), String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("target peer is required".into());
+    }
+    let dir = {
+        let state = rt.state.lock().unwrap();
+        state
+            .mesh
+            .live_identity
+            .as_ref()
+            .and_then(|slot| slot.read().ok().map(|local| local.identity_dir().to_path_buf()))
+            .unwrap_or_else(|| rt.cfg.state_dir.join("mesh"))
+    };
+    if !root_key_present(&dir) {
+        return Err("this machine is not the mesh root".into());
+    }
+
+    let (link_id, target_name, target_fp) = {
+        let state = rt.state.lock().unwrap();
+        let own_fp = state
+            .mesh
+            .live_identity
+            .as_ref()
+            .and_then(|slot| slot.read().ok().map(|local| fingerprint(local.device_spki())))
+            .unwrap_or_default();
+        if !own_fp.is_empty() && target.eq_ignore_ascii_case(&own_fp) {
+            return Err("cannot transfer mesh root to this machine itself".into());
+        }
+
+        let connected: Vec<(LinkId, String, String, String, bool)> = state
+            .mesh
+            .arbitration
+            .iter()
+            .filter_map(|(peer_id, row)| {
+                let link = state.links.try_get(row.id)?;
+                if link.connection.writer.is_none() || link.connection.generation != row.generation {
+                    return None;
+                }
+                let display = if !link.mesh_raw_name.is_empty() {
+                    link.mesh_raw_name.clone()
+                } else if !link.mesh_label.is_empty() {
+                    link.mesh_label.clone()
+                } else {
+                    link.mesh_fingerprint.clone()
+                };
+                Some((
+                    row.id,
+                    display,
+                    link.mesh_label.clone(),
+                    link.mesh_fingerprint.clone(),
+                    state.mesh.admitted_members.contains(peer_id),
+                ))
+            })
+            .collect();
+
+        let exact_fp: Vec<_> = connected
+            .iter()
+            .filter(|(_, _, _, fp, _)| fp.eq_ignore_ascii_case(target))
+            .collect();
+        let matched = if exact_fp.len() == 1 {
+            exact_fp[0]
+        } else {
+            let by_name: Vec<_> = connected
+                .iter()
+                .filter(|(_, raw, label, _, _)| raw == target || label == target)
+                .collect();
+            if by_name.len() > 1 {
+                return Err(format!(
+                    "ambiguous target {target:?}; use fingerprint to disambiguate"
+                ));
+            }
+            if by_name.len() == 1 {
+                by_name[0]
+            } else {
+                let is_hex = target.bytes().all(|b| b.is_ascii_hexdigit());
+                let lower = target.to_ascii_lowercase();
+                let by_prefix: Vec<_> = if is_hex {
+                    connected
+                        .iter()
+                        .filter(|(_, _, _, fp, _)| fp.starts_with(&lower))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if by_prefix.len() > 1 {
+                    return Err(format!(
+                        "ambiguous fingerprint prefix {target:?}; provide more characters"
+                    ));
+                }
+                if by_prefix.len() == 1 {
+                    by_prefix[0]
+                } else if (!rt.machine.is_empty() && target == rt.machine)
+                    || (!own_fp.is_empty() && is_hex && own_fp.starts_with(&lower))
+                {
+                    return Err("cannot transfer mesh root to this machine itself".into());
+                } else {
+                    return Err(format!("target peer {target:?} is not connected"));
+                }
+            }
+        };
+
+        if !matched.4 {
+            return Err(format!(
+                "target peer {} ({}) is not an admitted mesh member",
+                matched.1, matched.3
+            ));
+        }
+        (matched.0, matched.1.clone(), matched.3.clone())
+    };
+
+    let (pkcs8, registry_json) = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        move || {
+            let auth = RootAuthority::load(&dir).map_err(|e| e.to_string())?;
+            auth.export_root_raw().map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("root export task failed: {e}"))??;
+
+    let registry_val: Value = serde_json::from_slice(&registry_json)
+        .map_err(|e| format!("invalid root registry json: {e}"))?;
+    let req = json!({
+        "type": "root_transfer",
+        "v": 1,
+        "root_pkcs8": identity::hex_encode(&pkcs8),
+        "registry": registry_val,
+    });
+
+    let reply = crate::intercom::link_rpc::call_on_link(rt, link_id, req).await?;
+    if reply["ok"] != true {
+        let msg = reply["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root transfer rejected by target");
+        return Err(msg.to_string());
+    }
+
+    let now_ms = rt.clock.now_ms();
+    tokio::task::spawn_blocking({
+        let rt = rt.clone();
+        let dir = dir.clone();
+        move || {
+            let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+            let _gate = gate.lock().unwrap();
+            identity::demote_root(&dir, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
+                .map_err(|e| e.to_string())?;
+            reload_live_identity_from_disk(&rt, &dir)
+        }
+    })
+    .await
+    .map_err(|e| format!("root demotion task failed: {e}"))??;
+
+    Ok((target_name, target_fp))
+}
+
+async fn send_root_transfer_ack(
+    out: &mpsc::Sender<Message>,
+    rpc_id: Value,
+    ok: bool,
+    error: Option<&str>,
+) {
+    let mut ack = json!({
+        "type": "root_transfer_ack",
+        "v": 1,
+        "id": rpc_id,
+        "rpc_reply": true,
+        "ok": ok,
+    });
+    if let Some(err) = error {
+        ack["error"] = json!(err);
+    }
+    let _ = enqueue_write(out, Message::Text(ack.to_string().into())).await;
+}
+
+async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, v: Value) {
+    let rpc_id = v["id"].clone();
+    if v["v"] != 1 {
+        send_root_transfer_ack(out, rpc_id, false, Some("unsupported root_transfer version")).await;
+        return;
+    }
+    let Some(pkcs8) = v["root_pkcs8"].as_str().and_then(hex_decode) else {
+        send_root_transfer_ack(out, rpc_id, false, Some("invalid root_pkcs8 hex")).await;
+        return;
+    };
+    let Some(registry) = v.get("registry").filter(|val| val.is_object()) else {
+        send_root_transfer_ack(out, rpc_id, false, Some("missing or invalid registry")).await;
+        return;
+    };
+    let Ok(registry_bytes) = serde_json::to_vec(registry) else {
+        send_root_transfer_ack(out, rpc_id, false, Some("failed to encode registry")).await;
+        return;
+    };
+    let dir = {
+        let state = rt.state.lock().unwrap();
+        state
+            .mesh
+            .live_identity
+            .as_ref()
+            .and_then(|slot| slot.read().ok().map(|local| local.identity_dir().to_path_buf()))
+            .unwrap_or_else(|| rt.cfg.state_dir.join("mesh"))
+    };
+    let now_ms = rt.clock.now_ms();
+    let res = tokio::task::spawn_blocking({
+        let rt = rt.clone();
+        move || {
+            let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+            let _gate = gate.lock().unwrap();
+            identity::install_transferred_root(
+                &dir,
+                &pkcs8,
+                &registry_bytes,
+                now_ms,
+                DEFAULT_MEMBER_VALIDITY_MS,
+            )
+            .map_err(|e| e.to_string())?;
+            reload_live_identity_from_disk(&rt, &dir)
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => send_root_transfer_ack(out, rpc_id, true, None).await,
+        Ok(Err(err)) => send_root_transfer_ack(out, rpc_id, false, Some(&err)).await,
+        Err(err) => {
+            send_root_transfer_ack(out, rpc_id, false, Some(&format!("install task failed: {err}")))
+                .await
+        }
     }
 }
 
@@ -3284,6 +3584,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     }
     state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
     state.mesh.arbitration.remove(&peer_id);
+    state.mesh.admitted_members.remove(&peer_id);
     let keep = state.retains_mesh_link(id);
     state.links.clear_connection(id);
     if !keep {
@@ -4899,5 +5200,86 @@ mod tests {
         driver.abort();
         let _ = driver.await;
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_root_transfer_promotes_member_and_demotes_root() {
+        let (mut rt_a, local_a, temp_a) = root_runtime();
+        Arc::get_mut(&mut rt_a).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        });
+        let peer_loaded = first_member(&rt_a, &temp_a);
+        let dir_a = local_a.identity_dir().to_path_buf();
+        let dir_b = peer_loaded.dir.clone();
+        let fp_b = super::fingerprint(peer_loaded.device.spki());
+        let peer_id_b = super::mesh_id(peer_loaded.device.spki());
+
+        let sup_a = tokio::spawn({
+            let rt = rt_a.clone();
+            async move { super::supervise(rt).await }
+        });
+        let addr_a = bound_address(&rt_a).await;
+
+        let mut rt_b = runtime();
+        Arc::get_mut(&mut rt_b).unwrap().cfg.state_dir = temp_a.join("peer");
+        Arc::get_mut(&mut rt_b).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()),
+            peers: vec![crate::intercom::config::MeshPeer {
+                address: addr_a,
+                key: String::new(),
+            }],
+            ..Default::default()
+        });
+        let sup_b = tokio::spawn({
+            let rt = rt_b.clone();
+            async move { super::supervise(rt).await }
+        });
+
+        wait_for(|| {
+            let state = rt_a.state.lock().unwrap();
+            let link = state.links.try_get(super::LinkId::Mesh(peer_id_b))?;
+            (state.mesh.peer_up(&peer_id_b)
+                && state.mesh.admitted_members.contains(&peer_id_b)
+                && link.connection.writer.is_some())
+            .then_some(())
+        })
+        .await;
+
+        // Rejected / invalid transfer leaves A as root untouched.
+        let err = super::transfer_root(&rt_a, "nonexistent")
+            .await
+            .unwrap_err();
+        assert!(err.contains("not connected"), "unexpected error: {err}");
+        assert!(super::root_key_present(&dir_a));
+        assert!(rt_a.state.lock().unwrap().mesh.is_root);
+
+        // Live 2-phase transfer from A to B.
+        let (target_name, target_fp) = super::transfer_root(&rt_a, "peer")
+            .await
+            .expect("live root transfer should succeed");
+        assert_eq!(target_name, "peer");
+        assert_eq!(target_fp, fp_b);
+
+        // B is now root, A is now member.
+        assert!(super::root_key_present(&dir_b));
+        assert!(matches!(
+            super::load_mesh(&dir_b),
+            super::MeshIdentity::Ready(m) if m.root.is_some()
+        ));
+        assert!(rt_b.state.lock().unwrap().mesh.is_root);
+
+        assert!(!super::root_key_present(&dir_a));
+        assert!(matches!(
+            super::load_mesh(&dir_a),
+            super::MeshIdentity::Ready(m) if m.root.is_none()
+        ));
+        assert!(!rt_a.state.lock().unwrap().mesh.is_root);
+
+        rt_a.stop.send(true).unwrap();
+        rt_b.stop.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_b).await;
+        std::fs::remove_dir_all(temp_a).unwrap();
     }
 }

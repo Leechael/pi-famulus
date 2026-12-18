@@ -732,6 +732,10 @@ impl Runtime {
         peers_wake.notify_waiters();
         wake.notify_waiters();
     }
+
+    pub async fn mesh_transfer_root(self: &Arc<Self>, target: &str) -> Result<(String, String), String> {
+        mesh::transport::transfer_root(self, target).await
+    }
     /// Stop admitting work and settle idle watches as `unavailable` while
     /// the native bridges and the watching processes are still alive; only
     /// then stop the bridges.
