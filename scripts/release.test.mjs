@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { PLATFORMS, validateMetadata, validateTag, validateGitTag } from './validate-release.mjs';
-import { npmSync, prepareNative } from './prepare-native.mjs';
+import { assertBinaryArch, npmSync, prepareNative } from './prepare-native.mjs';
 import { publishPackages } from './publish-packages.mjs';
 import { bumpRelease } from './bump-release.mjs';
 import { compareSemver, writebackDecision, writebackRelease } from './writeback-release.mjs';
@@ -427,28 +427,36 @@ test('re-preparing a native package atomically replaces its executable inode', {
   assert.match(readFileSync(installed, 'utf8'), /\+second/);
 });
 
-test('prepareNative with cross=true verifies Mach-O target architecture without executing foreign binary', t => {
-  const { root, put } = fixture(t);
-  const darwinArm64 = PLATFORMS.find(p => p.id === 'darwin-arm64');
-  const binPath = `manager/target/${darwinArm64.target}/release/pi-famulus`;
-  const machOHeader = cpuType => {
-    const buf = Buffer.alloc(64);
-    buf.writeUInt32LE(0xfeedfacf, 0);
-    buf.writeUInt32LE(cpuType, 4);
-    return buf;
-  };
-  put(binPath, 'not-a-macho-binary');
-  chmodSync(join(root, binPath), 0o755);
-  assert.throws(() => prepareNative(root, darwinArm64.id, join(root, 'dist'), { cross: true }), /Mach-O/);
+function machOHeader(cpuType) {
+  const buf = Buffer.alloc(64);
+  buf.writeUInt32LE(0xfeedfacf, 0);
+  buf.writeUInt32LE(cpuType, 4);
+  return buf;
+}
 
-  // x86_64 Mach-O header must be rejected for darwin-arm64.
-  writeFileSync(join(root, binPath), machOHeader(0x01000007));
-  chmodSync(join(root, binPath), 0o755);
+test('assertBinaryArch verifies Mach-O headers without requiring executable permissions', t => {
+  const { root } = fixture(t);
+  const darwinArm64 = PLATFORMS.find(p => p.id === 'darwin-arm64');
+  const binary = join(root, 'pi-famulus');
+  writeFileSync(binary, 'not-a-macho-binary');
+  assert.throws(() => assertBinaryArch(binary, darwinArm64), /Mach-O/);
+  writeFileSync(binary, machOHeader(0x01000007));
+  assert.throws(() => assertBinaryArch(binary, darwinArm64), /CPU mismatch/);
+  writeFileSync(binary, machOHeader(0x0100000c));
+  assertBinaryArch(binary, darwinArm64);
+});
+
+// Windows cannot set the Unix execute bits required to package a Darwin binary.
+test('prepareNative with cross=true verifies Mach-O target architecture without executing foreign binary', { skip: process.platform === 'win32' }, t => {
+  const { root } = fixture(t);
+  const darwinArm64 = PLATFORMS.find(p => p.id === 'darwin-arm64');
+  const dir = join(root, 'manager/target', darwinArm64.target, 'release');
+  mkdirSync(dir, { recursive: true });
+  const binary = join(dir, 'pi-famulus');
+  writeFileSync(binary, machOHeader(0x01000007), { mode: 0o755 });
   assert.throws(() => prepareNative(root, darwinArm64.id, join(root, 'dist'), { cross: true }), /CPU mismatch/);
 
-  // arm64 Mach-O header succeeds without executing the binary.
-  writeFileSync(join(root, binPath), machOHeader(0x0100000c));
-  chmodSync(join(root, binPath), 0o755);
+  writeFileSync(binary, machOHeader(0x0100000c));
   const artifact = prepareNative(root, darwinArm64.id, join(root, 'dist'), { cross: true });
   assert.match(artifact, /pi-famulus-darwin-arm64-0\.1\.0\.tgz$/);
 });
