@@ -131,6 +131,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 retry_at_ms: None,
                 remote_sessions: 0,
                 tls_kx: String::new(),
+                rtt_ms: None,
             }
         })
         .collect();
@@ -142,6 +143,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             reason: String::new(),
             retry_at_ms: None,
             tls_kx: String::new(),
+            rtt_ms: None,
         }),
         Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
             url: String::new(),
@@ -150,6 +152,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             reason: "InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin".into(),
             retry_at_ms: None,
             tls_kx: String::new(),
+            rtt_ms: None,
         }),
         None => None,
     };
@@ -663,6 +666,7 @@ impl Runtime {
                 retry_at_ms: p.retry_at_ms,
                 remote_sessions: remote_count,
                 tls_kx: p.tls_kx.clone(),
+                rtt_ms: p.rtt_ms,
             });
         }
         let relay = match &self.cfg.relay {
@@ -675,6 +679,7 @@ impl Runtime {
                     reason: summary.relay_reason.clone(),
                     retry_at_ms: rs.retry_at,
                     tls_kx: rs.tls_kx,
+                    rtt_ms: rs.rtt_ms,
                 })
             }
             Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
@@ -684,6 +689,7 @@ impl Runtime {
                 reason: summary.relay_reason.clone(),
                 retry_at_ms: None,
                 tls_kx: String::new(),
+                rtt_ms: None,
             }),
             None => None,
         };

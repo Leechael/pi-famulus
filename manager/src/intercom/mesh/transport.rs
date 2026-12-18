@@ -124,6 +124,7 @@ pub(in crate::intercom) struct PeerLive {
     pub name: String,
     pub retry_at_ms: Option<u64>,
     pub tls_kx: String,
+    pub rtt_ms: Option<u64>,
 }
 
 impl MeshLive {
@@ -1109,6 +1110,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
             row.state = "connecting".into();
             row.reason.clear();
             row.retry_at_ms = None;
+            row.rtt_ms = None;
         });
         let outcome = dial_once(&rt, current_local(&rt, &local), &peer, &work).await;
         match outcome {
@@ -1129,6 +1131,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 set_peer(&rt, &peer.address, |row| {
                     row.state = "self".into();
                     row.reason = "self-connection".into();
+                    row.rtt_ms = None;
                 });
                 let _ = stop.changed().await;
                 return;
@@ -1141,6 +1144,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                     row.state = "backoff".into();
                     row.reason = reason;
                     row.retry_at_ms = Some(retry_at);
+                    row.rtt_ms = None;
                 });
                 delay = next;
                 let (wake, epoch) = {
@@ -1596,6 +1600,7 @@ fn attach_status(
             row.retry_at_ms = None;
             if let Some(kx) = tls_kx {
                 row.tls_kx = kx.to_string();
+                row.rtt_ms = None;
             }
         }
         if row.configured {
@@ -2231,6 +2236,10 @@ async fn drive_session(
         .now_ms()
         .saturating_add(PING_INTERVAL.as_millis() as u64);
     let mut pong_deadline: Option<u64> = None;
+    let mut ping_seq: u64 = 0;
+    let mut inflight_ping: Option<(u64, std::time::Instant, u64)> = None;
+    let mut rtt_probe_deadline: Option<u64> = (!rt.clock.is_manual())
+        .then(|| rt.clock.now_ms().saturating_add(500));
     let mut snap_deadline = rt
         .clock
         .now_ms()
@@ -2272,6 +2281,8 @@ async fn drive_session(
         let until_expiry = Duration::from_millis(expiry.saturating_sub(now).max(1));
         let until_pong =
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
+        let until_rtt_probe =
+            rtt_probe_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
             Some(error) = dispatch_error.recv() => {
@@ -2310,11 +2321,26 @@ async fn drive_session(
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() => {
-                if writer.send(Message::Ping(Vec::new().into())).await.is_err() {
+                ping_seq = ping_seq.wrapping_add(1);
+                let seq = ping_seq;
+                if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
-                pong_deadline = Some(rt.clock.now_ms().saturating_add(PONG_WAIT.as_millis() as u64));
+                let sent_ms = rt.clock.now_ms();
+                inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
+                pong_deadline = Some(sent_ms.saturating_add(PONG_WAIT.as_millis() as u64));
+            }
+            _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() => {
+                ping_seq = ping_seq.wrapping_add(1);
+                let seq = ping_seq;
+                if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                    return;
+                }
+                let sent_ms = rt.clock.now_ms();
+                inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
+                rtt_probe_deadline = Some(sent_ms.saturating_add(10_000));
             }
             packet = rx.recv() => {
                 let Some(packet) = packet else {
@@ -2355,9 +2381,34 @@ async fn drive_session(
                             return;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {
-                        pong_deadline = None;
-                        ping_deadline = rt.clock.now_ms().saturating_add(PING_INTERVAL.as_millis() as u64);
+                    Some(Ok(Message::Pong(payload))) => {
+                        if payload.len() == 8 {
+                            if let Some((seq, sent_at, sent_ms)) = inflight_ping {
+                                let mut buf = [0u8; 8];
+                                buf.copy_from_slice(&payload);
+                                if u64::from_be_bytes(buf) == seq {
+                                    let rtt = if rt.clock.is_manual() {
+                                        rt.clock.now_ms().saturating_sub(sent_ms)
+                                    } else {
+                                        sent_at.elapsed().as_millis() as u64
+                                    };
+                                    inflight_ping = None;
+                                    let mut state = rt.state.lock().unwrap();
+                                    if let Some(peer) = state
+                                        .mesh
+                                        .peers
+                                        .iter_mut()
+                                        .find(|peer| peer.fingerprint == fp)
+                                    {
+                                        peer.rtt_ms = Some(rtt);
+                                    }
+                                }
+                            }
+                        }
+                        if pong_deadline.is_some() {
+                            pong_deadline = None;
+                            ping_deadline = rt.clock.now_ms().saturating_add(PING_INTERVAL.as_millis() as u64);
+                        }
                     }
                     Some(Ok(Message::Text(text))) => {
                         let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -3246,6 +3297,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
         if peer.state.starts_with("connected") {
             peer.state = "disconnected".into();
         }
+        peer.rtt_ms = None;
     }
     state.mesh.wake.notify_waiters();
 }
@@ -4666,5 +4718,46 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("teardown deadlocked after the link was already removed");
+    }
+
+    #[tokio::test]
+    async fn rtt_probe_ping_pong_updates_peer_rtt_ms() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        rt.state.lock().unwrap().mesh.peers.push(super::PeerLive {
+            fingerprint: "trusted".into(),
+            state: "connected-inbound".into(),
+            ..super::PeerLive::default()
+        });
+        let work = new_work(&rt);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
+        // Drain initial snapshot frame.
+        let _ = socket_text_until(&mut outgoing, |v| v["type"] == "snapshot").await;
+        // Advance past the 500ms initial RTT probe delay.
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let ping_payload = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match outgoing.recv().await.expect("socket closed before ping") {
+                    super::Message::Ping(payload) => return payload,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for RTT probe Ping");
+        assert_eq!(ping_payload.len(), 8);
+        in_tx.send(Ok(super::Message::Pong(ping_payload))).await.unwrap();
+        // Give drive_session a chance to process the Pong.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let rtt = rt.state.lock().unwrap().mesh.peers[0].rtt_ms;
+        assert!(rtt.is_some(), "expected PeerLive.rtt_ms to be populated after Pong");
+        driver.abort();
+        let _ = driver.await;
+        std::fs::remove_dir_all(temp).unwrap();
     }
 }

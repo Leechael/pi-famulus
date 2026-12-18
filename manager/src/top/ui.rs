@@ -982,6 +982,16 @@ pub fn event_spans(ev: &model::EventRow) -> Vec<Span<'static>> {
     ]
 }
 
+fn format_rtt(rtt_ms: Option<u64>) -> (String, Color) {
+    match rtt_ms {
+        None => ("-".into(), DIM),
+        Some(0) => ("<1ms".into(), OK),
+        Some(ms) if ms < 50 => (format!("{ms}ms"), OK),
+        Some(ms) if ms < 200 => (format!("{ms}ms"), WARN),
+        Some(ms) => (format!("{ms}ms"), ERR),
+    }
+}
+
 fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
     let w = area.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1058,14 +1068,17 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
         } else {
             format!(" · kx={}", r.tls_kx)
         };
-        lines.push(Line::from(fit_spans(
-            vec![
-                sp(fg(MUTED), "  relay  "),
-                sp(fg(rc), r.state.clone()),
-                sp(fg(DIM), format!(" · {} · pin={pin}{kx}", r.url)),
-            ],
-            w,
-        )));
+        let mut relay_spans = vec![
+            sp(fg(MUTED), "  relay  "),
+            sp(fg(rc), r.state.clone()),
+            sp(fg(DIM), format!(" · {} · pin={pin}{kx}", r.url)),
+        ];
+        if r.rtt_ms.is_some() {
+            let (rtt_text, rtt_color) = format_rtt(r.rtt_ms);
+            relay_spans.push(sp(fg(DIM), " · "));
+            relay_spans.push(sp(fg(rtt_color), format!("rtt={rtt_text}")));
+        }
+        lines.push(Line::from(fit_spans(relay_spans, w)));
         if !r.reason.is_empty() {
             lines.push(Line::from(fit_spans(
                 vec![sp(fg(WARN), format!("         {}", r.reason))],
@@ -1097,11 +1110,13 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
             };
             let name = if p.name.is_empty() { "-" } else { &p.name };
             let addr = if p.address.is_empty() { "-" } else { &p.address };
+            let (rtt_text, rtt_color) = format_rtt(p.rtt_ms);
             let mut row = vec![
                 marker(sel),
                 sp(fg(if sel { ACCENT } else { TEXT }), format!(" {name:<16} ")),
                 sp(fg(pc), format!("{:<16} ", p.state)),
                 sp(fg(TEXT), format!("{addr:<22} ")),
+                sp(fg(rtt_color), format!("{rtt_text:<7} ")),
                 sp(fg(DIM), format!("src={} ", if p.source.is_empty() { "-" } else { &p.source })),
             ];
             if !p.tls_kx.is_empty() {
@@ -4058,6 +4073,7 @@ mod tests {
                 reason: "relay SPKI pin mismatch".into(),
                 retry_at_ms: None,
                 tls_kx: String::new(),
+                rtt_ms: None,
             }),
             peers: vec![crate::proto::PeerDetailStatus {
                 name: "beta".into(),
@@ -4073,6 +4089,7 @@ mod tests {
                 retry_at_ms: None,
                 remote_sessions: 1,
                 tls_kx: "X25519MLKEM768".into(),
+                rtt_ms: None,
             }],
             remote_sessions: vec![],
         });
@@ -4087,5 +4104,67 @@ mod tests {
             .find(|line| line.contains("beta"))
             .expect("beta peer line missing");
         assert!(beta_line.contains("kx=X25519MLKEM768"), "{beta_line}");
+    }
+
+    #[test]
+    fn network_tab_renders_rtt_buckets_and_relay_rtt() {
+        assert_eq!(format_rtt(None), ("-".into(), DIM));
+        assert_eq!(format_rtt(Some(0)), ("<1ms".into(), OK));
+        assert_eq!(format_rtt(Some(12)), ("12ms".into(), OK));
+        assert_eq!(format_rtt(Some(85)), ("85ms".into(), WARN));
+        assert_eq!(format_rtt(Some(250)), ("250ms".into(), ERR));
+
+        let mk_peer = |name: &str, rtt_ms: Option<u64>| crate::proto::PeerDetailStatus {
+            name: name.into(),
+            fingerprint: format!("fp-{name}"),
+            address: "192.168.1.20:7447".into(),
+            all_addrs: vec![],
+            source: "lan".into(),
+            state: "connected-outbound".into(),
+            reason: String::new(),
+            pinned: true,
+            configured: false,
+            last_seen_ms: None,
+            retry_at_ms: None,
+            remote_sessions: 0,
+            tls_kx: String::new(),
+            rtt_ms,
+        };
+
+        let mut state = TopState::new(1000, None, None);
+        state.tab = Tab::Network;
+        state.network = Some(crate::proto::NetworkStatusOk {
+            enabled: true,
+            state: "active".into(),
+            local_only: false,
+            name: "alpha".into(),
+            machine: "alpha@lan".into(),
+            error: String::new(),
+            mesh: None,
+            relay: Some(crate::proto::RelayDetailStatus {
+                url: "wss://relay.example/relay/v1".into(),
+                pin: "deadbeef1234".into(),
+                state: "connected".into(),
+                reason: String::new(),
+                retry_at_ms: None,
+                tls_kx: String::new(),
+                rtt_ms: Some(12),
+            }),
+            peers: vec![
+                mk_peer("peer-none", None),
+                mk_peer("peer-subms", Some(0)),
+                mk_peer("peer-ok", Some(12)),
+                mk_peer("peer-warn", Some(85)),
+                mk_peer("peer-err", Some(250)),
+            ],
+            remote_sessions: vec![],
+        });
+        let text = render(120, 30, &mut state);
+        assert!(text.contains("rtt=12ms"), "{text}");
+        assert!(text.contains("peer-none") && text.contains(" - "), "{text}");
+        assert!(text.contains("peer-subms") && text.contains("<1ms"), "{text}");
+        assert!(text.contains("peer-ok") && text.contains("12ms"), "{text}");
+        assert!(text.contains("peer-warn") && text.contains("85ms"), "{text}");
+        assert!(text.contains("peer-err") && text.contains("250ms"), "{text}");
     }
 }

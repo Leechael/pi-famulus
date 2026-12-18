@@ -492,6 +492,14 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
     Ok(())
 }
 
+fn format_rtt_ms(ms: u64) -> String {
+    if ms == 0 {
+        "<1ms".to_string()
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
     let mut lines = Vec::new();
     if !net.error.is_empty() {
@@ -544,8 +552,12 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
         } else {
             format!(", kx: {}", r.tls_kx)
         };
+        let rtt = r
+            .rtt_ms
+            .map(|ms| format!(", rtt: {}", format_rtt_ms(ms)))
+            .unwrap_or_default();
         lines.push(format!(
-            "relay:    {} (url: {}, pin: {}{kx})",
+            "relay:    {} (url: {}, pin: {}{kx}{rtt})",
             r.state,
             if r.url.is_empty() { "-" } else { &r.url },
             pin
@@ -568,12 +580,16 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
             } else {
                 format!("  kx={}", p.tls_kx)
             };
+            let rtt = p
+                .rtt_ms
+                .map(|ms| format!("  rtt={}", format_rtt_ms(ms)))
+                .unwrap_or_default();
             let err = if p.reason.is_empty() {
                 String::new()
             } else {
                 format!("  err={}", p.reason)
             };
-            lines.push(format!("  {name:<16}  {:<12}  {addr}{kx}{err}", p.state));
+            lines.push(format!("  {name:<16}  {:<12}  {addr}{kx}{rtt}{err}", p.state));
         }
     }
     if !net.remote_sessions.is_empty() {

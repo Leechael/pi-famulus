@@ -37,6 +37,8 @@ pub(crate) struct Client {
     // Set before the request write and cleared only by its correlated reply.
     // Cancelling `call` therefore poisons this sequential stream.
     in_flight: bool,
+    inflight_ping: Option<(u64, Instant)>,
+    last_rtt_ms: Option<u64>,
 }
 
 #[cfg(test)]
@@ -176,6 +178,8 @@ impl Client {
                 pushes: VecDeque::new(),
                 push_bytes: 0,
                 in_flight: false,
+                inflight_ping: None,
+                last_rtt_ms: None,
             })
         }).await.map_err(|_| DialError::Transport)?
     }
@@ -226,15 +230,76 @@ impl Client {
         }).await.map_err(|_| OnboardingError::Transport)?
     }
 
-    pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
+    pub(crate) async fn send_ping(&mut self, seq: u64) -> Result<(), Invalid> {
+        if self.in_flight {
+            return Ok(());
+        }
+        self.inflight_ping = Some((seq, Instant::now()));
+        self.socket
+            .send(Message::Ping(seq.to_be_bytes().to_vec().into()))
+            .await
+            .map_err(|_| Invalid)
+    }
+
+    pub(crate) fn take_rtt_ms(&mut self) -> Option<u64> {
+        self.last_rtt_ms.take()
+    }
+
+    fn record_pong(&mut self, payload: &[u8]) {
+        if payload.len() != 8 {
+            return;
+        }
+        let Some((seq, sent_at)) = self.inflight_ping else {
+            return;
+        };
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(payload);
+        if u64::from_be_bytes(buf) == seq {
+            self.last_rtt_ms = Some(sent_at.elapsed().as_millis() as u64);
+            self.inflight_ping = None;
+        }
+    }
+
+    async fn read_frame_text(
+        &mut self,
+        return_on_pong: bool,
+    ) -> Result<Option<tokio_tungstenite::tungstenite::Utf8Bytes>, Invalid> {
+        loop {
+            match self.socket.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(Some(text)),
+                Some(Ok(Message::Ping(_))) => self.socket.flush().await.map_err(|_| Invalid)?,
+                Some(Ok(Message::Pong(payload))) => {
+                    self.record_pong(&payload);
+                    if return_on_pong {
+                        return Ok(None);
+                    }
+                }
+                _ => return Err(Invalid),
+            }
+        }
+    }
+
+    pub(crate) async fn next_event(&mut self) -> Result<Option<Push>, Invalid> {
         if self.in_flight {
             return Err(Invalid);
         }
         if let Some((push, bytes)) = self.pushes.pop_front() {
             self.push_bytes = self.push_bytes.saturating_sub(bytes);
-            return Ok(push);
+            return Ok(Some(push));
         }
-        read(&mut self.socket).await
+        let Some(raw) = self.read_frame_text(true).await? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw).map(Some).map_err(|_| Invalid)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
+        loop {
+            if let Some(push) = self.next_event().await? {
+                return Ok(push);
+            }
+        }
     }
 
     pub(crate) async fn call(&mut self, request: Request) -> Result<Outcome, Invalid> {
@@ -252,7 +317,7 @@ impl Client {
         self.in_flight = true;
         self.socket.send(frame).await.map_err(|_| Invalid)?;
         let reply: Reply = loop {
-            let raw = text(&mut self.socket).await?;
+            let raw = self.read_frame_text(false).await?.ok_or(Invalid)?;
             if let Ok(reply) = serde_json::from_str::<Reply>(&raw) {
                 break reply;
             }

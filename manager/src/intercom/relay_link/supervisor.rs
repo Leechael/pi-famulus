@@ -24,11 +24,12 @@ pub(in crate::intercom) struct LinkStatus {
     pub(in crate::intercom) reason: &'static str,
     pub(in crate::intercom) retry_at: Option<u64>,
     pub(in crate::intercom) tls_kx: String,
+    pub(in crate::intercom) rtt_ms: Option<u64>,
 }
 
 impl LinkStatus {
     pub(in crate::intercom) fn report(&self) -> Value {
-        json!({"status":self.state,"reason":self.reason,"retryAt":self.retry_at,"tlsKx":self.tls_kx})
+        json!({"status":self.state,"reason":self.reason,"retryAt":self.retry_at,"tlsKx":self.tls_kx,"rttMs":self.rtt_ms})
     }
 }
 
@@ -48,6 +49,7 @@ fn status_with_kx(
         reason,
         retry_at: delay.map(|d| rt.clock.now_ms().saturating_add(d.as_millis() as u64)),
         tls_kx,
+        rtt_ms: None,
     };
 }
 
