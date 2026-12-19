@@ -91,14 +91,14 @@ pi-famulus mesh relay set <url> --pin <hex>   # configure relay & hot-reload
 pi-famulus mesh relay clear                   # remove relay config & hot-reload
 pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE] [--demote]
 pi-famulus mesh import-root <path|'-'> [--passphrase-file FILE]
-pi-famulus mesh transfer-root <peer>            # live 2-phase atomic root transfer over mTLS
+pi-famulus mesh transfer-root <peer>            # live 2-phase root transfer over mTLS
 pi-famulus mesh demote-root --yes               # demote local root to member (preserves trust)
 pi-famulus mesh revoke <name|fingerprint>
 pi-famulus mesh revoke --invite <id>
 pi-famulus mesh leave --yes [--forget-root] [--force]
 ```
 
-Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Passing `--demote` to `export-root` (or running `demote-root --yes` separately) demotes the local root to a regular mesh member while preserving its device key and `mesh-trust.json`; for live clusters, `transfer-root <peer>` performs a two-phase atomic transfer over mTLS (promoting the peer before demoting the local root) and requires the daemon to be running. `mesh status` displays the negotiated TLS key-exchange group (`kx`, e.g. `X25519MLKEM768` or `X25519`) and measured Ping/Pong latency (`rtt`, `<1ms` or `Nms`) for the relay and each live peer (`tls_kx` and `rtt_ms` in `--json`). Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
+Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Passing `--demote` to `export-root` (or running `demote-root --yes` separately) demotes the local root to a regular mesh member while preserving its device key and `mesh-trust.json`; for live clusters, `transfer-root <peer>` performs a two-phase transfer over mTLS (promoting the peer before demoting the local root) and requires the daemon to be running. If `transfer-root` times out or fails after sending, check `pi-famulus mesh status` on both nodes first; if the target already holds root, run `pi-famulus mesh demote-root --yes` on the old root instead of retrying against a different peer. `mesh status` displays the negotiated TLS key-exchange group (`kx`, e.g. `X25519MLKEM768` or `X25519`) and measured Ping/Pong latency (`rtt`, `<1ms` or `Nms`) for the relay and each live peer (`tls_kx` and `rtt_ms` in `--json`). Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
 
 ### Two-step LAN walkthrough
 

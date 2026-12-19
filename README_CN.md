@@ -21,7 +21,7 @@
 ## 安装与快速开始
 
 ```bash
-pi install npm:@leechael/pi-famulus
+pi install npm:pi-famulus
 ```
 
 需要 pi 1.0.0 及以上版本。Linux、macOS（13+）和 Windows（`x64` / `arm64`）的原生 Rust 守护进程二进制作为可选依赖随包发布，请保持开启可选依赖。请勿与 `pi-subagents` 或 `pi-background-tasks` 同时安装（见[包冲突说明](https://github.com/Leechael/pi-famulus/blob/main/docs/development.md#conflicts-with-other-packages)）。
@@ -46,7 +46,7 @@ pi-famulus 通过 mTLS 点对点 Mesh 跨机器连接 pi 会话，并支持可�
   - **传输层**：Mesh 与 Relay 的 TLS 1.3 链路默认使用纯 Rust 混合密钥交换 `X25519MLKEM768`（自动兼容回退至 `X25519`）。
   - **Relay 端到端加密（E2EE）**：使用 `X-Wing`（`SUITE_ID = 0x0002`）保护 Relay E2EE prekey 与加密信封。
 - **实时可观测性（`pi-famulus top`）**：**Network** 标签页实时展示每个 peer 与 relay 的 WebSocket Ping/Pong RTT 延迟（`<1ms`，按 `ms` 分色显示）及协商后的 TLS 密钥交换算法（`kx=X25519MLKEM768`）。
-- **Root 权限迁移**：使用 `pi-famulus mesh transfer-root <peer>` 通过 mTLS 在线两阶段迁移集群 Root 权限，或使用 `pi-famulus mesh export-root --demote` 与 `pi-famulus mesh demote-root --yes` 进行离线迁移。
+- **Root 权限迁移**：使用 `pi-famulus mesh transfer-root <peer>` 通过 mTLS 在线两阶段迁移集群 Root 权限。离线迁移流程：源端执行 `pi-famulus mesh export-root <path>` → 安全复制备份 → 目标端执行 `pi-famulus mesh import-root <path>` 并通过 `mesh status` 确认已成 Root → 原 Root 执行 `pi-famulus mesh demote-root --yes`（也可使用替代单步命令 `pi-famulus mesh export-root <path> --demote`，不可用 `-`）。
 
 ## Monitor 与工具
 

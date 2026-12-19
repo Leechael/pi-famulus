@@ -245,11 +245,14 @@ describe("monitor lifecycle guidance", () => {
     expect(tools).not.toMatch(/liveness belongs/);
     expect(tools).not.toMatch(/same instant/);
 
-    expect(readme).toMatch(/`monitor`/);
-    expect(readme).toMatch(/`wake_on`/);
-    expect(readme).toMatch(/`stall_after_ms`/);
-    expect(readme).toMatch(/`task_stop`/);
-    expect(readme).toMatch(/https:\/\/github\.com\/Leechael\/pi-famulus\/blob\/main\/docs\/tools\.md/);
+    const monitorSectionMatch = readme.match(/## Monitor & Tools\r?\n([\s\S]*?)(?:\r?\n## |\s*$)/);
+    expect(monitorSectionMatch).not.toBeNull();
+    const monitorSection = monitorSectionMatch![1];
+    expect(monitorSection).toMatch(/`monitor`/);
+    expect(monitorSection).toMatch(/`wake_on`/);
+    expect(monitorSection).toMatch(/`stall_after_ms`/);
+    expect(monitorSection).toMatch(/`task_stop`/);
+    expect(monitorSection).toMatch(/https:\/\/github\.com\/Leechael\/pi-famulus\/blob\/main\/docs\/tools\.md/);
     expect(readme).not.toMatch(/default 5 minutes|defaults to 300000/);
     expect(readme).not.toMatch(/expiry is a silent event/);
     expect(readme).not.toMatch(/liveness belongs/);

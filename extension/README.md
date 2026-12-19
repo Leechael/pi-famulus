@@ -21,7 +21,7 @@
 ## Install & Quickstart
 
 ```bash
-pi install npm:@leechael/pi-famulus
+pi install npm:pi-famulus
 ```
 
 Requires pi 1.0.0+. Native Rust daemon binaries ship for Linux, macOS (13+), and Windows (`x64` / `arm64`) as optional dependencies—keep optional dependencies enabled. Do not install alongside `pi-subagents` or `pi-background-tasks` ([package conflicts](https://github.com/Leechael/pi-famulus/blob/main/docs/development.md#conflicts-with-other-packages)).
@@ -46,7 +46,7 @@ pi-famulus connects pi sessions across machines over an mTLS peer-to-peer mesh w
   - **Transport**: Pure-Rust hybrid `X25519MLKEM768` for TLS 1.3 Mesh & Relay links, with automatic `X25519` fallback.
   - **Relay E2EE**: `X-Wing` (`SUITE_ID = 0x0002`) for Relay E2EE prekeys and encrypted envelopes.
 - **Live Observability (`pi-famulus top`)**: The **Network** tab shows per-peer and relay WebSocket Ping/Pong RTT latency (`<1ms`, color-coded `ms`) and the negotiated TLS key exchange (`kx=X25519MLKEM768`).
-- **Root Transfer**: Transfer cluster root authority live over mTLS with `pi-famulus mesh transfer-root <peer>`, or offline with `pi-famulus mesh export-root --demote` and `pi-famulus mesh demote-root --yes`.
+- **Root Transfer**: Transfer cluster root authority live over mTLS with `pi-famulus mesh transfer-root <peer>`. Offline flow: `pi-famulus mesh export-root <path>` → copy backup securely → `pi-famulus mesh import-root <path>` on target (verify `mesh status` shows `root`) → `pi-famulus mesh demote-root --yes` on old root (or pass `--demote` to `export-root <path>`, which cannot use `-`).
 
 ## Monitor & Tools
 
