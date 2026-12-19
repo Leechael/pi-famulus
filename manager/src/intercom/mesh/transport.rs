@@ -2826,19 +2826,6 @@ fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
     }
 }
 
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)? as u8;
-        let lo = (pair[1] as char).to_digit(16)? as u8;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
 fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String> {
     let loaded = match load_mesh(dir) {
         MeshIdentity::Ready(loaded) => *loaded,
@@ -2985,12 +2972,20 @@ pub(in crate::intercom) async fn transfer_root(
         (matched.0, matched.1.clone(), matched.3.clone())
     };
 
+    let transfer_guard = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        move || identity::begin_root_transfer(&dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("root transfer lock task failed: {e}"))??;
+
     let (pkcs8, registry_json) = tokio::task::spawn_blocking({
         let dir = dir.clone();
-        move || {
-            let auth = RootAuthority::load(&dir).map_err(|e| e.to_string())?;
-            auth.export_root_raw().map_err(|e| e.to_string())
-        }
+        let guard = &transfer_guard;
+        let _ = guard;
+        // Safety: we re-borrow or keep guard in this async frame while export runs synchronously;
+        // pass dir and read under RegistryLock while RootTransferGuard is held in this task.
+        move || RootAuthority::load(&dir).and_then(|auth| auth.export_root_raw()).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("root export task failed: {e}"))??;
@@ -3005,7 +3000,8 @@ pub(in crate::intercom) async fn transfer_root(
     });
 
     let reply = crate::intercom::link_rpc::call_on_link(rt, link_id, req).await?;
-    if reply["ok"] != true {
+    if str_field(&reply, "type") != "root_transfer_ack" || reply["v"] != 1 || reply["ok"] != true
+    {
         let msg = reply["error"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -3014,19 +3010,20 @@ pub(in crate::intercom) async fn transfer_root(
     }
 
     let now_ms = rt.clock.now_ms();
-    tokio::task::spawn_blocking({
+    let demote_res = tokio::task::spawn_blocking({
         let rt = rt.clone();
         let dir = dir.clone();
         move || {
             let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
             let _gate = gate.lock().unwrap();
-            identity::demote_root(&dir, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
+            identity::demote_root_with_guard(&dir, &transfer_guard, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
                 .map_err(|e| e.to_string())?;
             reload_live_identity_from_disk(&rt, &dir)
         }
     })
     .await
-    .map_err(|e| format!("root demotion task failed: {e}"))??;
+    .map_err(|e| format!("root demotion task failed: {e}"))?;
+    demote_res?;
 
     Ok((target_name, target_fp))
 }
@@ -3056,7 +3053,7 @@ async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, v: Value
         send_root_transfer_ack(out, rpc_id, false, Some("unsupported root_transfer version")).await;
         return;
     }
-    let Some(pkcs8) = v["root_pkcs8"].as_str().and_then(hex_decode) else {
+    let Some(pkcs8) = v["root_pkcs8"].as_str().and_then(identity::hex_decode) else {
         send_root_transfer_ack(out, rpc_id, false, Some("invalid root_pkcs8 hex")).await;
         return;
     };
@@ -5280,6 +5277,172 @@ mod tests {
         rt_b.stop.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), sup_a).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), sup_b).await;
+        std::fs::remove_dir_all(temp_a).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_live_root_transfers_leave_exactly_one_root() {
+        let (mut rt_a, local_a, temp_a) = root_runtime();
+        Arc::get_mut(&mut rt_a).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        });
+        let base_b = temp_a.join("node-b");
+        let base_c = temp_a.join("node-c");
+        std::fs::create_dir_all(&base_b).unwrap();
+        std::fs::create_dir_all(&base_c).unwrap();
+        let peer_b = first_member(&rt_a, &base_b);
+        let peer_c = first_member(&rt_a, &base_c);
+        let dir_a = local_a.identity_dir().to_path_buf();
+        let dir_b = peer_b.dir.clone();
+        let dir_c = peer_c.dir.clone();
+        let fp_b = super::fingerprint(peer_b.device.spki());
+        let fp_c = super::fingerprint(peer_c.device.spki());
+        let peer_id_b = super::mesh_id(peer_b.device.spki());
+        let peer_id_c = super::mesh_id(peer_c.device.spki());
+
+        let sup_a = tokio::spawn({
+            let rt = rt_a.clone();
+            async move { super::supervise(rt).await }
+        });
+        let addr_a = bound_address(&rt_a).await;
+
+        let mut rt_b = runtime();
+        Arc::get_mut(&mut rt_b).unwrap().cfg.state_dir = dir_b.parent().unwrap().to_path_buf();
+        Arc::get_mut(&mut rt_b).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()),
+            peers: vec![crate::intercom::config::MeshPeer {
+                address: addr_a.clone(),
+                key: String::new(),
+            }],
+            ..Default::default()
+        });
+        let sup_b = tokio::spawn({
+            let rt = rt_b.clone();
+            async move { super::supervise(rt).await }
+        });
+
+        let mut rt_c = runtime();
+        Arc::get_mut(&mut rt_c).unwrap().cfg.state_dir = dir_c.parent().unwrap().to_path_buf();
+        Arc::get_mut(&mut rt_c).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()),
+            peers: vec![crate::intercom::config::MeshPeer {
+                address: addr_a,
+                key: String::new(),
+            }],
+            ..Default::default()
+        });
+        let sup_c = tokio::spawn({
+            let rt = rt_c.clone();
+            async move { super::supervise(rt).await }
+        });
+
+        wait_for(|| {
+            let state = rt_a.state.lock().unwrap();
+            let b_ok = state.links.try_get(super::LinkId::Mesh(peer_id_b)).is_some_and(|l| {
+                state.mesh.peer_up(&peer_id_b)
+                    && state.mesh.admitted_members.contains(&peer_id_b)
+                    && l.connection.writer.is_some()
+            });
+            let c_ok = state.links.try_get(super::LinkId::Mesh(peer_id_c)).is_some_and(|l| {
+                state.mesh.peer_up(&peer_id_c)
+                    && state.mesh.admitted_members.contains(&peer_id_c)
+                    && l.connection.writer.is_some()
+            });
+            (b_ok && c_ok).then_some(())
+        })
+        .await;
+
+        let (res_b, res_c) = tokio::join!(
+            super::transfer_root(&rt_a, &fp_b),
+            super::transfer_root(&rt_a, &fp_c)
+        );
+        assert!(res_b.is_ok() ^ res_c.is_ok(), "res_b={res_b:?} res_c={res_c:?}");
+
+        let root_flags: Vec<bool> = [&dir_a, &dir_b, &dir_c]
+            .into_iter()
+            .map(|d| matches!(super::load_mesh(d), super::MeshIdentity::Ready(m) if m.root.is_some()))
+            .collect();
+        let root_count = root_flags.iter().filter(|&&r| r).count();
+        assert_eq!(root_count, 1, "expected exactly 1 root on disk, got {root_flags:?}");
+
+        rt_a.stop.send(true).unwrap();
+        rt_b.stop.send(true).unwrap();
+        rt_c.stop.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_b).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_c).await;
+        std::fs::remove_dir_all(temp_a).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_root_transfer_rejects_wrong_ack_type_and_explicit_refusal() {
+        let (rt_a, local_a, temp_a) = root_runtime();
+        let dir_a = local_a.identity_dir().to_path_buf();
+        up(&rt_a);
+        rt_a.state.lock().unwrap().mesh.is_root = true;
+        rt_a.state.lock().unwrap().mesh.admitted_members.insert(TEST_PEER);
+        rt_a.state.lock().unwrap().mesh.peers.push(super::PeerLive {
+            fingerprint: "trusted".into(),
+            name: "trusted".into(),
+            state: "connected-inbound".into(),
+            ..super::PeerLive::default()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::intercom::Push>(8);
+        rt_a.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(tx);
+
+        // Case 1: peer replies with wrong type (`other_ack`) + `ok: true` -> must reject and keep root.
+        let responder = tokio::spawn({
+            let rt_a = rt_a.clone();
+            async move {
+                let push = rx.recv().await.expect("expected first root_transfer frame");
+                let id = push.value["id"].clone();
+                super::handle_rpc_reply(
+                    &rt_a,
+                    TEST_LINK,
+                    1,
+                    super::json!({
+                        "type": "other_ack",
+                        "id": id,
+                        "rpc_reply": true,
+                        "ok": true,
+                    }),
+                );
+
+                // Case 2: peer replies with `root_transfer_ack`, `v: 1`, `ok: false` -> must reject and keep root.
+                let push2 = rx.recv().await.expect("expected second root_transfer frame");
+                let id2 = push2.value["id"].clone();
+                super::handle_rpc_reply(
+                    &rt_a,
+                    TEST_LINK,
+                    1,
+                    super::json!({
+                        "type": "root_transfer_ack",
+                        "v": 1,
+                        "id": id2,
+                        "rpc_reply": true,
+                        "ok": false,
+                        "error": "refused",
+                    }),
+                );
+            }
+        });
+
+        let err1 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
+        assert!(!err1.is_empty());
+        assert!(super::root_key_present(&dir_a));
+        assert!(rt_a.state.lock().unwrap().mesh.is_root);
+
+        let err2 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
+        assert_eq!(err2, "refused");
+        assert!(super::root_key_present(&dir_a));
+        assert!(rt_a.state.lock().unwrap().mesh.is_root);
+        assert!(matches!(
+            super::load_mesh(&dir_a),
+            super::MeshIdentity::Ready(m) if m.root.is_some()
+        ));
+
+        responder.await.unwrap();
         std::fs::remove_dir_all(temp_a).unwrap();
     }
 }

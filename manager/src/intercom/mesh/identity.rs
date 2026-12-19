@@ -34,6 +34,7 @@ const MEMBERSHIP_FILE: &str = "mesh-membership.bin";
 const ISSUED_FILE: &str = "mesh-issued.json";
 const TRUST_FILE: &str = "mesh-trust.json";
 const REGISTRY_LOCK_KIND: &str = "registry";
+const TRANSFER_LOCK_KIND: &str = "root-transfer";
 
 /// Path of an advisory lock file for the identity directory `dir`.
 ///
@@ -164,6 +165,7 @@ pub enum IdentityError {
     WrongMesh,
     CorruptLocalIdentity,
     NotRoot,
+    TransferInProgress,
 }
 
 impl std::fmt::Display for IdentityError {
@@ -184,6 +186,9 @@ impl std::fmt::Display for IdentityError {
             Self::WrongMesh => "backup belongs to a different mesh",
             Self::CorruptLocalIdentity => "local mesh identity is corrupt",
             Self::NotRoot => "this machine is not the mesh root",
+            Self::TransferInProgress => {
+                "mesh root transfer is already in progress; registry is read-only until transfer completes"
+            }
         };
         f.write_str(text)
     }
@@ -441,6 +446,122 @@ impl RegistryLock {
         file.lock().map_err(|_| IdentityError::Io)?;
         Ok(Self { _file: file })
     }
+}
+
+#[cfg(unix)]
+pub(super) struct RootTransferGuard(std::fs::File);
+
+#[cfg(unix)]
+impl RootTransferGuard {
+    fn try_acquire(dir: &Path) -> Result<Self, IdentityError> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| IdentityError::Io)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| IdentityError::Io)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                return Err(IdentityError::TransferInProgress);
+            }
+            return Err(IdentityError::Io);
+        }
+        Ok(Self(file))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RootTransferGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct RootTransferGuard(std::fs::File);
+
+#[cfg(not(unix))]
+impl RootTransferGuard {
+    fn try_acquire(dir: &Path) -> Result<Self, IdentityError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sibling_lock_path(dir, TRANSFER_LOCK_KIND)?)
+            .map_err(|_| IdentityError::Io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(IdentityError::TransferInProgress),
+            Err(_) => Err(IdentityError::Io),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for RootTransferGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn ensure_no_transfer_in_progress(dir: &Path) -> Result<(), IdentityError> {
+    let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(IdentityError::Io),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            {
+                return Err(IdentityError::TransferInProgress);
+            }
+            return Err(IdentityError::Io);
+        }
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+    #[cfg(not(unix))]
+    {
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(IdentityError::TransferInProgress),
+            Err(_) => return Err(IdentityError::Io),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn begin_root_transfer(dir: &Path) -> Result<RootTransferGuard, IdentityError> {
+    let _lock = RegistryLock::acquire(dir)?;
+    if !root_key_present(dir) {
+        return Err(IdentityError::NotRoot);
+    }
+    RootTransferGuard::try_acquire(dir)
 }
 
 impl std::fmt::Debug for RootAuthority {
@@ -815,6 +936,7 @@ impl RootAuthority {
         }
         let invite_id = hex_encode(&verified.invite_id.ok_or(IdentityError::Malformed)?);
         let _lock = RegistryLock::acquire(&self.dir)?;
+        ensure_no_transfer_in_progress(&self.dir)?;
         self.reload_registry()?;
         if let Some(credential) = self
             .registry
@@ -857,6 +979,7 @@ impl RootAuthority {
         now_ms: u64,
         validity_ms: u64,
     ) -> Result<CredentialBytes, IdentityError> {
+        ensure_no_transfer_in_progress(&self.dir)?;
         if presented.first().copied() == Some(FIRST_BUNDLE_KIND) {
             return Err(IdentityError::DelegationMisuse);
         }
@@ -873,6 +996,7 @@ impl RootAuthority {
         }
         let spki = hex_encode(&member.device_spki);
         let _lock = RegistryLock::acquire(&self.dir)?;
+        ensure_no_transfer_in_progress(&self.dir)?;
         self.reload_registry()?;
         let known = self
             .registry
@@ -895,6 +1019,7 @@ impl RootAuthority {
     ) -> Result<CredentialBytes, IdentityError> {
         let spki = hex_encode(device_spki);
         let _lock = RegistryLock::acquire(&self.dir)?;
+        ensure_no_transfer_in_progress(&self.dir)?;
         self.reload_registry()?;
         self.registry.check_device(device_spki)?;
         let name = self
@@ -967,6 +1092,7 @@ impl RootAuthority {
             return Err(IdentityError::Malformed);
         }
         let _lock = RegistryLock::acquire(&self.dir)?;
+        ensure_no_transfer_in_progress(&self.dir)?;
         self.reload_registry()?;
         let wanted = wanted.to_ascii_lowercase();
         if !self.registry.fingerprint_revoked(&wanted) {
@@ -982,6 +1108,7 @@ impl RootAuthority {
             return Err(IdentityError::Malformed);
         }
         let _lock = RegistryLock::acquire(&self.dir)?;
+        ensure_no_transfer_in_progress(&self.dir)?;
         self.reload_registry()?;
         if !self
             .registry
@@ -1113,6 +1240,7 @@ impl RootAuthority {
     }
 
     fn persist_registry(&self) -> Result<(), IdentityError> {
+        ensure_no_transfer_in_progress(&self.dir)?;
         private_write(
             &self.dir.join(REGISTRY_FILE),
             &serde_json::to_vec(&self.registry).map_err(|_| IdentityError::Malformed)?,
@@ -1125,6 +1253,7 @@ impl RootAuthority {
         validity_ms: u64,
         peers: Vec<String>,
     ) -> Result<InviteToken, IdentityError> {
+        ensure_no_transfer_in_progress(&self.dir)?;
         if validity_ms == 0 || now_ms.checked_add(validity_ms).is_none() {
             return Err(IdentityError::InvalidValidity);
         }
@@ -1158,6 +1287,7 @@ impl RootAuthority {
             peers,
         })?;
         let _lock = RegistryLock::acquire(&self.dir)?;
+        ensure_no_transfer_in_progress(&self.dir)?;
         self.reload_registry()?;
         self.registry.issued_invites.push(IssuedInvite {
             id: hex_encode(&invite_id),
@@ -1667,6 +1797,16 @@ pub fn install_transferred_root(
 
 /// Demote the local root to a regular mesh member, preserving device key and trust.
 pub fn demote_root(dir: &Path, now_ms: u64, validity_ms: u64) -> Result<(), IdentityError> {
+    let guard = begin_root_transfer(dir)?;
+    demote_root_with_guard(dir, &guard, now_ms, validity_ms)
+}
+
+pub(super) fn demote_root_with_guard(
+    dir: &Path,
+    _guard: &RootTransferGuard,
+    now_ms: u64,
+    validity_ms: u64,
+) -> Result<(), IdentityError> {
     let _lock = RegistryLock::acquire(dir)?;
     let loaded = match load_mesh(dir) {
         MeshIdentity::Absent => return Err(IdentityError::NotInitialized),
@@ -2785,7 +2925,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
+pub(super) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
@@ -4597,5 +4737,38 @@ mod tests {
         std::fs::remove_dir_all(other_member_dir).ok();
         std::fs::remove_dir_all(revoked_dir).ok();
         std::fs::remove_dir_all(empty_dir).ok();
+    }
+
+    #[test]
+    fn root_transfer_guard_blocks_registry_writes_and_concurrent_transfers() {
+        let now = 1_000_000;
+        let root_dir = temp_dir("xfer-guard-root");
+        let member_dir = temp_dir("xfer-guard-member");
+        let mut initialized = RootAuthority::init(&root_dir, "alpha", now, 86_400_000).unwrap();
+        let invite = initialized
+            .authority
+            .create_invite(now, 60_000, Vec::new())
+            .unwrap();
+        let joined = join_local(&member_dir, invite.expose_secret(), "beta", now).unwrap();
+        initialized
+            .authority
+            .admit_first(joined.credential.as_bytes(), joined.device.spki(), now, 86_400_000)
+            .unwrap();
+
+        let guard = begin_root_transfer(&root_dir).unwrap();
+        assert_eq!(begin_root_transfer(&root_dir).err(), Some(IdentityError::TransferInProgress));
+        assert_eq!(
+            initialized.authority.revoke(joined.device.spki()).err(),
+            Some(IdentityError::TransferInProgress)
+        );
+        assert_eq!(
+            initialized.authority.create_invite(now, 60_000, Vec::new()).err(),
+            Some(IdentityError::TransferInProgress)
+        );
+        drop(guard);
+
+        assert!(initialized.authority.revoke(joined.device.spki()).is_ok());
+        std::fs::remove_dir_all(root_dir).ok();
+        std::fs::remove_dir_all(member_dir).ok();
     }
 }

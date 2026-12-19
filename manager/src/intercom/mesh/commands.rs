@@ -618,6 +618,12 @@ pub fn export_root(
             "cannot --demote when exporting backup to stdout ('-'); write to a file first".into(),
         );
     }
+    let dir = identity_dir(config);
+    let transfer_guard = if demote {
+        Some(super::identity::begin_root_transfer(&dir).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let loaded = ready(config)?;
     let root = require_root(&loaded)?;
     if passphrase.chars().count() < 12 {
@@ -630,9 +636,9 @@ pub fn export_root(
     if path == "-" {
         return Ok(CommandOutput::secret(secret.to_string()));
     }
-    write_backup_outside_identity(&identity_dir(config), Path::new(path), secret.as_bytes())?;
-    if demote {
-        super::identity::demote_root(&identity_dir(config), now_ms, DEFAULT_MEMBER_VALIDITY_MS)
+    write_backup_outside_identity(&dir, Path::new(path), secret.as_bytes())?;
+    if let Some(guard) = transfer_guard.as_ref() {
+        super::identity::demote_root_with_guard(&dir, guard, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
             .map_err(|e| e.to_string())?;
         return Ok(CommandOutput::line(format!(
             "wrote {path} and demoted local root"
