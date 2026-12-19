@@ -242,6 +242,7 @@ impl DeviceIdentity {
     pub fn rustls_signing_key(
         &self,
     ) -> Result<std::sync::Arc<dyn rustls::sign::SigningKey>, IdentityError> {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .key_provider
             .load_private_key(

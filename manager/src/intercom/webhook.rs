@@ -68,9 +68,9 @@ pub(super) fn webhook_timestamp(ms: u64) -> String {
 }
 fn webhook_client(one_shot: bool) -> Result<reqwest::Client, String> {
     let roots = super::tls::native_roots();
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
     .with_safe_default_protocol_versions()
     .map_err(|error| error.to_string())?
     .with_root_certificates(roots)

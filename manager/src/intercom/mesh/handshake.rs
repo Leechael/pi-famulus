@@ -13,6 +13,7 @@ use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
+#[allow(deprecated)]
 use rustls::crypto::{ring::default_provider, verify_tls13_signature_with_raw_key, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -623,6 +624,7 @@ fn rpk_client_config(
     key: Arc<CertifiedKey>,
     server_pin: Option<[u8; 32]>,
 ) -> Result<Arc<ClientConfig>, HandshakeError> {
+    #[allow(deprecated)]
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(UnknownEd25519Rpk {
         provider: provider.clone(),
@@ -648,6 +650,7 @@ fn server_config(local: &LocalIdentity) -> Result<Arc<ServerConfig>, HandshakeEr
 pub(crate) fn rpk_server_config(
     key: Arc<CertifiedKey>,
 ) -> Result<Arc<ServerConfig>, HandshakeError> {
+    #[allow(deprecated)]
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(UnknownEd25519Rpk {
         provider: provider.clone(),
@@ -3521,7 +3524,8 @@ mod tests {
             accept_tls(tcp, &pair.root, Instant::now() + Duration::from_secs(5)).await
         };
         let client_side = async {
-            let provider = Arc::new(default_provider());
+            #[allow(deprecated)]
+    let provider = Arc::new(default_provider());
             let verifier = Arc::new(UnknownEd25519Rpk {
                 provider: provider.clone(),
                 server_pin: None,
@@ -3554,7 +3558,8 @@ mod tests {
             accept_tls(tcp, &pair.root, Instant::now() + Duration::from_secs(5)).await
         };
         let client_side = async {
-            let provider = Arc::new(default_provider());
+            #[allow(deprecated)]
+    let provider = Arc::new(default_provider());
             let verifier = Arc::new(UnknownEd25519Rpk {
                 provider: provider.clone(),
                 server_pin: None,
@@ -3582,6 +3587,7 @@ mod tests {
     #[test]
     fn raw_key_verifier_rejects_x509_malformed_spki_extras_and_ocsp() {
         let pair = MemberPair::new(1_000_000);
+        #[allow(deprecated)]
         let verifier = UnknownEd25519Rpk {
             provider: Arc::new(default_provider()),
             server_pin: None,
