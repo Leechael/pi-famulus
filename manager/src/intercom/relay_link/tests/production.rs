@@ -134,6 +134,10 @@ async fn idle_relay_does_not_rewrite_persistence() {
     tokio::time::sleep(Duration::from_millis(3400)).await;
     assert_eq!(std::fs::read(&sequence).unwrap(), published, "idle manifest write");
     assert_eq!(floor(), persisted_floor, "idle ingress write");
+    assert!(
+        bridge.runtime.state.lock().unwrap().incoming.replay.relay_status.rtt_ms.is_some(),
+        "expected relay RTT probe to populate relay_status.rtt_ms"
+    );
     drop(plugin);
     bridge.shutdown().await;
     std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();

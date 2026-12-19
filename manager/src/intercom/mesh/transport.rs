@@ -4752,6 +4752,9 @@ mod tests {
         .await
         .expect("timed out waiting for RTT probe Ping");
         assert_eq!(ping_payload.len(), 8);
+        let hold_start = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let min_rtt_ms = hold_start.elapsed().as_millis() as u64;
         in_tx.send(Ok(super::Message::Pong(ping_payload))).await.unwrap();
         // Poll (bounded) until drive_session processes the Pong and records PeerLive.rtt_ms.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4765,7 +4768,10 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
-        assert!(rtt < 2_000, "unexpectedly large loopback RTT {rtt}ms");
+        assert!(
+            rtt >= min_rtt_ms.saturating_sub(2) && (15..2_000).contains(&rtt),
+            "unexpected real-clock RTT {rtt}ms (held {min_rtt_ms}ms)"
+        );
         driver.abort();
         let _ = driver.await;
         std::fs::remove_dir_all(temp).unwrap();
@@ -4807,9 +4813,23 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        manual.advance(super::PING_INTERVAL.as_millis() as u64);
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Advance 19_999ms first and wait for snapshot timer to settle with due_in_ms > 1
+        // so advancing the final 1ms triggers the heartbeat Ping deterministically.
+        manual.advance(super::PING_INTERVAL.as_millis() as u64 - 1);
+        let wait_snap = std::time::Instant::now() + Duration::from_secs(2);
+        while !manual
+            .status()
+            .pending
+            .iter()
+            .any(|t| t.label == "intercom-mesh-snapshot" && t.due_in_ms > 1)
+        {
+            assert!(
+                std::time::Instant::now() < wait_snap,
+                "timed out waiting for snapshot timer to re-arm: {:?}",
+                manual.status().pending
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         manual.advance(1);
         let ping_payload = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -4828,10 +4848,21 @@ mod tests {
             .send(Ok(super::Message::Pong(0u64.to_be_bytes().to_vec().into())))
             .await
             .unwrap();
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        // Send a Ping barrier and wait for its Pong echo so we know the mismatched Pong was processed.
+        in_tx
+            .send(Ok(super::Message::Ping(b"sync".to_vec().into())))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match outgoing.recv().await.expect("socket closed before sync pong") {
+                    super::Message::Pong(p) if p.as_ref() == b"sync" => return,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for sync Pong barrier");
         assert!(
             manual
                 .status()
