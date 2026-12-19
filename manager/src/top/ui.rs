@@ -4082,5 +4082,10 @@ mod tests {
         assert!(text.contains("relay SPKI pin mismatch"), "{text}");
         assert!(text.contains("network"), "{text}");
         assert!(text.contains("beta"), "{text}");
+        let beta_line = text
+            .lines()
+            .find(|line| line.contains("beta"))
+            .expect("beta peer line missing");
+        assert!(beta_line.contains("kx=X25519MLKEM768"), "{beta_line}");
     }
 }

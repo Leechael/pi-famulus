@@ -336,7 +336,9 @@ impl PrekeyRing {
             .entries
             .iter()
             .rev()
-            .find(|entry| entry.current && effective_now < entry.not_after_ms)?;
+            .find(|entry| {
+                entry.current && entry.suite == SUITE_ID && effective_now < entry.not_after_ms
+            })?;
         let (embedded_credential, _) = parse_announcement(&current.announcement).ok()?;
         if expected_credential.is_some_and(|expected| expected != embedded_credential) {
             return None;
@@ -2027,8 +2029,19 @@ mod tests {
         let encoded = ring.encode_secret_state().unwrap();
         let mut restored =
             PrekeyRing::decode_secret_state(encoded, initialized.authority.root_spki()).unwrap();
+        let upgraded = restored
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now + 1,
+            )
+            .unwrap();
+        let upgraded_verified =
+            verify_announcement(initialized.authority.root_spki(), &upgraded, now + 1).unwrap();
+        assert_eq!(upgraded_verified.suite(), SUITE_XWING);
         let key = restored
-            .key_for_open(SUITE_X25519, &verified.prekey_id(), now)
+            .key_for_open(SUITE_X25519, &verified.prekey_id(), now + 1)
             .unwrap();
         assert_eq!(key.suite(), SUITE_X25519);
 
