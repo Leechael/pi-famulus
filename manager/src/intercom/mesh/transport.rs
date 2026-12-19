@@ -124,6 +124,7 @@ pub(in crate::intercom) struct PeerLive {
     pub name: String,
     pub retry_at_ms: Option<u64>,
     pub tls_kx: String,
+    pub rtt_ms: Option<u64>,
 }
 
 impl MeshLive {
@@ -1109,6 +1110,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
             row.state = "connecting".into();
             row.reason.clear();
             row.retry_at_ms = None;
+            row.rtt_ms = None;
         });
         let outcome = dial_once(&rt, current_local(&rt, &local), &peer, &work).await;
         match outcome {
@@ -1129,6 +1131,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 set_peer(&rt, &peer.address, |row| {
                     row.state = "self".into();
                     row.reason = "self-connection".into();
+                    row.rtt_ms = None;
                 });
                 let _ = stop.changed().await;
                 return;
@@ -1141,6 +1144,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                     row.state = "backoff".into();
                     row.reason = reason;
                     row.retry_at_ms = Some(retry_at);
+                    row.rtt_ms = None;
                 });
                 delay = next;
                 let (wake, epoch) = {
@@ -1596,6 +1600,7 @@ fn attach_status(
             row.retry_at_ms = None;
             if let Some(kx) = tls_kx {
                 row.tls_kx = kx.to_string();
+                row.rtt_ms = None;
             }
         }
         if row.configured {
@@ -2231,6 +2236,10 @@ async fn drive_session(
         .now_ms()
         .saturating_add(PING_INTERVAL.as_millis() as u64);
     let mut pong_deadline: Option<u64> = None;
+    let mut ping_seq: u64 = 0;
+    let mut inflight_ping: Option<(u64, std::time::Instant, u64)> = None;
+    let mut rtt_probe_deadline: Option<u64> = (!rt.clock.is_manual())
+        .then(|| rt.clock.now_ms().saturating_add(500));
     let mut snap_deadline = rt
         .clock
         .now_ms()
@@ -2272,6 +2281,8 @@ async fn drive_session(
         let until_expiry = Duration::from_millis(expiry.saturating_sub(now).max(1));
         let until_pong =
             pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
+        let until_rtt_probe =
+            rtt_probe_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
         tokio::select! {
             Some(error) = dispatch_error.recv() => {
@@ -2310,11 +2321,26 @@ async fn drive_session(
                 return;
             }
             _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() => {
-                if writer.send(Message::Ping(Vec::new().into())).await.is_err() {
+                ping_seq = ping_seq.wrapping_add(1);
+                let seq = ping_seq;
+                if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
-                pong_deadline = Some(rt.clock.now_ms().saturating_add(PONG_WAIT.as_millis() as u64));
+                let sent_ms = rt.clock.now_ms();
+                inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
+                pong_deadline = Some(sent_ms.saturating_add(PONG_WAIT.as_millis() as u64));
+            }
+            _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() => {
+                ping_seq = ping_seq.wrapping_add(1);
+                let seq = ping_seq;
+                if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
+                    teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                    return;
+                }
+                let sent_ms = rt.clock.now_ms();
+                inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
+                rtt_probe_deadline = Some(sent_ms.saturating_add(10_000));
             }
             packet = rx.recv() => {
                 let Some(packet) = packet else {
@@ -2355,9 +2381,37 @@ async fn drive_session(
                             return;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {
-                        pong_deadline = None;
-                        ping_deadline = rt.clock.now_ms().saturating_add(PING_INTERVAL.as_millis() as u64);
+                    Some(Ok(Message::Pong(payload))) => {
+                        if payload.len() == 8 {
+                            if let Some((seq, sent_at, sent_ms)) = inflight_ping {
+                                let mut buf = [0u8; 8];
+                                buf.copy_from_slice(&payload);
+                                if u64::from_be_bytes(buf) == seq {
+                                    let rtt = if rt.clock.is_manual() {
+                                        rt.clock.now_ms().saturating_sub(sent_ms)
+                                    } else {
+                                        sent_at.elapsed().as_millis() as u64
+                                    };
+                                    inflight_ping = None;
+                                    if pong_deadline.is_some() {
+                                        pong_deadline = None;
+                                        ping_deadline = rt
+                                            .clock
+                                            .now_ms()
+                                            .saturating_add(PING_INTERVAL.as_millis() as u64);
+                                    }
+                                    let mut state = rt.state.lock().unwrap();
+                                    if let Some(peer) = state
+                                        .mesh
+                                        .peers
+                                        .iter_mut()
+                                        .find(|peer| peer.fingerprint == fp)
+                                    {
+                                        peer.rtt_ms = Some(rtt);
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(Ok(Message::Text(text))) => {
                         let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -3246,6 +3300,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
         if peer.state.starts_with("connected") {
             peer.state = "disconnected".into();
         }
+        peer.rtt_ms = None;
     }
     state.mesh.wake.notify_waiters();
 }
@@ -4666,5 +4721,183 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("teardown deadlocked after the link was already removed");
+    }
+
+    #[tokio::test]
+    async fn rtt_probe_ping_pong_updates_peer_rtt_ms() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        rt.state.lock().unwrap().mesh.peers.push(super::PeerLive {
+            fingerprint: "trusted".into(),
+            state: "connected-inbound".into(),
+            ..super::PeerLive::default()
+        });
+        let work = new_work(&rt);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
+        // Drain initial snapshot frame.
+        let _ = socket_text_until(&mut outgoing, |v| v["type"] == "snapshot").await;
+        // Wait (bounded) for the 500ms initial RTT probe Ping on real time.
+        let ping_payload = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match outgoing.recv().await.expect("socket closed before ping") {
+                    super::Message::Ping(payload) => return payload,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for RTT probe Ping");
+        assert_eq!(ping_payload.len(), 8);
+        let hold_start = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let min_rtt_ms = hold_start.elapsed().as_millis() as u64;
+        in_tx.send(Ok(super::Message::Pong(ping_payload))).await.unwrap();
+        // Poll (bounded) until drive_session processes the Pong and records PeerLive.rtt_ms.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let rtt = loop {
+            if let Some(rtt) = rt.state.lock().unwrap().mesh.peers[0].rtt_ms {
+                break rtt;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for PeerLive.rtt_ms to be populated after Pong"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            rtt >= min_rtt_ms.saturating_sub(2) && (15..2_000).contains(&rtt),
+            "unexpected real-clock RTT {rtt}ms (held {min_rtt_ms}ms)"
+        );
+        driver.abort();
+        let _ = driver.await;
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_pong_requires_matching_seq_and_records_exact_rtt() {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        let start_ms = 1_000_000;
+        clock.resume_at(start_ms);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        up(&rt);
+        rt.state.lock().unwrap().mesh.peers.push(super::PeerLive {
+            fingerprint: "trusted".into(),
+            state: "connected-inbound".into(),
+            ..super::PeerLive::default()
+        });
+        let work = new_work(&rt);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
+        let _ = socket_text_until(&mut outgoing, |v| v["type"] == "snapshot").await;
+
+        // Wait until drive_session registers its initial timers, then advance by PING_INTERVAL (20s).
+        let manual = clock.manual().unwrap();
+        let wait_timers = std::time::Instant::now() + Duration::from_secs(2);
+        while !manual
+            .status()
+            .pending
+            .iter()
+            .any(|t| t.label == "intercom-mesh-ping")
+        {
+            assert!(
+                std::time::Instant::now() < wait_timers,
+                "timed out waiting for intercom-mesh-ping timer"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Advance 19_999ms first and wait for snapshot timer to settle with due_in_ms > 1
+        // so advancing the final 1ms triggers the heartbeat Ping deterministically.
+        manual.advance(super::PING_INTERVAL.as_millis() as u64 - 1);
+        let wait_snap = std::time::Instant::now() + Duration::from_secs(2);
+        while !manual
+            .status()
+            .pending
+            .iter()
+            .any(|t| t.label == "intercom-mesh-snapshot" && t.due_in_ms > 1)
+        {
+            assert!(
+                std::time::Instant::now() < wait_snap,
+                "timed out waiting for snapshot timer to re-arm: {:?}",
+                manual.status().pending
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        manual.advance(1);
+        let ping_payload = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match outgoing.recv().await.expect("socket closed before heartbeat ping") {
+                    super::Message::Ping(payload) => return payload,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for heartbeat Ping");
+        assert_eq!(ping_payload.as_ref(), &1u64.to_be_bytes());
+
+        // Mismatched Pong (seq=0) must NOT cancel the armed heartbeat timeout or set rtt_ms.
+        in_tx
+            .send(Ok(super::Message::Pong(0u64.to_be_bytes().to_vec().into())))
+            .await
+            .unwrap();
+        // Send a Ping barrier and wait for its Pong echo so we know the mismatched Pong was processed.
+        in_tx
+            .send(Ok(super::Message::Ping(b"sync".to_vec().into())))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match outgoing.recv().await.expect("socket closed before sync pong") {
+                    super::Message::Pong(p) if p.as_ref() == b"sync" => return,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for sync Pong barrier");
+        assert!(
+            manual
+                .status()
+                .pending
+                .iter()
+                .any(|t| t.label == "intercom-mesh-pong"),
+            "mismatched Pong must not disarm intercom-mesh-pong heartbeat timer"
+        );
+        assert_eq!(rt.state.lock().unwrap().mesh.peers[0].rtt_ms, None);
+
+        // Advance manual clock by 37ms and reply with matching Pong (seq=1).
+        manual.advance(37);
+        in_tx.send(Ok(super::Message::Pong(ping_payload))).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if rt.state.lock().unwrap().mesh.peers[0].rtt_ms == Some(37)
+                && !manual
+                    .status()
+                    .pending
+                    .iter()
+                    .any(|t| t.label == "intercom-mesh-pong")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected exact Some(37) RTT and disarmed heartbeat timer; rtt={:?}, pending={:?}",
+                rt.state.lock().unwrap().mesh.peers[0].rtt_ms,
+                manual.status().pending
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(rt.network_status().await.peers[0].rtt_ms, Some(37));
+        driver.abort();
+        let _ = driver.await;
+        std::fs::remove_dir_all(temp).unwrap();
     }
 }

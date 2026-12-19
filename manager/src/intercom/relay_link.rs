@@ -286,6 +286,12 @@ async fn drive(
     let mut posts = tokio::task::JoinSet::<(_, endpoint::Finish)>::new();
     let mut endpoint_poll = tokio::time::interval(Duration::from_millis(250));
     endpoint_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut rtt_seq: u64 = 0;
+    let mut rtt_probe = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(500),
+        Duration::from_secs(10),
+    );
+    rtt_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stop = rt.stop.subscribe();
     let mut closing = rt.closing.subscribe();
     let mut changed = rt.state.lock().unwrap().mesh.wake.clone();
@@ -319,12 +325,13 @@ async fn drive(
                     }
                     None => break,
                 },
-                push = client.next_push() => match push? {
-                    Push::Deliver(deliver) => enqueue_relay_delivery(&deliveries, deliver)?,
-                    Push::Receipt(receipt) => project(&rt, &handle, receipt).await,
-                    Push::AuthorityRequest(req) => {
+                push = client.next_event() => match push? {
+                    Some(Push::Deliver(deliver)) => enqueue_relay_delivery(&deliveries, deliver)?,
+                    Some(Push::Receipt(receipt)) => project(&rt, &handle, receipt).await,
+                    Some(Push::AuthorityRequest(req)) => {
                         handle_authority_request(&rt, &mut client, req).await?;
                     }
+                    None => {}
                 },
                 failed = delivery_failed.recv() => relay_delivery_failed(failed)?,
                 done = posts.join_next(), if !posts.is_empty() => {
@@ -420,10 +427,19 @@ async fn drive(
                         }
                     }
                 },
+                _ = rtt_probe.tick() => {
+                    rtt_seq = rtt_seq.wrapping_add(1);
+                    tokio::time::timeout(BUDGET, client.send_ping(rtt_seq))
+                        .await
+                        .map_err(|_| Invalid)??;
+                }
                 _ = changed.notified() => {
                     publish(&rt, &handle, &mut client).await?;
                     changed = rt.state.lock().unwrap().mesh.wake.clone();
                 }
+            }
+            if let Some(rtt) = client.take_rtt_ms() {
+                rt.state.lock().unwrap().incoming.replay.relay_status.rtt_ms = Some(rtt);
             }
         }
         Ok::<(), Invalid>(())
@@ -451,6 +467,7 @@ async fn drive(
         .is_some_and(|h| h.generation == handle.generation)
     {
         state.incoming.replay.relay = None;
+        state.incoming.replay.relay_status.rtt_ms = None;
     }
 }
 
