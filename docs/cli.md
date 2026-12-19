@@ -89,14 +89,16 @@ pi-famulus mesh peers ls|add|rm [ADDR]        # manage configured/recorded peers
 pi-famulus mesh reconnect                     # wake mesh dialers & relay immediately
 pi-famulus mesh relay set <url> --pin <hex>   # configure relay & hot-reload
 pi-famulus mesh relay clear                   # remove relay config & hot-reload
-pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE]
+pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE] [--demote]
 pi-famulus mesh import-root <path|'-'> [--passphrase-file FILE]
+pi-famulus mesh transfer-root <peer>            # live 2-phase root transfer over mTLS
+pi-famulus mesh demote-root --yes               # demote local root to member (preserves trust)
 pi-famulus mesh revoke <name|fingerprint>
 pi-famulus mesh revoke --invite <id>
 pi-famulus mesh leave --yes [--forget-root] [--force]
 ```
 
-Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
+Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Passing `--demote` to `export-root` (or running `demote-root --yes` separately) demotes the local root to a regular mesh member while preserving its device key and `mesh-trust.json`; for live clusters, `transfer-root <peer>` performs a two-phase transfer over mTLS (promoting the peer before demoting the local root) and requires the daemon to be running. If `transfer-root` times out or fails after sending, run `pi-famulus mesh status --json` on both nodes first to check `mesh.is_root` and `mesh.mesh_id`; if the target already holds root, run `pi-famulus mesh demote-root --yes` on the old root instead of retrying against a different peer. `mesh status` displays the negotiated TLS key-exchange group (`kx`, e.g. `X25519MLKEM768` or `X25519`) and measured Ping/Pong latency (`rtt`, `<1ms` or `Nms`) for the relay and each live peer (`tls_kx` and `rtt_ms` in `--json`). Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
 
 ### Two-step LAN walkthrough
 
@@ -267,7 +269,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 **Views and scope.** The default view is scoped to **active work only**: running agents and tasks, plus the ancestors needed to reach them. Finished rows stay hidden; `a` cycles Active → Connected (connected sessions, including idle ones) → All Retained.
 
 - Session rows lead with the working-directory name. Session-owned monitors hang directly under the session (the synthetic `main` bucket is omitted in Active); subagent work shows `Session → Run → Agent → Task`. Live branches expand to the running leaf.
-- Other views: `2` agents leaderboard, `3` flat task table, `4` merged events.
+- Other views: `2` agents leaderboard, `3` flat task table, `4` merged events, `5` network (mesh identity, relay, and live peers with `kx` TLS key-exchange group and `rtt` latency color-coded green `<50ms`, amber `50–199ms`, red `>=200ms`).
 - Work-kind slot and CPU pressure stay in the header and, in Active scope, count only running work.
 - The header shows mesh messaging state, connected-peer count, and device name: `active`, `local-only`, or `inactive`. Deliberately disabled messaging shows `msg inactive`; a bridge startup failure shows `msg unavailable`. Check `/famulus` or `pi-famulus status --json` for the reason for a bridge or mesh failure.
 - Monitors show their stored `description`, or a short guess from the command (incident folder, ssh host and what it tails). Subagent rows show token I/O on the node and in the TOK I/O column.

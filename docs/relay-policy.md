@@ -23,8 +23,7 @@ its parent directory (normally modes `0600` and `0700`); group or other
 access is rejected, even if plaintext endpoints are disabled. New databases
 are created with mode `0600` or stricter. Secure any existing SQLite sidecar
 files to owner-only access, too. Limits are required and can be lowered from
-the values shown. The listener uses TLS 1.3 raw public keys;
-it is not an HTTP endpoint behind a TLS-terminating proxy.
+the values shown. The listener uses TLS 1.3 raw public keys with hybrid post-quantum key exchange (`X25519MLKEM768`, `0x11ec`) preferred and automatic `X25519` fallback for classical peers; it is not an HTTP endpoint behind a TLS-terminating proxy.
 
 Provision a dedicated Ed25519 PKCS#8 DER TLS key and keep it across restarts
 (e.g. `umask 077; openssl genpkey -algorithm ED25519 -outform DER -out relay.pkcs8`).
@@ -79,7 +78,7 @@ inbound RPCs, and when there is an outbound candidate, not on idle polls.
 
 Policy sees device fingerprints, action and routing metadata (target, message
 ID, and whether delivery is to a plaintext endpoint), not message bodies.
-The relay itself stores opaque device envelopes and cannot decrypt them.
+The relay itself stores opaque device envelopes and cannot decrypt them. Device prekey announcements and HPKE sealed envelopes default to hybrid post-quantum `X-Wing` (`SUITE_ID = 0x0002`, 1216-byte public key, 1120-byte encapped key) while retaining `SUITE_X25519` (`0x0001`) verification and decryption compatibility for legacy peers.
 The signed webhook path is a separate exception. `plaintext_endpoints`
 (default `false`) must be enabled to accept snapshots with endpoint rows,
 submit plaintext, or use the endpoint inbox or status RPCs. A disabled relay

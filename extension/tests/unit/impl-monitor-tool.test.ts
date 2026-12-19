@@ -224,27 +224,38 @@ describe("monitor lifecycle guidance", () => {
     expect(params.properties.stall_after_ms.description).toMatch(/instead of heartbeat lines/);
   });
 
-  it("docs\/tools.md and README carry the same monitor lifecycle guidance", () => {
+  it("docs\/tools.md carries full monitor lifecycle guidance and README points to it", () => {
     const tools = readFileSync(join(repoRoot, "docs", "tools.md"), "utf8");
     const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
     expect(tools).toMatch(/Exit and timeout produce notifications/);
-    for (const text of [tools, readme]) {
-      expect(text).toMatch(/1 hour/);
-      expect(text).toMatch(/task_stop/);
-      expect(text).toMatch(/neither `timeout_ms` nor `persistent`|no time limit|until its command exits/);
-      expect(text).toMatch(expiry);
-      expect(text).toMatch(/persistent:false/);
-      expect(text).not.toMatch(/default 5 minutes|defaults to 300000/);
-      expect(text).toMatch(stagger);
-      expect(text).toMatch(/journalctl -f/);
-      expect(text).toMatch(/edge-triggered/);
-      expect(text).toMatch(sampling);
-      expect(text).toMatch(/set `wake_on` to the problem pattern: only matching lines wake the agent, and `task_output` keeps every line/);
-      expect(text).toMatch(/`stall_after_ms` instead of heartbeats/);
-      expect(text).toMatch(/[Ww]ithout `wake_on`, (write|commands should be) edge-triggered/);
-      expect(text).not.toMatch(/expiry is a silent event/);
-      expect(text).not.toMatch(/liveness belongs/);
-      expect(text).not.toMatch(/same instant/);
-    }
+    expect(tools).toMatch(/1 hour/);
+    expect(tools).toMatch(/task_stop/);
+    expect(tools).toMatch(/neither `timeout_ms` nor `persistent`|no time limit|until its command exits/);
+    expect(tools).toMatch(expiry);
+    expect(tools).toMatch(/persistent:false/);
+    expect(tools).not.toMatch(/default 5 minutes|defaults to 300000/);
+    expect(tools).toMatch(stagger);
+    expect(tools).toMatch(/journalctl -f/);
+    expect(tools).toMatch(/edge-triggered/);
+    expect(tools).toMatch(sampling);
+    expect(tools).toMatch(/set `wake_on` to the problem pattern: only matching lines wake the agent, and `task_output` keeps every line/);
+    expect(tools).toMatch(/`stall_after_ms` instead of heartbeats/);
+    expect(tools).toMatch(/[Ww]ithout `wake_on`, (write|commands should be) edge-triggered/);
+    expect(tools).not.toMatch(/expiry is a silent event/);
+    expect(tools).not.toMatch(/liveness belongs/);
+    expect(tools).not.toMatch(/same instant/);
+
+    const monitorSectionMatch = readme.match(/## Monitor & Tools\r?\n([\s\S]*?)(?:\r?\n## |\s*$)/);
+    expect(monitorSectionMatch).not.toBeNull();
+    const monitorSection = monitorSectionMatch![1];
+    expect(monitorSection).toMatch(/`monitor`/);
+    expect(monitorSection).toMatch(/`wake_on`/);
+    expect(monitorSection).toMatch(/`stall_after_ms`/);
+    expect(monitorSection).toMatch(/`task_stop`/);
+    expect(monitorSection).toMatch(/https:\/\/github\.com\/Leechael\/pi-famulus\/blob\/main\/docs\/tools\.md/);
+    expect(readme).not.toMatch(/default 5 minutes|defaults to 300000/);
+    expect(readme).not.toMatch(/expiry is a silent event/);
+    expect(readme).not.toMatch(/liveness belongs/);
+    expect(readme).not.toMatch(/same instant/);
   });
 });
