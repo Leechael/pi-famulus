@@ -429,7 +429,9 @@ async fn drive(
                 },
                 _ = rtt_probe.tick() => {
                     rtt_seq = rtt_seq.wrapping_add(1);
-                    client.send_ping(rtt_seq).await?;
+                    tokio::time::timeout(BUDGET, client.send_ping(rtt_seq))
+                        .await
+                        .map_err(|_| Invalid)??;
                 }
                 _ = changed.notified() => {
                     publish(&rt, &handle, &mut client).await?;

@@ -1063,21 +1063,19 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
     if let Some(r) = &net.relay {
         let rc = if r.state == "connected" { OK } else if !r.reason.is_empty() { WARN } else { MUTED };
         let pin = &r.pin[..r.pin.len().min(12)];
-        let kx = if r.tls_kx.is_empty() {
-            String::new()
-        } else {
-            format!(" · kx={}", r.tls_kx)
-        };
         let mut relay_spans = vec![
             sp(fg(MUTED), "  relay  "),
             sp(fg(rc), r.state.clone()),
-            sp(fg(DIM), format!(" · {} · pin={pin}{kx}", r.url)),
         ];
         if r.rtt_ms.is_some() {
             let (rtt_text, rtt_color) = format_rtt(r.rtt_ms);
             relay_spans.push(sp(fg(DIM), " · "));
             relay_spans.push(sp(fg(rtt_color), format!("rtt={rtt_text}")));
         }
+        if !r.tls_kx.is_empty() {
+            relay_spans.push(sp(fg(DIM), format!(" · kx={}", r.tls_kx)));
+        }
+        relay_spans.push(sp(fg(DIM), format!(" · {} · pin={pin}", r.url)));
         lines.push(Line::from(fit_spans(relay_spans, w)));
         if !r.reason.is_empty() {
             lines.push(Line::from(fit_spans(
@@ -4147,7 +4145,7 @@ mod tests {
                 state: "connected".into(),
                 reason: String::new(),
                 retry_at_ms: None,
-                tls_kx: String::new(),
+                tls_kx: "X25519MLKEM768".into(),
                 rtt_ms: Some(12),
             }),
             peers: vec![
@@ -4159,8 +4157,16 @@ mod tests {
             ],
             remote_sessions: vec![],
         });
+        for width in [120, 80] {
+            let text = render(width, 30, &mut state);
+            let relay_line = text
+                .lines()
+                .find(|line| line.contains("  relay  "))
+                .expect("network tab relay line missing");
+            assert!(relay_line.contains("rtt=12ms"), "width={width}: {relay_line}");
+            assert!(relay_line.contains("kx=X25519MLKEM768"), "width={width}: {relay_line}");
+        }
         let text = render(120, 30, &mut state);
-        assert!(text.contains("rtt=12ms"), "{text}");
         assert!(text.contains("peer-none") && text.contains(" - "), "{text}");
         assert!(text.contains("peer-subms") && text.contains("<1ms"), "{text}");
         assert!(text.contains("peer-ok") && text.contains("12ms"), "{text}");
