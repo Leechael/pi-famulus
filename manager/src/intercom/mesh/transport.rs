@@ -4895,6 +4895,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert_eq!(rt.network_status().await.peers[0].rtt_ms, Some(37));
         driver.abort();
         let _ = driver.await;
         std::fs::remove_dir_all(temp).unwrap();
