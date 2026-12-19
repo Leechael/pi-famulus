@@ -2111,6 +2111,9 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::NetworkStatus => {
             respond(&tx, &id, handle_network_status(&state).await).await
         }
+        RequestKind::MeshTransferRoot { target } => {
+            respond(&tx, &id, handle_mesh_transfer_root(&state, &target).await).await
+        }
         RequestKind::Shutdown => respond(&tx, &id, handle_shutdown(&state, conn_id)).await,
         RequestKind::Upgrade => respond(&tx, &id, handle_upgrade(&state, conn_id)).await,
         #[cfg(feature = "test-clock")]
@@ -3586,6 +3589,51 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
             }
             rt.mesh_reconnect_now();
             Ok(UnitOk {})
+        }
+        None => {
+            let error = error_slot
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "bridge not running".to_string());
+            let code = if error.starts_with("disabled by") {
+                E_INTERCOM_DISABLED
+            } else {
+                E_INTERCOM_UNAVAILABLE
+            };
+            Err(ProtoError::new(code, error))
+        }
+    }
+}
+
+async fn handle_mesh_transfer_root(
+    state: &Shared,
+    target: &str,
+) -> Result<MeshTransferRootOk, ProtoError> {
+    let (rt_slot, error_slot) = {
+        let st = state.lock().unwrap();
+        (st.intercom_rt.clone(), st.intercom_error.clone())
+    };
+    let runtime = rt_slot.lock().unwrap().clone();
+    match runtime {
+        Some(rt) if rt.cfg.local_only => Err(ProtoError::new(
+            E_INTERCOM_DISABLED,
+            "messaging is local-only; there is no mesh to transfer root",
+        )),
+        Some(rt) => {
+            if rt.mesh_is_inactive() {
+                return Err(ProtoError::new(
+                    E_INTERCOM_DISABLED,
+                    "mesh is inactive; cannot transfer root",
+                ));
+            }
+            match rt.mesh_transfer_root(target).await {
+                Ok((target_name, target_fingerprint)) => Ok(MeshTransferRootOk {
+                    target_name,
+                    target_fingerprint,
+                }),
+                Err(err) => Err(ProtoError::new(E_BAD_REQUEST, err)),
+            }
         }
         None => {
             let error = error_slot

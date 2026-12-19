@@ -606,7 +606,24 @@ pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
     Ok(CommandOutput::line(lines.join("\n")))
 }
 
-pub fn export_root(config: &Config, path: &str, passphrase: &str) -> Result<CommandOutput, String> {
+pub fn export_root(
+    config: &Config,
+    path: &str,
+    passphrase: &str,
+    demote: bool,
+    now_ms: u64,
+) -> Result<CommandOutput, String> {
+    if demote && path == "-" {
+        return Err(
+            "cannot --demote when exporting backup to stdout ('-'); write to a file first".into(),
+        );
+    }
+    let dir = identity_dir(config);
+    let transfer_guard = if demote {
+        Some(super::identity::begin_root_transfer(&dir).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let loaded = ready(config)?;
     let root = require_root(&loaded)?;
     if passphrase.chars().count() < 12 {
@@ -619,8 +636,32 @@ pub fn export_root(config: &Config, path: &str, passphrase: &str) -> Result<Comm
     if path == "-" {
         return Ok(CommandOutput::secret(secret.to_string()));
     }
-    write_backup_outside_identity(&identity_dir(config), Path::new(path), secret.as_bytes())?;
+    write_backup_outside_identity(&dir, Path::new(path), secret.as_bytes())?;
+    if let Some(guard) = transfer_guard.as_ref() {
+        super::identity::demote_root_with_guard(&dir, guard, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
+            .map_err(|e| e.to_string())?;
+        return Ok(CommandOutput::line(format!(
+            "wrote {path} and demoted local root"
+        )));
+    }
     Ok(CommandOutput::line(format!("wrote {path}")))
+}
+
+pub fn demote_root(config: &Config, yes: bool, now_ms: u64) -> Result<CommandOutput, String> {
+    if !yes {
+        return Err(
+            "refusing to demote mesh root without --yes; make sure another node holds the root first"
+                .into(),
+        );
+    }
+    let loaded = ready(config)?;
+    require_root(&loaded)?;
+    super::identity::demote_root(&identity_dir(config), now_ms, DEFAULT_MEMBER_VALIDITY_MS)
+        .map_err(|e| e.to_string())?;
+    Ok(CommandOutput::line(format!(
+        "demoted root for mesh {}",
+        fingerprint(&loaded.root_spki)
+    )))
 }
 
 pub fn guard_import_sources(path: &str, passphrase_file: bool) -> Result<(), String> {
@@ -1078,7 +1119,7 @@ mod tests {
 
         let backup_dir = temp("backup");
         let backup_path = backup_dir.join("root.backup");
-        export_root(&root_cfg, backup_path.to_str().unwrap(), "correct horse").unwrap();
+        export_root(&root_cfg, backup_path.to_str().unwrap(), "correct horse", false, now).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1175,7 +1216,7 @@ mod tests {
         );
         let backup_dir = temp("used-bak");
         let backup = backup_dir.join("root.backup");
-        export_root(&cfg, backup.to_str().unwrap(), "twelve chars!!").unwrap();
+        export_root(&cfg, backup.to_str().unwrap(), "twelve chars!!", false, now).unwrap();
         let import_home = temp("used-import");
         std::fs::write(import_home.join("device.json"), b"{\"keep\":true}").unwrap();
         std::fs::write(import_home.join("mcp.token"), b"secret-token\n").unwrap();
@@ -1209,7 +1250,7 @@ mod tests {
         create(&a, Some("alpha"), now).unwrap();
         let backup_dir = temp("bak");
         let backup = backup_dir.join("root.backup");
-        export_root(&a, backup.to_str().unwrap(), "twelve chars!!").unwrap();
+        export_root(&a, backup.to_str().unwrap(), "twelve chars!!", false, now).unwrap();
         let mesh = serde_json::from_str::<serde_json::Value>(&status(&a, true).unwrap().stdout)
             .unwrap()["mesh"]
             .as_str()
@@ -1305,7 +1346,7 @@ mod tests {
         assert!(!wrong.contains("twelve chars!!"));
         assert!(!format!(
             "{:?}",
-            export_root(&a, backup.to_str().unwrap(), "twelve chars!!").unwrap()
+            export_root(&a, backup.to_str().unwrap(), "twelve chars!!", false, now).unwrap()
         )
         .contains("twelve chars!!"));
     }
@@ -1405,12 +1446,12 @@ mod tests {
         let cfg = config_at(&home);
         create(&cfg, Some("rooty"), now).unwrap();
         assert_eq!(
-            export_root(&cfg, "-", "short").unwrap_err(),
+            export_root(&cfg, "-", "short", false, now).unwrap_err(),
             "passphrase must be at least 12 characters"
         );
         let cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(home.join("mesh")).unwrap();
-        let refused = export_root(&cfg, "backup.bin", "twelve chars!!");
+        let refused = export_root(&cfg, "backup.bin", "twelve chars!!", false, now);
         std::env::set_current_dir(&cwd).unwrap();
         assert!(refused.unwrap_err().contains("identity directory"));
         #[cfg(unix)]
@@ -1419,7 +1460,7 @@ mod tests {
             let link = temp("link").join("root.link");
             std::os::unix::fs::symlink(&key, &link).unwrap();
             let before = std::fs::read(&key).unwrap();
-            assert!(export_root(&cfg, link.to_str().unwrap(), "twelve chars!!").is_err());
+            assert!(export_root(&cfg, link.to_str().unwrap(), "twelve chars!!", false, now).is_err());
             assert_eq!(std::fs::read(&key).unwrap(), before);
         }
         let secret = format!("{:?}", invite(&cfg, None, false, now).unwrap());
@@ -1552,7 +1593,7 @@ mod tests {
         assert!(!orphan.exists());
         let bak = temp("reexport");
         let dest = bak.join("root.backup");
-        export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!").unwrap();
+        export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!", false, now).unwrap();
         let first = std::fs::read(&dest).unwrap();
         let mode = std::fs::metadata(&bak).unwrap().permissions();
         #[cfg(unix)]
@@ -1562,7 +1603,7 @@ mod tests {
                 eprintln!("skip: re-export failure via 0o555 does not apply as root");
             } else {
                 std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o555)).unwrap();
-                let failed = export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!");
+                let failed = export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!", false, now);
                 std::fs::set_permissions(&bak, mode).unwrap();
                 assert!(failed.is_err());
             }
@@ -1734,5 +1775,50 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap()).unwrap();
         assert_eq!(saved_cfg["messaging"]["relay"]["url"], "wss://relay.example.com:7443/relay/v1");
         assert_eq!(saved_cfg["messaging"]["relay"]["key"], pin);
+    }
+
+    #[test]
+    fn demote_root_requires_yes_and_demotes_local_root() {
+        let now = 7_000_000;
+        let home = temp("cmd-demote");
+        let cfg = config_at(&home);
+        create(&cfg, Some("rooty"), now).unwrap();
+
+        let refused = demote_root(&cfg, false, now + 10).unwrap_err();
+        assert!(refused.contains("--yes"));
+        assert!(status(&cfg, false).unwrap().stdout.contains("root yes"));
+
+        let out = demote_root(&cfg, true, now + 20).unwrap();
+        assert!(out.stdout.contains("demoted root for mesh"));
+        assert!(status(&cfg, false).unwrap().stdout.contains("root no"));
+
+        let second = demote_root(&cfg, true, now + 30).unwrap_err();
+        assert_eq!(second, "this machine is not the mesh root");
+    }
+
+    #[test]
+    fn export_root_demote_writes_backup_and_demotes_but_refuses_stdout() {
+        let now = 8_000_000;
+        let home = temp("cmd-export-demote");
+        let cfg = config_at(&home);
+        create(&cfg, Some("rooty"), now).unwrap();
+
+        let err = export_root(&cfg, "-", "twelve chars!!", true, now + 10).unwrap_err();
+        assert!(err.contains("stdout"));
+        assert!(status(&cfg, false).unwrap().stdout.contains("root yes"));
+
+        let backup_dir = temp("cmd-export-demote-bak");
+        let backup = backup_dir.join("root.backup");
+        let out = export_root(
+            &cfg,
+            backup.to_str().unwrap(),
+            "twelve chars!!",
+            true,
+            now + 20,
+        )
+        .unwrap();
+        assert!(out.stdout.contains("demoted local root"));
+        assert!(backup.exists());
+        assert!(status(&cfg, false).unwrap().stdout.contains("root no"));
     }
 }

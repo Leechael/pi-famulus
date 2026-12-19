@@ -293,12 +293,23 @@ pub enum MeshCommand {
         path: String,
         #[usage(long = "passphrase-file")]
         passphrase_file: Option<PathBuf>,
+        #[usage(long = "demote")]
+        demote: bool,
     },
     /// Restore a root backup.
     ImportRoot {
         path: String,
         #[usage(long = "passphrase-file")]
         passphrase_file: Option<PathBuf>,
+    },
+    /// Transfer mesh root authority to a connected member device (root only).
+    TransferRoot {
+        peer: String,
+    },
+    /// Demote this machine from mesh root to an ordinary member.
+    DemoteRoot {
+        #[usage(long = "yes")]
+        yes: bool,
     },
     /// Revoke a device (name or fingerprint) or an invite id (root only).
     /// Other members may accept that device until its credential expires (7 days by default).
@@ -454,17 +465,45 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
         MeshCommand::ExportRoot {
             path,
             passphrase_file,
+            demote,
         } => {
+            should_reload = demote;
             let passphrase = super::mesh::commands::read_passphrase(passphrase_file.as_deref())?;
-            super::mesh::commands::export_root(cfg, &path, &passphrase)?
+            super::mesh::commands::export_root(cfg, &path, &passphrase, demote, now_ms)?
         }
         MeshCommand::ImportRoot {
             path,
             passphrase_file,
         } => {
+            should_reload = true;
             super::mesh::commands::guard_import_sources(&path, passphrase_file.is_some())?;
             let passphrase = super::mesh::commands::read_passphrase(passphrase_file.as_deref())?;
             super::mesh::commands::import_root(cfg, &path, &passphrase, now_ms)?
+        }
+        MeshCommand::TransferRoot { peer } => {
+            let mut conn = crate::client::connect_existing(home, &crate::client::HelloMode::Cli)
+                .await
+                .map_err(|_| {
+                    "pi-famulus daemon is not running; start it with 'pi-famulus serve' (offline fallback: use 'export-root', 'import-root', and 'demote-root')"
+                        .to_string()
+                })?;
+            let ok = conn
+                .roundtrip::<crate::proto::MeshTransferRootOk>(
+                    crate::proto::RequestKind::MeshTransferRoot { target: peer },
+                )
+                .await?;
+            super::mesh::commands::CommandOutput {
+                stdout: format!(
+                    "transferred mesh root to {} ({})",
+                    ok.target_name, ok.target_fingerprint
+                ),
+                stderr: String::new(),
+                secret: false,
+            }
+        }
+        MeshCommand::DemoteRoot { yes } => {
+            should_reload = true;
+            super::mesh::commands::demote_root(cfg, yes, now_ms)?
         }
         MeshCommand::Revoke { device, invite } => {
             super::mesh::commands::revoke(cfg, device.as_deref(), invite.as_deref())?
