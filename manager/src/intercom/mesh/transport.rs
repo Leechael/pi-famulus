@@ -2981,7 +2981,21 @@ pub(in crate::intercom) async fn transfer_root(
 
     let (pkcs8, registry_json) = tokio::task::spawn_blocking({
         let dir = dir.clone();
-        move || RootAuthority::load(&dir).and_then(|auth| auth.export_root_raw()).map_err(|e| e.to_string())
+        let target_name = target_name.clone();
+        let target_fp = target_fp.clone();
+        move || {
+            let auth = RootAuthority::load(&dir).map_err(|e| e.to_string())?;
+            if !auth
+                .list()
+                .iter()
+                .any(|member| identity::fingerprint(&member.spki) == target_fp)
+            {
+                return Err(format!(
+                    "target peer {target_name} ({target_fp}) is no longer an authorized mesh member"
+                ));
+            }
+            auth.export_root_raw().map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| format!("root export task failed: {e}"))??;
@@ -5375,17 +5389,39 @@ mod tests {
     async fn live_root_transfer_rejects_wrong_ack_type_and_explicit_refusal() {
         let (rt_a, local_a, temp_a) = root_runtime();
         let dir_a = local_a.identity_dir().to_path_buf();
-        up(&rt_a);
-        rt_a.state.lock().unwrap().mesh.is_root = true;
-        rt_a.state.lock().unwrap().mesh.admitted_members.insert(TEST_PEER);
-        rt_a.state.lock().unwrap().mesh.peers.push(super::PeerLive {
-            fingerprint: "trusted".into(),
-            name: "trusted".into(),
-            state: "connected-inbound".into(),
-            ..super::PeerLive::default()
-        });
+        let peer = first_member(&rt_a, &temp_a);
+        super::RootAuthority::load(&dir_a)
+            .unwrap()
+            .admit_first(
+                peer.presentation.as_bytes(),
+                peer.device.spki(),
+                rt_a.clock.now_ms(),
+                super::DEFAULT_MEMBER_VALIDITY_MS,
+            )
+            .unwrap();
+        let fp_peer = super::fingerprint(peer.device.spki());
+        let peer_id = super::mesh_id(peer.device.spki());
+        let link_id = super::LinkId::Mesh(peer_id);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::intercom::Push>(8);
-        rt_a.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(tx);
+        {
+            let mut state = rt_a.state.lock().unwrap();
+            state.mesh.force_up(peer_id, link_id);
+            state.mesh.is_root = true;
+            state.mesh.admitted_members.insert(peer_id);
+            state.mesh.peers.push(super::PeerLive {
+                fingerprint: fp_peer.clone(),
+                name: "peer".into(),
+                state: "connected-inbound".into(),
+                ..super::PeerLive::default()
+            });
+            let link = state.links.insert(link_id);
+            link.connection.generation = 1;
+            link.connection.peer_not_after = u64::MAX;
+            link.mesh_raw_name = "peer".into();
+            link.mesh_label = "peer".into();
+            link.mesh_fingerprint = fp_peer.clone();
+            link.connection.writer = Some(tx);
+        }
 
         // Case 1: peer replies with wrong type (`other_ack`) + `v: 1` + `ok: true` -> must reject and keep root.
         let responder = tokio::spawn({
@@ -5395,7 +5431,7 @@ mod tests {
                 let id = push.value["id"].clone();
                 super::handle_rpc_reply(
                     &rt_a,
-                    TEST_LINK,
+                    link_id,
                     1,
                     super::json!({
                         "type": "other_ack",
@@ -5411,7 +5447,7 @@ mod tests {
                 let id2 = push2.value["id"].clone();
                 super::handle_rpc_reply(
                     &rt_a,
-                    TEST_LINK,
+                    link_id,
                     1,
                     super::json!({
                         "type": "root_transfer_ack",
@@ -5427,7 +5463,7 @@ mod tests {
                 let id3 = push3.value["id"].clone();
                 super::handle_rpc_reply(
                     &rt_a,
-                    TEST_LINK,
+                    link_id,
                     1,
                     super::json!({
                         "type": "root_transfer_ack",
@@ -5441,17 +5477,17 @@ mod tests {
             }
         });
 
-        let err1 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
+        let err1 = super::transfer_root(&rt_a, &fp_peer).await.unwrap_err();
         assert!(!err1.is_empty());
         assert!(super::root_key_present(&dir_a));
         assert!(rt_a.state.lock().unwrap().mesh.is_root);
 
-        let err2 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
+        let err2 = super::transfer_root(&rt_a, &fp_peer).await.unwrap_err();
         assert!(!err2.is_empty());
         assert!(super::root_key_present(&dir_a));
         assert!(rt_a.state.lock().unwrap().mesh.is_root);
 
-        let err3 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
+        let err3 = super::transfer_root(&rt_a, &fp_peer).await.unwrap_err();
         assert_eq!(err3, "refused");
         assert!(super::root_key_present(&dir_a));
         assert!(rt_a.state.lock().unwrap().mesh.is_root);
@@ -5461,6 +5497,69 @@ mod tests {
         ));
 
         responder.await.unwrap();
+        std::fs::remove_dir_all(temp_a).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_root_transfer_refuses_revoked_target_before_sending_frame() {
+        let (rt_a, local_a, temp_a) = root_runtime();
+        let dir_a = local_a.identity_dir().to_path_buf();
+        let peer = first_member(&rt_a, &temp_a);
+        super::RootAuthority::load(&dir_a)
+            .unwrap()
+            .admit_first(
+                peer.presentation.as_bytes(),
+                peer.device.spki(),
+                rt_a.clock.now_ms(),
+                super::DEFAULT_MEMBER_VALIDITY_MS,
+            )
+            .unwrap();
+        let fp_peer = super::fingerprint(peer.device.spki());
+        let peer_id = super::mesh_id(peer.device.spki());
+        let link_id = super::LinkId::Mesh(peer_id);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::intercom::Push>(8);
+        {
+            let mut state = rt_a.state.lock().unwrap();
+            state.mesh.force_up(peer_id, link_id);
+            state.mesh.is_root = true;
+            state.mesh.admitted_members.insert(peer_id);
+            state.mesh.peers.push(super::PeerLive {
+                fingerprint: fp_peer.clone(),
+                name: "peer".into(),
+                state: "connected-inbound".into(),
+                ..super::PeerLive::default()
+            });
+            let link = state.links.insert(link_id);
+            link.connection.generation = 1;
+            link.connection.peer_not_after = u64::MAX;
+            link.mesh_raw_name = "peer".into();
+            link.mesh_label = "peer".into();
+            link.mesh_fingerprint = fp_peer.clone();
+            link.connection.writer = Some(tx);
+        }
+
+        // Revoke the member on disk while the stale link/admitted_members entry is still present.
+        super::RootAuthority::load(&dir_a)
+            .unwrap()
+            .revoke(peer.device.spki())
+            .unwrap();
+
+        let err = super::transfer_root(&rt_a, &fp_peer).await.unwrap_err();
+        assert!(
+            err.contains("no longer an authorized mesh member"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
+            "root_transfer frame must not be sent to a revoked target"
+        );
+        assert!(super::root_key_present(&dir_a));
+        assert!(rt_a.state.lock().unwrap().mesh.is_root);
+        assert!(matches!(
+            super::load_mesh(&dir_a),
+            super::MeshIdentity::Ready(m) if m.root.is_some()
+        ));
+
         std::fs::remove_dir_all(temp_a).unwrap();
     }
 }

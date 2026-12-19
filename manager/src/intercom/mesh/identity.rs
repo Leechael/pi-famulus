@@ -1178,7 +1178,6 @@ impl RootAuthority {
     }
 
     fn persist_registry(&self) -> Result<(), IdentityError> {
-        ensure_no_transfer_in_progress(&self.dir)?;
         private_write(
             &self.dir.join(REGISTRY_FILE),
             &serde_json::to_vec(&self.registry).map_err(|_| IdentityError::Malformed)?,
