@@ -135,8 +135,14 @@ async fn idle_relay_does_not_rewrite_persistence() {
     assert_eq!(std::fs::read(&sequence).unwrap(), published, "idle manifest write");
     assert_eq!(floor(), persisted_floor, "idle ingress write");
     assert!(
-        bridge.runtime.state.lock().unwrap().incoming.replay.relay_status.rtt_ms.is_some(),
-        "expected relay RTT probe to populate relay_status.rtt_ms"
+        bridge
+            .runtime
+            .network_status()
+            .await
+            .relay
+            .and_then(|r| r.rtt_ms)
+            .is_some(),
+        "expected network_status().relay.rtt_ms to be populated"
     );
     drop(plugin);
     bridge.shutdown().await;

@@ -4167,10 +4167,21 @@ mod tests {
             assert!(relay_line.contains("kx=X25519MLKEM768"), "width={width}: {relay_line}");
         }
         let text = render(120, 30, &mut state);
-        assert!(text.contains("peer-none") && text.contains(" - "), "{text}");
-        assert!(text.contains("peer-subms") && text.contains("<1ms"), "{text}");
-        assert!(text.contains("peer-ok") && text.contains("12ms"), "{text}");
-        assert!(text.contains("peer-warn") && text.contains("85ms"), "{text}");
-        assert!(text.contains("peer-err") && text.contains("250ms"), "{text}");
+        for (peer_name, expected_rtt) in [
+            ("peer-none", " - "),
+            ("peer-subms", "<1ms"),
+            ("peer-ok", "12ms"),
+            ("peer-warn", "85ms"),
+            ("peer-err", "250ms"),
+        ] {
+            let line = text
+                .lines()
+                .find(|line| line.contains(peer_name))
+                .unwrap_or_else(|| panic!("missing peer line for {peer_name}:\n{text}"));
+            assert!(
+                line.contains(expected_rtt),
+                "expected {expected_rtt:?} on {peer_name} line: {line}"
+            );
+        }
     }
 }
