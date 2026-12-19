@@ -46,7 +46,7 @@ pi-famulus 通过 mTLS 点对点 Mesh 跨机器连接 pi 会话，并支持可�
   - **传输层**：Mesh 与 Relay 的 TLS 1.3 链路默认使用纯 Rust 混合密钥交换 `X25519MLKEM768`（自动兼容回退至 `X25519`）。
   - **Relay 端到端加密（E2EE）**：使用 `X-Wing`（`SUITE_ID = 0x0002`）保护 Relay E2EE prekey 与加密信封。
 - **实时可观测性（`pi-famulus top`）**：**Network** 标签页实时展示每个 peer 与 relay 的 WebSocket Ping/Pong RTT 延迟（`<1ms`，按 `ms` 分色显示）及协商后的 TLS 密钥交换算法（`kx=X25519MLKEM768`）。
-- **Root 权限迁移**：使用 `pi-famulus mesh transfer-root <peer>` 通过 mTLS 在线两阶段迁移集群 Root 权限。离线迁移流程：源端执行 `pi-famulus mesh export-root <path>` → 安全复制备份 → 目标端执行 `pi-famulus mesh import-root <path>` 并通过 `mesh status` 确认已成 Root → 原 Root 执行 `pi-famulus mesh demote-root --yes`（也可使用替代单步命令 `pi-famulus mesh export-root <path> --demote`，不可用 `-`）。
+- **Root 权限迁移**：使用 `pi-famulus mesh transfer-root <peer>` 通过 mTLS 在线两阶段迁移集群 Root 权限。离线迁移流程：源端执行 `pi-famulus mesh export-root <path>` → 安全复制备份 → 目标端执行 `pi-famulus mesh import-root <path>` 并通过 `pi-famulus mesh status --json` 确认 `mesh.is_root` 为 `true` 且 `mesh.mesh_id` 与源端一致 → 原 Root 执行 `pi-famulus mesh demote-root --yes`（也可使用替代单步命令 `pi-famulus mesh export-root <path> --demote`，不可用 `-`）。
 
 ## Monitor 与工具
 
