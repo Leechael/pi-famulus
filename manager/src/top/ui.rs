@@ -1053,11 +1053,16 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
     if let Some(r) = &net.relay {
         let rc = if r.state == "connected" { OK } else if !r.reason.is_empty() { WARN } else { MUTED };
         let pin = &r.pin[..r.pin.len().min(12)];
+        let kx = if r.tls_kx.is_empty() {
+            String::new()
+        } else {
+            format!(" · kx={}", r.tls_kx)
+        };
         lines.push(Line::from(fit_spans(
             vec![
                 sp(fg(MUTED), "  relay  "),
                 sp(fg(rc), r.state.clone()),
-                sp(fg(DIM), format!(" · {} · pin={pin}", r.url)),
+                sp(fg(DIM), format!(" · {} · pin={pin}{kx}", r.url)),
             ],
             w,
         )));
@@ -1099,6 +1104,9 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
                 sp(fg(TEXT), format!("{addr:<22} ")),
                 sp(fg(DIM), format!("src={} ", if p.source.is_empty() { "-" } else { &p.source })),
             ];
+            if !p.tls_kx.is_empty() {
+                row.push(sp(fg(DIM), format!("kx={} ", p.tls_kx)));
+            }
             if !p.reason.is_empty() {
                 row.push(sp(fg(WARN), p.reason.clone()));
             }
@@ -4049,6 +4057,7 @@ mod tests {
                 state: "retrying".into(),
                 reason: "relay SPKI pin mismatch".into(),
                 retry_at_ms: None,
+                tls_kx: String::new(),
             }),
             peers: vec![crate::proto::PeerDetailStatus {
                 name: "beta".into(),
@@ -4063,6 +4072,7 @@ mod tests {
                 last_seen_ms: None,
                 retry_at_ms: None,
                 remote_sessions: 1,
+                tls_kx: "X25519MLKEM768".into(),
             }],
             remote_sessions: vec![],
         });
@@ -4072,5 +4082,10 @@ mod tests {
         assert!(text.contains("relay SPKI pin mismatch"), "{text}");
         assert!(text.contains("network"), "{text}");
         assert!(text.contains("beta"), "{text}");
+        let beta_line = text
+            .lines()
+            .find(|line| line.contains("beta"))
+            .expect("beta peer line missing");
+        assert!(beta_line.contains("kx=X25519MLKEM768"), "{beta_line}");
     }
 }

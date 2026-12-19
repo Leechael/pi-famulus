@@ -5,24 +5,72 @@ use super::{
     mesh::identity::{self, DeviceIdentity},
     prekey::{
         device_id, KemPrivateKey, PrekeyError, PrekeyRing, VerifiedPrekey, CLOCK_SKEW_MS,
-        QUEUE_TTL_MS, SUITE_ID,
+        QUEUE_TTL_MS, SUITE_X25519, SUITE_XWING,
     },
 };
 use hpke::{
-    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, single_shot_open,
-    single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable,
+    aead::ChaCha20Poly1305,
+    kdf::HkdfSha256,
+    kem::{X25519HkdfSha256, XWing},
+    single_shot_open, single_shot_seal, Deserializable, Kem as KemTrait, OpModeR, OpModeS,
+    Serializable,
 };
 
 const ENVELOPE_VERSION: u8 = 1;
 const ENVELOPE_DOMAIN: &[u8] = b"pi-famulus envelope v1";
 const ID_LEN: usize = 32;
 const SIGNATURE_LEN: usize = 64;
-const ENC_LEN: usize = 32;
+const X25519_ENC_LEN: usize = 32;
+const XWING_ENC_LEN: usize = 1120;
 const AEAD_TAG_LEN: usize = 16;
 
-type Kem = X25519HkdfSha256;
 type Aead = ChaCha20Poly1305;
 type Kdf = HkdfSha256;
+
+fn enc_len(suite: u16) -> Result<usize, EnvelopeError> {
+    match suite {
+        SUITE_X25519 => Ok(X25519_ENC_LEN),
+        SUITE_XWING => Ok(XWING_ENC_LEN),
+        _ => Err(EnvelopeError::UnsupportedSuite),
+    }
+}
+
+fn hpke_seal_for_suite(
+    suite: u16,
+    public_key: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), EnvelopeError> {
+    match suite {
+        SUITE_X25519 => {
+            let pk = <X25519HkdfSha256 as KemTrait>::PublicKey::from_bytes(public_key)
+                .map_err(|_| EnvelopeError::Malformed)?;
+            let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, X25519HkdfSha256>(
+                &OpModeS::Base,
+                &pk,
+                ENVELOPE_DOMAIN,
+                plaintext,
+                aad,
+            )
+            .map_err(|_| EnvelopeError::SealFailed)?;
+            Ok((enc.to_bytes().to_vec(), ciphertext))
+        }
+        SUITE_XWING => {
+            let pk = <XWing as KemTrait>::PublicKey::from_bytes(public_key)
+                .map_err(|_| EnvelopeError::Malformed)?;
+            let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, XWing>(
+                &OpModeS::Base,
+                &pk,
+                ENVELOPE_DOMAIN,
+                plaintext,
+                aad,
+            )
+            .map_err(|_| EnvelopeError::SealFailed)?;
+            Ok((enc.to_bytes().to_vec(), ciphertext))
+        }
+        _ => Err(EnvelopeError::UnsupportedSuite),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnvelopeError {
@@ -233,9 +281,7 @@ pub(crate) fn seal(
     if recipient.device_id() != expected_recipient_device_id {
         return Err(EnvelopeError::WrongRecipient);
     }
-    if recipient.suite() != SUITE_ID {
-        return Err(EnvelopeError::UnsupportedSuite);
-    }
+    let expected_enc_len = enc_len(recipient.suite())?;
     recipient.validate_at(now_ms).map_err(map_prekey_error)?;
     sender.validate_at(now_ms)?;
     routing.validate_for_seal(sender.credential_not_after_ms)?;
@@ -246,6 +292,7 @@ pub(crate) fn seal(
         return Err(EnvelopeError::Expired);
     }
     let aad = encode_routing(
+        recipient.suite(),
         &sender.device_id,
         &recipient.device_id(),
         &recipient.prekey_id(),
@@ -253,7 +300,7 @@ pub(crate) fn seal(
     )?;
     let predicted_len = aad
         .len()
-        .checked_add(2 + ENC_LEN)
+        .checked_add(2 + expected_enc_len)
         .and_then(|len| len.checked_add(4))
         .and_then(|len| len.checked_add(plaintext.len()))
         .and_then(|len| len.checked_add(AEAD_TAG_LEN + SIGNATURE_LEN))
@@ -261,19 +308,10 @@ pub(crate) fn seal(
     if predicted_len > MAX_FRAME {
         return Err(EnvelopeError::TooLarge);
     }
-    let public_key = <Kem as KemTrait>::PublicKey::from_bytes(recipient.public_key())
-        .map_err(|_| EnvelopeError::Malformed)?;
-    let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, Kem>(
-        &OpModeS::Base,
-        &public_key,
-        ENVELOPE_DOMAIN,
-        plaintext,
-        &aad,
-    )
-    .map_err(|_| EnvelopeError::SealFailed)?;
-    let enc = enc.to_bytes();
+    let (enc, ciphertext) =
+        hpke_seal_for_suite(recipient.suite(), recipient.public_key(), plaintext, &aad)?;
     let mut unsigned = aad;
-    put_u16_bytes(&mut unsigned, enc.as_slice())?;
+    put_u16_bytes(&mut unsigned, &enc)?;
     put_u32_bytes(&mut unsigned, &ciphertext)?;
     let signature = sender_identity
         .sign(&signed_message(&unsigned))
@@ -338,26 +376,48 @@ fn open_ciphertext_with_gate(
     private_key: &KemPrivateKey,
     reserve: impl FnOnce() -> bool,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
-    let enc = <Kem as KemTrait>::EncappedKey::from_bytes(parsed.enc)
-        .map_err(|_| EnvelopeError::Malformed)?;
     let aad = encode_routing(
+        parsed.suite,
         &parsed.sender_device_key_id,
         &parsed.recipient_device_id,
         &parsed.prekey_id,
         &parsed.routing,
     )?;
-    if !reserve() {
-        return Err(EnvelopeError::OpenFailed);
-    }
-    let plaintext = single_shot_open::<Aead, Kdf, Kem>(
-        &OpModeR::Base,
-        private_key,
-        &enc,
-        ENVELOPE_DOMAIN,
-        parsed.ciphertext,
-        &aad,
-    )
-    .map_err(|_| EnvelopeError::OpenFailed)?;
+    let plaintext = match (parsed.suite, private_key) {
+        (SUITE_X25519, KemPrivateKey::X25519(sk)) => {
+            let enc = <X25519HkdfSha256 as KemTrait>::EncappedKey::from_bytes(parsed.enc)
+                .map_err(|_| EnvelopeError::Malformed)?;
+            if !reserve() {
+                return Err(EnvelopeError::OpenFailed);
+            }
+            single_shot_open::<Aead, Kdf, X25519HkdfSha256>(
+                &OpModeR::Base,
+                sk,
+                &enc,
+                ENVELOPE_DOMAIN,
+                parsed.ciphertext,
+                &aad,
+            )
+            .map_err(|_| EnvelopeError::OpenFailed)?
+        }
+        (SUITE_XWING, KemPrivateKey::XWing(sk)) => {
+            let enc = <XWing as KemTrait>::EncappedKey::from_bytes(parsed.enc)
+                .map_err(|_| EnvelopeError::Malformed)?;
+            if !reserve() {
+                return Err(EnvelopeError::OpenFailed);
+            }
+            single_shot_open::<Aead, Kdf, XWing>(
+                &OpModeR::Base,
+                sk,
+                &enc,
+                ENVELOPE_DOMAIN,
+                parsed.ciphertext,
+                &aad,
+            )
+            .map_err(|_| EnvelopeError::OpenFailed)?
+        }
+        _ => return Err(EnvelopeError::UnsupportedSuite),
+    };
     Ok(OpenedEnvelope {
         routing: parsed.routing,
         plaintext: zeroize::Zeroizing::new(plaintext),
@@ -428,9 +488,7 @@ fn parse_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, EnvelopeError> {
         return Err(EnvelopeError::UnsupportedVersion);
     }
     let suite = take_u16(&mut input)?;
-    if suite != SUITE_ID {
-        return Err(EnvelopeError::UnsupportedSuite);
-    }
+    let expected_enc_len = enc_len(suite)?;
     let sender_device_key_id = take_array(&mut input)?;
     let recipient_device_id = take_array(&mut input)?;
     let prekey_id = take_array(&mut input)?;
@@ -447,7 +505,7 @@ fn parse_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, EnvelopeError> {
         return Err(EnvelopeError::Malformed);
     }
     let enc = take_u16_bytes(&mut input)?;
-    if enc.len() != ENC_LEN {
+    if enc.len() != expected_enc_len {
         return Err(EnvelopeError::Malformed);
     }
     let ciphertext = take_u32_bytes(&mut input)?;
@@ -468,6 +526,7 @@ fn parse_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, EnvelopeError> {
 }
 
 fn encode_routing(
+    suite: u16,
     sender_device_key_id: &[u8; ID_LEN],
     recipient_device_id: &[u8; ID_LEN],
     prekey_id: &[u8; ID_LEN],
@@ -475,7 +534,7 @@ fn encode_routing(
 ) -> Result<Vec<u8>, EnvelopeError> {
     let mut out = Vec::new();
     out.push(ENVELOPE_VERSION);
-    out.extend_from_slice(&SUITE_ID.to_be_bytes());
+    out.extend_from_slice(&suite.to_be_bytes());
     out.extend_from_slice(sender_device_key_id);
     out.extend_from_slice(recipient_device_id);
     out.extend_from_slice(prekey_id);
@@ -670,24 +729,22 @@ mod tests {
 
         fn seal_without_prekey_time_check(&self, routing: Routing) -> EnvelopeBytes {
             let aad = encode_routing(
+                self.prekey.suite(),
                 &self.sender_device.device_id(),
                 &self.prekey.device_id(),
                 &self.prekey.prekey_id(),
                 &routing,
             )
             .unwrap();
-            let public_key = <Kem as KemTrait>::PublicKey::from_bytes(self.prekey.public_key())
-                .unwrap();
-            let (enc, ciphertext) = single_shot_seal::<Aead, Kdf, Kem>(
-                &OpModeS::Base,
-                &public_key,
-                ENVELOPE_DOMAIN,
+            let (enc, ciphertext) = hpke_seal_for_suite(
+                self.prekey.suite(),
+                self.prekey.public_key(),
                 b"secret payload",
                 &aad,
             )
             .unwrap();
             let mut unsigned = aad;
-            put_u16_bytes(&mut unsigned, enc.to_bytes().as_slice()).unwrap();
+            put_u16_bytes(&mut unsigned, &enc).unwrap();
             put_u32_bytes(&mut unsigned, &ciphertext).unwrap();
             let signature = self.sender.device.sign(&signed_message(&unsigned)).unwrap();
             unsigned.extend_from_slice(&signature);
@@ -1489,12 +1546,12 @@ mod tests {
     fn rfc_9180_x25519_sha256_chacha20poly1305_vector_matches() {
         let ikm_recipient = hex("1ac01f181fdf9f352797655161c58b75c656a6cc2716dcb66372da835542e1df");
         let ikm_ephemeral = hex("909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b");
-        let (_, recipient_public) = Kem::derive_keypair(&ikm_recipient);
+        let (_, recipient_public) = X25519HkdfSha256::derive_keypair(&ikm_recipient);
         let mut rng = FixedRng {
             bytes: ikm_ephemeral,
             offset: 0,
         };
-        let (enc, mut context) = hpke::setup_sender_with_rng::<Aead, Kdf, Kem>(
+        let (enc, mut context) = hpke::setup_sender_with_rng::<Aead, Kdf, X25519HkdfSha256>(
             &OpModeS::Base,
             &recipient_public,
             b"Ode on a Grecian Urn",
@@ -1513,7 +1570,7 @@ mod tests {
             ciphertext,
             hex("1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28")
         );
-        assert_eq!(<Kem as KemTrait>::KEM_ID, 0x0020);
+        assert_eq!(<X25519HkdfSha256 as KemTrait>::KEM_ID, 0x0020);
         assert_eq!(<Kdf as hpke::kdf::Kdf>::KDF_ID, 0x0001);
         assert_eq!(<Aead as hpke::aead::Aead>::AEAD_ID, 0x0003);
     }
@@ -1548,5 +1605,132 @@ mod tests {
             Err(EnvelopeError::WrongRecipient)
         ));
         std::fs::remove_dir_all(other_dir).unwrap();
+    }
+
+    #[test]
+    fn xwing_envelope_roundtrips_with_1120_byte_encapped_key() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        assert_eq!(fixture.prekey.suite(), SUITE_XWING);
+        assert_eq!(fixture.prekey.public_key().len(), 1216);
+
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = fixture.seal(routing.clone());
+        let off = offsets(envelope.as_bytes());
+        assert_eq!(off.ciphertext - 4 - off.enc, XWING_ENC_LEN);
+
+        let opened = open(
+            envelope.as_bytes(),
+            fixture.prekey.device_id(),
+            &fixture.sender_device,
+            &mut fixture.ring,
+            fixture.now,
+        )
+        .unwrap();
+        assert_eq!(opened.routing, routing);
+        assert_eq!(opened.plaintext.as_slice(), b"secret payload");
+    }
+
+    #[test]
+    fn x25519_envelope_remains_backward_compatible_for_seal_and_open() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let x25519_announcement = fixture
+            .ring
+            .rotate_x25519_for_test(
+                &fixture.recipient.device,
+                fixture.recipient.credential.as_bytes(),
+                fixture.now,
+                fixture.now + 7 * PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+        let x25519_prekey = verify_announcement(
+            fixture.recipient.authority.root_spki(),
+            &x25519_announcement,
+            fixture.now,
+        )
+        .unwrap();
+        assert_eq!(x25519_prekey.suite(), SUITE_X25519);
+
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = seal(
+            &fixture.sender.device,
+            &fixture.sender_device,
+            x25519_prekey.device_id(),
+            &x25519_prekey,
+            fixture.now,
+            routing.clone(),
+            b"legacy suite payload",
+        )
+        .unwrap();
+        let off = offsets(envelope.as_bytes());
+        assert_eq!(off.ciphertext - 4 - off.enc, X25519_ENC_LEN);
+
+        let opened = open(
+            envelope.as_bytes(),
+            x25519_prekey.device_id(),
+            &fixture.sender_device,
+            &mut fixture.ring,
+            fixture.now,
+        )
+        .unwrap();
+        assert_eq!(opened.routing, routing);
+        assert_eq!(opened.plaintext.as_slice(), b"legacy suite payload");
+    }
+
+    #[test]
+    fn envelope_rejects_mismatched_suite_id_and_truncated_encapped_key() {
+        let mut fixture = Fixture::new(7 * PREKEY_LIFETIME_MS);
+        let routing = fixture.routing_at(fixture.now);
+        let envelope = fixture.seal(routing);
+
+        // Unknown suite ID in header.
+        let mut bad_suite = envelope.as_bytes().to_vec();
+        bad_suite[1..3].copy_from_slice(&0x9999u16.to_be_bytes());
+        assert_eq!(
+            open(
+                &bad_suite,
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::UnsupportedSuite)
+        );
+
+        // Mismatched suite ID (X25519 header with 1120-byte X-Wing encapped key).
+        let mut mismatched_suite = envelope.as_bytes().to_vec();
+        mismatched_suite[1..3].copy_from_slice(&SUITE_X25519.to_be_bytes());
+        assert_eq!(
+            open(
+                &mismatched_suite,
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::Malformed)
+        );
+
+        // Truncated encapped key for X-Wing (32 bytes instead of 1120 bytes), re-signed.
+        let off = offsets(envelope.as_bytes());
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&envelope.as_bytes()[..off.enc - 2]);
+        put_u16_bytes(&mut truncated, &[0u8; 32]).unwrap();
+        put_u32_bytes(&mut truncated, b"ciphertext").unwrap();
+        let sig = fixture
+            .sender
+            .device
+            .sign(&signed_message(&truncated))
+            .unwrap();
+        truncated.extend_from_slice(&sig);
+        assert_eq!(
+            open(
+                &truncated,
+                fixture.prekey.device_id(),
+                &fixture.sender_device,
+                &mut fixture.ring,
+                fixture.now,
+            ),
+            Err(EnvelopeError::Malformed)
+        );
     }
 }

@@ -141,9 +141,8 @@ mod webhook_tests {
             } else {
                 &[&rustls::version::TLS13]
             };
-            #[allow(deprecated)]
             let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::intercom::mesh::pqc_kx::pqc_ring_provider(),
             ))
             .with_protocol_versions(versions)
             .unwrap()

@@ -18,24 +18,36 @@ use tokio::{
     time::Instant,
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(in crate::intercom) struct LinkStatus {
     pub(in crate::intercom) state: &'static str,
     pub(in crate::intercom) reason: &'static str,
     pub(in crate::intercom) retry_at: Option<u64>,
+    pub(in crate::intercom) tls_kx: String,
 }
 
 impl LinkStatus {
-    pub(in crate::intercom) fn report(self) -> Value {
-        json!({"status":self.state,"reason":self.reason,"retryAt":self.retry_at})
+    pub(in crate::intercom) fn report(&self) -> Value {
+        json!({"status":self.state,"reason":self.reason,"retryAt":self.retry_at,"tlsKx":self.tls_kx})
     }
 }
 
 fn status(rt: &Shared, state: &'static str, reason: &'static str, delay: Option<Duration>) {
+    status_with_kx(rt, state, reason, delay, String::new());
+}
+
+fn status_with_kx(
+    rt: &Shared,
+    state: &'static str,
+    reason: &'static str,
+    delay: Option<Duration>,
+    tls_kx: String,
+) {
     rt.state.lock().unwrap().incoming.replay.relay_status = LinkStatus {
         state,
         reason,
         retry_at: delay.map(|d| rt.clock.now_ms().saturating_add(d.as_millis() as u64)),
+        tls_kx,
     };
 }
 
@@ -99,7 +111,7 @@ async fn supervise(
                     continue;
                 }
                 rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
-                status(rt, "connected", "", None);
+                status_with_kx(rt, "connected", "", None, client.tls_kx().to_string());
                 let (_running, stopped) = watch::channel(false);
                 let connected = Instant::now();
                 // The sender is retained across drive; its loss is not a stop.

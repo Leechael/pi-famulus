@@ -123,6 +123,7 @@ pub(in crate::intercom) struct PeerLive {
     pub fingerprint: String,
     pub name: String,
     pub retry_at_ms: Option<u64>,
+    pub tls_kx: String,
 }
 
 impl MeshLive {
@@ -1443,6 +1444,7 @@ async fn admit(
                 name.clone(),
                 pinned,
                 live,
+                None,
             );
             0
         } else {
@@ -1480,6 +1482,7 @@ async fn admit(
                 } else {
                     "connected-outbound"
                 }),
+                Some(&admitted.tls_kx),
             );
             generation
         }
@@ -1559,6 +1562,7 @@ fn attach_status(
     name: String,
     pinned: bool,
     connected: Option<&str>,
+    tls_kx: Option<&str>,
 ) {
     let addr_idx = configured_address.as_ref().and_then(|address| {
         live.peers
@@ -1590,6 +1594,9 @@ fn attach_status(
             row.state = state.into();
             row.reason.clear();
             row.retry_at_ms = None;
+            if let Some(kx) = tls_kx {
+                row.tls_kx = kx.to_string();
+            }
         }
         if row.configured {
             row.pinned = pinned || row.pinned;
@@ -1604,6 +1611,7 @@ fn attach_status(
             state: connected.unwrap_or("connecting").into(),
             fingerprint: fp.clone(),
             name,
+            tls_kx: tls_kx.unwrap_or_default().to_string(),
             ..PeerLive::default()
         });
     }
@@ -3517,7 +3525,7 @@ mod tests {
         let admitted = super::super::handshake::Admitted {
             peer_spki: vec![], peer_name: "peer".into(), kind: CredentialKind::First,
             credential_not_after: u64::MAX, direction: Direction::Inbound,
-            renewal_only: false, presented: vec![],
+            renewal_only: false, presented: vec![], tls_kx: String::new(),
         };
         let work = MeshWork { deliveries: Arc::new(engine::delivery_lanes(&rt)), ops: Mutex::default() };
         // The initial snapshot fills the writer channel. Keep it full while a
@@ -3586,7 +3594,7 @@ mod tests {
             let admitted = super::super::handshake::Admitted {
                 peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-                renewal_only: false, presented: vec![],
+                renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
             super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false, None, None, &work, &out, incoming).await;
         });
@@ -4049,7 +4057,7 @@ mod tests {
         let admitted = super::super::handshake::Admitted {
             peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
             credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: false, presented: vec![],
+            renewal_only: false, presented: vec![], tls_kx: String::new(),
         };
         let session = super::session(
             rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
@@ -4079,7 +4087,7 @@ mod tests {
         let admitted = super::super::handshake::Admitted {
             peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::Member,
             credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: true, presented: credential.as_bytes().to_vec(),
+            renewal_only: true, presented: credential.as_bytes().to_vec(), tls_kx: String::new(),
         };
         for bad_frame in [super::Message::Binary(vec![1].into()), text(super::json!({"type":"send"}))] {
             let mut socket = RenewalSocket { incoming: [bad_frame].into(), stall_close: true, ..Default::default() };
@@ -4135,7 +4143,7 @@ mod tests {
         let admitted = super::super::handshake::Admitted {
             peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::First,
             credential_not_after: peer.not_after, direction: super::Direction::Inbound,
-            renewal_only: false, presented,
+            renewal_only: false, presented, tls_kx: String::new(),
         };
         let original = super::authorize_at_root(&rt, &local, &admitted).await.unwrap().unwrap();
         let dir = local.identity_dir();
@@ -4591,7 +4599,7 @@ mod tests {
         let admitted = super::super::handshake::Admitted {
             peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
             credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: false, presented: vec![],
+            renewal_only: false, presented: vec![], tls_kx: String::new(),
         };
         let (driver_tx, driver_rx) = tokio::sync::oneshot::channel();
         super::AFTER_CONTROL_HANDOFF.with(|hook| hook.replace(Some(Box::new({

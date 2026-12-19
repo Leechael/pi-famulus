@@ -51,7 +51,7 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Hpke {
     suite: u16,
-    public_key: [u8; 32],
+    public_key: Vec<u8>,
     announcement: String,
 }
 
@@ -223,7 +223,7 @@ pub(crate) fn verify(
             if key.device_id() != prekey::device_id(&member.spki)
                 || doc.prekey_id != Some(key.prekey_id())
                 || hpke.suite != key.suite()
-                || &hpke.public_key != key.public_key()
+                || hpke.public_key.as_slice() != key.public_key()
                 || now >= key.not_after_ms()
                 || doc.expires_at_ms > key.not_after_ms()
                 || !prekey::announcement_uses(&announcement, &member.evidence.signed_bytes)
@@ -308,7 +308,7 @@ impl Publisher<'_> {
             Some(key.prekey_id()),
             Some(Hpke {
                 suite: key.suite(),
-                public_key: *key.public_key(),
+                public_key: key.public_key().to_vec(),
                 announcement: base64_encode(announcement),
             }),
         )

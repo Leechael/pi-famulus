@@ -56,8 +56,7 @@ impl Listener {
             Ok("1")
         );
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        #[allow(deprecated)]
-        let key = rustls::crypto::ring::default_provider()
+        let key = crate::intercom::mesh::pqc_kx::pqc_ring_provider()
             .key_provider
             .load_private_key(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()).into())
             .unwrap();

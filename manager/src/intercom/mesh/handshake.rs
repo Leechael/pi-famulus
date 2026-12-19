@@ -13,8 +13,7 @@ use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
-#[allow(deprecated)]
-use rustls::crypto::{ring::default_provider, verify_tls13_signature_with_raw_key, CryptoProvider};
+use rustls::crypto::{verify_tls13_signature_with_raw_key, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
@@ -243,6 +242,7 @@ pub struct Admitted {
     pub direction: Direction,
     pub renewal_only: bool,
     pub presented: Vec<u8>,
+    pub tls_kx: String,
 }
 
 impl std::fmt::Debug for Admitted {
@@ -255,6 +255,7 @@ impl std::fmt::Debug for Admitted {
             .field("direction", &self.direction)
             .field("renewal_only", &self.renewal_only)
             .field("presented", &"<redacted>")
+            .field("tls_kx", &self.tls_kx)
             .finish()
     }
 }
@@ -624,8 +625,7 @@ fn rpk_client_config(
     key: Arc<CertifiedKey>,
     server_pin: Option<[u8; 32]>,
 ) -> Result<Arc<ClientConfig>, HandshakeError> {
-    #[allow(deprecated)]
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
     let verifier = Arc::new(UnknownEd25519Rpk {
         provider: provider.clone(),
         server_pin,
@@ -650,8 +650,7 @@ fn server_config(local: &LocalIdentity) -> Result<Arc<ServerConfig>, HandshakeEr
 pub(crate) fn rpk_server_config(
     key: Arc<CertifiedKey>,
 ) -> Result<Arc<ServerConfig>, HandshakeError> {
-    #[allow(deprecated)]
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
     let verifier = Arc::new(UnknownEd25519Rpk {
         provider: provider.clone(),
         server_pin: None,
@@ -672,6 +671,7 @@ struct TlsEstablished {
     peer_spki: Vec<u8>,
     handshake_kind: HandshakeKind,
     tickets_received: u32,
+    tls_kx: String,
 }
 
 async fn dial_tls(
@@ -710,11 +710,13 @@ async fn dial_tls_with_config(
     let peer_spki = peer_spki(connection.peer_certificates())?;
     let handshake_kind = connection.handshake_kind().ok_or(HandshakeError::Tls)?;
     let tickets_received = connection.tls13_tickets_received();
+    let tls_kx = super::pqc_kx::format_kx_group(connection);
     Ok(TlsEstablished {
         stream: TlsStream::Client(stream),
         peer_spki,
         handshake_kind,
         tickets_received,
+        tls_kx,
     })
 }
 
@@ -739,11 +741,13 @@ async fn accept_tls_with_config(
     let connection = stream.get_ref().1;
     let peer_spki = peer_spki(connection.peer_certificates())?;
     let handshake_kind = connection.handshake_kind().ok_or(HandshakeError::Tls)?;
+    let tls_kx = super::pqc_kx::format_kx_group(connection);
     Ok(TlsEstablished {
         stream: TlsStream::Server(stream),
         peer_spki,
         handshake_kind,
         tickets_received: 0,
+        tls_kx,
     })
 }
 
@@ -1222,6 +1226,11 @@ impl RelayTls {
         VerifiedRelayPeer(self.0.peer_spki.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn tls_kx(&self) -> &str {
+        &self.0.tls_kx
+    }
+
     pub(crate) async fn upgrade(self, deadline: Instant) -> Result<PreWebSocket, HandshakeError> {
         timeout_at(
             deadline,
@@ -1242,6 +1251,7 @@ pub(crate) async fn dial_relay_socket(
     dial_pinned_relay(tcp, device, pin, "relay.invalid", deadline).await
 }
 
+#[cfg(test)]
 pub(crate) async fn dial_pinned_relay(
     tcp: TcpStream,
     device: &DeviceIdentity,
@@ -1249,11 +1259,24 @@ pub(crate) async fn dial_pinned_relay(
     authority: &str,
     deadline: Instant,
 ) -> Result<MeshStream, HandshakeError> {
+    dial_pinned_relay_with_kx(tcp, device, pin, authority, deadline)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+pub(crate) async fn dial_pinned_relay_with_kx(
+    tcp: TcpStream,
+    device: &DeviceIdentity,
+    pin: [u8; 32],
+    authority: &str,
+    deadline: Instant,
+) -> Result<(MeshStream, String), HandshakeError> {
     let config = rpk_client_config(device_key(device)?, Some(pin))?;
     let tls = dial_tls_with_config(tcp, config, deadline).await?;
     if tls.handshake_kind != HandshakeKind::Full || tls.tickets_received != 0 {
         return Err(HandshakeError::Tls);
     }
+    let tls_kx = tls.tls_kx;
     let tickets = Arc::new(AtomicU32::new(0));
     let socket = timeout_at(
         deadline,
@@ -1264,7 +1287,7 @@ pub(crate) async fn dial_pinned_relay(
     if tickets.load(Ordering::Relaxed) != 0 {
         return Err(HandshakeError::Tls);
     }
-    Ok(socket.into_established().await)
+    Ok((socket.into_established().await, tls_kx))
 }
 
 fn application_websocket_config() -> WebSocketConfig {
@@ -1478,6 +1501,7 @@ async fn verify_peer(
     presentation: Vec<u8>,
     now_ms: u64,
     direction: Direction,
+    tls_kx: String,
     deadline: Instant,
 ) -> Result<(Admitted, identity::VerifiedMember), HandshakeError> {
     let (verified, renewal_only) = match identity::verify(
@@ -1525,6 +1549,7 @@ async fn verify_peer(
         direction,
         renewal_only,
         presented: presentation,
+        tls_kx,
     };
     Ok((admitted, verified))
 }
@@ -1645,6 +1670,7 @@ pub async fn dial(
         presentation,
         now_ms,
         Direction::Outbound,
+        tls.tls_kx,
         deadline,
     )
     .await
@@ -1711,6 +1737,7 @@ async fn accept_timed(
         presentation,
         now_ms,
         Direction::Inbound,
+        tls.tls_kx,
         deadline,
     )
     .await
@@ -2300,6 +2327,7 @@ mod tests {
             first_presentation,
             now_ms,
             Direction::Inbound,
+            String::new(),
             deadline,
         ));
         tokio::task::yield_now().await;
@@ -3524,8 +3552,7 @@ mod tests {
             accept_tls(tcp, &pair.root, Instant::now() + Duration::from_secs(5)).await
         };
         let client_side = async {
-            #[allow(deprecated)]
-    let provider = Arc::new(default_provider());
+            let provider = Arc::new(crate::intercom::mesh::pqc_kx::pqc_ring_provider());
             let verifier = Arc::new(UnknownEd25519Rpk {
                 provider: provider.clone(),
                 server_pin: None,
@@ -3558,8 +3585,7 @@ mod tests {
             accept_tls(tcp, &pair.root, Instant::now() + Duration::from_secs(5)).await
         };
         let client_side = async {
-            #[allow(deprecated)]
-    let provider = Arc::new(default_provider());
+            let provider = Arc::new(crate::intercom::mesh::pqc_kx::pqc_ring_provider());
             let verifier = Arc::new(UnknownEd25519Rpk {
                 provider: provider.clone(),
                 server_pin: None,
@@ -3587,9 +3613,8 @@ mod tests {
     #[test]
     fn raw_key_verifier_rejects_x509_malformed_spki_extras_and_ocsp() {
         let pair = MemberPair::new(1_000_000);
-        #[allow(deprecated)]
         let verifier = UnknownEd25519Rpk {
-            provider: Arc::new(default_provider()),
+            provider: Arc::new(crate::intercom::mesh::pqc_kx::pqc_ring_provider()),
             server_pin: None,
         };
         let valid = CertificateDer::from(pair.root.device_spki().to_vec());
@@ -3706,6 +3731,7 @@ mod tests {
             direction: Direction::Inbound,
             renewal_only: false,
             presented: Vec::new(),
+            tls_kx: "X25519MLKEM768".into(),
         };
         let debug = format!("{admitted:?}");
         let display = format!("{admitted}");
@@ -4572,5 +4598,109 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(message, Message::Binary(b"post-admission".to_vec().into()));
+    }
+
+    #[tokio::test]
+    async fn mesh_handshake_negotiates_x25519mlkem768() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server_side = async {
+            let tcp = timed_accept(&listener).await;
+            accept(tcp, pair.root.clone(), now_ms).await.unwrap()
+        };
+        let client_side = async {
+            let tcp = timed_connect(address).await;
+            dial(tcp, pair.member.clone(), None, now_ms).await.unwrap()
+        };
+        let (server, client) = bounded(async { tokio::join!(server_side, client_side) }).await;
+        assert_eq!(server.admitted.tls_kx, "X25519MLKEM768");
+        assert_eq!(client.admitted.tls_kx, "X25519MLKEM768");
+    }
+
+    #[tokio::test]
+    async fn relay_handshake_negotiates_x25519mlkem768() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let relay_device = &pair.root.device;
+        let relay_pin = identity::mesh_id(relay_device.spki());
+        let server_cfg = rpk_server_config(device_key(relay_device).unwrap()).unwrap();
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let server_side = async {
+            let tcp = timed_accept(&listener).await;
+            let tls = RelayTls::accept(tcp, server_cfg, deadline).await.unwrap();
+            let kx = tls.tls_kx().to_string();
+            let pre = tls.upgrade(deadline).await.unwrap();
+            let _ws = pre.into_established().await;
+            kx
+        };
+        let client_side = async {
+            let tcp = timed_connect(address).await;
+            let (_ws, kx) = dial_pinned_relay_with_kx(
+                tcp,
+                &pair.member.device,
+                relay_pin,
+                "relay.invalid",
+                deadline,
+            )
+            .await
+            .unwrap();
+            kx
+        };
+        let (server_kx, client_kx) =
+            bounded(async { tokio::join!(server_side, client_side) }).await;
+        assert_eq!(server_kx, "X25519MLKEM768");
+        assert_eq!(client_kx, "X25519MLKEM768");
+    }
+
+    #[tokio::test]
+    async fn mesh_tls_falls_back_to_x25519_for_classical_peer() {
+        let now_ms = 1_000_000;
+        let pair = MemberPair::new(now_ms);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let server_side = async {
+            let tcp = timed_accept(&listener).await;
+            accept_tls(tcp, &pair.root, deadline).await.unwrap()
+        };
+        let client_side = async {
+            let mut provider = crate::intercom::mesh::pqc_kx::pqc_ring_provider();
+            provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+            let provider = Arc::new(provider);
+            let verifier = Arc::new(UnknownEd25519Rpk {
+                provider: provider.clone(),
+                server_pin: None,
+            });
+            let resolver = Arc::new(AlwaysResolvesClientRawPublicKeys::new(
+                certified_key(&pair.member).unwrap(),
+            ));
+            let config = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_cert_resolver(resolver);
+            let tcp = timed_connect(address).await;
+            dial_tls_with_config(tcp, Arc::new(config), deadline)
+                .await
+                .unwrap()
+        };
+        let (server, client) = bounded(async { tokio::join!(server_side, client_side) }).await;
+        assert_eq!(server.tls_kx, "X25519");
+        assert_eq!(client.tls_kx, "X25519");
     }
 }

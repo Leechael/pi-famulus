@@ -1,10 +1,15 @@
 #![allow(dead_code)] // The relay-path adapter is M2 slice 4b.
 
 use super::mesh::identity::{self, DeviceIdentity};
-use hpke::{kem::X25519HkdfSha256, Deserializable, Kem as KemTrait, Serializable};
+use hpke::{
+    kem::{X25519HkdfSha256, XWing},
+    Deserializable, Kem as KemTrait, Serializable,
+};
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) const SUITE_ID: u16 = 0x0001;
+pub(crate) const SUITE_X25519: u16 = 0x0001;
+pub(crate) const SUITE_XWING: u16 = 0x0002;
+pub(crate) const SUITE_ID: u16 = SUITE_XWING;
 pub(crate) const PREKEY_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const QUEUE_TTL_MS: u64 = 7 * PREKEY_LIFETIME_MS;
 pub(crate) const CLOCK_SKEW_MS: u64 = identity::SKEW_MS;
@@ -17,12 +22,75 @@ const PREKEY_DOMAIN: &[u8] = b"pi-famulus prekey v1";
 const PREKEY_ID_DOMAIN: &[u8] = b"pi-famulus prekey id v1";
 const SECRET_MAGIC: &[u8; 4] = b"PPK1";
 const ID_LEN: usize = 32;
+const PRIVATE_KEY_LEN: usize = 32;
+const X25519_PUBLIC_KEY_LEN: usize = 32;
+const XWING_PUBLIC_KEY_LEN: usize = 1216;
 const SIGNATURE_LEN: usize = 64;
 const SECRET_STATE_HEADER_LEN: usize = SECRET_MAGIC.len() + 1 + 8 + 2;
-const SECRET_STATE_ENTRY_FIXED_LEN: usize = 1 + 2 + 3 * ID_LEN + 3 * 8 + 4;
+const SECRET_STATE_ENTRY_FIXED_LEN: usize = 1 + 2 + ID_LEN + PRIVATE_KEY_LEN + 3 * 8 + 4;
+const SECRET_STATE_ENTRY_MIN_LEN: usize = SECRET_STATE_ENTRY_FIXED_LEN + X25519_PUBLIC_KEY_LEN;
 
-type Kem = X25519HkdfSha256;
-pub(crate) type KemPrivateKey = <Kem as KemTrait>::PrivateKey;
+pub(crate) enum KemPrivateKey {
+    X25519(<X25519HkdfSha256 as KemTrait>::PrivateKey),
+    XWing(<XWing as KemTrait>::PrivateKey),
+}
+
+impl KemPrivateKey {
+    pub(crate) fn suite(&self) -> u16 {
+        match self {
+            Self::X25519(_) => SUITE_X25519,
+            Self::XWing(_) => SUITE_XWING,
+        }
+    }
+
+    fn from_bytes(suite: u16, bytes: &[u8]) -> Result<Self, PrekeyError> {
+        match suite {
+            SUITE_X25519 => <X25519HkdfSha256 as KemTrait>::PrivateKey::from_bytes(bytes)
+                .map(Self::X25519)
+                .map_err(|_| PrekeyError::Malformed),
+            SUITE_XWING => <XWing as KemTrait>::PrivateKey::from_bytes(bytes)
+                .map(Self::XWing)
+                .map_err(|_| PrekeyError::Malformed),
+            _ => Err(PrekeyError::UnsupportedSuite),
+        }
+    }
+
+    fn to_bytes(&self) -> Zeroizing<[u8; PRIVATE_KEY_LEN]> {
+        let mut out = Zeroizing::new([0u8; PRIVATE_KEY_LEN]);
+        match self {
+            Self::X25519(sk) => sk.write_exact(out.as_mut()),
+            Self::XWing(sk) => sk.write_exact(out.as_mut()),
+        }
+        out
+    }
+
+    fn public_key_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::X25519(sk) => X25519HkdfSha256::sk_to_pk(sk).to_bytes().to_vec(),
+            Self::XWing(sk) => XWing::sk_to_pk(sk).to_bytes().to_vec(),
+        }
+    }
+}
+
+fn public_key_len(suite: u16) -> Result<usize, PrekeyError> {
+    match suite {
+        SUITE_X25519 => Ok(X25519_PUBLIC_KEY_LEN),
+        SUITE_XWING => Ok(XWING_PUBLIC_KEY_LEN),
+        _ => Err(PrekeyError::UnsupportedSuite),
+    }
+}
+
+fn validate_public_key(suite: u16, bytes: &[u8]) -> Result<(), PrekeyError> {
+    match suite {
+        SUITE_X25519 => <X25519HkdfSha256 as KemTrait>::PublicKey::from_bytes(bytes)
+            .map(|_| ())
+            .map_err(|_| PrekeyError::Malformed),
+        SUITE_XWING => <XWing as KemTrait>::PublicKey::from_bytes(bytes)
+            .map(|_| ())
+            .map_err(|_| PrekeyError::Malformed),
+        _ => Err(PrekeyError::UnsupportedSuite),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrekeyError {
@@ -66,7 +134,7 @@ pub(crate) struct VerifiedPrekey {
     suite: u16,
     device_id: [u8; ID_LEN],
     prekey_id: [u8; ID_LEN],
-    public_key: [u8; ID_LEN],
+    public_key: Vec<u8>,
     credential_digest: [u8; ID_LEN],
     not_before_ms: u64,
     not_after_ms: u64,
@@ -87,7 +155,7 @@ impl VerifiedPrekey {
         self.prekey_id
     }
 
-    pub(crate) fn public_key(&self) -> &[u8; ID_LEN] {
+    pub(crate) fn public_key(&self) -> &[u8] {
         &self.public_key
     }
 
@@ -132,13 +200,14 @@ impl std::fmt::Debug for VerifiedPrekey {
 
 // The HPKE private key is boxed so ring growth and compaction move only a
 // pointer. X25519's typed private key zeroizes its stable heap allocation on
-// drop. CPU registers and compiler-created temporaries remain outside Rust's
-// reliable erasure guarantees.
+// drop; X-Wing's decapsulation key is stored as a 32-byte seed wrapper. CPU
+// registers and compiler-created temporaries remain outside Rust's reliable
+// erasure guarantees.
 struct PrivatePrekey {
     suite: u16,
     prekey_id: [u8; ID_LEN],
     private_key: Box<KemPrivateKey>,
-    public_key: [u8; ID_LEN],
+    public_key: Vec<u8>,
     not_before_ms: u64,
     not_after_ms: u64,
     retain_until_ms: u64,
@@ -267,7 +336,9 @@ impl PrekeyRing {
             .entries
             .iter()
             .rev()
-            .find(|entry| entry.current && effective_now < entry.not_after_ms)?;
+            .find(|entry| {
+                entry.current && entry.suite == SUITE_ID && effective_now < entry.not_after_ms
+            })?;
         let (embedded_credential, _) = parse_announcement(&current.announcement).ok()?;
         if expected_credential.is_some_and(|expected| expected != embedded_credential) {
             return None;
@@ -277,7 +348,7 @@ impl PrekeyRing {
         if verified.device_id() != device_id(device.spki())
             || verified.suite() != current.suite
             || verified.prekey_id() != current.prekey_id
-            || verified.public_key() != &current.public_key
+            || verified.public_key() != current.public_key.as_slice()
         {
             return None;
         }
@@ -299,13 +370,9 @@ impl PrekeyRing {
             return Err(PrekeyError::InvalidValidity);
         }
 
-        let (private_key, public_key) = Kem::gen_keypair();
-        let private_key = Box::new(private_key);
-        let public_key: [u8; ID_LEN] = public_key
-            .to_bytes()
-            .as_slice()
-            .try_into()
-            .map_err(|_| PrekeyError::Crypto)?;
+        let (private_key, public_key) = XWing::gen_keypair();
+        let private_key = Box::new(KemPrivateKey::XWing(private_key));
+        let public_key = public_key.to_bytes().to_vec();
         let device_id = device_id(device.spki());
         let credential_digest = credential_digest(credential);
         let prekey_id = calculate_prekey_id(
@@ -338,6 +405,67 @@ impl PrekeyRing {
         }
         self.entries.push(PrivatePrekey {
             suite: SUITE_ID,
+            prekey_id,
+            private_key,
+            public_key,
+            not_before_ms: effective_now,
+            not_after_ms,
+            retain_until_ms: retention_deadline(not_after_ms),
+            current: true,
+            announcement: announcement.clone(),
+        });
+        Ok(announcement)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rotate_x25519_for_test(
+        &mut self,
+        device: &DeviceIdentity,
+        credential: &[u8],
+        effective_now: u64,
+        credential_not_after_ms: u64,
+    ) -> Result<Vec<u8>, PrekeyError> {
+        let not_after_ms = effective_now
+            .checked_add(PREKEY_LIFETIME_MS)
+            .ok_or(PrekeyError::InvalidValidity)?
+            .min(credential_not_after_ms);
+        if not_after_ms <= effective_now {
+            return Err(PrekeyError::InvalidValidity);
+        }
+        let (private_key, public_key) = X25519HkdfSha256::gen_keypair();
+        let private_key = Box::new(KemPrivateKey::X25519(private_key));
+        let public_key = public_key.to_bytes().to_vec();
+        let device_id = device_id(device.spki());
+        let credential_digest = credential_digest(credential);
+        let prekey_id = calculate_prekey_id(
+            DECLARATION_VERSION,
+            SUITE_X25519,
+            &device_id,
+            &credential_digest,
+            &public_key,
+            effective_now,
+            not_after_ms,
+        );
+        let core = encode_declaration_core(
+            SUITE_X25519,
+            &device_id,
+            &credential_digest,
+            &prekey_id,
+            &public_key,
+            effective_now,
+            not_after_ms,
+        );
+        let signature = device
+            .sign(&signed_message(PREKEY_DOMAIN, &core))
+            .map_err(|_| PrekeyError::Crypto)?;
+        let mut declaration = core;
+        declaration.extend_from_slice(&signature);
+        let announcement = encode_announcement(credential, &declaration)?;
+        for entry in &mut self.entries {
+            entry.current = false;
+        }
+        self.entries.push(PrivatePrekey {
+            suite: SUITE_X25519,
             prekey_id,
             private_key,
             public_key,
@@ -427,6 +555,7 @@ impl PrekeyRing {
             .try_fold(SECRET_STATE_HEADER_LEN, |total, entry| {
                 total
                     .checked_add(SECRET_STATE_ENTRY_FIXED_LEN)
+                    .and_then(|total| total.checked_add(entry.public_key.len()))
                     .and_then(|total| total.checked_add(entry.announcement.len()))
             })
             .ok_or(PrekeyError::Malformed)?;
@@ -439,8 +568,8 @@ impl PrekeyRing {
             out.push(u8::from(entry.current));
             out.extend_from_slice(&entry.suite.to_be_bytes());
             out.extend_from_slice(&entry.prekey_id);
-            let private_key_bytes = ZeroizingSerialized::new(entry.private_key.to_bytes());
-            out.extend_from_slice(private_key_bytes.as_bytes());
+            let private_key_bytes = entry.private_key.to_bytes();
+            out.extend_from_slice(private_key_bytes.as_ref());
             out.extend_from_slice(&entry.public_key);
             out.extend_from_slice(&entry.not_before_ms.to_be_bytes());
             out.extend_from_slice(&entry.not_after_ms.to_be_bytes());
@@ -468,7 +597,7 @@ impl PrekeyRing {
         }
         let greatest_observed_ms = take_u64(&mut input)?;
         let count = take_u16(&mut input)? as usize;
-        if count > input.len() / SECRET_STATE_ENTRY_FIXED_LEN {
+        if count > input.len() / SECRET_STATE_ENTRY_MIN_LEN {
             return Err(PrekeyError::Malformed);
         }
         let mut entries = Vec::with_capacity(count);
@@ -481,15 +610,11 @@ impl PrekeyRing {
             };
             current_count += usize::from(current);
             let suite = take_u16(&mut input)?;
-            if suite != SUITE_ID {
-                return Err(PrekeyError::UnsupportedSuite);
-            }
+            let expected_pk_len = public_key_len(suite)?;
             let prekey_id = take_array(&mut input)?;
-            let private_key_bytes = take_exact(&mut input, ID_LEN)?;
-            let private_key = Box::new(
-                KemPrivateKey::from_bytes(private_key_bytes).map_err(|_| PrekeyError::Malformed)?,
-            );
-            let public_key = take_array(&mut input)?;
+            let private_key_bytes = take_exact(&mut input, PRIVATE_KEY_LEN)?;
+            let private_key = Box::new(KemPrivateKey::from_bytes(suite, private_key_bytes)?);
+            let public_key = take_exact(&mut input, expected_pk_len)?.to_vec();
             let not_before_ms = take_u64(&mut input)?;
             let not_after_ms = take_u64(&mut input)?;
             let retain_until_ms = take_u64(&mut input)?;
@@ -512,11 +637,7 @@ impl PrekeyRing {
             {
                 return Err(PrekeyError::PrekeyMismatch);
             }
-            let derived_public: [u8; ID_LEN] = Kem::sk_to_pk(private_key.as_ref())
-                .to_bytes()
-                .as_slice()
-                .try_into()
-                .map_err(|_| PrekeyError::Malformed)?;
+            let derived_public = private_key.public_key_bytes();
             if derived_public != public_key {
                 return Err(PrekeyError::PrekeyMismatch);
             }
@@ -643,8 +764,7 @@ pub(crate) fn verify_announcement(
     if now_ms >= parsed.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
         return Err(PrekeyError::PrekeyExpired);
     }
-    <Kem as KemTrait>::PublicKey::from_bytes(&parsed.public_key)
-        .map_err(|_| PrekeyError::Malformed)?;
+    validate_public_key(parsed.suite, &parsed.public_key)?;
     Ok(VerifiedPrekey {
         credential_not_before_ms: verified.not_before(),
         credential_not_after_ms: verified.not_after(),
@@ -717,8 +837,7 @@ fn verify_legacy_announcement(
     if now_ms >= parsed.not_after_ms.saturating_add(CLOCK_SKEW_MS) {
         return Err(PrekeyError::PrekeyExpired);
     }
-    <Kem as KemTrait>::PublicKey::from_bytes(&parsed.public_key)
-        .map_err(|_| PrekeyError::Malformed)?;
+    validate_public_key(parsed.suite, &parsed.public_key)?;
     parsed.credential_digest = credential_digest(credential);
     parsed.credential_not_before_ms = verified.not_before();
     parsed.credential_not_after_ms = verified.not_after();
@@ -747,7 +866,7 @@ fn credential_digest(credential: &[u8]) -> [u8; ID_LEN] {
 fn calculate_legacy_prekey_id(
     suite: u16,
     device_id: &[u8; ID_LEN],
-    public_key: &[u8; ID_LEN],
+    public_key: &[u8],
     not_before_ms: u64,
     not_after_ms: u64,
 ) -> [u8; ID_LEN] {
@@ -769,7 +888,7 @@ fn calculate_prekey_id(
     suite: u16,
     device_id: &[u8; ID_LEN],
     credential_digest: &[u8; ID_LEN],
-    public_key: &[u8; ID_LEN],
+    public_key: &[u8],
     not_before_ms: u64,
     not_after_ms: u64,
 ) -> [u8; ID_LEN] {
@@ -792,7 +911,7 @@ fn encode_declaration_core(
     device_id: &[u8; ID_LEN],
     credential_digest: &[u8; ID_LEN],
     prekey_id: &[u8; ID_LEN],
-    public_key: &[u8; ID_LEN],
+    public_key: &[u8],
     not_before_ms: u64,
     not_after_ms: u64,
 ) -> Vec<u8> {
@@ -814,15 +933,15 @@ fn parse_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyError> {
         return Err(PrekeyError::UnsupportedVersion);
     }
     let suite = take_u16(&mut input)?;
-    if suite != SUITE_ID {
-        return Err(PrekeyError::UnsupportedSuite);
-    }
+    let expected_pk_len = public_key_len(suite)?;
     let device_id = take_array(&mut input)?;
     let credential_digest = take_array(&mut input)?;
     let prekey_id = take_array(&mut input)?;
-    let public_key: [u8; ID_LEN] = take_u16_bytes(&mut input)?
-        .try_into()
-        .map_err(|_| PrekeyError::Malformed)?;
+    let public_key = take_u16_bytes(&mut input)?;
+    if public_key.len() != expected_pk_len {
+        return Err(PrekeyError::Malformed);
+    }
+    let public_key = public_key.to_vec();
     let not_before_ms = take_u64(&mut input)?;
     let not_after_ms = take_u64(&mut input)?;
     if !input.is_empty() {
@@ -847,14 +966,14 @@ fn parse_legacy_declaration_core(bytes: &[u8]) -> Result<VerifiedPrekey, PrekeyE
         return Err(PrekeyError::UnsupportedVersion);
     }
     let suite = take_u16(&mut input)?;
-    if suite != SUITE_ID {
-        return Err(PrekeyError::UnsupportedSuite);
-    }
+    let expected_pk_len = public_key_len(suite)?;
     let device_id = take_array(&mut input)?;
     let prekey_id = take_array(&mut input)?;
-    let public_key: [u8; ID_LEN] = take_u16_bytes(&mut input)?
-        .try_into()
-        .map_err(|_| PrekeyError::Malformed)?;
+    let public_key = take_u16_bytes(&mut input)?;
+    if public_key.len() != expected_pk_len {
+        return Err(PrekeyError::Malformed);
+    }
+    let public_key = public_key.to_vec();
     let not_before_ms = take_u64(&mut input)?;
     let not_after_ms = take_u64(&mut input)?;
     if !input.is_empty() {
@@ -1014,8 +1133,8 @@ mod tests {
         not_before_ms: u64,
         not_after_ms: u64,
     ) -> Vec<u8> {
-        let (_, public_key) = Kem::gen_keypair();
-        let public_key: [u8; ID_LEN] = public_key.to_bytes().as_slice().try_into().unwrap();
+        let (_, public_key) = XWing::gen_keypair();
+        let public_key = public_key.to_bytes().to_vec();
         let device_id = device_id(device.spki());
         let credential_digest = credential_digest(credential);
         let prekey_id = calculate_prekey_id(
@@ -1595,7 +1714,7 @@ mod tests {
         assert_eq!(restored.greatest_observed_ms, 173_800_000);
         assert_eq!(restored.entries.len(), 2);
         restored
-            .key_for_open(SUITE_ID, &first_id, 173_800_000)
+            .key_for_open(SUITE_X25519, &first_id, 173_800_000)
             .unwrap();
         let migrated = restored.encode_secret_state().unwrap();
         assert_eq!(
@@ -1763,7 +1882,8 @@ mod tests {
         let verified =
             verify_announcement(initialized.authority.root_spki(), &announcement, now).unwrap();
         let mut encoded = ring.encode_secret_state().unwrap();
-        let retain_until_offset = SECRET_STATE_HEADER_LEN + 1 + 2 + 3 * ID_LEN + 2 * 8;
+        let retain_until_offset =
+            SECRET_STATE_HEADER_LEN + 1 + 2 + ID_LEN + PRIVATE_KEY_LEN + verified.public_key().len() + 2 * 8;
         let stale_deadline = verified.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
         encoded.0[retain_until_offset..retain_until_offset + 8]
             .copy_from_slice(&stale_deadline.to_be_bytes());
@@ -1847,6 +1967,141 @@ mod tests {
             restored.key_for_open(SUITE_ID, &first.prekey_id, retain_until),
             Err(PrekeyError::RetentionExpired)
         ));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn xwing_prekey_generates_signs_verifies_and_persists() {
+        let now = 1_000_000;
+        let dir = temp_dir("xwing-prekey");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+
+        let announcement = ring
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now,
+            )
+            .unwrap();
+        let verified =
+            verify_announcement(initialized.authority.root_spki(), &announcement, now).unwrap();
+
+        assert_eq!(verified.suite(), SUITE_XWING);
+        assert_eq!(verified.public_key().len(), XWING_PUBLIC_KEY_LEN);
+
+        let encoded = ring.encode_secret_state().unwrap();
+        let mut restored =
+            PrekeyRing::decode_secret_state(encoded, initialized.authority.root_spki()).unwrap();
+        let key = restored
+            .key_for_open(SUITE_XWING, &verified.prekey_id(), now)
+            .unwrap();
+        assert_eq!(key.suite(), SUITE_XWING);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn x25519_prekey_announcement_and_state_remain_verifiable() {
+        let now = 1_000_000;
+        let dir = temp_dir("x25519-compat");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let mut ring = PrekeyRing::default();
+
+        let announcement = ring
+            .rotate_x25519_for_test(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                now,
+                now + 14 * PREKEY_LIFETIME_MS,
+            )
+            .unwrap();
+        let verified =
+            verify_announcement(initialized.authority.root_spki(), &announcement, now).unwrap();
+
+        assert_eq!(verified.suite(), SUITE_X25519);
+        assert_eq!(verified.public_key().len(), X25519_PUBLIC_KEY_LEN);
+
+        let encoded = ring.encode_secret_state().unwrap();
+        let mut restored =
+            PrekeyRing::decode_secret_state(encoded, initialized.authority.root_spki()).unwrap();
+        let upgraded = restored
+            .current_or_rotate(
+                &initialized.device,
+                initialized.credential.as_bytes(),
+                initialized.authority.root_spki(),
+                now + 1,
+            )
+            .unwrap();
+        let upgraded_verified =
+            verify_announcement(initialized.authority.root_spki(), &upgraded, now + 1).unwrap();
+        assert_eq!(upgraded_verified.suite(), SUITE_XWING);
+        let key = restored
+            .key_for_open(SUITE_X25519, &verified.prekey_id(), now + 1)
+            .unwrap();
+        assert_eq!(key.suite(), SUITE_X25519);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unsupported_suite_and_wrong_public_key_length_are_rejected() {
+        let now = 1_000_000;
+        let dir = temp_dir("suite-rejection");
+        let initialized =
+            RootAuthority::init(&dir, "recipient", now, 14 * PREKEY_LIFETIME_MS).unwrap();
+        let credential = initialized.credential.as_bytes();
+        let dev_id = device_id(initialized.device.spki());
+        let cred_digest = credential_digest(credential);
+
+        let sign_with = |suite: u16, pk: &[u8]| -> Vec<u8> {
+            let prekey_id = calculate_prekey_id(
+                DECLARATION_VERSION,
+                suite,
+                &dev_id,
+                &cred_digest,
+                pk,
+                now,
+                now + PREKEY_LIFETIME_MS,
+            );
+            let mut decl = encode_declaration_core(
+                suite,
+                &dev_id,
+                &cred_digest,
+                &prekey_id,
+                pk,
+                now,
+                now + PREKEY_LIFETIME_MS,
+            );
+            let sig = initialized
+                .device
+                .sign(&signed_message(PREKEY_DOMAIN, &decl))
+                .unwrap();
+            decl.extend_from_slice(&sig);
+            encode_announcement(credential, &decl).unwrap()
+        };
+
+        let unknown_suite = sign_with(0x9999, &[0u8; 32]);
+        assert_eq!(
+            verify_announcement(initialized.authority.root_spki(), &unknown_suite, now),
+            Err(PrekeyError::UnsupportedSuite)
+        );
+
+        let short_xwing = sign_with(SUITE_XWING, &[0u8; 32]);
+        assert_eq!(
+            verify_announcement(initialized.authority.root_spki(), &short_xwing, now),
+            Err(PrekeyError::Malformed)
+        );
+
+        let long_x25519 = sign_with(SUITE_X25519, &[0u8; XWING_PUBLIC_KEY_LEN]);
+        assert_eq!(
+            verify_announcement(initialized.authority.root_spki(), &long_x25519, now),
+            Err(PrekeyError::Malformed)
+        );
 
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -11,7 +11,7 @@ use super::{
     wire::{self, Outcome, Push, Request, VERSION},
 };
 use crate::intercom::mesh::{
-    handshake::{base64_encode, dial_pinned_relay, HandshakeError, MeshStream},
+    handshake::{base64_encode, dial_pinned_relay_with_kx, HandshakeError, MeshStream},
     identity::{self, DeviceIdentity},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +31,7 @@ type BufferedPush = (Push, usize);
 
 pub(crate) struct Client {
     socket: MeshStream,
+    tls_kx: String,
     pushes: VecDeque<BufferedPush>,
     push_bytes: usize,
     // Set before the request write and cleared only by its correlated reply.
@@ -131,6 +132,10 @@ impl Client {
         Self::dial_with_authority(url, pin, root, device, credential, false).await
     }
 
+    pub(crate) fn tls_kx(&self) -> &str {
+        &self.tls_kx
+    }
+
     pub(crate) async fn dial_with_authority(
         url: &reqwest::Url,
         pin: [u8; 32],
@@ -149,7 +154,7 @@ impl Client {
             let host = url.host_str().ok_or(DialError::Transport)?.trim_matches(['[', ']']);
             let port = url.port_or_known_default().ok_or(DialError::Transport)?;
             let tcp = TcpStream::connect((host, port)).await.map_err(|_| DialError::Transport)?;
-            let mut ws = dial_pinned_relay(tcp, device, pin, authority_host, deadline).await.map_err(|err| {
+            let (mut ws, tls_kx) = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline).await.map_err(|err| {
                 if matches!(err, HandshakeError::UnexpectedPeer) { DialError::Pin } else { DialError::Transport }
             })?;
             let root = identity::fingerprint(root);
@@ -167,6 +172,7 @@ impl Client {
             if kind != "relay_ready" || v != VERSION || admitted_root != root || admitted_device != identity::fingerprint(device.spki()) { return Err(DialError::Admission); }
             Ok(Self {
                 socket: ws,
+                tls_kx,
                 pushes: VecDeque::new(),
                 push_bytes: 0,
                 in_flight: false,
@@ -192,7 +198,7 @@ impl Client {
             let host = url.host_str().ok_or(OnboardingError::Transport)?.trim_matches(['[', ']']);
             let port = url.port_or_known_default().ok_or(OnboardingError::Transport)?;
             let tcp = TcpStream::connect((host, port)).await.map_err(|_| OnboardingError::Transport)?;
-            let mut ws = dial_pinned_relay(tcp, device, pin, authority_host, deadline).await.map_err(|err| {
+            let (mut ws, _tls_kx) = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline).await.map_err(|err| {
                 if matches!(err, HandshakeError::UnexpectedPeer) { OnboardingError::Pin } else { OnboardingError::Transport }
             })?;
             let root_fp = identity::fingerprint(root);
