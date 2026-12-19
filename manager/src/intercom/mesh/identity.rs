@@ -448,60 +448,34 @@ impl RegistryLock {
     }
 }
 
-#[cfg(unix)]
-pub(super) struct RootTransferGuard(std::fs::File);
+pub(super) struct RootTransferGuard(#[allow(dead_code)] std::fs::File);
 
-#[cfg(unix)]
-impl RootTransferGuard {
-    fn try_acquire(dir: &Path) -> Result<Self, IdentityError> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|_| IdentityError::Io)?;
+fn open_transfer_lock_file(dir: &Path, create: bool) -> Result<Option<std::fs::File>, IdentityError> {
+    let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    if create {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = match opts.open(&path) {
+        Ok(file) => file,
+        Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(IdentityError::Io),
+    };
+    #[cfg(unix)]
+    if create {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .map_err(|_| IdentityError::Io)?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-            {
-                return Err(IdentityError::TransferInProgress);
-            }
-            return Err(IdentityError::Io);
-        }
-        Ok(Self(file))
     }
+    Ok(Some(file))
 }
 
-#[cfg(unix)]
-impl Drop for RootTransferGuard {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-#[cfg(not(unix))]
-pub(super) struct RootTransferGuard(std::fs::File);
-
-#[cfg(not(unix))]
 impl RootTransferGuard {
     fn try_acquire(dir: &Path) -> Result<Self, IdentityError> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(sibling_lock_path(dir, TRANSFER_LOCK_KIND)?)
-            .map_err(|_| IdentityError::Io)?;
+        let file = open_transfer_lock_file(dir, true)?.ok_or(IdentityError::Io)?;
         match file.try_lock() {
             Ok(()) => Ok(Self(file)),
             Err(std::fs::TryLockError::WouldBlock) => Err(IdentityError::TransferInProgress),
@@ -510,50 +484,15 @@ impl RootTransferGuard {
     }
 }
 
-#[cfg(not(unix))]
-impl Drop for RootTransferGuard {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 fn ensure_no_transfer_in_progress(dir: &Path) -> Result<(), IdentityError> {
-    let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(false)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(IdentityError::Io),
+    let Some(file) = open_transfer_lock_file(dir, false)? else {
+        return Ok(());
     };
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-            {
-                return Err(IdentityError::TransferInProgress);
-            }
-            return Err(IdentityError::Io);
-        }
-        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(IdentityError::TransferInProgress),
+        Err(_) => Err(IdentityError::Io),
     }
-    #[cfg(not(unix))]
-    {
-        match file.try_lock() {
-            Ok(()) => {
-                let _ = file.unlock();
-            }
-            Err(std::fs::TryLockError::WouldBlock) => return Err(IdentityError::TransferInProgress),
-            Err(_) => return Err(IdentityError::Io),
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn begin_root_transfer(dir: &Path) -> Result<RootTransferGuard, IdentityError> {
@@ -979,7 +918,6 @@ impl RootAuthority {
         now_ms: u64,
         validity_ms: u64,
     ) -> Result<CredentialBytes, IdentityError> {
-        ensure_no_transfer_in_progress(&self.dir)?;
         if presented.first().copied() == Some(FIRST_BUNDLE_KIND) {
             return Err(IdentityError::DelegationMisuse);
         }
@@ -1253,7 +1191,6 @@ impl RootAuthority {
         validity_ms: u64,
         peers: Vec<String>,
     ) -> Result<InviteToken, IdentityError> {
-        ensure_no_transfer_in_progress(&self.dir)?;
         if validity_ms == 0 || now_ms.checked_add(validity_ms).is_none() {
             return Err(IdentityError::InvalidValidity);
         }
@@ -4770,5 +4707,37 @@ mod tests {
         assert!(initialized.authority.revoke(joined.device.spki()).is_ok());
         std::fs::remove_dir_all(root_dir).ok();
         std::fs::remove_dir_all(member_dir).ok();
+    }
+
+    #[test]
+    fn concurrent_create_invite_after_cancelled_transfer_has_no_false_busy() {
+        let now = 1_000_000;
+        let root_dir = temp_dir("xfer-concurrent-invites");
+        RootAuthority::init(&root_dir, "alpha", now, 86_400_000).unwrap();
+        // Simulate a previously cancelled/completed transfer leaving the lock file behind.
+        drop(begin_root_transfer(&root_dir).unwrap());
+
+        for _ in 0..4 {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let dir = root_dir.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let mut auth = RootAuthority::load(&dir).unwrap();
+                        barrier.wait();
+                        auth.create_invite(now, 60_000, Vec::new())
+                    })
+                })
+                .collect();
+            for h in handles {
+                let res = h.join().unwrap();
+                assert!(
+                    res.is_ok(),
+                    "concurrent create_invite reported false busy: {res:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root_dir).ok();
     }
 }

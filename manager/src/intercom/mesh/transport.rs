@@ -2981,10 +2981,6 @@ pub(in crate::intercom) async fn transfer_root(
 
     let (pkcs8, registry_json) = tokio::task::spawn_blocking({
         let dir = dir.clone();
-        let guard = &transfer_guard;
-        let _ = guard;
-        // Safety: we re-borrow or keep guard in this async frame while export runs synchronously;
-        // pass dir and read under RegistryLock while RootTransferGuard is held in this task.
         move || RootAuthority::load(&dir).and_then(|auth| auth.export_root_raw()).map_err(|e| e.to_string())
     })
     .await
@@ -5391,7 +5387,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::intercom::Push>(8);
         rt_a.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(tx);
 
-        // Case 1: peer replies with wrong type (`other_ack`) + `ok: true` -> must reject and keep root.
+        // Case 1: peer replies with wrong type (`other_ack`) + `v: 1` + `ok: true` -> must reject and keep root.
         let responder = tokio::spawn({
             let rt_a = rt_a.clone();
             async move {
@@ -5403,13 +5399,14 @@ mod tests {
                     1,
                     super::json!({
                         "type": "other_ack",
+                        "v": 1,
                         "id": id,
                         "rpc_reply": true,
                         "ok": true,
                     }),
                 );
 
-                // Case 2: peer replies with `root_transfer_ack`, `v: 1`, `ok: false` -> must reject and keep root.
+                // Case 2: peer replies with `root_transfer_ack`, wrong `v: 2`, `ok: true` -> must reject and keep root.
                 let push2 = rx.recv().await.expect("expected second root_transfer frame");
                 let id2 = push2.value["id"].clone();
                 super::handle_rpc_reply(
@@ -5418,8 +5415,24 @@ mod tests {
                     1,
                     super::json!({
                         "type": "root_transfer_ack",
-                        "v": 1,
+                        "v": 2,
                         "id": id2,
+                        "rpc_reply": true,
+                        "ok": true,
+                    }),
+                );
+
+                // Case 3: peer replies with `root_transfer_ack`, `v: 1`, `ok: false` -> must reject and keep root.
+                let push3 = rx.recv().await.expect("expected third root_transfer frame");
+                let id3 = push3.value["id"].clone();
+                super::handle_rpc_reply(
+                    &rt_a,
+                    TEST_LINK,
+                    1,
+                    super::json!({
+                        "type": "root_transfer_ack",
+                        "v": 1,
+                        "id": id3,
                         "rpc_reply": true,
                         "ok": false,
                         "error": "refused",
@@ -5434,7 +5447,12 @@ mod tests {
         assert!(rt_a.state.lock().unwrap().mesh.is_root);
 
         let err2 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
-        assert_eq!(err2, "refused");
+        assert!(!err2.is_empty());
+        assert!(super::root_key_present(&dir_a));
+        assert!(rt_a.state.lock().unwrap().mesh.is_root);
+
+        let err3 = super::transfer_root(&rt_a, "trusted").await.unwrap_err();
+        assert_eq!(err3, "refused");
         assert!(super::root_key_present(&dir_a));
         assert!(rt_a.state.lock().unwrap().mesh.is_root);
         assert!(matches!(
