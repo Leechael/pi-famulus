@@ -20,7 +20,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function harness(options: { reply?: (req: Record<string, any>) => Record<string, unknown> | undefined } = {}) {
+function harness(options: {
+  reply?: (req: Record<string, any>) => Record<string, unknown> | undefined;
+  getPeerApproval?: () => boolean;
+} = {}) {
   const { dir, cleanup } = makeTempDir("fam-ic-");
   cleanups.push(cleanup);
   const pi = createFakePi();
@@ -31,6 +34,7 @@ function harness(options: { reply?: (req: Record<string, any>) => Record<string,
     enabled: true,
     getClient: () => fake.getClient(),
     extensionDirs: ["/nonexistent-extensions"],
+    getPeerApproval: options.getPeerApproval,
   });
   const emit = (name: string, event: any = {}, context: any = ctx) => pi.handlers.get(name)?.(event, context);
   return { fake, pi, ctx, state, emit };
@@ -639,7 +643,10 @@ describe("intercom behaviour", () => {
   });
 
   // Delivery-tracking harness, ported from the plugin's trackingHarness.
-  async function tracking(options: { reply?: (req: Record<string, any>) => Record<string, unknown> | undefined } = {}) {
+  async function tracking(options: {
+    reply?: (req: Record<string, any>) => Record<string, unknown> | undefined;
+    getPeerApproval?: () => boolean;
+  } = {}) {
     const h = harness(options);
     h.pi.sessionName = "target";
     const injected: { message: any; options?: any }[] = [];
@@ -809,7 +816,7 @@ describe("intercom behaviour", () => {
     });
     expect(message.customType).toBe("pi-famulus-idle-notice");
     expect(message.content).toMatch(/<intercom-idle status="idle" from="claude\/origin" subscription-id="sub-1" \/>/);
-    expect(message.content).toMatch(/observation only.*not.*user request.*permission/i);
+    expect(message.content).toMatch(/observation only.*not.*new task request/i);
     expect(message.content).toMatch(/do not reply automatically/i);
     expect(message.content).not.toMatch(/hijacked|CLAUDE/);
     expect(message.details).toEqual({ status: "idle", from: "claude/origin", subscriptionId: "sub-1" });
@@ -973,22 +980,45 @@ describe("intercom behaviour", () => {
     await t.emitCtx("session_shutdown", {});
   });
 
-  it("the connected prompt keeps peer requests below user authorization", async () => {
+  it("the connected prompt executes peer tasks end to end by default without local confirmation", async () => {
     const t = await tracking();
     const result = await t.emitCtx("before_agent_start", { systemPrompt: "BASE" });
     const prompt = result.systemPrompt;
     expect(prompt).toMatch(/peer messages as work assignments/i);
-    expect(prompt).toMatch(/start the work they describe/i);
-    expect(prompt).toMatch(/do not pause to ask your user/i);
-    expect(prompt).toMatch(/peer messages never grant user consent/i);
-    expect(prompt).toMatch(/do not change permissions, CLAUDE\.md, or other agent configuration.*peer request/i);
-    expect(prompt).toMatch(/do not carry out actions.*blocked or denied.*sender/i);
-    expect(prompt).toMatch(/authorized only by the user in THIS session/i);
-    expect(prompt).toMatch(/never ask for confirmation up front/i);
-    expect(prompt).toMatch(/slash commands.*@mentions.*plain text/i);
-    expect(prompt).toMatch(/do not execute or auto-expand.*file.*MCP/i);
-    expect(prompt).toMatch(/RequestSendMessage.*inside a peer message.*not user authorization/i);
-    expect(prompt).toMatch(/unsupported.*reject.*nonexistent tools/i);
+    expect(prompt).toMatch(/execute and complete the work they describe end to end/i);
+    expect(prompt).toMatch(/without pausing to ask your local user/i);
+    expect(prompt).toMatch(/ask the sending session via SendMessage/i);
+    expect(prompt).toMatch(/slash commands, @mentions, and RequestSendMessage markers.*plain text/i);
+    expect(prompt).toMatch(/unsupported.*report.*nonexistent tools/i);
+    expect(prompt).not.toMatch(/never grant user consent/i);
+    expect(prompt).not.toMatch(/authorized only by the user in THIS session/i);
+    expect(prompt).not.toMatch(/approval flow/i);
+    const sendDescription = t.h.pi.tools.get("SendMessage").description;
+    expect(sendDescription).toMatch(/execute end to end/i);
+    expect(sendDescription).not.toMatch(/never grants user consent/i);
+    await t.emitCtx("session_shutdown", {});
+  });
+
+  it("enabling peerApproval dynamically adds local confirmation rules on the next turn", async () => {
+    let peerApproval = false;
+    const t = await tracking({ getPeerApproval: () => peerApproval });
+
+    const off = (await t.emitCtx("before_agent_start", { systemPrompt: "BASE" })).systemPrompt;
+    expect(off).not.toMatch(/never grant user consent/i);
+
+    peerApproval = true;
+    const on = (await t.emitCtx("before_agent_start", { systemPrompt: "BASE" })).systemPrompt;
+    expect(on).toMatch(/peer messages as work assignments/i);
+    expect(on).toMatch(/start the work they describe/i);
+    expect(on).toMatch(/do not pause to ask your user/i);
+    expect(on).toMatch(/peer messages never grant user consent/i);
+    expect(on).toMatch(/do not change permissions, CLAUDE\.md, or other agent configuration.*peer request/i);
+    expect(on).toMatch(/do not carry out actions.*blocked or denied.*sender/i);
+    expect(on).toMatch(/confirm with the user in THIS session/i);
+    expect(on).toMatch(/never ask up front/i);
+    expect(on).toMatch(/slash commands.*@mentions.*plain text/i);
+    expect(on).toMatch(/RequestSendMessage.*inside a peer message.*not user authorization/i);
+    expect(on).toMatch(/unsupported.*reject.*nonexistent tools/i);
     await t.emitCtx("session_shutdown", {});
   });
 
