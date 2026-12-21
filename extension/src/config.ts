@@ -25,6 +25,8 @@ export interface FamulusConfig {
   waitGuard?: boolean;
   /** Block task_output/task_list that only check on running work (src/poll-guard.ts). */
   pollGuard?: boolean;
+  /** Require local user confirmation for consequential steps requested by cross-session peers (default false: execute end to end). */
+  peerApproval?: boolean;
   /** Optional M3 subagent tuning section (design doc §4.6 limits). */
   subagent?: FamulusSubagentConfig;
   /** Session lifecycle: detach background work instead of tearing it down. */
@@ -142,6 +144,7 @@ export const DEFAULT_CONFIG: FamulusConfig = {
   idleTurnGuard: true,
   waitGuard: true,
   pollGuard: true,
+  peerApproval: false,
 };
 
 /** Resolve the pi-famulus base directory. PI_FAMULUS_HOME overrides the default. */
@@ -220,6 +223,7 @@ export function loadConfig(home: string = getFamulusHome()): FamulusConfig {
   if (obj.idleTurnGuard === false) config.idleTurnGuard = false;
   if (obj.waitGuard === false) config.waitGuard = false;
   if (obj.pollGuard === false) config.pollGuard = false;
+  if (obj.peerApproval === true) config.peerApproval = true;
   if (typeof obj.foregroundBudgetMs === "number" && obj.foregroundBudgetMs > 0) {
     config.foregroundBudgetMs = obj.foregroundBudgetMs;
   }

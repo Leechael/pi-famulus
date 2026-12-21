@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { readConfig, setConfigValue, writeConfigText } from "../../src/tui/famulus-settings";
+import { readConfig, SETTINGS_SECTIONS, setConfigValue, writeConfigText } from "../../src/tui/famulus-settings";
 import { makeTempDir } from "./intercom-harness";
 
 it("prunes an empty mesh when clearing the listen address, but keeps configured peers", () => {
@@ -24,4 +24,16 @@ it("prunes an empty mesh when clearing the listen address, but keeps configured 
   } finally {
     cleanup();
   }
+});
+
+it("exposes peerApproval as a boolean toggle defaulting to false under extension settings", () => {
+  const extensionSection = SETTINGS_SECTIONS.find((s) => s.id === "extension");
+  expect(extensionSection).toBeDefined();
+  expect(extensionSection!.specs[0].path).toEqual(["foregroundBudgetMs"]);
+  const spec = extensionSection!.specs.find((s) => s.path.length === 1 && s.path[0] === "peerApproval");
+  expect(spec).toMatchObject({
+    path: ["peerApproval"],
+    kind: "bool",
+    default: "false",
+  });
 });
