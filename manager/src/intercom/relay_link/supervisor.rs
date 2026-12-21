@@ -48,7 +48,6 @@ fn status_with_kx(
     let transport = match &rt.cfg.relay {
         Some(crate::intercom::config::RelaySection::Valid(r)) => match r.transport() {
             "https" => "https-ws",
-            "ohttp" => "ohttp-poll",
             _ => "rpk-ws",
         }
         .to_string(),

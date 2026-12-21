@@ -70,15 +70,11 @@ pub fn mesh_dir_stamp(dir: &Path) -> MeshStamp {
 
 /// Own writes must not hide a concurrent change to any other identity file.
 pub fn own_registry_write(before: &MeshStamp, after: &MeshStamp) -> bool {
-    after.registry.is_some()
-        && before.membership == after.membership
-        && before.root_key == after.root_key
+    after.registry.is_some() && before.membership == after.membership && before.root_key == after.root_key
 }
 
 pub fn own_membership_write(before: &MeshStamp, after: &MeshStamp) -> bool {
-    after.membership.is_some()
-        && before.registry == after.registry
-        && before.root_key == after.root_key
+    after.membership.is_some() && before.registry == after.registry && before.root_key == after.root_key
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, u64)> {
@@ -454,10 +450,7 @@ impl RegistryLock {
 
 pub(super) struct RootTransferGuard(#[allow(dead_code)] std::fs::File);
 
-fn open_transfer_lock_file(
-    dir: &Path,
-    create: bool,
-) -> Result<Option<std::fs::File>, IdentityError> {
+fn open_transfer_lock_file(dir: &Path, create: bool) -> Result<Option<std::fs::File>, IdentityError> {
     let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(create).truncate(false);
@@ -1074,11 +1067,7 @@ impl RootAuthority {
         trusted_root: &[u8],
         device_spki: &[u8],
     ) -> Result<bool, IdentityError> {
-        if !dir
-            .join(ROOT_KEY_FILE)
-            .try_exists()
-            .map_err(|_| IdentityError::Io)?
-        {
+        if !dir.join(ROOT_KEY_FILE).try_exists().map_err(|_| IdentityError::Io)? {
             return Ok(true);
         }
         let root = Self::load(dir)?;
@@ -1515,15 +1504,12 @@ pub(super) fn store_latest_issued(
     };
     let fp = fingerprint.to_ascii_lowercase();
     let verified = |bytes: &[u8]| {
-        verify_member_ignore_expiry(root.root_spki(), bytes, &[])
-            .ok()
+        verify_member_ignore_expiry(root.root_spki(), bytes, &[]).ok()
             .filter(|member| self::fingerprint(&member.spki) == fp)
     };
     if let Some(old) = file.credentials.get(&fp).and_then(|hex| hex_decode(hex)) {
-        if old == presented
-            || verified(&old)
-                .zip(verified(presented))
-                .is_some_and(|(old, new)| old.not_after >= new.not_after)
+        if old == presented || verified(&old).zip(verified(presented))
+            .is_some_and(|(old, new)| old.not_after >= new.not_after)
         {
             return Ok(old);
         }
@@ -1764,8 +1750,12 @@ pub(super) fn demote_root_with_guard(
         MeshIdentity::Ready(loaded) => loaded,
     };
     let mut authority = loaded.root.ok_or(IdentityError::NotRoot)?;
-    let credential =
-        authority.issue_member(loaded.device.spki(), &loaded.name, now_ms, validity_ms)?;
+    let credential = authority.issue_member(
+        loaded.device.spki(),
+        &loaded.name,
+        now_ms,
+        validity_ms,
+    )?;
     private_write(&dir.join(MEMBERSHIP_FILE), credential.as_bytes())?;
     let trust = StoredTrust {
         version: 1,
@@ -2381,7 +2371,7 @@ pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
                 if !url.is_empty() && is_fingerprint(pin) {
                     hints.relay = Some((url.to_string(), pin.to_ascii_lowercase()));
                     hints.relay_transport = transport
-                        .filter(|t| matches!(*t, "https" | "ohttp" | "rpk"))
+                        .filter(|t| matches!(*t, "https" | "rpk"))
                         .map(str::to_string);
                 }
             }
@@ -4132,46 +4122,23 @@ mod tests {
         let source = temp_dir("restore-interrupted-source");
         let target = temp_dir("restore-interrupted-target");
         let foreign = temp_dir("restore-foreign");
-        let root = RootAuthority::init(&source, "root", now, 86_400_000)
-            .unwrap()
-            .authority;
-        let other = RootAuthority::init(&foreign, "other", now, 86_400_000)
-            .unwrap()
-            .authority;
+        let root = RootAuthority::init(&source, "root", now, 86_400_000).unwrap().authority;
+        let other = RootAuthority::init(&foreign, "other", now, 86_400_000).unwrap().authority;
         let backup = root.export_root("backup passphrase").unwrap();
         let other_backup = other.export_root("backup passphrase").unwrap();
-        let restore = |backup| {
-            restore_root(
-                &target,
-                backup,
-                "backup passphrase",
-                "ignored",
-                now,
-                86_400_000,
-            )
-        };
+        let restore = |backup| restore_root(&target, backup, "backup passphrase", "ignored", now, 86_400_000);
         let mut root = root;
         let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
-        let device = join_local(&target, invite.expose_secret(), "leaf", now)
-            .unwrap()
-            .device;
+        let device = join_local(&target, invite.expose_secret(), "leaf", now).unwrap().device;
         restore(&backup).unwrap();
 
-        assert_eq!(
-            restore(&other_backup).unwrap_err(),
-            IdentityError::WrongMesh
-        );
+        assert_eq!(restore(&other_backup).unwrap_err(), IdentityError::WrongMesh);
         // Registry and refreshed Member reached disk; the last-published
         // root marker did not. The original device and trust files survived.
         std::fs::remove_file(target.join(ROOT_KEY_FILE)).unwrap();
-        assert_eq!(
-            restore(&other_backup).unwrap_err(),
-            IdentityError::WrongMesh
-        );
+        assert_eq!(restore(&other_backup).unwrap_err(), IdentityError::WrongMesh);
         restore(&backup).unwrap();
-        let MeshIdentity::Ready(loaded) = load_mesh(&target) else {
-            panic!("restore did not recover")
-        };
+        let MeshIdentity::Ready(loaded) = load_mesh(&target) else { panic!("restore did not recover") };
         assert!(loaded.root.is_some());
         assert_eq!(loaded.kind, CredentialKind::Member);
         assert_eq!(loaded.device.spki(), device.spki());
@@ -4622,12 +4589,7 @@ mod tests {
         let joined = join_local(&member_dir, used_invite.expose_secret(), "beta", now).unwrap();
         let beta_cred = initialized
             .authority
-            .admit_first(
-                joined.credential.as_bytes(),
-                joined.device.spki(),
-                now,
-                86_400_000,
-            )
+            .admit_first(joined.credential.as_bytes(), joined.device.spki(), now, 86_400_000)
             .unwrap();
         install_own_member(
             &member_dir,
@@ -4681,13 +4643,7 @@ mod tests {
         let other_init = RootAuthority::load(&other_dir).unwrap();
         let mut other_auth = other_init;
         let other_invite = other_auth.create_invite(now, 60_000, Vec::new()).unwrap();
-        join_local(
-            &other_member_dir,
-            other_invite.expose_secret(),
-            "other-m",
-            now,
-        )
-        .unwrap();
+        join_local(&other_member_dir, other_invite.expose_secret(), "other-m", now).unwrap();
         assert_eq!(
             install_transferred_root(
                 &other_member_dir,
@@ -4701,14 +4657,9 @@ mod tests {
         );
 
         // Happy path: install onto beta.
-        let new_auth = install_transferred_root(
-            &member_dir,
-            &root_pkcs8,
-            &registry_json,
-            now + 100,
-            86_400_000,
-        )
-        .unwrap();
+        let new_auth =
+            install_transferred_root(&member_dir, &root_pkcs8, &registry_json, now + 100, 86_400_000)
+                .unwrap();
         let members = new_auth.list();
         assert_eq!(members.len(), 2);
         assert!(members.iter().any(|m| m.name == "alpha"));
@@ -4716,17 +4667,11 @@ mod tests {
         assert!(new_auth.is_revoked(revoked_joined.device.spki()).unwrap());
         // Used invite stays rejected for another device.
         let dup_dir = temp_dir("xfer-dup");
-        let dup_joined =
-            join_local(&dup_dir, revoked_invite.expose_secret(), "delta", now).unwrap();
+        let dup_joined = join_local(&dup_dir, revoked_invite.expose_secret(), "delta", now).unwrap();
         assert_eq!(
             RootAuthority::load(&member_dir)
                 .unwrap()
-                .admit_first(
-                    dup_joined.credential.as_bytes(),
-                    dup_joined.device.spki(),
-                    now + 100,
-                    86_400_000
-                )
+                .admit_first(dup_joined.credential.as_bytes(), dup_joined.device.spki(), now + 100, 86_400_000)
                 .err(),
             Some(IdentityError::InviteUsed)
         );
@@ -4759,28 +4704,17 @@ mod tests {
         let joined = join_local(&member_dir, invite.expose_secret(), "beta", now).unwrap();
         initialized
             .authority
-            .admit_first(
-                joined.credential.as_bytes(),
-                joined.device.spki(),
-                now,
-                86_400_000,
-            )
+            .admit_first(joined.credential.as_bytes(), joined.device.spki(), now, 86_400_000)
             .unwrap();
 
         let guard = begin_root_transfer(&root_dir).unwrap();
-        assert_eq!(
-            begin_root_transfer(&root_dir).err(),
-            Some(IdentityError::TransferInProgress)
-        );
+        assert_eq!(begin_root_transfer(&root_dir).err(), Some(IdentityError::TransferInProgress));
         assert_eq!(
             initialized.authority.revoke(joined.device.spki()).err(),
             Some(IdentityError::TransferInProgress)
         );
         assert_eq!(
-            initialized
-                .authority
-                .create_invite(now, 60_000, Vec::new())
-                .err(),
+            initialized.authority.create_invite(now, 60_000, Vec::new()).err(),
             Some(IdentityError::TransferInProgress)
         );
         drop(guard);

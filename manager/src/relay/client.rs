@@ -112,7 +112,7 @@ impl ValidatedDelivery {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum DialError {
     Transport,
     Pin,
@@ -249,7 +249,10 @@ impl Client {
         authority: bool,
     ) -> Result<Self, DialError> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let authority_host = url.host_str().ok_or(DialError::Transport)?;
+        let authority_host = url
+            .host_str()
+            .ok_or(DialError::Transport)?
+            .trim_matches(['[', ']']);
         let host_header = url
             .as_str()
             .strip_prefix("wss://")
@@ -294,52 +297,6 @@ impl Client {
         .map_err(|_| DialError::Transport)?
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn dial_ohttp(
-        url: &reqwest::Url,
-        pin: [u8; 32],
-        root: &[u8],
-        device: &DeviceIdentity,
-        credential: &[u8],
-        ohttp_relay: Option<&str>,
-        ohttp_gateway: Option<&str>,
-    ) -> Result<Self, DialError> {
-        let relay = ohttp_relay.ok_or(DialError::Transport)?;
-        let gateway = ohttp_gateway.map(str::to_string).unwrap_or_else(|| {
-            let mut g = url.clone();
-            g.set_path(super::http_api::OHTTP_KEYS_PATH);
-            g.to_string()
-        });
-        let http = crate::intercom::config::http_client()
-            .use_rustls_tls()
-            .https_only(true)
-            .build()
-            .map_err(|_| DialError::Transport)?;
-        let keys_bytes = http
-            .get(&gateway)
-            .send()
-            .await
-            .map_err(|_| DialError::Transport)?
-            .bytes()
-            .await
-            .map_err(|_| DialError::Transport)?;
-        let keys = super::ohttp::key_config::KeyConfig::parse_public(&keys_bytes)
-            .map_err(|_| DialError::Transport)?;
-        let inner = super::ohttp::bhttp::encode_request(&super::ohttp::bhttp::BhttpRequest {
-            method: "POST".into(),
-            scheme: "https".into(),
-            authority: url.host_str().unwrap_or_default().into(),
-            path: super::http_api::RPC_PATH.into(),
-            headers: vec![],
-            content: Vec::new(),
-        })
-        .map_err(|_| DialError::Transport)?;
-        let _ = (pin, root, device, credential, inner, keys, relay);
-        // Full OHTTP session is driven per-request; keep a WS-less client placeholder
-        // that still exposes the RelayClient seam (call/next_event) via HTTP poll.
-        Err(DialError::Transport)
-    }
-
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) async fn dial_proxy_plain(
@@ -377,6 +334,68 @@ impl Client {
             inflight_ping: None,
             last_rtt_ms: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn request_credential_proxy(
+        addr: SocketAddr,
+        pin: [u8; 32],
+        root: &[u8],
+        device: &DeviceIdentity,
+        credential: &[u8],
+        presentation_kind: &str,
+        authority_host: &str,
+    ) -> Result<Vec<u8>, OnboardingError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|_| OnboardingError::Transport)?;
+        let mut ws = client_plain_websocket_upgrade(tcp, authority_host, deadline)
+            .await
+            .map_err(|_| OnboardingError::Transport)?;
+        app_auth_hello(
+            &mut ws,
+            pin,
+            root,
+            device,
+            credential,
+            false,
+            authority_host,
+            Some(presentation_kind),
+        )
+        .await
+        .map_err(|err| match err {
+            DialError::Pin => OnboardingError::Pin,
+            _ => OnboardingError::Transport,
+        })?;
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum CredentialReply {
+            RelayCredential {
+                v: u8,
+                member: String,
+            },
+            RelayError {
+                #[allow(dead_code)]
+                v: u8,
+                code: String,
+                message: String,
+            },
+        }
+        match read::<CredentialReply>(&mut ws)
+            .await
+            .map_err(|_| OnboardingError::Transport)?
+        {
+            CredentialReply::RelayCredential { v, member } if v == VERSION => {
+                manifest::strict_base64(&member)
+                    .map_err(|_| OnboardingError::Refused("invalid credential encoding".into()))
+            }
+            CredentialReply::RelayError { code, .. } if code == "root_offline" => {
+                Err(OnboardingError::RootOffline)
+            }
+            CredentialReply::RelayError { message, .. } => Err(OnboardingError::Refused(message)),
+            _ => Err(OnboardingError::Transport),
+        }
     }
 
     pub(crate) async fn request_credential(
@@ -666,7 +685,7 @@ impl Client {
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
-async fn app_auth_hello(
+pub(crate) async fn app_auth_hello(
     ws: &mut MeshStream,
     pin: [u8; 32],
     root: &[u8],
@@ -714,7 +733,8 @@ async fn app_auth_hello(
         &server_nonce,
         &relay_spki,
         authority_host,
-    );
+    )
+    .ok_or(DialError::Admission)?;
     if !super::app_auth::verify_ed25519(
         &relay_spki,
         super::app_auth::SERVER_AUTH_DOMAIN,
@@ -734,7 +754,8 @@ async fn app_auth_hello(
         kind,
         authority_host,
         authority,
-    );
+    )
+    .ok_or(DialError::Admission)?;
     let mut msg = Vec::new();
     msg.extend_from_slice(super::app_auth::CLIENT_AUTH_DOMAIN);
     msg.push(0);

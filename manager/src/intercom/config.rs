@@ -50,24 +50,6 @@ pub struct RelayConfig {
     key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        rename = "ohttpRelay"
-    )]
-    ohttp_relay: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        rename = "ohttpGateway"
-    )]
-    ohttp_gateway: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        rename = "ohttpStreaming"
-    )]
-    ohttp_streaming: Option<String>,
 }
 
 impl RelayConfig {
@@ -83,18 +65,6 @@ impl RelayConfig {
         self.transport.as_deref().unwrap_or("rpk")
     }
 
-    pub fn ohttp_relay(&self) -> Option<&str> {
-        self.ohttp_relay.as_deref()
-    }
-
-    pub fn ohttp_gateway(&self) -> Option<&str> {
-        self.ohttp_gateway.as_deref()
-    }
-
-    pub fn ohttp_streaming(&self) -> &str {
-        self.ohttp_streaming.as_deref().unwrap_or("auto")
-    }
-
     pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
         if !self.valid() {
             return None;
@@ -108,9 +78,6 @@ impl RelayConfig {
     fn valid(&self) -> bool {
         let transport = self.transport();
         if !matches!(transport, "rpk" | "https") {
-            return false;
-        }
-        if !matches!(self.ohttp_streaming(), "auto" | "chunked" | "poll") {
             return false;
         }
         super::mesh::identity::is_fingerprint(&self.key)

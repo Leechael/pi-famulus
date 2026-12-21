@@ -86,9 +86,6 @@ pub enum RelayAction {
         /// Permit proxy HTTP bind on a non-loopback address.
         #[usage(long = "allow-non-loopback-http")]
         allow_non_loopback_http: bool,
-        /// Enable the origin OHTTP gateway (`/.well-known/ohttp-gateway`).
-        #[usage(long = "ohttp-gateway")]
-        ohttp_gateway: bool,
     },
     /// Initialize relay keys and directory without starting the listener.
     Init {

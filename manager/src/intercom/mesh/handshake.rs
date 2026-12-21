@@ -28,7 +28,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -852,6 +852,7 @@ pub(crate) struct PreWebSocket {
 }
 
 impl PreWebSocket {
+    #[allow(dead_code)]
     pub(crate) fn from_upgraded(upgraded: hyper::upgrade::Upgraded) -> Self {
         Self {
             io: TokioIo::new(upgraded),
@@ -1307,14 +1308,11 @@ pub(crate) async fn dial_pinned_relay_with_kx(
     Ok((socket.into_established().await, tls_kx))
 }
 
-#[allow(dead_code)]
-pub(crate) async fn dial_https_relay_with_kx(
-    tcp: TcpStream,
-    server_name: &str,
-    authority: &str,
-    deadline: Instant,
-) -> Result<(MeshStream, String), HandshakeError> {
-    let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
+fn native_root_store() -> Result<&'static RootCertStore, HandshakeError> {
+    static ROOTS: OnceLock<RootCertStore> = OnceLock::new();
+    if let Some(roots) = ROOTS.get() {
+        return Ok(roots);
+    }
     let mut roots = RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -1322,6 +1320,17 @@ pub(crate) async fn dial_https_relay_with_kx(
     if roots.is_empty() {
         return Err(HandshakeError::Tls);
     }
+    Ok(ROOTS.get_or_init(|| roots))
+}
+
+pub(crate) async fn dial_https_relay_with_kx(
+    tcp: TcpStream,
+    server_name: &str,
+    authority: &str,
+    deadline: Instant,
+) -> Result<(MeshStream, String), HandshakeError> {
+    let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
+    let roots = native_root_store()?.clone();
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|_| HandshakeError::Tls)?
@@ -1347,7 +1356,6 @@ pub(crate) async fn dial_https_relay_with_kx(
     Ok((socket.into_established().await, tls_kx))
 }
 
-#[allow(dead_code)]
 pub(crate) async fn server_plain_websocket_upgrade(
     tcp: TcpStream,
     deadline: Instant,

@@ -32,10 +32,13 @@ fn signed_message(domain: &[u8], transcript: &[u8]) -> Vec<u8> {
     message
 }
 
-fn put_len(out: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+fn put_len(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return false;
+    };
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&bytes[..usize::from(len)]);
+    out.extend_from_slice(bytes);
+    true
 }
 
 pub(crate) fn server_transcript(
@@ -43,13 +46,16 @@ pub(crate) fn server_transcript(
     server_nonce: &[u8],
     relay_spki: &[u8],
     host: &str,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut transcript = Vec::new();
-    put_len(&mut transcript, client_nonce);
-    put_len(&mut transcript, server_nonce);
-    put_len(&mut transcript, relay_spki);
-    put_len(&mut transcript, host.as_bytes());
-    transcript
+    if !(put_len(&mut transcript, client_nonce)
+        && put_len(&mut transcript, server_nonce)
+        && put_len(&mut transcript, relay_spki)
+        && put_len(&mut transcript, host.as_bytes()))
+    {
+        return None;
+    }
+    Some(transcript)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -62,17 +68,20 @@ pub(crate) fn client_transcript(
     presentation_kind: &str,
     host: &str,
     mesh_root: bool,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut transcript = Vec::new();
-    put_len(&mut transcript, client_nonce);
-    put_len(&mut transcript, server_nonce);
-    put_len(&mut transcript, relay_spki);
-    put_len(&mut transcript, root.as_bytes());
-    put_len(&mut transcript, member_digest);
-    put_len(&mut transcript, presentation_kind.as_bytes());
-    put_len(&mut transcript, host.as_bytes());
+    if !(put_len(&mut transcript, client_nonce)
+        && put_len(&mut transcript, server_nonce)
+        && put_len(&mut transcript, relay_spki)
+        && put_len(&mut transcript, root.as_bytes())
+        && put_len(&mut transcript, member_digest)
+        && put_len(&mut transcript, presentation_kind.as_bytes())
+        && put_len(&mut transcript, host.as_bytes()))
+    {
+        return None;
+    }
     transcript.push(u8::from(mesh_root));
-    transcript
+    Some(transcript)
 }
 
 pub(crate) fn member_digest(member_bytes: &[u8]) -> [u8; 32] {
@@ -126,7 +135,8 @@ mod tests {
         let client_nonce = random_nonce().unwrap();
         let server_nonce = random_nonce().unwrap();
         let authority = "relay.example.com";
-        let transcript = server_transcript(&client_nonce, &server_nonce, relay.spki(), authority);
+        let transcript =
+            server_transcript(&client_nonce, &server_nonce, relay.spki(), authority).unwrap();
         let sig = relay.sign_domain(SERVER_AUTH_DOMAIN, &transcript).unwrap();
         assert!(verify_ed25519(
             relay.spki(),
@@ -135,7 +145,8 @@ mod tests {
             &sig
         ));
         assert!(pin_matches(relay.spki(), identity::mesh_id(relay.spki())));
-        let other = server_transcript(&client_nonce, &server_nonce, relay.spki(), "evil.example");
+        let other =
+            server_transcript(&client_nonce, &server_nonce, relay.spki(), "evil.example").unwrap();
         assert!(!verify_ed25519(
             relay.spki(),
             SERVER_AUTH_DOMAIN,
@@ -162,7 +173,8 @@ mod tests {
             "",
             "relay.example.com",
             false,
-        );
+        )
+        .unwrap();
         let sig = device.sign_domain(CLIENT_AUTH_DOMAIN, &transcript).unwrap();
         assert!(verify_ed25519(
             device.spki(),
@@ -179,7 +191,8 @@ mod tests {
             "",
             "evil.example.com",
             false,
-        );
+        )
+        .unwrap();
         assert!(!verify_ed25519(
             device.spki(),
             CLIENT_AUTH_DOMAIN,
@@ -195,7 +208,8 @@ mod tests {
             "",
             "relay.example.com",
             false,
-        );
+        )
+        .unwrap();
         let flipped_role = client_transcript(
             &client_nonce,
             &server_nonce,
@@ -205,7 +219,8 @@ mod tests {
             "",
             "relay.example.com",
             true,
-        );
+        )
+        .unwrap();
         assert!(!verify_ed25519(
             device.spki(),
             CLIENT_AUTH_DOMAIN,

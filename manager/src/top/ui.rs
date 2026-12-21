@@ -11,9 +11,9 @@
 use crate::fmt;
 use crate::inspect::TranscriptTurn;
 use crate::top::model::{
-    self, agent_cols, compact_num, cpu_cell, header_height, height_class, now_cell, task_cols,
-    tok_io_cell, tree_cols, wall_cell, width_class, AgentComposer, Chat, Col, DetailBody, FoldHit,
-    HeightClass, HitRect, Node, NodeKind, Tab, TabHit, TopState, VisibleRow, WidthClass,
+    self, agent_cols, compact_num, cpu_cell, header_height, height_class, now_cell, task_cols, tok_io_cell, tree_cols,
+    wall_cell, width_class, AgentComposer, Chat, Col, DetailBody, FoldHit, HeightClass, HitRect, Node, NodeKind, Tab, TabHit,
+    TopState, VisibleRow, WidthClass,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -78,11 +78,7 @@ fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
 
 /// `left` then `right` flush to the right edge; `right` is dropped when the
 /// two would touch.
-fn split_line(
-    mut left: Vec<Span<'static>>,
-    right: Vec<Span<'static>>,
-    width: usize,
-) -> Vec<Span<'static>> {
+fn split_line(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     let rw = spans_width(&right);
     let lw = spans_width(&left);
     if rw == 0 || lw + rw + 2 > width {
@@ -109,13 +105,7 @@ fn plural(n: usize, word: &str) -> String {
 }
 
 fn key_seg(k: &str, l: &str) -> Vec<Span<'static>> {
-    seg_bottom(
-        BOX_MAIN,
-        vec![
-            sp(fg(TEXT).add_modifier(Modifier::BOLD), k.to_string()),
-            sp(fg(MUTED), format!(" {l}")),
-        ],
-    )
+    seg_bottom(BOX_MAIN, vec![sp(fg(TEXT).add_modifier(Modifier::BOLD), k.to_string()), sp(fg(MUTED), format!(" {l}"))])
 }
 
 /// A hint and its priority: 0 always stays, higher numbers drop first.
@@ -127,12 +117,7 @@ fn fit_keys(prefix: Vec<Span<'static>>, keys: &[Key], room: usize) -> Vec<Span<'
     let mut keep: Vec<bool> = vec![true; keys.len()];
     let width = |keep: &[bool]| {
         spans_width(&prefix)
-            + keys
-                .iter()
-                .zip(keep)
-                .filter(|(_, k)| **k)
-                .map(|((k, l, _), _)| spans_width(&key_seg(k, l)))
-                .sum::<usize>()
+            + keys.iter().zip(keep).filter(|(_, k)| **k).map(|((k, l, _), _)| spans_width(&key_seg(k, l))).sum::<usize>()
     };
     while width(&keep) > room {
         let drop = keys
@@ -157,27 +142,12 @@ fn fit_keys(prefix: Vec<Span<'static>>, keys: &[Key], room: usize) -> Vec<Span<'
 
 /// Right-hand pill on a detail: scroll position when scrolled back,
 /// `● following` while live at the end, nothing otherwise.
-fn pos_pill(
-    follow: bool,
-    running: bool,
-    len: usize,
-    height: usize,
-    scroll: usize,
-) -> Vec<Span<'static>> {
+fn pos_pill(follow: bool, running: bool, len: usize, height: usize, scroll: usize) -> Vec<Span<'static>> {
     if !follow && len > height {
         let max = len - height;
-        trail(
-            BOX_MAIN,
-            seg(
-                BOX_MAIN,
-                vec![sp(fg(DIM), format!("{}%", scroll * 100 / max.max(1)))],
-            ),
-        )
+        trail(BOX_MAIN, seg(BOX_MAIN, vec![sp(fg(DIM), format!("{}%", scroll * 100 / max.max(1)))]))
     } else if follow && running {
-        trail(
-            BOX_MAIN,
-            seg(BOX_MAIN, vec![sp(fg(OK), "● "), sp(fg(MUTED), "following")]),
-        )
+        trail(BOX_MAIN, seg(BOX_MAIN, vec![sp(fg(OK), "● "), sp(fg(MUTED), "following")]))
     } else {
         Vec::new()
     }
@@ -185,13 +155,7 @@ fn pos_pill(
 
 /// Full-screen detail frame: title, pill (dropped when it would collide),
 /// and the bottom-border keys.
-fn detail_block(
-    title: &str,
-    pill: Vec<Span<'static>>,
-    prefix: Vec<Span<'static>>,
-    keys: &[Key],
-    width: u16,
-) -> Block<'static> {
+fn detail_block(title: &str, pill: Vec<Span<'static>>, prefix: Vec<Span<'static>>, keys: &[Key], width: u16) -> Block<'static> {
     let w = width as usize;
     let block = panel(title);
     let title_w = fmt::display_width(title) + 6;
@@ -221,11 +185,7 @@ pub fn draw(frame: &mut Frame, state: &mut TopState) {
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(head_h),
-            Constraint::Min(4),
-            Constraint::Length(preview_h),
-        ])
+        .constraints([Constraint::Length(head_h), Constraint::Min(4), Constraint::Length(preview_h)])
         .split(area);
 
     draw_header(frame, chunks[0], state, hclass);
@@ -297,17 +257,14 @@ fn trail(color: Color, mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
 }
 
 fn panel_box(color: Color) -> Block<'static> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(fg(color))
+    Block::bordered().border_type(BorderType::Rounded).border_style(fg(color))
 }
 
 /// Linear blend between two RGB colors.
 fn mix(a: Color, b: Color, t: f64) -> Color {
     match (a, b) {
         (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-            let l =
-                |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t.clamp(0.0, 1.0)).round() as u8;
+            let l = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t.clamp(0.0, 1.0)).round() as u8;
             Color::Rgb(l(r1, r2), l(g1, g2), l(b1, b2))
         }
         _ => a,
@@ -327,10 +284,7 @@ fn grad(t: f64) -> Color {
 
 /// `■■■■□□□□` with each filled cell colored by its position on the gradient.
 fn grad_meter(used: usize, total: usize, cells: usize) -> Vec<Span<'static>> {
-    let fill = (used * cells)
-        .checked_div(total)
-        .map_or(0, |_| (used * cells).div_ceil(total))
-        .min(cells);
+    let fill = (used * cells).checked_div(total).map_or(0, |_| (used * cells).div_ceil(total)).min(cells);
     let mut out: Vec<Span> = (0..fill)
         .map(|i| sp(fg(grad(i as f64 / (cells.max(2) - 1) as f64)), "■"))
         .collect();
@@ -345,19 +299,11 @@ const SPARK: [&str; 5] = ["⠀", "⣀", "⣤", "⣶", "⣿"];
 fn sparkline(hist: &[f64], cells: usize, ceil: f64) -> Vec<Span<'static>> {
     let start = hist.len().saturating_sub(cells);
     let window = &hist[start..];
-    let max = window
-        .iter()
-        .copied()
-        .fold(ceil, f64::max)
-        .max(f64::EPSILON);
+    let max = window.iter().copied().fold(ceil, f64::max).max(f64::EPSILON);
     let mut out = vec![sp(fg(RULE), "⠀".repeat(cells - window.len()))];
     for v in window {
         let t = (v / max).clamp(0.0, 1.0);
-        let level = if *v <= 0.0 {
-            0
-        } else {
-            1 + ((t * 3.0).round() as usize).min(3)
-        };
+        let level = if *v <= 0.0 { 0 } else { 1 + ((t * 3.0).round() as usize).min(3) };
         let color = if level == 0 { RULE } else { grad(t) };
         out.push(sp(fg(color), SPARK[level]));
     }
@@ -368,22 +314,11 @@ fn sparkline(hist: &[f64], cells: usize, ceil: f64) -> Vec<Span<'static>> {
 
 pub fn live_pill(state: &TopState) -> Vec<Span<'static>> {
     let at = clock((state.now > 0).then_some(state.now));
-    let at = if at.is_empty() {
-        String::new()
-    } else {
-        format!(" · {at}")
-    };
+    let at = if at.is_empty() { String::new() } else { format!(" · {at}") };
     if state.paused {
         vec![sp(fg(WARN), "‖ paused"), sp(fg(DIM), at)]
     } else if state.header.live {
-        vec![
-            sp(fg(OK), "● "),
-            sp(
-                fg(TEXT),
-                format!("live {}", interval_text(state.interval_ms)),
-            ),
-            sp(fg(DIM), at),
-        ]
+        vec![sp(fg(OK), "● "), sp(fg(TEXT), format!("live {}", interval_text(state.interval_ms))), sp(fg(DIM), at)]
     } else {
         vec![sp(fg(DIM), format!("○ offline · disk snapshot{at}"))]
     }
@@ -394,10 +329,7 @@ pub fn messaging_spans(m: &crate::proto::MessagingStatus) -> Vec<Span<'static>> 
     messaging_spans_with_width(m, usize::MAX)
 }
 
-fn messaging_spans_with_width(
-    m: &crate::proto::MessagingStatus,
-    width: usize,
-) -> Vec<Span<'static>> {
+fn messaging_spans_with_width(m: &crate::proto::MessagingStatus, width: usize) -> Vec<Span<'static>> {
     let (dot, color, label) = match m.state.as_str() {
         "active" => ("● ", OK, "active"),
         "localOnly" => ("◌ ", MUTED, "local-only"),
@@ -405,21 +337,10 @@ fn messaging_spans_with_width(
         "unavailable" => ("○ ", ERR, "unavailable"),
         _ => ("○ ", DIM, "inactive"),
     };
-    let mut spans = vec![
-        sp(fg(color), dot),
-        sp(fg(DIM), "msg "),
-        sp(fg(color), label),
-    ];
+    let mut spans = vec![sp(fg(color), dot), sp(fg(DIM), "msg "), sp(fg(color), label)];
     if m.state == "active" {
         spans.push(sp(fg(DIM), " · "));
-        spans.push(sp(
-            fg(TEXT),
-            format!(
-                "{} peer{}",
-                m.connected_peers,
-                if m.connected_peers == 1 { "" } else { "s" }
-            ),
-        ));
+        spans.push(sp(fg(TEXT), format!("{} peer{}", m.connected_peers, if m.connected_peers == 1 { "" } else { "s" })));
     }
     let name_room = width.saturating_sub(spans_width(&spans) + 3); // " · "
     if name_room > 0 && !m.name.is_empty() {
@@ -441,11 +362,7 @@ pub fn interval_text(ms: u64) -> String {
 fn brand_line(state: &TopState, width: usize) -> Line<'static> {
     let h = &state.header;
     // The version goes first when the live pill would not fit.
-    let version = if 50 + h.version.len() <= width {
-        format!(" {}", h.version)
-    } else {
-        String::new()
-    };
+    let version = if 50 + h.version.len() <= width { format!(" {}", h.version) } else { String::new() };
     let mut left = vec![
         sp(fg(ACCENT).add_modifier(Modifier::BOLD), " ◆ "),
         sp(bold(), "pi-famulus"),
@@ -501,11 +418,7 @@ fn wall_bar(llm: u64, tool: u64, queue: u64, cells: usize) -> Vec<Span<'static>>
     let l = part(llm).min(cells);
     let t = part(tool).min(cells - l);
     let q = cells - l - t;
-    vec![
-        sp(fg(ACCENT), "■".repeat(l)),
-        sp(fg(OK), "■".repeat(t)),
-        sp(fg(WARN), "■".repeat(q)),
-    ]
+    vec![sp(fg(ACCENT), "■".repeat(l)), sp(fg(OK), "■".repeat(t)), sp(fg(WARN), "■".repeat(q))]
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &TopState, hclass: HeightClass) {
@@ -527,10 +440,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TopState, hclass: HeightCl
         line2.push(unit("/"));
         line2.push(val(compact_num(h.tokens_out.unwrap_or(0))));
         frame.render_widget(
-            Paragraph::new(vec![
-                brand_line(state, width),
-                Line::from(fit_spans(line2, width)),
-            ]),
+            Paragraph::new(vec![brand_line(state, width), Line::from(fit_spans(line2, width))]),
             area,
         );
         return;
@@ -564,27 +474,15 @@ fn draw_overview(frame: &mut Frame, area: Rect, state: &TopState) {
     }
     let mut pid_w = 0;
     if let Some(pid) = h.pid {
-        let up = h
-            .uptime_ms
-            .map(fmt::human_duration)
-            .unwrap_or_else(|| "-".into());
-        let left = lead(
-            BOX_OVERVIEW,
-            seg_bottom(
-                BOX_OVERVIEW,
-                vec![sp(fg(DIM), format!("pid {pid} · up {up}"))],
-            ),
-        );
+        let up = h.uptime_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into());
+        let left = lead(BOX_OVERVIEW, seg_bottom(BOX_OVERVIEW, vec![sp(fg(DIM), format!("pid {pid} · up {up}"))]));
         pid_w = spans_width(&left);
         block = block.title_bottom(Line::from(left));
     }
     if let Some(m) = &h.messaging {
         // Reserve the bottom-title border glyphs before fitting the device name.
         let cap = room.saturating_sub(pid_w + 3);
-        let msg = trail(
-            BOX_OVERVIEW,
-            seg_bottom(BOX_OVERVIEW, messaging_spans_with_width(m, cap)),
-        );
+        let msg = trail(BOX_OVERVIEW, seg_bottom(BOX_OVERVIEW, messaging_spans_with_width(m, cap)));
         if pid_w + spans_width(&msg) <= room {
             block = block.title_bottom(Line::from(msg).right_aligned());
         }
@@ -593,11 +491,7 @@ fn draw_overview(frame: &mut Frame, area: Rect, state: &TopState) {
     frame.render_widget(block, area);
     let w = inner.width as usize;
     let rows = overview_rows(state, w);
-    let lines: Vec<Line> = rows
-        .into_iter()
-        .take(inner.height as usize)
-        .map(|r| Line::from(fit_spans(r, w)))
-        .collect();
+    let lines: Vec<Line> = rows.into_iter().take(inner.height as usize).map(|r| Line::from(fit_spans(r, w))).collect();
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -645,15 +539,9 @@ pub fn overview_rows(state: &TopState, w: usize) -> Vec<Vec<Span<'static>>> {
     let mut cpu = sparkline(&state.cpu_hist, graph_w, 100.0);
     cpu.extend([
         Span::raw(" "),
-        val(h
-            .cpu_now
-            .map(|p| format!("{p:.0}%"))
-            .unwrap_or_else(|| "-".into())),
+        val(h.cpu_now.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "-".into())),
         unit(" now · "),
-        val(h
-            .cpu_tot
-            .map(fmt::human_duration)
-            .unwrap_or_else(|| "-".into())),
+        val(h.cpu_tot.map(fmt::human_duration).unwrap_or_else(|| "-".into())),
         unit(" total · "),
         val(mem_cell(h.mem_now)),
         unit(" mem"),
@@ -668,18 +556,11 @@ pub fn overview_rows(state: &TopState, w: usize) -> Vec<Vec<Span<'static>>> {
             unit(" in · "),
             val(h.tokens_out.map(compact_num).unwrap_or_else(|| "-".into())),
             unit(" out · "),
-            val(h
-                .tok_s
-                .map(|v| format!("{v:.0}"))
-                .unwrap_or_else(|| "-".into())),
+            val(h.tok_s.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into())),
             unit(if narrow { " tok/s" } else { " tok/s per agent" }),
         ],
     ));
-    let (llm, tool, queue) = (
-        h.llm_share.unwrap_or(0),
-        h.tool_share.unwrap_or(0),
-        h.queue_share.unwrap_or(0),
-    );
+    let (llm, tool, queue) = (h.llm_share.unwrap_or(0), h.tool_share.unwrap_or(0), h.queue_share.unwrap_or(0));
     let mut wall = wall_bar(llm, tool, queue, 10);
     wall.extend([
         sp(fg(ACCENT), " llm "),
@@ -695,18 +576,12 @@ pub fn overview_rows(state: &TopState, w: usize) -> Vec<Vec<Span<'static>>> {
 }
 
 fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
-    let block = panel_box(BOX_KINDS).title(Line::from(lead(
-        BOX_KINDS,
-        titled_seg(BOX_KINDS, "", "load & network"),
-    )));
+    let block = panel_box(BOX_KINDS).title(Line::from(lead(BOX_KINDS, titled_seg(BOX_KINDS, "", "load & network"))));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let w = inner.width as usize;
     let h = &state.header;
-    let max = h
-        .max_load
-        .map(crate::load::format_load)
-        .unwrap_or_else(|| "off".into());
+    let max = h.max_load.map(crate::load::format_load).unwrap_or_else(|| "off".into());
     let line1 = format!(
         " load {} / max {} ({})  ncpu {}",
         crate::load::format_load(h.effective_load),
@@ -719,19 +594,15 @@ fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
         h.shells_running, h.shells_queued, h.shells_reniced,
     );
     let (mesh_text, mesh_color) = match state.network.as_ref().and_then(|n| n.mesh.as_ref()) {
-        Some(m) if !m.reason.is_empty() && m.state != "active" => {
-            (format!(" mesh  {}: {}", m.state, m.reason), ERR)
-        }
+        Some(m) if !m.reason.is_empty() && m.state != "active" => (
+            format!(" mesh  {}: {}", m.state, m.reason),
+            ERR,
+        ),
         Some(m) => {
             let peers = state
                 .network
                 .as_ref()
-                .map(|n| {
-                    n.peers
-                        .iter()
-                        .filter(|p| p.state.starts_with("connected"))
-                        .count()
-                })
+                .map(|n| n.peers.iter().filter(|p| p.state.starts_with("connected")).count())
                 .unwrap_or(0);
             let listen = if m.listen.is_empty() { "-" } else { &m.listen };
             let c = if m.state == "active" { OK } else { MUTED };
@@ -752,11 +623,7 @@ fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
         Some(r) => (format!(" relay {} · {}", r.state, r.url), MUTED),
         None => match &h.messaging {
             Some(m) if !m.relay_state.is_empty() && m.relay_state != "off" => {
-                let c = if m.relay_state == "connected" {
-                    OK
-                } else {
-                    WARN
-                };
+                let c = if m.relay_state == "connected" { OK } else { WARN };
                 (format!(" relay {}", m.relay_state), c)
             }
             _ => (" relay off".to_string(), DIM),
@@ -801,22 +668,12 @@ pub fn kinds_lines(state: &TopState, w: usize, height: usize) -> Vec<Line<'stati
     }
     let mut lines = vec![Line::from(fit_spans(vec![sp(fg(MUTED), head)], w))];
     let rows_room = height.saturating_sub(1);
-    let shown = if kinds.len() > rows_room {
-        rows_room.saturating_sub(1)
-    } else {
-        kinds.len()
-    };
+    let shown = if kinds.len() > rows_room { rows_room.saturating_sub(1) } else { kinds.len() };
     for k in kinds.iter().take(shown) {
-        let mut row = vec![sp(
-            fg(if k.used > 0 { TEXT } else { MUTED }),
-            format!(" {:<11} ", fmt::truncate_width(&k.kind, 11)),
-        )];
+        let mut row = vec![sp(fg(if k.used > 0 { TEXT } else { MUTED }), format!(" {:<11} ", fmt::truncate_width(&k.kind, 11)))];
         if k.total > 0 {
             row.extend(grad_meter(k.used, k.total, 4));
-            row.push(sp(
-                fg(if k.used > 0 { TEXT } else { DIM }),
-                format!(" {:<4}", format!("{}/{}", k.used, k.total)),
-            ));
+            row.push(sp(fg(if k.used > 0 { TEXT } else { DIM }), format!(" {:<4}", format!("{}/{}", k.used, k.total))));
         } else {
             // No budget: monitors never wait for a slot.
             row.push(sp(fg(DIM), format!("{:<9}", "-")));
@@ -835,20 +692,14 @@ pub fn kinds_lines(state: &TopState, w: usize, height: usize) -> Vec<Line<'stati
         }
         if show_now {
             row.push(match k.cpu_now.filter(|p| *p > 0.0) {
-                Some(p) => sp(
-                    fg(grad((p / 400.0).min(1.0))),
-                    format!(" {:>6}", format!("{p:.0}%")),
-                ),
+                Some(p) => sp(fg(grad((p / 400.0).min(1.0))), format!(" {:>6}", format!("{p:.0}%"))),
                 None => sp(fg(DIM), format!(" {:>6}", "-")),
             });
         }
         lines.push(Line::from(fit_spans(row, w)));
     }
     if shown < kinds.len() {
-        lines.push(Line::from(sp(
-            fg(DIM),
-            format!(" +{} more", kinds.len() - shown),
-        )));
+        lines.push(Line::from(sp(fg(DIM), format!(" +{} more", kinds.len() - shown))));
     }
     if kinds.is_empty() {
         lines.push(Line::from(sp(fg(DIM), " (no work yet)")));
@@ -864,16 +715,7 @@ fn tab_segments(state: &TopState) -> (Vec<Span<'static>>, Vec<(u16, u16, TabHit)
     let mut spans = vec![sp(fg(BOX_MAIN), "─")];
     let mut hits = Vec::new();
     let mut x = 2usize; // after the corner and the lead dash
-    for (i, tab) in [
-        Tab::Tree,
-        Tab::Agents,
-        Tab::Tasks,
-        Tab::Events,
-        Tab::Network,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, tab) in [Tab::Tree, Tab::Agents, Tab::Tasks, Tab::Events, Tab::Network].into_iter().enumerate() {
         let (name, count) = match tab {
             Tab::Tree => ("tree", Some(state.count_tab(Tab::Tree))),
             Tab::Agents => ("agents", Some(state.count_tab(Tab::Agents))),
@@ -890,10 +732,7 @@ fn tab_segments(state: &TopState) -> (Vec<Span<'static>>, Vec<(u16, u16, TabHit)
         let active = state.tab == tab;
         let mut body = vec![sp(fg(HOT), ["¹", "²", "³", "⁴", "⁵"][i].to_string())];
         body.push(if active {
-            sp(
-                fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                name,
-            )
+            sp(fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED), name)
         } else {
             sp(fg(MUTED), name)
         });
@@ -910,13 +749,7 @@ fn tab_segments(state: &TopState) -> (Vec<Span<'static>>, Vec<(u16, u16, TabHit)
 }
 
 fn scope_sort_segments(state: &TopState) -> (Vec<Span<'static>>, usize, usize) {
-    let scope = seg(
-        BOX_MAIN,
-        vec![
-            sp(fg(DIM), "scope "),
-            sp(fg(TEXT), state.scope.label().to_lowercase()),
-        ],
-    );
+    let scope = seg(BOX_MAIN, vec![sp(fg(DIM), "scope "), sp(fg(TEXT), state.scope.label().to_lowercase())]);
     let sort = seg(
         BOX_MAIN,
         vec![
@@ -936,32 +769,19 @@ fn scope_sort_segments(state: &TopState) -> (Vec<Span<'static>>, usize, usize) {
 /// the keys that apply to this tab, fitted to `room`.
 fn bottom_segments(state: &TopState, room: usize) -> Vec<Span<'static>> {
     if let Some(id) = &state.confirm_stop {
-        let prefix = seg_bottom(
-            BOX_MAIN,
-            vec![sp(
-                fg(ERR).add_modifier(Modifier::BOLD),
-                format!("■ stop {id}?"),
-            )],
-        );
+        let prefix = seg_bottom(BOX_MAIN, vec![sp(fg(ERR).add_modifier(Modifier::BOLD), format!("■ stop {id}?"))]);
         return fit_keys(prefix, &main_keys(state), room);
     }
     if state.filter_editing {
         let prefix = seg_bottom(
             BOX_MAIN,
-            vec![
-                sp(fg(ACCENT).add_modifier(Modifier::BOLD), "/ "),
-                sp(fg(TEXT), state.filter.clone()),
-                sp(fg(ACCENT), "▏"),
-            ],
+            vec![sp(fg(ACCENT).add_modifier(Modifier::BOLD), "/ "), sp(fg(TEXT), state.filter.clone()), sp(fg(ACCENT), "▏")],
         );
         return fit_keys(prefix, &main_keys(state), room);
     }
     let mut prefix = Vec::new();
     if !state.filter.is_empty() {
-        prefix.extend(seg_bottom(
-            BOX_MAIN,
-            vec![sp(fg(ACCENT), "/ "), sp(fg(TEXT), state.filter.clone())],
-        ));
+        prefix.extend(seg_bottom(BOX_MAIN, vec![sp(fg(ACCENT), "/ "), sp(fg(TEXT), state.filter.clone())]));
     }
     if let Some(m) = &state.message {
         prefix.extend(seg_bottom(BOX_MAIN, vec![sp(fg(WARN), m.clone())]));
@@ -1012,13 +832,7 @@ fn position(state: &TopState) -> Vec<Span<'static>> {
         .as_deref()
         .and_then(|id| state.visible.iter().position(|v| v.id == id))
         .map_or(0, |i| i + 1);
-    seg_bottom(
-        BOX_MAIN,
-        vec![
-            sp(fg(TEXT), format!("{at}")),
-            sp(fg(DIM), format!("/{total}")),
-        ],
-    )
+    seg_bottom(BOX_MAIN, vec![sp(fg(TEXT), format!("{at}")), sp(fg(DIM), format!("/{total}"))])
 }
 
 fn draw_workspace(frame: &mut Frame, area: Rect, state: &mut TopState, wclass: WidthClass) {
@@ -1032,11 +846,7 @@ fn draw_workspace(frame: &mut Frame, area: Rect, state: &mut TopState, wclass: W
     if tabs_w + right_w + 4 <= width {
         let rx = width - 1 - right_w;
         hits.push((rx as u16, (rx + scope_w) as u16, TabHit::Scope));
-        hits.push((
-            (rx + scope_w) as u16,
-            (rx + scope_w + sort_w) as u16,
-            TabHit::Sort,
-        ));
+        hits.push(((rx + scope_w) as u16, (rx + scope_w + sort_w) as u16, TabHit::Sort));
         block = block.title(Line::from(right).right_aligned());
     }
     // The position always shows; hints fit in what is left.
@@ -1093,9 +903,7 @@ pub fn live_cols(state: &TopState, rows: &[VisibleRow], cols: &[Col]) -> Vec<Col
         .filter(|c| {
             matches!(c, Col::Node | Col::Id | Col::Status | Col::Title)
                 || rows.is_empty()
-                || rows
-                    .iter()
-                    .any(|vr| !is_blank_cell(&cell_text(state, vr, *c)))
+                || rows.iter().any(|vr| !is_blank_cell(&cell_text(state, vr, *c)))
         })
         .collect()
 }
@@ -1110,15 +918,8 @@ fn draw_table(frame: &mut Frame, area: Rect, state: &mut TopState, cols: &[Col])
     let cols = live_cols(state, &window, cols);
     let widths = col_widths(&cols, area.width);
     let header = Row::new(cols.iter().enumerate().map(|(i, c)| {
-        let label = if i == 0 {
-            format!(" {}", c.header().to_lowercase())
-        } else {
-            c.header().to_lowercase()
-        };
-        Cell::from(Line::from(sp(
-            fg(MUTED).add_modifier(Modifier::BOLD),
-            fmt::truncate_width(&label, widths[i] as usize),
-        )))
+        let label = if i == 0 { format!(" {}", c.header().to_lowercase()) } else { c.header().to_lowercase() };
+        Cell::from(Line::from(sp(fg(MUTED).add_modifier(Modifier::BOLD), fmt::truncate_width(&label, widths[i] as usize))))
     }));
     let sel = state.selected.clone();
     let rows: Vec<Row> = window
@@ -1142,12 +943,7 @@ fn draw_table(frame: &mut Frame, area: Rect, state: &mut TopState, cols: &[Col])
                 .collect();
             let row = Row::new(cells);
             if selected {
-                row.style(
-                    Style::default()
-                        .bg(SEL_BG)
-                        .fg(TEXT)
-                        .add_modifier(Modifier::BOLD),
-                )
+                row.style(Style::default().bg(SEL_BG).fg(TEXT).add_modifier(Modifier::BOLD))
             } else {
                 row
             }
@@ -1206,10 +1002,7 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
     };
     if !net.error.is_empty() {
         lines.push(Line::from(fit_spans(
-            vec![sp(
-                fg(ERR).add_modifier(Modifier::BOLD),
-                format!("  bridge error: {}", net.error),
-            )],
+            vec![sp(fg(ERR).add_modifier(Modifier::BOLD), format!("  bridge error: {}", net.error))],
             w,
         )));
     }
@@ -1245,27 +1038,13 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
             vec![
                 sp(fg(MUTED), "  mesh   "),
                 sp(fg(mesh_color), m.state.clone()),
-                sp(
-                    fg(DIM),
-                    format!(
-                        " · listen={} · lan-discovery={}",
-                        if m.listen.is_empty() { "-" } else { &m.listen },
-                        if m.lan_discovery.is_empty() {
-                            "off"
-                        } else {
-                            &m.lan_discovery
-                        }
-                    ),
-                ),
+                sp(fg(DIM), format!(" · listen={} · lan-discovery={}", if m.listen.is_empty() { "-" } else { &m.listen }, if m.lan_discovery.is_empty() { "off" } else { &m.lan_discovery })),
             ],
             w,
         )));
         if !m.advertised_addrs.is_empty() {
             lines.push(Line::from(fit_spans(
-                vec![
-                    sp(fg(MUTED), "  addrs  "),
-                    sp(fg(TEXT), m.advertised_addrs.join(", ")),
-                ],
+                vec![sp(fg(MUTED), "  addrs  "), sp(fg(TEXT), m.advertised_addrs.join(", "))],
                 w,
             )));
         }
@@ -1282,15 +1061,12 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
         )));
     }
     if let Some(r) = &net.relay {
-        let rc = if r.state == "connected" {
-            OK
-        } else if !r.reason.is_empty() {
-            WARN
-        } else {
-            MUTED
-        };
+        let rc = if r.state == "connected" { OK } else if !r.reason.is_empty() { WARN } else { MUTED };
         let pin = &r.pin[..r.pin.len().min(12)];
-        let mut relay_spans = vec![sp(fg(MUTED), "  relay  "), sp(fg(rc), r.state.clone())];
+        let mut relay_spans = vec![
+            sp(fg(MUTED), "  relay  "),
+            sp(fg(rc), r.state.clone()),
+        ];
         if r.rtt_ms.is_some() {
             let (rtt_text, rtt_color) = format_rtt(r.rtt_ms);
             relay_spans.push(sp(fg(DIM), " · "));
@@ -1318,10 +1094,7 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
     }
     lines.push(Line::from(sp(fg(RULE), "─".repeat(w.min(120)))));
     lines.push(Line::from(fit_spans(
-        vec![sp(
-            fg(MUTED).add_modifier(Modifier::BOLD),
-            format!("  PEERS ({})", net.peers.len()),
-        )],
+        vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  PEERS ({})", net.peers.len()))],
         w,
     )));
     if net.peers.is_empty() {
@@ -1337,11 +1110,7 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
                 MUTED
             };
             let name = if p.name.is_empty() { "-" } else { &p.name };
-            let addr = if p.address.is_empty() {
-                "-"
-            } else {
-                &p.address
-            };
+            let addr = if p.address.is_empty() { "-" } else { &p.address };
             let (rtt_text, rtt_color) = format_rtt(p.rtt_ms);
             let mut row = vec![
                 marker(sel),
@@ -1349,10 +1118,7 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
                 sp(fg(pc), format!("{:<16} ", p.state)),
                 sp(fg(TEXT), format!("{addr:<22} ")),
                 sp(fg(rtt_color), format!("{rtt_text:<7} ")),
-                sp(
-                    fg(DIM),
-                    format!("src={} ", if p.source.is_empty() { "-" } else { &p.source }),
-                ),
+                sp(fg(DIM), format!("src={} ", if p.source.is_empty() { "-" } else { &p.source })),
             ];
             if !p.tls_kx.is_empty() {
                 row.push(sp(fg(DIM), format!("kx={} ", p.tls_kx)));
@@ -1370,24 +1136,15 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
     if !net.remote_sessions.is_empty() {
         lines.push(Line::from(sp(fg(RULE), "─".repeat(w.min(120)))));
         lines.push(Line::from(fit_spans(
-            vec![sp(
-                fg(MUTED).add_modifier(Modifier::BOLD),
-                format!("  REMOTE AGENTS ({})", net.remote_sessions.len()),
-            )],
+            vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  REMOTE AGENTS ({})", net.remote_sessions.len()))],
             w,
         )));
         for s in &net.remote_sessions {
             lines.push(Line::from(fit_spans(
                 vec![
-                    sp(
-                        fg(TEXT),
-                        format!("    {:<18} ", fmt::truncate_width(&s.id, 18)),
-                    ),
+                    sp(fg(TEXT), format!("    {:<18} ", fmt::truncate_width(&s.id, 18))),
                     sp(fg(MUTED), format!("{:<8} ", s.harness)),
-                    sp(
-                        fg(ACCENT),
-                        format!("{:<14} ", fmt::truncate_width(&s.machine_name, 14)),
-                    ),
+                    sp(fg(ACCENT), format!("{:<14} ", fmt::truncate_width(&s.machine_name, 14))),
                     sp(fg(DIM), format!("{:<8} {}", s.via, s.cwd)),
                 ],
                 w,
@@ -1408,10 +1165,7 @@ fn draw_events(frame: &mut Frame, area: Rect, state: &mut TopState) {
     let mut lines = vec![Line::from(fit_spans(
         vec![sp(
             fg(MUTED).add_modifier(Modifier::BOLD),
-            format!(
-                "  {:<19} {:<9} {:<9} {:<18} {:<12} {}",
-                "time", "session", "source", "type", "id", "detail"
-            ),
+            format!("  {:<19} {:<9} {:<9} {:<18} {:<12} {}", "time", "session", "source", "type", "id", "detail"),
         )],
         width,
     ))];
@@ -1439,30 +1193,18 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &TopState) {
         body.push(sp(fg(DIM), " · "));
         body.push(sp(fg(MUTED), format!("{} · {}", n.id, n.label)));
     }
-    let block = panel_box(BOX_PREVIEW).title(Line::from(fit_spans(
-        lead(BOX_PREVIEW, seg(BOX_PREVIEW, body)),
-        area.width.saturating_sub(2) as usize,
-    )));
+    let block = panel_box(BOX_PREVIEW)
+        .title(Line::from(fit_spans(lead(BOX_PREVIEW, seg(BOX_PREVIEW, body)), area.width.saturating_sub(2) as usize)));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    frame.render_widget(
-        Paragraph::new(preview_lines(
-            state,
-            inner.width as usize,
-            inner.height as usize,
-        )),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(preview_lines(state, inner.width as usize, inner.height as usize)), inner);
 }
 
 /// The last `height` rows of the selection's preview, `width` columns wide.
 pub fn preview_lines(state: &TopState, width: usize, height: usize) -> Vec<Line<'static>> {
     let painted = layout_detail(&state.preview_body, width, &HashSet::new(), false);
     let start = painted.len().saturating_sub(height);
-    painted[start..]
-        .iter()
-        .map(|p| Line::from(fit_spans(p.spans.clone(), width)))
-        .collect()
+    painted[start..].iter().map(|p| Line::from(fit_spans(p.spans.clone(), width))).collect()
 }
 
 /// Help rows; a row with an empty key is a section heading.
@@ -1507,13 +1249,7 @@ pub const HELP: &[(&str, &str)] = &[
 fn panel(title: &str) -> Block<'static> {
     panel_box(BOX_MAIN).title(Line::from(lead(
         BOX_MAIN,
-        seg(
-            BOX_MAIN,
-            vec![
-                sp(fg(ACCENT).add_modifier(Modifier::BOLD), "◆ "),
-                sp(fg(TEXT).add_modifier(Modifier::BOLD), title.to_string()),
-            ],
-        ),
+        seg(BOX_MAIN, vec![sp(fg(ACCENT).add_modifier(Modifier::BOLD), "◆ "), sp(fg(TEXT).add_modifier(Modifier::BOLD), title.to_string())]),
     )))
 }
 
@@ -1523,13 +1259,7 @@ fn help_lines(rows: &[(&str, &str)], width: usize) -> Vec<Line<'static>> {
             if k.is_empty() {
                 Line::from(sp(fg(MUTED).add_modifier(Modifier::BOLD), d.to_string()))
             } else {
-                Line::from(fit_spans(
-                    vec![
-                        sp(fg(TEXT).add_modifier(Modifier::BOLD), format!("  {k:<19}")),
-                        sp(fg(MUTED), d.to_string()),
-                    ],
-                    width,
-                ))
+                Line::from(fit_spans(vec![sp(fg(TEXT).add_modifier(Modifier::BOLD), format!("  {k:<19}")), sp(fg(MUTED), d.to_string())], width))
             }
         })
         .collect()
@@ -1538,41 +1268,22 @@ fn help_lines(rows: &[(&str, &str)], width: usize) -> Vec<Line<'static>> {
 /// Keys in two columns when the terminal is wide, one otherwise.
 fn draw_help(frame: &mut Frame, area: Rect) {
     let two = area.width >= 104;
-    let split = HELP
-        .iter()
-        .position(|(k, d)| k.is_empty() && *d == "detail")
-        .unwrap_or(HELP.len());
-    let rows = if two {
-        split.max(HELP.len() - split)
-    } else {
-        HELP.len()
-    };
+    let split = HELP.iter().position(|(k, d)| k.is_empty() && *d == "detail").unwrap_or(HELP.len());
+    let rows = if two { split.max(HELP.len() - split) } else { HELP.len() };
     let rect = centered(area, if two { 100 } else { 52 }, rows as u16 + 4);
     frame.render_widget(Clear, rect);
     let block = panel("keys").title_bottom(Line::from(lead(BOX_MAIN, key_seg("esc ? q", "close"))));
-    let inner = block.inner(rect).inner(Margin {
-        horizontal: 2,
-        vertical: 1,
-    });
+    let inner = block.inner(rect).inner(Margin { horizontal: 2, vertical: 1 });
     frame.render_widget(block, rect);
     if two {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(inner);
-        frame.render_widget(
-            Paragraph::new(help_lines(&HELP[..split], cols[0].width as usize)),
-            cols[0],
-        );
-        frame.render_widget(
-            Paragraph::new(help_lines(&HELP[split..], cols[1].width as usize)),
-            cols[1],
-        );
+        frame.render_widget(Paragraph::new(help_lines(&HELP[..split], cols[0].width as usize)), cols[0]);
+        frame.render_widget(Paragraph::new(help_lines(&HELP[split..], cols[1].width as usize)), cols[1]);
     } else {
-        frame.render_widget(
-            Paragraph::new(help_lines(HELP, inner.width as usize)),
-            inner,
-        );
+        frame.render_widget(Paragraph::new(help_lines(HELP, inner.width as usize)), inner);
     }
 }
 
@@ -1591,19 +1302,12 @@ fn draw_detail(
         return;
     }
     frame.render_widget(Clear, area);
-    let inner = Block::bordered().inner(area).inner(Margin {
-        horizontal: 1,
-        vertical: 0,
-    });
+    let inner = Block::bordered().inner(area).inner(Margin { horizontal: 1, vertical: 0 });
     let live = composer.filter(|c| c.child_id == d.id);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(if live.is_some() {
-            vec![
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ]
+            vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]
         } else {
             vec![Constraint::Min(1), Constraint::Length(1)]
         })
@@ -1612,18 +1316,8 @@ fn draw_detail(
     let text_w = body.width.saturating_sub(2).max(1);
     let height = body.height as usize;
     let view = chat_body(d, text_w as usize, height);
-    let chat_rect = Rect {
-        x: body.x,
-        y: body.y,
-        width: text_w,
-        height: body.height,
-    };
-    let bar = Rect {
-        x: body.x + body.width.saturating_sub(1),
-        y: body.y,
-        width: 1,
-        height: body.height,
-    };
+    let chat_rect = Rect { x: body.x, y: body.y, width: text_w, height: body.height };
+    let bar = Rect { x: body.x + body.width.saturating_sub(1), y: body.y, width: 1, height: body.height };
     mouse.detail = hit_rect(area);
     mouse.chat = hit_rect(chat_rect);
     mouse.scrollbar = hit_rect(bar);
@@ -1631,37 +1325,21 @@ fn draw_detail(
     draw_scrollbar(frame, bar, view.len, height, d.scroll);
 
     let status_row = if live.is_some() { chunks[2] } else { chunks[1] };
-    frame.render_widget(
-        Paragraph::new(Line::from(fit_spans(
-            chat_status(d),
-            status_row.width as usize,
-        ))),
-        status_row,
-    );
+    frame.render_widget(Paragraph::new(Line::from(fit_spans(chat_status(d), status_row.width as usize))), status_row);
     if let Some(c) = live {
         let facts = composer_facts(c);
         let width = chunks[1].width as usize;
-        let suffix = if facts.is_empty() {
-            String::new()
-        } else {
-            format!("  {facts}")
-        };
+        let suffix = if facts.is_empty() { String::new() } else { format!("  {facts}") };
         let budget = width.saturating_sub(2 + suffix.chars().count() + 1);
         let shown = tail_columns(&c.input, budget);
         let prompt = format!("› {shown}▏{suffix}");
-        frame.render_widget(
-            Paragraph::new(Line::from(sp(fg(ACCENT), prompt))),
-            chunks[1],
-        );
+        frame.render_widget(Paragraph::new(Line::from(sp(fg(ACCENT), prompt))), chunks[1]);
     }
 
     let running = chat_running(d);
     let keys = chat_keys(d, live.is_some());
     let pill = pos_pill(d.follow, running, view.len, height, d.scroll);
-    frame.render_widget(
-        detail_block(&d.title, pill, Vec::new(), &keys, area.width),
-        area,
-    );
+    frame.render_widget(detail_block(&d.title, pill, Vec::new(), &keys, area.width), area);
 }
 
 // ── shared detail views ────────────────────────────────────────────────────
@@ -1694,30 +1372,14 @@ pub fn chat_body(d: &mut model::Detail, width: usize, height: usize) -> ChatBody
     let painted = layout_detail(&d.body, width, &d.open, d.tools_expanded);
     d.wrap_len = painted.len();
     d.view_h = height;
-    d.fold_count = painted
-        .iter()
-        .filter_map(|p| p.fold.map(|f| f.id + 1))
-        .max()
-        .unwrap_or(0);
+    d.fold_count = painted.iter().filter_map(|p| p.fold.map(|f| f.id + 1)).max().unwrap_or(0);
     let (follow, scroll) = stick_scroll(d.follow, d.hold, d.scroll, painted.len(), height);
     d.follow = follow;
     d.scroll = scroll;
     let start = d.scroll.min(painted.len());
-    d.hits = painted[start..]
-        .iter()
-        .take(height)
-        .map(|p| p.fold)
-        .collect();
-    let rows = painted[start..]
-        .iter()
-        .take(height)
-        .map(|p| Line::from(fit_spans(p.spans.clone(), width)))
-        .collect();
-    ChatBody {
-        rows,
-        folds: d.hits.clone(),
-        len: painted.len(),
-    }
+    d.hits = painted[start..].iter().take(height).map(|p| p.fold).collect();
+    let rows = painted[start..].iter().take(height).map(|p| Line::from(fit_spans(p.spans.clone(), width))).collect();
+    ChatBody { rows, folds: d.hits.clone(), len: painted.len() }
 }
 
 /// Whether the agent is working right now.
@@ -1756,42 +1418,19 @@ pub fn chat_status(d: &model::Detail) -> Vec<Span<'static>> {
 /// Facts about a live agent beside its input: activity, residency, model,
 /// cache, context.
 pub fn composer_facts(c: &AgentComposer) -> String {
-    [
-        c.activity.as_str(),
-        c.residency.as_str(),
-        c.model.as_str(),
-        c.cache.as_str(),
-        c.context.as_str(),
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ")
+    [c.activity.as_str(), c.residency.as_str(), c.model.as_str(), c.cache.as_str(), c.context.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Key hints for an agent thread (`live`: the composer has the keyboard).
 pub fn chat_keys(d: &model::Detail, live: bool) -> Vec<KeyHint> {
     if live {
-        vec![
-            ("q", "close", 0),
-            ("enter", "send", 1),
-            ("alt-enter", "later", 2),
-            ("esc esc", "abort", 3),
-            ("↑↓", "scroll", 4),
-        ]
+        vec![("q", "close", 0), ("enter", "send", 1), ("alt-enter", "later", 2), ("esc esc", "abort", 3), ("↑↓", "scroll", 4)]
     } else {
-        let mut keys = vec![
-            ("esc", "close", 0),
-            (
-                "o",
-                if d.tools_expanded {
-                    "fold all"
-                } else {
-                    "unfold all"
-                },
-                1,
-            ),
-        ];
+        let mut keys = vec![("esc", "close", 0), ("o", if d.tools_expanded { "fold all" } else { "unfold all" }, 1)];
         if chat_running(d) {
             keys.push(("f", if d.follow { "unfollow" } else { "follow" }, 2));
         }
@@ -1807,11 +1446,7 @@ pub fn task_parts(d: &model::Detail) -> (model::TaskInfo, Vec<String>) {
         DetailBody::Log { info, lines } => ((**info).clone(), lines.clone()),
         // First frame, before the collector delivers the body.
         _ => (
-            model::TaskInfo {
-                id: d.id.clone(),
-                status: "loading".into(),
-                ..Default::default()
-            },
+            model::TaskInfo { id: d.id.clone(), status: "loading".into(), ..Default::default() },
             vec!["(loading…)".to_string()],
         ),
     }
@@ -1819,12 +1454,7 @@ pub fn task_parts(d: &model::Detail) -> (model::TaskInfo, Vec<String>) {
 
 /// The pinned info card for a detail `width` columns wide whose inner
 /// height is `inner_h`, leaving the tab row and three output rows below it.
-pub fn task_card(
-    info: &model::TaskInfo,
-    d: &model::Detail,
-    width: usize,
-    inner_h: usize,
-) -> Vec<Line<'static>> {
+pub fn task_card(info: &model::TaskInfo, d: &model::Detail, width: usize, inner_h: usize) -> Vec<Line<'static>> {
     let max_card = inner_h.saturating_sub(4).max(1);
     info_card(info, width, d.tab, d.cmd_full, max_card)
 }
@@ -1847,12 +1477,7 @@ pub fn task_body(d: &mut model::Detail, lines: &[String], width: usize, height: 
     d.view_h = height;
     d.log.matches = laid.matches.clone();
     if d.log.seek && !d.log.matches.is_empty() {
-        let next = d
-            .log
-            .matches
-            .iter()
-            .position(|&m| m >= d.scroll)
-            .unwrap_or(d.log.matches.len() - 1);
+        let next = d.log.matches.iter().position(|&m| m >= d.scroll).unwrap_or(d.log.matches.len() - 1);
         d.log.current = next;
         d.follow = false;
         d.scroll = d.log.matches[next].saturating_sub(height / 3);
@@ -1864,40 +1489,22 @@ pub fn task_body(d: &mut model::Detail, lines: &[String], width: usize, height: 
     d.scroll = scroll;
     d.hits.clear();
     let start = d.scroll.min(laid.lines.len());
-    let rows = laid.lines[start..]
-        .iter()
-        .take(height)
-        .map(|p| Line::from(fit_spans(p.spans.clone(), width)))
-        .collect();
-    TaskBody {
-        rows,
-        len: laid.lines.len(),
-        shown: laid.shown,
-        total: laid.total,
-    }
+    let rows = laid.lines[start..].iter().take(height).map(|p| Line::from(fit_spans(p.spans.clone(), width))).collect();
+    TaskBody { rows, len: laid.lines.len(), shown: laid.shown, total: laid.total }
 }
 
 /// What the tab row reports: lines, blank lines hidden, or search matches.
 pub fn task_count(d: &model::Detail, body: &TaskBody) -> Vec<Span<'static>> {
     let q = !d.log.query.is_empty();
     if q && d.log.filter {
-        vec![
-            sp(fg(TEXT), body.shown.to_string()),
-            sp(fg(DIM), format!(" of {}", plural(body.total, "line"))),
-        ]
+        vec![sp(fg(TEXT), body.shown.to_string()), sp(fg(DIM), format!(" of {}", plural(body.total, "line")))]
     } else if q {
         let n = d.log.matches.len();
         let at = if n == 0 { 0 } else { d.log.current + 1 };
-        vec![
-            sp(fg(if n == 0 { ERR } else { TEXT }), format!("{at}/{n}")),
-            sp(fg(DIM), " matching rows"),
-        ]
+        vec![sp(fg(if n == 0 { ERR } else { TEXT }), format!("{at}/{n}")), sp(fg(DIM), " matching rows")]
     } else {
         let hidden = body.total - body.shown;
-        let mut v = vec![
-            sp(fg(TEXT), body.total.to_string()),
-            sp(fg(DIM), if body.total == 1 { " line" } else { " lines" }),
-        ];
+        let mut v = vec![sp(fg(TEXT), body.total.to_string()), sp(fg(DIM), if body.total == 1 { " line" } else { " lines" })];
         if hidden > 0 && !d.log.show_blank {
             v.push(sp(fg(DIM), format!(" · {hidden} blank hidden")));
         }
@@ -1912,11 +1519,7 @@ pub fn task_footer(d: &model::Detail, running: bool) -> (Option<Vec<Span<'static
     let mode = if d.log.filter { "highlight" } else { "filter" };
     if d.log.editing {
         return (
-            Some(vec![
-                sp(fg(ACCENT).add_modifier(Modifier::BOLD), "/ "),
-                sp(fg(TEXT), d.log.query.clone()),
-                sp(fg(ACCENT), "▏"),
-            ]),
+            Some(vec![sp(fg(ACCENT).add_modifier(Modifier::BOLD), "/ "), sp(fg(TEXT), d.log.query.clone()), sp(fg(ACCENT), "▏")]),
             vec![("enter", "apply", 0), ("tab", mode, 1), ("esc", "clear", 0)],
         );
     }
@@ -1930,24 +1533,13 @@ pub fn task_footer(d: &model::Detail, running: bool) -> (Option<Vec<Span<'static
         Some(vec![sp(fg(WARN), n.clone())])
     } else if q {
         keys.push(("n N", "next", 1));
-        Some(vec![
-            sp(fg(ACCENT), "/ "),
-            sp(fg(TEXT), d.log.query.clone()),
-        ])
+        Some(vec![sp(fg(ACCENT), "/ "), sp(fg(TEXT), d.log.query.clone())])
     } else {
         keys.push(("/", "search", 1));
         None
     };
     keys.push(("&", mode, 2));
-    keys.push((
-        "b",
-        if d.log.show_blank {
-            "hide blank"
-        } else {
-            "show blank"
-        },
-        4,
-    ));
+    keys.push(("b", if d.log.show_blank { "hide blank" } else { "show blank" }, 4));
     keys.push(("1 2", "stream", 5));
     keys.push(("e", if d.cmd_full { "collapse" } else { "expand" }, 3));
     keys.push(("c", "copy cmd", 3));
@@ -1961,13 +1553,7 @@ pub fn task_footer(d: &model::Detail, running: bool) -> (Option<Vec<Span<'static
 
 /// Right-hand position for a detail: `NN%` when scrolled back, `following`
 /// while live at the end, nothing otherwise.
-pub fn detail_position(
-    follow: bool,
-    running: bool,
-    len: usize,
-    height: usize,
-    scroll: usize,
-) -> Option<String> {
+pub fn detail_position(follow: bool, running: bool, len: usize, height: usize, scroll: usize) -> Option<String> {
     if !follow && len > height {
         let max = len - height;
         Some(format!("{}%", scroll * 100 / max.max(1)))
@@ -2016,13 +1602,7 @@ fn spin_glyph() -> &'static str {
 /// Stick to the end while following; scrolling up unsticks, hitting the
 /// bottom resticks (unless `f` turned follow off there). Scroll never jumps
 /// back while the user is reading.
-fn stick_scroll(
-    follow: bool,
-    hold: bool,
-    scroll: usize,
-    len: usize,
-    height: usize,
-) -> (bool, usize) {
+fn stick_scroll(follow: bool, hold: bool, scroll: usize, len: usize, height: usize) -> (bool, usize) {
     let max = len.saturating_sub(height);
     if follow || (scroll >= max && !hold) {
         (true, max)
@@ -2060,19 +1640,9 @@ fn scrollbar_marks(len: usize, height: usize, scroll: usize, track: usize) -> Ve
     }
     let thumb = ((height * track) / len).max(1).min(track);
     let max_scroll = len - height;
-    let pos = (scroll * (track - thumb) + max_scroll / 2)
-        .checked_div(max_scroll)
-        .unwrap_or(0);
+    let pos = (scroll * (track - thumb) + max_scroll / 2).checked_div(max_scroll).unwrap_or(0);
     let pos = pos.min(track - thumb);
-    (0..track)
-        .map(|i| {
-            if i >= pos && i < pos + thumb {
-                THUMB
-            } else {
-                ' '
-            }
-        })
-        .collect()
+    (0..track).map(|i| if i >= pos && i < pos + thumb { THUMB } else { ' ' }).collect()
 }
 
 // ── chat layout ────────────────────────────────────────────────────────────
@@ -2108,18 +1678,11 @@ fn dim_line(text: &str) -> Painted {
     Painted::new(vec![margin(), sp(fg(DIM), text.to_string())])
 }
 
-fn layout_detail(
-    body: &DetailBody,
-    width: usize,
-    open: &HashSet<usize>,
-    expand_all: bool,
-) -> Vec<Painted> {
+fn layout_detail(body: &DetailBody, width: usize, open: &HashSet<usize>, expand_all: bool) -> Vec<Painted> {
     match body {
         DetailBody::Empty => vec![dim_line("(nothing to show)")],
         DetailBody::Conversation(chat) => layout_conversation(chat, width, open, expand_all),
-        DetailBody::Log { lines, .. } => {
-            layout_log(lines, width, &model::LogView::default(), None).lines
-        }
+        DetailBody::Log { lines, .. } => layout_log(lines, width, &model::LogView::default(), None).lines,
     }
 }
 
@@ -2138,24 +1701,14 @@ fn parse_query(q: &str) -> Option<Query> {
         .split('|')
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| {
-            if fold {
-                t.to_ascii_lowercase()
-            } else {
-                t.to_string()
-            }
-        })
+        .map(|t| if fold { t.to_ascii_lowercase() } else { t.to_string() })
         .collect();
     (!terms.is_empty()).then_some(Query { terms, fold })
 }
 
 /// Merged byte ranges of every match in `line`, left to right.
 fn match_ranges(line: &str, q: &Query) -> Vec<(usize, usize)> {
-    let hay = if q.fold {
-        line.to_ascii_lowercase()
-    } else {
-        line.to_string()
-    };
+    let hay = if q.fold { line.to_ascii_lowercase() } else { line.to_string() };
     let mut found = Vec::new();
     for t in &q.terms {
         let mut from = 0;
@@ -2184,15 +1737,9 @@ fn highlighted(seg: &str, q: Option<&Query>, current: bool) -> (Vec<Span<'static
         return (vec![sp(Style::default(), seg.to_string())], false);
     }
     let hit = if current {
-        Style::default()
-            .bg(HIT_CURRENT)
-            .fg(Color::Rgb(20, 20, 24))
-            .add_modifier(Modifier::BOLD)
+        Style::default().bg(HIT_CURRENT).fg(Color::Rgb(20, 20, 24)).add_modifier(Modifier::BOLD)
     } else {
-        Style::default()
-            .bg(HIT)
-            .fg(TEXT)
-            .add_modifier(Modifier::BOLD)
+        Style::default().bg(HIT).fg(TEXT).add_modifier(Modifier::BOLD)
     };
     let mut spans = Vec::new();
     let mut at = 0;
@@ -2221,37 +1768,23 @@ struct LogLayout {
 
 /// Task output: control sequences scrubbed, blank lines hidden unless asked
 /// for, matches highlighted (or the rest filtered out).
-fn layout_log(
-    lines: &[String],
-    width: usize,
-    view: &model::LogView,
-    current_row: Option<usize>,
-) -> LogLayout {
+fn layout_log(lines: &[String], width: usize, view: &model::LogView, current_row: Option<usize>) -> LogLayout {
     let inner = width.saturating_sub(1).max(1);
     let q = parse_query(&view.query);
     let placeholder = lines.len() == 1 && lines[0].starts_with('(');
-    let mut out = LogLayout {
-        lines: Vec::new(),
-        matches: Vec::new(),
-        shown: 0,
-        total: lines.len(),
-    };
+    let mut out = LogLayout { lines: Vec::new(), matches: Vec::new(), shown: 0, total: lines.len() };
     for line in lines {
         // A trailing `\r` (CRLF from a pty) is a line ending, not CR progress.
         let clean = fmt::scrub_tty(line.trim_end_matches('\r'));
         if placeholder {
-            out.lines
-                .push(Painted::new(vec![Span::raw(" "), sp(fg(DIM), clean)]));
+            out.lines.push(Painted::new(vec![Span::raw(" "), sp(fg(DIM), clean)]));
             out.shown = 1;
             break;
         }
         if !view.show_blank && clean.trim().is_empty() {
             continue;
         }
-        if view.filter
-            && q.as_ref()
-                .is_some_and(|q| match_ranges(&clean, q).is_empty())
-        {
+        if view.filter && q.as_ref().is_some_and(|q| match_ranges(&clean, q).is_empty()) {
             continue;
         }
         out.shown += 1;
@@ -2267,13 +1800,8 @@ fn layout_log(
         }
     }
     if out.lines.is_empty() {
-        let why = if q.is_some() && view.filter {
-            "(no line matches)"
-        } else {
-            "(only blank lines)"
-        };
-        out.lines
-            .push(Painted::new(vec![Span::raw(" "), sp(fg(DIM), why)]));
+        let why = if q.is_some() && view.filter { "(no line matches)" } else { "(only blank lines)" };
+        out.lines.push(Painted::new(vec![Span::raw(" "), sp(fg(DIM), why)]));
     }
     out
 }
@@ -2285,19 +1813,9 @@ fn layout_log(
 /// `width`, and both stream paths in full when space permits, otherwise their
 /// identifiable tails. Tiny budgets prioritize the selected stream. At most
 /// `max_h` lines (at least one).
-fn info_card(
-    info: &model::TaskInfo,
-    width: usize,
-    tab: usize,
-    full: bool,
-    max_h: usize,
-) -> Vec<Line<'static>> {
+fn info_card(info: &model::TaskInfo, width: usize, tab: usize, full: bool, max_h: usize) -> Vec<Line<'static>> {
     let color = glyph_color(&info.status, info.running);
-    let glyph = if info.running {
-        spin_glyph()
-    } else {
-        status_glyph(&info.status, false)
-    };
+    let glyph = if info.running { spin_glyph() } else { status_glyph(&info.status, false) };
     let pair = |label: &str, value: String| vec![sp(fg(DIM), format!("   {label} ")), val(value)];
     let mut l1 = vec![
         sp(fg(color), format!("{glyph} ")),
@@ -2305,19 +1823,10 @@ fn info_card(
         sp(fg(MUTED), format!("   {} · {}", info.kind, info.work_kind)),
     ];
     l1.extend(pair("wall", fmt::human_duration(info.wall_ms)));
-    l1.extend(pair(
-        "cpu",
-        info.cpu_ms
-            .map(fmt::human_duration)
-            .unwrap_or_else(|| "-".into()),
-    ));
+    l1.extend(pair("cpu", info.cpu_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into())));
     if info.running {
         let now = now_cell(info.cpu_now, info.cpu_stale);
-        let now = if now.parse::<f64>().is_ok() {
-            format!("{now}%")
-        } else {
-            now
-        };
+        let now = if now.parse::<f64>().is_ok() { format!("{now}%") } else { now };
         l1.extend(pair("now", now));
         l1.extend(pair("mem", mem_cell(info.mem_kb)));
     }
@@ -2327,10 +1836,7 @@ fn info_card(
     if let Some(exit) = &info.exit {
         let bad = exit != "0";
         l1.push(sp(fg(DIM), "   exit "));
-        l1.push(sp(
-            fg(if bad { ERR } else { OK }).add_modifier(Modifier::BOLD),
-            exit.clone(),
-        ));
+        l1.push(sp(fg(if bad { ERR } else { OK }).add_modifier(Modifier::BOLD), exit.clone()));
     }
     if let Some(reason) = info.reason.as_ref().filter(|r| r.as_str() != "exited") {
         l1.extend(pair("ended", reason.clone()));
@@ -2351,26 +1857,15 @@ fn info_card(
     let path_line = |label: &str, path: &str, clip: bool| -> Vec<Vec<Span<'static>>> {
         let head = format!("{label} ");
         let room = width.saturating_sub(head.len()).max(1);
-        let text = if path.is_empty() {
-            "-".to_string()
-        } else {
-            path.to_string()
-        };
+        let text = if path.is_empty() { "-".to_string() } else { path.to_string() };
         if clip {
-            vec![vec![
-                sp(fg(DIM), head),
-                sp(fg(MUTED), fmt::truncate_width_left(&text, room)),
-            ]]
+            vec![vec![sp(fg(DIM), head), sp(fg(MUTED), fmt::truncate_width_left(&text, room))]]
         } else {
             fmt::wrap_width(&text, room)
                 .into_iter()
                 .enumerate()
                 .map(|(i, seg)| {
-                    let lead = if i == 0 {
-                        head.clone()
-                    } else {
-                        " ".repeat(head.len())
-                    };
+                    let lead = if i == 0 { head.clone() } else { " ".repeat(head.len()) };
                     vec![sp(fg(DIM), lead), sp(fg(MUTED), seg)]
                 })
                 .collect()
@@ -2383,11 +1878,7 @@ fn info_card(
         let mut cmd = Vec::new();
         for (i, line) in info.command.trim_end().lines().enumerate() {
             for (j, seg) in fmt::wrap_width(line, room).into_iter().enumerate() {
-                let lead = if i == 0 && j == 0 {
-                    prompt()
-                } else {
-                    Span::raw("  ")
-                };
+                let lead = if i == 0 && j == 0 { prompt() } else { Span::raw("  ") };
                 cmd.push(vec![lead, sp(cmd_style, seg)]);
             }
         }
@@ -2401,11 +1892,7 @@ fn info_card(
         paths.extend(path_line("stderr", &info.stderr, false));
         if paths.len() + 3 > budget {
             paths = if budget < 3 {
-                let (label, path) = if tab == 1 {
-                    ("stderr", &info.stderr)
-                } else {
-                    ("stdout", &info.output)
-                };
+                let (label, path) = if tab == 1 { ("stderr", &info.stderr) } else { ("stdout", &info.output) };
                 path_line(label, path, true)
             } else {
                 let mut paths = path_line("stdout", &info.output, true);
@@ -2446,11 +1933,7 @@ fn info_card(
         let clipped = lines > 1 || fmt::display_width(&first) + 2 > width;
         let mut l2 = vec![prompt()];
         if clipped {
-            let more = if lines > 1 {
-                format!(" … +{} lines", lines - 1)
-            } else {
-                " …".to_string()
-            };
+            let more = if lines > 1 { format!(" … +{} lines", lines - 1) } else { " …".to_string() };
             let room = width.saturating_sub(2 + more.len());
             l2.push(sp(cmd_style, fmt::truncate_width(&first, room)));
             l2.push(sp(fg(DIM), more));
@@ -2459,40 +1942,22 @@ fn info_card(
         }
         out.push(l2);
         out.push(l3);
-        let (label, path) = if tab == 1 {
-            ("stderr", &info.stderr)
-        } else {
-            ("stdout", &info.output)
-        };
+        let (label, path) = if tab == 1 { ("stderr", &info.stderr) } else { ("stdout", &info.output) };
         out.extend(path_line(label, path, true));
     }
     out.truncate(max_h.max(1));
-    out.into_iter()
-        .map(|l| Line::from(fit_spans(l, width)))
-        .collect()
+    out.into_iter().map(|l| Line::from(fit_spans(l, width))).collect()
 }
 
-fn draw_task_detail(
-    frame: &mut Frame,
-    area: Rect,
-    d: &mut model::Detail,
-    mouse: &mut model::MouseHit,
-) {
+fn draw_task_detail(frame: &mut Frame, area: Rect, d: &mut model::Detail, mouse: &mut model::MouseHit) {
     frame.render_widget(Clear, area);
     let (info, lines) = task_parts(d);
-    let inner = Block::bordered().inner(area).inner(Margin {
-        horizontal: 1,
-        vertical: 0,
-    });
+    let inner = Block::bordered().inner(area).inner(Margin { horizontal: 1, vertical: 0 });
     let w = inner.width as usize;
     let card = task_card(&info, d, w, inner.height as usize);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(card.len() as u16),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
+        .constraints([Constraint::Length(card.len() as u16), Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
     frame.render_widget(Paragraph::new(card), chunks[0]);
 
@@ -2501,18 +1966,8 @@ fn draw_task_detail(
     let text_w = body.width.saturating_sub(2).max(1);
     let height = body.height as usize;
     let laid = task_body(d, &lines, text_w as usize, height);
-    let text = Rect {
-        x: body.x,
-        y: body.y,
-        width: text_w,
-        height: body.height,
-    };
-    let bar = Rect {
-        x: body.x + body.width.saturating_sub(1),
-        y: body.y,
-        width: 1,
-        height: body.height,
-    };
+    let text = Rect { x: body.x, y: body.y, width: text_w, height: body.height };
+    let bar = Rect { x: body.x + body.width.saturating_sub(1), y: body.y, width: 1, height: body.height };
     let len = laid.len;
     let count = task_count(d, &laid);
     frame.render_widget(Paragraph::new(laid.rows), text);
@@ -2520,28 +1975,17 @@ fn draw_task_detail(
 
     // Tab row: `─┐¹output┌┐²stderr┌──────┐17 of 1203 lines┌─`.
     // The tab row joins the box border: `├─┐¹output┌┐²stderr┌───┐24 lines┌─┤`.
-    let row = Rect {
-        x: area.x,
-        y: chunks[1].y,
-        width: area.width,
-        height: 1,
-    };
+    let row = Rect { x: area.x, y: chunks[1].y, width: area.width, height: 1 };
     let w = row.width as usize;
     let mut tabs = vec![sp(fg(BOX_MAIN), "├─")];
     let mut hits = Vec::new();
     for (i, t) in d.tabs.iter().enumerate() {
         let name = if i == d.tab {
-            sp(
-                fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                t.clone(),
-            )
+            sp(fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED), t.clone())
         } else {
             sp(fg(MUTED), t.clone())
         };
-        let s = seg(
-            BOX_MAIN,
-            vec![sp(fg(HOT), ["¹", "²", "³"][i.min(2)].to_string()), name],
-        );
+        let s = seg(BOX_MAIN, vec![sp(fg(HOT), ["¹", "²", "³"][i.min(2)].to_string()), name]);
         let x0 = spans_width(&tabs);
         hits.push((row.x + x0 as u16, row.x + (x0 + spans_width(&s)) as u16, i));
         tabs.extend(s);
@@ -2558,10 +2002,7 @@ fn draw_task_detail(
     let (prefix, keys) = task_footer(d, info.running);
     let prefix = prefix.map(|p| seg_bottom(BOX_MAIN, p)).unwrap_or_default();
     let pill = pos_pill(d.follow, info.running, len, height, d.scroll);
-    frame.render_widget(
-        detail_block(&d.title, pill, prefix, &keys, area.width),
-        area,
-    );
+    frame.render_widget(detail_block(&d.title, pill, prefix, &keys, area.width), area);
     frame.render_widget(Paragraph::new(Line::from(fit_spans(tabs, w))), row);
     mouse.detail = hit_rect(area);
     mouse.chat = HitRect::default();
@@ -2598,10 +2039,7 @@ impl Thread<'_> {
             self.out.push(Painted::blank());
         }
         if kind != Group::User && matches!(self.last, None | Some(Group::User)) {
-            let left = vec![
-                sp(fg(OK), "● "),
-                sp(fg(OK).add_modifier(Modifier::BOLD), self.agent.to_string()),
-            ];
+            let left = vec![sp(fg(OK), "● "), sp(fg(OK).add_modifier(Modifier::BOLD), self.agent.to_string())];
             self.out.push(Painted::new(fit_spans(left, self.width)));
         }
         self.last = Some(kind);
@@ -2614,27 +2052,12 @@ impl Thread<'_> {
     }
 }
 
-fn layout_conversation(
-    chat: &Chat,
-    width: usize,
-    open: &HashSet<usize>,
-    expand_all: bool,
-) -> Vec<Painted> {
+fn layout_conversation(chat: &Chat, width: usize, open: &HashSet<usize>, expand_all: bool) -> Vec<Painted> {
     if chat.turns.is_empty() {
         return vec![dim_line("(no conversation yet)")];
     }
-    let agent = if chat.agent.is_empty() {
-        "subagent"
-    } else {
-        chat.agent.as_str()
-    };
-    let mut t = Thread {
-        out: Vec::new(),
-        last: None,
-        fold: 0,
-        agent,
-        width,
-    };
+    let agent = if chat.agent.is_empty() { "subagent" } else { chat.agent.as_str() };
+    let mut t = Thread { out: Vec::new(), last: None, fold: 0, agent, width };
     let mut i = 0;
     while i < chat.turns.len() {
         let turn = &chat.turns[i];
@@ -2647,14 +2070,7 @@ fn layout_conversation(
         if turn.role == "thinking" {
             t.begin(Group::Activity);
             let id = t.next_fold();
-            thinking_row(
-                &turn.text,
-                turn.ts,
-                is_open(id, open, expand_all),
-                id,
-                width,
-                &mut t.out,
-            );
+            thinking_row(&turn.text, turn.ts, is_open(id, open, expand_all), id, width, &mut t.out);
             i += 1;
             continue;
         }
@@ -2665,15 +2081,7 @@ fn layout_conversation(
             let (name, summary) = split_title(&title);
             let args = turn.args.as_deref().unwrap_or("");
             tool_row(
-                ToolRow {
-                    name,
-                    summary,
-                    args,
-                    output: &turn.text,
-                    ts: turn.ts,
-                    error: turn.error,
-                    pending: false,
-                },
+                ToolRow { name, summary, args, output: &turn.text, ts: turn.ts, error: turn.error, pending: false },
                 is_open(id, open, expand_all),
                 id,
                 width,
@@ -2694,11 +2102,7 @@ fn layout_conversation(
             // results, and pair them by name, first unused result first.
             let has_calls = segs.iter().any(|s| matches!(s, Seg::ToolCall { .. }));
             if has_calls {
-                while let Some(next) = chat
-                    .turns
-                    .get(i)
-                    .filter(|n| n.role == "assistant" && n.tool.is_none() && !n.error)
-                {
+                while let Some(next) = chat.turns.get(i).filter(|n| n.role == "assistant" && n.tool.is_none() && !n.error) {
                     let more = assistant_segments(&next.text);
                     if more.is_empty() || !more.iter().all(|s| matches!(s, Seg::ToolCall { .. })) {
                         break;
@@ -2723,10 +2127,8 @@ fn layout_conversation(
                         let summary = summary_from_raw(&args);
                         t.begin(Group::Activity);
                         let id = t.next_fold();
-                        let hit = (first_result..i).find(|&k| {
-                            !used[k - first_result]
-                                && chat.turns[k].tool.as_deref() == Some(name.as_str())
-                        });
+                        let hit = (first_result..i)
+                            .find(|&k| !used[k - first_result] && chat.turns[k].tool.as_deref() == Some(name.as_str()));
                         let row = match hit {
                             Some(k) => {
                                 used[k - first_result] = true;
@@ -2741,15 +2143,7 @@ fn layout_conversation(
                                     pending: false,
                                 }
                             }
-                            None => ToolRow {
-                                name: &name,
-                                summary: &summary,
-                                args: &args,
-                                output: "",
-                                ts,
-                                error: false,
-                                pending: true,
-                            },
+                            None => ToolRow { name: &name, summary: &summary, args: &args, output: "", ts, error: false, pending: true },
                         };
                         tool_row(row, is_open(id, open, expand_all), id, width, &mut t.out);
                     }
@@ -2762,15 +2156,7 @@ fn layout_conversation(
                 let id = t.next_fold();
                 let name = r.tool.as_deref().unwrap_or("tool");
                 let args = r.args.as_deref().unwrap_or("");
-                let row = ToolRow {
-                    name,
-                    summary: "",
-                    args,
-                    output: &r.text,
-                    ts: r.ts,
-                    error: r.error,
-                    pending: false,
-                };
+                let row = ToolRow { name, summary: "", args, output: &r.text, ts: r.ts, error: r.error, pending: false };
                 tool_row(row, is_open(id, open, expand_all), id, width, &mut t.out);
             }
             continue;
@@ -2807,16 +2193,9 @@ fn user_block(text: &str, ts: Option<u64>, agent: &str, width: usize, out: &mut 
     ];
     out.push(Painted::new(split_line(head, clock_spans(ts), width)));
     let inner = width.saturating_sub(MARGIN).max(1);
-    let body = if text.trim().is_empty() {
-        " "
-    } else {
-        text.trim()
-    };
+    let body = if text.trim().is_empty() { " " } else { text.trim() };
     for l in fmt::wrap_width(body, inner) {
-        out.push(Painted::new(vec![
-            sp(fg(ACCENT), "┃ "),
-            sp(Style::default(), l),
-        ]));
+        out.push(Painted::new(vec![sp(fg(ACCENT), "┃ "), sp(Style::default(), l)]));
     }
 }
 
@@ -2824,11 +2203,7 @@ fn user_block(text: &str, ts: Option<u64>, agent: &str, width: usize, out: &mut 
 fn hang(text: &str, style: Style, width: usize, out: &mut Vec<Painted>) {
     let inner = width.saturating_sub(HANG).max(1);
     for l in fmt::wrap_width(text, inner) {
-        out.push(Painted::new(vec![
-            margin(),
-            sp(fg(RULE), "│ "),
-            sp(style, l),
-        ]));
+        out.push(Painted::new(vec![margin(), sp(fg(RULE), "│ "), sp(style, l)]));
     }
 }
 
@@ -2842,32 +2217,14 @@ fn chevron(open: bool) -> &'static str {
 
 fn fold_hit(id: usize) -> FoldHit {
     // Chevron, space, glyph.
-    FoldHit {
-        id,
-        x0: MARGIN as u16,
-        x1: MARGIN as u16 + 3,
-    }
+    FoldHit { id, x0: MARGIN as u16, x1: MARGIN as u16 + 3 }
 }
 
-fn thinking_row(
-    text: &str,
-    ts: Option<u64>,
-    expanded: bool,
-    fold: usize,
-    width: usize,
-    out: &mut Vec<Painted>,
-) {
+fn thinking_row(text: &str, ts: Option<u64>, expanded: bool, fold: usize, width: usize, out: &mut Vec<Painted>) {
     let style = fg(DIM).add_modifier(Modifier::ITALIC);
-    let left = vec![
-        margin(),
-        sp(fg(DIM), format!("{} ", chevron(expanded))),
-        sp(fg(MUTED), "∴ "),
-        sp(style, "Thinking"),
-    ];
-    out.push(Painted {
-        spans: split_line(left, clock_spans(ts), width),
-        fold: Some(fold_hit(fold)),
-    });
+    let left =
+        vec![margin(), sp(fg(DIM), format!("{} ", chevron(expanded))), sp(fg(MUTED), "∴ "), sp(style, "Thinking")];
+    out.push(Painted { spans: split_line(left, clock_spans(ts), width), fold: Some(fold_hit(fold)) });
     if expanded {
         hang(&fmt::scrub_tty(text.trim()), style, width, out);
     }
@@ -2924,27 +2281,16 @@ fn tool_row(row: ToolRow, expanded: bool, fold: usize, width: usize, out: &mut V
     }
     let room = width.saturating_sub(spans_width(&right) + 2);
     let spans = split_line(fit_spans(left, room), right, width);
-    out.push(Painted {
-        spans,
-        fold: has_body.then(|| fold_hit(fold)),
-    });
+    out.push(Painted { spans, fold: has_body.then(|| fold_hit(fold)) });
     if !(has_body && expanded) {
         return;
     }
     if let Some(p) = &preview {
-        let gutter_w = p
-            .body
-            .iter()
-            .map(|(g, _, _)| fmt::display_width(g))
-            .max()
-            .unwrap_or(0);
+        let gutter_w = p.body.iter().map(|(g, _, _)| fmt::display_width(g)).max().unwrap_or(0);
         let inner = width.saturating_sub(HANG + gutter_w).max(1);
         let mut rows = 0;
         'outer: for (gutter, style, text) in &p.body {
-            for (j, seg) in fmt::wrap_width(&fmt::scrub_tty(text), inner)
-                .into_iter()
-                .enumerate()
-            {
+            for (j, seg) in fmt::wrap_width(&fmt::scrub_tty(text), inner).into_iter().enumerate() {
                 if rows == PREVIEW_ROWS {
                     break 'outer;
                 }
@@ -2956,11 +2302,7 @@ fn tool_row(row: ToolRow, expanded: bool, fold: usize, width: usize, out: &mut V
                 } else {
                     " ".repeat(gutter_w)
                 };
-                let gstyle = if gutter.trim().chars().all(|c| c.is_ascii_digit()) {
-                    fg(DIM)
-                } else {
-                    *style
-                };
+                let gstyle = if gutter.trim().chars().all(|c| c.is_ascii_digit()) { fg(DIM) } else { *style };
                 out.push(Painted::new(vec![
                     margin(),
                     sp(fg(RULE), "│ "),
@@ -2972,18 +2314,10 @@ fn tool_row(row: ToolRow, expanded: bool, fold: usize, width: usize, out: &mut V
         }
         let more = p.body.len().saturating_sub(rows.min(p.body.len()));
         if rows == PREVIEW_ROWS && more > 0 {
-            out.push(Painted::new(vec![
-                margin(),
-                sp(fg(RULE), "│ "),
-                sp(fg(DIM), format!("… {} more", plural(more, "line"))),
-            ]));
+            out.push(Painted::new(vec![margin(), sp(fg(RULE), "│ "), sp(fg(DIM), format!("… {} more", plural(more, "line")))]));
         }
         if p.cut {
-            out.push(Painted::new(vec![
-                margin(),
-                sp(fg(RULE), "│ "),
-                sp(fg(DIM), "… cut short in the transcript"),
-            ]));
+            out.push(Painted::new(vec![margin(), sp(fg(RULE), "│ "), sp(fg(DIM), "… cut short in the transcript")]));
         }
         if !row.pending && !output.trim().is_empty() {
             let style = if row.error { fg(ERR) } else { fg(DIM) };
@@ -2999,11 +2333,7 @@ fn assistant_text(text: &str, error: bool, width: usize, out: &mut Vec<Painted>)
     if error {
         let inner = width.saturating_sub(MARGIN + 2).max(1);
         for (i, l) in fmt::wrap_width(text.trim(), inner).into_iter().enumerate() {
-            let lead = if i == 0 {
-                sp(fg(ERR), "✗ ")
-            } else {
-                Span::raw("  ")
-            };
+            let lead = if i == 0 { sp(fg(ERR), "✗ ") } else { Span::raw("  ") };
             out.push(Painted::new(vec![margin(), lead, sp(fg(ERR), l)]));
         }
         return;
@@ -3024,11 +2354,7 @@ fn markdown(text: &str, width: usize, out: &mut Vec<Painted>) {
         }
         if fence {
             for l in fmt::wrap_width(&fmt::scrub_tty(raw), inner.saturating_sub(2).max(1)) {
-                out.push(Painted::new(vec![
-                    margin(),
-                    sp(fg(RULE), "│ "),
-                    sp(fg(CODE), l),
-                ]));
+                out.push(Painted::new(vec![margin(), sp(fg(RULE), "│ "), sp(fg(CODE), l)]));
             }
             continue;
         }
@@ -3045,30 +2371,21 @@ fn markdown(text: &str, width: usize, out: &mut Vec<Painted>) {
             continue;
         }
         let indent = raw.len() - trimmed.len();
-        let (lead, rest, lead_style): (String, &str, Style) = if let Some(r) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            (format!("{}• ", " ".repeat(indent)), r, fg(MUTED))
-        } else if let Some(r) = trimmed.strip_prefix("> ") {
-            ("│ ".into(), r, fg(RULE))
-        } else if let Some(n) = ordered_prefix(trimmed) {
-            (
-                format!("{}{}", " ".repeat(indent), &trimmed[..n]),
-                &trimmed[n..],
-                fg(MUTED),
-            )
-        } else {
-            (" ".repeat(indent.min(8)), trimmed, Style::default())
-        };
+        let (lead, rest, lead_style): (String, &str, Style) =
+            if let Some(r) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+                (format!("{}• ", " ".repeat(indent)), r, fg(MUTED))
+            } else if let Some(r) = trimmed.strip_prefix("> ") {
+                ("│ ".into(), r, fg(RULE))
+            } else if let Some(n) = ordered_prefix(trimmed) {
+                (format!("{}{}", " ".repeat(indent), &trimmed[..n]), &trimmed[n..], fg(MUTED))
+            } else {
+                (" ".repeat(indent.min(8)), trimmed, Style::default())
+            };
         let quote = lead.starts_with('│');
         let lw = fmt::display_width(&lead);
         let base = if quote { fg(MUTED) } else { Style::default() };
         let mut st = Inline::default();
-        for (i, l) in fmt::wrap_width(rest, inner.saturating_sub(lw).max(1))
-            .into_iter()
-            .enumerate()
-        {
+        for (i, l) in fmt::wrap_width(rest, inner.saturating_sub(lw).max(1)).into_iter().enumerate() {
             let mut spans = vec![margin()];
             if i == 0 || quote {
                 spans.push(sp(lead_style, lead.clone()));
@@ -3143,10 +2460,7 @@ fn inline_spans(line: &str, base: Style, st: &mut Inline) -> Vec<Span<'static>> 
 enum Seg {
     Text(String),
     /// `args` is the raw JSON, possibly cut by the transcript's line cap.
-    ToolCall {
-        name: String,
-        args: String,
-    },
+    ToolCall { name: String, args: String },
 }
 
 fn assistant_segments(text: &str) -> Vec<Seg> {
@@ -3186,18 +2500,10 @@ fn parse_tool_call_at(s: &str) -> Option<(usize, String, String)> {
     let json_start = 5 + brace;
     let json = &s[json_start..];
     match take_json_object(json) {
-        Some(json_len) => Some((
-            json_start + json_len,
-            name.to_string(),
-            json[..json_len].to_string(),
-        )),
+        Some(json_len) => Some((json_start + json_len, name.to_string(), json[..json_len].to_string())),
         // The transcript caps long lines (`… (N chars)`), cutting big write /
         // edit payloads mid-JSON: keep what is there and read it leniently.
-        None => Some((
-            s.len(),
-            name.to_string(),
-            strip_cap_suffix(json).to_string(),
-        )),
+        None => Some((s.len(), name.to_string(), strip_cap_suffix(json).to_string())),
     }
 }
 
@@ -3218,13 +2524,9 @@ fn json_strings(json: &str, key: &str) -> Vec<(String, bool)> {
     while let Some(at) = json[from..].find(&pat) {
         let mut rest = json[from + at + pat.len()..].trim_start();
         from += at + pat.len();
-        let Some(r) = rest.strip_prefix(':') else {
-            continue;
-        };
+        let Some(r) = rest.strip_prefix(':') else { continue };
         rest = r.trim_start();
-        let Some(r) = rest.strip_prefix('"') else {
-            continue;
-        };
+        let Some(r) = rest.strip_prefix('"') else { continue };
         let mut value = String::new();
         let mut closed = false;
         let mut chars = r.char_indices();
@@ -3240,9 +2542,7 @@ fn json_strings(json: &str, key: &str) -> Vec<(String, bool)> {
                     Some('r') => {}
                     Some('u') => {
                         let hex: String = chars.by_ref().take(4).map(|(_, h)| h).collect();
-                        if let Some(ch) =
-                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
-                        {
+                        if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                             value.push(ch);
                         }
                     }
@@ -3278,24 +2578,10 @@ fn call_preview(name: &str, args: &str) -> Option<CallPreview> {
             let body = lines
                 .iter()
                 .enumerate()
-                .map(|(i, l)| {
-                    (
-                        format!("{:>digits$} ", i + 1),
-                        Style::default(),
-                        l.to_string(),
-                    )
-                })
+                .map(|(i, l)| (format!("{:>digits$} ", i + 1), Style::default(), l.to_string()))
                 .collect();
-            let n = if closed {
-                format!("+{}", plural(lines.len(), "line"))
-            } else {
-                format!("+{}+ lines", lines.len())
-            };
-            Some(CallPreview {
-                stat: vec![sp(fg(OK), n)],
-                body,
-                cut: !closed,
-            })
+            let n = if closed { format!("+{}", plural(lines.len(), "line")) } else { format!("+{}+ lines", lines.len()) };
+            Some(CallPreview { stat: vec![sp(fg(OK), n)], body, cut: !closed })
         }
         "edit" => {
             let olds = json_strings(args, "oldText");
@@ -3325,10 +2611,7 @@ fn call_preview(name: &str, args: &str) -> Option<CallPreview> {
                     }
                 }
             }
-            let mut stat = vec![
-                sp(fg(ERR), format!("−{minus}")),
-                sp(fg(OK), format!(" +{plus}")),
-            ];
+            let mut stat = vec![sp(fg(ERR), format!("−{minus}")), sp(fg(OK), format!(" +{plus}"))];
             if pairs > 1 {
                 stat.push(sp(fg(DIM), format!(" · {pairs} edits")));
             }
@@ -3456,8 +2739,7 @@ fn status_color(status: &str, running: bool) -> Color {
         ERR
     } else if status == "connected" {
         ACCENT
-    } else if matches!(status, "timeout" | "stopped" | "partial") || status.starts_with("stopped:")
-    {
+    } else if matches!(status, "timeout" | "stopped" | "partial") || status.starts_with("stopped:") {
         WARN
     } else {
         DIM
@@ -3480,8 +2762,7 @@ fn status_glyph(status: &str, running: bool) -> &'static str {
         "✗"
     } else if status == "completed" {
         "✓"
-    } else if matches!(status, "timeout" | "stopped" | "partial") || status.starts_with("stopped:")
-    {
+    } else if matches!(status, "timeout" | "stopped" | "partial") || status.starts_with("stopped:") {
         "■"
     } else {
         "○"
@@ -3495,15 +2776,8 @@ pub fn cell_spans(state: &TopState, vr: &VisibleRow, col: Col) -> Vec<Span<'stat
     if state.tab == Tab::Tasks && col == Col::Id {
         if let Some(&i) = state.task_index.get(&vr.id) {
             let r = &state.task_rows[i];
-            let glyph = if r.running {
-                spin_glyph()
-            } else {
-                status_glyph(&r.status, false)
-            };
-            return vec![
-                sp(fg(glyph_color(&r.status, r.running)), format!("{glyph} ")),
-                sp(fg(MUTED), r.id.clone()),
-            ];
+            let glyph = if r.running { spin_glyph() } else { status_glyph(&r.status, false) };
+            return vec![sp(fg(glyph_color(&r.status, r.running)), format!("{glyph} ")), sp(fg(MUTED), r.id.clone())];
         }
     }
     if state.tab != Tab::Tasks || !state.task_index.contains_key(&vr.id) {
@@ -3512,10 +2786,7 @@ pub fn cell_spans(state: &TopState, vr: &VisibleRow, col: Col) -> Vec<Span<'stat
                 return node_spans(vr, n);
             }
             if col == Col::Status {
-                return vec![sp(
-                    fg(status_color(&n.status, n.metrics.running)),
-                    n.status.clone(),
-                )];
+                return vec![sp(fg(status_color(&n.status, n.metrics.running)), n.status.clone())];
             }
         }
     }
@@ -3525,14 +2796,9 @@ pub fn cell_spans(state: &TopState, vr: &VisibleRow, col: Col) -> Vec<Span<'stat
     } else {
         match col {
             Col::Status => fg(status_color(&text, false)),
-            Col::Id
-            | Col::Sess
-            | Col::Kind
-            | Col::WorkKind
-            | Col::CwdModel
-            | Col::Cwd
-            | Col::Reason
-            | Col::Sample => fg(MUTED),
+            Col::Id | Col::Sess | Col::Kind | Col::WorkKind | Col::CwdModel | Col::Cwd | Col::Reason | Col::Sample => {
+                fg(MUTED)
+            }
             Col::Now if text != "0.0%" => fg(OK),
             Col::Mem if mem_is_peak(state, vr) => fg(DIM),
             _ => Style::default(),
@@ -3568,10 +2834,7 @@ fn node_spans(vr: &VisibleRow, n: &Node) -> Vec<Span<'static>> {
     vec![
         Span::raw("  ".repeat(vr.depth)),
         sp(fg(DIM), chevron),
-        sp(
-            fg(glyph_color(&n.status, n.metrics.running)),
-            format!("{} ", row_glyph(n)),
-        ),
+        sp(fg(glyph_color(&n.status, n.metrics.running)), format!("{} ", row_glyph(n))),
         sp(label_style, n.label.clone()),
     ]
 }
@@ -3596,26 +2859,13 @@ fn cell_text(state: &TopState, vr: &VisibleRow, col: Col) -> String {
         Col::Mem => mem_cell(n.metrics.mem_kb.or(n.metrics.peak_kb)),
         Col::Cores => inspect_cores(n.metrics.cpu_ms, n.metrics.wall_ms),
         Col::TokIo => tok_io_cell(n.metrics.tokens_in, n.metrics.tokens_out),
-        Col::TokS => n
-            .metrics
-            .tok_s
-            .map(|v| format!("{v:.1}"))
-            .unwrap_or_else(|| "-".into()),
+        Col::TokS => n.metrics.tok_s.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
         Col::Cache => tok_io_cell(n.metrics.cache_r, n.metrics.cache_w),
         Col::WallSplit => format!(
             "{}/{}/{}",
-            n.metrics
-                .llm_ms
-                .map(fmt::human_duration)
-                .unwrap_or_else(|| "-".into()),
-            n.metrics
-                .tool_ms
-                .map(fmt::human_duration)
-                .unwrap_or_else(|| "-".into()),
-            n.metrics
-                .queue_ms
-                .map(fmt::human_duration)
-                .unwrap_or_else(|| "-".into()),
+            n.metrics.llm_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into()),
+            n.metrics.tool_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into()),
+            n.metrics.queue_ms.map(fmt::human_duration).unwrap_or_else(|| "-".into()),
         ),
         Col::Reason => n.reason.clone().unwrap_or_else(|| "-".into()),
         Col::Kind => match n.kind {
@@ -3646,29 +2896,14 @@ fn task_cell(state: &TopState, r: &crate::inspect::Row, col: Col) -> String {
         Col::Dur | Col::Wall => r.duration_ms.map(wall_cell).unwrap_or_else(|| "-".into()),
         Col::Cpu => cpu_cell(cpu),
         Col::Now => now_cell(r.live_cpu_percent, r.live_cpu_stale),
-        Col::Mem => mem_cell(if r.running {
-            r.live_rss_kb
-        } else {
-            r.max_rss_kb
-        }),
+        Col::Mem => mem_cell(if r.running { r.live_rss_kb } else { r.max_rss_kb }),
         Col::Title => r.title.clone(),
         Col::Sess => r.session_id.chars().take(8).collect(),
-        Col::Cwd | Col::CwdModel => r
-            .cwd
-            .as_deref()
-            .map(fmt::tilde)
-            .unwrap_or_else(|| "-".into()),
+        Col::Cwd | Col::CwdModel => r.cwd.as_deref().map(fmt::tilde).unwrap_or_else(|| "-".into()),
         Col::Cores => inspect_cores(cpu, r.duration_ms.unwrap_or(0)),
-        Col::Exit => r
-            .signal
-            .clone()
-            .or_else(|| r.exit_code.map(|c| c.to_string()))
-            .unwrap_or_else(|| "-".into()),
+        Col::Exit => r.signal.clone().or_else(|| r.exit_code.map(|c| c.to_string())).unwrap_or_else(|| "-".into()),
         Col::WorkKind => r.work_kind.clone().unwrap_or_else(|| "-".into()),
-        Col::Sample => r
-            .live_cpu_sampled_at
-            .map(|t| fmt::short_time(t, state.now))
-            .unwrap_or_else(|| "-".into()),
+        Col::Sample => r.live_cpu_sampled_at.map(|t| fmt::short_time(t, state.now)).unwrap_or_else(|| "-".into()),
         Col::Reason => r.end_reason.clone().unwrap_or_else(|| "-".into()),
         Col::TokIo => state
             .nodes
@@ -3691,10 +2926,7 @@ fn mem_is_peak(state: &TopState, vr: &VisibleRow) -> bool {
             return !state.task_rows[i].running;
         }
     }
-    state
-        .nodes
-        .get(&vr.id)
-        .is_some_and(|n| n.metrics.mem_kb.is_none() && n.metrics.peak_kb.is_some())
+    state.nodes.get(&vr.id).is_some_and(|n| n.metrics.mem_kb.is_none() && n.metrics.peak_kb.is_some())
 }
 
 fn inspect_cores(cpu: Option<u64>, wall: u64) -> String {
@@ -3738,11 +2970,7 @@ mod tests {
             command: cmd.into(),
             cwd: "/tmp/app".into(),
             pid: 1,
-            status: if running {
-                TaskStatus::Running
-            } else {
-                TaskStatus::Completed
-            },
+            status: if running { TaskStatus::Running } else { TaskStatus::Completed },
             exit_code: None,
             signal: None,
             started_at: 1_000,
@@ -3855,10 +3083,7 @@ mod tests {
                     fmt::display_width(line)
                 );
             }
-            assert!(
-                text.contains("tree") || text.contains("pi-famulus"),
-                "{c}x{r}: {text}"
-            );
+            assert!(text.contains("tree") || text.contains("pi-famulus"), "{c}x{r}: {text}");
         }
     }
 
@@ -3876,15 +3101,9 @@ mod tests {
         });
         let narrow = render(100, 30, &mut state);
         assert!(narrow.contains("msg active · 2 peers"), "{narrow}");
-        assert!(
-            narrow.contains("· long…") && !narrow.contains("long-device-name-that-does-not-fit"),
-            "{narrow}"
-        );
+        assert!(narrow.contains("· long…") && !narrow.contains("long-device-name-that-does-not-fit"), "{narrow}");
         let wide = render(180, 30, &mut state);
-        assert!(
-            wide.contains("msg active · 2 peers · long-device-name-that-does-not-fit"),
-            "{wide}"
-        );
+        assert!(wide.contains("msg active · 2 peers · long-device-name-that-does-not-fit"), "{wide}");
     }
 
     #[test]
@@ -3895,14 +3114,7 @@ mod tests {
     }
 
     fn mk_turn(role: &str, text: &str) -> TranscriptTurn {
-        TranscriptTurn {
-            role: role.into(),
-            tool: None,
-            args: None,
-            text: text.into(),
-            ts: None,
-            error: false,
-        }
+        TranscriptTurn { role: role.into(), tool: None, args: None, text: text.into(), ts: None, error: false }
     }
 
     fn tool_turn(name: &str, args: Option<&str>, text: &str) -> TranscriptTurn {
@@ -3936,11 +3148,7 @@ mod tests {
 
     fn assert_fits(painted: &[Painted], width: usize) {
         for p in painted {
-            assert!(
-                fmt::display_width(&p.text()) <= width,
-                "too wide: {:?}",
-                p.text()
-            );
+            assert!(fmt::display_width(&p.text()) <= width, "too wide: {:?}", p.text());
         }
     }
 
@@ -3955,22 +3163,13 @@ mod tests {
         let painted = layout(&chat_body(turns), 40, false);
         let text = texts(&painted);
         assert_fits(&painted, 40);
-        assert!(
-            !text.iter().any(|l| l.trim_start().starts_with("── ")),
-            "{text:?}"
-        );
+        assert!(!text.iter().any(|l| l.trim_start().starts_with("── ")), "{text:?}");
         let user: Vec<_> = text.iter().filter(|l| l.starts_with("┃ ")).collect();
         assert!(user.len() >= 2, "user turn wraps on a rail: {text:?}");
-        assert!(
-            user.iter().any(|l| l.contains("inspect the loader")),
-            "{text:?}"
-        );
+        assert!(user.iter().any(|l| l.contains("inspect the loader")), "{text:?}");
         let tool = text.iter().find(|l| l.contains("bash")).expect("tool row");
         assert!(tool.contains('✓') && tool.contains("rg loader"), "{tool}");
-        assert!(
-            !text.iter().any(|l| l.contains("src/loader.rs")),
-            "output folded: {text:?}"
-        );
+        assert!(!text.iter().any(|l| l.contains("src/loader.rs")), "output folded: {text:?}");
         assert!(text.iter().any(|l| l == "  Found it."), "{text:?}");
         let rail = painted.iter().find(|p| p.text().starts_with('┃')).unwrap();
         assert_eq!(rail.spans[0].style.fg, Some(ACCENT));
@@ -3987,59 +3186,28 @@ mod tests {
             tool_turn("read", None, "BBB"),
         ];
         let text = texts(&layout(&chat_body(turns), 60, true));
-        let pos = |needle: &str| {
-            text.iter()
-                .position(|l| l.contains(needle))
-                .unwrap_or_else(|| panic!("{needle}: {text:?}"))
-        };
-        assert!(
-            pos("a.rs") < pos("AAA") && pos("AAA") < pos("b.rs"),
-            "{text:?}"
-        );
-        assert!(
-            pos("b.rs") < pos("BBB") && pos("BBB") < pos("bash"),
-            "{text:?}"
-        );
+        let pos = |needle: &str| text.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}: {text:?}"));
+        assert!(pos("a.rs") < pos("AAA") && pos("AAA") < pos("b.rs"), "{text:?}");
+        assert!(pos("b.rs") < pos("BBB") && pos("BBB") < pos("bash"), "{text:?}");
         assert!(pos("bash") < pos("LS"), "{text:?}");
-        assert!(
-            !text.iter().any(|l| l.contains("running")),
-            "no call left pending: {text:?}"
-        );
-        assert_eq!(
-            text.iter().filter(|l| l.contains('✓')).count(),
-            3,
-            "{text:?}"
-        );
+        assert!(!text.iter().any(|l| l.contains("running")), "no call left pending: {text:?}");
+        assert_eq!(text.iter().filter(|l| l.contains('✓')).count(), 3, "{text:?}");
     }
 
     #[test]
     fn stacked_tools_are_tight_one_line_rows() {
         let long = "x".repeat(80);
         let args = format!(r#"{{"command":"{long}"}}"#);
-        let tools: Vec<TranscriptTurn> = (0..3)
-            .map(|_| tool_turn("bash", Some(&args), "ok"))
-            .collect();
+        let tools: Vec<TranscriptTurn> = (0..3).map(|_| tool_turn("bash", Some(&args), "ok")).collect();
         let painted = layout(&chat_body(tools), 48, false);
         assert_fits(&painted, 48);
-        assert_eq!(
-            painted.len(),
-            4,
-            "no gaps between activity rows: {:?}",
-            texts(&painted)
-        );
+        assert_eq!(painted.len(), 4, "no gaps between activity rows: {:?}", texts(&painted));
         assert_eq!(painted[0].text(), "● worker");
         for p in &painted[1..] {
             let t = p.text();
             assert!(t.starts_with("  ▸ ✓ bash"), "{t:?}");
             assert!(t.ends_with('…'), "summary truncates: {t:?}");
-            assert_eq!(
-                p.fold,
-                Some(FoldHit {
-                    id: p.fold.unwrap().id,
-                    x0: MARGIN as u16,
-                    x1: MARGIN as u16 + 3
-                })
-            );
+            assert_eq!(p.fold, Some(FoldHit { id: p.fold.unwrap().id, x0: MARGIN as u16, x1: MARGIN as u16 + 3 }));
         }
     }
 
@@ -4054,26 +3222,14 @@ mod tests {
         let text = texts(&layout(&chat_body(turns), 60, false));
         assert_eq!(
             text,
-            vec![
-                "┃ main → worker",
-                "┃ go",
-                "",
-                "● worker",
-                "  ▸ ∴ Thinking",
-                "  ▸ ✓ read  a.rs",
-                "",
-                "  done"
-            ],
+            vec!["┃ main → worker", "┃ go", "", "● worker", "  ▸ ∴ Thinking", "  ▸ ✓ read  a.rs", "", "  done"],
         );
     }
 
     #[test]
     fn expanded_tool_output_hangs_off_a_rule_and_is_not_a_toggle_target() {
-        let turn = tool_turn(
-            "bash",
-            Some(r#"{"command":"git log"}"#),
-            "\x1b[32mcdcdcfe\x1b[0m ok\rRebasing (2/2)\nDone",
-        );
+        let turn =
+            tool_turn("bash", Some(r#"{"command":"git log"}"#), "\x1b[32mcdcdcfe\x1b[0m ok\rRebasing (2/2)\nDone");
         let painted = layout(&chat_body(vec![turn]), 48, true);
         let text = texts(&painted).join("\n");
         assert!(!text.contains('\x1b'), "{text}");
@@ -4081,11 +3237,7 @@ mod tests {
         assert!(text.contains("Rebasing (2/2)"), "{text}");
         assert!(!text.contains("Rebasing (1/"), "{text}");
         assert!(text.contains("▾"), "{text}");
-        assert_eq!(
-            painted.iter().filter(|p| p.fold.is_some()).count(),
-            1,
-            "only the chevron row is clickable"
-        );
+        assert_eq!(painted.iter().filter(|p| p.fold.is_some()).count(), 1, "only the chevron row is clickable");
         let body: Vec<_> = painted.iter().skip(2).map(|p| p.text()).collect();
         assert!(body.iter().all(|l| l.starts_with("  │ ")), "{body:?}");
     }
@@ -4102,16 +3254,10 @@ mod tests {
         assert!(text.contains("assemble-policy-gate.py"), "{text}");
         assert!(!text.contains("from pathlib"), "{text}");
         assert!(!text.contains("import subprocess"), "{text}");
-        assert!(
-            painted.iter().any(|p| p.fold.is_some()),
-            "the cut write still unfolds to its content"
-        );
+        assert!(painted.iter().any(|p| p.fold.is_some()), "the cut write still unfolds to its content");
         let open = layout(&chat_body(vec![mk_turn("assistant", dumped)]), 60, true);
         let text = texts(&open).join("\n");
-        assert!(
-            text.contains("from pathlib import Path") && text.contains("import subprocess"),
-            "{text}"
-        );
+        assert!(text.contains("from pathlib import Path") && text.contains("import subprocess"), "{text}");
     }
 
     #[test]
@@ -4122,55 +3268,21 @@ mod tests {
             "x = 1\\n".repeat(3)
         );
         let painted = layout(&chat_body(vec![mk_turn("assistant", &cut)]), 80, false);
-        let row = texts(&painted)
-            .into_iter()
-            .find(|l| l.contains("write"))
-            .expect("write row");
-        assert!(
-            row.contains("storage/final_verify.py") && row.contains("+5+ lines"),
-            "{row}"
-        );
-        assert!(
-            !row.contains("pathlib"),
-            "collapsed rows never dump content: {row}"
-        );
-        let open = texts(&layout(
-            &chat_body(vec![mk_turn("assistant", &cut)]),
-            80,
-            true,
-        ))
-        .join("\n");
-        assert!(
-            open.contains("1 from pathlib import Path") && open.contains("cut short"),
-            "{open}"
-        );
+        let row = texts(&painted).into_iter().find(|l| l.contains("write")).expect("write row");
+        assert!(row.contains("storage/final_verify.py") && row.contains("+5+ lines"), "{row}");
+        assert!(!row.contains("pathlib"), "collapsed rows never dump content: {row}");
+        let open = texts(&layout(&chat_body(vec![mk_turn("assistant", &cut)]), 80, true)).join("\n");
+        assert!(open.contains("1 from pathlib import Path") && open.contains("cut short"), "{open}");
 
         let edit = r#"tool edit {"path":"src/a.rs","edits":[{"oldText":"let a = 1;","newText":"let a = 2;\nlet b = 3;"},{"oldText":"x","newText":"y"}]}"#;
         let result = tool_turn("edit", None, "Successfully replaced 2 blocks");
-        let painted = layout(
-            &chat_body(vec![mk_turn("assistant", edit), result]),
-            80,
-            true,
-        );
+        let painted = layout(&chat_body(vec![mk_turn("assistant", edit), result]), 80, true);
         let text = texts(&painted);
         let row = text.iter().find(|l| l.contains("edit")).unwrap();
-        assert!(
-            row.contains("src/a.rs") && row.contains("−2 +3") && row.contains("2 edits"),
-            "{row}"
-        );
-        assert!(
-            text.iter().any(|l| l == "  │ @@ edit 1/2"),
-            "headers sit flush: {text:?}"
-        );
-        assert!(
-            text.iter().any(|l| l.contains("- let a = 1;"))
-                && text.iter().any(|l| l.contains("+ let b = 3;")),
-            "{text:?}"
-        );
-        assert!(
-            text.iter().any(|l| l.contains("Successfully replaced")),
-            "{text:?}"
-        );
+        assert!(row.contains("src/a.rs") && row.contains("−2 +3") && row.contains("2 edits"), "{row}");
+        assert!(text.iter().any(|l| l == "  │ @@ edit 1/2"), "headers sit flush: {text:?}");
+        assert!(text.iter().any(|l| l.contains("- let a = 1;")) && text.iter().any(|l| l.contains("+ let b = 3;")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("Successfully replaced")), "{text:?}");
     }
 
     #[test]
@@ -4182,47 +3294,24 @@ mod tests {
         let painted = layout(&chat_body(vec![user, tool]), 48, false);
         assert_fits(&painted, 48);
         let text = texts(&painted);
-        assert!(
-            text[0].starts_with("┃ main → worker") && text[0].contains(':'),
-            "{text:?}"
-        );
+        assert!(text[0].starts_with("┃ main → worker") && text[0].contains(':'), "{text:?}");
         assert_eq!(text[1], "┃ look at src");
-        assert_eq!(
-            text[3], "● worker",
-            "the agent header does not repeat the clock"
-        );
+        assert_eq!(text[3], "● worker", "the agent header does not repeat the clock");
         assert!(text.last().unwrap().contains(':'), "{text:?}");
     }
 
     #[test]
     fn tool_and_thinking_collapse_until_expanded() {
-        let turn = tool_turn(
-            "bash",
-            None,
-            &(0..12)
-                .map(|i| format!("line-{i}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        let turn = tool_turn("bash", None, &(0..12).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n"));
         let thinking = mk_turn("thinking", "I should search the loader first.");
-        let mixed = mk_turn(
-            "assistant",
-            "need the files\ntool bash {\"command\":\"rg loader\"}",
-        );
-        let collapsed = layout(
-            &chat_body(vec![thinking.clone(), mixed, turn.clone()]),
-            40,
-            false,
-        );
+        let mixed = mk_turn("assistant", "need the files\ntool bash {\"command\":\"rg loader\"}");
+        let collapsed = layout(&chat_body(vec![thinking.clone(), mixed, turn.clone()]), 40, false);
         let expanded = layout(&chat_body(vec![thinking, turn]), 40, true);
         let c = texts(&collapsed).join("\n");
         let e = texts(&expanded).join("\n");
         assert!(c.contains("▸ ∴ Thinking"), "{c}");
         assert!(!c.contains("I should search"), "{c}");
-        assert!(
-            c.contains("need the files"),
-            "prose beside a tool call stays visible: {c}"
-        );
+        assert!(c.contains("need the files"), "prose beside a tool call stays visible: {c}");
         assert!(!c.contains("line-0"), "{c}");
         assert!(c.contains("bash"), "{c}");
         assert!(e.contains("▾ ∴ Thinking"), "{e}");
@@ -4240,31 +3329,16 @@ mod tests {
         assert_eq!(lines[2], "  • run cargo test now");
         assert_eq!(lines[3], "  • ship it");
         assert_eq!(lines[4], "  │ fn main() {}");
-        let code = painted[2]
-            .spans
-            .iter()
-            .find(|s| s.content == "cargo test")
-            .expect("code span");
+        let code = painted[2].spans.iter().find(|s| s.content == "cargo test").expect("code span");
         assert_eq!(code.style.fg, Some(CODE));
-        let strong = painted[3]
-            .spans
-            .iter()
-            .find(|s| s.content == "ship")
-            .expect("bold span");
+        let strong = painted[3].spans.iter().find(|s| s.content == "ship").expect("bold span");
         assert!(strong.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
     fn assistant_error_is_marked() {
-        let painted = layout(
-            &chat_body(vec![mk_turn("assistant error", "529 overloaded")]),
-            40,
-            false,
-        );
-        assert_eq!(
-            texts(&painted),
-            vec!["● worker".to_string(), "  ✗ 529 overloaded".to_string()]
-        );
+        let painted = layout(&chat_body(vec![mk_turn("assistant error", "529 overloaded")]), 40, false);
+        assert_eq!(texts(&painted), vec!["● worker".to_string(), "  ✗ 529 overloaded".to_string()]);
     }
 
     #[test]
@@ -4317,10 +3391,7 @@ mod tests {
         });
         state.detail = Some(d);
         let text = render(120, 24, &mut state);
-        assert!(
-            text.contains("usage not recorded") && text.contains("12 shells"),
-            "{text}"
-        );
+        assert!(text.contains("usage not recorded") && text.contains("12 shells"), "{text}");
         assert!(!text.contains("- in"), "{text}");
     }
 
@@ -4337,20 +3408,10 @@ mod tests {
     #[test]
     fn search_is_smart_case_with_alternatives() {
         let q = parse_query("verify|status=500").unwrap();
-        assert_eq!(
-            match_ranges("POST /api/verify STATUS=500", &q),
-            vec![(10, 16), (17, 27)]
-        );
+        assert_eq!(match_ranges("POST /api/verify STATUS=500", &q), vec![(10, 16), (17, 27)]);
         let strict = parse_query("Verify").unwrap();
-        assert!(
-            match_ranges("POST /api/verify", &strict).is_empty(),
-            "uppercase makes it case-sensitive"
-        );
-        assert_eq!(
-            match_ranges("aaaa", &parse_query("aa|aaa").unwrap()),
-            vec![(0, 4)],
-            "overlaps merge"
-        );
+        assert!(match_ranges("POST /api/verify", &strict).is_empty(), "uppercase makes it case-sensitive");
+        assert_eq!(match_ranges("aaaa", &parse_query("aa|aaa").unwrap()), vec![(0, 4)], "overlaps merge");
         assert!(parse_query(" | ").is_none());
     }
 
@@ -4361,10 +3422,7 @@ mod tests {
         let laid = layout_log(&lines, 80, &view, None);
         let text: Vec<String> = laid.lines.iter().map(|p| p.text()).collect();
         assert_eq!(laid.lines.len(), 3, "blank lines hidden: {text:?}");
-        assert!(
-            text[2].starts_with(" GET /api/apps") && !text[2].contains('\x1b'),
-            "{text:?}"
-        );
+        assert!(text[2].starts_with(" GET /api/apps") && !text[2].contains('\x1b'), "{text:?}");
         assert_eq!((laid.shown, laid.total), (3, 5));
 
         view.show_blank = true;
@@ -4373,37 +3431,17 @@ mod tests {
         view.show_blank = false;
         view.query = "get".into();
         let laid = layout_log(&lines, 80, &view, None);
-        assert_eq!(
-            laid.matches,
-            vec![0, 2],
-            "highlight keeps every line, marks matching rows"
-        );
-        let hit = laid.lines[0]
-            .spans
-            .iter()
-            .find(|s| s.content == "GET")
-            .expect("match span");
+        assert_eq!(laid.matches, vec![0, 2], "highlight keeps every line, marks matching rows");
+        let hit = laid.lines[0].spans.iter().find(|s| s.content == "GET").expect("match span");
         assert_eq!(hit.style.bg, Some(HIT));
 
         view.filter = true;
         let laid = layout_log(&lines, 80, &view, Some(0));
         assert_eq!(laid.lines.len(), 2, "filter drops non-matching lines");
-        assert_eq!(
-            laid.lines[0]
-                .spans
-                .iter()
-                .find(|s| s.content == "GET")
-                .unwrap()
-                .style
-                .bg,
-            Some(HIT_CURRENT)
-        );
+        assert_eq!(laid.lines[0].spans.iter().find(|s| s.content == "GET").unwrap().style.bg, Some(HIT_CURRENT));
 
         view.query = "nothing-like-this".into();
-        assert_eq!(
-            layout_log(&lines, 80, &view, None).lines[0].text(),
-            " (no line matches)"
-        );
+        assert_eq!(layout_log(&lines, 80, &view, None).lines[0].text(), " (no line matches)");
     }
 
     fn task_detail(lines: Vec<String>) -> TopState {
@@ -4413,10 +3451,7 @@ mod tests {
         state.selected = Some("sh_live".into());
         let mut d = open_detail(&state).expect("task opens");
         let info = crate::top::collector::task_info_for_test(&snap.tasks[0], 10_000);
-        d.body = DetailBody::Log {
-            info: Box::new(info),
-            lines,
-        };
+        d.body = DetailBody::Log { info: Box::new(info), lines };
         state.detail = Some(d);
         state
     }
@@ -4426,40 +3461,22 @@ mod tests {
         let mut state = task_detail(log_lines());
         let text = render(110, 20, &mut state);
         assert!(!text.contains("Info"), "info is pinned, not a tab: {text}");
-        assert!(
-            text.contains("¹output") && text.contains("²stderr"),
-            "{text}"
-        );
-        assert!(
-            text.contains("running")
-                && text.contains("$ pytest -n 4")
-                && text.contains("cwd /tmp/app"),
-            "{text}"
-        );
+        assert!(text.contains("¹output") && text.contains("²stderr"), "{text}");
+        assert!(text.contains("running") && text.contains("$ pytest -n 4") && text.contains("cwd /tmp/app"), "{text}");
         assert!(text.contains("5 lines · 2 blank hidden"), "{text}");
-        assert!(
-            text.contains("/ search") && text.contains("& filter"),
-            "{text}"
-        );
+        assert!(text.contains("/ search") && text.contains("& filter"), "{text}");
         let d = state.detail.as_ref().unwrap();
         assert_eq!(d.log.tab_hits.len(), 2);
         let row: Vec<&str> = text.lines().collect();
         let tab_line = row[d.log.tab_y as usize];
         let col = fmt::display_width(&tab_line[..tab_line.find("stderr").unwrap()]) as u16;
         let (x0, x1, tab) = d.log.tab_hits[1];
-        assert!(
-            x0 <= col && col < x1 && tab == 1,
-            "{tab_line:?} {:?}",
-            d.log.tab_hits
-        );
+        assert!(x0 <= col && col < x1 && tab == 1, "{tab_line:?} {:?}", d.log.tab_hits);
     }
 
     #[test]
     fn info_card_toggles_full_command_and_shows_absolute_paths() {
-        let long = format!(
-            "cargo test --workspace -- {}\necho second line",
-            "x".repeat(200)
-        );
+        let long = format!("cargo test --workspace -- {}\necho second line", "x".repeat(200));
         let info = model::TaskInfo {
             status: "running".into(),
             running: true,
@@ -4470,104 +3487,53 @@ mod tests {
             peak_kb: None,
             ..Default::default()
         };
-        let text =
-            |lines: Vec<Line<'static>>| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        let text = |lines: Vec<Line<'static>>| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
 
         let compact = text(info_card(&info, 80, 0, false, 20));
         assert_eq!(compact.len(), 4, "{compact:?}");
         assert!(compact[0].contains("mem 150M"), "{compact:?}");
-        assert!(
-            compact[1].starts_with("$ cargo test") && compact[1].contains("… +1 lines"),
-            "{compact:?}"
-        );
-        assert!(
-            compact[3].starts_with("stdout ") && compact[3].ends_with("sh_1.output"),
-            "{compact:?}"
-        );
+        assert!(compact[1].starts_with("$ cargo test") && compact[1].contains("… +1 lines"), "{compact:?}");
+        assert!(compact[3].starts_with("stdout ") && compact[3].ends_with("sh_1.output"), "{compact:?}");
         let on_stderr = text(info_card(&info, 80, 1, false, 20));
-        assert!(
-            on_stderr[3].starts_with("stderr ") && on_stderr[3].ends_with("sh_1.stderr"),
-            "{on_stderr:?}"
-        );
+        assert!(on_stderr[3].starts_with("stderr ") && on_stderr[3].ends_with("sh_1.stderr"), "{on_stderr:?}");
 
         let full = text(info_card(&info, 80, 0, true, 20));
-        let joined: String = full
-            .iter()
-            .map(|l| l.trim_start_matches("$ ").trim())
-            .collect();
-        assert!(
-            joined.contains(&"x".repeat(200)),
-            "every byte of the command is shown: {full:?}"
-        );
-        assert!(
-            full.iter().any(|l| l.trim() == "echo second line"),
-            "{full:?}"
-        );
-        assert!(
-            full.iter()
-                .any(|l| l == "stdout /home/u/.pi-famulus/sessions/s/tasks/sh_1.output"),
-            "{full:?}"
-        );
-        assert!(
-            full.iter()
-                .any(|l| l == "stderr /home/u/.pi-famulus/sessions/s/tasks/sh_1.stderr"),
-            "{full:?}"
-        );
+        let joined: String = full.iter().map(|l| l.trim_start_matches("$ ").trim()).collect();
+        assert!(joined.contains(&"x".repeat(200)), "every byte of the command is shown: {full:?}");
+        assert!(full.iter().any(|l| l.trim() == "echo second line"), "{full:?}");
+        assert!(full.iter().any(|l| l == "stdout /home/u/.pi-famulus/sessions/s/tasks/sh_1.output"), "{full:?}");
+        assert!(full.iter().any(|l| l == "stderr /home/u/.pi-famulus/sessions/s/tasks/sh_1.stderr"), "{full:?}");
         assert!(full.iter().all(|l| fmt::display_width(l) <= 80), "{full:?}");
 
         let capped = text(info_card(&info, 80, 0, true, 6));
         assert_eq!(capped.len(), 6, "{capped:?}");
-        assert!(
-            capped
-                .iter()
-                .any(|l| l.contains("more lines (c copies it all)")),
-            "{capped:?}"
-        );
+        assert!(capped.iter().any(|l| l.contains("more lines (c copies it all)")), "{capped:?}");
     }
 
     #[test]
     fn expanded_info_card_keeps_long_path_basenames_and_output_visible() {
         for tab in [0, 1] {
-            let mut state = task_detail(vec![
-                "first output row".into(),
-                "second output row".into(),
-                "third output row".into(),
-            ]);
+            let mut state = task_detail(vec!["first output row".into(), "second output row".into(), "third output row".into()]);
             let d = state.detail.as_mut().unwrap();
             d.cmd_full = true;
             d.tab = tab;
-            let DetailBody::Log { info, .. } = &mut d.body else {
-                panic!("task log")
-            };
+            let DetailBody::Log { info, .. } = &mut d.body else { panic!("task log") };
             info.command = "echo hello".into();
             info.output = format!("/tmp/{}/sh_1.output", "long-directory/".repeat(10));
             info.stderr = format!("/tmp/{}/sh_1.stderr", "long-directory/".repeat(10));
 
-            let card: Vec<String> = info_card(info, 36, tab, true, 6)
-                .iter()
-                .map(|l| l.to_string())
-                .collect();
+            let card: Vec<String> = info_card(info, 36, tab, true, 6).iter().map(|l| l.to_string()).collect();
             for (label, basename) in [("stdout", "sh_1.output"), ("stderr", "sh_1.stderr")] {
                 assert!(
-                    card.iter()
-                        .any(|l| l.starts_with(label) && l.contains('…') && l.ends_with(basename)),
+                    card.iter().any(|l| l.starts_with(label) && l.contains('…') && l.ends_with(basename)),
                     "{label} remains identifiable when paths cannot fit: {card:?}"
                 );
             }
-            assert!(
-                card.len() <= 6 && card.iter().all(|l| fmt::display_width(l) <= 36),
-                "{card:?}"
-            );
+            assert!(card.len() <= 6 && card.iter().all(|l| fmt::display_width(l) <= 36), "{card:?}");
             let text = render(40, 12, &mut state);
-            assert!(
-                text.contains("sh_1.output") && text.contains("sh_1.stderr"),
-                "tab {tab}: {text}"
-            );
+            assert!(text.contains("sh_1.output") && text.contains("sh_1.stderr"), "tab {tab}: {text}");
             assert!(text.contains("$ echo hello"), "{text}");
-            assert!(
-                text.contains("first output row") && text.contains("third output row"),
-                "{text}"
-            );
+            assert!(text.contains("first output row") && text.contains("third output row"), "{text}");
             assert!(state.detail.as_ref().unwrap().view_h >= 3, "{text}");
         }
     }
@@ -4581,21 +3547,14 @@ mod tests {
             ..Default::default()
         };
         for tab in [0, 1] {
-            let card: Vec<String> = info_card(&info, 36, tab, true, 20)
-                .iter()
-                .map(|l| l.to_string())
-                .collect();
+            let card: Vec<String> = info_card(&info, 36, tab, true, 20).iter().map(|l| l.to_string()).collect();
             let stdout = card.iter().position(|l| l.starts_with("stdout ")).unwrap();
             let stderr = card.iter().position(|l| l.starts_with("stderr ")).unwrap();
-            let path =
-                |rows: &[String]| rows.iter().map(|l| l[7..].to_string()).collect::<String>();
+            let path = |rows: &[String]| rows.iter().map(|l| l[7..].to_string()).collect::<String>();
             assert_eq!(path(&card[stdout..stderr]), info.output, "{card:?}");
             assert_eq!(path(&card[stderr..]), info.stderr, "{card:?}");
             assert_eq!(card[1], "$ echo hello");
-            assert!(
-                card.len() <= 20 && card.iter().all(|l| fmt::display_width(l) <= 36),
-                "{card:?}"
-            );
+            assert!(card.len() <= 20 && card.iter().all(|l| fmt::display_width(l) <= 36), "{card:?}");
         }
     }
 
@@ -4608,43 +3567,20 @@ mod tests {
             ..Default::default()
         };
         for tab in [0, 1] {
-            let (selected, basename) = if tab == 0 {
-                ("stdout", "sh_1.output")
-            } else {
-                ("stderr", "sh_1.stderr")
-            };
+            let (selected, basename) = if tab == 0 { ("stdout", "sh_1.output") } else { ("stderr", "sh_1.stderr") };
             for height in 1..=6 {
-                let card: Vec<String> = info_card(&info, 20, tab, true, height)
-                    .iter()
-                    .map(|l| l.to_string())
-                    .collect();
+                let card: Vec<String> = info_card(&info, 20, tab, true, height).iter().map(|l| l.to_string()).collect();
+                assert!(card.len() <= height && card.iter().all(|l| fmt::display_width(l) <= 20), "{card:?}");
                 assert!(
-                    card.len() <= height && card.iter().all(|l| fmt::display_width(l) <= 20),
-                    "{card:?}"
-                );
-                assert!(
-                    card.iter().any(|l| l.starts_with(selected)
-                        && l.contains('…')
-                        && l.ends_with(basename)),
+                    card.iter().any(|l| l.starts_with(selected) && l.contains('…') && l.ends_with(basename)),
                     "selected stream takes priority at height {height}: {card:?}"
                 );
                 if height >= 2 {
-                    assert!(
-                        card.iter().any(|l| l.contains('…') && l.contains("c cop")),
-                        "command copy hint at height {height}: {card:?}"
-                    );
+                    assert!(card.iter().any(|l| l.contains('…') && l.contains("c cop")), "command copy hint at height {height}: {card:?}");
                 }
                 if height >= 3 {
-                    assert!(
-                        card.iter()
-                            .any(|l| l.starts_with("stdout ") && l.ends_with("sh_1.output")),
-                        "{card:?}"
-                    );
-                    assert!(
-                        card.iter()
-                            .any(|l| l.starts_with("stderr ") && l.ends_with("sh_1.stderr")),
-                        "{card:?}"
-                    );
+                    assert!(card.iter().any(|l| l.starts_with("stdout ") && l.ends_with("sh_1.output")), "{card:?}");
+                    assert!(card.iter().any(|l| l.starts_with("stderr ") && l.ends_with("sh_1.stderr")), "{card:?}");
                 }
             }
         }
@@ -4659,25 +3595,11 @@ mod tests {
             ..Default::default()
         };
         for tab in [0, 1] {
-            let card: Vec<String> = info_card(&info, 14, tab, true, 5)
-                .iter()
-                .map(|l| l.to_string())
-                .collect();
-            assert!(
-                card.iter()
-                    .any(|l| l.starts_with("stdout …") && l.ends_with("output")),
-                "{card:?}"
-            );
-            assert!(
-                card.iter()
-                    .any(|l| l.starts_with("stderr …") && l.ends_with("stderr")),
-                "{card:?}"
-            );
+            let card: Vec<String> = info_card(&info, 14, tab, true, 5).iter().map(|l| l.to_string()).collect();
+            assert!(card.iter().any(|l| l.starts_with("stdout …") && l.ends_with("output")), "{card:?}");
+            assert!(card.iter().any(|l| l.starts_with("stderr …") && l.ends_with("stderr")), "{card:?}");
             assert!(card.iter().any(|l| l.contains("… c copy")), "{card:?}");
-            assert!(
-                card.len() <= 5 && card.iter().all(|l| fmt::display_width(l) <= 14),
-                "{card:?}"
-            );
+            assert!(card.len() <= 5 && card.iter().all(|l| fmt::display_width(l) <= 14), "{card:?}");
         }
     }
 
@@ -4685,17 +3607,11 @@ mod tests {
     fn detail_footer_names_expand_and_copy_keys_and_shows_notice() {
         let mut state = task_detail(log_lines());
         let text = render(160, 24, &mut state);
-        assert!(
-            text.contains("e expand") && text.contains("c copy cmd"),
-            "{text}"
-        );
+        assert!(text.contains("e expand") && text.contains("c copy cmd"), "{text}");
         state.detail.as_mut().unwrap().cmd_full = true;
         state.detail.as_mut().unwrap().notice = Some("copied command to clipboard".into());
         let text = render(160, 24, &mut state);
-        assert!(
-            text.contains("e collapse") && text.contains("copied command to clipboard"),
-            "{text}"
-        );
+        assert!(text.contains("e collapse") && text.contains("copied command to clipboard"), "{text}");
     }
 
     #[test]
@@ -4713,15 +3629,8 @@ mod tests {
         let text = render(100, 20, &mut state);
         let d = state.detail.as_ref().unwrap();
         assert_eq!(d.log.matches, vec![42]);
-        assert!(
-            !d.follow && d.scroll <= 42 && 42 < d.scroll + d.view_h,
-            "match in view: scroll {}",
-            d.scroll
-        );
-        assert!(
-            text.contains("1/1 matching rows") && text.contains("/ failed"),
-            "{text}"
-        );
+        assert!(!d.follow && d.scroll <= 42 && 42 < d.scroll + d.view_h, "match in view: scroll {}", d.scroll);
+        assert!(text.contains("1/1 matching rows") && text.contains("/ failed"), "{text}");
     }
 
     #[test]
@@ -4732,42 +3641,24 @@ mod tests {
         state.message = Some("stopped sh_x".into());
         let text = render(80, 24, &mut state);
         let bottom = text.lines().last().unwrap();
-        assert!(
-            bottom.contains("? help") && bottom.contains("q quit") && bottom.contains("1/4"),
-            "{bottom}"
-        );
-        assert!(
-            bottom.contains("stopped sh_x"),
-            "messages sit beside the keys: {bottom}"
-        );
+        assert!(bottom.contains("? help") && bottom.contains("q quit") && bottom.contains("1/4"), "{bottom}");
+        assert!(bottom.contains("stopped sh_x"), "messages sit beside the keys: {bottom}");
         for (w, h) in [(40u16, 12u16), (60, 20)] {
             let mut state = task_detail(log_lines());
             let text = render(w, h, &mut state);
             let bottom = text.lines().last().unwrap();
             assert!(bottom.contains("esc"), "{w}x{h}: {bottom}");
-            assert!(
-                !text.lines().next().unwrap().contains("┌ following"),
-                "{w}x{h}: pill collides with the title"
-            );
+            assert!(!text.lines().next().unwrap().contains("┌ following"), "{w}x{h}: pill collides with the title");
         }
     }
 
     #[test]
     fn fit_keys_drops_least_important_first() {
         let keys: Vec<Key> = vec![("a", "one", 3), ("b", "two", 0), ("c", "three", 1)];
-        let all: String = fit_keys(Vec::new(), &keys, 200)
-            .iter()
-            .map(|s| s.content.to_string())
-            .collect();
+        let all: String = fit_keys(Vec::new(), &keys, 200).iter().map(|s| s.content.to_string()).collect();
         assert!(all.contains("a one") && all.contains("c three"));
-        let some: String = fit_keys(Vec::new(), &keys, 22)
-            .iter()
-            .map(|s| s.content.to_string())
-            .collect();
-        assert!(
-            !some.contains("a one") && some.contains("b two") && some.contains("c three"),
-            "{some}"
-        );
+        let some: String = fit_keys(Vec::new(), &keys, 22).iter().map(|s| s.content.to_string()).collect();
+        assert!(!some.contains("a one") && some.contains("b two") && some.contains("c three"), "{some}");
     }
 
     #[test]
@@ -4776,34 +3667,16 @@ mod tests {
         let mut state = TopState::new(1_000, None, None);
         state.apply(&snap, &[], &HashMap::new());
         let text = render(120, 30, &mut state);
-        assert!(
-            text.contains("tree") && text.contains("agents") && text.contains("scope"),
-            "{text}"
-        );
+        assert!(text.contains("tree") && text.contains("agents") && text.contains("scope"), "{text}");
         let hits = state.mouse.tab_hits.clone();
-        let agents = hits
-            .iter()
-            .find(|h| h.2 == TabHit::Tab(Tab::Agents))
-            .expect("agents hit");
-        let scope = hits
-            .iter()
-            .find(|h| h.2 == TabHit::Scope)
-            .expect("scope hit");
+        let agents = hits.iter().find(|h| h.2 == TabHit::Tab(Tab::Agents)).expect("agents hit");
+        let scope = hits.iter().find(|h| h.2 == TabHit::Scope).expect("scope hit");
         let sort = hits.iter().find(|h| h.2 == TabHit::Sort).expect("sort hit");
-        assert!(
-            agents.0 < agents.1 && agents.1 <= scope.0 && scope.1 <= sort.0,
-            "{hits:?}"
-        );
+        assert!(agents.0 < agents.1 && agents.1 <= scope.0 && scope.1 <= sort.0, "{hits:?}");
         let line = text.lines().find(|l| l.contains("¹tree")).unwrap();
         let col = |needle: &str| fmt::display_width(&line[..line.find(needle).unwrap()]) as u16;
-        assert!(
-            agents.0 <= col("agents") && col("agents") < agents.1,
-            "{line:?} {hits:?}"
-        );
-        assert!(
-            scope.0 <= col("active") && col("active") < scope.1,
-            "{line:?} {hits:?}"
-        );
+        assert!(agents.0 <= col("agents") && col("agents") < agents.1, "{line:?} {hits:?}");
+        assert!(scope.0 <= col("active") && col("active") < scope.1, "{line:?} {hits:?}");
     }
 
     #[test]
@@ -4824,13 +3697,7 @@ mod tests {
             ("unavailable", "msg unavailable · castle"),
         ];
         for (mesh, shown) in cases {
-            snap.daemon
-                .as_mut()
-                .unwrap()
-                .messaging
-                .as_mut()
-                .unwrap()
-                .state = mesh.into();
+            snap.daemon.as_mut().unwrap().messaging.as_mut().unwrap().state = mesh.into();
             for (cols, rows) in [(120, 30), (120, 12)] {
                 let mut state = TopState::new(1_000, None, None);
                 state.apply(&snap, &[], &HashMap::new());
@@ -4841,10 +3708,7 @@ mod tests {
         snap.daemon.as_mut().unwrap().messaging = None;
         let mut state = TopState::new(1_000, None, None);
         state.apply(&snap, &[], &HashMap::new());
-        assert!(
-            !render(120, 30, &mut state).contains("msg "),
-            "an older daemon shows no messaging state"
-        );
+        assert!(!render(120, 30, &mut state).contains("msg "), "an older daemon shows no messaging state");
     }
 
     #[test]
@@ -4853,23 +3717,14 @@ mod tests {
         let mut state = TopState::new(1_000, None, None);
         state.apply(&snap, &[], &HashMap::new());
         state.header.live = true;
-        assert!(
-            state.wants_anim(),
-            "a visible running task keeps the table redrawing"
-        );
+        assert!(state.wants_anim(), "a visible running task keeps the table redrawing");
         let text = render(120, 30, &mut state);
         let clock = clock(Some(snap.now));
         assert!(!clock.is_empty());
         let header = text.lines().next().unwrap();
-        assert!(
-            header.contains("live 1s") && header.contains(&clock),
-            "{header}"
-        );
+        assert!(header.contains("live 1s") && header.contains(&clock), "{header}");
         let row = text.lines().find(|l| l.contains("pytest")).unwrap();
-        assert!(
-            SPIN.iter().any(|g| row.contains(g)),
-            "running task spins: {row}"
-        );
+        assert!(SPIN.iter().any(|g| row.contains(g)), "running task spins: {row}");
         state.paused = true;
         assert!(!state.wants_anim(), "paused stays still");
         state.paused = false;
@@ -4901,6 +3756,7 @@ mod tests {
         assert!(top_pos < bot_pos, "top {top_pos} bottom {bot_pos}");
     }
 
+
     // ── GUI actions: each must leave the state as the TUI's mouse / typing would.
 
     fn act(state: &mut TopState, a: crate::top::Action) {
@@ -4917,12 +3773,7 @@ mod tests {
     fn row_click_selects_then_folds_and_row_open_opens_the_detail() {
         use crate::top::Action;
         let mut state = main_state();
-        let parent = state
-            .visible
-            .iter()
-            .find(|v| v.expanded)
-            .map(|v| v.id.clone())
-            .expect("an expanded branch");
+        let parent = state.visible.iter().find(|v| v.expanded).map(|v| v.id.clone()).expect("an expanded branch");
         let before = state.visible.len();
         state.selected = None;
         act(&mut state, Action::RowClick(parent.clone()));
@@ -4931,24 +3782,15 @@ mod tests {
         // A second click inside 400ms would open: clear the click memory first.
         state.mouse.last = None;
         act(&mut state, Action::RowClick(parent.clone()));
-        assert!(
-            state.visible.len() < before,
-            "second click on the selected branch folds it"
-        );
+        assert!(state.visible.len() < before, "second click on the selected branch folds it");
         assert!(state.detail.is_none());
 
         act(&mut state, Action::RowOpen("sh_live".into()));
         assert!(state.detail.is_none(), "rows not in view do not open");
         let mut state = main_state();
-        assert!(
-            state.visible.iter().any(|v| v.id == "sh_live"),
-            "the running task is in view"
-        );
+        assert!(state.visible.iter().any(|v| v.id == "sh_live"), "the running task is in view");
         act(&mut state, Action::RowOpen("sh_live".into()));
-        assert_eq!(
-            state.detail.as_ref().map(|d| d.id.as_str()),
-            Some("sh_live")
-        );
+        assert_eq!(state.detail.as_ref().map(|d| d.id.as_str()), Some("sh_live"));
         assert_eq!(state.selected.as_deref(), Some("sh_live"));
     }
 
@@ -4961,19 +3803,13 @@ mod tests {
         state.filter_editing = true;
         act(&mut state, Action::Text("zzz-nothing".into()));
         assert_eq!(state.filter, "zzz-nothing");
-        assert!(
-            state.visible.is_empty(),
-            "the filter applies as it is typed"
-        );
+        assert!(state.visible.is_empty(), "the filter applies as it is typed");
         state.filter_editing = false;
         state.set_filter(String::new());
 
         let mut state = task_detail(log_lines());
         act(&mut state, Action::Text("verify".into()));
-        assert!(
-            state.detail.as_ref().unwrap().log.query.is_empty(),
-            "search not open"
-        );
+        assert!(state.detail.as_ref().unwrap().log.query.is_empty(), "search not open");
         state.detail.as_mut().unwrap().log.editing = true;
         act(&mut state, Action::Text("verify".into()));
         let d = state.detail.as_ref().unwrap();
@@ -4983,10 +3819,7 @@ mod tests {
         state.composer.as_mut().unwrap().esc_armed = true;
         act(&mut state, Action::Text("hello".into()));
         let c = state.composer.as_ref().unwrap();
-        assert!(
-            c.input == "hello" && !c.esc_armed,
-            "typing disarms the abort"
-        );
+        assert!(c.input == "hello" && !c.esc_armed, "typing disarms the abort");
     }
 
     #[test]
@@ -4996,23 +3829,13 @@ mod tests {
         let first = state.selected.clone();
         state.help = true;
         act(&mut state, Action::Wheel(2));
-        assert!(
-            state.help && state.selected == first,
-            "the wheel never moves the table under help"
-        );
+        assert!(state.help && state.selected == first, "the wheel never moves the table under help");
         act(&mut state, Action::TabBar(TabHit::Tab(Tab::Tasks)));
-        assert!(
-            !state.help && state.tab != Tab::Tasks,
-            "a click closes help and does nothing else"
-        );
+        assert!(!state.help && state.tab != Tab::Tasks, "a click closes help and does nothing else");
         state.confirm_stop = Some("sh_live".into());
         act(&mut state, Action::RowClick("sh_old".into()));
         act(&mut state, Action::Dismiss);
-        assert_eq!(
-            state.confirm_stop.as_deref(),
-            Some("sh_live"),
-            "the stop prompt needs y / n"
-        );
+        assert_eq!(state.confirm_stop.as_deref(), Some("sh_live"), "the stop prompt needs y / n");
         state.confirm_stop = None;
         act(&mut state, Action::Wheel(1));
         assert_ne!(state.selected, first, "the wheel moves the selection");
@@ -5033,10 +3856,7 @@ mod tests {
         assert_eq!(d.scroll, d.wrap_len - d.view_h);
         act(&mut state, Action::DetailTab(1));
         let d = state.detail.as_ref().unwrap();
-        assert!(
-            d.tab == 1 && d.follow && d.scroll == 0,
-            "a new stream starts at its live end"
-        );
+        assert!(d.tab == 1 && d.follow && d.scroll == 0, "a new stream starts at its live end");
 
         let mut state = chat_state(false, false);
         render(100, 30, &mut state);
@@ -5048,39 +3868,20 @@ mod tests {
         state.detail.as_mut().unwrap().tools_expanded = true;
         act(&mut state, Action::Fold(0));
         let d = state.detail.as_ref().unwrap();
-        assert!(
-            !d.tools_expanded && !d.open.contains(&0) && d.open.contains(&1),
-            "leaving unfold-all folds only that block"
-        );
+        assert!(!d.tools_expanded && !d.open.contains(&0) && d.open.contains(&1), "leaving unfold-all folds only that block");
     }
 
     fn selected_row(state: &TopState) -> usize {
         let id = state.selected.as_deref().expect("a selected row");
-        state
-            .visible
-            .iter()
-            .position(|v| v.id == id)
-            .expect("the selection is in view")
+        state.visible.iter().position(|v| v.id == id).expect("the selection is in view")
     }
 
     #[test]
     fn the_stop_prompt_swallows_every_click_on_the_table_behind_it() {
         use crate::top::Action;
         let mut state = main_state();
-        let other = state
-            .visible
-            .iter()
-            .map(|v| v.id.clone())
-            .find(|id| Some(id) != state.selected.as_ref())
-            .expect("a second row");
-        let before = (
-            state.selected.clone(),
-            state.tab,
-            state.scope,
-            state.sort,
-            state.sort_desc,
-            state.visible.len(),
-        );
+        let other = state.visible.iter().map(|v| v.id.clone()).find(|id| Some(id) != state.selected.as_ref()).expect("a second row");
+        let before = (state.selected.clone(), state.tab, state.scope, state.sort, state.sort_desc, state.visible.len());
         state.confirm_stop = Some("sh_live".into());
         for action in [
             Action::RowClick(other.clone()),
@@ -5091,27 +3892,10 @@ mod tests {
             Action::TabBar(TabHit::Sort),
         ] {
             act(&mut state, action.clone());
-            let after = (
-                state.selected.clone(),
-                state.tab,
-                state.scope,
-                state.sort,
-                state.sort_desc,
-                state.visible.len(),
-            );
-            assert_eq!(
-                after, before,
-                "{action:?} reached the table under the stop prompt"
-            );
-            assert!(
-                state.detail.is_none(),
-                "{action:?} opened a detail under the stop prompt"
-            );
-            assert_eq!(
-                state.confirm_stop.as_deref(),
-                Some("sh_live"),
-                "{action:?} answered the prompt"
-            );
+            let after = (state.selected.clone(), state.tab, state.scope, state.sort, state.sort_desc, state.visible.len());
+            assert_eq!(after, before, "{action:?} reached the table under the stop prompt");
+            assert!(state.detail.is_none(), "{action:?} opened a detail under the stop prompt");
+            assert_eq!(state.confirm_stop.as_deref(), Some("sh_live"), "{action:?} answered the prompt");
         }
     }
 
@@ -5119,20 +3903,8 @@ mod tests {
     fn an_open_detail_swallows_clicks_meant_for_the_table_behind_it() {
         use crate::top::Action;
         let mut state = task_detail(log_lines());
-        let other = state
-            .visible
-            .iter()
-            .map(|v| v.id.clone())
-            .find(|id| id != "sh_live")
-            .expect("a second row");
-        let before = (
-            state.selected.clone(),
-            state.tab,
-            state.scope,
-            state.sort,
-            state.sort_desc,
-            state.visible.len(),
-        );
+        let other = state.visible.iter().map(|v| v.id.clone()).find(|id| id != "sh_live").expect("a second row");
+        let before = (state.selected.clone(), state.tab, state.scope, state.sort, state.sort_desc, state.visible.len());
         for action in [
             Action::RowClick(other.clone()),
             Action::RowOpen(other.clone()),
@@ -5142,23 +3914,9 @@ mod tests {
             Action::TabBar(TabHit::Sort),
         ] {
             act(&mut state, action.clone());
-            let after = (
-                state.selected.clone(),
-                state.tab,
-                state.scope,
-                state.sort,
-                state.sort_desc,
-                state.visible.len(),
-            );
-            assert_eq!(
-                after, before,
-                "{action:?} reached the table behind the detail"
-            );
-            assert_eq!(
-                state.detail.as_ref().map(|d| d.id.as_str()),
-                Some("sh_live"),
-                "{action:?} replaced the open detail"
-            );
+            let after = (state.selected.clone(), state.tab, state.scope, state.sort, state.sort_desc, state.visible.len());
+            assert_eq!(after, before, "{action:?} reached the table behind the detail");
+            assert_eq!(state.detail.as_ref().map(|d| d.id.as_str()), Some("sh_live"), "{action:?} replaced the open detail");
         }
     }
 
@@ -5170,17 +3928,11 @@ mod tests {
         assert_ne!(state.tab, Tab::Tasks);
         act(&mut state, Action::HeaderClick);
         let by_header = state.sort;
-        assert_ne!(
-            by_header, sort,
-            "a click on the column header picks the next sort key"
-        );
+        assert_ne!(by_header, sort, "a click on the column header picks the next sort key");
         act(&mut state, Action::TabBar(TabHit::Sort));
         assert_ne!(state.sort, by_header, "so does a click on the sort control");
         act(&mut state, Action::TabBar(TabHit::Scope));
-        assert_ne!(
-            state.scope, scope,
-            "a click on the scope control picks the next scope"
-        );
+        assert_ne!(state.scope, scope, "a click on the scope control picks the next scope");
         act(&mut state, Action::TabBar(TabHit::Tab(Tab::Tasks)));
         assert_eq!(state.tab, Tab::Tasks, "a click on a tab shows it");
         act(&mut state, Action::TabBar(TabHit::Tab(Tab::Events)));
@@ -5194,15 +3946,8 @@ mod tests {
         let before = (state.selected.clone(), state.tab);
         state.help = true;
         act(&mut state, Action::Dismiss);
-        assert!(
-            !state.help,
-            "the help is still open after a click beside it"
-        );
-        assert_eq!(
-            (state.selected.clone(), state.tab),
-            before,
-            "closing the help changes nothing else"
-        );
+        assert!(!state.help, "the help is still open after a click beside it");
+        assert_eq!((state.selected.clone(), state.tab), before, "closing the help changes nothing else");
     }
 
     #[test]
@@ -5211,10 +3956,7 @@ mod tests {
         // In the table each tick moves the selection one row.
         let mut state = main_state();
         state.jump_home();
-        assert!(
-            state.visible.len() >= 3,
-            "the fixture has rows to move across"
-        );
+        assert!(state.visible.len() >= 3, "the fixture has rows to move across");
         act(&mut state, Action::Wheel(2));
         assert_eq!(selected_row(&state), 2, "two ticks down");
         act(&mut state, Action::Wheel(-1));
@@ -5234,11 +3976,7 @@ mod tests {
         act(&mut state, Action::Wheel(1_000));
         let bound = MAX_WHEEL_TICKS as usize * 3;
         assert!(bound < 2_000 - 30, "the bound is inside this output");
-        assert_eq!(
-            state.detail.as_ref().unwrap().scroll,
-            bound,
-            "a huge delta is one bounded scroll"
-        );
+        assert_eq!(state.detail.as_ref().unwrap().scroll, bound, "a huge delta is one bounded scroll");
         act(&mut state, Action::Wheel(-1_000));
         assert_eq!(state.detail.as_ref().unwrap().scroll, 0);
 
@@ -5255,26 +3993,14 @@ mod tests {
         use crate::top::Action;
         let mut state = task_detail((0..200).map(|i| format!("row {i}")).collect());
         render(100, 30, &mut state);
-        assert!(
-            state.detail.as_ref().unwrap().follow,
-            "a running task opens following its output"
-        );
+        assert!(state.detail.as_ref().unwrap().follow, "a running task opens following its output");
         // `f` at the end stops following and holds there across draws.
-        crate::top::handle_detail(
-            &mut state,
-            crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char('f'),
-                crossterm::event::KeyModifiers::NONE,
-            ),
-        );
+        crate::top::handle_detail(&mut state, crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('f'), crossterm::event::KeyModifiers::NONE));
         render(100, 30, &mut state);
         assert!(!state.detail.as_ref().unwrap().follow, "f holds the end");
         act(&mut state, Action::ScrollTo(1.0));
         render(100, 30, &mut state);
-        assert!(
-            state.detail.as_ref().unwrap().follow,
-            "a drag to the end follows new output again"
-        );
+        assert!(state.detail.as_ref().unwrap().follow, "a drag to the end follows new output again");
     }
 
     #[test]
@@ -5293,32 +4019,17 @@ mod tests {
         state.apply(&snap, &[], &HashMap::new());
         state.selected = Some("ch_a".into());
         let mut d = open_detail(&state).expect("agent opens");
-        let mut turns = vec![mk_turn(
-            "user",
-            "inspect the loader please, and then report back",
-        )];
+        let mut turns = vec![mk_turn("user", "inspect the loader please, and then report back")];
         for i in 0..30 {
             turns.push(mk_turn("assistant", &format!("## Step {i}\n- run `cargo test` now\n- **ship** it\nsome longer prose that wraps around the panel width {i}")));
-            turns.push(tool_turn(
-                "bash",
-                Some(r#"{"command":"rg loader src"}"#),
-                "src/a.rs:1: loader\nsrc/b.rs:2: loader",
-            ));
+            turns.push(tool_turn("bash", Some(r#"{"command":"rg loader src"}"#), "src/a.rs:1: loader\nsrc/b.rs:2: loader"));
             turns.push(mk_turn("thinking", "pondering the loader"));
         }
         d.body = DetailBody::Conversation(Chat {
             turns,
             agent: "worker".into(),
-            note: if running {
-                None
-            } else {
-                Some("usage not recorded".into())
-            },
-            stats: vec![
-                ("100".into(), "in".into()),
-                ("20".into(), "out".into()),
-                ("1".into(), "shell".into()),
-            ],
+            note: if running { None } else { Some("usage not recorded".into()) },
+            stats: vec![("100".into(), "in".into()), ("20".into(), "out".into()), ("1".into(), "shell".into())],
             running,
         });
         if live {
@@ -5457,14 +4168,8 @@ mod tests {
                 .lines()
                 .find(|line| line.contains("  relay  "))
                 .expect("network tab relay line missing");
-            assert!(
-                relay_line.contains("rtt=12ms"),
-                "width={width}: {relay_line}"
-            );
-            assert!(
-                relay_line.contains("kx=X25519MLKEM768"),
-                "width={width}: {relay_line}"
-            );
+            assert!(relay_line.contains("rtt=12ms"), "width={width}: {relay_line}");
+            assert!(relay_line.contains("kx=X25519MLKEM768"), "width={width}: {relay_line}");
         }
         let text = render(120, 30, &mut state);
         for (peer_name, expected_rtt) in [

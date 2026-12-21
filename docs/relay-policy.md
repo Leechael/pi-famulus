@@ -10,7 +10,6 @@ explicit policy and limits. Starting the manager never starts a relay.
   "bind": "0.0.0.0:7443",
   "http_bind": "127.0.0.1:7444",
   "transport": "dual",
-  "ohttp_gateway": false,
   "allow_non_loopback_http": false,
   "sqlite": "relay.sqlite3",
   "tls_key": "relay.pkcs8",
@@ -27,7 +26,7 @@ its parent directory (normally modes `0600` and `0700`); group or other
 access is rejected, even if plaintext endpoints are disabled. New databases
 are created with mode `0600` or stricter. Secure any existing SQLite sidecar
 files to owner-only access, too. Limits are required and can be lowered from
-the values shown. Default `transport` is `rpk`: TLS 1.3 raw public keys with hybrid post-quantum key exchange (`X25519MLKEM768`, `0x11ec`) preferred and automatic `X25519` fallback for classical peers. Set `transport` to `proxy` or `dual` to accept standard HTTPS WebSocket (and HTTP v2 / optional OHTTP) behind Cloudflare Proxy, `cloudflared` Tunnel, Caddy, or Nginx. `http_bind` defaults to loopback (`127.0.0.1:7444`); a non-loopback HTTP bind requires `allow_non_loopback_http`. Reverse-proxy identity headers are never trusted; the client still pins the origin Relay `spki_pin` with an application-layer Ed25519 challenge.
+the values shown. Default `transport` is `rpk`: TLS 1.3 raw public keys with hybrid post-quantum key exchange (`X25519MLKEM768`, `0x11ec`) preferred and automatic `X25519` fallback for classical peers. Set `transport` to `proxy` or `dual` to accept standard HTTPS WebSocket behind Cloudflare Proxy, `cloudflared` Tunnel, Caddy, or Nginx. `http_bind` defaults to loopback (`127.0.0.1:7444`); a non-loopback HTTP bind requires `allow_non_loopback_http`. Reverse-proxy identity headers are never trusted; the client still pins the origin Relay `spki_pin` with an application-layer Ed25519 challenge.
 
 Provision a dedicated Ed25519 PKCS#8 DER TLS key and keep it across restarts
 (e.g. `umask 077; openssl genpkey -algorithm ED25519 -outform DER -out relay.pkcs8`).
@@ -52,8 +51,7 @@ shutdown of the connection tasks and SQLite worker.
 
 The relay does not own a mesh root or issue or accept administrative metadata
 as Member credentials. A connection first proves possession of the device key — either TLS raw-public-key
-handshake (`rpk`) or an application-layer Challenge-Response / per-request HTTP
-signature bound to the same SPKI (`proxy` / OHTTP) — then presents a valid Member
+handshake (`rpk`) or an application-layer Challenge-Response bound to the same SPKI (`proxy`) — then presents a valid Member
 credential for that same key under a configured root. Only that path can mint
 `VerifiedAdmission`. A private adapter cannot use a bearer token, an unverified
 header, a tenant record, or an arbitrary `Principal` to enter Store.

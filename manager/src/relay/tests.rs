@@ -3,9 +3,10 @@ use super::serve::{self, Gate, Observer, Phase};
 pub(crate) mod delivery_wire;
 mod directory_wire;
 mod endpoint_wire;
-mod policy_wire;
 #[cfg(unix)]
 pub(crate) mod external_endpoint_relay;
+mod policy_wire;
+mod proxy_wire;
 use super::store::{
     sqlite::{relay_connect::Faults, SqliteStore},
     Policy,
@@ -55,6 +56,11 @@ fn independent_relay_key() -> Arc<CertifiedKey> {
     relay_key(pkcs8.as_ref().to_vec())
 }
 
+pub(super) fn independent_relay_identity() -> super::config::RelayIdentity {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    super::config::RelayIdentity::from_pkcs8(pkcs8.as_ref().to_vec()).unwrap()
+}
+
 fn relay_key(pkcs8: Vec<u8>) -> Arc<CertifiedKey> {
     let key = crate::intercom::mesh::pqc_kx::pqc_ring_provider()
         .key_provider
@@ -90,9 +96,17 @@ impl Fixture {
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = super::policy::EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
-        Self::start_with(temp, mesh, vec![root], super::policy::RelayPolicy::new(
-            super::policy::MemberAuthenticator, super::policy::InNetwork, tenants,
-        )).await
+        Self::start_with(
+            temp,
+            mesh,
+            vec![root],
+            super::policy::RelayPolicy::new(
+                super::policy::MemberAuthenticator,
+                super::policy::InNetwork,
+                tenants,
+            ),
+        )
+        .await
     }
 
     fn mesh() -> (TempDir, InitializedMesh) {
@@ -112,9 +126,17 @@ impl Fixture {
         Z: super::policy::Authorizer,
         T: super::policy::TenantResolver,
     {
-        Self::start_with_options(temp, mesh, roots, policy, serve::Options {
-            plaintext_endpoints: true, ..Default::default()
-        }).await
+        Self::start_with_options(
+            temp,
+            mesh,
+            roots,
+            policy,
+            serve::Options {
+                plaintext_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn start_with_options<A, Z, T>(
@@ -152,6 +174,99 @@ impl Fixture {
         let task = tokio::spawn(serve::run(
             listener,
             relay,
+            (super::admission::Roots::new(roots).unwrap(), policy),
+            store,
+            clock.clone(),
+            (
+                Observer {
+                    events: Some(obs),
+                    faults: faults.clone(),
+                    connect_grant_gate: connect_grant_gate.clone(),
+                    request_gate: request_gate.clone(),
+                    shutdown_gate: shutdown_gate.clone(),
+                    write_gate: write_gate.clone(),
+                    accept_faults: Some(tokio::sync::Mutex::new(injected)),
+                },
+                options,
+            ),
+            stopped,
+        ));
+        Self {
+            stop,
+            task,
+            events,
+            accept_faults,
+            faults,
+            connect_grant_gate,
+            request_gate,
+            shutdown_gate,
+            write_gate,
+            db,
+            clock,
+            addr,
+            pin,
+            mesh,
+            temp,
+        }
+    }
+
+    pub(super) async fn start_proxy() -> Self {
+        let (temp, mesh) = Self::mesh();
+        let root = mesh.authority.root_spki().to_vec();
+        let mut tenants = super::policy::EnrolledTenants::default();
+        tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
+        Self::start_proxy_with(
+            temp,
+            mesh,
+            vec![root],
+            super::policy::RelayPolicy::new(
+                super::policy::MemberAuthenticator,
+                super::policy::InNetwork,
+                tenants,
+            ),
+            serve::Options {
+                plaintext_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn start_proxy_with<A, Z, T>(
+        temp: TempDir,
+        mesh: InitializedMesh,
+        roots: Vec<Vec<u8>>,
+        policy: super::policy::RelayPolicy<A, Z, T>,
+        options: serve::Options,
+    ) -> Self
+    where
+        A: super::policy::Authenticator,
+        Z: super::policy::Authorizer,
+        T: super::policy::TenantResolver,
+    {
+        let identity = independent_relay_identity();
+        let pin = identity::mesh_id(identity.spki());
+        assert_ne!(pin, identity::mesh_id(mesh.device.spki()));
+        assert_ne!(pin, identity::mesh_id(mesh.authority.root_spki()));
+        let db = temp.0.join("relay.sqlite3");
+        let clock = Clock::manual_for_test();
+        clock.resume_at(NOW);
+        let store = SqliteStore::open(&db, clock.clone(), Policy::default())
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let (obs, events) = mpsc::channel(64);
+        let (accept_faults, injected) = mpsc::unbounded_channel();
+        let faults = Arc::new(Faults::default());
+        let connect_grant_gate = Arc::new(Gate::default());
+        let request_gate = Arc::new(Gate::default());
+        let shutdown_gate = Arc::new(Gate::default());
+        let write_gate = Arc::new(Gate::default());
+        let task = tokio::spawn(serve::run_proxy(
+            listener,
+            identity,
             (super::admission::Roots::new(roots).unwrap(), policy),
             store,
             clock.clone(),
@@ -294,10 +409,15 @@ fn oversized_frame_write_accepts_only_transport_errors() {
         std::io::ErrorKind::ConnectionAborted,
         std::io::ErrorKind::NotConnected,
     ] {
-        assert!(transport_write_closed(&Error::Io(std::io::Error::from(kind))));
+        assert!(transport_write_closed(&Error::Io(std::io::Error::from(
+            kind
+        ))));
     }
     assert!(!transport_write_closed(&Error::Capacity(
-        CapacityError::MessageTooLong { size: 2, max_size: 1 },
+        CapacityError::MessageTooLong {
+            size: 2,
+            max_size: 1
+        },
     )));
     assert!(!transport_write_closed(&Error::Protocol(
         ProtocolError::SendAfterClosing,
@@ -318,16 +438,26 @@ async fn relay_listener_retries_accept_errors_without_stopping_peers() {
         let mut peer = f.admit().await;
         for kind in [Interrupted, ConnectionAborted, OutOfMemory] {
             f.accept_faults.send(kind).unwrap();
-            while f.events.recv().await.expect("listener stopped on transient accept error") != Phase::AcceptRetry {}
+            while f
+                .events
+                .recv()
+                .await
+                .expect("listener stopped on transient accept error")
+                != Phase::AcceptRetry
+            {}
         }
-        peer.send(text(json!({"type":"list","v":1,"id":"alive"}))).await.unwrap();
+        peer.send(text(json!({"type":"list","v":1,"id":"alive"})))
+            .await
+            .unwrap();
         assert_eq!(reply(&mut peer).await["id"], "alive");
         let _fresh = f.admit().await;
         // A stop during accept backoff must not wait for any external socket.
         f.accept_faults.send(Interrupted).unwrap();
         while f.events.recv().await.unwrap() != Phase::AcceptRetry {}
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -370,8 +500,15 @@ async fn relay_listener_isolates_a_panicking_connection_task() {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct PanicOnce(Arc<AtomicBool>);
     impl Authenticator for PanicOnce {
-        fn authenticate(&self, verified: &VerifiedAdmission, tenant: &str) -> Result<Option<Principal>, PolicyError> {
-            assert!(!self.0.swap(false, Ordering::Relaxed), "injected task panic");
+        fn authenticate(
+            &self,
+            verified: &VerifiedAdmission,
+            tenant: &str,
+        ) -> Result<Option<Principal>, PolicyError> {
+            assert!(
+                !self.0.swap(false, Ordering::Relaxed),
+                "injected task panic"
+            );
             MemberAuthenticator.authenticate(verified, tenant)
         }
     }
@@ -382,20 +519,31 @@ async fn relay_listener_isolates_a_panicking_connection_task() {
         let mut tenants = EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
         let gate = Arc::new(AtomicBool::new(false));
-        let f = Fixture::start_with(temp, mesh, vec![root],
-            RelayPolicy::new(PanicOnce(gate.clone()), InNetwork, tenants)).await;
+        let f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root],
+            RelayPolicy::new(PanicOnce(gate.clone()), InNetwork, tenants),
+        )
+        .await;
         let mut peer = f.admit().await;
         // A task-level I/O failure (EOF during TLS) must also be isolated.
         drop(TcpStream::connect(f.addr).await.unwrap());
         gate.store(true, Ordering::Relaxed);
         let mut bad = f.dial(&f.mesh.device, f.pin).await.unwrap();
-        bad.send(text(hello(&f.root(), f.mesh.credential.as_bytes()))).await.unwrap();
+        bad.send(text(hello(&f.root(), f.mesh.credential.as_bytes())))
+            .await
+            .unwrap();
         assert!(bad.next().await.is_none_or(|frame| frame.is_err()));
-        peer.send(text(json!({"type":"list","v":1,"id":"alive"}))).await.unwrap();
+        peer.send(text(json!({"type":"list","v":1,"id":"alive"})))
+            .await
+            .unwrap();
         assert_eq!(reply(&mut peer).await["id"], "alive");
         let _fresh = f.admit().await;
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -948,7 +1096,10 @@ async fn relay_closes_invalid_frames_at_each_wire_phase() {
         // A frame rejected from its header can close while the client is
         // still writing its payload. Either outcome must yield no text reply.
         if let Err(error) = ws.send(padded(&list, 1024 * 1024 + 1)).await {
-            assert!(transport_write_closed(&error), "unexpected local write error: {error}");
+            assert!(
+                transport_write_closed(&error),
+                "unexpected local write error: {error}"
+            );
         }
         no_text(&mut ws).await;
         for bad in [

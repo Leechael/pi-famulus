@@ -21,12 +21,10 @@ use super::store::{
 use super::wire::{self, Hello, Outcome, Ready, Reply, Request};
 use crate::clock::Clock;
 use crate::intercom::mesh::handshake::{
-    base64_encode, rpk_server_config, MeshStream, PreWebSocket, RelayTls,
+    base64_encode, rpk_server_config, server_plain_websocket_upgrade, MeshStream, PreWebSocket,
+    RelayTls,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
-use hyper::{Method, Request as HyperRequest, Response, StatusCode};
 use rustls::{sign::CertifiedKey, ServerConfig};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -232,9 +230,7 @@ struct Relay<A, Z, T> {
     delivery_budget: Semaphore,
     receipt_budget: Semaphore,
     plaintext_endpoints: bool,
-    http_leases: super::http_lease::HttpLeaseTable,
-    replay: super::http_auth::ReplayGuard,
-    ohttp: Option<super::ohttp::key_config::KeyConfig>,
+    handshake_time: Duration,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
     authorities: SyncMutex<AuthoritySenderMap>,
@@ -282,6 +278,8 @@ impl Limits {
 pub struct Options {
     pub limits: Limits,
     pub plaintext_endpoints: bool,
+    #[cfg(test)]
+    pub handshake: Option<Duration>,
 }
 
 pub struct RelayServer<A = MemberAuthenticator, Z = InNetwork, T = EnrolledTenants> {
@@ -316,7 +314,6 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         Ok(Self::new(
             tls,
             Some(identity.clone()),
-            None,
             (roots, policy),
             store,
             clock,
@@ -325,19 +322,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         ))
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn with_ohttp_keys(mut self, keys: super::ohttp::key_config::KeyConfig) -> Self {
-        if let Some(relay) = Arc::get_mut(&mut self.relay) {
-            relay.ohttp = Some(keys);
-        }
-        self
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn new(
         tls: Arc<ServerConfig>,
         identity: Option<super::config::RelayIdentity>,
-        ohttp: Option<super::ohttp::key_config::KeyConfig>,
         admission: (Roots, RelayPolicy<A, Z, T>),
         store: SqliteStore,
         clock: Clock,
@@ -348,6 +336,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         let Options {
             limits,
             plaintext_endpoints,
+            ..
         } = options;
         Self {
             relay: Arc::new(Relay {
@@ -367,9 +356,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 delivery_budget: Semaphore::new(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB),
                 receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
                 plaintext_endpoints,
-                http_leases: super::http_lease::HttpLeaseTable::new(),
-                replay: super::http_auth::ReplayGuard::new(),
-                ohttp,
+                handshake_time: {
+                    #[cfg(test)]
+                    {
+                        options.handshake.unwrap_or(HANDSHAKE_TIME)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        HANDSHAKE_TIME
+                    }
+                },
                 actors: SyncMutex::new(HashMap::new()),
                 authorities: SyncMutex::new(HashMap::new()),
                 pending_authority: SyncMutex::new(HashMap::new()),
@@ -400,6 +396,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         listener: TcpListener,
         stop: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        if self.relay.identity.is_none() {
+            return Err(io::Error::other(
+                "proxy transport requires a relay identity",
+            ));
+        }
         run_listener(
             self.relay,
             listener,
@@ -416,29 +417,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         http: TcpListener,
         stop: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        if self.relay.identity.is_none() {
+            return Err(io::Error::other(
+                "proxy transport requires a relay identity",
+            ));
+        }
         run_dual_listeners(self.relay, rpk, http, self.limits.handshakes, stop).await
     }
 }
 
 fn tls_config(identity: Arc<CertifiedKey>) -> io::Result<Arc<ServerConfig>> {
     rpk_server_config(identity).map_err(|_| io::Error::other("invalid relay identity"))
-}
-
-fn status_response(status: StatusCode) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::new()))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-}
-
-fn is_relay_ws_upgrade(request: &HyperRequest<hyper::body::Incoming>) -> bool {
-    request.method() == Method::GET
-        && request.uri().path() == super::http_api::WS_PATH
-        && request
-            .headers()
-            .get(hyper::header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().contains("websocket"))
 }
 
 #[cfg(any(test, feature = "test-clock"))]
@@ -454,7 +443,6 @@ pub(super) async fn run<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     RelayServer::new(
         tls_config(identity)?,
         None,
-        None,
         admission,
         store,
         clock,
@@ -462,6 +450,58 @@ pub(super) async fn run<A: Authenticator, Z: Authorizer, T: TenantResolver>(
         observer,
     )
     .run(listener, async {
+        let _ = stop.await;
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn run_proxy<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    listener: TcpListener,
+    identity: super::config::RelayIdentity,
+    admission: (Roots, RelayPolicy<A, Z, T>),
+    store: SqliteStore,
+    clock: Clock,
+    (observer, options): (Observer, Options),
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    RelayServer::new(
+        tls_config(identity.certified_key())?,
+        Some(identity),
+        admission,
+        store,
+        clock,
+        options,
+        observer,
+    )
+    .run_proxy(listener, async {
+        let _ = stop.await;
+    })
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_dual<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    rpk: TcpListener,
+    http: TcpListener,
+    identity: super::config::RelayIdentity,
+    admission: (Roots, RelayPolicy<A, Z, T>),
+    store: SqliteStore,
+    clock: Clock,
+    (observer, options): (Observer, Options),
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    RelayServer::new(
+        tls_config(identity.certified_key())?,
+        Some(identity),
+        admission,
+        store,
+        clock,
+        options,
+        observer,
+    )
+    .run_dual(rpk, http, async {
         let _ = stop.await;
     })
     .await
@@ -527,19 +567,22 @@ async fn run_dual_listeners<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     let (halt, rx) = watch::channel(false);
     let mut rx_http = halt.subscribe();
     let mut rx_rpk = rx;
-    let left = run_listener(
+    let handshakes = Arc::new(Semaphore::new(handshake_limit));
+    let left = run_listener_inner(
         relay.clone(),
         rpk,
-        handshake_limit,
+        handshakes.clone(),
+        true,
         AdmissionKind::Rpk,
         async move {
             let _ = rx_rpk.wait_for(|stop| *stop).await;
         },
     );
-    let right = run_listener(
+    let right = run_listener_inner(
         relay,
         http,
-        handshake_limit,
+        handshakes,
+        false,
         AdmissionKind::Proxy,
         async move {
             let _ = rx_http.wait_for(|stop| *stop).await;
@@ -575,11 +618,29 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     kind: AdmissionKind,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    run_listener_inner(
+        relay,
+        listener,
+        Arc::new(Semaphore::new(handshake_limit)),
+        true,
+        kind,
+        stop,
+    )
+    .await
+}
+
+async fn run_listener_inner<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    relay: Arc<Relay<A, Z, T>>,
+    listener: TcpListener,
+    handshakes: Arc<Semaphore>,
+    maintain: bool,
+    kind: AdmissionKind,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
     tokio::pin!(stop);
-    let handshakes = Arc::new(Semaphore::new(handshake_limit));
     let (shutdown, _) = watch::channel(None);
     let mut tasks = JoinSet::new();
-    {
+    if maintain {
         let relay = relay.clone();
         let mut stopping = shutdown.subscribe();
         tasks.spawn(async move {
@@ -687,7 +748,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         mut shutdown: watch::Receiver<Option<Instant>>,
         kind: AdmissionKind,
     ) {
-        let deadline = Instant::now() + HANDSHAKE_TIME;
+        let deadline = Instant::now() + self.handshake_time;
         if matches!(kind, AdmissionKind::Proxy) {
             self.http_connection(tcp, handshake, shutdown, deadline)
                 .await;
@@ -1025,288 +1086,33 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         self: Arc<Self>,
         tcp: TcpStream,
         handshake: OwnedSemaphorePermit,
-        shutdown: watch::Receiver<Option<Instant>>,
+        mut shutdown: watch::Receiver<Option<Instant>>,
         deadline: Instant,
     ) {
         if self.identity.is_none() {
             return;
         }
-        let io = hyper_util::rt::TokioIo::new(tcp);
-        let (upgrade_tx, upgrade_rx) = tokio::sync::oneshot::channel();
-        let upgrade_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(upgrade_tx)));
-        let service =
-            hyper::service::service_fn(move |request: HyperRequest<hyper::body::Incoming>| {
-                let upgrade_tx = upgrade_tx.clone();
-                async move {
-                    let mut response = Response::new(Full::new(Bytes::new()));
-                    if is_relay_ws_upgrade(&request) {
-                        if let Some(key) = request.headers().get(hyper::header::SEC_WEBSOCKET_KEY) {
-                            let accept =
-                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                    key.as_bytes(),
-                                );
-                            *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                            response.headers_mut().insert(
-                                hyper::header::CONNECTION,
-                                hyper::header::HeaderValue::from_static("Upgrade"),
-                            );
-                            response.headers_mut().insert(
-                                hyper::header::UPGRADE,
-                                hyper::header::HeaderValue::from_static("websocket"),
-                            );
-                            if let Ok(v) = hyper::header::HeaderValue::from_str(&accept) {
-                                response
-                                    .headers_mut()
-                                    .insert(hyper::header::SEC_WEBSOCKET_ACCEPT, v);
-                            }
-                            if let Ok(mut slot) = upgrade_tx.lock() {
-                                if let Some(tx) = slot.take() {
-                                    let _ = tx.send(hyper::upgrade::on(request));
-                                }
-                            }
-                            return Ok::<_, std::io::Error>(response);
-                        }
-                        *response.status_mut() = StatusCode::BAD_REQUEST;
-                        return Ok(response);
-                    }
-                    *response.status_mut() = StatusCode::NOT_FOUND;
-                    Ok(response)
-                }
-            });
-        let mut http = hyper::server::conn::http1::Builder::new();
-        http.max_buf_size(16 * 1024);
-        let connection = http.serve_connection(io, service).with_upgrades();
-        let upgraded = async {
-            let on_upgrade = timeout_at(deadline, upgrade_rx).await.ok()?.ok()?;
-            on_upgrade.await.ok()
+        let socket = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            result = server_plain_websocket_upgrade(tcp, deadline) => match result {
+                Ok(socket) => socket,
+                Err(_) => return,
+            },
         };
-        let upgraded = match tokio::join!(upgraded, connection) {
-            (Some(upgraded), _) => upgraded,
-            _ => return,
+        let admitted = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            result = timeout_at(deadline, self.admission_proxy(socket, deadline)) => match result {
+                Ok(Some(admission)) => admission,
+                _ => return,
+            },
         };
-        let socket = PreWebSocket::from_upgraded(upgraded);
-        let Some((socket, principal, verified, authority)) =
-            self.admission_proxy(socket, deadline).await
-        else {
-            return;
-        };
+        let (socket, principal, verified, authority) = admitted;
         self.finish_admitted(
             socket, principal, verified, authority, handshake, shutdown, deadline,
         )
         .await;
-    }
-
-    #[allow(dead_code)]
-    fn ohttp_keys_response(&self) -> Response<Full<Bytes>> {
-        match &self.ohttp {
-            Some(keys) => Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "application/ohttp-keys")
-                .body(Full::new(Bytes::from(keys.encode_public())))
-                .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR)),
-            None => status_response(StatusCode::NOT_FOUND),
-        }
-    }
-
-    #[allow(dead_code)]
-    async fn ohttp_gateway(&self, body: &[u8]) -> Response<Full<Bytes>> {
-        let Some(keys) = self.ohttp.as_ref() else {
-            return status_response(StatusCode::NOT_FOUND);
-        };
-        if let Ok((plain, server)) = super::ohttp::rfc9458::ServerExchange::decapsulate(keys, body)
-        {
-            let req = match super::ohttp::bhttp::decode_request(&plain) {
-                Ok(r) => r,
-                Err(_) => return status_response(StatusCode::BAD_REQUEST),
-            };
-            if !super::http_api::allowed_v2_path(&req.path) {
-                return status_response(StatusCode::FORBIDDEN);
-            }
-            let resp = self.handle_v2_bhttp(&req).await;
-            let encoded = match super::ohttp::bhttp::encode_response(&resp) {
-                Ok(b) => b,
-                Err(_) => return status_response(StatusCode::INTERNAL_SERVER_ERROR),
-            };
-            match server.encapsulate_response(&encoded) {
-                Ok(wire) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "message/ohttp-res")
-                    .body(Full::new(Bytes::from(wire)))
-                    .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR)),
-                Err(_) => status_response(StatusCode::BAD_REQUEST),
-            }
-        } else if let Ok((plain, server)) =
-            super::ohttp::chunked::decapsulate_chunked_request(keys, body)
-        {
-            let req = match super::ohttp::bhttp::decode_request(&plain) {
-                Ok(r) => r,
-                Err(_) => return status_response(StatusCode::BAD_REQUEST),
-            };
-            if !super::http_api::allowed_v2_path(&req.path) {
-                return status_response(StatusCode::FORBIDDEN);
-            }
-            let resp = self.handle_v2_bhttp(&req).await;
-            let encoded = match super::ohttp::bhttp::encode_response(&resp) {
-                Ok(b) => b,
-                Err(_) => return status_response(StatusCode::INTERNAL_SERVER_ERROR),
-            };
-            match server.encapsulate_response(&encoded) {
-                Ok(wire) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "message/ohttp-chunked-res")
-                    .body(Full::new(Bytes::from(wire)))
-                    .unwrap_or_else(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR)),
-                Err(_) => status_response(StatusCode::BAD_REQUEST),
-            }
-        } else {
-            status_response(StatusCode::BAD_REQUEST)
-        }
-    }
-
-    #[allow(dead_code)]
-    async fn handle_v2_bhttp(
-        &self,
-        req: &super::ohttp::bhttp::BhttpRequest,
-    ) -> super::ohttp::bhttp::BhttpResponse {
-        let mut headers = hyper::HeaderMap::new();
-        for field in &req.headers {
-            if let (Ok(name), Ok(value)) = (
-                hyper::header::HeaderName::from_bytes(field.name.as_bytes()),
-                hyper::header::HeaderValue::from_bytes(&field.value),
-            ) {
-                headers.insert(name, value);
-            }
-        }
-        let response = self.dispatch_v2(&req.path, &headers, &req.content).await;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(n, v)| super::ohttp::bhttp::Field {
-                name: n.as_str().to_string(),
-                value: v.as_bytes().to_vec(),
-            })
-            .collect();
-        let content = response
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes().to_vec())
-            .unwrap_or_default();
-        super::ohttp::bhttp::BhttpResponse {
-            status,
-            headers,
-            content,
-        }
-    }
-
-    #[allow(dead_code)]
-    async fn dispatch_v2(
-        &self,
-        path: &str,
-        headers: &hyper::HeaderMap,
-        body: &[u8],
-    ) -> Response<Full<Bytes>> {
-        let Some(identity) = self.identity.as_ref() else {
-            return status_response(StatusCode::SERVICE_UNAVAILABLE);
-        };
-        let pin = crate::intercom::mesh::identity::mesh_id(identity.spki());
-        let auth = match super::http_api::parse_client_auth(headers, self.now()) {
-            Ok(a) => a,
-            Err(status) => return status_response(status),
-        };
-        let Some(root) = self.roots.get(&auth.root) else {
-            return status_response(StatusCode::UNAUTHORIZED);
-        };
-        let Ok(member) = super::manifest::member(root, auth.member.clone(), self.now()) else {
-            return status_response(StatusCode::UNAUTHORIZED);
-        };
-        if !super::http_auth::verify_request(
-            &member.spki,
-            &pin,
-            path,
-            auth.ts_ms,
-            &auth.nonce,
-            body,
-            &auth.sig,
-        ) {
-            return status_response(StatusCode::UNAUTHORIZED);
-        }
-        let device = crate::intercom::mesh::identity::fingerprint(&member.spki);
-        if !self
-            .replay
-            .accept(&device, auth.nonce, auth.ts_ms, self.now())
-        {
-            return status_response(StatusCode::UNAUTHORIZED);
-        }
-        // Build a wire Hello JSON to reuse decode/admit.
-        let hello = super::wire::Hello::decode(tokio_tungstenite::tungstenite::Message::Text(
-            serde_json::json!({
-                "type": "relay_hello",
-                "v": 1,
-                "root": auth.root,
-                "member": super::http_auth::encode_b64(&auth.member),
-            })
-            .to_string()
-            .into(),
-        ));
-        let Some(hello) = hello else {
-            return status_response(StatusCode::UNAUTHORIZED);
-        };
-        let Ok(verified) = self.roots.admit(
-            hello,
-            super::admission::PeerProof::AppSigned { spki: &member.spki },
-            self.now(),
-        ) else {
-            return status_response(StatusCode::UNAUTHORIZED);
-        };
-        let Some(principal) = self.policy.admit(&verified) else {
-            return status_response(StatusCode::UNAUTHORIZED);
-        };
-        let tenant = principal.store_tenant();
-        self.http_leases
-            .refresh(&tenant, verified.device(), Instant::now());
-        let outcome = match path {
-            super::http_api::RPC_PATH => {
-                let Some(request) =
-                    super::wire::Request::decode(tokio_tungstenite::tungstenite::Message::Text(
-                        String::from_utf8_lossy(body).into_owned().into(),
-                    ))
-                else {
-                    return status_response(StatusCode::BAD_REQUEST);
-                };
-                let Some(bound) = self.http_leases.get(&tenant, verified.device()) else {
-                    return status_response(StatusCode::UNAUTHORIZED);
-                };
-                let mut initial = None;
-                match self
-                    .dispatch(request, &bound.lease, &principal, &mut initial)
-                    .await
-                {
-                    Some(outcome) => serde_json::to_vec(&outcome).unwrap_or_default(),
-                    None => return status_response(StatusCode::UNAUTHORIZED),
-                }
-            }
-            super::http_api::ACK_PATH => b"{}".to_vec(),
-            super::http_api::POLL_PATH | super::http_api::STREAM_PATH => b"[]".to_vec(),
-            _ => return status_response(StatusCode::NOT_FOUND),
-        };
-        let sig = match super::http_auth::sign_response(identity, &auth.nonce, 200, &outcome) {
-            Ok(s) => s,
-            Err(_) => return status_response(StatusCode::INTERNAL_SERVER_ERROR),
-        };
-        let mut response = Response::new(Full::new(Bytes::from(outcome)));
-        super::http_api::insert_str(
-            response.headers_mut(),
-            super::http_api::HDR_SPKI.clone(),
-            &super::http_auth::encode_b64(identity.spki()),
-        );
-        super::http_api::insert_str(
-            response.headers_mut(),
-            super::http_api::HDR_RELAY_SIG.clone(),
-            &super::http_auth::encode_b64(&sig),
-        );
-        response
     }
 
     async fn admission_proxy(
@@ -1316,6 +1122,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     ) -> Option<(PreWebSocket, Principal, VerifiedAdmission, bool)> {
         let identity = self.identity.as_ref()?;
         let frame = socket.next().await.ok()?;
+        if socket.early_input().now_or_never().is_some() {
+            let _ = socket.send(wire::protocol_close()).await;
+            return None;
+        }
         let init = super::wire::Init::decode(frame)?;
         let client_nonce = super::app_auth::decode_nonce(&init.client_nonce)?;
         let server_nonce = super::app_auth::random_nonce().ok()?;
@@ -1324,7 +1134,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             &server_nonce,
             identity.spki(),
             &init.authority,
-        );
+        )?;
         let sig = identity
             .sign_domain(super::app_auth::SERVER_AUTH_DOMAIN, &transcript)
             .ok()?;
@@ -1346,6 +1156,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let member_bytes = super::manifest::strict_base64(&hello.member).ok()?;
         let root = self.roots.get(&hello.root)?;
         let kind = hello.presentation_kind.clone().unwrap_or_default();
+        if !kind.is_empty() && kind != "first" && kind != "renew" {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        }
         let device_spki = if kind == "first" {
             crate::intercom::mesh::identity::verify_anywhere(root, &member_bytes, self.now())
                 .ok()
@@ -1368,7 +1182,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             &kind,
             &init.authority,
             hello.authority,
-        );
+        )?;
         if !super::app_auth::verify_ed25519(
             &device_spki,
             super::app_auth::CLIENT_AUTH_DOMAIN,
@@ -1379,7 +1193,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return None;
         }
         if kind == "first" || kind == "renew" {
-            self.handle_restricted_credential(socket, hello, &device_spki, &kind, deadline)
+            self.handle_restricted_credential(socket, hello, &device_spki, kind.as_str(), deadline)
                 .await;
             return None;
         }

@@ -4,6 +4,7 @@ use super::{
     serve::{Limits, Options, RelayServer},
 };
 use crate::intercom::mesh::identity;
+use ring::signature::Ed25519KeyPair;
 use rustls::{pki_types::PrivatePkcs8KeyDer, sign::CertifiedKey, SignatureAlgorithm};
 use serde::Deserialize;
 use std::fs::File;
@@ -26,7 +27,7 @@ pub struct RelayIdentity {
     key: Arc<CertifiedKey>,
     pin: String,
     spki: Vec<u8>,
-    pkcs8: Arc<Vec<u8>>,
+    signing: Arc<Ed25519KeyPair>,
 }
 
 impl RelayIdentity {
@@ -36,12 +37,13 @@ impl RelayIdentity {
         Self::from_pkcs8(pkcs8)
     }
 
-    fn from_pkcs8(pkcs8: Vec<u8>) -> io::Result<Self> {
+    pub(super) fn from_pkcs8(pkcs8: Vec<u8>) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid relay TLS identity");
+        let signing = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| invalid())?;
         let provider = crate::intercom::mesh::pqc_kx::pqc_ring_provider();
         let signing_key = provider
             .key_provider
-            .load_private_key(PrivatePkcs8KeyDer::from(pkcs8.clone()).into())
+            .load_private_key(PrivatePkcs8KeyDer::from(pkcs8).into())
             .map_err(|_| invalid())?;
         let spki = signing_key
             .public_key()
@@ -59,7 +61,7 @@ impl RelayIdentity {
             key,
             pin,
             spki,
-            pkcs8: Arc::new(pkcs8),
+            signing: Arc::new(signing),
         })
     }
 
@@ -73,14 +75,12 @@ impl RelayIdentity {
 
     /// Domain-separated Ed25519 signature over `domain || 0x00 || transcript`.
     pub fn sign_domain(&self, domain: &[u8], transcript: &[u8]) -> io::Result<[u8; 64]> {
-        use ring::signature::Ed25519KeyPair;
-        let key = Ed25519KeyPair::from_pkcs8(&self.pkcs8)
-            .map_err(|_| io::Error::other("invalid relay TLS identity"))?;
         let mut message = Vec::with_capacity(domain.len() + 1 + transcript.len());
         message.extend_from_slice(domain);
         message.push(0);
         message.extend_from_slice(transcript);
-        key.sign(&message)
+        self.signing
+            .sign(&message)
             .as_ref()
             .try_into()
             .map_err(|_| io::Error::other("invalid relay TLS identity"))
@@ -94,7 +94,6 @@ impl RelayIdentity {
         if path.exists() {
             return Self::load(path);
         }
-        use ring::signature::Ed25519KeyPair;
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
             .map_err(|_| io::Error::other("failed to generate Ed25519 relay TLS key"))?;
         let parent = path
@@ -132,8 +131,6 @@ struct Config {
     http_bind: Option<SocketAddr>,
     #[serde(default)]
     transport: Option<String>,
-    #[serde(default)]
-    ohttp_gateway: bool,
     #[serde(default)]
     allow_non_loopback_http: bool,
     sqlite: PathBuf,
@@ -274,7 +271,6 @@ pub struct RelayServeOptions {
     pub transport: Option<String>,
     pub http_bind: Option<String>,
     pub allow_non_loopback_http: bool,
-    pub ohttp_gateway: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -686,9 +682,11 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         limits: Limits::default(),
         plaintext_endpoints: opts.plaintext_endpoints
             || stored.plaintext_endpoints.unwrap_or(false),
+        #[cfg(test)]
+        handshake: None,
     };
     let sqlite_path = dir.join("relay.sqlite3");
-    let mut server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
+    let server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
         .await
         .map_err(|e| format!("relay preparation failed ({}): {e}", sqlite_path.display()))?;
     let transport = opts.transport.as_deref().unwrap_or("rpk");
@@ -697,10 +695,6 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
             "invalid --transport {transport:?}; expected rpk, proxy, or dual"
         ));
     }
-    if opts.ohttp_gateway {
-        return Err("--ohttp-gateway is not available yet".into());
-    }
-    let _ = &mut server;
     let stop = stop_signal().map_err(|e| e.to_string())?;
     let http_bind: SocketAddr = opts
         .http_bind
@@ -849,13 +843,11 @@ async fn serve(path: &Path) -> io::Result<()> {
     let options = Options {
         limits: config.limits,
         plaintext_endpoints: config.plaintext_endpoints,
+        #[cfg(test)]
+        handshake: None,
     };
-    let mut server =
+    let server =
         RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
-    if config.ohttp_gateway {
-        return Err(io::Error::other("ohttp_gateway is not available yet"));
-    }
-    let _ = &mut server;
     let stop = stop_signal()?;
     let transport = config.transport.as_deref().unwrap_or("rpk");
     match transport {
