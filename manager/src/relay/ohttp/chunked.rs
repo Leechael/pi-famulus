@@ -1,4 +1,5 @@
 //! Chunked OHTTP (draft-ietf-ohai-chunked-ohttp).
+#![allow(dead_code)]
 use super::bhttp::{decode_varint, encode_varint, BhttpError};
 use super::key_config::{x25519_private, x25519_public, KeyConfig, KDF_HKDF_SHA256, KEM_X25519};
 use super::rfc9458::{

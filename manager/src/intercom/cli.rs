@@ -303,9 +303,7 @@ pub enum MeshCommand {
         passphrase_file: Option<PathBuf>,
     },
     /// Transfer mesh root authority to a connected member device (root only).
-    TransferRoot {
-        peer: String,
-    },
+    TransferRoot { peer: String },
     /// Demote this machine from mesh root to an ordinary member.
     DemoteRoot {
         #[usage(long = "yes")]
@@ -336,6 +334,14 @@ pub enum MeshRelayCommand {
         url: String,
         #[usage(long)]
         pin: String,
+        #[usage(long)]
+        transport: Option<String>,
+        #[usage(long = "ohttp-relay")]
+        ohttp_relay: Option<String>,
+        #[usage(long = "ohttp-gateway")]
+        ohttp_gateway: Option<String>,
+        #[usage(long = "ohttp-streaming")]
+        ohttp_streaming: Option<String>,
     },
     /// Remove relay configuration and hot-reload.
     Clear,
@@ -423,9 +429,24 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
             }
         }
         MeshCommand::Relay { action } => match action {
-            MeshRelayCommand::Set { url, pin } => {
+            MeshRelayCommand::Set {
+                url,
+                pin,
+                transport,
+                ohttp_relay,
+                ohttp_gateway,
+                ohttp_streaming,
+            } => {
                 should_reload = true;
-                super::mesh::commands::relay_set(home, &url, &pin)?
+                super::mesh::commands::relay_set(
+                    home,
+                    &url,
+                    &pin,
+                    transport.as_deref(),
+                    ohttp_relay.as_deref(),
+                    ohttp_gateway.as_deref(),
+                    ohttp_streaming.as_deref(),
+                )?
             }
             MeshRelayCommand::Clear => {
                 should_reload = true;
@@ -444,7 +465,8 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
                         if json {
                             json!({"configured": true, "valid": false}).to_string()
                         } else {
-                            "relay invalid (use 'pi-famulus mesh relay set <url> --pin <hex>')".into()
+                            "relay invalid (use 'pi-famulus mesh relay set <url> --pin <hex>')"
+                                .into()
                         }
                     }
                     None => {
@@ -569,7 +591,11 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
             "mesh:     {} (listen: {}, lan-discovery: {})",
             m.state,
             if m.listen.is_empty() { "-" } else { &m.listen },
-            if m.lan_discovery.is_empty() { "off" } else { &m.lan_discovery }
+            if m.lan_discovery.is_empty() {
+                "off"
+            } else {
+                &m.lan_discovery
+            }
         ));
         if !m.advertised_addrs.is_empty() {
             lines.push(format!("addrs:    {}", m.advertised_addrs.join(", ")));
@@ -613,7 +639,11 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
         lines.push(format!("peers:    {}", net.peers.len()));
         for p in &net.peers {
             let name = if p.name.is_empty() { "-" } else { &p.name };
-            let addr = if p.address.is_empty() { "-" } else { &p.address };
+            let addr = if p.address.is_empty() {
+                "-"
+            } else {
+                &p.address
+            };
             let kx = if p.tls_kx.is_empty() {
                 String::new()
             } else {
@@ -628,11 +658,17 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
             } else {
                 format!("  err={}", p.reason)
             };
-            lines.push(format!("  {name:<16}  {:<12}  {addr}{kx}{rtt}{err}", p.state));
+            lines.push(format!(
+                "  {name:<16}  {:<12}  {addr}{kx}{rtt}{err}",
+                p.state
+            ));
         }
     }
     if !net.remote_sessions.is_empty() {
-        lines.push(format!("remote:   {} session(s)", net.remote_sessions.len()));
+        lines.push(format!(
+            "remote:   {} session(s)",
+            net.remote_sessions.len()
+        ));
     }
     lines.join("\n")
 }

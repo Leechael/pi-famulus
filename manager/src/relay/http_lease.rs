@@ -1,4 +1,5 @@
 //! Short-TTL HTTP connection leases. Reuses Store ConnectionLease fencing
+#![allow(dead_code)]
 //! without a SQLite schema change.
 use super::policy::Principal;
 use super::store::ConnectionLease;
@@ -13,6 +14,7 @@ pub(crate) const HTTP_LEASE_SWEEP: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub(crate) struct HttpBoundLease {
     pub lease: ConnectionLease,
+    #[allow(dead_code)]
     pub principal: Principal,
     pub expires_at: Instant,
 }
@@ -35,6 +37,7 @@ impl HttpLeaseTable {
             .cloned()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn insert(
         &self,
         tenant: String,

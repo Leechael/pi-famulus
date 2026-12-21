@@ -20,7 +20,7 @@ use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
 use rustls::sign::CertifiedKey;
 use rustls::{
     version::TLS13, CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName,
-    Error as TlsError, HandshakeKind, ServerConfig, SignatureScheme,
+    Error as TlsError, HandshakeKind, RootCertStore, ServerConfig, SignatureScheme,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -132,7 +132,9 @@ impl LocalIdentity {
     }
 
     pub(super) fn endpoint_manifest(
-        &self, rt: &crate::intercom::Runtime, now: u64,
+        &self,
+        rt: &crate::intercom::Runtime,
+        now: u64,
     ) -> Result<Option<(String, String)>, crate::relay::manifest::Invalid> {
         if rt.cfg.endpoints.is_empty() {
             *self.endpoint_manifest.lock().unwrap() = None;
@@ -144,25 +146,25 @@ impl LocalIdentity {
             cached.rows == rows
                 && now >= cached.credential_not_before_ms
                 && now < cached.expires_at_ms
-                && (now.saturating_add(
-                    crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
-                ) < cached.expires_at_ms
+                && (now.saturating_add(crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS)
+                    < cached.expires_at_ms
                     || cached.expires_at_ms == cached.credential_not_after_ms)
         }) {
             return Ok(Some(cached.encoded.clone()));
         }
-        let member = crate::relay::manifest::member(
-            self.root_spki(), self.presentation.clone(), now,
-        )?;
-        let expires_at_ms = member.evidence.not_after_ms.min(now.saturating_add(
-            crate::relay::manifest::ENDPOINT_MANIFEST_LIFETIME_MS,
-        ));
+        let member =
+            crate::relay::manifest::member(self.root_spki(), self.presentation.clone(), now)?;
+        let expires_at_ms = member
+            .evidence
+            .not_after_ms
+            .min(now.saturating_add(crate::relay::manifest::ENDPOINT_MANIFEST_LIFETIME_MS));
         let signed = crate::relay::manifest::Publisher {
             state: self.identity_dir(),
             root: self.root_spki(),
             device: &self.device,
             credential: &self.presentation,
-        }.publish_endpoints(now, rows.clone())?;
+        }
+        .publish_endpoints(now, rows.clone())?;
         let encoded = (base64_encode(&self.presentation), base64_encode(&signed));
         *cache = Some(CachedEndpointManifest {
             rows,
@@ -850,6 +852,13 @@ pub(crate) struct PreWebSocket {
 }
 
 impl PreWebSocket {
+    pub(crate) fn from_upgraded(upgraded: hyper::upgrade::Upgraded) -> Self {
+        Self {
+            io: TokioIo::new(upgraded),
+            role: PreRole::Server,
+        }
+    }
+
     pub(crate) async fn send(&mut self, message: Message) -> Result<(), HandshakeError> {
         match message {
             Message::Text(text) => self.write_frame(0x1, text.as_bytes()).await,
@@ -1148,10 +1157,14 @@ async fn server_websocket_upgrade_on(
         let upgrade_tx = upgrade_tx.clone();
         async move {
             let mut response = Response::new(Empty::<Bytes>::new());
-            let websocket_accept = request.headers().get(SEC_WEBSOCKET_KEY)
+            let websocket_accept = request
+                .headers()
+                .get(SEC_WEBSOCKET_KEY)
                 .filter(|_| valid_websocket_request(&request, path))
                 .and_then(|key| {
-                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        key.as_bytes(),
+                    );
                     hyper::header::HeaderValue::from_str(&accept).ok()
                 });
             let result = if let Some(accept) = websocket_accept {
@@ -1170,7 +1183,9 @@ async fn server_websocket_upgrade_on(
                 *response.status_mut() = StatusCode::BAD_REQUEST;
                 Err(HandshakeError::Protocol)
             };
-            let mut sender = upgrade_tx.lock().map_err(|_| std::io::Error::other("WebSocket upgrade unavailable"))?;
+            let mut sender = upgrade_tx
+                .lock()
+                .map_err(|_| std::io::Error::other("WebSocket upgrade unavailable"))?;
             if let Some(upgrade_tx) = sender.take() {
                 let _ = upgrade_tx.send(result);
             }
@@ -1189,7 +1204,9 @@ async fn server_websocket_upgrade_on(
     // Poll the HTTP handoff in the connection actor; cancellation drops the
     // whole upgrade without spawning a second server task.
     let (upgraded, ()) = tokio::try_join!(upgraded, async {
-        connection.await.map_err(|_| upgrade_transport_error(&tls_failed))
+        connection
+            .await
+            .map_err(|_| upgrade_transport_error(&tls_failed))
     })?;
     Ok(PreWebSocket {
         io: TokioIo::new(upgraded),
@@ -1288,6 +1305,189 @@ pub(crate) async fn dial_pinned_relay_with_kx(
         return Err(HandshakeError::Tls);
     }
     Ok((socket.into_established().await, tls_kx))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn dial_https_relay_with_kx(
+    tcp: TcpStream,
+    server_name: &str,
+    authority: &str,
+    deadline: Instant,
+) -> Result<(MeshStream, String), HandshakeError> {
+    let provider = Arc::new(super::pqc_kx::pqc_ring_provider());
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return Err(HandshakeError::Tls);
+    }
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|_| HandshakeError::Tls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.resumption = Resumption::disabled();
+    config.enable_sni = true;
+    config.enable_early_data = false;
+    let connector = TlsConnector::from(Arc::new(config));
+    let name = ServerName::try_from(server_name.to_string()).map_err(|_| HandshakeError::Tls)?;
+    let stream = timeout_at(deadline, connector.connect(name, tcp))
+        .await
+        .map_err(|_| HandshakeError::Timeout)?
+        .map_err(|_| HandshakeError::Tls)?;
+    let tls_kx = super::pqc_kx::format_kx_group(stream.get_ref().1);
+    let tickets = Arc::new(AtomicU32::new(0));
+    let socket = timeout_at(
+        deadline,
+        client_websocket_upgrade_on(TlsStream::Client(stream), tickets, RELAY_PATH, authority),
+    )
+    .await
+    .map_err(|_| HandshakeError::Timeout)??;
+    Ok((socket.into_established().await, tls_kx))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn server_plain_websocket_upgrade(
+    tcp: TcpStream,
+    deadline: Instant,
+) -> Result<PreWebSocket, HandshakeError> {
+    timeout_at(deadline, server_websocket_upgrade_plain(tcp, RELAY_PATH))
+        .await
+        .map_err(|_| HandshakeError::Timeout)?
+}
+
+async fn server_websocket_upgrade_plain(
+    tcp: TcpStream,
+    path: &'static str,
+) -> Result<PreWebSocket, HandshakeError> {
+    let io = TokioIo::new(tcp);
+    let (upgrade_tx, upgrade_rx) = oneshot::channel();
+    let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
+    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+        let upgrade_tx = upgrade_tx.clone();
+        async move {
+            let mut response = Response::new(Empty::<Bytes>::new());
+            let websocket_accept = request
+                .headers()
+                .get(SEC_WEBSOCKET_KEY)
+                .filter(|_| valid_websocket_request(&request, path))
+                .and_then(|key| {
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        key.as_bytes(),
+                    );
+                    hyper::header::HeaderValue::from_str(&accept).ok()
+                });
+            let result = if let Some(accept) = websocket_accept {
+                *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                response.headers_mut().insert(
+                    CONNECTION,
+                    hyper::header::HeaderValue::from_static("Upgrade"),
+                );
+                response.headers_mut().insert(
+                    UPGRADE,
+                    hyper::header::HeaderValue::from_static("websocket"),
+                );
+                response.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
+                Ok(hyper::upgrade::on(request))
+            } else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                Err(HandshakeError::Protocol)
+            };
+            let mut sender = upgrade_tx
+                .lock()
+                .map_err(|_| std::io::Error::other("WebSocket upgrade unavailable"))?;
+            if let Some(upgrade_tx) = sender.take() {
+                let _ = upgrade_tx.send(result);
+            }
+            Ok::<_, std::io::Error>(response)
+        }
+    });
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.max_buf_size(HELLO_MAX_BYTES);
+    let connection = http.serve_connection(io, service).with_upgrades();
+    let upgraded = async {
+        let on_upgrade = upgrade_rx.await.map_err(|_| HandshakeError::Io)??;
+        on_upgrade.await.map_err(|_| HandshakeError::Protocol)
+    };
+    let (upgraded, ()) = tokio::try_join!(upgraded, async {
+        connection.await.map_err(|_| HandshakeError::Io)
+    })?;
+    Ok(PreWebSocket {
+        io: TokioIo::new(upgraded),
+        role: PreRole::Server,
+    })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) async fn client_plain_websocket_upgrade(
+    tcp: TcpStream,
+    authority: &str,
+    deadline: Instant,
+) -> Result<MeshStream, HandshakeError> {
+    let socket = timeout_at(
+        deadline,
+        client_websocket_upgrade_plain(tcp, RELAY_PATH, authority),
+    )
+    .await
+    .map_err(|_| HandshakeError::Timeout)??;
+    Ok(socket.into_established().await)
+}
+
+#[cfg(test)]
+async fn client_websocket_upgrade_plain(
+    tcp: TcpStream,
+    path: &'static str,
+    host: &str,
+) -> Result<PreWebSocket, HandshakeError> {
+    let io = TokioIo::new(tcp);
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(HELLO_MAX_BYTES)
+        .handshake::<_, Empty<Bytes>>(io)
+        .await
+        .map_err(|_| HandshakeError::Protocol)?;
+    let _connection = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    }));
+    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .version(Version::HTTP_11)
+        .header(HOST, host)
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header(SEC_WEBSOCKET_VERSION, "13")
+        .header(SEC_WEBSOCKET_KEY, &key)
+        .body(Empty::new())
+        .map_err(|_| HandshakeError::Protocol)?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| HandshakeError::Io)?;
+    let expected_accept =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS
+        || response.version() != Version::HTTP_11
+        || !header_contains_token(response.headers().get(CONNECTION), "upgrade")
+        || !header_contains_token(response.headers().get(UPGRADE), "websocket")
+        || response
+            .headers()
+            .get(SEC_WEBSOCKET_ACCEPT)
+            .is_none_or(|value| value.as_bytes() != expected_accept.as_bytes())
+        || response.headers().contains_key(SEC_WEBSOCKET_PROTOCOL)
+        || response.headers().contains_key(&SEC_WEBSOCKET_EXTENSIONS)
+    {
+        return Err(HandshakeError::Protocol);
+    }
+    let upgraded = hyper::upgrade::on(response)
+        .await
+        .map_err(|_| HandshakeError::Protocol)?;
+    Ok(PreWebSocket {
+        io: TokioIo::new(upgraded),
+        role: PreRole::Client,
+    })
 }
 
 fn application_websocket_config() -> WebSocketConfig {

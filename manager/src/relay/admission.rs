@@ -44,6 +44,22 @@ pub(super) struct Roots(HashMap<String, Vec<u8>>);
 #[derive(Debug)]
 pub(super) struct Unauthenticated;
 
+/// Cryptographic peer identity presented at admission. `AppSigned` is only
+/// constructed after the application-layer signature has already verified.
+pub(super) enum PeerProof<'a> {
+    TlsRpk(&'a VerifiedRelayPeer),
+    AppSigned { spki: &'a [u8] },
+}
+
+impl PeerProof<'_> {
+    pub(super) fn spki(&self) -> &[u8] {
+        match self {
+            Self::TlsRpk(peer) => peer.spki(),
+            Self::AppSigned { spki } => spki,
+        }
+    }
+}
+
 impl Roots {
     pub(super) fn new(keys: Vec<Vec<u8>>) -> Result<Self, Unauthenticated> {
         if keys.is_empty()
@@ -67,19 +83,19 @@ impl Roots {
     pub(super) fn admit(
         &self,
         hello: Hello,
-        peer: &VerifiedRelayPeer,
+        proof: PeerProof<'_>,
         now: u64,
     ) -> Result<VerifiedAdmission, Unauthenticated> {
-        let tls_spki = peer.spki();
+        let peer_spki = proof.spki();
         let root = self.get(&hello.root).ok_or(Unauthenticated)?;
         let signed_bytes = strict_base64(&hello.member).map_err(|_| Unauthenticated)?;
         let member = member(root, signed_bytes, now).map_err(|_| Unauthenticated)?;
-        if member.spki != tls_spki {
+        if member.spki != peer_spki {
             return Err(Unauthenticated);
         }
         Ok(VerifiedAdmission {
             root: hello.root,
-            device: identity::fingerprint(tls_spki),
+            device: identity::fingerprint(peer_spki),
             member: member.evidence,
         })
     }

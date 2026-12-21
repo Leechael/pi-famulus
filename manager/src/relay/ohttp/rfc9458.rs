@@ -1,4 +1,5 @@
 //! RFC 9458 Oblivious HTTP request/response encapsulation.
+#![allow(dead_code)]
 use super::key_config::{
     x25519_private, x25519_public, KeyConfig, AEAD_AES128_GCM, AEAD_AES256_GCM,
     AEAD_CHACHA20POLY1305, KDF_HKDF_SHA256, KEM_X25519,
@@ -132,6 +133,7 @@ fn aead_open(
     Ok(plain.to_vec())
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_header(enc_request: &[u8]) -> Result<(u8, u16, u16, u16, &[u8], &[u8]), OhttpError> {
     if enc_request.len() < HDR_LEN + X25519_ENC_LEN + 16 {
         return Err(OhttpError::Invalid);
@@ -157,12 +159,14 @@ fn build_header(key_id: u8, kem_id: u16, kdf_id: u16, aead_id: u16) -> [u8; HDR_
     hdr
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SenderHpke {
     Aes128(AeadCtxS<AesGcm128, HkdfSha256, X25519HkdfSha256>),
     Aes256(AeadCtxS<AesGcm256, HkdfSha256, X25519HkdfSha256>),
     ChaCha(AeadCtxS<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ReceiverHpke {
     Aes128(AeadCtxR<AesGcm128, HkdfSha256, X25519HkdfSha256>),
     Aes256(AeadCtxR<AesGcm256, HkdfSha256, X25519HkdfSha256>),

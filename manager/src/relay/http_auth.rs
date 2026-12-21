@@ -1,4 +1,5 @@
 //! Per-request Ed25519 authentication for HTTP v2 and OHTTP inner requests.
+#![allow(dead_code)]
 use super::config::RelayIdentity;
 use crate::intercom::mesh::identity::DeviceIdentity;
 use crate::intercom::mesh::{handshake, identity};
@@ -12,6 +13,7 @@ pub(crate) const NONCE_LEN: usize = 16;
 pub(crate) const CLOCK_SKEW_MS: u64 = identity::SKEW_MS;
 const REPLAY_CAP: usize = 65_536;
 
+#[allow(dead_code)]
 pub(crate) fn random_nonce() -> Result<[u8; NONCE_LEN], ()> {
     let mut nonce = [0_u8; NONCE_LEN];
     SystemRandom::new().fill(&mut nonce).map_err(|_| ())?;

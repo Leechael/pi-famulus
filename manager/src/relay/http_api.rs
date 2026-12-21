@@ -1,4 +1,5 @@
 //! HTTP v2 paths for proxy / OHTTP origin handling.
+#![allow(dead_code)]
 use super::http_auth::{self, CLOCK_SKEW_MS, NONCE_LEN};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, StatusCode};
@@ -10,9 +11,13 @@ pub(crate) const ACK_PATH: &str = "/relay/v2/ack";
 pub(crate) const WS_PATH: &str = "/relay/v1";
 pub(crate) const OHTTP_KEYS_PATH: &str = "/.well-known/ohttp-gateway";
 pub(crate) const OHTTP_POST_PATH: &str = "/ohttp";
+#[allow(dead_code)]
 pub(crate) const STREAM_CHUNK: usize = 16 * 1024;
+#[allow(dead_code)]
 pub(crate) const STREAM_BUDGET: usize = 4 * 1024 * 1024;
+#[allow(dead_code)]
 pub(crate) const POLL_BUDGET: usize = 900 * 1024;
+#[allow(dead_code)]
 pub(crate) const POLL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub(crate) static HDR_ROOT: HeaderName = HeaderName::from_static("x-relay-root");
@@ -31,6 +36,7 @@ pub(crate) struct HttpClientAuth {
     pub ts_ms: u64,
     pub nonce: [u8; NONCE_LEN],
     pub sig: Vec<u8>,
+    #[allow(dead_code)]
     pub lease_id: Option<String>,
 }
 
@@ -73,6 +79,7 @@ pub(crate) fn allowed_v2_path(path: &str) -> bool {
     matches!(path, RPC_PATH | STREAM_PATH | POLL_PATH | ACK_PATH)
 }
 
+#[allow(dead_code)]
 pub(crate) fn method_ok(method: &Method, path: &str) -> bool {
     match path {
         OHTTP_KEYS_PATH => method == Method::GET,

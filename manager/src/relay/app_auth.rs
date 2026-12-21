@@ -1,4 +1,5 @@
 //! Application-layer bidirectional Challenge-Response for proxy / HTTPS-WS.
+#![allow(dead_code)]
 //! Domain-separated Ed25519 proofs; never trusts reverse-proxy identity headers.
 use crate::intercom::mesh::{handshake, identity};
 use ring::rand::{SecureRandom, SystemRandom};

@@ -178,6 +178,7 @@ fn npk(kem_id: u16) -> Option<usize> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn x25519_public(
     bytes: &[u8],
 ) -> Result<<X25519HkdfSha256 as KemTrait>::PublicKey, KeyConfigError> {

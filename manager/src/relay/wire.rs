@@ -1,7 +1,10 @@
 use super::store::{
     ConnectionLease, DeliveryAttempt, DirectorySnapshot, MessageStatus, ReceiptAttempt, StoreError,
 };
-use super::{endpoint, submission::{Routing, Submission}};
+use super::{
+    endpoint,
+    submission::{Routing, Submission},
+};
 use crate::intercom::mesh::handshake::base64_encode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -127,7 +130,10 @@ pub(crate) struct Listed {
     pub online: Vec<String>,
 }
 
-pub(crate) fn list(snapshot: DirectorySnapshot, visible: impl Fn(&super::store::ManifestEvidence) -> bool) -> Vec<Listed> {
+pub(crate) fn list(
+    snapshot: DirectorySnapshot,
+    visible: impl Fn(&super::store::ManifestEvidence) -> bool,
+) -> Vec<Listed> {
     let mut online: HashMap<_, Vec<_>> = HashMap::new();
     for row in snapshot.sessions {
         online.entry(row.owner_device_id).or_default().push(row.id);
@@ -351,6 +357,8 @@ pub(crate) struct Hello {
     pub(crate) presentation_kind: Option<String>,
     #[serde(default)]
     pub(crate) authority: bool,
+    #[serde(default)]
+    pub(crate) auth_sig: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -388,6 +396,63 @@ impl Ready<'_> {
             v: VERSION,
             root,
             device: lease.device_id(),
+        })
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Init {
+    #[serde(rename = "type")]
+    kind: InitKind,
+    v: u8,
+    pub(crate) client_nonce: String,
+    pub(crate) authority: String,
+}
+
+#[derive(Clone, Deserialize)]
+enum InitKind {
+    #[serde(rename = "relay_init")]
+    RelayInit,
+}
+
+impl Init {
+    pub(crate) fn decode(frame: Message) -> Option<Self> {
+        let Message::Text(text) = frame else {
+            return None;
+        };
+        let init: Self = serde_json::from_str(&text).ok()?;
+        match init.kind {
+            InitKind::RelayInit
+                if init.v == VERSION
+                    && !init.authority.is_empty()
+                    && init.authority.len() <= 256 =>
+            {
+                Some(init)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Challenge<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    v: u8,
+    server_nonce: &'a str,
+    relay_spki: &'a str,
+    sig: &'a str,
+}
+
+impl Challenge<'_> {
+    pub(crate) fn frame(server_nonce: &str, relay_spki: &str, sig: &str) -> Option<Message> {
+        frame(&Challenge {
+            kind: "relay_challenge",
+            v: VERSION,
+            server_nonce,
+            relay_spki,
+            sig,
         })
     }
 }

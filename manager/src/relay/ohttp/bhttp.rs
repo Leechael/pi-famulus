@@ -1,4 +1,5 @@
 //! Binary HTTP (RFC 9292) known-length and indeterminate-length codecs.
+#![allow(dead_code)]
 use std::collections::HashMap;
 
 const KNOWN_REQUEST: u64 = 0;
@@ -313,6 +314,7 @@ fn decode_indet_response(input: &mut &[u8]) -> Result<BhttpResponse, BhttpError>
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn header_map(fields: &[Field]) -> HashMap<String, Vec<u8>> {
     fields
         .iter()

@@ -1,7 +1,8 @@
 use super::identity::{
-    encode_invite_peer, encode_invite_relay, encode_root_pubkey, fingerprint, forget_mesh,
-    hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints, restore_root,
-    root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
+    encode_invite_peer, encode_invite_relay_transport, encode_root_pubkey, fingerprint,
+    forget_mesh, hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints,
+    restore_root, root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority,
+    RootBackup,
 };
 use crate::intercom::config::Config;
 use serde_json::json;
@@ -364,7 +365,11 @@ pub fn invite_with_options(
     }
     if !no_relay {
         if let Some(crate::intercom::config::RelaySection::Valid(relay)) = &config.relay {
-            peer_hints.push(encode_invite_relay(relay.url(), relay.key()));
+            peer_hints.push(encode_invite_relay_transport(
+                relay.url(),
+                relay.key(),
+                relay.transport(),
+            ));
         }
     }
     let mut authority =
@@ -738,24 +743,39 @@ pub fn pubkey(config: &Config, format: &str, out: Option<&Path>) -> Result<Comma
             std::fs::write(path, &loaded.root_spki).map_err(|e| e.to_string())?;
             Ok(CommandOutput::line(format!("wrote {}", path.display())))
         }
-        other => Err(format!("unknown format {other:?}; expected text, hex, or der")),
+        other => Err(format!(
+            "unknown format {other:?}; expected text, hex, or der"
+        )),
     }
 }
 
 pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
+    normalize_relay_url_for(raw, "rpk")
+}
+
+fn normalize_relay_url_for(raw: &str, transport: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("relay URL is required (e.g. wss://relay.example.com:7443)".into());
     }
+    let default_scheme = if transport == "ohttp" { "https" } else { "wss" };
     let with_scheme = if trimmed.contains("://") {
-        trimmed.to_string()
+        let mut s = trimmed.to_string();
+        if transport != "ohttp" && s.starts_with("https://") {
+            s = format!("wss://{}", s.trim_start_matches("https://"));
+        }
+        s
     } else {
-        format!("wss://{trimmed}")
+        format!("{default_scheme}://{trimmed}")
     };
-    let mut url = reqwest::Url::parse(&with_scheme)
-        .map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
-    if url.scheme() != "wss" {
-        return Err(format!("relay URL must use wss:// (got {}://)", url.scheme()));
+    let mut url =
+        reqwest::Url::parse(&with_scheme).map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
+    let expected_scheme = if transport == "ohttp" { "https" } else { "wss" };
+    if url.scheme() != expected_scheme {
+        return Err(format!(
+            "relay URL must use {expected_scheme}:// (got {}://)",
+            url.scheme()
+        ));
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err(format!("relay URL {raw:?} is missing a host"));
@@ -769,28 +789,65 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err("relay URL must not contain query parameters or fragments".into());
     }
+    let expected_path = if transport == "ohttp" {
+        "/relay/v2"
+    } else {
+        "/relay/v1"
+    };
     if url.path().is_empty() || url.path() == "/" {
-        url.set_path("/relay/v1");
-    } else if url.path() != "/relay/v1" {
+        url.set_path(expected_path);
+    } else if url.path() != expected_path
+        && !(transport == "ohttp" && url.path().starts_with("/relay/v2/"))
+    {
         return Err(format!(
-            "relay URL path must be /relay/v1 (got {:?})",
+            "relay URL path must be {expected_path} (got {:?})",
             url.path()
         ));
     }
     Ok(url.into())
 }
 
-pub fn relay_set(home: &Path, raw_url: &str, pin: &str) -> Result<CommandOutput, String> {
-    let url = normalize_relay_url(raw_url)?;
+pub fn relay_set(
+    home: &Path,
+    raw_url: &str,
+    pin: &str,
+    transport: Option<&str>,
+    ohttp_relay: Option<&str>,
+    ohttp_gateway: Option<&str>,
+    ohttp_streaming: Option<&str>,
+) -> Result<CommandOutput, String> {
+    let transport = transport.unwrap_or("rpk");
+    if !matches!(transport, "rpk" | "https" | "ohttp") {
+        return Err("relay --transport must be rpk, https, or ohttp".into());
+    }
+    let url = normalize_relay_url_for(raw_url, transport)?;
     let pin = pin.trim().to_ascii_lowercase();
     if !is_fingerprint(&pin) {
         return Err("relay --pin must be a 64-character hex SHA-256 SPKI fingerprint".into());
     }
+    let mut relay = json!({ "url": url, "key": pin });
+    if transport != "rpk" {
+        relay["transport"] = json!(transport);
+    }
+    if let Some(v) = ohttp_relay {
+        relay["ohttpRelay"] = json!(v);
+    }
+    if let Some(v) = ohttp_gateway {
+        relay["ohttpGateway"] = json!(v);
+    }
+    if let Some(v) = ohttp_streaming {
+        if !matches!(v, "auto" | "chunked" | "poll") {
+            return Err("--ohttp-streaming must be auto, chunked, or poll".into());
+        }
+        relay["ohttpStreaming"] = json!(v);
+    }
     update_config_messaging(home, |messaging| {
-        messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+        messaging.insert("relay".into(), relay);
         Ok(())
     })?;
-    Ok(CommandOutput::line(format!("configured relay {url} (pin {pin})")))
+    Ok(CommandOutput::line(format!(
+        "configured relay {url} (pin {pin}, transport {transport})"
+    )))
 }
 
 pub fn relay_clear(home: &Path) -> Result<CommandOutput, String> {
@@ -816,7 +873,8 @@ pub fn revoke(
             .map_err(|error| error.to_string())?;
         return Ok(CommandOutput::line(format!("revoked invite {invite_id}")));
     }
-    let device = device.ok_or_else(|| "device name, fingerprint, or --invite is required".to_string())?;
+    let device =
+        device.ok_or_else(|| "device name, fingerprint, or --invite is required".to_string())?;
     let wanted = authority.resolve_member_fingerprint(device)?;
     if wanted == fingerprint(loaded.device.spki()) {
         return Err("refusing to revoke this machine's device".into());
@@ -864,7 +922,11 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
                 .collect();
             lines.push(format!(
                 "recorded    {:<16}  fp={}  addrs={}",
-                if peer.name.is_empty() { "-" } else { &peer.name },
+                if peer.name.is_empty() {
+                    "-"
+                } else {
+                    &peer.name
+                },
                 fp,
                 if addrs.is_empty() {
                     "-".into()
@@ -907,7 +969,9 @@ pub fn peers_add(home: &Path, addr: &str) -> Result<CommandOutput, String> {
     if added {
         Ok(CommandOutput::line(format!("added peer {addr}")))
     } else {
-        Ok(CommandOutput::line(format!("peer {addr} already configured")))
+        Ok(CommandOutput::line(format!(
+            "peer {addr} already configured"
+        )))
     }
 }
 
@@ -935,9 +999,7 @@ pub fn peers_rm(home: &Path, config: &Config, addr: &str) -> Result<CommandOutpu
     })?;
     let book = super::peers::load_peers(&config.state_dir);
     for peer in &book.peers {
-        if peer.addresses.iter().any(|a| a.addr == addr)
-            || peer.last_ip.as_deref() == Some(addr)
-        {
+        if peer.addresses.iter().any(|a| a.addr == addr) || peer.last_ip.as_deref() == Some(addr) {
             let _ = super::peers::remove_peer(&config.state_dir, &peer.fingerprint);
             removed = true;
         }
@@ -1119,7 +1181,14 @@ mod tests {
 
         let backup_dir = temp("backup");
         let backup_path = backup_dir.join("root.backup");
-        export_root(&root_cfg, backup_path.to_str().unwrap(), "correct horse", false, now).unwrap();
+        export_root(
+            &root_cfg,
+            backup_path.to_str().unwrap(),
+            "correct horse",
+            false,
+            now,
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1460,7 +1529,9 @@ mod tests {
             let link = temp("link").join("root.link");
             std::os::unix::fs::symlink(&key, &link).unwrap();
             let before = std::fs::read(&key).unwrap();
-            assert!(export_root(&cfg, link.to_str().unwrap(), "twelve chars!!", false, now).is_err());
+            assert!(
+                export_root(&cfg, link.to_str().unwrap(), "twelve chars!!", false, now).is_err()
+            );
             assert_eq!(std::fs::read(&key).unwrap(), before);
         }
         let secret = format!("{:?}", invite(&cfg, None, false, now).unwrap());
@@ -1603,7 +1674,8 @@ mod tests {
                 eprintln!("skip: re-export failure via 0o555 does not apply as root");
             } else {
                 std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o555)).unwrap();
-                let failed = export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!", false, now);
+                let failed =
+                    export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!", false, now);
                 std::fs::set_permissions(&bak, mode).unwrap();
                 assert!(failed.is_err());
             }
@@ -1755,15 +1827,32 @@ mod tests {
             .unwrap(),
         ));
         create(&root_cfg, Some("root-node"), now).unwrap();
-        let token = invite_with_options(&root_cfg, Some("1h"), Some("192.168.1.50:7447"), false, false, now)
-            .unwrap()
-            .stdout;
+        let token = invite_with_options(
+            &root_cfg,
+            Some("1h"),
+            Some("192.168.1.50:7447"),
+            false,
+            false,
+            now,
+        )
+        .unwrap()
+        .stdout;
 
         let leaf_home = temp("sc-leaf-home");
         let leaf_cfg = config_at(&leaf_home);
-        let out = join_with_home(Some(&leaf_home), &leaf_cfg, &token, Some("leaf-node"), now).unwrap();
-        assert!(out.stdout.contains("recorded 1 peer address(es) from invite"), "{}", out.stdout);
-        assert!(out.stdout.contains("configured relay from invite"), "{}", out.stdout);
+        let out =
+            join_with_home(Some(&leaf_home), &leaf_cfg, &token, Some("leaf-node"), now).unwrap();
+        assert!(
+            out.stdout
+                .contains("recorded 1 peer address(es) from invite"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("configured relay from invite"),
+            "{}",
+            out.stdout
+        );
 
         let book = super::super::peers::load_peers(&leaf_cfg.state_dir);
         assert_eq!(book.peers.len(), 1);
@@ -1772,8 +1861,12 @@ mod tests {
         assert_eq!(book.peers[0].addresses[0].source, "invite");
 
         let saved_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved_cfg["messaging"]["relay"]["url"], "wss://relay.example.com:7443/relay/v1");
+            serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved_cfg["messaging"]["relay"]["url"],
+            "wss://relay.example.com:7443/relay/v1"
+        );
         assert_eq!(saved_cfg["messaging"]["relay"]["key"], pin);
     }
 
