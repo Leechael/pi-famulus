@@ -32,22 +32,27 @@ fn signed_message(domain: &[u8], transcript: &[u8]) -> Vec<u8> {
     message
 }
 
+fn put_len(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&bytes[..usize::from(len)]);
+}
+
 pub(crate) fn server_transcript(
     client_nonce: &[u8],
     server_nonce: &[u8],
     relay_spki: &[u8],
-    authority: &str,
+    host: &str,
 ) -> Vec<u8> {
-    let mut transcript = Vec::with_capacity(
-        client_nonce.len() + server_nonce.len() + relay_spki.len() + authority.len(),
-    );
-    transcript.extend_from_slice(client_nonce);
-    transcript.extend_from_slice(server_nonce);
-    transcript.extend_from_slice(relay_spki);
-    transcript.extend_from_slice(authority.as_bytes());
+    let mut transcript = Vec::new();
+    put_len(&mut transcript, client_nonce);
+    put_len(&mut transcript, server_nonce);
+    put_len(&mut transcript, relay_spki);
+    put_len(&mut transcript, host.as_bytes());
     transcript
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn client_transcript(
     client_nonce: &[u8],
     server_nonce: &[u8],
@@ -55,24 +60,18 @@ pub(crate) fn client_transcript(
     root: &str,
     member_digest: &[u8; 32],
     presentation_kind: &str,
-    authority: &str,
+    host: &str,
+    mesh_root: bool,
 ) -> Vec<u8> {
-    let mut transcript = Vec::with_capacity(
-        client_nonce.len()
-            + server_nonce.len()
-            + relay_spki.len()
-            + root.len()
-            + member_digest.len()
-            + presentation_kind.len()
-            + authority.len(),
-    );
-    transcript.extend_from_slice(client_nonce);
-    transcript.extend_from_slice(server_nonce);
-    transcript.extend_from_slice(relay_spki);
-    transcript.extend_from_slice(root.as_bytes());
-    transcript.extend_from_slice(member_digest);
-    transcript.extend_from_slice(presentation_kind.as_bytes());
-    transcript.extend_from_slice(authority.as_bytes());
+    let mut transcript = Vec::new();
+    put_len(&mut transcript, client_nonce);
+    put_len(&mut transcript, server_nonce);
+    put_len(&mut transcript, relay_spki);
+    put_len(&mut transcript, root.as_bytes());
+    put_len(&mut transcript, member_digest);
+    put_len(&mut transcript, presentation_kind.as_bytes());
+    put_len(&mut transcript, host.as_bytes());
+    transcript.push(u8::from(mesh_root));
     transcript
 }
 
@@ -162,6 +161,7 @@ mod tests {
             &digest,
             "",
             "relay.example.com",
+            false,
         );
         let sig = device.sign_domain(CLIENT_AUTH_DOMAIN, &transcript).unwrap();
         assert!(verify_ed25519(
@@ -178,6 +178,7 @@ mod tests {
             &digest,
             "",
             "evil.example.com",
+            false,
         );
         assert!(!verify_ed25519(
             device.spki(),
@@ -193,7 +194,24 @@ mod tests {
             &member_digest(b"other"),
             "",
             "relay.example.com",
+            false,
         );
+        let flipped_role = client_transcript(
+            &client_nonce,
+            &server_nonce,
+            &relay_spki,
+            "aabb",
+            &digest,
+            "",
+            "relay.example.com",
+            true,
+        );
+        assert!(!verify_ed25519(
+            device.spki(),
+            CLIENT_AUTH_DOMAIN,
+            &flipped_role,
+            &sig
+        ));
         assert!(!verify_ed25519(
             device.spki(),
             CLIENT_AUTH_DOMAIN,

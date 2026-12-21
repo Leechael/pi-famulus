@@ -107,15 +107,7 @@ impl RelayConfig {
 
     fn valid(&self) -> bool {
         let transport = self.transport();
-        if !matches!(transport, "rpk" | "https" | "ohttp") {
-            return false;
-        }
-        if transport == "ohttp"
-            && self
-                .ohttp_relay
-                .as_ref()
-                .is_none_or(|u| reqwest::Url::parse(u).is_err())
-        {
+        if !matches!(transport, "rpk" | "https") {
             return false;
         }
         if !matches!(self.ohttp_streaming(), "auto" | "chunked" | "poll") {
@@ -123,14 +115,8 @@ impl RelayConfig {
         }
         super::mesh::identity::is_fingerprint(&self.key)
             && reqwest::Url::parse(&self.url).is_ok_and(|url| {
-                let scheme_ok = match transport {
-                    "ohttp" => url.scheme() == "https",
-                    _ => url.scheme() == "wss",
-                };
-                let path_ok = match transport {
-                    "ohttp" => url.path() == "/relay/v2" || url.path().starts_with("/relay/v2/"),
-                    _ => url.path() == "/relay/v1",
-                };
+                let scheme_ok = url.scheme() == "wss";
+                let path_ok = url.path() == "/relay/v1";
                 scheme_ok
                     && url.host_str().is_some()
                     && url.port_or_known_default().is_some_and(|port| port != 0)

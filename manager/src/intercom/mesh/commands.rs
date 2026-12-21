@@ -498,7 +498,13 @@ pub fn join_with_home(
             let pin = pin.clone();
             if update_config_messaging(home, |messaging| {
                 if !messaging.contains_key("relay") {
-                    messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+                    let mut relay = json!({ "url": url, "key": pin });
+                    if let Some(transport) = &hints.relay_transport {
+                        if transport != "rpk" {
+                            relay["transport"] = json!(transport);
+                        }
+                    }
+                    messaging.insert("relay".into(), relay);
                 }
                 Ok(())
             })
@@ -817,8 +823,11 @@ pub fn relay_set(
     ohttp_streaming: Option<&str>,
 ) -> Result<CommandOutput, String> {
     let transport = transport.unwrap_or("rpk");
-    if !matches!(transport, "rpk" | "https" | "ohttp") {
-        return Err("relay --transport must be rpk, https, or ohttp".into());
+    if transport == "ohttp" {
+        return Err("ohttp transport is not available yet; use rpk or https".into());
+    }
+    if !matches!(transport, "rpk" | "https") {
+        return Err("relay --transport must be rpk or https".into());
     }
     let url = normalize_relay_url_for(raw_url, transport)?;
     let pin = pin.trim().to_ascii_lowercase();

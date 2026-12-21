@@ -386,11 +386,13 @@ impl Client {
         device: &DeviceIdentity,
         credential: &[u8],
         presentation_kind: &str,
+        https: bool,
     ) -> Result<Vec<u8>, OnboardingError> {
         let deadline = Instant::now() + Duration::from_secs(12);
         let authority_host = url
             .as_str()
             .strip_prefix("wss://")
+            .or_else(|| url.as_str().strip_prefix("https://"))
             .and_then(|s| s.strip_suffix(url.path()))
             .ok_or(OnboardingError::Transport)?;
         timeout_at(deadline, async {
@@ -404,8 +406,28 @@ impl Client {
             let tcp = TcpStream::connect((host, port))
                 .await
                 .map_err(|_| OnboardingError::Transport)?;
-            let (mut ws, _tls_kx) =
-                dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
+            let mut ws = if https {
+                let (mut ws, _) = dial_https_relay_with_kx(tcp, host, authority_host, deadline)
+                    .await
+                    .map_err(|_| OnboardingError::Transport)?;
+                app_auth_hello(
+                    &mut ws,
+                    pin,
+                    root,
+                    device,
+                    credential,
+                    false,
+                    authority_host,
+                    Some(presentation_kind),
+                )
+                .await
+                .map_err(|err| match err {
+                    DialError::Pin => OnboardingError::Pin,
+                    _ => OnboardingError::Transport,
+                })?;
+                ws
+            } else {
+                let (ws, _) = dial_pinned_relay_with_kx(tcp, device, pin, authority_host, deadline)
                     .await
                     .map_err(|err| {
                         if matches!(err, HandshakeError::UnexpectedPeer) {
@@ -414,19 +436,22 @@ impl Client {
                             OnboardingError::Transport
                         }
                     })?;
-            let root_fp = identity::fingerprint(root);
-            ws.send(
-                wire::frame(&serde_json::json!({
-                    "type": "relay_hello",
-                    "v": VERSION,
-                    "root": root_fp,
-                    "member": base64_encode(credential),
-                    "presentation_kind": presentation_kind,
-                }))
-                .ok_or(OnboardingError::Transport)?,
-            )
-            .await
-            .map_err(|_| OnboardingError::Transport)?;
+                let root_fp = identity::fingerprint(root);
+                let mut ws = ws;
+                ws.send(
+                    wire::frame(&serde_json::json!({
+                        "type": "relay_hello",
+                        "v": VERSION,
+                        "root": root_fp,
+                        "member": base64_encode(credential),
+                        "presentation_kind": presentation_kind,
+                    }))
+                    .ok_or(OnboardingError::Transport)?,
+                )
+                .await
+                .map_err(|_| OnboardingError::Transport)?;
+                ws
+            };
             #[derive(Deserialize)]
             #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
             enum CredentialReply {
@@ -641,7 +666,7 @@ impl Client {
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
-async fn app_authenticated(
+async fn app_auth_hello(
     ws: &mut MeshStream,
     pin: [u8; 32],
     root: &[u8],
@@ -650,7 +675,7 @@ async fn app_authenticated(
     authority: bool,
     authority_host: &str,
     presentation_kind: Option<&str>,
-) -> Result<(), DialError> {
+) -> Result<String, DialError> {
     let client_nonce = super::app_auth::random_nonce().map_err(|_| DialError::Transport)?;
     ws.send(
         super::wire::frame(&serde_json::json!({
@@ -708,6 +733,7 @@ async fn app_authenticated(
         &super::app_auth::member_digest(credential),
         kind,
         authority_host,
+        authority,
     );
     let mut msg = Vec::new();
     msg.extend_from_slice(super::app_auth::CLIENT_AUTH_DOMAIN);
@@ -728,6 +754,31 @@ async fn app_authenticated(
     ws.send(super::wire::frame(&hello).ok_or(DialError::Admission)?)
         .await
         .map_err(|_| DialError::Transport)?;
+    Ok(root_fp)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+async fn app_authenticated(
+    ws: &mut MeshStream,
+    pin: [u8; 32],
+    root: &[u8],
+    device: &DeviceIdentity,
+    credential: &[u8],
+    authority: bool,
+    authority_host: &str,
+    presentation_kind: Option<&str>,
+) -> Result<(), DialError> {
+    let root_fp = app_auth_hello(
+        ws,
+        pin,
+        root,
+        device,
+        credential,
+        authority,
+        authority_host,
+        presentation_kind,
+    )
+    .await?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Ready {

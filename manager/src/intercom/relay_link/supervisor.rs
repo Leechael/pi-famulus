@@ -238,6 +238,10 @@ async fn open(
             ))
         }
     };
+    let https = matches!(
+        &rt.cfg.relay,
+        Some(crate::intercom::config::RelaySection::Valid(r)) if r.transport() == "https"
+    );
     let now =
         e2ee::local_now(rt).map_err(|_| Failure::Local("private ingress ledger unavailable"))?;
     if loaded.kind == identity::CredentialKind::First {
@@ -257,6 +261,7 @@ async fn open(
             &loaded.device,
             loaded.presentation.as_bytes(),
             "first",
+            https,
         )
         .await
         .map_err(|e| match e {
@@ -314,6 +319,7 @@ async fn open(
             &loaded.device,
             loaded.presentation.as_bytes(),
             "renew",
+            https,
         )
         .await
         .map_err(|e| match e {
@@ -399,25 +405,6 @@ async fn open(
         "https" => {
             Client::dial_https_with_authority(url, pin, &p.root, &p.device, &p.credential, is_root)
                 .await
-        }
-        "ohttp" => {
-            let (ohttp_relay, ohttp_gateway) = match &rt.cfg.relay {
-                Some(crate::intercom::config::RelaySection::Valid(r)) => (
-                    r.ohttp_relay().map(str::to_string),
-                    r.ohttp_gateway().map(str::to_string),
-                ),
-                _ => (None, None),
-            };
-            Client::dial_ohttp(
-                url,
-                pin,
-                &p.root,
-                &p.device,
-                &p.credential,
-                ohttp_relay.as_deref(),
-                ohttp_gateway.as_deref(),
-            )
-            .await
         }
         _ => {
             Client::dial_with_authority(url, pin, &p.root, &p.device, &p.credential, is_root).await

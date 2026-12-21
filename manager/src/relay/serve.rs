@@ -325,6 +325,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         ))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_ohttp_keys(mut self, keys: super::ohttp::key_config::KeyConfig) -> Self {
         if let Some(relay) = Arc::get_mut(&mut self.relay) {
             relay.ohttp = Some(keys);
@@ -523,24 +524,47 @@ async fn run_dual_listeners<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     handshake_limit: usize,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    tokio::pin!(stop);
+    let (halt, rx) = watch::channel(false);
+    let mut rx_http = halt.subscribe();
+    let mut rx_rpk = rx;
     let left = run_listener(
         relay.clone(),
         rpk,
         handshake_limit,
         AdmissionKind::Rpk,
-        async {
-            let () = std::future::pending().await;
+        async move {
+            let _ = rx_rpk.wait_for(|stop| *stop).await;
         },
     );
-    let right = run_listener(relay, http, handshake_limit, AdmissionKind::Proxy, async {
-        let () = std::future::pending().await;
-    });
+    let right = run_listener(
+        relay,
+        http,
+        handshake_limit,
+        AdmissionKind::Proxy,
+        async move {
+            let _ = rx_http.wait_for(|stop| *stop).await;
+        },
+    );
+    tokio::pin!(left);
+    tokio::pin!(right);
+    tokio::pin!(stop);
     tokio::select! {
         biased;
-        _ = &mut stop => Ok(()),
-        r = left => r,
-        r = right => r,
+        _ = &mut stop => {
+            let _ = halt.send(true);
+            let (a, b) = tokio::join!(&mut left, &mut right);
+            a.and(b)
+        }
+        r = &mut left => {
+            let _ = halt.send(true);
+            let _ = right.await;
+            r
+        }
+        r = &mut right => {
+            let _ = halt.send(true);
+            let _ = left.await;
+            r
+        }
     }
 }
 
@@ -916,7 +940,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         &self,
         mut socket: PreWebSocket,
         hello: Hello,
-        peer: &crate::intercom::mesh::handshake::VerifiedRelayPeer,
+        device_spki: &[u8],
         kind: &str,
         deadline: Instant,
     ) {
@@ -936,16 +960,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let now = self.now();
         let valid_pres = match kind {
             "first" => matches!(
-                identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                identity::verify(root_spki, Some(&pres_bytes), device_spki, now),
                 Ok(m) if m.kind == CredentialKind::First
             ),
             "renew" => {
                 identity::is_member_bundle(&pres_bytes)
                     && (matches!(
-                        identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                        identity::verify(root_spki, Some(&pres_bytes), device_spki, now),
                         Ok(m) if m.kind == CredentialKind::Member
                     ) || matches!(
-                        identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                        identity::verify(root_spki, Some(&pres_bytes), device_spki, now),
                         Err(VerifyError::Expired)
                     ))
             }
@@ -961,14 +985,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             format!("{}/{tenant}", hello.root)
         };
         let frame = match self
-            .request_authority(&store_tenant, &hello.root, kind, peer.spki(), &pres_bytes)
+            .request_authority(&store_tenant, &hello.root, kind, device_spki, &pres_bytes)
             .await
         {
             Ok(member_b64) => {
                 let verified_member = manifest::strict_base64(&member_b64)
                     .ok()
                     .and_then(|b| manifest::member(root_spki, b, self.now()).ok())
-                    .filter(|m| m.spki == peer.spki());
+                    .filter(|m| m.spki == device_spki);
                 if verified_member.is_some() {
                     wire::frame(&serde_json::json!({
                         "type": "relay_credential",
@@ -1004,91 +1028,75 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         shutdown: watch::Receiver<Option<Instant>>,
         deadline: Instant,
     ) {
+        if self.identity.is_none() {
+            return;
+        }
         let io = hyper_util::rt::TokioIo::new(tcp);
-        let this = self.clone();
-        let shutdown_ws = shutdown.clone();
+        let (upgrade_tx, upgrade_rx) = tokio::sync::oneshot::channel();
+        let upgrade_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(upgrade_tx)));
         let service =
             hyper::service::service_fn(move |request: HyperRequest<hyper::body::Incoming>| {
-                let this = this.clone();
-                let shutdown_ws = shutdown_ws.clone();
-                async move { this.http_route(request, deadline, shutdown_ws).await }
+                let upgrade_tx = upgrade_tx.clone();
+                async move {
+                    let mut response = Response::new(Full::new(Bytes::new()));
+                    if is_relay_ws_upgrade(&request) {
+                        if let Some(key) = request.headers().get(hyper::header::SEC_WEBSOCKET_KEY) {
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    key.as_bytes(),
+                                );
+                            *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                            response.headers_mut().insert(
+                                hyper::header::CONNECTION,
+                                hyper::header::HeaderValue::from_static("Upgrade"),
+                            );
+                            response.headers_mut().insert(
+                                hyper::header::UPGRADE,
+                                hyper::header::HeaderValue::from_static("websocket"),
+                            );
+                            if let Ok(v) = hyper::header::HeaderValue::from_str(&accept) {
+                                response
+                                    .headers_mut()
+                                    .insert(hyper::header::SEC_WEBSOCKET_ACCEPT, v);
+                            }
+                            if let Ok(mut slot) = upgrade_tx.lock() {
+                                if let Some(tx) = slot.take() {
+                                    let _ = tx.send(hyper::upgrade::on(request));
+                                }
+                            }
+                            return Ok::<_, std::io::Error>(response);
+                        }
+                        *response.status_mut() = StatusCode::BAD_REQUEST;
+                        return Ok(response);
+                    }
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    Ok(response)
+                }
             });
         let mut http = hyper::server::conn::http1::Builder::new();
         http.max_buf_size(16 * 1024);
-        let _ = timeout_at(deadline, http.serve_connection(io, service).with_upgrades()).await;
-        drop(handshake);
-        drop(shutdown);
-    }
-
-    async fn http_route(
-        self: Arc<Self>,
-        request: HyperRequest<hyper::body::Incoming>,
-        deadline: Instant,
-        shutdown: watch::Receiver<Option<Instant>>,
-    ) -> Result<Response<Full<Bytes>>, std::io::Error> {
-        let path = request.uri().path().to_string();
-        if is_relay_ws_upgrade(&request) {
-            let mut response = Response::new(Full::new(Bytes::new()));
-            if let Some(key) = request.headers().get(hyper::header::SEC_WEBSOCKET_KEY) {
-                let accept =
-                    tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
-                *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                response.headers_mut().insert(
-                    hyper::header::CONNECTION,
-                    hyper::header::HeaderValue::from_static("Upgrade"),
-                );
-                response.headers_mut().insert(
-                    hyper::header::UPGRADE,
-                    hyper::header::HeaderValue::from_static("websocket"),
-                );
-                if let Ok(v) = hyper::header::HeaderValue::from_str(&accept) {
-                    response
-                        .headers_mut()
-                        .insert(hyper::header::SEC_WEBSOCKET_ACCEPT, v);
-                }
-                let on_upgrade = hyper::upgrade::on(request);
-                let this = self.clone();
-                tokio::spawn(async move {
-                    let Ok(upgraded) = on_upgrade.await else {
-                        return;
-                    };
-                    let socket = PreWebSocket::from_upgraded(upgraded);
-                    let Some((socket, principal, verified, authority)) =
-                        this.admission_proxy(socket, deadline).await
-                    else {
-                        return;
-                    };
-                    let dummy = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-                    let Ok(permit) = dummy.acquire_owned().await else {
-                        return;
-                    };
-                    this.finish_admitted(
-                        socket, principal, verified, authority, permit, shutdown, deadline,
-                    )
-                    .await;
-                });
-                return Ok(response);
-            }
-            return Ok(status_response(StatusCode::BAD_REQUEST));
-        }
-        if path == super::http_api::OHTTP_KEYS_PATH && request.method() == Method::GET {
-            return Ok(self.ohttp_keys_response());
-        }
-        let headers = request.headers().clone();
-        let collected = match request.collect().await {
-            Ok(c) => c,
-            Err(_) => return Ok(status_response(StatusCode::BAD_REQUEST)),
+        let connection = http.serve_connection(io, service).with_upgrades();
+        let upgraded = async {
+            let on_upgrade = timeout_at(deadline, upgrade_rx).await.ok()?.ok()?;
+            on_upgrade.await.ok()
         };
-        let body = collected.to_bytes();
-        if path == super::http_api::OHTTP_POST_PATH {
-            return Ok(self.ohttp_gateway(&body).await);
-        }
-        if !super::http_api::allowed_v2_path(&path) {
-            return Ok(status_response(StatusCode::NOT_FOUND));
-        }
-        Ok(self.dispatch_v2(&path, &headers, &body).await)
+        let upgraded = match tokio::join!(upgraded, connection) {
+            (Some(upgraded), _) => upgraded,
+            _ => return,
+        };
+        let socket = PreWebSocket::from_upgraded(upgraded);
+        let Some((socket, principal, verified, authority)) =
+            self.admission_proxy(socket, deadline).await
+        else {
+            return;
+        };
+        self.finish_admitted(
+            socket, principal, verified, authority, handshake, shutdown, deadline,
+        )
+        .await;
     }
 
+    #[allow(dead_code)]
     fn ohttp_keys_response(&self) -> Response<Full<Bytes>> {
         match &self.ohttp {
             Some(keys) => Response::builder()
@@ -1100,6 +1108,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
     }
 
+    #[allow(dead_code)]
     async fn ohttp_gateway(&self, body: &[u8]) -> Response<Full<Bytes>> {
         let Some(keys) = self.ohttp.as_ref() else {
             return status_response(StatusCode::NOT_FOUND);
@@ -1154,6 +1163,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
     }
 
+    #[allow(dead_code)]
     async fn handle_v2_bhttp(
         &self,
         req: &super::ohttp::bhttp::BhttpRequest,
@@ -1190,6 +1200,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
     }
 
+    #[allow(dead_code)]
     async fn dispatch_v2(
         &self,
         path: &str,
@@ -1334,8 +1345,20 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             .and_then(|s| crate::intercom::mesh::handshake::base64_decode(s))?;
         let member_bytes = super::manifest::strict_base64(&hello.member).ok()?;
         let root = self.roots.get(&hello.root)?;
-        let member = super::manifest::member(root, member_bytes.clone(), self.now()).ok()?;
         let kind = hello.presentation_kind.clone().unwrap_or_default();
+        let device_spki = if kind == "first" {
+            crate::intercom::mesh::identity::verify_anywhere(root, &member_bytes, self.now())
+                .ok()
+                .map(|m| m.spki)
+        } else if kind == "renew" {
+            crate::intercom::mesh::identity::verify_member_ignore_expiry(root, &member_bytes, &[])
+                .ok()
+                .map(|m| m.spki)
+        } else {
+            super::manifest::member(root, member_bytes.clone(), self.now())
+                .ok()
+                .map(|m| m.spki.to_vec())
+        }?;
         let client_transcript = super::app_auth::client_transcript(
             &client_nonce,
             &server_nonce,
@@ -1344,9 +1367,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             &super::app_auth::member_digest(&member_bytes),
             &kind,
             &init.authority,
+            hello.authority,
         );
         if !super::app_auth::verify_ed25519(
-            &member.spki,
+            &device_spki,
             super::app_auth::CLIENT_AUTH_DOMAIN,
             &client_transcript,
             &auth_sig,
@@ -1354,17 +1378,15 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             let _ = socket.send(super::wire::unauthenticated_close()).await;
             return None;
         }
-        if let Some(kind) = hello.presentation_kind.as_deref() {
-            if kind == "first" || kind == "renew" {
-                // Restricted credential still requires app-layer proof; reuse RPK handler shape.
-                let _ = socket.send(super::wire::unauthenticated_close()).await;
-                return None;
-            }
+        if kind == "first" || kind == "renew" {
+            self.handle_restricted_credential(socket, hello, &device_spki, &kind, deadline)
+                .await;
+            return None;
         }
         let authority = hello.authority;
         if let Ok(verified) = self.roots.admit(
             hello,
-            super::admission::PeerProof::AppSigned { spki: &member.spki },
+            super::admission::PeerProof::AppSigned { spki: &device_spki },
             self.now(),
         ) {
             self.observer.emit(Phase::MemberVerified);
@@ -1398,8 +1420,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         if let Some(kind) = hello.presentation_kind.as_deref() {
             if kind == "first" || kind == "renew" {
-                self.handle_restricted_credential(socket, hello.clone(), &peer, kind, deadline)
-                    .await;
+                self.handle_restricted_credential(
+                    socket,
+                    hello.clone(),
+                    peer.spki(),
+                    kind,
+                    deadline,
+                )
+                .await;
                 return None;
             }
             let _ = socket.send(wire::unauthenticated_close()).await;

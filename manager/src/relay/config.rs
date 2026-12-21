@@ -698,18 +698,9 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         ));
     }
     if opts.ohttp_gateway {
-        let keys_path = dir.join("ohttp-keys.bin");
-        let keys = if keys_path.exists() {
-            super::ohttp::key_config::KeyConfig::load_private(&keys_path)
-                .map_err(|e| format!("ohttp-keys.bin: {e}"))?
-        } else {
-            let keys = super::ohttp::key_config::KeyConfig::generate(1);
-            keys.save_private(&keys_path)
-                .map_err(|e| format!("ohttp-keys.bin: {e}"))?;
-            keys
-        };
-        server = server.with_ohttp_keys(keys);
+        return Err("--ohttp-gateway is not available yet".into());
     }
+    let _ = &mut server;
     let stop = stop_signal().map_err(|e| e.to_string())?;
     let http_bind: SocketAddr = opts
         .http_bind
@@ -717,16 +708,16 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         .unwrap_or("127.0.0.1:7444")
         .parse()
         .map_err(|e| format!("invalid --http-bind: {e}"))?;
-    ensure_http_bind(http_bind, opts.allow_non_loopback_http)?;
     match transport {
         "proxy" => {
+            ensure_http_bind(http_bind, opts.allow_non_loopback_http)?;
             let listener = TcpListener::bind(http_bind)
                 .await
                 .map_err(|e| format!("cannot bind relay http on {http_bind}: {e}"))?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
             print_listen(addr, key.pin())?;
             eprintln!(
-                "pi-famulus relay proxy listening on {addr} (spki_pin: {})\nConnect: pi-famulus mesh relay set wss://{addr} --pin {} --transport https",
+                "pi-famulus relay proxy listening on {addr} (spki_pin: {})\nPut cloudflared/Caddy in front, then: pi-famulus mesh relay set wss://<public-host> --pin {} --transport https",
                 key.pin(),
                 key.pin()
             );
@@ -736,6 +727,7 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
                 .map_err(|e| e.to_string())
         }
         "dual" => {
+            ensure_http_bind(http_bind, opts.allow_non_loopback_http)?;
             let rpk = TcpListener::bind(bind_addr)
                 .await
                 .map_err(|e| format!("cannot bind relay on {bind_addr}: {e}"))?;
@@ -861,16 +853,9 @@ async fn serve(path: &Path) -> io::Result<()> {
     let mut server =
         RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
     if config.ohttp_gateway {
-        let keys_path = base.join("ohttp-keys.bin");
-        let keys = if keys_path.exists() {
-            super::ohttp::key_config::KeyConfig::load_private(&keys_path)?
-        } else {
-            let keys = super::ohttp::key_config::KeyConfig::generate(1);
-            keys.save_private(&keys_path)?;
-            keys
-        };
-        server = server.with_ohttp_keys(keys);
+        return Err(io::Error::other("ohttp_gateway is not available yet"));
     }
+    let _ = &mut server;
     let stop = stop_signal()?;
     let transport = config.transport.as_deref().unwrap_or("rpk");
     match transport {

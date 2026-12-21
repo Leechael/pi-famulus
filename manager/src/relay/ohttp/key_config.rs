@@ -1,4 +1,5 @@
 //! RFC 9458 Key Configuration (`application/ohttp-keys`).
+#![allow(dead_code)]
 use hpke::{
     kem::{Kem as KemTrait, X25519HkdfSha256},
     Deserializable, Serializable,
@@ -76,7 +77,7 @@ impl KeyConfig {
             return Err(KeyConfigError::Invalid);
         }
         let mut suites = Vec::new();
-        for chunk in input.chunks_exact(4) {
+        for chunk in input.as_chunks::<4>().0 {
             let kdf = u16::from_be_bytes(chunk[0..2].try_into().unwrap());
             let aead = u16::from_be_bytes(chunk[2..4].try_into().unwrap());
             suites.push((kdf, aead));
