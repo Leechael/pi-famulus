@@ -147,3 +147,20 @@ describe("session.detachOnShutdown", () => {
     }
   });
 });
+
+describe("peerApproval", () => {
+  it("defaults to false, loads true, and ignores non-boolean values", () => {
+    const home = mkdtempSync(join(tmpdir(), "famulus-peer-approval-cfg-"));
+    try {
+      expect(loadConfig(home).peerApproval).toBe(false);
+      writeFileSync(join(home, "config.json"), JSON.stringify({ peerApproval: true }));
+      expect(loadConfig(home).peerApproval).toBe(true);
+      writeFileSync(join(home, "config.json"), JSON.stringify({ peerApproval: false }));
+      expect(loadConfig(home).peerApproval).toBe(false);
+      writeFileSync(join(home, "config.json"), JSON.stringify({ peerApproval: "yes" }));
+      expect(loadConfig(home).peerApproval).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

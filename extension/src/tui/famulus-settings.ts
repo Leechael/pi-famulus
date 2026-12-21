@@ -50,6 +50,13 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       int(["subagentBudgetMs"], "45000", "Default wait before a subagent call runs in the background (ms); subagent.budgetMs overrides it."),
       { path: ["managerPath"], kind: "text", default: "auto", description: "Explicit pi-famulus executable; empty resolves it automatically." },
       { path: ["logLevel"], kind: "enum", values: ["debug", "info", "warn", "error"], default: "info", description: "Log level." },
+      {
+        path: ["peerApproval"],
+        kind: "bool",
+        default: "false",
+        description: "Require local user confirmation for consequential steps requested by cross-session peers (off by default).",
+        applies: LIVE,
+      },
     ],
   },
   {

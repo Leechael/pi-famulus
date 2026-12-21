@@ -1703,7 +1703,11 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       binding.attach(host);
       // Messaging is session-scoped, not parked: reload must re-evaluate opt-in
       // without replacing the manager connection or other background work.
-      registerIntercom(host, { enabled, getClient: () => client });
+      registerIntercom(host, {
+        enabled,
+        getClient: () => client,
+        getPeerApproval: () => loadConfig(home).peerApproval === true,
+      });
     },
   };
 

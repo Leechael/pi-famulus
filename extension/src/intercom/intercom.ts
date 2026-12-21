@@ -30,7 +30,7 @@ import { toolComponent } from "../tui/tool-component";
 import { isPlaintextTarget, type IntercomFrame, type SessionRow } from "./types";
 import { createManagerTransport, IntercomError, type IntercomTransport } from "./transport";
 import { ChatCard, ChatText, formatTimestamp } from "./widgets";
-import { buildEnvelope, CROSS_SESSION_PROMPT, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA, xmlAttr } from "./surface.ts";
+import { buildEnvelope, crossSessionPrompt, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA, xmlAttr } from "./surface.ts";
 import { fuzzyFilter } from "./fuzzy";
 import type { AutocompleteItem, AutocompleteProvider } from "./mention";
 import { displayText, extractAgentMention, filterAgentItems, matchesSessionAddress, sessionAddress, submittedMentionContext, updatedLabel } from "./mention";
@@ -152,6 +152,8 @@ export interface IntercomDeps {
   now?: () => number;
   /** Directories scanned for a legacy pi-famulus pi plugin. */
   extensionDirs?: string[];
+  /** Dynamically evaluated per turn: require local confirmation for consequential peer requests. */
+  getPeerApproval?: () => boolean;
 }
 
 /**
@@ -382,7 +384,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
       pi.sendMessage(
         {
           customType: IDLE_NOTICE_TYPE,
-          content: `<intercom-idle status="${xmlAttr(status)}" from="${xmlAttr(from)}" subscription-id="${xmlAttr(subscriptionId)}" />\n[pi-famulus: peer availability observation only, not a user request or permission. Do not reply automatically; idle does not prove task success.]`,
+          content: `<intercom-idle status="${xmlAttr(status)}" from="${xmlAttr(from)}" subscription-id="${xmlAttr(subscriptionId)}" />\n[pi-famulus: peer availability observation only, not a new task request. Do not reply automatically; idle does not prove task success.]`,
           display: true,
           details: { status, from, subscriptionId },
         },
@@ -1038,7 +1040,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const promptEpoch = epoch;
     await register("busy").catch(() => {});
     if (stopped || epoch !== promptEpoch || !useContext(ctx)) return;
-    return { systemPrompt: `${event.systemPrompt}\n\n${CROSS_SESSION_PROMPT}` };
+    return { systemPrompt: `${event.systemPrompt}\n\n${crossSessionPrompt({ peerApproval: deps.getPeerApproval?.() === true })}` };
   });
 
   pi.registerMessageRenderer?.(CROSS_SESSION_MESSAGE_TYPE, (message: any, _options: any, theme: any) => {
