@@ -1126,8 +1126,8 @@ async fn client_websocket_upgrade_on(
         tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
     if response.status() != StatusCode::SWITCHING_PROTOCOLS
         || response.version() != Version::HTTP_11
-        || !header_contains_token(response.headers().get(CONNECTION), "upgrade")
-        || !header_contains_token(response.headers().get(UPGRADE), "websocket")
+        || !headers_contain_token(response.headers(), &CONNECTION, "upgrade")
+        || !headers_contain_token(response.headers(), &UPGRADE, "websocket")
         || response
             .headers()
             .get(SEC_WEBSOCKET_ACCEPT)
@@ -1485,8 +1485,8 @@ async fn client_websocket_upgrade_plain(
         tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
     if response.status() != StatusCode::SWITCHING_PROTOCOLS
         || response.version() != Version::HTTP_11
-        || !header_contains_token(response.headers().get(CONNECTION), "upgrade")
-        || !header_contains_token(response.headers().get(UPGRADE), "websocket")
+        || !headers_contain_token(response.headers(), &CONNECTION, "upgrade")
+        || !headers_contain_token(response.headers(), &UPGRADE, "websocket")
         || response
             .headers()
             .get(SEC_WEBSOCKET_ACCEPT)

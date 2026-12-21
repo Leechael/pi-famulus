@@ -1130,7 +1130,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             let _ = socket.send(super::wire::unauthenticated_close()).await;
             return None;
         };
-        let client_nonce = super::app_auth::decode_nonce(&init.client_nonce)?;
+        let Some(client_nonce) = super::app_auth::decode_nonce(&init.client_nonce) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
         let server_nonce = super::app_auth::random_nonce().ok()?;
         let transcript = super::app_auth::server_transcript(
             &client_nonce,
