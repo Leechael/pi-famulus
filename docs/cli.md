@@ -87,7 +87,7 @@ pi-famulus mesh status [--json]               # identity, live peers, recorded I
 pi-famulus mesh pubkey [--format text|hex|der] [--out PATH]
 pi-famulus mesh peers ls|add|rm [ADDR]        # manage configured/recorded peers
 pi-famulus mesh reconnect                     # wake mesh dialers & relay immediately
-pi-famulus mesh relay set <url> --pin <hex>   # configure relay & hot-reload
+pi-famulus mesh relay set <url> --pin <hex> [--transport rpk|https|ohttp]
 pi-famulus mesh relay clear                   # remove relay config & hot-reload
 pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE] [--demote]
 pi-famulus mesh import-root <path|'-'> [--passphrase-file FILE]
@@ -455,7 +455,7 @@ Prints `task_id=sh_… pid=12345`.
 
 ## External relay
 
-`pi-famulus relay serve` starts a standalone Rust relay immediately with zero configuration (defaulting to `<home>/relay`, `0.0.0.0:7443`, auto-generated Ed25519 TLS key, SQLite store, and auto-enrolled local mesh root when present). Pass `--config /path/to/relay.json` to supply explicit policy/limits. Use `pi-famulus relay init`, `pi-famulus relay root ls|add|rm`, and `pi-famulus relay info` to inspect or manage roots. See [Standalone relay and hosted policy](relay-policy.md).
+`pi-famulus relay serve` starts a standalone Rust relay immediately with zero configuration (defaulting to `<home>/relay`, `0.0.0.0:7443`, auto-generated Ed25519 TLS key, SQLite store, and auto-enrolled local mesh root when present). Pass `--config /path/to/relay.json` to supply explicit policy/limits. `--transport rpk|proxy|dual` selects the listener; `proxy`/`dual` bind HTTP/WS on `--http-bind` (loopback by default, e.g. behind `cloudflared tunnel --url http://127.0.0.1:7444`). `--ohttp-gateway` exposes `/.well-known/ohttp-gateway` for Cloudflare OHTTP Relay. Use `pi-famulus relay init`, `pi-famulus relay root ls|add|rm`, and `pi-famulus relay info` to inspect or manage roots. See [Standalone relay and hosted policy](relay-policy.md).
 
 ## Daemon
 
