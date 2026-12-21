@@ -852,14 +852,6 @@ pub(crate) struct PreWebSocket {
 }
 
 impl PreWebSocket {
-    #[allow(dead_code)]
-    pub(crate) fn from_upgraded(upgraded: hyper::upgrade::Upgraded) -> Self {
-        Self {
-            io: TokioIo::new(upgraded),
-            role: PreRole::Server,
-        }
-    }
-
     pub(crate) async fn send(&mut self, message: Message) -> Result<(), HandshakeError> {
         match message {
             Message::Text(text) => self.write_frame(0x1, text.as_bytes()).await,
@@ -1045,6 +1037,17 @@ fn header_contains_token(value: Option<&hyper::header::HeaderValue>, token: &str
         })
 }
 
+fn headers_contain_token(
+    headers: &hyper::HeaderMap,
+    name: &hyper::header::HeaderName,
+    token: &str,
+) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .any(|value| header_contains_token(Some(value), token))
+}
+
 fn valid_sec_websocket_key(value: Option<&hyper::header::HeaderValue>) -> bool {
     value
         .and_then(|value| value.to_str().ok())
@@ -1052,20 +1055,24 @@ fn valid_sec_websocket_key(value: Option<&hyper::header::HeaderValue>) -> bool {
         .is_some_and(|raw| raw.len() == 16)
 }
 
-fn valid_websocket_request(request: &Request<hyper::body::Incoming>, path: &str) -> bool {
+fn valid_websocket_request(
+    request: &Request<hyper::body::Incoming>,
+    path: &str,
+    reject_extensions: bool,
+) -> bool {
     request.method() == Method::GET
         && request.version() == Version::HTTP_11
         && request.uri().path() == path
         && request.uri().query().is_none()
-        && header_contains_token(request.headers().get(CONNECTION), "upgrade")
-        && header_contains_token(request.headers().get(UPGRADE), "websocket")
+        && headers_contain_token(request.headers(), &CONNECTION, "upgrade")
+        && headers_contain_token(request.headers(), &UPGRADE, "websocket")
         && request
             .headers()
             .get(SEC_WEBSOCKET_VERSION)
             .is_some_and(|value| value == "13")
         && valid_sec_websocket_key(request.headers().get(SEC_WEBSOCKET_KEY))
         && !request.headers().contains_key(SEC_WEBSOCKET_PROTOCOL)
-        && !request.headers().contains_key(&SEC_WEBSOCKET_EXTENSIONS)
+        && (!reject_extensions || !request.headers().contains_key(&SEC_WEBSOCKET_EXTENSIONS))
 }
 
 fn upgrade_transport_error(tls_failed: &AtomicBool) -> HandshakeError {
@@ -1161,7 +1168,7 @@ async fn server_websocket_upgrade_on(
             let websocket_accept = request
                 .headers()
                 .get(SEC_WEBSOCKET_KEY)
-                .filter(|_| valid_websocket_request(&request, path))
+                .filter(|_| valid_websocket_request(&request, path, true))
                 .and_then(|key| {
                     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
                         key.as_bytes(),
@@ -1339,6 +1346,7 @@ pub(crate) async fn dial_https_relay_with_kx(
     config.resumption = Resumption::disabled();
     config.enable_sni = true;
     config.enable_early_data = false;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(config));
     let name = ServerName::try_from(server_name.to_string()).map_err(|_| HandshakeError::Tls)?;
     let stream = timeout_at(deadline, connector.connect(name, tcp))
@@ -1379,7 +1387,7 @@ async fn server_websocket_upgrade_plain(
             let websocket_accept = request
                 .headers()
                 .get(SEC_WEBSOCKET_KEY)
-                .filter(|_| valid_websocket_request(&request, path))
+                .filter(|_| valid_websocket_request(&request, path, false))
                 .and_then(|key| {
                     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
                         key.as_bytes(),
@@ -1428,7 +1436,6 @@ async fn server_websocket_upgrade_plain(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub(crate) async fn client_plain_websocket_upgrade(
     tcp: TcpStream,
     authority: &str,

@@ -355,13 +355,37 @@ async fn proxy_idle_and_non_ws_release_handshake_permit() {
             .is_err(),
             "idle TCP must occupy the only handshake permit"
         );
-        drop(idle);
         tokio::time::sleep(Duration::from_millis(400)).await;
         connect_proxy(&fixture).await;
+        drop(idle);
         let mut keep = TcpStream::connect(fixture.addr).await.unwrap();
         keep.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        connect_proxy(&fixture).await;
+        drop(keep);
+        let hung = TcpStream::connect(fixture.addr).await.unwrap();
+        let _ws = client_plain_websocket_upgrade(
+            hung,
+            &host(fixture.addr),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(
+            Client::dial_proxy_plain(
+                fixture.addr,
+                fixture.pin,
+                fixture.mesh.authority.root_spki(),
+                &fixture.mesh.device,
+                fixture.mesh.credential.as_bytes(),
+                &host(fixture.addr),
+            )
+            .await
+            .is_err(),
+            "upgraded WS waiting for relay_init must occupy the handshake permit"
+        );
         tokio::time::sleep(Duration::from_millis(400)).await;
         connect_proxy(&fixture).await;
         fixture.stop().await;
@@ -378,6 +402,7 @@ async fn dual_listeners_stop_drains_store() {
         let mut tenants = super::super::policy::EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
         let identity = super::independent_relay_identity();
+        let pin = identity::mesh_id(identity.spki());
         let db = temp.0.join("relay.sqlite3");
         let clock = Clock::manual_for_test();
         clock.resume_at(NOW);
@@ -386,9 +411,10 @@ async fn dual_listeners_stop_drains_store() {
             .unwrap();
         let rpk = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpk_addr = rpk.local_addr().unwrap();
+        let http_addr = http.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let (obs, _events) = mpsc::channel(8);
-        let (accept_faults, injected) = mpsc::unbounded_channel();
         let task = tokio::spawn(serve::run_dual(
             rpk,
             http,
@@ -411,7 +437,7 @@ async fn dual_listeners_stop_drains_store() {
                     request_gate: Arc::new(Gate::default()),
                     shutdown_gate: Arc::new(Gate::default()),
                     write_gate: Arc::new(Gate::default()),
-                    accept_faults: Some(tokio::sync::Mutex::new(injected)),
+                    accept_faults: None,
                 },
                 Options {
                     plaintext_endpoints: true,
@@ -420,7 +446,28 @@ async fn dual_listeners_stop_drains_store() {
             ),
             stopped,
         ));
-        let _ = accept_faults;
+        let tcp = TcpStream::connect(rpk_addr).await.unwrap();
+        let mut rpk_ws = dial_relay_socket(tcp, &mesh.device, pin, Instant::now() + TEST_LIMIT)
+            .await
+            .unwrap();
+        rpk_ws
+            .send(text(hello(
+                &identity::fingerprint(mesh.authority.root_spki()),
+                mesh.credential.as_bytes(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(reply(&mut rpk_ws).await["type"], "relay_ready");
+        Client::dial_proxy_plain(
+            http_addr,
+            pin,
+            mesh.authority.root_spki(),
+            &mesh.device,
+            mesh.credential.as_bytes(),
+            &host(http_addr),
+        )
+        .await
+        .unwrap();
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         drop(temp);

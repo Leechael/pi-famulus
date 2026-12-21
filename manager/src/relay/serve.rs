@@ -1126,7 +1126,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             let _ = socket.send(wire::protocol_close()).await;
             return None;
         }
-        let init = super::wire::Init::decode(frame)?;
+        let Some(init) = super::wire::Init::decode(frame) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
         let client_nonce = super::app_auth::decode_nonce(&init.client_nonce)?;
         let server_nonce = super::app_auth::random_nonce().ok()?;
         let transcript = super::app_auth::server_transcript(
@@ -1148,19 +1151,34 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             .ok()?
             .ok()?;
         let hello_frame = socket.next().await.ok()?;
-        let hello = super::wire::Hello::decode(hello_frame)?;
-        let auth_sig = hello
-            .auth_sig
-            .as_ref()
-            .and_then(|s| crate::intercom::mesh::handshake::base64_decode(s))?;
-        let member_bytes = super::manifest::strict_base64(&hello.member).ok()?;
-        let root = self.roots.get(&hello.root)?;
-        let kind = hello.presentation_kind.clone().unwrap_or_default();
-        if !kind.is_empty() && kind != "first" && kind != "renew" {
+        let Some(hello) = super::wire::Hello::decode(hello_frame) else {
             let _ = socket.send(super::wire::unauthenticated_close()).await;
             return None;
+        };
+        if let Some(kind) = hello.presentation_kind.as_deref() {
+            if kind != "first" && kind != "renew" {
+                let _ = socket.send(super::wire::unauthenticated_close()).await;
+                return None;
+            }
         }
-        let device_spki = if kind == "first" {
+        let kind = hello.presentation_kind.clone().unwrap_or_default();
+        let Some(auth_sig) = hello
+            .auth_sig
+            .as_ref()
+            .and_then(|s| crate::intercom::mesh::handshake::base64_decode(s))
+        else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Ok(member_bytes) = super::manifest::strict_base64(&hello.member) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Some(root) = self.roots.get(&hello.root) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Some(device_spki) = (if kind == "first" {
             crate::intercom::mesh::identity::verify_anywhere(root, &member_bytes, self.now())
                 .ok()
                 .map(|m| m.spki)
@@ -1172,7 +1190,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             super::manifest::member(root, member_bytes.clone(), self.now())
                 .ok()
                 .map(|m| m.spki.to_vec())
-        }?;
+        }) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
         let client_transcript = super::app_auth::client_transcript(
             &client_nonce,
             &server_nonce,

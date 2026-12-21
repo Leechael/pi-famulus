@@ -144,7 +144,10 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             retry_at_ms: None,
             tls_kx: String::new(),
             rtt_ms: None,
-            transport: r.transport().to_string(),
+            transport: match r.transport() {
+                "https" => "https-ws".into(),
+                _ => "rpk-ws".into(),
+            },
         }),
         Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
             url: String::new(),

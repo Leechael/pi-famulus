@@ -34,7 +34,7 @@ const PUSH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 type BufferedPush = (Push, usize);
 
-#[allow(dead_code, clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)]
 enum Transport {
     DirectRpkWs { socket: MeshStream },
     ProxyHttpsWs { socket: MeshStream },
@@ -239,7 +239,6 @@ impl Client {
         .map_err(|_| DialError::Transport)?
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn dial_https_with_authority(
         url: &reqwest::Url,
         pin: [u8; 32],
@@ -298,7 +297,6 @@ impl Client {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) async fn dial_proxy_plain(
         addr: std::net::SocketAddr,
         pin: [u8; 32],
@@ -572,7 +570,7 @@ impl Client {
         serde_json::from_str(&raw).map(Some).map_err(|_| Invalid)
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
         loop {
             if let Some(push) = self.next_event().await? {
@@ -684,7 +682,7 @@ impl Client {
     }
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn app_auth_hello(
     ws: &mut MeshStream,
     pin: [u8; 32],
@@ -778,7 +776,7 @@ pub(crate) async fn app_auth_hello(
     Ok(root_fp)
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn app_authenticated(
     ws: &mut MeshStream,
     pin: [u8; 32],
