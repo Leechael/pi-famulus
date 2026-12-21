@@ -1072,6 +1072,9 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
             relay_spans.push(sp(fg(DIM), " · "));
             relay_spans.push(sp(fg(rtt_color), format!("rtt={rtt_text}")));
         }
+        if !r.transport.is_empty() {
+            relay_spans.push(sp(fg(DIM), format!(" · {}", r.transport)));
+        }
         if !r.tls_kx.is_empty() {
             relay_spans.push(sp(fg(DIM), format!(" · kx={}", r.tls_kx)));
         }
@@ -4072,6 +4075,7 @@ mod tests {
                 retry_at_ms: None,
                 tls_kx: String::new(),
                 rtt_ms: None,
+                transport: String::new(),
             }),
             peers: vec![crate::proto::PeerDetailStatus {
                 name: "beta".into(),
@@ -4147,6 +4151,7 @@ mod tests {
                 retry_at_ms: None,
                 tls_kx: "X25519MLKEM768".into(),
                 rtt_ms: Some(12),
+                transport: "rpk-ws".into(),
             }),
             peers: vec![
                 mk_peer("peer-none", None),

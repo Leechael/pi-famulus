@@ -2326,6 +2326,7 @@ pub struct InvitePeerHint {
 pub struct InviteHints {
     pub peers: Vec<InvitePeerHint>,
     pub relay: Option<(String, String)>,
+    pub relay_transport: Option<String>,
 }
 
 pub fn encode_invite_peer(addr: &str, fp: &str, name: &str) -> String {
@@ -2333,7 +2334,15 @@ pub fn encode_invite_peer(addr: &str, fp: &str, name: &str) -> String {
 }
 
 pub fn encode_invite_relay(url: &str, pin: &str) -> String {
-    format!("relay:{url}#{pin}")
+    encode_invite_relay_transport(url, pin, "rpk")
+}
+
+pub fn encode_invite_relay_transport(url: &str, pin: &str, transport: &str) -> String {
+    if transport == "rpk" {
+        format!("relay:{url}#{pin}")
+    } else {
+        format!("relay:{url}#{pin}|{transport}")
+    }
 }
 
 pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
@@ -2354,9 +2363,16 @@ pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
                 });
             }
         } else if let Some(rest) = raw.strip_prefix("relay:") {
-            if let Some((url, pin)) = rest.split_once('#') {
+            if let Some((url, rest)) = rest.split_once('#') {
+                let (pin, transport) = rest
+                    .split_once('|')
+                    .map(|(p, t)| (p, Some(t)))
+                    .unwrap_or((rest, None));
                 if !url.is_empty() && is_fingerprint(pin) {
                     hints.relay = Some((url.to_string(), pin.to_ascii_lowercase()));
+                    hints.relay_transport = transport
+                        .filter(|t| matches!(*t, "https" | "rpk"))
+                        .map(str::to_string);
                 }
             }
         } else if !raw.is_empty() {

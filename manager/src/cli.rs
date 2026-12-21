@@ -77,6 +77,15 @@ pub enum RelayAction {
         /// Allow plaintext webhook endpoints over the relay.
         #[usage(long = "plaintext-endpoints")]
         plaintext_endpoints: bool,
+        /// Listener mode: `rpk` (default), `proxy`, or `dual`.
+        #[usage(long)]
+        transport: Option<String>,
+        /// Plain HTTP/WS bind for proxy/dual (default `127.0.0.1:7444`).
+        #[usage(long = "http-bind")]
+        http_bind: Option<String>,
+        /// Permit proxy HTTP bind on a non-loopback address.
+        #[usage(long = "allow-non-loopback-http")]
+        allow_non_loopback_http: bool,
     },
     /// Initialize relay keys and directory without starting the listener.
     Init {
@@ -179,9 +188,7 @@ pub enum Sub {
     },
     /// Check an idle-notification subscription status.
     #[usage(display_order = 153, help_heading = "Agents")]
-    IdleStatus {
-        subscription_id: String,
-    },
+    IdleStatus { subscription_id: String },
     /// Manage published sessions and Herdr agent panes.
     #[usage(display_order = 154, help_heading = "Agents")]
     Session {
@@ -202,12 +209,13 @@ pub enum Sub {
     },
     /// Inspect delivery status of a sent message by id.
     #[usage(display_order = 157, help_heading = "Agents")]
-    Message {
-        id: String,
-    },
+    Message { id: String },
     /// Read or update runtime daemon configuration (`max-load`, `mesh.listen`, `relay.url`, ...).
     #[usage(display_order = 165, help_heading = "Daemon")]
-    Config { #[usage(subcommand)] action: ConfigAction },
+    Config {
+        #[usage(subcommand)]
+        action: ConfigAction,
+    },
     /// Manage the background system service (launchd / systemd).
     #[usage(display_order = 166, help_heading = "Daemon")]
     Service {
@@ -568,18 +576,16 @@ mod tests {
 
     #[test]
     fn top_accepts_once_interval_and_scope_flags() {
-        let cli = Cli::parse_from(
-            &[
-                OsStr::new("top"),
-                OsStr::new("--once"),
-                OsStr::new("--interval"),
-                OsStr::new("2s"),
-                OsStr::new("--session"),
-                OsStr::new("abc"),
-                OsStr::new("--cwd"),
-                OsStr::new("/tmp"),
-            ],
-        )
+        let cli = Cli::parse_from(&[
+            OsStr::new("top"),
+            OsStr::new("--once"),
+            OsStr::new("--interval"),
+            OsStr::new("2s"),
+            OsStr::new("--session"),
+            OsStr::new("abc"),
+            OsStr::new("--cwd"),
+            OsStr::new("/tmp"),
+        ])
         .expect("valid top invocation");
         let Sub::Top {
             json,

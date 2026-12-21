@@ -390,7 +390,7 @@ Dependencies: tokio (full), usage-rs (derive CLI parser), serde + serde_json, in
 ### 3.7 Mesh, Relay, and Post-Quantum Cryptography
 
 - **Pure-Rust hybrid PQC transport (`X25519MLKEM768`)**:
-  - Mesh peer-to-peer mTLS and relay TLS 1.3 connections use `X25519MLKEM768` (`0x11ec`, `manager/src/intercom/mesh/pqc_kx.rs`), combining `ml-kem` (ML-KEM-768) with `rustls::crypto::ring::kx_group::X25519` without adding `aws-lc-rs` or CMake dependencies (`ring` itself still compiles its existing C primitives via `cc`).
+  - Mesh peer-to-peer mTLS and default relay TLS 1.3 connections use `X25519MLKEM768` (`0x11ec`, `manager/src/intercom/mesh/pqc_kx.rs`), combining `ml-kem` (ML-KEM-768) with `rustls::crypto::ring::kx_group::X25519` without adding `aws-lc-rs` or CMake dependencies (`ring` itself still compiles its existing C primitives via `cc`). Relay `transport=proxy|dual` additionally accepts standard HTTPS WebSocket behind a TLS-terminating proxy; the origin still proves `spki_pin` with application-layer Ed25519 signatures. Mesh direct links stay RPK-only.
   - `pqc_ring_provider()` orders `X25519MLKEM768` first, followed by `X25519`, `SECP256R1`, and `SECP384R1`, so classical peers automatically negotiate `X25519` fallback. The negotiated group is surfaced as `tls_kx`.
 - **Hybrid PQC Relay E2EE (`X-Wing`)**:
   - Relay prekey announcements (`manager/src/intercom/prekey.rs`) and HPKE sealed envelopes (`manager/src/intercom/envelope.rs`, `ChaCha20Poly1305` + `HkdfSha256`) default to `X-Wing` (`SUITE_ID = SUITE_XWING = 0x0002`, 1216-byte public key, 1120-byte encapped key).

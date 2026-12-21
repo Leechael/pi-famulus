@@ -4,6 +4,7 @@ use super::{
     serve::{Limits, Options, RelayServer},
 };
 use crate::intercom::mesh::identity;
+use ring::signature::Ed25519KeyPair;
 use rustls::{pki_types::PrivatePkcs8KeyDer, sign::CertifiedKey, SignatureAlgorithm};
 use serde::Deserialize;
 use std::fs::File;
@@ -21,19 +22,28 @@ pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:7443";
 
 /// A persistent Ed25519 TLS key, distinct from all enrolled mesh roots.
 /// No key bytes can be obtained from this interface.
+#[derive(Clone)]
 pub struct RelayIdentity {
     key: Arc<CertifiedKey>,
     pin: String,
+    spki: Vec<u8>,
+    signing: Arc<Ed25519KeyPair>,
 }
 
 impl RelayIdentity {
     pub fn load(path: &Path) -> io::Result<Self> {
         let invalid = || io::Error::other("invalid relay TLS identity");
-        let key = read_file(path, MAX_KEY, true).map_err(|_| invalid())?;
+        let pkcs8 = read_file(path, MAX_KEY, true).map_err(|_| invalid())?;
+        Self::from_pkcs8(pkcs8)
+    }
+
+    pub(super) fn from_pkcs8(pkcs8: Vec<u8>) -> io::Result<Self> {
+        let invalid = || io::Error::other("invalid relay TLS identity");
+        let signing = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| invalid())?;
         let provider = crate::intercom::mesh::pqc_kx::pqc_ring_provider();
         let signing_key = provider
             .key_provider
-            .load_private_key(PrivatePkcs8KeyDer::from(key).into())
+            .load_private_key(PrivatePkcs8KeyDer::from(pkcs8).into())
             .map_err(|_| invalid())?;
         let spki = signing_key
             .public_key()
@@ -46,12 +56,34 @@ impl RelayIdentity {
             return Err(invalid());
         }
         let pin = identity::fingerprint(&spki);
-        let key = Arc::new(CertifiedKey::new(vec![spki.into()], signing_key));
-        Ok(Self { key, pin })
+        let key = Arc::new(CertifiedKey::new(vec![spki.clone().into()], signing_key));
+        Ok(Self {
+            key,
+            pin,
+            spki,
+            signing: Arc::new(signing),
+        })
     }
 
     pub fn pin(&self) -> &str {
         &self.pin
+    }
+
+    pub fn spki(&self) -> &[u8] {
+        &self.spki
+    }
+
+    /// Domain-separated Ed25519 signature over `domain || 0x00 || transcript`.
+    pub fn sign_domain(&self, domain: &[u8], transcript: &[u8]) -> io::Result<[u8; 64]> {
+        let mut message = Vec::with_capacity(domain.len() + 1 + transcript.len());
+        message.extend_from_slice(domain);
+        message.push(0);
+        message.extend_from_slice(transcript);
+        self.signing
+            .sign(&message)
+            .as_ref()
+            .try_into()
+            .map_err(|_| io::Error::other("invalid relay TLS identity"))
     }
 
     pub(super) fn certified_key(&self) -> Arc<CertifiedKey> {
@@ -62,7 +94,6 @@ impl RelayIdentity {
         if path.exists() {
             return Self::load(path);
         }
-        use ring::signature::Ed25519KeyPair;
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
             .map_err(|_| io::Error::other("failed to generate Ed25519 relay TLS key"))?;
         let parent = path
@@ -96,6 +127,12 @@ impl RelayIdentity {
 #[serde(deny_unknown_fields)]
 struct Config {
     bind: SocketAddr,
+    #[serde(default)]
+    http_bind: Option<SocketAddr>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    allow_non_loopback_http: bool,
     sqlite: PathBuf,
     tls_key: PathBuf,
     roots: Vec<Enrollment>,
@@ -160,7 +197,9 @@ pub(super) fn canonical_sqlite(path: &Path) -> io::Result<PathBuf> {
             Ok(canonical)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let parent = parent.canonicalize().map_err(|_| invalid())?;
             if !parent.is_dir() {
@@ -178,7 +217,12 @@ pub(super) fn secure_sqlite(path: &Path) -> io::Result<()> {
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let invalid = || io::Error::new(io::ErrorKind::PermissionDenied, "expected a private relay database and parent directory");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a private relay database and parent directory",
+        )
+    };
     // SAFETY: geteuid takes no arguments and cannot invalidate memory.
     let uid = unsafe { libc::geteuid() };
     let private = |metadata: &fs::Metadata| private_file_metadata(metadata, uid);
@@ -205,7 +249,12 @@ pub(super) fn secure_sqlite(path: &Path) -> io::Result<()> {
     };
 
     validate(true)?;
-    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(invalid()),
@@ -219,6 +268,9 @@ pub struct RelayServeOptions {
     pub bind: Option<String>,
     pub roots: Vec<String>,
     pub plaintext_endpoints: bool,
+    pub transport: Option<String>,
+    pub http_bind: Option<String>,
+    pub allow_non_loopback_http: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -308,8 +360,9 @@ fn resolve_root_bytes(spec: &str, base: &Path, home: &Path) -> Result<Vec<u8>, S
 fn load_stored_roots(dir: &Path) -> Result<StoredRootsFile, String> {
     let path = dir.join("roots.json");
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| format!("invalid {}: {e}", path.display())),
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(StoredRootsFile::default()),
         Err(e) => Err(format!("read {}: {e}", path.display())),
     }
@@ -379,11 +432,9 @@ pub fn init_relay(
         let bytes = resolve_root_bytes(spec, &cwd, home)?;
         let fp = identity::fingerprint(&bytes);
         let encoded = identity::encode_root_pubkey(&bytes);
-        if !stored
-            .roots
-            .iter()
-            .any(|r| identity::parse_root_pubkey(&r.pubkey).ok().as_deref() == Some(bytes.as_slice()))
-        {
+        if !stored.roots.iter().any(|r| {
+            identity::parse_root_pubkey(&r.pubkey).ok().as_deref() == Some(bytes.as_slice())
+        }) {
             stored.roots.push(StoredRoot {
                 pubkey: encoded,
                 tenant: fp,
@@ -404,7 +455,12 @@ pub fn init_relay(
     let hint = bind_str
         .parse::<SocketAddr>()
         .map(|addr| connect_hint(addr, key.pin()))
-        .unwrap_or_else(|_| format!("pi-famulus mesh relay set wss://{bind_str} --pin {}", key.pin()));
+        .unwrap_or_else(|_| {
+            format!(
+                "pi-famulus mesh relay set wss://{bind_str} --pin {}",
+                key.pin()
+            )
+        });
     Ok(format!(
         "initialized relay in {}\nspki_pin: {}\nroots:    {}\nbind:     {}\nclient:   {hint}",
         dir.display(),
@@ -432,7 +488,12 @@ pub fn info_relay(home: &Path, dir: Option<&Path>, as_json: bool) -> Result<Stri
     let hint = bind_str
         .parse::<SocketAddr>()
         .map(|addr| connect_hint(addr, key.pin()))
-        .unwrap_or_else(|_| format!("pi-famulus mesh relay set wss://{bind_str} --pin {}", key.pin()));
+        .unwrap_or_else(|_| {
+            format!(
+                "pi-famulus mesh relay set wss://{bind_str} --pin {}",
+                key.pin()
+            )
+        });
     if as_json {
         return Ok(serde_json::json!({
             "dir": dir,
@@ -460,7 +521,10 @@ pub fn info_relay(home: &Path, dir: Option<&Path>, as_json: bool) -> Result<Stri
         let fp = identity::parse_root_pubkey(&r.pubkey)
             .map(|b| identity::fingerprint(&b))
             .unwrap_or_else(|_| "<invalid>".into());
-        lines.push(format!("  - {fp} (tenant: {})", if r.tenant.is_empty() { &fp } else { &r.tenant }));
+        lines.push(format!(
+            "  - {fp} (tenant: {})",
+            if r.tenant.is_empty() { &fp } else { &r.tenant }
+        ));
     }
     Ok(lines.join("\n"))
 }
@@ -490,7 +554,10 @@ pub fn manage_roots(
                     let fp = identity::parse_root_pubkey(&r.pubkey)
                         .map(|b| identity::fingerprint(&b))
                         .unwrap_or_else(|_| "<invalid>".into());
-                    format!("{fp}\t{}", if r.tenant.is_empty() { &fp } else { &r.tenant })
+                    format!(
+                        "{fp}\t{}",
+                        if r.tenant.is_empty() { &fp } else { &r.tenant }
+                    )
                 })
                 .collect();
             Ok(lines.join("\n"))
@@ -499,15 +566,10 @@ pub fn manage_roots(
             let spec = spec.ok_or("root pubkey, file path, or 'local' is required")?;
             let bytes = resolve_root_bytes(spec, &cwd, home)?;
             let fp = identity::fingerprint(&bytes);
-            let tenant_name = tenant
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&fp)
-                .to_string();
-            if stored
-                .roots
-                .iter()
-                .any(|r| identity::parse_root_pubkey(&r.pubkey).ok().as_deref() == Some(bytes.as_slice()))
-            {
+            let tenant_name = tenant.filter(|t| !t.is_empty()).unwrap_or(&fp).to_string();
+            if stored.roots.iter().any(|r| {
+                identity::parse_root_pubkey(&r.pubkey).ok().as_deref() == Some(bytes.as_slice())
+            }) {
                 return Err(format!("root {fp} is already enrolled"));
             }
             stored.roots.push(StoredRoot {
@@ -557,8 +619,12 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.clone());
     let mut root_entries: Vec<(Vec<u8>, String)> = Vec::new();
     for entry in &stored.roots {
-        let bytes = identity::parse_root_pubkey(&entry.pubkey)
-            .map_err(|e| format!("invalid enrolled root in {}: {e}", dir.join("roots.json").display()))?;
+        let bytes = identity::parse_root_pubkey(&entry.pubkey).map_err(|e| {
+            format!(
+                "invalid enrolled root in {}: {e}",
+                dir.join("roots.json").display()
+            )
+        })?;
         let tenant = if entry.tenant.is_empty() {
             identity::fingerprint(&bytes)
         } else {
@@ -614,33 +680,95 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
     let policy = RelayPolicy::new(MemberAuthenticator, InNetwork, tenants);
     let options = Options {
         limits: Limits::default(),
-        plaintext_endpoints: opts.plaintext_endpoints || stored.plaintext_endpoints.unwrap_or(false),
+        plaintext_endpoints: opts.plaintext_endpoints
+            || stored.plaintext_endpoints.unwrap_or(false),
+        #[cfg(test)]
+        handshake: None,
     };
     let sqlite_path = dir.join("relay.sqlite3");
     let server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
         .await
         .map_err(|e| format!("relay preparation failed ({}): {e}", sqlite_path.display()))?;
-    let stop = stop_signal().map_err(|e| e.to_string())?;
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| format!("cannot bind relay on {bind_addr}: {e}"))?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    {
-        let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "{{\"listen\":\"{addr}\",\"spki_pin\":\"{}\"}}",
-            key.pin()
-        )
-        .map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
+    let transport = opts.transport.as_deref().unwrap_or("rpk");
+    if !matches!(transport, "rpk" | "proxy" | "dual") {
+        return Err(format!(
+            "invalid --transport {transport:?}; expected rpk, proxy, or dual"
+        ));
     }
-    eprintln!(
-        "pi-famulus relay listening on {addr} (spki_pin: {})\nConnect client: {}",
-        key.pin(),
-        connect_hint(addr, key.pin())
-    );
-    server.run(listener, stop).await.map_err(|e| e.to_string())
+    let stop = stop_signal().map_err(|e| e.to_string())?;
+    let http_bind: SocketAddr = opts
+        .http_bind
+        .as_deref()
+        .unwrap_or("127.0.0.1:7444")
+        .parse()
+        .map_err(|e| format!("invalid --http-bind: {e}"))?;
+    match transport {
+        "proxy" => {
+            ensure_http_bind(http_bind, opts.allow_non_loopback_http)?;
+            let listener = TcpListener::bind(http_bind)
+                .await
+                .map_err(|e| format!("cannot bind relay http on {http_bind}: {e}"))?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            print_listen(addr, key.pin())?;
+            eprintln!(
+                "pi-famulus relay proxy listening on {addr} (spki_pin: {})\nPut cloudflared/Caddy in front, then: pi-famulus mesh relay set wss://<public-host> --pin {} --transport https",
+                key.pin(),
+                key.pin()
+            );
+            server
+                .run_proxy(listener, stop)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "dual" => {
+            ensure_http_bind(http_bind, opts.allow_non_loopback_http)?;
+            let rpk = TcpListener::bind(bind_addr)
+                .await
+                .map_err(|e| format!("cannot bind relay on {bind_addr}: {e}"))?;
+            let http = TcpListener::bind(http_bind)
+                .await
+                .map_err(|e| format!("cannot bind relay http on {http_bind}: {e}"))?;
+            let addr = rpk.local_addr().map_err(|e| e.to_string())?;
+            print_listen(addr, key.pin())?;
+            eprintln!(
+                "pi-famulus relay dual rpk {addr} http {} (spki_pin: {})",
+                http.local_addr().map_err(|e| e.to_string())?,
+                key.pin()
+            );
+            server
+                .run_dual(rpk, http, stop)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        _ => {
+            let listener = TcpListener::bind(bind_addr)
+                .await
+                .map_err(|e| format!("cannot bind relay on {bind_addr}: {e}"))?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            print_listen(addr, key.pin())?;
+            eprintln!(
+                "pi-famulus relay listening on {addr} (spki_pin: {})\nConnect client: {}",
+                key.pin(),
+                connect_hint(addr, key.pin())
+            );
+            server.run(listener, stop).await.map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn print_listen(addr: SocketAddr, pin: &str) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{{\"listen\":\"{addr}\",\"spki_pin\":\"{pin}\"}}")
+        .map_err(|e| e.to_string())?;
+    stdout.flush().map_err(|e| e.to_string())
+}
+
+fn ensure_http_bind(addr: SocketAddr, allow_non_loopback: bool) -> Result<(), String> {
+    if allow_non_loopback || addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err("http_bind must be loopback unless --allow-non-loopback-http is set".into())
+    }
 }
 
 pub async fn serve_from_config(path: &Path) -> Result<(), String> {
@@ -648,14 +776,20 @@ pub async fn serve_from_config(path: &Path) -> Result<(), String> {
 }
 
 async fn serve(path: &Path) -> io::Result<()> {
-    let path = path.canonicalize().map_err(|e| {
-        io::Error::new(e.kind(), format!("relay config {}: {e}", path.display()))
+    let path = path
+        .canonicalize()
+        .map_err(|e| io::Error::new(e.kind(), format!("relay config {}: {e}", path.display())))?;
+    let base = path.parent().ok_or_else(|| {
+        io::Error::other(format!(
+            "relay config {} has no parent directory",
+            path.display()
+        ))
     })?;
-    let base = path
-        .parent()
-        .ok_or_else(|| io::Error::other(format!("relay config {} has no parent directory", path.display())))?;
     let bytes = read_file(&path, MAX_CONFIG, false).map_err(|e| {
-        io::Error::new(e.kind(), format!("cannot read relay config {}: {e}", path.display()))
+        io::Error::new(
+            e.kind(),
+            format!("cannot read relay config {}: {e}", path.display()),
+        )
     })?;
     let config: Config = serde_json::from_slice(&bytes)
         .map_err(|e| io::Error::other(format!("parse relay config {}: {e}", path.display())))?;
@@ -682,12 +816,10 @@ async fn serve(path: &Path) -> io::Result<()> {
     let mut tenants = EnrolledTenants::default();
     let mut roots = Vec::with_capacity(config.roots.len());
     for (idx, entry) in config.roots.into_iter().enumerate() {
-        let key = resolve_root_bytes(
-            &entry.root_spki.to_string_lossy(),
-            base,
-            base,
-        )
-        .map_err(|e| io::Error::other(format!("relay config {} roots[{idx}]: {e}", path.display())))?;
+        let key =
+            resolve_root_bytes(&entry.root_spki.to_string_lossy(), base, base).map_err(|e| {
+                io::Error::other(format!("relay config {} roots[{idx}]: {e}", path.display()))
+            })?;
         tenants.enroll(&key, entry.tenant).map_err(|_| {
             io::Error::other(format!(
                 "relay config {} roots[{idx}]: invalid or duplicate root/tenant enrollment",
@@ -708,22 +840,72 @@ async fn serve(path: &Path) -> io::Result<()> {
         )
     })?;
     let policy = RelayPolicy::new(MemberAuthenticator, InNetwork, tenants);
-    let options = Options { limits: config.limits, plaintext_endpoints: config.plaintext_endpoints };
-    let server = RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
+    let options = Options {
+        limits: config.limits,
+        plaintext_endpoints: config.plaintext_endpoints,
+        #[cfg(test)]
+        handshake: None,
+    };
+    let server =
+        RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
     let stop = stop_signal()?;
-    let listener = TcpListener::bind(config.bind).await?;
-    // Machine-readable readiness contains only the socket and public SPKI pin.
-    let addr = listener.local_addr()?;
-    {
-        let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "{{\"listen\":\"{addr}\",\"spki_pin\":\"{}\"}}",
-            key.pin()
-        )?;
-        stdout.flush()?;
+    let transport = config.transport.as_deref().unwrap_or("rpk");
+    match transport {
+        "proxy" => {
+            let http_bind = config
+                .http_bind
+                .unwrap_or_else(|| "127.0.0.1:7444".parse().unwrap());
+            ensure_http_bind(http_bind, config.allow_non_loopback_http)
+                .map_err(io::Error::other)?;
+            let listener = TcpListener::bind(http_bind).await?;
+            let addr = listener.local_addr()?;
+            {
+                let mut stdout = io::stdout().lock();
+                writeln!(
+                    stdout,
+                    "{{\"listen\":\"{addr}\",\"spki_pin\":\"{}\"}}",
+                    key.pin()
+                )?;
+                stdout.flush()?;
+            }
+            server.run_proxy(listener, stop).await
+        }
+        "dual" => {
+            let http_bind = config
+                .http_bind
+                .unwrap_or_else(|| "127.0.0.1:7444".parse().unwrap());
+            ensure_http_bind(http_bind, config.allow_non_loopback_http)
+                .map_err(io::Error::other)?;
+            let rpk = TcpListener::bind(config.bind).await?;
+            let http = TcpListener::bind(http_bind).await?;
+            let addr = rpk.local_addr()?;
+            {
+                let mut stdout = io::stdout().lock();
+                writeln!(
+                    stdout,
+                    "{{\"listen\":\"{addr}\",\"spki_pin\":\"{}\"}}",
+                    key.pin()
+                )?;
+                stdout.flush()?;
+            }
+            server.run_dual(rpk, http, stop).await
+        }
+        "rpk" => {
+            let listener = TcpListener::bind(config.bind).await?;
+            let addr = listener.local_addr()?;
+            {
+                let mut stdout = io::stdout().lock();
+                writeln!(
+                    stdout,
+                    "{{\"listen\":\"{addr}\",\"spki_pin\":\"{}\"}}",
+                    key.pin()
+                )?;
+                stdout.flush()?;
+            }
+            server.run(listener, stop).await
+        }
+        other => Err(io::Error::other(format!("invalid transport {other:?}"))),
     }
-    server.run(listener, stop).await
 }
 
 #[cfg(unix)]

@@ -1,5 +1,5 @@
 use super::identity::{
-    encode_invite_peer, encode_invite_relay, encode_root_pubkey, fingerprint, forget_mesh,
+    encode_invite_peer, encode_invite_relay_transport, encode_root_pubkey, fingerprint, forget_mesh,
     hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints, restore_root,
     root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
 };
@@ -364,7 +364,11 @@ pub fn invite_with_options(
     }
     if !no_relay {
         if let Some(crate::intercom::config::RelaySection::Valid(relay)) = &config.relay {
-            peer_hints.push(encode_invite_relay(relay.url(), relay.key()));
+            peer_hints.push(encode_invite_relay_transport(
+                relay.url(),
+                relay.key(),
+                relay.transport(),
+            ));
         }
     }
     let mut authority =
@@ -493,7 +497,13 @@ pub fn join_with_home(
             let pin = pin.clone();
             if update_config_messaging(home, |messaging| {
                 if !messaging.contains_key("relay") {
-                    messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+                    let mut relay = json!({ "url": url, "key": pin });
+                    if let Some(transport) = &hints.relay_transport {
+                        if transport != "rpk" {
+                            relay["transport"] = json!(transport);
+                        }
+                    }
+                    messaging.insert("relay".into(), relay);
                 }
                 Ok(())
             })
@@ -748,7 +758,11 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
         return Err("relay URL is required (e.g. wss://relay.example.com:7443)".into());
     }
     let with_scheme = if trimmed.contains("://") {
-        trimmed.to_string()
+        let mut s = trimmed.to_string();
+        if s.starts_with("https://") {
+            s = format!("wss://{}", s.trim_start_matches("https://"));
+        }
+        s
     } else {
         format!("wss://{trimmed}")
     };
@@ -780,17 +794,32 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
     Ok(url.into())
 }
 
-pub fn relay_set(home: &Path, raw_url: &str, pin: &str) -> Result<CommandOutput, String> {
+pub fn relay_set(
+    home: &Path,
+    raw_url: &str,
+    pin: &str,
+    transport: Option<&str>,
+) -> Result<CommandOutput, String> {
+    let transport = transport.unwrap_or("rpk");
+    if !matches!(transport, "rpk" | "https") {
+        return Err("relay --transport must be rpk or https".into());
+    }
     let url = normalize_relay_url(raw_url)?;
     let pin = pin.trim().to_ascii_lowercase();
     if !is_fingerprint(&pin) {
         return Err("relay --pin must be a 64-character hex SHA-256 SPKI fingerprint".into());
     }
+    let mut relay = json!({ "url": url, "key": pin });
+    if transport != "rpk" {
+        relay["transport"] = json!(transport);
+    }
     update_config_messaging(home, |messaging| {
-        messaging.insert("relay".into(), json!({ "url": url, "key": pin }));
+        messaging.insert("relay".into(), relay);
         Ok(())
     })?;
-    Ok(CommandOutput::line(format!("configured relay {url} (pin {pin})")))
+    Ok(CommandOutput::line(format!(
+        "configured relay {url} (pin {pin}, transport {transport})"
+    )))
 }
 
 pub fn relay_clear(home: &Path) -> Result<CommandOutput, String> {

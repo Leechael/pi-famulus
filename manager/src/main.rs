@@ -1,8 +1,8 @@
 //! pi-famulus — process management daemon for pi-famulus.
 //! `daemon` runs the manager; `relay serve` runs a separate relay process.
 
-use pi_famulus::*;
 use cli::{Cli, Sub};
+use pi_famulus::*;
 
 fn main() {
     // This executable is the daemon binary: clients in this process start
@@ -60,17 +60,25 @@ async fn async_main() {
                 bind,
                 roots,
                 plaintext_endpoints,
-            } => run_client(relay::serve_with_options(
-                &home,
-                relay::RelayServeOptions {
-                    config,
-                    dir,
-                    bind,
-                    roots,
-                    plaintext_endpoints,
-                },
-            ))
-            .await,
+                transport,
+                http_bind,
+                allow_non_loopback_http,
+            } => {
+                run_client(relay::serve_with_options(
+                    &home,
+                    relay::RelayServeOptions {
+                        config,
+                        dir,
+                        bind,
+                        roots,
+                        plaintext_endpoints,
+                        transport,
+                        http_bind,
+                        allow_non_loopback_http,
+                    },
+                ))
+                .await
+            }
             cli::RelayAction::Init { dir, bind, roots } => {
                 match relay::init_relay(&home, dir.as_deref(), bind.as_deref(), &roots) {
                     Ok(text) => {
@@ -266,10 +274,7 @@ async fn async_main() {
                             let val = match key.as_str() {
                                 "messaging.enabled" => match cfg.enabled {
                                     Some(b) => b.to_string(),
-                                    None => format!(
-                                        "auto (effective={})",
-                                        cfg.effective_enabled()
-                                    ),
+                                    None => format!("auto (effective={})", cfg.effective_enabled()),
                                 },
                                 "mesh.listen" => cfg.effective_mesh_listen().to_string(),
                                 "mesh.lan-discovery" => cfg.lan_discovery_enabled().to_string(),
@@ -342,8 +347,7 @@ async fn async_main() {
                                     m.remove("enabled");
                                 } else {
                                     let b = value.parse::<bool>().map_err(|_| {
-                                        "messaging.enabled must be true, false, or auto"
-                                            .to_string()
+                                        "messaging.enabled must be true, false, or auto".to_string()
                                     })?;
                                     m.insert("enabled".into(), serde_json::json!(b));
                                 }

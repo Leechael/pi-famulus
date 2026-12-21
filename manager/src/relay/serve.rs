@@ -1,32 +1,41 @@
 //! External relay listener; the manager never constructs this module.
 use super::admission::{Roots, VerifiedAdmission};
-use super::policy::{EnrolledTenants, InNetwork, MemberAuthenticator};
-use super::store::Policy as StorePolicy;
-use std::{future::Future, io::{self, Write}, panic::AssertUnwindSafe, path::Path};
-use super::policy::{Action, Authenticator, Authorizer, DeliveryKind, Principal, RelayPolicy, SendMetadata, TenantResolver};
 use super::manifest;
+use super::policy::{
+    Action, Authenticator, Authorizer, DeliveryKind, Principal, RelayPolicy, SendMetadata,
+    TenantResolver,
+};
+use super::policy::{EnrolledTenants, InNetwork, MemberAuthenticator};
+#[cfg(test)]
+use super::store::sqlite::relay_connect::Faults;
+use super::store::Policy as StorePolicy;
 use super::store::{
     recipient_receipt::Route,
     sqlite::{
         endpoints::ENDPOINT_POLICY_PAGE,
-        relay_connect::{
-            DeliveryCandidate, RelayStore, DELIVERY_POLICY_PAGE, RECEIPT_POLICY_PAGE,
-        },
+        relay_connect::{DeliveryCandidate, RelayStore, DELIVERY_POLICY_PAGE, RECEIPT_POLICY_PAGE},
         SqliteStore,
     },
     ConnectionId, ConnectionLease, MessageStatus, Outbound, OutboundToken, Store, StoreError,
 };
 use super::wire::{self, Hello, Outcome, Ready, Reply, Request};
-#[cfg(test)]
-use super::store::sqlite::relay_connect::Faults;
 use crate::clock::Clock;
-use crate::intercom::mesh::handshake::{rpk_server_config, MeshStream, PreWebSocket, RelayTls};
+use crate::intercom::mesh::handshake::{
+    base64_encode, rpk_server_config, server_plain_websocket_upgrade, MeshStream, PreWebSocket,
+    RelayTls,
+};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use rustls::{sign::CertifiedKey, ServerConfig};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::Duration;
+use std::{
+    future::Future,
+    io::{self, Write},
+    panic::AssertUnwindSafe,
+    path::Path,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -79,7 +88,12 @@ impl Gate {
     pub(crate) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         let (arrived, waiting) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        assert!(self.0.lock().unwrap().replace((arrived, released)).is_none());
+        assert!(self
+            .0
+            .lock()
+            .unwrap()
+            .replace((arrived, released))
+            .is_none());
         (waiting, release)
     }
 
@@ -142,7 +156,10 @@ struct DeliveryPolicyScan {
 
 impl DeliveryPolicyScan {
     fn new() -> Self {
-        Self { after: None, resume_at: Instant::now() }
+        Self {
+            after: None,
+            resume_at: Instant::now(),
+        }
     }
 
     fn completed(&mut self) {
@@ -163,7 +180,10 @@ struct ReceiptPolicyScan {
 
 impl ReceiptPolicyScan {
     fn new() -> Self {
-        Self { after_event_id: None, resume_at: Instant::now() }
+        Self {
+            after_event_id: None,
+            resume_at: Instant::now(),
+        }
     }
 
     fn completed(&mut self) {
@@ -191,10 +211,17 @@ struct ActorSlot {
 
 type PrincipalSlot = Mutex<Option<ActorSlot>>;
 
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    Rpk,
+    Proxy,
+}
+
 struct Relay<A, Z, T> {
     roots: Roots,
     policy: RelayPolicy<A, Z, T>,
     tls: Arc<ServerConfig>,
+    identity: Option<super::config::RelayIdentity>,
     store: RelayStore,
     clock: Clock,
     seen_time: AtomicU64,
@@ -203,15 +230,20 @@ struct Relay<A, Z, T> {
     delivery_budget: Semaphore,
     receipt_budget: Semaphore,
     plaintext_endpoints: bool,
+    handshake_time: Duration,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
     authorities: SyncMutex<AuthoritySenderMap>,
-    pending_authority: SyncMutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
+    pending_authority:
+        SyncMutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
 }
 
 type AuthoritySenderMap = HashMap<
     (String, String),
-    Vec<(ConnectionId, tokio::sync::mpsc::Sender<wire::AuthorityRequest>)>,
+    Vec<(
+        ConnectionId,
+        tokio::sync::mpsc::Sender<wire::AuthorityRequest>,
+    )>,
 >;
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -223,7 +255,10 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { handshakes: HANDSHAKE_LIMIT, admitted: ADMITTED_LIMIT }
+        Self {
+            handshakes: HANDSHAKE_LIMIT,
+            admitted: ADMITTED_LIMIT,
+        }
     }
 }
 
@@ -243,6 +278,8 @@ impl Limits {
 pub struct Options {
     pub limits: Limits,
     pub plaintext_endpoints: bool,
+    #[cfg(test)]
+    pub handshake: Option<Duration>,
 }
 
 pub struct RelayServer<A = MemberAuthenticator, Z = InNetwork, T = EnrolledTenants> {
@@ -261,8 +298,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         options: Options,
     ) -> io::Result<Self> {
         options.limits.validate()?;
-        let roots = Roots::new(trusted_roots)
-            .map_err(|_| io::Error::other("invalid relay trust roots"))?;
+        let roots =
+            Roots::new(trusted_roots).map_err(|_| io::Error::other("invalid relay trust roots"))?;
         if roots.get(identity.pin()).is_some() {
             return Err(io::Error::other("relay identity cannot be a mesh root"));
         }
@@ -274,11 +311,21 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         let store = SqliteStore::open(database, clock.clone(), StorePolicy::default())
             .await
             .map_err(|_| io::Error::other("cannot open relay database"))?;
-        Ok(Self::new(tls, (roots, policy), store, clock, options, Observer::default()))
+        Ok(Self::new(
+            tls,
+            Some(identity.clone()),
+            (roots, policy),
+            store,
+            clock,
+            options,
+            Observer::default(),
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tls: Arc<ServerConfig>,
+        identity: Option<super::config::RelayIdentity>,
         admission: (Roots, RelayPolicy<A, Z, T>),
         store: SqliteStore,
         clock: Clock,
@@ -286,13 +333,22 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         observer: Observer,
     ) -> Self {
         let (roots, policy) = admission;
-        let Options { limits, plaintext_endpoints } = options;
+        let Options {
+            limits,
+            plaintext_endpoints,
+            ..
+        } = options;
         Self {
             relay: Arc::new(Relay {
                 roots,
                 policy,
                 tls,
-                store: RelayStore::new(store, #[cfg(test)] observer.faults.clone()),
+                identity,
+                store: RelayStore::new(
+                    store,
+                    #[cfg(test)]
+                    observer.faults.clone(),
+                ),
                 clock,
                 seen_time: AtomicU64::new(0),
                 observer,
@@ -300,6 +356,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 delivery_budget: Semaphore::new(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB),
                 receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
                 plaintext_endpoints,
+                handshake_time: {
+                    #[cfg(test)]
+                    {
+                        options.handshake.unwrap_or(HANDSHAKE_TIME)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        HANDSHAKE_TIME
+                    }
+                },
                 actors: SyncMutex::new(HashMap::new()),
                 authorities: SyncMutex::new(HashMap::new()),
                 pending_authority: SyncMutex::new(HashMap::new()),
@@ -310,8 +376,53 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
 
     /// Stops accepting first, then joins the connection and maintenance
     /// tasks and drains the SQLite worker within the shutdown budget.
-    pub async fn run(self, listener: TcpListener, stop: impl Future<Output = ()>) -> io::Result<()> {
-        run_listener(self.relay, listener, self.limits.handshakes, stop).await
+    pub async fn run(
+        self,
+        listener: TcpListener,
+        stop: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        run_listener(
+            self.relay,
+            listener,
+            self.limits.handshakes,
+            AdmissionKind::Rpk,
+            stop,
+        )
+        .await
+    }
+
+    pub async fn run_proxy(
+        self,
+        listener: TcpListener,
+        stop: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        if self.relay.identity.is_none() {
+            return Err(io::Error::other(
+                "proxy transport requires a relay identity",
+            ));
+        }
+        run_listener(
+            self.relay,
+            listener,
+            self.limits.handshakes,
+            AdmissionKind::Proxy,
+            stop,
+        )
+        .await
+    }
+
+    pub async fn run_dual(
+        self,
+        rpk: TcpListener,
+        http: TcpListener,
+        stop: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        if self.relay.identity.is_none() {
+            return Err(io::Error::other(
+                "proxy transport requires a relay identity",
+            ));
+        }
+        run_dual_listeners(self.relay, rpk, http, self.limits.handshakes, stop).await
     }
 }
 
@@ -329,9 +440,71 @@ pub(super) async fn run<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     (observer, options): (Observer, Options),
     stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
-    RelayServer::new(tls_config(identity)?, admission, store, clock, options, observer)
-        .run(listener, async { let _ = stop.await; })
-        .await
+    RelayServer::new(
+        tls_config(identity)?,
+        None,
+        admission,
+        store,
+        clock,
+        options,
+        observer,
+    )
+    .run(listener, async {
+        let _ = stop.await;
+    })
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn run_proxy<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    listener: TcpListener,
+    identity: super::config::RelayIdentity,
+    admission: (Roots, RelayPolicy<A, Z, T>),
+    store: SqliteStore,
+    clock: Clock,
+    (observer, options): (Observer, Options),
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    RelayServer::new(
+        tls_config(identity.certified_key())?,
+        Some(identity),
+        admission,
+        store,
+        clock,
+        options,
+        observer,
+    )
+    .run_proxy(listener, async {
+        let _ = stop.await;
+    })
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_dual<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    rpk: TcpListener,
+    http: TcpListener,
+    identity: super::config::RelayIdentity,
+    admission: (Roots, RelayPolicy<A, Z, T>),
+    store: SqliteStore,
+    clock: Clock,
+    (observer, options): (Observer, Options),
+    stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    RelayServer::new(
+        tls_config(identity.certified_key())?,
+        Some(identity),
+        admission,
+        store,
+        clock,
+        options,
+        observer,
+    )
+    .run_dual(rpk, http, async {
+        let _ = stop.await;
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]
@@ -341,15 +514,35 @@ pub(super) fn retryable_linux_accept_errno(raw: Option<i32>) -> bool {
 
 fn retryable_accept(error: &io::Error) -> bool {
     use io::ErrorKind::*;
-    if matches!(error.kind(), Interrupted | WouldBlock | ConnectionAborted | ConnectionReset
-        | TimedOut | OutOfMemory | NetworkDown | NetworkUnreachable | HostUnreachable | NotConnected)
-    {
+    if matches!(
+        error.kind(),
+        Interrupted
+            | WouldBlock
+            | ConnectionAborted
+            | ConnectionReset
+            | TimedOut
+            | OutOfMemory
+            | NetworkDown
+            | NetworkUnreachable
+            | HostUnreachable
+            | NotConnected
+    ) {
         return true;
     }
     #[cfg(unix)]
-    if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS
-        | libc::ENOMEM | libc::EPROTO | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EHOSTDOWN))
-    {
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+                | libc::EHOSTDOWN
+        )
+    ) {
         return true;
     }
     #[cfg(target_os = "linux")]
@@ -357,23 +550,97 @@ fn retryable_accept(error: &io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(10024 | 10055)) { // WSAEMFILE / WSAENOBUFS
+    if matches!(error.raw_os_error(), Some(10024 | 10055)) {
+        // WSAEMFILE / WSAENOBUFS
         return true;
     }
     false
+}
+
+async fn run_dual_listeners<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    relay: Arc<Relay<A, Z, T>>,
+    rpk: TcpListener,
+    http: TcpListener,
+    handshake_limit: usize,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let (halt, rx) = watch::channel(false);
+    let mut rx_http = halt.subscribe();
+    let mut rx_rpk = rx;
+    let handshakes = Arc::new(Semaphore::new(handshake_limit));
+    let left = run_listener_inner(
+        relay.clone(),
+        rpk,
+        handshakes.clone(),
+        true,
+        AdmissionKind::Rpk,
+        async move {
+            let _ = rx_rpk.wait_for(|stop| *stop).await;
+        },
+    );
+    let right = run_listener_inner(
+        relay,
+        http,
+        handshakes,
+        false,
+        AdmissionKind::Proxy,
+        async move {
+            let _ = rx_http.wait_for(|stop| *stop).await;
+        },
+    );
+    tokio::pin!(left);
+    tokio::pin!(right);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        _ = &mut stop => {
+            let _ = halt.send(true);
+            let (a, b) = tokio::join!(&mut left, &mut right);
+            a.and(b)
+        }
+        r = &mut left => {
+            let _ = halt.send(true);
+            let _ = right.await;
+            r
+        }
+        r = &mut right => {
+            let _ = halt.send(true);
+            let _ = left.await;
+            r
+        }
+    }
 }
 
 async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     relay: Arc<Relay<A, Z, T>>,
     listener: TcpListener,
     handshake_limit: usize,
+    kind: AdmissionKind,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    run_listener_inner(
+        relay,
+        listener,
+        Arc::new(Semaphore::new(handshake_limit)),
+        true,
+        kind,
+        stop,
+    )
+    .await
+}
+
+async fn run_listener_inner<A: Authenticator, Z: Authorizer, T: TenantResolver>(
+    relay: Arc<Relay<A, Z, T>>,
+    listener: TcpListener,
+    handshakes: Arc<Semaphore>,
+    maintain: bool,
+    kind: AdmissionKind,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
     tokio::pin!(stop);
-    let handshakes = Arc::new(Semaphore::new(handshake_limit));
     let (shutdown, _) = watch::channel(None);
     let mut tasks = JoinSet::new();
-    {
+    if maintain {
         let relay = relay.clone();
         let mut stopping = shutdown.subscribe();
         tasks.spawn(async move {
@@ -412,7 +679,7 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
                         let relay = relay.clone();
                         let shutdown = shutdown.subscribe();
                         tasks.spawn(async move {
-                            relay.connection(tcp, permit, shutdown).await;
+                            Arc::clone(&relay).connection(tcp, permit, shutdown, kind).await;
                             relay.observer.emit(Phase::ConnectionEnded);
                         });
                     }
@@ -451,7 +718,8 @@ async fn run_listener<A: Authenticator, Z: Authorizer, T: TenantResolver>(
     }
     // Blocking SQLite jobs can outlive their aborted async waiters.
     let drain_deadline = Instant::now() + CLEANUP_TIME;
-    timeout_at(drain_deadline, relay.store.drain()).await
+    timeout_at(drain_deadline, relay.store.drain())
+        .await
         .map_err(|_| io::Error::other("relay SQLite worker did not stop in time"))?;
     result
 }
@@ -474,13 +742,19 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     }
 
     async fn connection(
-        &self,
+        self: Arc<Self>,
         tcp: TcpStream,
         handshake: OwnedSemaphorePermit,
         mut shutdown: watch::Receiver<Option<Instant>>,
+        kind: AdmissionKind,
     ) {
-        let deadline = Instant::now() + HANDSHAKE_TIME;
-        let (mut socket, principal, verified, authority) = tokio::select! {
+        let deadline = Instant::now() + self.handshake_time;
+        if matches!(kind, AdmissionKind::Proxy) {
+            self.http_connection(tcp, handshake, shutdown, deadline)
+                .await;
+            return;
+        }
+        let (socket, principal, verified, authority) = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
             result = timeout_at(deadline, self.admission(tcp, deadline)) => match result {
@@ -488,6 +762,23 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 _ => return,
             },
         };
+        self.finish_admitted(
+            socket, principal, verified, authority, handshake, shutdown, deadline,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_admitted(
+        &self,
+        mut socket: PreWebSocket,
+        principal: Principal,
+        verified: VerifiedAdmission,
+        authority: bool,
+        handshake: OwnedSemaphorePermit,
+        mut shutdown: watch::Receiver<Option<Instant>>,
+        deadline: Instant,
+    ) {
         let tenant = principal.store_tenant();
         let Some(slot) = self.principal_slot((tenant.clone(), verified.device().into())) else {
             return;
@@ -518,7 +809,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let id = ConnectionId(uuid::Uuid::new_v4().to_string());
         let (prepared, mut grant) = oneshot::channel();
         let connect = self.store.connect(
-            verified.into_device(tenant.clone()), id.clone(), prepared, deadline,
+            verified.into_device(tenant.clone()),
+            id.clone(),
+            prepared,
+            deadline,
         );
         tokio::pin!(connect);
         self.observer.emit(Phase::ConnectWaiting);
@@ -707,7 +1001,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         &self,
         mut socket: PreWebSocket,
         hello: Hello,
-        peer: &crate::intercom::mesh::handshake::VerifiedRelayPeer,
+        device_spki: &[u8],
         kind: &str,
         deadline: Instant,
     ) {
@@ -727,16 +1021,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let now = self.now();
         let valid_pres = match kind {
             "first" => matches!(
-                identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                identity::verify(root_spki, Some(&pres_bytes), device_spki, now),
                 Ok(m) if m.kind == CredentialKind::First
             ),
             "renew" => {
                 identity::is_member_bundle(&pres_bytes)
                     && (matches!(
-                        identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                        identity::verify(root_spki, Some(&pres_bytes), device_spki, now),
                         Ok(m) if m.kind == CredentialKind::Member
                     ) || matches!(
-                        identity::verify(root_spki, Some(&pres_bytes), peer.spki(), now),
+                        identity::verify(root_spki, Some(&pres_bytes), device_spki, now),
                         Err(VerifyError::Expired)
                     ))
             }
@@ -752,14 +1046,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             format!("{}/{tenant}", hello.root)
         };
         let frame = match self
-            .request_authority(&store_tenant, &hello.root, kind, peer.spki(), &pres_bytes)
+            .request_authority(&store_tenant, &hello.root, kind, device_spki, &pres_bytes)
             .await
         {
             Ok(member_b64) => {
                 let verified_member = manifest::strict_base64(&member_b64)
                     .ok()
                     .and_then(|b| manifest::member(root_spki, b, self.now()).ok())
-                    .filter(|m| m.spki == peer.spki());
+                    .filter(|m| m.spki == device_spki);
                 if verified_member.is_some() {
                     wire::frame(&serde_json::json!({
                         "type": "relay_credential",
@@ -788,6 +1082,160 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let _ = timeout_at(deadline, socket.send(Message::Close(None))).await;
     }
 
+    async fn http_connection(
+        self: Arc<Self>,
+        tcp: TcpStream,
+        handshake: OwnedSemaphorePermit,
+        mut shutdown: watch::Receiver<Option<Instant>>,
+        deadline: Instant,
+    ) {
+        if self.identity.is_none() {
+            return;
+        }
+        let socket = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            result = server_plain_websocket_upgrade(tcp, deadline) => match result {
+                Ok(socket) => socket,
+                Err(_) => return,
+            },
+        };
+        let admitted = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            result = timeout_at(deadline, self.admission_proxy(socket, deadline)) => match result {
+                Ok(Some(admission)) => admission,
+                _ => return,
+            },
+        };
+        let (socket, principal, verified, authority) = admitted;
+        self.finish_admitted(
+            socket, principal, verified, authority, handshake, shutdown, deadline,
+        )
+        .await;
+    }
+
+    async fn admission_proxy(
+        &self,
+        mut socket: PreWebSocket,
+        deadline: Instant,
+    ) -> Option<(PreWebSocket, Principal, VerifiedAdmission, bool)> {
+        let identity = self.identity.as_ref()?;
+        let frame = socket.next().await.ok()?;
+        if socket.early_input().now_or_never().is_some() {
+            let _ = socket.send(wire::protocol_close()).await;
+            return None;
+        }
+        let Some(init) = super::wire::Init::decode(frame) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Some(client_nonce) = super::app_auth::decode_nonce(&init.client_nonce) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let server_nonce = super::app_auth::random_nonce().ok()?;
+        let transcript = super::app_auth::server_transcript(
+            &client_nonce,
+            &server_nonce,
+            identity.spki(),
+            &init.authority,
+        )?;
+        let sig = identity
+            .sign_domain(super::app_auth::SERVER_AUTH_DOMAIN, &transcript)
+            .ok()?;
+        let challenge = super::wire::Challenge::frame(
+            &super::app_auth::encode_nonce(&server_nonce),
+            &base64_encode(identity.spki()),
+            &base64_encode(&sig),
+        )?;
+        timeout_at(deadline, socket.send(challenge))
+            .await
+            .ok()?
+            .ok()?;
+        let hello_frame = socket.next().await.ok()?;
+        let Some(hello) = super::wire::Hello::decode(hello_frame) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        if let Some(kind) = hello.presentation_kind.as_deref() {
+            if kind != "first" && kind != "renew" {
+                let _ = socket.send(super::wire::unauthenticated_close()).await;
+                return None;
+            }
+        }
+        let kind = hello.presentation_kind.clone().unwrap_or_default();
+        let Some(auth_sig) = hello
+            .auth_sig
+            .as_ref()
+            .and_then(|s| crate::intercom::mesh::handshake::base64_decode(s))
+        else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Ok(member_bytes) = super::manifest::strict_base64(&hello.member) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Some(root) = self.roots.get(&hello.root) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let Some(device_spki) = (if kind == "first" {
+            crate::intercom::mesh::identity::verify_anywhere(root, &member_bytes, self.now())
+                .ok()
+                .map(|m| m.spki)
+        } else if kind == "renew" {
+            crate::intercom::mesh::identity::verify_member_ignore_expiry(root, &member_bytes, &[])
+                .ok()
+                .map(|m| m.spki)
+        } else {
+            super::manifest::member(root, member_bytes.clone(), self.now())
+                .ok()
+                .map(|m| m.spki.to_vec())
+        }) else {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        };
+        let client_transcript = super::app_auth::client_transcript(
+            &client_nonce,
+            &server_nonce,
+            identity.spki(),
+            &hello.root,
+            &super::app_auth::member_digest(&member_bytes),
+            &kind,
+            &init.authority,
+            hello.authority,
+        )?;
+        if !super::app_auth::verify_ed25519(
+            &device_spki,
+            super::app_auth::CLIENT_AUTH_DOMAIN,
+            &client_transcript,
+            &auth_sig,
+        ) {
+            let _ = socket.send(super::wire::unauthenticated_close()).await;
+            return None;
+        }
+        if kind == "first" || kind == "renew" {
+            self.handle_restricted_credential(socket, hello, &device_spki, kind.as_str(), deadline)
+                .await;
+            return None;
+        }
+        let authority = hello.authority;
+        if let Ok(verified) = self.roots.admit(
+            hello,
+            super::admission::PeerProof::AppSigned { spki: &device_spki },
+            self.now(),
+        ) {
+            self.observer.emit(Phase::MemberVerified);
+            if let Some(principal) = self.policy.admit(&verified) {
+                return Some((socket, principal, verified, authority));
+            }
+        }
+        let _ = socket.send(super::wire::unauthenticated_close()).await;
+        None
+    }
+
     async fn admission(
         &self,
         tcp: TcpStream,
@@ -810,15 +1258,25 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         if let Some(kind) = hello.presentation_kind.as_deref() {
             if kind == "first" || kind == "renew" {
-                self.handle_restricted_credential(socket, hello.clone(), &peer, kind, deadline)
-                    .await;
+                self.handle_restricted_credential(
+                    socket,
+                    hello.clone(),
+                    peer.spki(),
+                    kind,
+                    deadline,
+                )
+                .await;
                 return None;
             }
             let _ = socket.send(wire::unauthenticated_close()).await;
             return None;
         }
         let authority = hello.authority;
-        if let Ok(verified) = self.roots.admit(hello, &peer, self.now()) {
+        if let Ok(verified) = self.roots.admit(
+            hello,
+            super::admission::PeerProof::TlsRpk(&peer),
+            self.now(),
+        ) {
             self.observer.emit(Phase::MemberVerified);
             if let Some(principal) = self.policy.admit(&verified) {
                 return Some((socket, principal, verified, authority));
@@ -901,7 +1359,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return false;
         }
         // One staged control frame and a single FIFO writer in this actor.
-        let Some(ready) = Ready::frame(root, lease) else { return false };
+        let Some(ready) = Ready::frame(root, lease) else {
+            return false;
+        };
         self.observer.emit(Phase::ReadyQueued);
         if !matches!(
             timeout_at(deadline, async {
@@ -1047,7 +1507,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     if !self.generation_current(slot, generation).await
                         || self.now() >= expires
                         || !self.policy.active(principal)
-                        || !self.established_write(&mut socket, reply, &mut push_state.retired).await
+                        || !self
+                            .established_write(&mut socket, reply, &mut push_state.retired)
+                            .await
                     {
                         return;
                     }
@@ -1078,8 +1540,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     ) -> bool {
         // Receipt-only claim first: dense delivery streams never consume its
         // allowance or jump ahead of the oldest eligible receipt.
-        self.push_receipt(socket, lease, principal, slot, generation, state).await
-            && self.push_delivery(socket, lease, principal, slot, generation, state).await
+        self.push_receipt(socket, lease, principal, slot, generation, state)
+            .await
+            && self
+                .push_delivery(socket, lease, principal, slot, generation, state)
+                .await
     }
 
     async fn push_delivery(
@@ -1105,7 +1570,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
         let candidates = match tokio::time::timeout(
             RPC_TIME,
-            self.store.delivery_candidates(lease, state.delivery.after.clone()),
+            self.store
+                .delivery_candidates(lease, state.delivery.after.clone()),
         )
         .await
         {
@@ -1126,13 +1592,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             if !self.policy.active(principal) {
                 return false;
             }
-            if !self.policy.allows(principal, Action::Deliver {
-                origin: Some(&candidate.origin_device_id),
-                target_device: lease.device_id(),
-                target: Some(&candidate.to_session),
-                message_id: &candidate.message_id,
-                kind: DeliveryKind::Device,
-            }) {
+            if !self.policy.allows(
+                principal,
+                Action::Deliver {
+                    origin: Some(&candidate.origin_device_id),
+                    target_device: lease.device_id(),
+                    target: Some(&candidate.to_session),
+                    message_id: &candidate.message_id,
+                    kind: DeliveryKind::Device,
+                },
+            ) {
                 state.delivery.after = Some(candidate);
                 continue;
             }
@@ -1177,9 +1646,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         drop(push);
         if !self.generation_current(slot, generation).await
-            || self.now() >= attempt.dispatch_deadline_ms.min(lease.credential().not_after_ms)
+            || self.now()
+                >= attempt
+                    .dispatch_deadline_ms
+                    .min(lease.credential().not_after_ms)
             || !self.policy.active(principal)
-            || !self.established_write(socket, frame, &mut state.retired).await
+            || !self
+                .established_write(socket, frame, &mut state.retired)
+                .await
         {
             // Fenced disconnect clears any still-owned claim; a replacement
             // that already won does its own cleanup at connect.
@@ -1208,8 +1682,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
         let candidates = match tokio::time::timeout(
             RPC_TIME,
-            self.store.receipt_candidates(lease, state.receipt.after_event_id),
-        ).await {
+            self.store
+                .receipt_candidates(lease, state.receipt.after_event_id),
+        )
+        .await
+        {
             Ok(Ok(candidates)) => candidates,
             Ok(Err(StoreError::Busy)) => return true,
             _ => return false,
@@ -1226,20 +1703,22 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             if !self.policy.active(principal) {
                 return false;
             }
-            if !self.policy.allows(principal, Action::Deliver {
-                origin: candidate.recipient_device_id.as_deref(),
-                target_device: lease.device_id(),
-                target: candidate.to_session.as_deref(),
-                message_id: &candidate.message_id,
-                kind: DeliveryKind::DeviceReceipt,
-            }) {
+            if !self.policy.allows(
+                principal,
+                Action::Deliver {
+                    origin: candidate.recipient_device_id.as_deref(),
+                    target_device: lease.device_id(),
+                    target: candidate.to_session.as_deref(),
+                    message_id: &candidate.message_id,
+                    kind: DeliveryKind::DeviceReceipt,
+                },
+            ) {
                 state.receipt.after_event_id = Some(candidate.event_id);
                 continue;
             }
-            match tokio::time::timeout(
-                RPC_TIME,
-                self.store.claim_receipt(lease, candidate.clone()),
-            ).await {
+            match tokio::time::timeout(RPC_TIME, self.store.claim_receipt(lease, candidate.clone()))
+                .await
+            {
                 Ok(Ok(Some(Outbound::Receipt(attempt)))) => {
                     claimed = Some(attempt);
                     break;
@@ -1279,18 +1758,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if !self.generation_current(slot, generation).await
             || self.now() >= lease.credential().not_after_ms
             || !self.policy.active(principal)
-            || !self.established_write(socket, frame, &mut state.retired).await
+            || !self
+                .established_write(socket, frame, &mut state.retired)
+                .await
         {
             return false;
         }
         self.confirm(lease, attempt.token).await
     }
 
-    async fn generation_current(
-        &self,
-        slot: &PrincipalSlot,
-        generation: &ConnectionId,
-    ) -> bool {
+    async fn generation_current(&self, slot: &PrincipalSlot, generation: &ConnectionId) -> bool {
         slot.lock()
             .await
             .as_ref()
@@ -1393,7 +1870,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     }),
                 }
             }
-            Request::EndpointFinish { .. } | Request::EndpointStatus { .. } if !self.plaintext_endpoints => {
+            Request::EndpointFinish { .. } | Request::EndpointStatus { .. }
+                if !self.plaintext_endpoints =>
+            {
                 wire::error(StoreError::NotFound, "")
             }
             Request::List { .. } => match store.list_sessions(lease).await {
@@ -1402,9 +1881,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     // resolve target must not be reconstructible from list.
                     manifests: wire::list(snapshot, |evidence| {
                         let device = &evidence.owner_device_id;
-                        (self.plaintext_endpoints || manifest::verify(
-                            root, evidence.signed_bytes.clone(), evidence.signer_credential.signed_bytes.clone(), now
-                        ).is_ok_and(|manifest| manifest.rows().iter().all(|row| row.endpoint.is_none())))
+                        (self.plaintext_endpoints
+                            || manifest::verify(
+                                root,
+                                evidence.signed_bytes.clone(),
+                                evidence.signer_credential.signed_bytes.clone(),
+                                now,
+                            )
+                            .is_ok_and(|manifest| {
+                                manifest.rows().iter().all(|row| row.endpoint.is_none())
+                            }))
                             && self.policy.allows(principal, Action::List { device })
                             && self.policy.allows(principal, Action::Resolve { device })
                     }),
@@ -1421,13 +1907,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let Ok(verified) = verified else {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 };
-                if (!self.plaintext_endpoints && verified.rows().iter().any(|row| row.endpoint.is_some()))
+                if (!self.plaintext_endpoints
+                    && verified.rows().iter().any(|row| row.endpoint.is_some()))
                     || verified.evidence.owner_device_id != lease.device_id()
                     || &verified.evidence.signer_credential != lease.credential()
                 {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 }
-                match store.replace_sessions(lease, verified.for_tenant(lease.tenant_id())).await {
+                match store
+                    .replace_sessions(lease, verified.for_tenant(lease.tenant_id()))
+                    .await
+                {
                     Ok(result) => Some(Outcome::Snapshot {
                         applied: result.applied,
                         conflicts: result.conflicts,
@@ -1452,7 +1942,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
                 // Role-scoped lookup first: a bystander learns nothing about
                 // proof correctness or even whether the message exists.
-                let candidate = match self.store.receipt_candidate(lease, principal.root(), route).await {
+                let candidate = match self
+                    .store
+                    .receipt_candidate(lease, principal.root(), route)
+                    .await
+                {
                     Ok(candidate) => candidate,
                     Err(err) => return wire::error(err, INVALID),
                 };
@@ -1479,22 +1973,33 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 }
                 let route = verified.route();
-                if !self.can_send(principal, SendMetadata {
-                    recipient_device: &route.endpoint.owner,
-                    target: &route.endpoint.id,
-                    message_id: &route.message_id,
-                    plaintext_endpoint: true,
-                }) {
+                if !self.can_send(
+                    principal,
+                    SendMetadata {
+                        recipient_device: &route.endpoint.owner,
+                        target: &route.endpoint.id,
+                        message_id: &route.message_id,
+                        plaintext_endpoint: true,
+                    },
+                ) {
                     return wire::error(StoreError::NotFound, INVALID);
                 }
                 let message_id = route.message_id.clone();
-                match store.submit_endpoint(lease, principal.root(), verified).await {
-                    Ok(deduplicated) => Some(Outcome::EndpointQueued { message_id, deduplicated }),
+                match store
+                    .submit_endpoint(lease, principal.root(), verified)
+                    .await
+                {
+                    Ok(deduplicated) => Some(Outcome::EndpointQueued {
+                        message_id,
+                        deduplicated,
+                    }),
                     Err(err) => wire::error(err, INVALID),
                 }
             }
             Request::EndpointClaim { .. } => {
-                if !self.plaintext_endpoints || !self.policy.allows(principal, Action::ClaimEndpointInbox) {
+                if !self.plaintext_endpoints
+                    || !self.policy.allows(principal, Action::ClaimEndpointInbox)
+                {
                     return Some(Outcome::EndpointClaimed { item: None });
                 }
                 let mut after_position = None;
@@ -1509,19 +2014,24 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     let full_page = candidates.len() == ENDPOINT_POLICY_PAGE;
                     for candidate in candidates {
                         after_position = Some(candidate.position);
-                        if !self.policy.allows(principal, Action::Deliver {
-                            origin: Some(&candidate.origin),
-                            target_device: lease.device_id(),
-                            target: Some(&candidate.endpoint),
-                            message_id: &candidate.message_id,
-                            kind: DeliveryKind::Endpoint,
-                        }) {
+                        if !self.policy.allows(
+                            principal,
+                            Action::Deliver {
+                                origin: Some(&candidate.origin),
+                                target_device: lease.device_id(),
+                                target: Some(&candidate.endpoint),
+                                message_id: &candidate.message_id,
+                                kind: DeliveryKind::Endpoint,
+                            },
+                        ) {
                             continue;
                         }
                         match store.claim_endpoint(lease, candidate).await {
-                            Ok(Some(item)) => return Some(Outcome::EndpointClaimed {
-                                item: Some(Box::new(item)),
-                            }),
+                            Ok(Some(item)) => {
+                                return Some(Outcome::EndpointClaimed {
+                                    item: Some(Box::new(item)),
+                                })
+                            }
                             Ok(None) => continue,
                             Err(err) => return wire::error(err, "invalid endpoint claim"),
                         }
@@ -1531,38 +2041,56 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     }
                 }
             }
-            Request::EndpointFinish { claim, receipt, unknown, .. } =>
-                match store.finish_endpoint(lease, claim, receipt, unknown, root.to_vec()).await {
-                    Ok(()) => Some(Outcome::EndpointFinished {}),
-                    Err(err) => wire::error(err, "invalid endpoint finish"),
-                },
-            Request::EndpointStatus { message_id, .. } =>
+            Request::EndpointFinish {
+                claim,
+                receipt,
+                unknown,
+                ..
+            } => match store
+                .finish_endpoint(lease, claim, receipt, unknown, root.to_vec())
+                .await
+            {
+                Ok(()) => Some(Outcome::EndpointFinished {}),
+                Err(err) => wire::error(err, "invalid endpoint finish"),
+            },
+            Request::EndpointStatus { message_id, .. } => {
                 match store.endpoint_status(lease, message_id.clone()).await {
-                    Ok(state) if self.policy.allows(principal, Action::Deliver {
-                        origin: Some(&state.owner),
-                        target_device: lease.device_id(),
-                        target: Some(&state.endpoint),
-                        message_id: &message_id,
-                        kind: DeliveryKind::EndpointReceipt,
-                    }) => Some(Outcome::EndpointState {
-                        live: state.live,
-                        receipt: state.receipt,
-                        unknown: state.unknown,
-                    }),
+                    Ok(state)
+                        if self.policy.allows(
+                            principal,
+                            Action::Deliver {
+                                origin: Some(&state.owner),
+                                target_device: lease.device_id(),
+                                target: Some(&state.endpoint),
+                                message_id: &message_id,
+                                kind: DeliveryKind::EndpointReceipt,
+                            },
+                        ) =>
+                    {
+                        Some(Outcome::EndpointState {
+                            live: state.live,
+                            receipt: state.receipt,
+                            unknown: state.unknown,
+                        })
+                    }
                     Ok(_) => wire::error(StoreError::NotFound, ""),
                     Err(err) => wire::error(err, "invalid endpoint status"),
-                },
+                }
+            }
             Request::Send { submission, .. } => {
                 const INVALID: &str = "invalid message request";
                 let Ok(message) = submission.verify(root, lease, now) else {
                     return wire::error(StoreError::InvalidInput, INVALID);
                 };
-                if !self.can_send(principal, SendMetadata {
-                    recipient_device: &message.expected_recipient_device_id,
-                    target: &message.to_session,
-                    message_id: &message.id,
-                    plaintext_endpoint: false,
-                }) {
+                if !self.can_send(
+                    principal,
+                    SendMetadata {
+                        recipient_device: &message.expected_recipient_device_id,
+                        target: &message.to_session,
+                        message_id: &message.id,
+                        plaintext_endpoint: false,
+                    },
+                ) {
                     return wire::error(StoreError::NotFound, INVALID);
                 }
                 match store.submit(lease, message).await {
@@ -1587,8 +2115,12 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     }
 
     fn can_send(&self, principal: &Principal, meta: SendMetadata<'_>) -> bool {
-        self.policy.allows(principal, Action::Resolve { device: meta.recipient_device })
-            && self.policy.allows(principal, Action::Send(meta))
+        self.policy.allows(
+            principal,
+            Action::Resolve {
+                device: meta.recipient_device,
+            },
+        ) && self.policy.allows(principal, Action::Send(meta))
     }
 }
 

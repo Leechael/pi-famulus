@@ -144,6 +144,10 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             retry_at_ms: None,
             tls_kx: String::new(),
             rtt_ms: None,
+            transport: match r.transport() {
+                "https" => "https-ws".into(),
+                _ => "rpk-ws".into(),
+            },
         }),
         Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
             url: String::new(),
@@ -153,6 +157,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             retry_at_ms: None,
             tls_kx: String::new(),
             rtt_ms: None,
+            transport: String::new(),
         }),
         None => None,
     };
@@ -680,6 +685,7 @@ impl Runtime {
                     retry_at_ms: rs.retry_at,
                     tls_kx: rs.tls_kx,
                     rtt_ms: rs.rtt_ms,
+                    transport: rs.transport,
                 })
             }
             Some(config::RelaySection::Invalid(_)) => Some(crate::proto::RelayDetailStatus {
@@ -690,6 +696,7 @@ impl Runtime {
                 retry_at_ms: None,
                 tls_kx: String::new(),
                 rtt_ms: None,
+                transport: String::new(),
             }),
             None => None,
         };

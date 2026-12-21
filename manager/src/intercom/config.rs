@@ -28,7 +28,11 @@ pub struct Config {
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "relay_section")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "relay_section"
+    )]
     pub relay: Option<RelaySection>,
 }
 
@@ -44,6 +48,8 @@ pub enum RelaySection {
 pub struct RelayConfig {
     url: String,
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<String>,
 }
 
 impl RelayConfig {
@@ -55,22 +61,35 @@ impl RelayConfig {
         &self.key
     }
 
+    pub fn transport(&self) -> &str {
+        self.transport.as_deref().unwrap_or("rpk")
+    }
+
     pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
         if !self.valid() {
             return None;
         }
-        Some((reqwest::Url::parse(&self.url).ok()?, hex_decode(&self.key).ok()?.try_into().ok()?))
+        Some((
+            reqwest::Url::parse(&self.url).ok()?,
+            hex_decode(&self.key).ok()?.try_into().ok()?,
+        ))
     }
 
     fn valid(&self) -> bool {
+        let transport = self.transport();
+        if !matches!(transport, "rpk" | "https") {
+            return false;
+        }
         super::mesh::identity::is_fingerprint(&self.key)
             && reqwest::Url::parse(&self.url).is_ok_and(|url| {
-                url.scheme() == "wss"
+                let scheme_ok = url.scheme() == "wss";
+                let path_ok = url.path() == "/relay/v1";
+                scheme_ok
                     && url.host_str().is_some()
                     && url.port_or_known_default().is_some_and(|port| port != 0)
                     && url.username().is_empty()
                     && url.password().is_none()
-                    && url.path() == "/relay/v1"
+                    && path_ok
                     && url.query().is_none()
                     && url.fragment().is_none()
             })
@@ -83,7 +102,9 @@ impl std::fmt::Debug for RelaySection {
     }
 }
 
-fn relay_section<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RelaySection>, D::Error> {
+fn relay_section<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<RelaySection>, D::Error> {
     let value = serde_json::Value::deserialize(de)?;
     if value.is_null() {
         return Ok(None);
@@ -222,12 +243,16 @@ pub fn webhook_url_allowed(url: &str, secret: &str) -> Result<(), String> {
 fn validate_mesh(mesh: &MeshConfig) -> Result<(), String> {
     if let Some(listen) = mesh.listen.as_deref() {
         if !listen.is_empty() && listen != "off" && host_port(listen).is_none() {
-            return Err(format!("mesh.listen {listen:?} must be host:port (or \"off\" / \"\")"));
+            return Err(format!(
+                "mesh.listen {listen:?} must be host:port (or \"off\" / \"\")"
+            ));
         }
     }
     for (index, peer) in mesh.peers.iter().enumerate() {
         if host_port(&peer.address).is_none_or(|port| port == 0) {
-            return Err(format!("mesh.peers[{index}].address must be host:port with a nonzero port"));
+            return Err(format!(
+                "mesh.peers[{index}].address must be host:port with a nonzero port"
+            ));
         }
         if mesh
             .peers
@@ -391,7 +416,6 @@ pub fn write_json(
 }
 
 impl Config {
-
     pub fn leftover_relay_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
         if !self.server.is_empty() {
@@ -614,7 +638,8 @@ mod tests {
         assert!(!parsed.endpoints[0].relay_plaintext);
         let opts_in: Endpoint = serde_json::from_value(serde_json::json!({
             "name":"hook","url":"https://x","relayPlaintext":true
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(opts_in.relay_plaintext);
         let wire = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(
@@ -898,22 +923,44 @@ mod tests {
             "server": "https://127.0.0.1:8443",
             "token": "legacy",
             "tlsInsecure": true
-        })).unwrap();
-        assert_eq!(config.leftover_relay_keys(), ["server", "token", "tlsInsecure"]);
+        }))
+        .unwrap();
+        assert_eq!(
+            config.leftover_relay_keys(),
+            ["server", "token", "tlsInsecure"]
+        );
         assert!(Config::default().leftover_relay_keys().is_empty());
     }
 
     #[test]
     fn reviewed_config_requires_numeric_ports_and_brackets_around_ipv6() {
-        for address in ["::1", "2001:db8::1", "https://host:7443", "has space:7443", "host:+7443", "[host]:7443", "host:65536"] {
+        for address in [
+            "::1",
+            "2001:db8::1",
+            "https://host:7443",
+            "has space:7443",
+            "host:+7443",
+            "[host]:7443",
+            "host:65536",
+        ] {
             let listen: Config = serde_json::from_value(serde_json::json!({
                 "mesh": {"listen": address}
-            })).unwrap();
-            assert!(listen.validate().unwrap_err().contains("mesh.listen"), "{address}");
+            }))
+            .unwrap();
+            assert!(
+                listen.validate().unwrap_err().contains("mesh.listen"),
+                "{address}"
+            );
             let peer: Config = serde_json::from_value(serde_json::json!({
                 "mesh": {"peers": [{"address": address}]}
-            })).unwrap();
-            assert!(peer.validate().unwrap_err().contains("mesh.peers[0].address"), "{address}");
+            }))
+            .unwrap();
+            assert!(
+                peer.validate()
+                    .unwrap_err()
+                    .contains("mesh.peers[0].address"),
+                "{address}"
+            );
         }
         for (listen, peer) in [
             ("", "router.lan:7443"),
@@ -922,13 +969,18 @@ mod tests {
         ] {
             let config: Config = serde_json::from_value(serde_json::json!({
                 "mesh": {"listen": listen, "peers": [{"address": peer}]}
-            })).unwrap();
+            }))
+            .unwrap();
             assert!(config.validate().is_ok(), "{listen}, {peer}");
         }
         let peer_zero: Config = serde_json::from_value(serde_json::json!({
             "mesh": {"peers": [{"address": "[::1]:0"}]}
-        })).unwrap();
-        assert!(peer_zero.validate().unwrap_err().contains("mesh.peers[0].address"));
+        }))
+        .unwrap();
+        assert!(peer_zero
+            .validate()
+            .unwrap_err()
+            .contains("mesh.peers[0].address"));
     }
 
     #[test]
