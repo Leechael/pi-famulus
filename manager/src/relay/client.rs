@@ -26,7 +26,7 @@ use serde::Deserialize;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as SyncMutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -42,6 +42,16 @@ const OHTTP_MAX_PENDING_ACKS: usize = 512;
 /// Consecutive stream attempts answered without a usable frame before `auto`
 /// mode decides that this path cannot stream.
 const STREAM_FALLBACK_FAILURES: u32 = 2;
+/// Unsettled deliveries at which one session is paused, and what one receive
+/// may add. Together they stay within a manager delivery lane (256).
+const SESSION_WINDOW: usize = 128;
+const RECEIVE_WINDOW: usize = 128;
+const SESSION_WINDOW_BYTES: usize = 8 * 1024 * 1024;
+/// Limits over all sessions, within the 1024 lanes and 64 MiB of the manager.
+const TOTAL_WINDOW: usize = 1024 - RECEIVE_WINDOW;
+const TOTAL_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+/// How soon a receive that held something back asks again.
+const PAUSED_WAIT: Duration = Duration::from_secs(1);
 
 type BufferedPush = (Push, usize);
 
@@ -78,11 +88,12 @@ struct OhttpCtx {
     keys: Arc<AsyncMutex<Option<KeyConfig>>>,
     active_label: Arc<SyncMutex<&'static str>>,
     pending_acks: Arc<SyncMutex<Vec<String>>>,
+    inflow: Inflow,
 }
 
 struct OhttpClient {
     ctx: OhttpCtx,
-    events_rx: mpsc::Receiver<Push>,
+    events_rx: mpsc::Receiver<(Push, Slot)>,
     stop: watch::Sender<bool>,
     bg_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -656,6 +667,7 @@ impl Client {
             keys: Arc::new(AsyncMutex::new(None)),
             active_label: Arc::new(SyncMutex::new(initial_label)),
             pending_acks: Arc::new(SyncMutex::new(Vec::new())),
+            inflow: Inflow::default(),
         };
         // Authenticate eagerly, prime the cached KeyConfig and start a fresh
         // session. This ends the previous one and releases its claims.
@@ -881,30 +893,33 @@ impl Client {
         }
     }
 
-    pub(crate) async fn next_event(&mut self) -> Result<Option<Push>, Invalid> {
+    /// A delivery counts against the receive window until its slot is dropped.
+    pub(crate) async fn next_event(&mut self) -> Result<Option<(Push, Slot)>, Invalid> {
         if self.in_flight {
             return Err(Invalid);
         }
         if let Some((push, bytes)) = self.pushes.pop_front() {
             self.push_bytes = self.push_bytes.saturating_sub(bytes);
-            return Ok(Some(push));
+            return Ok(Some((push, Slot::default())));
         }
         if let Transport::Ohttp(client) = &mut self.transport {
             return match client.events_rx.recv().await {
-                Some(push) => Ok(Some(push)),
+                Some(event) => Ok(Some(event)),
                 None => Err(Invalid),
             };
         }
         let Some(raw) = self.read_frame_text(true).await? else {
             return Ok(None);
         };
-        serde_json::from_str(&raw).map(Some).map_err(|_| Invalid)
+        serde_json::from_str(&raw)
+            .map(|push| Some((push, Slot::default())))
+            .map_err(|_| Invalid)
     }
 
     #[cfg(any(test, feature = "test-clock"))]
     pub(crate) async fn next_push(&mut self) -> Result<Push, Invalid> {
         loop {
-            if let Some(push) = self.next_event().await? {
+            if let Some((push, _slot)) = self.next_event().await? {
                 return Ok(push);
             }
         }
@@ -1457,6 +1472,85 @@ fn verify_origin_response(
     Ok(true)
 }
 
+/// Deliveries received but not settled yet. HTTP confirms items as fast as they
+/// arrive, so without this a backlog would overflow the manager's lanes, which
+/// only a WebSocket's slower pace avoids.
+#[derive(Clone, Default)]
+struct Inflow(Arc<SyncMutex<InflowState>>);
+
+#[derive(Default)]
+struct InflowState {
+    items: usize,
+    bytes: usize,
+    sessions: HashMap<String, (usize, usize)>,
+}
+
+/// Keeps one delivery counted until its consumer drops this.
+#[derive(Default)]
+pub(crate) struct Slot(Option<(Inflow, String, usize)>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let Some((inflow, session, bytes)) = self.0.take() else {
+            return;
+        };
+        let mut state = inflow.0.lock().unwrap();
+        state.items -= 1;
+        state.bytes -= bytes;
+        if let Some(entry) = state.sessions.get_mut(&session) {
+            entry.0 -= 1;
+            entry.1 -= bytes;
+            if entry.0 == 0 {
+                state.sessions.remove(&session);
+            }
+        }
+    }
+}
+
+impl Inflow {
+    fn track(&self, push: Push) -> (Push, Slot) {
+        let Push::Deliver(deliver) = &push else {
+            return (push, Slot::default());
+        };
+        let session = deliver.routing.to_session.clone();
+        let bytes = serde_json::to_vec(deliver).map_or(0, |bytes| bytes.len());
+        let mut state = self.0.lock().unwrap();
+        state.items += 1;
+        state.bytes += bytes;
+        let entry = state.sessions.entry(session.clone()).or_default();
+        entry.0 += 1;
+        entry.1 += bytes;
+        drop(state);
+        (push, Slot(Some((self.clone(), session, bytes))))
+    }
+
+    /// Deliveries the next receive may carry, and the sessions to leave out.
+    fn window(&self) -> (usize, Vec<String>) {
+        let state = self.0.lock().unwrap();
+        let full = state.items >= TOTAL_WINDOW || state.bytes >= TOTAL_WINDOW_BYTES;
+        let paused = state
+            .sessions
+            .iter()
+            .filter(|(_, (items, bytes))| {
+                *items >= SESSION_WINDOW || *bytes >= SESSION_WINDOW_BYTES
+            })
+            .map(|(session, _)| session.clone())
+            .collect();
+        (if full { 0 } else { RECEIVE_WINDOW }, paused)
+    }
+}
+
+/// The window of a receive and how long it may wait with it.
+fn receive_window(ctx: &OhttpCtx, longest: Duration) -> (Option<usize>, Vec<String>, Option<u64>) {
+    let (max_deliveries, paused) = ctx.inflow.window();
+    let wait = if max_deliveries == 0 || !paused.is_empty() {
+        PAUSED_WAIT
+    } else {
+        longest
+    };
+    (Some(max_deliveries), paused, Some(wait.as_millis() as u64))
+}
+
 impl OhttpCtx {
     async fn signed_post(
         &self,
@@ -1543,7 +1637,7 @@ impl ReceiveProgress {
 async fn ohttp_receive_loop(
     ctx: OhttpCtx,
     streaming_mode: String,
-    events_tx: mpsc::Sender<Push>,
+    events_tx: mpsc::Sender<(Push, Slot)>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut use_poll = streaming_mode == "poll";
@@ -1618,14 +1712,16 @@ async fn ohttp_poll_once(
     ctx: &OhttpCtx,
     acks: &[String],
     progress: &mut ReceiveProgress,
-    events_tx: &mpsc::Sender<Push>,
+    events_tx: &mpsc::Sender<(Push, Slot)>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), StreamCycleError> {
+    let (max_deliveries, paused, wait_ms) = receive_window(ctx, http_api::POLL_MAX_WAIT);
     let req_body = serde_json::to_vec(&http_api::PollRequest {
         acks: acks.to_vec(),
         max_items: Some(32),
-        wait_ms: Some(http_api::POLL_MAX_WAIT.as_millis() as u64),
-        ..Default::default()
+        wait_ms,
+        max_deliveries,
+        paused,
     })
     .map_err(|_| StreamCycleError::Retry(Duration::from_secs(1)))?;
     let resp = tokio::select! {
@@ -1647,7 +1743,7 @@ async fn ohttp_poll_once(
         if let Some(ack_id) = item.ack_id {
             ctx.enqueue_ack(ack_id);
         }
-        if events_tx.send(item.push).await.is_err() {
+        if events_tx.send(ctx.inflow.track(item.push)).await.is_err() {
             return Err(StreamCycleError::Closed);
         }
     }
@@ -1658,14 +1754,16 @@ async fn ohttp_stream_once(
     ctx: &OhttpCtx,
     acks: &[String],
     progress: &mut ReceiveProgress,
-    events_tx: &mpsc::Sender<Push>,
+    events_tx: &mpsc::Sender<(Push, Slot)>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), StreamCycleError> {
     let retry = || StreamCycleError::Retry(Duration::from_secs(1));
+    let (max_deliveries, paused, wait_ms) = receive_window(ctx, http_api::STREAM_MAX_WAIT);
     let req_body = serde_json::to_vec(&http_api::StreamRequest {
         acks: acks.to_vec(),
-        wait_ms: Some(http_api::STREAM_MAX_WAIT.as_millis() as u64),
-        ..Default::default()
+        wait_ms,
+        max_deliveries,
+        paused,
     })
     .map_err(|_| retry())?;
     let mut refreshed = false;
@@ -1784,7 +1882,7 @@ impl StreamBody {
         plain: &[u8],
         frames: &mut FrameReader<'_>,
         progress: &mut ReceiveProgress,
-        events_tx: &mpsc::Sender<Push>,
+        events_tx: &mpsc::Sender<(Push, Slot)>,
     ) -> Result<(), StreamCycleError> {
         let Some(framing) = plain.first() else {
             return Ok(());
@@ -1848,7 +1946,7 @@ impl FrameReader<'_> {
         spki: &[u8],
         bytes: &[u8],
         progress: &mut ReceiveProgress,
-        events_tx: &mpsc::Sender<Push>,
+        events_tx: &mpsc::Sender<(Push, Slot)>,
     ) -> Result<(), StreamCycleError> {
         let broken = || StreamCycleError::Retry(Duration::from_millis(500));
         self.line_buf.extend_from_slice(bytes);
@@ -1889,7 +1987,8 @@ impl FrameReader<'_> {
                     if let Some(ack_id) = ack_id {
                         self.ctx.enqueue_ack(ack_id);
                     }
-                    if events_tx.send(*push).await.is_err() {
+                    let event = self.ctx.inflow.track(*push);
+                    if events_tx.send(event).await.is_err() {
                         return Err(StreamCycleError::Closed);
                     }
                 }

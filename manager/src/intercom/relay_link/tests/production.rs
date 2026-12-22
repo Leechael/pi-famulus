@@ -666,19 +666,44 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
             max_items: 0,
         },
         |_| 1,
-        Arc::new(|_: Deliver| Box::pin(async {})),
+        Arc::new(|_: LaneItem| Box::pin(async {})),
         Arc::new(|_| {}),
     );
     assert!(enqueue_relay_delivery(
         &full,
-        make_delivery(&sender, "lane-full", &pinned)
+        make_delivery(&sender, "lane-full", &pinned),
+        Slot::default(),
     )
     .is_err());
     full.shutdown().await;
-    assert!(lanes.push(TARGET, make_delivery(&sender, "first-lane-item", &pinned)).is_ok());
+    assert!(lanes
+        .push(
+            TARGET,
+            (
+                make_delivery(&sender, "first-lane-item", &pinned),
+                Slot::default()
+            )
+        )
+        .is_ok());
     let first = next(&mut rx).await;
-    assert!(lanes.push(TARGET, make_delivery(&sender, "second-lane-item", &pinned)).is_ok());
-    assert!(lanes.push(other, make_delivery(&sender, "unrelated-lane-item", &other_target)).is_ok());
+    assert!(lanes
+        .push(
+            TARGET,
+            (
+                make_delivery(&sender, "second-lane-item", &pinned),
+                Slot::default()
+            )
+        )
+        .is_ok());
+    assert!(lanes
+        .push(
+            other,
+            (
+                make_delivery(&sender, "unrelated-lane-item", &other_target),
+                Slot::default()
+            )
+        )
+        .is_ok());
     let unrelated = next(&mut other_rx).await;
     assert_eq!(unrelated.value["session_id"], other);
     unrelated.written.unwrap().send(Ok(())).unwrap();
@@ -709,13 +734,15 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         let mut state = rt.state.lock().unwrap();
         std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
     };
-    assert!(lanes.push(TARGET, retryable.clone()).is_ok());
+    assert!(lanes
+        .push(TARGET, (retryable.clone(), Slot::default()))
+        .is_ok());
     let failed = tokio::time::timeout(LIMIT, lane_failures.recv())
         .await
         .unwrap();
     assert!(relay_delivery_failed(failed).is_err());
     rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
-    assert!(lanes.push(TARGET, retryable).is_ok());
+    assert!(lanes.push(TARGET, (retryable, Slot::default())).is_ok());
     let retried = next(&mut rx).await;
     assert_eq!(retried.value["body"], MARKER);
     retried.written.unwrap().send(Ok(())).unwrap();
@@ -799,7 +826,9 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         .unwrap()
         .unwrap();
     let (conflict_lanes, mut conflict_failures) = relay_lanes(&rt, &handle);
-    assert!(conflict_lanes.push(TARGET, conflict_delivery).is_ok());
+    assert!(conflict_lanes
+        .push(TARGET, (conflict_delivery, Slot::default()))
+        .is_ok());
     tokio::time::timeout(LIMIT, async {
         loop {
             let refused = rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
@@ -902,7 +931,9 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     };
     rt.state.lock().unwrap().sessions.insert(SOURCE.into(), local_sender);
     let (collision_lanes, mut collision_failures) = relay_lanes(&rt, &handle);
-    assert!(collision_lanes.push(TARGET, collision_delivery).is_ok());
+    assert!(collision_lanes
+        .push(TARGET, (collision_delivery, Slot::default()))
+        .is_ok());
     tokio::time::timeout(LIMIT, async {
         loop {
             let refused = rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
