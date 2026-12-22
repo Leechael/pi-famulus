@@ -426,6 +426,43 @@ impl Peer {
         tcp
     }
 
+    /// A signed request as chunked OHTTP, padded to at least `size` bytes.
+    fn sealed(
+        &self,
+        fixture: &OhttpFixture,
+        lease: &str,
+        path: &str,
+        body: &[u8],
+        size: usize,
+    ) -> Vec<u8> {
+        let headers = self.signed_headers(fixture, lease, path, body);
+        let mut plain = bhttp::encode_request(&bhttp::BhttpRequest {
+            method: "POST".into(),
+            scheme: "http".into(),
+            authority: fixture.addr.to_string(),
+            path: path.into(),
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| bhttp::Field {
+                    name: name.into(),
+                    value: value.into_bytes(),
+                })
+                .collect(),
+            content: body.to_vec(),
+        })
+        .unwrap();
+        plain.resize(plain.len().max(size), 0);
+        let key = fixture.key_ring.get(1).unwrap().clone();
+        let (sealed, _) = chunked::encapsulate_chunked_request(&key, &plain).unwrap();
+        let head = format!(
+            "POST {} HTTP/1.1\r\nhost: relay\r\nconnection: close\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
+            http_api::OHTTP_POST_PATH,
+            http_api::CT_OHTTP_CHUNKED_REQ,
+            sealed.len()
+        );
+        [head.into_bytes(), sealed].concat()
+    }
+
     async fn online(
         &self,
         fixture: &OhttpFixture,
@@ -1195,6 +1232,145 @@ async fn unread_deliveries_use_up_the_memory_budget_of_their_device() {
     .unwrap();
 }
 
+/// Gives the target so many sessions that a list of them does not fit into the
+/// socket buffers.
+async fn publish_many(fixture: &OhttpFixture, target: &mut Peer, lease: &str) {
+    let filler = "s".repeat(100);
+    let ids = (0..2200).map(|index| format!("pi/{index:04}-{filler}"));
+    target.sessions.extend(ids);
+    target.sessions.sort();
+    let snapshot = serde_json::to_vec(&target.snapshot(fixture)).unwrap();
+    let mut published = target
+        .raw(fixture, lease, http_api::RPC_PATH, &snapshot)
+        .await;
+    assert_eq!(status(&mut published).await, "200");
+}
+
+/// Asks for the list and leaves the answer unread.
+async fn unread_list(fixture: &OhttpFixture, target: &Peer, lease: &str) -> TcpStream {
+    let ask = serde_json::to_vec(&list()).unwrap();
+    let mut tcp = target.raw(fixture, lease, http_api::RPC_PATH, &ask).await;
+    assert_eq!(status(&mut tcp).await, "200");
+    tcp
+}
+
+/// The same through the OHTTP gateway.
+async fn unread_sealed_list(fixture: &OhttpFixture, target: &Peer, lease: &str) -> TcpStream {
+    let ask = serde_json::to_vec(&list()).unwrap();
+    let sealed = target.sealed(fixture, lease, http_api::RPC_PATH, &ask, 0);
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut tcp = socket.connect(fixture.addr).await.unwrap();
+    tcp.write_all(&sealed).await.unwrap();
+    assert_eq!(status(&mut tcp).await, "200");
+    tcp
+}
+
+/// Reads the rest of an answer. False if the relay gave up on it.
+async fn arrives_whole(mut tcp: TcpStream) -> bool {
+    let mut reply = Vec::new();
+    if tcp.read_to_end(&mut reply).await.is_err() {
+        return false;
+    }
+    let whole = reply.ends_with(b"\r\n0\r\n\r\n");
+    assert!(!whole || reply.len() > 500_000, "may fit into the kernel");
+    whole
+}
+
+/// More strangers than the relay keeps, so that all evictable connections go.
+async fn overrun(fixture: &OhttpFixture) -> JoinHandle<()> {
+    let head = "POST /ohttp HTTP/1.1\r\n".to_owned();
+    let (opened, attack) = flood(fixture.addr, 64, head);
+    while opened.load(Ordering::SeqCst) < 80 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    attack
+}
+
+fn patient(limits: Options) -> Options {
+    Options {
+        http_write_time: Some(LONG),
+        ..limits
+    }
+}
+
+#[tokio::test]
+async fn answers_to_members_are_written_whole_during_a_flood() {
+    timeout(LONG, async {
+        let mut fixture = start(patient(small(4, 4))).await;
+        let (mut target, lease, _tx) = raw_recipient(&mut fixture, 100).await;
+        publish_many(&fixture, &mut target, &lease).await;
+        let direct = unread_list(&fixture, &target, &lease).await;
+        let sealed = unread_sealed_list(&fixture, &target, &lease).await;
+        let attack = overrun(&fixture).await;
+        assert!(arrives_whole(direct).await);
+        assert!(arrives_whole(sealed).await);
+        attack.abort();
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_large_answer_does_not_evict_itself_when_memory_is_used_up() {
+    timeout(LONG, async {
+        let options = Options {
+            http_buffer_bytes: Some(1_650_000),
+            ..patient(Options::default())
+        };
+        let mut fixture = start(options).await;
+        let (mut target, lease, _tx) = raw_recipient(&mut fixture, 135_000).await;
+        publish_many(&fixture, &mut target, &lease).await;
+        let mut unread = Vec::new();
+        for _ in 0..3 {
+            let mut tcp = target
+                .raw(&fixture, &lease, http_api::POLL_PATH, b"{}")
+                .await;
+            assert_eq!(status(&mut tcp).await, "200");
+            unread.push(tcp);
+        }
+        let answer = unread_list(&fixture, &target, &lease).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(arrives_whole(answer).await);
+        for tcp in unread {
+            assert!(arrives_whole(tcp).await, "a receive had to go instead");
+        }
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_device_can_protect_only_a_few_unread_answers() {
+    timeout(LONG, async {
+        let mut fixture = start(patient(small(4, 4))).await;
+        let (mut target, lease, mut tx) = raw_recipient(&mut fixture, 100).await;
+        publish_many(&fixture, &mut target, &lease).await;
+        let mut unread = Vec::new();
+        for _ in 0..12 {
+            unread.push(unread_list(&fixture, &target, &lease).await);
+        }
+        let attack = overrun(&fixture).await;
+        assert!(tx.call(list()).await.is_ok(), "others are not affected");
+        let mut whole = 0;
+        for tcp in unread {
+            whole += usize::from(arrives_whole(tcp).await);
+        }
+        assert_eq!(whole, 8);
+        attack.abort();
+        // The places are free again.
+        let answer = unread_list(&fixture, &target, &lease).await;
+        let attack = overrun(&fixture).await;
+        assert!(arrives_whole(answer).await);
+        attack.abort();
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn padded_streams_do_not_use_up_the_upload_memory() {
     timeout(Duration::from_secs(120), async {
@@ -1215,33 +1391,9 @@ async fn padded_streams_do_not_use_up_the_upload_memory() {
             let mut opened = peer.raw(&fixture, "", http_api::OPEN_PATH, b"{}").await;
             let opened = json_reply(&mut opened).await;
             let lease = opened["lease"].as_str().unwrap();
-            let mut plain = bhttp::encode_request(&bhttp::BhttpRequest {
-                method: "POST".into(),
-                scheme: "http".into(),
-                authority: fixture.addr.to_string(),
-                path: http_api::STREAM_PATH.into(),
-                headers: peer
-                    .signed_headers(&fixture, lease, http_api::STREAM_PATH, b"{}")
-                    .into_iter()
-                    .map(|(name, value)| bhttp::Field {
-                        name: name.into(),
-                        value: value.into_bytes(),
-                    })
-                    .collect(),
-                content: b"{}".to_vec(),
-            })
-            .unwrap();
-            plain.resize(5 * 1024 * 1024 - 64 * 1024, 0);
-            let key = fixture.key_ring.get(1).unwrap().clone();
-            let (sealed, _) = chunked::encapsulate_chunked_request(&key, &plain).unwrap();
-            let head = format!(
-                "POST {} HTTP/1.1\r\nhost: relay\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
-                http_api::OHTTP_POST_PATH,
-                http_api::CT_OHTTP_CHUNKED_REQ,
-                sealed.len()
-            );
+            let size = 5 * 1024 * 1024 - 64 * 1024;
+            let sealed = peer.sealed(&fixture, lease, http_api::STREAM_PATH, b"{}", size);
             let mut tcp = TcpStream::connect(fixture.addr).await.unwrap();
-            tcp.write_all(head.as_bytes()).await.unwrap();
             tcp.write_all(&sealed).await.unwrap();
             assert_eq!(status(&mut tcp).await, "200", "stream {index}");
             streams.push(tcp);

@@ -40,7 +40,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 // deferred: explicit close on client exit | impact: a client that exits silently holds one `admitted` slot, and its sessions look online, for up to 60 s | trigger: capacity refusals or stale presence reported after client restarts
@@ -53,11 +53,20 @@ pub(crate) const MAX_PENDING_TOKENS: usize = 256;
 const DEVICE_RECEIVES: usize = 4;
 /// Unsent deliveries of one device, in the relay's budget unit.
 const DEVICE_DELIVERY_KIB: usize = 9 * 1024;
+/// Other answers of one device that are safe from eviction until written. A
+/// client has one RPC, one ack and one `open` in flight, some twice after a
+/// reconnect. The largest answer a client accepts has 5 MiB.
+const DEVICE_REPLIES: usize = 8;
+const DEVICE_REPLY_KIB: usize = 6 * 1024;
+/// A connection costs about this much, however short the answer.
+const MIN_REPLY_KIB: usize = 64;
 
 /// Limits that survive reopening the lease.
 pub(crate) struct HttpDevice {
     pub receives: Arc<Semaphore>,
     pub delivery_kib: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
+    reply_kib: Arc<Semaphore>,
 }
 
 impl HttpDevice {
@@ -65,7 +74,25 @@ impl HttpDevice {
         Self {
             receives: Arc::new(Semaphore::new(DEVICE_RECEIVES)),
             delivery_kib: Arc::new(Semaphore::new(DEVICE_DELIVERY_KIB)),
+            replies: Arc::new(Semaphore::new(DEVICE_REPLIES)),
+            reply_kib: Arc::new(Semaphore::new(DEVICE_REPLY_KIB)),
         }
+    }
+
+    /// Room for one answer within the limits of this device and in `shared`,
+    /// which all devices use. Together with the deliveries it stays below what
+    /// the listener may buffer, so uploads always find some room.
+    pub(crate) fn reserve_reply(
+        &self,
+        shared: &Arc<Semaphore>,
+        kib: usize,
+    ) -> Option<[OwnedSemaphorePermit; 3]> {
+        let kib = u32::try_from(kib.max(MIN_REPLY_KIB)).ok()?;
+        Some([
+            self.replies.clone().try_acquire_owned().ok()?,
+            self.reply_kib.clone().try_acquire_many_owned(kib).ok()?,
+            shared.clone().try_acquire_many_owned(kib).ok()?,
+        ])
     }
 }
 
@@ -273,6 +300,22 @@ impl HttpLeaseTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_answers_of_one_device_are_bounded() {
+        let shared = Arc::new(Semaphore::new(32 * 1024));
+        let reserve = |device: &HttpDevice, kib| device.reserve_reply(&shared, kib);
+        let device = HttpDevice::new();
+        let small: Vec<_> = (0..9).filter_map(|_| reserve(&device, 1)).collect();
+        assert_eq!(small.len(), DEVICE_REPLIES);
+        assert!(reserve(&HttpDevice::new(), 1).is_some());
+        drop(small);
+        let largest = reserve(&device, 5 * 1024).expect("the largest answer fits");
+        assert!(reserve(&device, 2 * 1024).is_none(), "too many bytes");
+        drop(largest);
+        assert!(reserve(&device, 2 * 1024).is_some());
+        assert_eq!(shared.available_permits(), 32 * 1024, "all returned");
+    }
 
     #[test]
     fn a_lease_whose_actor_slot_vanished_has_ended() {

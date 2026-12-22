@@ -306,6 +306,9 @@ struct Flight {
     /// by a body it no longer has.
     body: Charge,
     active: Active,
+    /// Once the request is admitted. Its limits last as long as anything uses
+    /// them, even while the device has no lease.
+    device: Option<Arc<HttpDevice>>,
 }
 
 impl Flight {
@@ -377,6 +380,8 @@ struct Relay<A, Z, T> {
     receipt_budget: Arc<Semaphore>,
     http_delivery_share: Arc<Semaphore>,
     http_receipt_share: Arc<Semaphore>,
+    /// Replies that may not be evicted while they are written, in KiB.
+    http_reply_share: Arc<Semaphore>,
     plaintext_endpoints: bool,
     handshake_time: Duration,
     http_lease_ttl: Duration,
@@ -444,6 +449,8 @@ pub struct Options {
     pub http_replay_cap: Option<usize>,
     #[cfg(test)]
     pub http_write_time: Option<Duration>,
+    #[cfg(test)]
+    pub http_buffer_bytes: Option<usize>,
 }
 
 pub struct RelayServer<A = MemberAuthenticator, Z = InNetwork, T = EnrolledTenants> {
@@ -510,6 +517,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         let (delivery_budget, http_delivery_share) =
             push_budget(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB);
         let (receipt_budget, http_receipt_share) = push_budget(RECEIPT_BUDGET_MIB);
+        #[cfg(test)]
+        let http_buffer_bytes = options.http_buffer_bytes.unwrap_or(HTTP_BUFFER_BYTES);
+        #[cfg(not(test))]
+        let http_buffer_bytes = HTTP_BUFFER_BYTES;
         let Options {
             limits,
             plaintext_endpoints,
@@ -534,6 +545,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 receipt_budget,
                 http_delivery_share,
                 http_receipt_share,
+                http_reply_share: Arc::new(Semaphore::new(http_buffer_bytes / 2 / 1024)),
                 plaintext_endpoints,
                 handshake_time: {
                     #[cfg(test)]
@@ -573,7 +585,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 ohttp: ohttp.map(Arc::new),
                 // One sequential RPC per device; waiting absorbs bursts.
                 http_requests: Arc::new(Semaphore::new(limits.admitted.max(limits.handshakes))),
-                http_crowd: Crowd::new(http_guests, HTTP_BUFFER_BYTES),
+                http_crowd: Crowd::new(http_guests, http_buffer_bytes),
                 http_devices: SyncMutex::default(),
                 http_write_time: {
                     #[cfg(test)]
@@ -1419,7 +1431,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let size = response.body().size_hint().exact().unwrap_or(0);
                 let mut unsent = guest.charge();
                 unsent.add(usize::try_from(size).unwrap_or(usize::MAX));
-                Ok(Hold::new((hold, unsent)).attach(response))
+                // In this order: a connection that is evictable again must
+                // not be judged by a response it has sent.
+                Ok(Hold::new((unsent, hold)).attach(response))
             }
         });
         let connection = http1::Builder::new()
@@ -1517,6 +1531,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             permit: Some(permit),
             body: charge,
             active,
+            device: None,
         };
         if ohttp {
             let media_type = media_type.unwrap_or_default();
@@ -1921,15 +1936,62 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         mut flight: Flight,
         shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
-        use super::http_api;
-        let (identity, auth, root, device_spki) = match self.authenticate_v2(path, &headers, &body)
-        {
+        let caller = match self.authenticate_v2(path, &headers, &body) {
             Ok(v) => v,
             Err(refusal) => return refused(refusal),
         };
         flight.active.authenticated();
         drop(headers);
-        let reply = |status, payload| signed_json_response(&identity, &auth.nonce, status, payload);
+        let response = self
+            .answer_v2(path, &caller, body, &mut flight, &shutdown)
+            .await;
+        self.hold_reply(response, flight)
+    }
+
+    /// Keeps the connection of an admitted request from being evicted until its
+    /// answer is written: the request may have taken effect, and a client that
+    /// loses the answer has to start over. Receives have their own bound. Other
+    /// answers beyond theirs can be evicted like anything unauthenticated.
+    fn hold_reply(
+        &self,
+        mut response: Response<UnsyncBoxBody<Bytes, Infallible>>,
+        mut flight: Flight,
+    ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
+        flight.release_slot();
+        let hold = match response.extensions_mut().remove::<Hold>() {
+            Some(receive) => Some(Hold::new((receive, flight))),
+            None => {
+                flight.body.keep(0);
+                let size = response.body().size_hint().exact().unwrap_or(u64::MAX);
+                let kib = usize::try_from(size.div_ceil(1024)).unwrap_or(usize::MAX);
+                flight
+                    .device
+                    .as_ref()
+                    .and_then(|device| device.reserve_reply(&self.http_reply_share, kib))
+                    .map(|reserved| Hold::new((reserved, flight)))
+            }
+        };
+        if let Some(hold) = hold {
+            response.extensions_mut().insert(hold);
+        }
+        response
+    }
+
+    async fn answer_v2(
+        self: &Arc<Self>,
+        path: &str,
+        (identity, auth, root, device_spki): &(
+            super::config::RelayIdentity,
+            super::http_api::HttpClientAuth,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        body: Vec<u8>,
+        flight: &mut Flight,
+        shutdown: &watch::Receiver<Option<Instant>>,
+    ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
+        use super::http_api;
+        let reply = |status, payload| signed_json_response(identity, &auth.nonce, status, payload);
         let reject = |status| reply(status, Vec::new());
         // Only an RPC carries content. The others wait or repeat often.
         let rpc = path == http_api::RPC_PATH && auth.presentation_kind.is_empty();
@@ -1945,23 +2007,30 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             drop(body);
             flight.body.keep(0);
             flight.release_slot();
-            let payload = self
+            let (payload, issued) = self
                 .handle_restricted_credential_http(
                     &auth.root,
-                    &root,
-                    &device_spki,
+                    root,
+                    device_spki,
                     &auth.member,
                     &auth.presentation_kind,
                 )
                 .await;
+            // Until the root agrees, anyone may ask under any number of names.
+            if issued {
+                let device = crate::intercom::mesh::identity::fingerprint(device_spki);
+                flight.device = Some(self.http_device((auth.root.clone(), device)));
+            }
             return reply(StatusCode::OK, payload);
         }
-        let Some((verified, principal)) = self.admit_v2(&auth, &device_spki) else {
+        let Some((verified, principal)) = self.admit_v2(auth, device_spki) else {
             return reject(StatusCode::UNAUTHORIZED);
         };
+        let key = (principal.store_tenant(), verified.device().to_string());
+        flight.device = Some(self.http_device(key));
         if path == http_api::OPEN_PATH {
             return match self
-                .open_http_lease(verified, principal, auth.authority, &shutdown)
+                .open_http_lease(verified, principal, auth.authority, shutdown)
                 .await
             {
                 Ok(bound) => {
@@ -1974,7 +2043,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 Err(status) => reject(status),
             };
         }
-        let bound = match self.http_lease(&auth, &verified, &principal) {
+        let bound = match self.http_lease(auth, &verified, &principal) {
             Ok(bound) => bound,
             Err(status) => return reject(status),
         };
@@ -2057,12 +2126,12 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let max_items = req.max_items.unwrap_or(32).clamp(1, 64);
                 let scan = HttpScan::new(req.max_deliveries, req.paused);
                 let Some((items, outgoing)) = self
-                    .collect_http_items(&bound, &req.acks, max_items, wait, scan, &shutdown)
+                    .collect_http_items(&bound, &req.acks, max_items, wait, scan, shutdown)
                     .await
                 else {
                     return reject(StatusCode::CONFLICT);
                 };
-                let hold = Hold::new((receiving, flight, outgoing));
+                let hold = Hold::new((receiving, outgoing));
                 let held = |mut response: Response<_>| {
                     response.extensions_mut().insert(hold);
                     response
@@ -2078,7 +2147,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let mut seq = 0_u64;
                 for item in items {
                     if let Ok(line) = encode_signed_stream_item(
-                        &identity,
+                        identity,
                         &auth.nonce,
                         seq,
                         item.ack_id,
@@ -2088,7 +2157,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         seq += 1;
                     }
                 }
-                if let Ok(eof) = encode_signed_stream_eof(&identity, &auth.nonce, seq) {
+                if let Ok(eof) = encode_signed_stream_eof(identity, &auth.nonce, seq) {
                     out.extend_from_slice(&eof);
                 }
                 held(reply(StatusCode::OK, out))
@@ -2114,35 +2183,40 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             };
         flight.active.authenticated();
         drop(headers);
-        let reject = |status| signed_json_response(&identity, &auth.nonce, status, Vec::new());
+        let refuse = |flight, status| {
+            let refusal = signed_json_response(&identity, &auth.nonce, status, Vec::new());
+            chunked_encapsulated(&server, self.hold_reply(refusal, flight))
+        };
         if body.len() > http_api::MAX_CONTROL_BODY {
-            return chunked_encapsulated(&server, reject(StatusCode::PAYLOAD_TOO_LARGE)).await;
+            return refuse(flight, StatusCode::PAYLOAD_TOO_LARGE).await;
         }
         if !auth.presentation_kind.is_empty() {
-            return chunked_encapsulated(&server, reject(StatusCode::FORBIDDEN)).await;
+            return refuse(flight, StatusCode::FORBIDDEN).await;
         }
         let Some((verified, principal)) = self.admit_v2(&auth, &device_spki) else {
-            return chunked_encapsulated(&server, reject(StatusCode::UNAUTHORIZED)).await;
+            return refuse(flight, StatusCode::UNAUTHORIZED).await;
         };
+        let key = (principal.store_tenant(), verified.device().to_string());
+        flight.device = Some(self.http_device(key));
         let bound = match self.http_lease(&auth, &verified, &principal) {
             Ok(bound) => bound,
-            Err(status) => return chunked_encapsulated(&server, reject(status)).await,
+            Err(status) => return refuse(flight, status).await,
         };
         let req: http_api::StreamRequest = if body.is_empty() {
             Default::default()
         } else {
             match serde_json::from_slice::<http_api::StreamRequest>(&body) {
                 Ok(r) if r.paused.len() <= http_api::MAX_PAUSED => r,
-                _ => return chunked_encapsulated(&server, reject(StatusCode::BAD_REQUEST)).await,
+                _ => return refuse(flight, StatusCode::BAD_REQUEST).await,
             }
         };
         let Ok(receiving) = bound.device.receives.clone().try_acquire_owned() else {
-            return chunked_encapsulated(&server, reject(StatusCode::SERVICE_UNAVAILABLE)).await;
+            return refuse(flight, StatusCode::SERVICE_UNAVAILABLE).await;
         };
         drop(body);
         let Some(mut receive) = self.begin_http_receive(&bound, &req.acks).await else {
             self.end_http_lease(&bound, &shutdown).await;
-            return chunked_encapsulated(&server, reject(StatusCode::CONFLICT)).await;
+            return refuse(flight, StatusCode::CONFLICT).await;
         };
         let paused = req.paused;
         drop(req.acks);
@@ -2274,6 +2348,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             .unwrap_or_else(|_| box_status(StatusCode::INTERNAL_SERVER_ERROR))
     }
 
+    /// The answer, and whether it carries a credential from the root.
     async fn handle_restricted_credential_http(
         &self,
         root_fp: &str,
@@ -2281,16 +2356,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         device_spki: &[u8],
         pres_bytes: &[u8],
         kind: &str,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, bool) {
         use crate::intercom::mesh::identity::{self, CredentialKind, VerifyError};
         let Some(tenant) = self.policy.tenant_for_root(root_fp) else {
-            return serde_json::to_vec(&serde_json::json!({
+            let refusal = serde_json::json!({
                 "type": "relay_error",
                 "v": wire::VERSION,
                 "code": "unauthenticated",
                 "message": "unknown mesh root",
-            }))
-            .unwrap_or_default();
+            });
+            return (serde_json::to_vec(&refusal).unwrap_or_default(), false);
         };
         let now = self.now();
         let valid_pres = match kind {
@@ -2311,19 +2386,20 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             _ => false,
         };
         if !valid_pres {
-            return serde_json::to_vec(&serde_json::json!({
+            let refusal = serde_json::json!({
                 "type": "relay_error",
                 "v": wire::VERSION,
                 "code": "unauthenticated",
                 "message": "invalid credential presentation",
-            }))
-            .unwrap_or_default();
+            });
+            return (serde_json::to_vec(&refusal).unwrap_or_default(), false);
         }
         let store_tenant = if tenant == root_fp {
             root_fp.to_string()
         } else {
             format!("{root_fp}/{tenant}")
         };
+        let mut issued = false;
         let value = match self
             .request_authority(&store_tenant, root_fp, kind, device_spki, pres_bytes)
             .await
@@ -2333,7 +2409,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     .ok()
                     .and_then(|b| manifest::member(root_spki, b, self.now()).ok())
                     .filter(|m| m.spki == device_spki);
-                if verified_member.is_some() {
+                issued = verified_member.is_some();
+                if issued {
                     serde_json::json!({
                         "type": "relay_credential",
                         "v": wire::VERSION,
@@ -2355,7 +2432,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 "message": msg,
             }),
         };
-        serde_json::to_vec(&value).unwrap_or_default()
+        (serde_json::to_vec(&value).unwrap_or_default(), issued)
     }
 
     async fn confirm_http_acks(&self, bound: &HttpBoundLease, acks: &[String]) -> usize {
@@ -3918,6 +3995,7 @@ mod tests {
             permit: None,
             body,
             active: guest.activate().unwrap(),
+            device: None,
         };
         drop(writing);
         drop(flight);
