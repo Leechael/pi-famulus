@@ -146,6 +146,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             rtt_ms: None,
             transport: match r.transport() {
                 "https" => "https-ws".into(),
+                "ohttp" => "ohttp".into(),
                 _ => "rpk-ws".into(),
             },
         }),

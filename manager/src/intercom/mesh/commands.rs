@@ -1,5 +1,5 @@
 use super::identity::{
-    encode_invite_peer, encode_invite_relay_transport, encode_root_pubkey, fingerprint, forget_mesh,
+    encode_invite_peer, encode_invite_relay_full, encode_root_pubkey, fingerprint, forget_mesh,
     hex_encode, is_fingerprint, join_local, load_mesh, parse_invite_hints, restore_root,
     root_key_present, LoadedMesh, MeshIdentity, RegistryLock, RootAuthority, RootBackup,
 };
@@ -364,10 +364,12 @@ pub fn invite_with_options(
     }
     if !no_relay {
         if let Some(crate::intercom::config::RelaySection::Valid(relay)) = &config.relay {
-            peer_hints.push(encode_invite_relay_transport(
+            peer_hints.push(encode_invite_relay_full(
                 relay.url(),
                 relay.key(),
                 relay.transport(),
+                relay.ohttp_relay(),
+                relay.ohttp_gateway(),
             ));
         }
     }
@@ -501,6 +503,14 @@ pub fn join_with_home(
                     if let Some(transport) = &hints.relay_transport {
                         if transport != "rpk" {
                             relay["transport"] = json!(transport);
+                        }
+                        if transport == "ohttp" {
+                            if let Some(r) = &hints.relay_ohttp_relay {
+                                relay["ohttpRelay"] = json!(r);
+                            }
+                            if let Some(g) = &hints.relay_ohttp_gateway {
+                                relay["ohttpGateway"] = json!(g);
+                            }
                         }
                     }
                     messaging.insert("relay".into(), relay);
@@ -753,23 +763,33 @@ pub fn pubkey(config: &Config, format: &str, out: Option<&Path>) -> Result<Comma
 }
 
 pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
+    normalize_relay_url_for(raw, "rpk")
+}
+
+fn normalize_relay_url_for(raw: &str, transport: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("relay URL is required (e.g. wss://relay.example.com:7443)".into());
     }
+    let is_ohttp = transport == "ohttp";
+    let expected_scheme = if is_ohttp { "https" } else { "wss" };
+    let expected_path = if is_ohttp { "/relay/v2" } else { "/relay/v1" };
     let with_scheme = if trimmed.contains("://") {
         let mut s = trimmed.to_string();
-        if s.starts_with("https://") {
+        if !is_ohttp && s.starts_with("https://") {
             s = format!("wss://{}", s.trim_start_matches("https://"));
         }
         s
     } else {
-        format!("wss://{trimmed}")
+        format!("{expected_scheme}://{trimmed}")
     };
     let mut url = reqwest::Url::parse(&with_scheme)
         .map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
-    if url.scheme() != "wss" {
-        return Err(format!("relay URL must use wss:// (got {}://)", url.scheme()));
+    if url.scheme() != expected_scheme {
+        return Err(format!(
+            "relay URL must use {expected_scheme}:// (got {}://)",
+            url.scheme()
+        ));
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err(format!("relay URL {raw:?} is missing a host"));
@@ -784,11 +804,28 @@ pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
         return Err("relay URL must not contain query parameters or fragments".into());
     }
     if url.path().is_empty() || url.path() == "/" {
-        url.set_path("/relay/v1");
-    } else if url.path() != "/relay/v1" {
+        url.set_path(expected_path);
+    } else if url.path() != expected_path {
         return Err(format!(
-            "relay URL path must be /relay/v1 (got {:?})",
+            "relay URL path must be {expected_path} (got {:?})",
             url.path()
+        ));
+    }
+    Ok(url.into())
+}
+
+fn validate_https_option(label: &str, raw: &str) -> Result<String, String> {
+    let url =
+        reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid {label} URL {raw:?}: {e}"))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none_or(str::is_empty)
+        || url.port_or_known_default().is_none_or(|p| p == 0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!(
+            "{label} URL must be a clean https:// URL without credentials or fragments"
         ));
     }
     Ok(url.into())
@@ -799,12 +836,15 @@ pub fn relay_set(
     raw_url: &str,
     pin: &str,
     transport: Option<&str>,
+    ohttp_relay: Option<&str>,
+    ohttp_gateway: Option<&str>,
+    ohttp_streaming: Option<&str>,
 ) -> Result<CommandOutput, String> {
     let transport = transport.unwrap_or("rpk");
-    if !matches!(transport, "rpk" | "https") {
-        return Err("relay --transport must be rpk or https".into());
+    if !matches!(transport, "rpk" | "https" | "ohttp") {
+        return Err("relay --transport must be rpk, https, or ohttp".into());
     }
-    let url = normalize_relay_url(raw_url)?;
+    let url = normalize_relay_url_for(raw_url, transport)?;
     let pin = pin.trim().to_ascii_lowercase();
     if !is_fingerprint(&pin) {
         return Err("relay --pin must be a 64-character hex SHA-256 SPKI fingerprint".into());
@@ -812,6 +852,25 @@ pub fn relay_set(
     let mut relay = json!({ "url": url, "key": pin });
     if transport != "rpk" {
         relay["transport"] = json!(transport);
+    }
+    if transport == "ohttp" {
+        let r = ohttp_relay
+            .ok_or("--ohttp-relay <https://...> is required when --transport ohttp")?;
+        relay["ohttpRelay"] = json!(validate_https_option("--ohttp-relay", r)?);
+        if let Some(g) = ohttp_gateway {
+            relay["ohttpGateway"] = json!(validate_https_option("--ohttp-gateway", g)?);
+        }
+        if let Some(s) = ohttp_streaming {
+            if !matches!(s, "auto" | "chunked" | "poll") {
+                return Err("--ohttp-streaming must be auto, chunked, or poll".into());
+            }
+            relay["ohttpStreaming"] = json!(s);
+        }
+    } else if ohttp_relay.is_some() || ohttp_gateway.is_some() || ohttp_streaming.is_some() {
+        return Err(
+            "--ohttp-relay/--ohttp-gateway/--ohttp-streaming are only valid with --transport ohttp"
+                .into(),
+        );
     }
     update_config_messaging(home, |messaging| {
         messaging.insert("relay".into(), relay);

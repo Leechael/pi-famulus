@@ -38,21 +38,23 @@ fn status(rt: &Shared, state: &'static str, reason: &'static str, delay: Option<
     status_with_kx(rt, state, reason, delay, String::new());
 }
 
-fn status_with_kx(
+fn status_with_transport(
     rt: &Shared,
     state: &'static str,
     reason: &'static str,
     delay: Option<Duration>,
     tls_kx: String,
+    transport_override: Option<String>,
 ) {
-    let transport = match &rt.cfg.relay {
+    let transport = transport_override.unwrap_or_else(|| match &rt.cfg.relay {
         Some(crate::intercom::config::RelaySection::Valid(r)) => match r.transport() {
             "https" => "https-ws",
+            "ohttp" => "ohttp",
             _ => "rpk-ws",
         }
         .to_string(),
         _ => String::new(),
-    };
+    });
     rt.state.lock().unwrap().incoming.replay.relay_status = LinkStatus {
         state,
         reason,
@@ -61,6 +63,16 @@ fn status_with_kx(
         rtt_ms: None,
         transport,
     };
+}
+
+fn status_with_kx(
+    rt: &Shared,
+    state: &'static str,
+    reason: &'static str,
+    delay: Option<Duration>,
+    tls_kx: String,
+) {
+    status_with_transport(rt, state, reason, delay, tls_kx, None);
 }
 
 pub(in crate::intercom) fn start(rt: &Shared) -> Option<tokio::task::JoinHandle<()>> {
@@ -123,7 +135,14 @@ async fn supervise(
                     continue;
                 }
                 rt.state.lock().unwrap().incoming.replay.relay = Some(handle.clone());
-                status_with_kx(rt, "connected", "", None, client.tls_kx().to_string());
+                status_with_transport(
+                    rt,
+                    "connected",
+                    "",
+                    None,
+                    client.tls_kx().to_string(),
+                    Some(client.transport_label().to_string()),
+                );
                 let (_running, stopped) = watch::channel(false);
                 let connected = Instant::now();
                 // The sender is retained across drive; its loss is not a stop.
@@ -237,10 +256,16 @@ async fn open(
             ))
         }
     };
-    let https = matches!(
-        &rt.cfg.relay,
-        Some(crate::intercom::config::RelaySection::Valid(r)) if r.transport() == "https"
-    );
+    let (relay_transport, ohttp_relay, ohttp_gateway, ohttp_streaming) = match &rt.cfg.relay {
+        Some(crate::intercom::config::RelaySection::Valid(r)) => (
+            r.transport().to_string(),
+            r.ohttp_relay().map(str::to_string),
+            r.ohttp_gateway().map(str::to_string),
+            r.ohttp_streaming().to_string(),
+        ),
+        _ => ("rpk".into(), None, None, "auto".into()),
+    };
+    let https = relay_transport == "https";
     let now =
         e2ee::local_now(rt).map_err(|_| Failure::Local("private ingress ledger unavailable"))?;
     if loaded.kind == identity::CredentialKind::First {
@@ -253,16 +278,33 @@ async fn open(
             "requesting mesh Member admission via relay",
             None,
         );
-        let cred_bytes = Client::request_credential(
-            url,
-            pin,
-            &loaded.root_spki,
-            &loaded.device,
-            loaded.presentation.as_bytes(),
-            "first",
-            https,
-        )
-        .await
+        let cred_bytes = if relay_transport == "ohttp" {
+            let or = ohttp_relay
+                .as_deref()
+                .ok_or(Failure::Local("missing ohttpRelay config"))?;
+            Client::request_credential_ohttp(
+                url,
+                pin,
+                &loaded.root_spki,
+                &loaded.device,
+                loaded.presentation.as_bytes(),
+                "first",
+                or,
+                ohttp_gateway.as_deref(),
+            )
+            .await
+        } else {
+            Client::request_credential(
+                url,
+                pin,
+                &loaded.root_spki,
+                &loaded.device,
+                loaded.presentation.as_bytes(),
+                "first",
+                https,
+            )
+            .await
+        }
         .map_err(|e| match e {
             crate::relay::client::OnboardingError::Pin => Failure::Dial(DialError::Pin),
             crate::relay::client::OnboardingError::RootOffline => Failure::RootOffline,
@@ -311,16 +353,33 @@ async fn open(
             "renewing expired mesh Member via relay",
             None,
         );
-        let cred_bytes = Client::request_credential(
-            url,
-            pin,
-            &loaded.root_spki,
-            &loaded.device,
-            loaded.presentation.as_bytes(),
-            "renew",
-            https,
-        )
-        .await
+        let cred_bytes = if relay_transport == "ohttp" {
+            let or = ohttp_relay
+                .as_deref()
+                .ok_or(Failure::Local("missing ohttpRelay config"))?;
+            Client::request_credential_ohttp(
+                url,
+                pin,
+                &loaded.root_spki,
+                &loaded.device,
+                loaded.presentation.as_bytes(),
+                "renew",
+                or,
+                ohttp_gateway.as_deref(),
+            )
+            .await
+        } else {
+            Client::request_credential(
+                url,
+                pin,
+                &loaded.root_spki,
+                &loaded.device,
+                loaded.presentation.as_bytes(),
+                "renew",
+                https,
+            )
+            .await
+        }
         .map_err(|e| match e {
             crate::relay::client::OnboardingError::Pin => Failure::Dial(DialError::Pin),
             crate::relay::client::OnboardingError::RootOffline => Failure::Renewal,
@@ -396,14 +455,27 @@ async fn open(
     };
     status(rt, "connecting", "authenticating pinned relay", None);
     let p = &handle.config;
-    let transport = match &rt.cfg.relay {
-        Some(crate::intercom::config::RelaySection::Valid(r)) => r.transport().to_string(),
-        _ => "rpk".into(),
-    };
-    let mut client = match transport.as_str() {
+    let mut client = match relay_transport.as_str() {
         "https" => {
             Client::dial_https_with_authority(url, pin, &p.root, &p.device, &p.credential, is_root)
                 .await
+        }
+        "ohttp" => {
+            let or = ohttp_relay
+                .as_deref()
+                .ok_or(Failure::Local("missing ohttpRelay config"))?;
+            Client::dial_ohttp(
+                url,
+                pin,
+                &p.root,
+                Arc::clone(&p.device),
+                &p.credential,
+                is_root,
+                or,
+                ohttp_gateway.as_deref(),
+                &ohttp_streaming,
+            )
+            .await
         }
         _ => {
             Client::dial_with_authority(url, pin, &p.root, &p.device, &p.credential, is_root).await

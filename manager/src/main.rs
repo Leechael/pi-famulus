@@ -63,6 +63,7 @@ async fn async_main() {
                 transport,
                 http_bind,
                 allow_non_loopback_http,
+                ohttp_gateway,
             } => {
                 run_client(relay::serve_with_options(
                     &home,
@@ -75,6 +76,7 @@ async fn async_main() {
                         transport,
                         http_bind,
                         allow_non_loopback_http,
+                        ohttp_gateway,
                     },
                 ))
                 .await
