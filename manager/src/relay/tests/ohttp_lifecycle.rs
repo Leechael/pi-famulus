@@ -932,6 +932,11 @@ async fn a_long_backlog_of_one_stuck_session_does_not_hide_other_sessions() {
     healthy_session_receives_beside(1, 850, "chunked").await;
 }
 
+#[tokio::test]
+async fn many_stuck_sessions_leave_room_for_a_healthy_one() {
+    healthy_session_receives_beside(10, 270, "chunked").await;
+}
+
 fn small(handshakes: usize, admitted: usize) -> Options {
     Options {
         limits: Limits {

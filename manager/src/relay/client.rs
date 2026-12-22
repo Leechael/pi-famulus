@@ -12,6 +12,7 @@ use super::{
     ohttp::{bhttp, chunked, key_config::KeyConfig, rfc9458},
     wire::{self, Outcome, Push, Request, VERSION},
 };
+use crate::intercom::delivery;
 #[cfg(test)]
 use crate::intercom::mesh::handshake::client_plain_websocket_upgrade;
 use crate::intercom::mesh::{
@@ -42,18 +43,53 @@ const OHTTP_MAX_PENDING_ACKS: usize = 512;
 /// Consecutive stream attempts answered without a usable frame before `auto`
 /// mode decides that this path cannot stream.
 const STREAM_FALLBACK_FAILURES: u32 = 2;
-/// Unsettled deliveries at which one session is paused, and what one receive
-/// may add. Together they stay within a manager delivery lane (256).
-const SESSION_WINDOW: usize = 128;
+/// Deliveries one receive may add, all of which may go to the same lane.
 const RECEIVE_WINDOW: usize = 128;
-const SESSION_WINDOW_BYTES: usize = 8 * 1024 * 1024;
-/// Limits over all sessions, within the 1024 lanes and 64 MiB of the manager.
-const TOTAL_WINDOW: usize = 1024 - RECEIVE_WINDOW;
-const TOTAL_WINDOW_BYTES: usize = 32 * 1024 * 1024;
+/// A response may exceed its budget by framing and one item.
+const RECEIVE_BYTES: usize = http_api::STREAM_BUDGET + 1024 * 1024;
+/// Unsettled deliveries at which one session is paused.
+const SESSION_WINDOW: Window = Window {
+    items: delivery::DELIVERY_PER_TARGET - RECEIVE_WINDOW,
+    bytes: 4 * 1024 * 1024,
+};
+/// The same once half of what the lanes hold is taken, so that sessions that
+/// are stuck leave the other half to those that are not.
+const TIGHT_SESSION_WINDOW: Window = Window {
+    items: 16,
+    bytes: 1024 * 1024,
+};
+const TIGHT_RECEIVE_WINDOW: usize = 32;
+/// Unsettled deliveries at which nothing more fits for certain.
+const TOTAL_WINDOW: Window = Window {
+    items: delivery::DELIVERY_ITEMS - RECEIVE_WINDOW,
+    bytes: delivery::DELIVERY_BYTES - RECEIVE_BYTES,
+};
+/// Distinct sessions with unsettled deliveries. A worker's lane may outlive its
+/// last delivery for a moment.
+const TOTAL_SESSIONS: usize =
+    delivery::DELIVERY_TARGETS - RECEIVE_WINDOW - delivery::DELIVERY_WORKERS;
 /// How soon a receive that held something back asks again.
 const PAUSED_WAIT: Duration = Duration::from_secs(1);
 
 type BufferedPush = (Push, usize);
+
+#[derive(Clone, Copy, Default)]
+struct Window {
+    items: usize,
+    bytes: usize,
+}
+
+impl Window {
+    fn reached(self, limit: Window) -> bool {
+        self.items >= limit.items || self.bytes >= limit.bytes
+    }
+
+    /// How full it is, for comparing sessions.
+    fn pressure(self) -> usize {
+        let share = |used, limit| used * 1000 / limit;
+        share(self.items, SESSION_WINDOW.items).max(share(self.bytes, SESSION_WINDOW.bytes))
+    }
+}
 
 #[allow(clippy::large_enum_variant)]
 enum Transport {
@@ -1480,9 +1516,8 @@ struct Inflow(Arc<SyncMutex<InflowState>>);
 
 #[derive(Default)]
 struct InflowState {
-    items: usize,
-    bytes: usize,
-    sessions: HashMap<String, (usize, usize)>,
+    total: Window,
+    sessions: HashMap<String, Window>,
 }
 
 /// Keeps one delivery counted until its consumer drops this.
@@ -1495,12 +1530,12 @@ impl Drop for Slot {
             return;
         };
         let mut state = inflow.0.lock().unwrap();
-        state.items -= 1;
-        state.bytes -= bytes;
+        state.total.items -= 1;
+        state.total.bytes -= bytes;
         if let Some(entry) = state.sessions.get_mut(&session) {
-            entry.0 -= 1;
-            entry.1 -= bytes;
-            if entry.0 == 0 {
+            entry.items -= 1;
+            entry.bytes -= bytes;
+            if entry.items == 0 {
                 state.sessions.remove(&session);
             }
         }
@@ -1514,29 +1549,44 @@ impl Inflow {
         };
         let session = deliver.routing.to_session.clone();
         let bytes = serde_json::to_vec(deliver).map_or(0, |bytes| bytes.len());
+        (push, self.count(session, bytes))
+    }
+
+    fn count(&self, session: String, bytes: usize) -> Slot {
         let mut state = self.0.lock().unwrap();
-        state.items += 1;
-        state.bytes += bytes;
+        state.total.items += 1;
+        state.total.bytes += bytes;
         let entry = state.sessions.entry(session.clone()).or_default();
-        entry.0 += 1;
-        entry.1 += bytes;
+        entry.items += 1;
+        entry.bytes += bytes;
         drop(state);
-        (push, Slot(Some((self.clone(), session, bytes))))
+        Slot(Some((self.clone(), session, bytes)))
     }
 
     /// Deliveries the next receive may carry, and the sessions to leave out.
     fn window(&self) -> (usize, Vec<String>) {
         let state = self.0.lock().unwrap();
-        let full = state.items >= TOTAL_WINDOW || state.bytes >= TOTAL_WINDOW_BYTES;
-        let paused = state
+        let half = Window {
+            items: delivery::DELIVERY_ITEMS / 2,
+            bytes: delivery::DELIVERY_BYTES / 2,
+        };
+        let (limit, deliveries) = if state.total.reached(half) {
+            (TIGHT_SESSION_WINDOW, TIGHT_RECEIVE_WINDOW)
+        } else {
+            (SESSION_WINDOW, RECEIVE_WINDOW)
+        };
+        let full = state.total.reached(TOTAL_WINDOW) || state.sessions.len() >= TOTAL_SESSIONS;
+        let mut paused: Vec<_> = state
             .sessions
             .iter()
-            .filter(|(_, (items, bytes))| {
-                *items >= SESSION_WINDOW || *bytes >= SESSION_WINDOW_BYTES
-            })
-            .map(|(session, _)| session.clone())
+            .filter(|(_, used)| used.reached(limit))
             .collect();
-        (if full { 0 } else { RECEIVE_WINDOW }, paused)
+        // At most 48 sessions can reach the normal window within the total, so
+        // those always fit into the list.
+        paused.sort_by_key(|(_, used)| std::cmp::Reverse(used.pressure()));
+        paused.truncate(http_api::MAX_PAUSED);
+        let paused = paused.into_iter().map(|(id, _)| id.clone()).collect();
+        (if full { 0 } else { deliveries }, paused)
     }
 }
 
@@ -2018,5 +2068,63 @@ mod receive_tests {
             assert!(!progress.acks_applied, "{status} lost its acks");
             assert_eq!(matches!(refusal, StreamCycleError::Closed), ends_session);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::intercom::delivery::{
+        DELIVERY_BYTES, DELIVERY_ITEMS, DELIVERY_PER_TARGET, DELIVERY_TARGETS, DELIVERY_WORKERS,
+    };
+
+    /// Fills the window with sessions that never settle anything, the greedy
+    /// way: each receive goes to one session for as long as that is allowed.
+    /// Returns how many sessions got stuck before nothing more was accepted.
+    fn stuck_sessions(size: usize) -> usize {
+        let inflow = Inflow::default();
+        let mut held: HashMap<String, Vec<Slot>> = HashMap::new();
+        let mut current = 0;
+        loop {
+            let (deliveries, paused) = inflow.window();
+            assert!(paused.len() <= http_api::MAX_PAUSED);
+            if deliveries == 0 {
+                return current;
+            }
+            let id = format!("pi/{current}");
+            if paused.contains(&id) {
+                current += 1;
+                continue;
+            }
+            let fitting = (http_api::STREAM_BUDGET / size + 1).min(deliveries);
+            let lane = held.entry(id.clone()).or_default();
+            lane.extend((0..fitting).map(|_| inflow.count(id.clone(), size)));
+            assert!(lane.len() <= DELIVERY_PER_TARGET);
+            let total: usize = held.values().map(Vec::len).sum();
+            assert!(total <= DELIVERY_ITEMS && total * size <= DELIVERY_BYTES);
+        }
+    }
+
+    #[test]
+    fn stuck_sessions_can_neither_overflow_the_lanes_nor_soon_block_them() {
+        for (size, least) in [(300, 40), (16 * 1024, 9), (850 * 1024, 9)] {
+            let stuck = stuck_sessions(size);
+            assert!(stuck >= least, "{stuck} sessions of {size} byte messages");
+        }
+    }
+
+    #[test]
+    fn many_sessions_with_one_message_each_fit_the_lane_table() {
+        let inflow = Inflow::default();
+        let mut held = Vec::new();
+        while inflow.window().0 > 0 {
+            for _ in 0..inflow.window().0 {
+                held.push(inflow.count(format!("pi/{}", held.len()), 300));
+            }
+        }
+        assert!(held.len() + DELIVERY_WORKERS <= DELIVERY_TARGETS);
+        assert!(held.len() >= DELIVERY_TARGETS / 2);
+        held.clear();
+        assert_eq!(inflow.window(), (RECEIVE_WINDOW, Vec::new()));
     }
 }
