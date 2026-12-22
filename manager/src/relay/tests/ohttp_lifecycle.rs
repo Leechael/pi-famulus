@@ -935,8 +935,8 @@ async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming
 
 #[tokio::test]
 async fn a_long_backlog_of_one_stuck_session_does_not_hide_other_sessions() {
-    healthy_session_receives_beside(1, 850, "poll").await;
-    healthy_session_receives_beside(1, 850, "chunked").await;
+    healthy_session_receives_beside(1, 1000, "poll").await;
+    healthy_session_receives_beside(1, 1000, "chunked").await;
 }
 
 #[tokio::test]
