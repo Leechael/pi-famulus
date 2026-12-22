@@ -10,6 +10,7 @@ explicit policy and limits. Starting the manager never starts a relay.
   "bind": "0.0.0.0:7443",
   "http_bind": "127.0.0.1:7444",
   "transport": "dual",
+  "ohttp_gateway": false,
   "allow_non_loopback_http": false,
   "sqlite": "relay.sqlite3",
   "tls_key": "relay.pkcs8",
@@ -27,6 +28,15 @@ access is rejected, even if plaintext endpoints are disabled. New databases
 are created with mode `0600` or stricter. Secure any existing SQLite sidecar
 files to owner-only access, too. Limits are required and can be lowered from
 the values shown. Default `transport` is `rpk`: TLS 1.3 raw public keys with hybrid post-quantum key exchange (`X25519MLKEM768`, `0x11ec`) preferred and automatic `X25519` fallback for classical peers. Set `transport` to `proxy` or `dual` to accept standard HTTPS WebSocket behind Cloudflare Proxy, `cloudflared` Tunnel, Caddy, or Nginx. `http_bind` defaults to loopback (`127.0.0.1:7444`); a non-loopback HTTP bind requires `allow_non_loopback_http`. Reverse-proxy identity headers are never trusted; the client still pins the origin Relay `spki_pin` with an application-layer Ed25519 challenge.
+
+Setting `ohttp_gateway: true` (CLI `--ohttp-gateway`; forbidden with `transport: "rpk"`) enables the origin OHTTP Gateway alongside the plain HTTP v2 endpoints (`/relay/v2/{rpc,stream,poll,ack}`):
+
+- `GET /.well-known/ohttp-gateway` serves the RFC 9458 `application/ohttp-keys` list persisted in `ohttp-keys.bin` (mode `0600`).
+- `POST /ohttp` decapsulates RFC 9458 (`message/ohttp-req`, max **1 MiB**) and Chunked OHTTP (`message/ohttp-chunked-req`, max **5 MiB**, sealed chunks **16 KiB** max) BHTTP requests and routes only `POST /relay/v2/{rpc,stream,poll,ack}`.
+- **Topology A** (self-hosted gateway behind an oblivious relay): `Client -> Cloudflare OHTTP Relay -> Self-hosted Relay (/ohttp)`.
+- **Topology B** (edge gateway in front of origin HTTP v2): `Client -> non-CF OHTTP Relay -> Cloudflare OHTTP Gateway -> Self-hosted Relay (/relay/v2/*)`. Note: Cloudflare OHTTP Gateway rejects traffic relayed from Cloudflare's own OHTTP Relay, so Topology B requires a non-Cloudflare relay hop.
+
+HTTP v2 / OHTTP authenticates every request with Ed25519 signatures bound to `spki_pin`, method, path, timestamp, nonce, and body digest, protected by a bounded replay cache and short-TTL leases backed by the existing SQLite `ConnectionLease` table with explicit `/relay/v2/ack` (or piggybacked `acks`) confirmation.
 
 Provision a dedicated Ed25519 PKCS#8 DER TLS key and keep it across restarts
 (e.g. `umask 077; openssl genpkey -algorithm ED25519 -outform DER -out relay.pkcs8`).
