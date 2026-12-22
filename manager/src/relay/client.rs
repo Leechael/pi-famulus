@@ -987,7 +987,7 @@ impl Client {
                     break resp;
                 }
                 tokio::time::sleep(backoff).await;
-                backoff *= 2;
+                backoff = (backoff * 2).min(Duration::from_secs(2));
             };
             self.last_rtt_ms = Some(started.elapsed().as_millis() as u64);
             if resp.status != 200 {
