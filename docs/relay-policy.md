@@ -52,7 +52,7 @@ A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveri
 
 Limits of the HTTP listener:
 
-- At most `2 * (admitted + handshakes)` connections that are not doing authenticated work. A new one beyond that closes the oldest such connection instead of being refused. Upgraded WebSockets, running requests, and waiting receives do not count.
+- At most `2 * (admitted + handshakes)` connections that are not doing authenticated work. A new one beyond that closes the oldest such connection instead of being refused. Upgraded WebSockets, running requests, waiting receives, and the protected answers described below do not count.
 - A request body has to arrive within 5 seconds and takes no request slot meanwhile. A complete request waits at most 2 seconds for a slot, then gets `503`. Bodies and unsent whole responses share 64 MiB; beyond that the oldest unfinished uploads and unprotected responses are dropped. A body stops counting once the relay has decoded it, so a waiting receive holds none of this.
 - The answer to an admitted request is safe from being closed that way until it is sent, because the request may already have taken effect. This covers at most 8 answers and 6 MiB per device, and 32 MiB in total. Answers beyond that are sent too, but may be dropped when the listener is full. Receives have their own limit below.
 - The decoded body of anything but an RPC may have at most 64 KiB, otherwise the relay answers `413`. That fits 512 acks and 64 paused sessions.

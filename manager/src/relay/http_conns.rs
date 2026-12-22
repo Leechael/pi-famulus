@@ -6,8 +6,9 @@
 //! to open connections faster than that to displace them, while peers that hold
 //! a connection open only shorten their own turn.
 //!
-//! Requests being processed, waiting receives and upgraded WebSockets are not
-//! evictable. Each of those is bounded by its own permit instead.
+//! Requests being processed, waiting receives, answers to members that are still
+//! being written and upgraded WebSockets are not evictable. Each of those is
+//! bounded by its own permits instead.
 
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt};
 use hyper::body::Bytes;
