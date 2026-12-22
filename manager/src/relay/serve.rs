@@ -1,5 +1,7 @@
 //! External relay listener; the manager never constructs this module.
 use super::admission::{Roots, VerifiedAdmission};
+use super::http_conns::{Active, Charge, Crowd, Guest, Hold, StallGuard};
+use super::http_lease::{HttpBoundLease, HttpDevice};
 use super::manifest;
 use super::policy::{
     Action, Authenticator, Authorizer, DeliveryKind, Principal, RelayPolicy, SendMetadata,
@@ -25,7 +27,7 @@ use crate::intercom::mesh::handshake::{
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
-use hyper::body::{Bytes, Frame, Incoming};
+use hyper::body::{Body as _, Bytes, Frame, Incoming};
 use hyper::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, SEC_WEBSOCKET_ACCEPT, UPGRADE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -67,6 +69,19 @@ const PUSH_BUDGET_MIB: usize = 64;
 const RECEIPT_BUDGET_MIB: usize = 4;
 // Opaque Store row + encoded projection + staging in the single WS writer.
 const PUSH_SLOT_MIB: u32 = 3;
+const KIB_PER_MIB: usize = 1024;
+/// A request body has to arrive within this. The manager gives a whole RPC
+/// five seconds, so a slower one is of no use to it either.
+const BODY_TIME: Duration = Duration::from_secs(5);
+/// How long a complete request may wait for its turn, well below the manager's
+/// RPC budget.
+const REQUEST_QUEUE_TIME: Duration = Duration::from_secs(2);
+/// Buffered request bodies and unsent whole responses, over all connections.
+const HTTP_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Requests waiting for a mesh root to answer. Each root gets a fair part.
+const AUTHORITY_PENDING: usize = 32;
+const AUTHORITY_PENDING_PER_ROOT: usize = 16;
+const AUTHORITY_PENDING_PER_DEVICE: usize = 2;
 
 /// Milestones describe transport and Store work, never application delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,11 +237,15 @@ type PrincipalSlot = Mutex<Option<ActorSlot>>;
 struct HttpScan {
     delivery: DeliveryPolicyScan,
     receipt: ReceiptPolicyScan,
+    /// Deliveries this receive may still carry.
+    deliveries_left: usize,
+    delivered: bool,
+    paused: Vec<String>,
 }
 
 enum HttpClaim {
-    /// The item and its serialized size.
-    Item(Box<super::http_api::PollItem>, usize),
+    /// The item, its serialized size and its share of the push budget.
+    Item(Box<super::http_api::PollItem>, usize, Option<Outgoing>),
     Idle,
     /// The response is full or superseded; the next receive continues.
     Done,
@@ -235,10 +254,88 @@ enum HttpClaim {
 }
 
 impl HttpScan {
-    fn new() -> Self {
+    fn new(max_deliveries: Option<usize>, paused: Vec<String>) -> Self {
         Self {
             delivery: DeliveryPolicyScan::new(),
             receipt: ReceiptPolicyScan::new(),
+            deliveries_left: max_deliveries.unwrap_or(usize::MAX),
+            delivered: false,
+            paused,
+        }
+    }
+}
+
+/// A push budget in KiB, and the half of it that HTTP may use. The rest is out
+/// of reach of HTTP clients that do not read, so WebSockets keep flowing.
+fn push_budget(mib: usize) -> (Arc<Semaphore>, Arc<Semaphore>) {
+    let kib = |mib: usize| Arc::new(Semaphore::new(mib * KIB_PER_MIB));
+    (kib(mib), kib(mib / 2))
+}
+
+/// Budget held by one claimed item until its bytes are written.
+struct Outgoing(Vec<OwnedSemaphorePermit>);
+
+impl Outgoing {
+    fn reserve(pools: &[&Arc<Semaphore>], kib: usize) -> Option<Self> {
+        let kib = u32::try_from(kib).ok()?;
+        pools
+            .iter()
+            .map(|pool| (*pool).clone().try_acquire_many_owned(kib).ok())
+            .collect::<Option<Vec<_>>>()
+            .map(Self)
+    }
+
+    /// Keeps what an item of `bytes` needs: Store row, projection and staging.
+    fn shrink(&mut self, bytes: usize) {
+        let keep = (bytes * PUSH_SLOT_MIB as usize)
+            .div_ceil(KIB_PER_MIB)
+            .max(1);
+        for permit in &mut self.0 {
+            let extra = permit.num_permits().saturating_sub(keep);
+            drop(permit.split(extra));
+        }
+    }
+}
+
+/// What a request holds while the relay works on it.
+struct Flight {
+    permit: Option<OwnedSemaphorePermit>,
+    active: Active,
+    _body: Charge,
+}
+
+impl Flight {
+    /// Frees the slot for short requests before a wait that has its own bound.
+    fn release_slot(&mut self) {
+        self.permit = None;
+    }
+}
+
+/// A refused request, signed when its nonce could be read.
+type Refusal = (
+    StatusCode,
+    Option<(
+        super::config::RelayIdentity,
+        [u8; super::http_auth::NONCE_LEN],
+    )>,
+);
+
+struct AuthorityWaiter {
+    root: String,
+    device: Vec<u8>,
+    reply: oneshot::Sender<Result<String, String>>,
+}
+
+/// Forgets a pending authority request even if its caller goes away.
+struct PendingAuthority<'a> {
+    waiters: &'a SyncMutex<HashMap<String, AuthorityWaiter>>,
+    id: String,
+}
+
+impl Drop for PendingAuthority<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut waiters) = self.waiters.lock() {
+            waiters.remove(&self.id);
         }
     }
 }
@@ -270,26 +367,29 @@ struct Relay<A, Z, T> {
     seen_time: AtomicU64,
     observer: Observer,
     admitted: Arc<Semaphore>,
-    delivery_budget: Semaphore,
-    receipt_budget: Semaphore,
+    // In KiB. HTTP responses wait for their peer, so they may only take the
+    // part covered by their share and never the slots WebSocket pushes need.
+    delivery_budget: Arc<Semaphore>,
+    receipt_budget: Arc<Semaphore>,
+    http_delivery_share: Arc<Semaphore>,
+    http_receipt_share: Arc<Semaphore>,
     plaintext_endpoints: bool,
     handshake_time: Duration,
     http_lease_ttl: Duration,
     http_leases: super::http_lease::HttpLeaseTable,
     replay: super::http_auth::ReplayGuard,
     ohttp: Option<Arc<super::ohttp::key_config::KeyRing>>,
-    /// Bounds buffered bodies and short requests, before authentication.
+    /// Bounds requests being processed, taken once the body is complete.
     http_requests: Arc<Semaphore>,
-    /// Bounds long polls and streams, taken only by a live lease.
-    http_receives: Arc<Semaphore>,
-    /// Held for the whole life of every HTTP listener connection.
-    http_connections: Arc<Semaphore>,
-    http_connection_limit: usize,
+    http_crowd: Arc<Crowd>,
+    http_devices: SyncMutex<HashMap<PrincipalKey, Weak<HttpDevice>>>,
+    http_write_time: Duration,
+    /// Lease cleanups that outlive the request that triggered them.
+    cleanups: SyncMutex<JoinSet<()>>,
     // The registry lock only finds/inserts per-principal slots.
     actors: SyncMutex<HashMap<PrincipalKey, Weak<PrincipalSlot>>>,
     authorities: SyncMutex<AuthoritySenderMap>,
-    pending_authority:
-        SyncMutex<HashMap<String, tokio::sync::oneshot::Sender<Result<String, String>>>>,
+    pending_authority: SyncMutex<HashMap<String, AuthorityWaiter>>,
 }
 
 type AuthoritySenderMap = HashMap<
@@ -338,6 +438,8 @@ pub struct Options {
     pub http_lease_ttl: Option<Duration>,
     #[cfg(test)]
     pub http_replay_cap: Option<usize>,
+    #[cfg(test)]
+    pub http_write_time: Option<Duration>,
 }
 
 pub struct RelayServer<A = MemberAuthenticator, Z = InNetwork, T = EnrolledTenants> {
@@ -400,7 +502,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
         observer: Observer,
     ) -> Self {
         let (roots, policy) = admission;
-        let http_connection_limit = 2 * (options.limits.admitted + options.limits.handshakes);
+        let http_guests = 2 * (options.limits.admitted + options.limits.handshakes);
+        let (delivery_budget, http_delivery_share) =
+            push_budget(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB);
+        let (receipt_budget, http_receipt_share) = push_budget(RECEIPT_BUDGET_MIB);
         let Options {
             limits,
             plaintext_endpoints,
@@ -421,8 +526,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                 seen_time: AtomicU64::new(0),
                 observer,
                 admitted: Arc::new(Semaphore::new(limits.admitted)),
-                delivery_budget: Semaphore::new(PUSH_BUDGET_MIB - RECEIPT_BUDGET_MIB),
-                receipt_budget: Semaphore::new(RECEIPT_BUDGET_MIB),
+                delivery_budget,
+                receipt_budget,
+                http_delivery_share,
+                http_receipt_share,
                 plaintext_endpoints,
                 handshake_time: {
                     #[cfg(test)]
@@ -460,13 +567,21 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> RelayServer<A, Z, T> {
                     }
                 },
                 ohttp: ohttp.map(Arc::new),
-                // One sequential RPC per device; waiting absorbs bursts. The
-                // floor lets a root answer while onboarding requests wait on it.
-                http_requests: Arc::new(Semaphore::new(limits.admitted.max(HANDSHAKE_LIMIT))),
-                // A superseded receive may overlap its successor briefly.
-                http_receives: Arc::new(Semaphore::new(2 * limits.admitted)),
-                http_connections: Arc::new(Semaphore::new(http_connection_limit)),
-                http_connection_limit,
+                // One sequential RPC per device; waiting absorbs bursts.
+                http_requests: Arc::new(Semaphore::new(limits.admitted.max(limits.handshakes))),
+                http_crowd: Crowd::new(http_guests, HTTP_BUFFER_BYTES),
+                http_devices: SyncMutex::default(),
+                http_write_time: {
+                    #[cfg(test)]
+                    {
+                        options.http_write_time.unwrap_or(WRITE_TIME)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        WRITE_TIME
+                    }
+                },
+                cleanups: SyncMutex::default(),
                 actors: SyncMutex::new(HashMap::new()),
                 authorities: SyncMutex::new(HashMap::new()),
                 pending_authority: SyncMutex::new(HashMap::new()),
@@ -797,13 +912,26 @@ async fn run_listener_inner<A: Authenticator, Z: Authorizer, T: TenantResolver>(
             } => match socket {
                 Ok(tcp) => {
                     backoff = ACCEPT_RETRY_MIN;
-                    if let Ok(permit) = handshakes.clone().try_acquire_owned() {
-                        let relay = relay.clone();
-                        let shutdown = shutdown.subscribe();
-                        tasks.spawn(async move {
-                            Arc::clone(&relay).connection(tcp, permit, shutdown, kind).await;
-                            relay.observer.emit(Phase::ConnectionEnded);
-                        });
+                    let (relay, handshakes) = (relay.clone(), handshakes.clone());
+                    let shutdown = shutdown.subscribe();
+                    match kind {
+                        AdmissionKind::Rpk => {
+                            if let Ok(permit) = handshakes.try_acquire_owned() {
+                                tasks.spawn(async move {
+                                    Arc::clone(&relay).connection(tcp, permit, shutdown).await;
+                                    relay.observer.emit(Phase::ConnectionEnded);
+                                });
+                            }
+                        }
+                        // Takes a handshake slot only for a WebSocket upgrade.
+                        AdmissionKind::Proxy => {
+                            tasks.spawn(async move {
+                                Arc::clone(&relay)
+                                    .http_connection(tcp, handshakes, shutdown)
+                                    .await;
+                                relay.observer.emit(Phase::ConnectionEnded);
+                            });
+                        }
                     }
                 }
                 Err(error) if retryable_accept(&error) => {
@@ -844,6 +972,11 @@ async fn run_listener_inner<A: Authenticator, Z: Authorizer, T: TenantResolver>(
             relay.cleanup_http_lease(bound, &shutdown.subscribe()).await;
         }
     }
+    let mut cleanups = std::mem::take(&mut *relay.cleanups.lock().unwrap());
+    let _ = timeout_at(Instant::now() + CLEANUP_TIME, async {
+        while cleanups.join_next().await.is_some() {}
+    })
+    .await;
     // Blocking SQLite jobs can outlive their aborted async waiters.
     let drain_deadline = Instant::now() + CLEANUP_TIME;
     timeout_at(drain_deadline, relay.store.drain())
@@ -874,14 +1007,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         tcp: TcpStream,
         handshake: OwnedSemaphorePermit,
         mut shutdown: watch::Receiver<Option<Instant>>,
-        kind: AdmissionKind,
     ) {
         let deadline = Instant::now() + self.handshake_time;
-        if matches!(kind, AdmissionKind::Proxy) {
-            self.http_connection(tcp, handshake, shutdown, deadline)
-                .await;
-            return;
-        }
         let (socket, principal, verified, authority) = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
@@ -1094,13 +1221,36 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             ));
         }
         let req_id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        self.pending_authority
-            .lock()
-            .unwrap()
-            .insert(req_id.clone(), tx);
+        let (reply, rx) = oneshot::channel();
+        let _pending = {
+            let mut waiters = self.pending_authority.lock().unwrap();
+            let of_root = waiters.values().filter(|w| w.root == root).count();
+            let of_device = waiters
+                .values()
+                .filter(|w| w.root == root && w.device == device_spki)
+                .count();
+            if waiters.len() >= AUTHORITY_PENDING
+                || of_root >= AUTHORITY_PENDING_PER_ROOT
+                || of_device >= AUTHORITY_PENDING_PER_DEVICE
+            {
+                // The one code clients retry soon.
+                return Err(("root_offline", "mesh root has too many requests".into()));
+            }
+            waiters.insert(
+                req_id.clone(),
+                AuthorityWaiter {
+                    root: root.to_string(),
+                    device: device_spki.to_vec(),
+                    reply,
+                },
+            );
+            PendingAuthority {
+                waiters: &self.pending_authority,
+                id: req_id.clone(),
+            }
+        };
         let msg = wire::AuthorityRequest {
-            request_id: req_id.clone(),
+            request_id: req_id,
             kind: kind.to_string(),
             device_spki: crate::intercom::mesh::handshake::base64_encode(device_spki),
             presentation: crate::intercom::mesh::handshake::base64_encode(presentation),
@@ -1113,11 +1263,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             }
         }
         if !sent {
-            self.pending_authority.lock().unwrap().remove(&req_id);
             return Err(("root_offline", "mesh root is busy or unavailable".into()));
         }
         let reply = tokio::time::timeout(Duration::from_secs(10), rx).await;
-        self.pending_authority.lock().unwrap().remove(&req_id);
         match reply {
             Ok(Ok(Ok(member_b64))) => Ok(member_b64),
             Ok(Ok(Err(err))) => Err(("refused", err)),
@@ -1213,31 +1361,24 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     async fn http_connection(
         self: Arc<Self>,
         tcp: TcpStream,
-        handshake: OwnedSemaphorePermit,
+        handshakes: Arc<Semaphore>,
         mut shutdown: watch::Receiver<Option<Instant>>,
-        deadline: Instant,
     ) {
         if self.identity.is_none() {
             return;
         }
-        let Ok(_connection) = self.http_connections.clone().try_acquire_owned() else {
-            return;
-        };
-        let io = TokioIo::new(tcp);
-        let (ws_tx, ws_rx) = oneshot::channel::<hyper::upgrade::OnUpgrade>();
+        let guest = Arc::new(self.http_crowd.admit());
+        let io = TokioIo::new(StallGuard::new(tcp, self.http_write_time));
+        let (ws_tx, ws_rx) = oneshot::channel();
         let ws_tx = Arc::new(SyncMutex::new(Some(ws_tx)));
-        let handshake_slot = Arc::new(SyncMutex::new(Some(handshake)));
-        let service_handshake = handshake_slot.clone();
         let this = self.clone();
+        let service_guest = guest.clone();
         let req_shutdown = shutdown.clone();
         let service = service_fn(move |request: HyperRequest<Incoming>| {
-            let this = this.clone();
-            let ws_tx = ws_tx.clone();
-            let handshake_slot = service_handshake.clone();
+            let (this, guest) = (this.clone(), service_guest.clone());
+            let (ws_tx, handshakes) = (ws_tx.clone(), handshakes.clone());
             let req_shutdown = req_shutdown.clone();
             async move {
-                // Phase 1 proxy WebSocket path: validate RFC 6455 headers,
-                // keep the handshake permit on this connection task until admission finishes.
                 if request.method() == Method::GET && request.uri().path() == super::http_api::WS_PATH {
                     let accept = request
                         .headers()
@@ -1250,33 +1391,31 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                             HeaderValue::from_str(&val).ok()
                         });
                     let Some(accept) = accept else {
-                        // Never keep the handshake slot for another attempt.
                         return Ok::<_, Infallible>(closing(box_status(StatusCode::BAD_REQUEST)));
                     };
+                    let Ok(handshake) = handshakes.try_acquire_owned() else {
+                        return Ok(closing(box_status(StatusCode::SERVICE_UNAVAILABLE)));
+                    };
+                    // From here the handshake slot, then the admission slot,
+                    // bounds this connection.
+                    guest.leave();
                     let mut response = Response::new(full_body(Bytes::new()));
                     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
                     response.headers_mut().insert(CONNECTION, HeaderValue::from_static("Upgrade"));
                     response.headers_mut().insert(UPGRADE, HeaderValue::from_static("websocket"));
                     response.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
-                    if let Ok(mut slot) = ws_tx.lock() {
-                        if let Some(tx) = slot.take() {
-                            let _ = tx.send(hyper::upgrade::on(request));
-                        }
+                    if let Some(tx) = ws_tx.lock().ok().and_then(|mut slot| slot.take()) {
+                        let _ = tx.send((hyper::upgrade::on(request), handshake));
                     }
                     return Ok(response);
                 }
-
-                // HTTP v2 / OHTTP path: the handshake ends once headers arrive.
-                if let Ok(mut slot) = handshake_slot.lock() {
-                    slot.take();
-                }
-                let response = this.clone().http_route_v2(request, req_shutdown).await;
-                // Idle keep-alive is a luxury: stop granting it before idle
-                // peers can crowd out new connections.
-                if this.http_connections.available_permits() < this.http_connection_limit / 2 {
-                    return Ok(closing(response));
-                }
-                Ok(response)
+                let mut response = this.http_route_v2(request, &guest, req_shutdown).await;
+                let hold = response.extensions_mut().remove::<Hold>();
+                // Streams have no known size; their items are budgeted one by one.
+                let size = response.body().size_hint().exact().unwrap_or(0);
+                let mut unsent = guest.charge();
+                unsent.add(usize::try_from(size).unwrap_or(usize::MAX));
+                Ok(Hold::new((hold, unsent)).attach(response))
             }
         });
         let connection = http1::Builder::new()
@@ -1290,24 +1429,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let res = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
+            _ = guest.evicted() => return,
             res = &mut connection => res,
         };
         if res.is_err() {
             return;
         }
-        let Ok(on_upgrade) = ws_rx.try_recv() else {
+        let Ok((on_upgrade, handshake)) = ws_rx.try_recv() else {
             return;
         };
-        let handshake = handshake_slot.lock().ok().and_then(|mut s| s.take());
-        let (handshake, deadline) = match handshake {
-            Some(handshake) => (handshake, deadline),
-            // A proxy may upgrade a pooled connection that already served
-            // HTTP v2 requests, so admission starts over here.
-            None => match self.http_requests.clone().try_acquire_owned() {
-                Ok(permit) => (permit, Instant::now() + self.handshake_time),
-                Err(_) => return,
-            },
-        };
+        let deadline = Instant::now() + self.handshake_time;
         let upgraded = tokio::select! {
             biased;
             _ = shutdown.changed() => return,
@@ -1335,6 +1466,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     async fn http_route_v2(
         self: Arc<Self>,
         request: HyperRequest<Incoming>,
+        guest: &Guest,
         shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         use super::http_api;
@@ -1349,37 +1481,46 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return box_status(StatusCode::METHOD_NOT_ALLOWED);
         }
         let headers = request.headers().clone();
-        let deadline = Instant::now() + self.handshake_time;
-        let Ok(Ok(inflight)) =
-            timeout_at(deadline, self.http_requests.clone().acquire_owned()).await
-        else {
+        let media_type = http_api::media_type(&headers);
+        let ohttp = path == http_api::OHTTP_POST_PATH;
+        let limit = match media_type.as_deref() {
+            Some(http_api::CT_OHTTP_REQ) if ohttp => http_api::MAX_OHTTP_REQ_BODY,
+            Some(http_api::CT_OHTTP_CHUNKED_REQ) if ohttp => http_api::MAX_OHTTP_CHUNKED_REQ_BODY,
+            _ if ohttp => return box_status(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            _ if http_api::allowed_v2_path(&path) => http_api::MAX_V2_REQ_BODY,
+            _ => return box_status(StatusCode::NOT_FOUND),
+        };
+        // Without a current credential there is no reason to read a body.
+        if !ohttp {
+            if let Err(refusal) = self.check_credential(&headers) {
+                return closing(refused(refusal));
+            }
+        }
+        let deadline = Instant::now() + self.handshake_time.min(BODY_TIME);
+        let mut charge = guest.charge();
+        let body = match collect_limited(request.into_body(), limit, deadline, &mut charge).await {
+            Ok(body) => body,
+            Err(status) => return closing(box_status(status)),
+        };
+        let turn = tokio::time::timeout(
+            REQUEST_QUEUE_TIME,
+            self.http_requests.clone().acquire_owned(),
+        );
+        let (Ok(Ok(permit)), Some(active)) = (turn.await, guest.activate()) else {
             return box_status(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let deadline = Instant::now() + self.handshake_time;
-        if path == http_api::OHTTP_POST_PATH {
-            let Some(mt) = http_api::media_type(&headers) else {
-                return box_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-            };
-            let limit = match mt.as_str() {
-                http_api::CT_OHTTP_REQ => http_api::MAX_OHTTP_REQ_BODY,
-                http_api::CT_OHTTP_CHUNKED_REQ => http_api::MAX_OHTTP_CHUNKED_REQ_BODY,
-                _ => return box_status(StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            };
-            let body = match collect_limited(request.into_body(), limit, deadline).await {
-                Ok(bytes) => bytes,
-                Err(status) => return closing(box_status(status)),
-            };
-            return self.handle_ohttp_post(&mt, &body, inflight, shutdown).await;
+        let flight = Flight {
+            permit: Some(permit),
+            active,
+            _body: charge,
+        };
+        if ohttp {
+            let media_type = media_type.unwrap_or_default();
+            return self
+                .handle_ohttp_post(&media_type, &body, flight, shutdown)
+                .await;
         }
-        if !http_api::allowed_v2_path(&path) {
-            return box_status(StatusCode::NOT_FOUND);
-        }
-        let body =
-            match collect_limited(request.into_body(), http_api::MAX_V2_REQ_BODY, deadline).await {
-                Ok(bytes) => bytes,
-                Err(status) => return closing(box_status(status)),
-            };
-        self.dispatch_v2(&path, &headers, &body, inflight, shutdown)
+        self.dispatch_v2(&path, &headers, &body, flight, shutdown)
             .await
     }
 
@@ -1402,7 +1543,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         self: Arc<Self>,
         media_type: &str,
         body: &[u8],
-        inflight: OwnedSemaphorePermit,
+        flight: Flight,
         shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         use super::http_api;
@@ -1424,21 +1565,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             }
             let headers = bhttp_headers_to_hyper(&req.headers);
             let inner_resp = self
-                .dispatch_v2(&req.path, &headers, &req.content, inflight, shutdown)
+                .dispatch_v2(&req.path, &headers, &req.content, flight, shutdown)
                 .await;
-            let bhttp_resp = hyper_to_bhttp_response(inner_resp).await;
-            let Ok(encoded) = bhttp::encode_response(&bhttp_resp) else {
-                return box_status(StatusCode::INTERNAL_SERVER_ERROR);
-            };
-            return match server.encapsulate_response(&encoded) {
-                Ok(wire) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, http_api::CT_OHTTP_RES)
-                    .header(CACHE_CONTROL, "private, no-store")
-                    .body(full_body(Bytes::from(wire)))
-                    .unwrap_or_else(|_| box_status(StatusCode::INTERNAL_SERVER_ERROR)),
-                Err(_) => box_status(StatusCode::INTERNAL_SERVER_ERROR),
-            };
+            let (bhttp_resp, hold) = hyper_to_bhttp_response(inner_resp).await;
+            let sealed = bhttp::encode_response(&bhttp_resp)
+                .ok()
+                .and_then(|encoded| server.encapsulate_response(&encoded).ok());
+            return ohttp_response(http_api::CT_OHTTP_RES, sealed, hold);
         }
 
         // Chunked OHTTP (`message/ohttp-chunked-req`)
@@ -1456,18 +1589,68 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let headers = bhttp_headers_to_hyper(&req.headers);
         if req.path == http_api::STREAM_PATH {
             return self
-                .dispatch_v2_stream_chunked_ohttp(&headers, &req.content, server, inflight, shutdown)
+                .dispatch_v2_stream_chunked_ohttp(&headers, &req.content, server, flight, shutdown)
                 .await;
         }
         let inner_resp = self
-            .dispatch_v2(&req.path, &headers, &req.content, inflight, shutdown)
+            .dispatch_v2(&req.path, &headers, &req.content, flight, shutdown)
             .await;
         chunked_encapsulated(&server, inner_resp).await
     }
 
-    async fn authenticate_v2(
+    /// Checks everything the headers alone can prove: a current timestamp and a
+    /// credential issued by an enrolled root.
+    fn check_credential(
         &self,
-        method: &str,
+        headers: &HeaderMap,
+    ) -> Result<
+        (
+            super::config::RelayIdentity,
+            super::http_api::HttpClientAuth,
+            Vec<u8>,
+            Vec<u8>,
+        ),
+        Refusal,
+    > {
+        use crate::intercom::mesh::identity;
+        let relay = self
+            .identity
+            .as_ref()
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, None))?
+            .clone();
+        let now = self.now();
+        let auth = super::http_api::parse_client_auth(headers).map_err(|status| (status, None))?;
+        let refuse = |status| (status, Some((relay.clone(), auth.nonce)));
+        // Signed, so the client knows a relay it trusts said this, but not a
+        // `401`: a wrong clock is no verdict on membership and is usually fixed
+        // long before the five minutes a refused member waits.
+        if auth.ts_ms.abs_diff(now) > super::http_auth::CLOCK_SKEW_MS {
+            return Err(refuse(StatusCode::TOO_EARLY));
+        }
+        let root = self
+            .roots
+            .get(&auth.root)
+            .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?
+            .to_vec();
+        let device_spki = if auth.presentation_kind == "first" {
+            identity::verify_anywhere(&root, &auth.member, now)
+                .ok()
+                .map(|m| m.spki)
+        } else if auth.presentation_kind == "renew" {
+            identity::verify_member_ignore_expiry(&root, &auth.member, &[])
+                .ok()
+                .map(|m| m.spki)
+        } else {
+            manifest::member(&root, auth.member.clone(), now)
+                .ok()
+                .map(|m| m.spki)
+        }
+        .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
+        Ok((relay, auth, root, device_spki))
+    }
+
+    fn authenticate_v2(
+        &self,
         path: &str,
         headers: &HeaderMap,
         body: &[u8],
@@ -1478,49 +1661,15 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             Vec<u8>,
             Vec<u8>,
         ),
-        (
-            StatusCode,
-            Option<(super::config::RelayIdentity, [u8; super::http_auth::NONCE_LEN])>,
-        ),
+        Refusal,
     > {
-        let identity = self
-            .identity
-            .as_ref()
-            .ok_or((StatusCode::SERVICE_UNAVAILABLE, None))?
-            .clone();
-        let pin = crate::intercom::mesh::identity::mesh_id(identity.spki());
-        let now = self.now();
-        let auth = super::http_api::parse_client_auth(headers, now)
-            .map_err(|status| (status, None))?;
-        let signed_err = || {
-            (
-                StatusCode::UNAUTHORIZED,
-                Some((identity.clone(), auth.nonce)),
-            )
-        };
-        let root = self
-            .roots
-            .get(&auth.root)
-            .ok_or_else(signed_err)?
-            .to_vec();
-        let device_spki = if auth.presentation_kind == "first" {
-            crate::intercom::mesh::identity::verify_anywhere(&root, &auth.member, now)
-                .ok()
-                .map(|m| m.spki)
-        } else if auth.presentation_kind == "renew" {
-            crate::intercom::mesh::identity::verify_member_ignore_expiry(&root, &auth.member, &[])
-                .ok()
-                .map(|m| m.spki)
-        } else {
-            manifest::member(&root, auth.member.clone(), now)
-                .ok()
-                .map(|m| m.spki)
-        }
-        .ok_or_else(signed_err)?;
+        use crate::intercom::mesh::identity;
+        let (relay, auth, root, device_spki) = self.check_credential(headers)?;
+        let refuse = |status| Err((status, Some((relay.clone(), auth.nonce))));
         if !super::http_auth::verify_request(
             &device_spki,
-            &pin,
-            method,
+            &identity::mesh_id(relay.spki()),
+            "POST",
             path,
             &auth.root,
             &auth.member,
@@ -1532,20 +1681,18 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             &auth.lease,
             &auth.sig,
         ) {
-            return Err(signed_err());
+            return refuse(StatusCode::UNAUTHORIZED);
         }
-        let device_fp = crate::intercom::mesh::identity::fingerprint(&device_spki);
-        match self.replay.accept(&device_fp, auth.nonce, auth.ts_ms, now) {
-            super::http_auth::Replay::Fresh => {}
-            super::http_auth::Replay::Rejected => return Err(signed_err()),
-            super::http_auth::Replay::Exhausted => {
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Some((identity.clone(), auth.nonce)),
-                ))
-            }
+        let device = identity::fingerprint(&device_spki);
+        match self
+            .replay
+            .accept(&device, auth.nonce, auth.ts_ms, self.now())
+        {
+            super::http_auth::Replay::Fresh => Ok((relay, auth, root, device_spki)),
+            // A hop may deliver a valid request twice.
+            super::http_auth::Replay::Rejected => refuse(StatusCode::TOO_EARLY),
+            super::http_auth::Replay::Exhausted => refuse(StatusCode::TOO_MANY_REQUESTS),
         }
-        Ok((identity, auth, root, device_spki))
     }
 
     /// Verifies the member credential behind an authenticated request.
@@ -1585,7 +1732,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         auth: &super::http_api::HttpClientAuth,
         verified: &VerifiedAdmission,
         principal: &Principal,
-    ) -> Result<super::http_lease::HttpBoundLease, StatusCode> {
+    ) -> Result<HttpBoundLease, StatusCode> {
         self.http_leases
             .get(&principal.store_tenant(), verified.device(), &auth.lease)
             .filter(|bound| {
@@ -1596,17 +1743,28 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             .ok_or(StatusCode::CONFLICT)
     }
 
+    fn http_device(&self, key: PrincipalKey) -> Arc<HttpDevice> {
+        let mut devices = self.http_devices.lock().unwrap();
+        devices.retain(|_, device| device.strong_count() != 0);
+        if let Some(device) = devices.get(&key).and_then(Weak::upgrade) {
+            return device;
+        }
+        let device = Arc::new(HttpDevice::new());
+        devices.insert(key, Arc::downgrade(&device));
+        device
+    }
+
     async fn open_http_lease(
-        &self,
+        self: &Arc<Self>,
         verified: VerifiedAdmission,
         principal: Principal,
         authority: bool,
         shutdown: &watch::Receiver<Option<Instant>>,
-    ) -> Result<super::http_lease::HttpBoundLease, StatusCode> {
+    ) -> Result<HttpBoundLease, StatusCode> {
         let tenant = principal.store_tenant();
         let device = verified.device().to_string();
         let slot = self
-            .principal_slot((tenant.clone(), device))
+            .principal_slot((tenant.clone(), device.clone()))
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let deadline = Instant::now() + self.handshake_time;
         let mut actor = timeout_at(deadline, slot.lock())
@@ -1637,8 +1795,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             g = grant => g.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
             _ = &mut connect => return Err(StatusCode::SERVICE_UNAVAILABLE),
         };
-        if !self.policy.active(&principal) || commit.send(()).is_err() {
+        if !self.policy.active(&principal) {
             return Err(StatusCode::UNAUTHORIZED);
+        }
+        if commit.send(()).is_err() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let lease = match timeout_at(deadline, &mut connect).await {
             Ok(Ok(lease)) => lease,
@@ -1676,13 +1837,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         } else {
             None
         };
-        let bound = super::http_lease::HttpBoundLease::new(
+        let bound = HttpBoundLease::new(
             id,
             lease,
             principal,
             authority,
             retired,
             auth_rx,
+            self.http_device((tenant, device)),
             slot.clone(),
         );
         // Still under the slot lock, so the table and the Store agree on which
@@ -1690,24 +1852,37 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let old = self.http_leases.insert(bound.clone(), self.http_lease_ttl);
         drop(actor);
         if let Some(old) = old {
-            self.cleanup_http_lease(old, shutdown).await;
+            self.finish_http_lease(old, shutdown).await;
         }
         Ok(bound)
     }
 
+    /// Runs the cleanup to its end even if the client that caused it hangs up.
+    async fn finish_http_lease(
+        self: &Arc<Self>,
+        bound: HttpBoundLease,
+        shutdown: &watch::Receiver<Option<Instant>>,
+    ) {
+        let (relay, shutdown) = (self.clone(), shutdown.clone());
+        run_to_end(&self.cleanups, async move {
+            relay.cleanup_http_lease(bound, &shutdown).await;
+        })
+        .await;
+    }
+
     async fn end_http_lease(
-        &self,
-        bound: &super::http_lease::HttpBoundLease,
+        self: &Arc<Self>,
+        bound: &HttpBoundLease,
         shutdown: &watch::Receiver<Option<Instant>>,
     ) {
         if self.http_leases.remove(bound) {
-            self.cleanup_http_lease(bound.clone(), shutdown).await;
+            self.finish_http_lease(bound.clone(), shutdown).await;
         }
     }
 
     async fn cleanup_http_lease(
         &self,
-        bound: super::http_lease::HttpBoundLease,
+        bound: HttpBoundLease,
         shutdown: &watch::Receiver<Option<Instant>>,
     ) {
         let tenant = bound.principal.store_tenant();
@@ -1731,22 +1906,19 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     }
 
     async fn dispatch_v2(
-        &self,
+        self: &Arc<Self>,
         path: &str,
         headers: &HeaderMap,
         body: &[u8],
-        inflight: OwnedSemaphorePermit,
+        mut flight: Flight,
         shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         use super::http_api;
-        let (identity, auth, root, device_spki) =
-            match self.authenticate_v2("POST", path, headers, body).await {
-                Ok(v) => v,
-                Err((status, Some((identity, nonce)))) => {
-                    return signed_json_response(&identity, &nonce, status, Vec::new());
-                }
-                Err((status, None)) => return box_status(status),
-            };
+        let (identity, auth, root, device_spki) = match self.authenticate_v2(path, headers, body) {
+            Ok(v) => v,
+            Err(refusal) => return refused(refusal),
+        };
+        flight.active.authenticated();
         let reply = |status, payload| signed_json_response(&identity, &auth.nonce, status, payload);
         let reject = |status| reply(status, Vec::new());
         // Restricted credential flow (`first` / `renew`) over HTTP/OHTTP.
@@ -1754,6 +1926,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             if path != http_api::RPC_PATH {
                 return reject(StatusCode::FORBIDDEN);
             }
+            // The root answers through the same slots, so do not wait in one.
+            flight.release_slot();
             let payload = self
                 .handle_restricted_credential_http(
                     &auth.root,
@@ -1796,6 +1970,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 else {
                     return reject(StatusCode::BAD_REQUEST);
                 };
+                if matches!(request, Request::RenewMember { .. }) {
+                    flight.release_slot();
+                }
                 let mut initial_receipt = None;
                 let Ok(Some(outcome)) = tokio::time::timeout(
                     RPC_TIME,
@@ -1833,18 +2010,23 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                             acks: req.acks,
                             max_items: None,
                             wait_ms: req.wait_ms,
+                            max_deliveries: req.max_deliveries,
+                            paused: req.paused,
                         }
                     })
                 } else {
                     serde_json::from_slice(body)
                 };
-                let Ok(req) = parsed else {
+                let Some(req) = parsed
+                    .ok()
+                    .filter(|req| req.paused.len() <= http_api::MAX_PAUSED)
+                else {
                     return reject(StatusCode::BAD_REQUEST);
                 };
-                let Ok(_receiving) = self.http_receives.clone().try_acquire_owned() else {
+                let Ok(receiving) = bound.device.receives.clone().try_acquire_owned() else {
                     return reject(StatusCode::SERVICE_UNAVAILABLE);
                 };
-                drop(inflight);
+                flight.release_slot();
                 let longest = if stream {
                     http_api::STREAM_MAX_WAIT
                 } else {
@@ -1854,16 +2036,22 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     .wait_ms
                     .map_or(longest, |ms| Duration::from_millis(ms).min(longest));
                 let max_items = req.max_items.unwrap_or(32).clamp(1, 64);
-                let Some(items) = self
-                    .collect_http_items(&bound, &req.acks, max_items, wait, &shutdown)
+                let scan = HttpScan::new(req.max_deliveries, req.paused);
+                let Some((items, outgoing)) = self
+                    .collect_http_items(&bound, &req.acks, max_items, wait, scan, &shutdown)
                     .await
                 else {
                     return reject(StatusCode::CONFLICT);
                 };
+                let hold = Hold::new((receiving, flight, outgoing));
+                let held = |mut response: Response<_>| {
+                    response.extensions_mut().insert(hold);
+                    response
+                };
                 if !stream {
                     let payload = http_api::PollResponse { items };
                     return match serde_json::to_vec(&payload) {
-                        Ok(payload) => reply(StatusCode::OK, payload),
+                        Ok(payload) => held(reply(StatusCode::OK, payload)),
                         Err(_) => reject(StatusCode::INTERNAL_SERVER_ERROR),
                     };
                 }
@@ -1884,7 +2072,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 if let Ok(eof) = encode_signed_stream_eof(&identity, &auth.nonce, seq) {
                     out.extend_from_slice(&eof);
                 }
-                reply(StatusCode::OK, out)
+                held(reply(StatusCode::OK, out))
             }
             _ => reject(StatusCode::NOT_FOUND),
         }
@@ -1895,26 +2083,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         headers: &HeaderMap,
         body: &[u8],
         server: super::ohttp::chunked::ChunkedServer,
-        inflight: OwnedSemaphorePermit,
+        mut flight: Flight,
         mut shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         use super::http_api;
         use super::ohttp::bhttp;
-        let (identity, auth, _, device_spki) = match self
-            .authenticate_v2("POST", http_api::STREAM_PATH, headers, body)
-            .await
-        {
-            Ok(v) => v,
-            Err((status, signer)) => {
-                let response = match signer {
-                    Some((identity, nonce)) => {
-                        signed_json_response(&identity, &nonce, status, Vec::new())
-                    }
-                    None => box_status(status),
-                };
-                return chunked_encapsulated(&server, response).await;
-            }
-        };
+        let (identity, auth, _, device_spki) =
+            match self.authenticate_v2(http_api::STREAM_PATH, headers, body) {
+                Ok(v) => v,
+                Err(refusal) => return chunked_encapsulated(&server, refused(refusal)).await,
+            };
+        flight.active.authenticated();
         let reject = |status| signed_json_response(&identity, &auth.nonce, status, Vec::new());
         if !auth.presentation_kind.is_empty() {
             return chunked_encapsulated(&server, reject(StatusCode::FORBIDDEN)).await;
@@ -1929,21 +2108,19 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let req: http_api::StreamRequest = if body.is_empty() {
             Default::default()
         } else {
-            match serde_json::from_slice(body) {
-                Ok(r) => r,
-                Err(_) => {
-                    return chunked_encapsulated(&server, reject(StatusCode::BAD_REQUEST)).await
-                }
+            match serde_json::from_slice::<http_api::StreamRequest>(body) {
+                Ok(r) if r.paused.len() <= http_api::MAX_PAUSED => r,
+                _ => return chunked_encapsulated(&server, reject(StatusCode::BAD_REQUEST)).await,
             }
         };
-        let Ok(receiving) = self.http_receives.clone().try_acquire_owned() else {
+        let Ok(receiving) = bound.device.receives.clone().try_acquire_owned() else {
             return chunked_encapsulated(&server, reject(StatusCode::SERVICE_UNAVAILABLE)).await;
         };
         let Some(mut receive) = self.begin_http_receive(&bound, &req.acks).await else {
             self.end_http_lease(&bound, &shutdown).await;
             return chunked_encapsulated(&server, reject(StatusCode::CONFLICT)).await;
         };
-        drop(inflight);
+        flight.release_slot();
         let wait = Duration::from_millis(
             req.wait_ms
                 .unwrap_or(http_api::STREAM_MAX_WAIT.as_millis() as u64)
@@ -1972,17 +2149,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
         let relay = self.clone();
         let req_nonce = auth.nonce;
+        let write_time = self.http_write_time;
         tokio::spawn(async move {
-            let _receiving = receiving;
             // A peer that stops reading loses the response, not the items: the
             // next receive releases whatever it did not acknowledge.
-            let send = |bytes: Vec<u8>| async {
-                matches!(
-                    tx.send_timeout(Ok(Frame::data(Bytes::from(bytes))), WRITE_TIME)
-                        .await,
-                    Ok(())
-                )
+            let send_held = |bytes: Vec<u8>, outgoing: Option<Outgoing>| {
+                let bytes = Hold::new(outgoing).bytes(Bytes::from(bytes));
+                let frame = Ok(Frame::data(bytes));
+                async { matches!(tx.send_timeout(frame, write_time).await, Ok(())) }
             };
+            let send = |bytes| send_held(bytes, None);
             if !send(nonce).await {
                 return;
             }
@@ -1996,7 +2172,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             let mut total_bytes = 0_usize;
             let mut seq = 0_u64;
             let mut retired = bound.retired.clone();
-            let mut scan = HttpScan::new();
+            let mut scan = HttpScan::new(req.max_deliveries, req.paused);
             loop {
                 if shutdown.borrow().is_some()
                     || relay.now() >= bound.lease.credential().not_after_ms
@@ -2009,7 +2185,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     .claim_http_item(&bound, &receive, &mut scan, room)
                     .await
                 {
-                    HttpClaim::Item(item, size) => {
+                    HttpClaim::Item(item, size, outgoing) => {
                         let mut chunk = Vec::new();
                         let sealed = encode_signed_stream_item(
                             &identity,
@@ -2022,7 +2198,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         .filter(|line| bhttp::encode_indet_chunk(&mut chunk, line).is_ok())
                         .and_then(|_| writer.seal_chunk(&chunk).ok());
                         let Some(sealed) = sealed else { return };
-                        if !send(sealed).await {
+                        if !send_held(sealed, outgoing).await {
                             return;
                         }
                         seq += 1;
@@ -2066,6 +2242,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, http_api::CT_OHTTP_CHUNKED_RES)
             .header(CACHE_CONTROL, "private, no-store")
+            .extension(Hold::new((receiving, flight)))
             .body(StreamBody::new(stream).boxed_unsync())
             .unwrap_or_else(|_| box_status(StatusCode::INTERNAL_SERVER_ERROR))
     }
@@ -2154,11 +2331,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         serde_json::to_vec(&value).unwrap_or_default()
     }
 
-    async fn confirm_http_acks(
-        &self,
-        bound: &super::http_lease::HttpBoundLease,
-        acks: &[String],
-    ) -> usize {
+    async fn confirm_http_acks(&self, bound: &HttpBoundLease, acks: &[String]) -> usize {
         let mut confirmed = 0_usize;
         for ack_id in acks {
             if let Some(token) = self.http_leases.take_token(bound, ack_id) {
@@ -2175,7 +2348,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     /// `None` means the lease is gone.
     async fn begin_http_receive(
         &self,
-        bound: &super::http_lease::HttpBoundLease,
+        bound: &HttpBoundLease,
         acks: &[String],
     ) -> Option<super::http_lease::Receive> {
         let _claiming = bound.claiming.lock().await;
@@ -2194,7 +2367,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     /// back to the queue; without it, any item is accepted.
     async fn claim_http_item(
         &self,
-        bound: &super::http_lease::HttpBoundLease,
+        bound: &HttpBoundLease,
         receive: &super::http_lease::Receive,
         scan: &mut HttpScan,
         room: Option<usize>,
@@ -2203,7 +2376,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if bound.is_retired() || !self.policy.active(&bound.principal) {
             return HttpClaim::Lost;
         }
-        if receive.is_superseded() || !self.http_leases.has_token_capacity(bound) {
+        if receive.is_superseded()
+            || !self.http_leases.has_token_capacity(bound)
+            // Return the empty window so the client can open a new one.
+            || (scan.delivered && scan.deliveries_left == 0)
+        {
             return HttpClaim::Done;
         }
         // 1. Authority requests (for root devices).
@@ -2213,7 +2390,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     let push = wire::Push::AuthorityRequest(req);
                     let size = http_item_size(&push);
                     let item = super::http_api::PollItem { ack_id: None, push };
-                    return HttpClaim::Item(Box::new(item), size);
+                    return HttpClaim::Item(Box::new(item), size, None);
                 }
             }
         }
@@ -2226,7 +2403,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             },
             Err(end) => return end,
         };
-        let Some((push, token)) = claimed else {
+        let Some((push, token, mut outgoing)) = claimed else {
             return HttpClaim::Idle;
         };
         let refused = match http_store(
@@ -2243,7 +2420,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 } else if let Some(ack_id) = self.http_leases.register_token(bound, token.clone()) {
                     let ack_id = Some(ack_id);
                     let item = super::http_api::PollItem { ack_id, push };
-                    return HttpClaim::Item(Box::new(item), size);
+                    outgoing.shrink(size);
+                    return HttpClaim::Item(Box::new(item), size, Some(outgoing));
                 } else {
                     HttpClaim::Lost
                 }
@@ -2258,9 +2436,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
 
     async fn claim_http_receipt(
         &self,
-        bound: &super::http_lease::HttpBoundLease,
+        bound: &HttpBoundLease,
         scan: &mut HttpScan,
-    ) -> Result<Option<(wire::Push, OutboundToken)>, HttpClaim> {
+    ) -> Result<Option<(wire::Push, OutboundToken, Outgoing)>, HttpClaim> {
         if Instant::now() < scan.receipt.resume_at {
             return Ok(None);
         }
@@ -2286,13 +2464,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 },
             );
             if allowed {
+                let pools = [&self.http_receipt_share, &self.receipt_budget];
+                let Some(outgoing) = Outgoing::reserve(&pools, KIB_PER_MIB) else {
+                    return Ok(None);
+                };
                 let claim = self.store.claim_receipt(&bound.lease, candidate);
                 if let Some(Outbound::Receipt(attempt)) =
                     http_store(tokio::time::timeout(RPC_TIME, claim).await)?
                 {
                     scan.receipt.reset();
                     let push = wire::Push::try_from(&attempt).map_err(|_| HttpClaim::Lost)?;
-                    return Ok(Some((push, attempt.token)));
+                    return Ok(Some((push, attempt.token, outgoing)));
                 }
             }
             scan.receipt.after_event_id = Some(event_id);
@@ -2305,10 +2487,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
 
     async fn claim_http_delivery(
         &self,
-        bound: &super::http_lease::HttpBoundLease,
+        bound: &HttpBoundLease,
         scan: &mut HttpScan,
-    ) -> Result<Option<(wire::Push, OutboundToken)>, HttpClaim> {
-        if Instant::now() < scan.delivery.resume_at {
+    ) -> Result<Option<(wire::Push, OutboundToken, Outgoing)>, HttpClaim> {
+        if scan.deliveries_left == 0 || Instant::now() < scan.delivery.resume_at {
             return Ok(None);
         }
         let candidates = http_store(
@@ -2321,7 +2503,9 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         )?;
         let full_page = candidates.len() == DELIVERY_POLICY_PAGE;
         for candidate in candidates {
-            let allowed = self.policy.allows(
+            let paused = scan.paused.contains(&candidate.to_session);
+            let allowed = !paused
+                && self.policy.allows(
                 &bound.principal,
                 Action::Deliver {
                     origin: Some(&candidate.origin_device_id),
@@ -2332,12 +2516,23 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 },
             );
             if allowed {
+                let pools = [
+                    &bound.device.delivery_kib,
+                    &self.http_delivery_share,
+                    &self.delivery_budget,
+                ];
+                let slot = PUSH_SLOT_MIB as usize * KIB_PER_MIB;
+                let Some(outgoing) = Outgoing::reserve(&pools, slot) else {
+                    return Ok(None);
+                };
                 let claim = self.store.claim_delivery(&bound.lease, candidate.clone());
                 if let Some(Outbound::Delivery(attempt)) =
                     http_store(tokio::time::timeout(RPC_TIME, claim).await)?
                 {
                     scan.delivery.reset();
-                    return Ok(Some((wire::Push::from(&attempt), attempt.token)));
+                    scan.deliveries_left -= 1;
+                    scan.delivered = true;
+                    return Ok(Some((wire::Push::from(&attempt), attempt.token, outgoing)));
                 }
             }
             scan.delivery.after = Some(candidate);
@@ -2350,38 +2545,41 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
 
     /// Waits for items and returns the first batch, or `None` once the lease
     /// is gone.
+    #[allow(clippy::too_many_arguments)]
     async fn collect_http_items(
-        &self,
-        bound: &super::http_lease::HttpBoundLease,
+        self: &Arc<Self>,
+        bound: &HttpBoundLease,
         acks: &[String],
         max_items: usize,
         wait: Duration,
+        mut scan: HttpScan,
         shutdown: &watch::Receiver<Option<Instant>>,
-    ) -> Option<Vec<super::http_api::PollItem>> {
+    ) -> Option<(Vec<super::http_api::PollItem>, Vec<Outgoing>)> {
         let Some(mut receive) = self.begin_http_receive(bound, acks).await else {
             self.end_http_lease(bound, shutdown).await;
             return None;
         };
         let deadline = Instant::now() + wait;
         let mut items = Vec::new();
+        let mut held = Vec::new();
         let mut bytes = 0_usize;
         let mut retired = bound.retired.clone();
         let mut stopping = shutdown.clone();
-        let mut scan = HttpScan::new();
         loop {
             while items.len() < max_items {
                 let room =
                     (!items.is_empty()).then(|| super::http_api::POLL_BUDGET.saturating_sub(bytes));
                 match self.claim_http_item(bound, &receive, &mut scan, room).await {
-                    HttpClaim::Item(item, size) => {
+                    HttpClaim::Item(item, size, outgoing) => {
+                        held.extend(outgoing);
                         bytes = bytes.saturating_add(size);
                         items.push(*item);
                     }
                     HttpClaim::Idle => break,
-                    HttpClaim::Done => return Some(items),
+                    HttpClaim::Done => return Some((items, held)),
                     HttpClaim::Lost => {
                         self.end_http_lease(bound, shutdown).await;
-                        return (!items.is_empty()).then_some(items);
+                        return (!items.is_empty()).then_some((items, held));
                     }
                 }
             }
@@ -2390,15 +2588,15 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 || shutdown.borrow().is_some()
                 || !self.http_leases.refresh(bound, self.http_lease_ttl)
             {
-                return Some(items);
+                return Some((items, held));
             }
             let sleep_for = super::http_api::POLL_INTERVAL
                 .min(deadline.saturating_duration_since(Instant::now()));
             tokio::select! {
                 biased;
-                _ = retired.changed() => return Some(items),
-                _ = stopping.changed() => return Some(items),
-                _ = receive.superseded() => return Some(items),
+                _ = retired.changed() => return Some((items, held)),
+                _ = stopping.changed() => return Some((items, held)),
+                _ = receive.superseded() => return Some((items, held)),
                 _ = tokio::time::sleep(sleep_for) => {},
             }
         }
@@ -2848,7 +3046,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         // Reserve staging and keep the winning connection stable before the
         // read-only policy scan. Denied candidates are skipped without claims
         // or queued-to-accepted transitions.
-        let Ok(_capacity) = self.delivery_budget.try_acquire_many(PUSH_SLOT_MIB) else {
+        let Ok(_capacity) = self
+            .delivery_budget
+            .try_acquire_many(PUSH_SLOT_MIB * KIB_PER_MIB as u32)
+        else {
             return true;
         };
         if !self.generation_current(slot, generation).await {
@@ -2960,7 +3161,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         generation: &ConnectionId,
         state: &mut ConnectionPushState,
     ) -> bool {
-        let Ok(_capacity) = self.receipt_budget.try_acquire() else {
+        let Ok(_capacity) = self.receipt_budget.try_acquire_many(KIB_PER_MIB as u32) else {
             return true;
         };
         if !self.generation_current(slot, generation).await {
@@ -3110,13 +3311,13 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 error,
                 ..
             } => {
-                if let Some(tx) = self.pending_authority.lock().unwrap().remove(&request_id) {
+                if let Some(waiter) = self.pending_authority.lock().unwrap().remove(&request_id) {
                     let res = match (member, error) {
                         (Some(m), _) => Ok(m),
                         (None, Some(e)) => Err(e),
                         (None, None) => Err("refused".into()),
                     };
-                    let _ = tx.send(res);
+                    let _ = waiter.reply.send(res);
                 }
                 Some(Outcome::AuthorityAck {})
             }
@@ -3447,16 +3648,70 @@ fn http_item_size(push: &wire::Push) -> usize {
     })
 }
 
+/// Waits for `work`, which goes on in `tasks` if the waiting is cancelled.
+async fn run_to_end(
+    tasks: &SyncMutex<JoinSet<()>>,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (done, finished) = oneshot::channel();
+    {
+        let mut tasks = tasks.lock().unwrap();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            work.await;
+            let _ = done.send(());
+        });
+    }
+    let _ = finished.await;
+}
+
 async fn collect_limited(
     body: Incoming,
     limit: usize,
     deadline: Instant,
-) -> Result<Bytes, StatusCode> {
-    timeout_at(deadline, Limited::new(body, limit).collect())
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map(|collected| collected.to_bytes())
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
+    charge: &mut Charge,
+) -> Result<Vec<u8>, StatusCode> {
+    let mut body = Limited::new(body, limit);
+    let mut collected = Vec::new();
+    loop {
+        let frame = match timeout_at(deadline, body.frame()).await {
+            Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+            Ok(None) => return Ok(collected),
+            Ok(Some(Err(_))) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        if let Ok(data) = frame.into_data() {
+            if !charge.add(data.len()) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            collected.extend_from_slice(&data);
+        }
+    }
+}
+
+fn refused((status, signer): Refusal) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
+    match signer {
+        Some((identity, nonce)) => signed_json_response(&identity, &nonce, status, Vec::new()),
+        None => box_status(status),
+    }
+}
+
+fn ohttp_response(
+    content_type: &'static str,
+    sealed: Option<Vec<u8>>,
+    hold: Option<Hold>,
+) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
+    let Some(sealed) = sealed else {
+        return box_status(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let mut response = Response::new(full_body(Bytes::from(sealed)));
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    if let Some(hold) = hold {
+        response.extensions_mut().insert(hold);
+    }
+    response
 }
 
 fn bhttp_headers_to_hyper(fields: &[super::ohttp::bhttp::Field]) -> HeaderMap {
@@ -3473,8 +3728,9 @@ fn bhttp_headers_to_hyper(fields: &[super::ohttp::bhttp::Field]) -> HeaderMap {
 }
 
 async fn hyper_to_bhttp_response(
-    response: Response<UnsyncBoxBody<Bytes, Infallible>>,
-) -> super::ohttp::bhttp::BhttpResponse {
+    mut response: Response<UnsyncBoxBody<Bytes, Infallible>>,
+) -> (super::ohttp::bhttp::BhttpResponse, Option<Hold>) {
+    let hold = response.extensions_mut().remove::<Hold>();
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -3490,11 +3746,12 @@ async fn hyper_to_bhttp_response(
         .await
         .map(|c| c.to_bytes().to_vec())
         .unwrap_or_default();
-    super::ohttp::bhttp::BhttpResponse {
+    let response = super::ohttp::bhttp::BhttpResponse {
         status,
         headers,
         content,
-    }
+    };
+    (response, hold)
 }
 
 fn signed_json_response(
@@ -3533,18 +3790,11 @@ async fn chunked_encapsulated(
 ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
     use super::http_api;
     use super::ohttp::bhttp;
-    let Ok(enc) = bhttp::encode_response(&hyper_to_bhttp_response(response).await) else {
-        return box_status(StatusCode::INTERNAL_SERVER_ERROR);
-    };
-    match server.encapsulate_response(&enc) {
-        Ok(wire) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, http_api::CT_OHTTP_CHUNKED_RES)
-            .header(CACHE_CONTROL, "private, no-store")
-            .body(full_body(Bytes::from(wire)))
-            .unwrap_or_else(|_| box_status(StatusCode::INTERNAL_SERVER_ERROR)),
-        Err(_) => box_status(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    let (response, hold) = hyper_to_bhttp_response(response).await;
+    let sealed = bhttp::encode_response(&response)
+        .ok()
+        .and_then(|encoded| server.encapsulate_response(&encoded).ok());
+    ohttp_response(http_api::CT_OHTTP_CHUNKED_RES, sealed, hold)
 }
 
 fn encode_signed_stream_item(
@@ -3584,4 +3834,54 @@ fn encode_signed_stream_eof(
     let mut line = serde_json::to_vec(&frame).map_err(|_| ())?;
     line.push(b'\n');
     Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cleanup_finishes_although_its_request_was_cancelled() {
+        let tasks = SyncMutex::new(JoinSet::new());
+        let cleaned = Arc::new(Semaphore::new(0));
+        let (gate, signal) = (Arc::new(Semaphore::new(0)), cleaned.clone());
+        let wait = gate.clone();
+        let request = run_to_end(&tasks, async move {
+            let _ = wait.acquire().await;
+            signal.add_permits(1);
+        });
+        // The client hangs up while the cleanup is still busy.
+        assert!(tokio::time::timeout(Duration::from_millis(50), request)
+            .await
+            .is_err());
+        gate.add_permits(1);
+        let mut left = std::mem::take(&mut *tasks.lock().unwrap());
+        while left.join_next().await.is_some() {}
+        assert_eq!(cleaned.available_permits(), 1);
+    }
+
+    #[test]
+    fn http_pushes_leave_room_for_websockets_and_other_devices() {
+        let slot = PUSH_SLOT_MIB as usize * KIB_PER_MIB;
+        let (all, share) = push_budget(60);
+        let mut unread = Vec::new();
+        for _ in 0..8 {
+            let device = HttpDevice::new();
+            let mut own = 0;
+            while let Some(item) = Outgoing::reserve(&[&device.delivery_kib, &share, &all], slot) {
+                unread.push(item);
+                own += 1;
+            }
+            assert!(own <= 3, "one device took {own} slots");
+        }
+        assert_eq!(share.available_permits(), 0);
+        assert_eq!(all.available_permits(), 30 * KIB_PER_MIB);
+        // Small items give back what they do not need.
+        for item in &mut unread {
+            item.shrink(300);
+        }
+        assert!(share.available_permits() > 29 * KIB_PER_MIB);
+        drop(unread);
+        assert_eq!(all.available_permits(), 60 * KIB_PER_MIB);
+    }
 }

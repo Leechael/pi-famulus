@@ -19,10 +19,13 @@
 //! | `ack` | must be live, TTL refreshed | named tokens confirmed |
 //! | `poll` / `stream` starts | must be live, TTL refreshed, older receive superseded | named tokens confirmed, all other unconfirmed claims released |
 //! | item claimed | live, receive still current | claim and token created together, or the claim is released |
-//! | receive window full (tokens or bytes) | live | response ends; the rest waits for the next receive |
+//! | receive window full (tokens, bytes or `max_deliveries`) | live | response ends; the rest waits for the next receive |
+//! | session `paused` or `max_deliveries: 0` | live | its deliveries stay queued unclaimed; receipts and authority requests flow |
+//! | delivery budget used up | live | nothing claimed; the receive tries again shortly |
+//! | receive refused (`425`, `429`, `503`) | live | unchanged; the client repeats its acks |
 //! | response lost, client continues | live | released by the next receive |
 //! | client exits silently | live until the TTL sweep | released by the sweep |
-//! | TTL sweep, or Store reports the lease stale | removed, later requests get `409` | released, sessions offline |
+//! | TTL sweep, or Store reports the lease stale | removed, later requests get `409` | released, sessions offline, even if the client hangs up meanwhile |
 //! | WebSocket admission of the device | retired, later requests get `409` | released by that admission |
 //! | credential or authority flag differs from `open` | rejected with `409`, lease unaffected | unchanged |
 //! | credential expired or principal deactivated | rejected with `401`, removed by the sweep | released by the sweep |
@@ -37,13 +40,34 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
 
 // deferred: explicit close on client exit | impact: a client that exits silently holds one `admitted` slot, and its sessions look online, for up to 60 s | trigger: capacity refusals or stale presence reported after client restarts
 pub(crate) const HTTP_LEASE_TTL: Duration = Duration::from_secs(60);
 /// Unacknowledged items one receive may have outstanding.
 pub(crate) const MAX_PENDING_TOKENS: usize = 256;
+
+/// Receives one device may have open, including responses it has not read yet.
+/// Reconnecting after a lost response needs a second one for a moment.
+const DEVICE_RECEIVES: usize = 4;
+/// Unsent deliveries of one device, in the relay's budget unit.
+const DEVICE_DELIVERY_KIB: usize = 9 * 1024;
+
+/// Limits that survive reopening the lease.
+pub(crate) struct HttpDevice {
+    pub receives: Arc<Semaphore>,
+    pub delivery_kib: Arc<Semaphore>,
+}
+
+impl HttpDevice {
+    pub(crate) fn new() -> Self {
+        Self {
+            receives: Arc::new(Semaphore::new(DEVICE_RECEIVES)),
+            delivery_kib: Arc::new(Semaphore::new(DEVICE_DELIVERY_KIB)),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct HttpBoundLease {
@@ -55,6 +79,7 @@ pub(crate) struct HttpBoundLease {
     pub auth_rx: Option<Arc<AsyncMutex<mpsc::Receiver<AuthorityRequest>>>>,
     /// Makes claim + token registration atomic with respect to a new receive.
     pub claiming: Arc<AsyncMutex<()>>,
+    pub device: Arc<HttpDevice>,
     /// The registry only holds principal slots weakly. Dropping the slot frees
     /// its admission capacity and closes `retired`.
     _slot: Arc<dyn Any + Send + Sync>,
@@ -69,6 +94,7 @@ impl HttpBoundLease {
         authority: bool,
         retired: watch::Receiver<bool>,
         auth_rx: Option<mpsc::Receiver<AuthorityRequest>>,
+        device: Arc<HttpDevice>,
         slot: Arc<dyn Any + Send + Sync>,
     ) -> Self {
         Self {
@@ -79,6 +105,7 @@ impl HttpBoundLease {
             retired,
             auth_rx: auth_rx.map(|rx| Arc::new(AsyncMutex::new(rx))),
             claiming: Arc::new(AsyncMutex::new(())),
+            device,
             _slot: slot,
         }
     }

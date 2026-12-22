@@ -787,8 +787,10 @@ impl Client {
             DialError::Admission => OnboardingError::Refused("admission rejected".into()),
             DialError::Transport => OnboardingError::Transport,
         })?;
-        if resp.status != 200 {
-            return Err(OnboardingError::Transport);
+        match resp.status {
+            200 => {}
+            401 | 403 => return Err(OnboardingError::Refused("admission rejected".into())),
+            _ => return Err(OnboardingError::Transport),
         }
         #[derive(Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -915,11 +917,21 @@ impl Client {
         if let Transport::Ohttp(client) = &mut self.transport {
             let body = serde_json::to_vec(&request).map_err(|_| Invalid)?;
             let started = Instant::now();
-            let resp = client
-                .ctx
-                .signed_post(http_api::RPC_PATH, &body, "", client.ctx.authority)
-                .await
-                .map_err(|_| Invalid)?;
+            let mut backoff = Duration::from_millis(250);
+            let resp = loop {
+                let resp = client
+                    .ctx
+                    .signed_post(http_api::RPC_PATH, &body, "", client.ctx.authority)
+                    .await
+                    .map_err(|_| Invalid)?;
+                // Over quota: refused before it was carried out. The caller's
+                // deadline ends the retries, and with them this session.
+                if resp.status != 429 {
+                    break resp;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            };
             self.last_rtt_ms = Some(started.elapsed().as_millis() as u64);
             if resp.status != 200 {
                 return Err(Invalid);
@@ -1284,7 +1296,7 @@ fn build_signed_bhttp_request(
         authority,
         lease,
     )
-    .map_err(|_| DialError::Admission)?;
+    .map_err(|_| DialError::Transport)?;
     let mut headers = vec![
         bhttp::Field {
             name: "content-type".into(),
@@ -1397,12 +1409,8 @@ async fn ohttp_signed_post_raw(
             refreshed = true;
             continue;
         }
-        if matches!(
-            status,
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
-        ) {
-            return Err(DialError::Admission);
-        }
+        // Whatever a hop says about itself, such as an unpaid or unauthorized
+        // OHTTP relay, it is no verdict of our relay on this device.
         if !status.is_success() {
             return Err(DialError::Transport);
         }
@@ -1411,20 +1419,24 @@ async fn ohttp_signed_post_raw(
             .open_response(&enc_resp)
             .map_err(|_| DialError::Transport)?;
         let bhttp_resp = bhttp::decode_response(&plain_resp).map_err(|_| DialError::Transport)?;
-        verify_origin_response(&bhttp_resp, pin, &nonce)?;
+        if !verify_origin_response(&bhttp_resp, pin, &nonce)? {
+            return Err(DialError::Transport);
+        }
         return Ok(bhttp_resp);
     }
 }
 
+/// `Ok(true)` if our relay signed this response, `Ok(false)` for an unsigned
+/// error, which any hop or gateway can produce.
 fn verify_origin_response(
     bhttp_resp: &bhttp::BhttpResponse,
     pin: [u8; 32],
     nonce: &[u8; http_auth::NONCE_LEN],
-) -> Result<(), DialError> {
+) -> Result<bool, DialError> {
     let spki_hdr = find_bhttp_header(&bhttp_resp.headers, http_api::HDR_SPKI.as_str());
     let sig_hdr = find_bhttp_header(&bhttp_resp.headers, http_api::HDR_RELAY_SIG.as_str());
     if bhttp_resp.status != 200 && spki_hdr.is_none() && sig_hdr.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let spki_b64 = spki_hdr.ok_or(DialError::Pin)?;
     let sig_b64 = sig_hdr.ok_or(DialError::Pin)?;
@@ -1442,7 +1454,7 @@ fn verify_origin_response(
     ) {
         return Err(DialError::Pin);
     }
-    Ok(())
+    Ok(true)
 }
 
 impl OhttpCtx {
@@ -1546,8 +1558,10 @@ async fn ohttp_receive_loop(
         } else {
             ohttp_stream_once(&ctx, &acks, &mut progress, &events_tx, &mut stop_rx).await
         };
-        if progress.relay_signed {
+        if progress.acks_applied {
             last_ok = Instant::now();
+        }
+        if progress.relay_signed {
             stream_failures = 0;
         } else if progress.answered && !use_poll {
             stream_failures += 1;
@@ -1592,14 +1606,9 @@ async fn ohttp_receive_loop(
 
 /// Classifies a non-200 receive reply. Unsigned replies come from a gateway and
 /// prove nothing about this session.
-fn receive_refusal(
-    resp: &bhttp::BhttpResponse,
-    progress: &mut ReceiveProgress,
-) -> StreamCycleError {
-    // `verify_origin_response` accepted it, so a present signature is valid.
-    let signed = find_bhttp_header(&resp.headers, http_api::HDR_RELAY_SIG.as_str()).is_some();
+fn receive_refusal(status: u16, signed: bool, progress: &mut ReceiveProgress) -> StreamCycleError {
     progress.relay_signed = signed;
-    match resp.status {
+    match status {
         401 | 403 | 409 if signed => StreamCycleError::Closed,
         _ => StreamCycleError::Retry(Duration::from_secs(1)),
     }
@@ -1616,6 +1625,7 @@ async fn ohttp_poll_once(
         acks: acks.to_vec(),
         max_items: Some(32),
         wait_ms: Some(http_api::POLL_MAX_WAIT.as_millis() as u64),
+        ..Default::default()
     })
     .map_err(|_| StreamCycleError::Retry(Duration::from_secs(1)))?;
     let resp = tokio::select! {
@@ -1628,7 +1638,7 @@ async fn ohttp_poll_once(
         },
     };
     if resp.status != 200 {
-        return Err(receive_refusal(&resp, progress));
+        return Err(receive_refusal(resp.status, true, progress));
     }
     let parsed: http_api::PollResponse = serde_json::from_slice(&resp.content)
         .map_err(|_| StreamCycleError::Retry(Duration::from_secs(1)))?;
@@ -1655,6 +1665,7 @@ async fn ohttp_stream_once(
     let req_body = serde_json::to_vec(&http_api::StreamRequest {
         acks: acks.to_vec(),
         wait_ms: Some(http_api::STREAM_MAX_WAIT.as_millis() as u64),
+        ..Default::default()
     })
     .map_err(|_| retry())?;
     let mut refreshed = false;
@@ -1738,9 +1749,10 @@ async fn ohttp_stream_once(
         // A gateway that buffers the relay's reply re-frames it as one
         // known-length response; the whole body is signed in that case.
         let reply = bhttp::decode_response(&buf).map_err(|_| broken())?;
-        verify_origin_response(&reply, ctx.pin, &nonce).map_err(|_| StreamCycleError::Closed)?;
+        let signed = verify_origin_response(&reply, ctx.pin, &nonce)
+            .map_err(|_| StreamCycleError::Closed)?;
         if reply.status != 200 {
-            return Err(receive_refusal(&reply, progress));
+            return Err(receive_refusal(reply.status, signed, progress));
         }
         progress.accepted();
         let spki = find_bhttp_header(&reply.headers, http_api::HDR_SPKI.as_str())
@@ -1895,27 +1907,14 @@ mod receive_tests {
     #[test]
     fn a_refused_receive_keeps_its_acks_for_the_next_one() {
         for (status, signed, ends_session) in [
+            (425, true, false),
             (429, true, false),
             (503, true, false),
             (409, true, true),
             (409, false, false),
         ] {
-            let headers = signed
-                .then(|| bhttp::Field {
-                    name: http_api::HDR_RELAY_SIG.as_str().into(),
-                    value: b"sig".to_vec(),
-                })
-                .into_iter()
-                .collect();
             let mut progress = ReceiveProgress::default();
-            let refusal = receive_refusal(
-                &bhttp::BhttpResponse {
-                    status,
-                    headers,
-                    content: Vec::new(),
-                },
-                &mut progress,
-            );
+            let refusal = receive_refusal(status, signed, &mut progress);
             assert_eq!(progress.relay_signed, signed);
             assert!(!progress.acks_applied, "{status} lost its acks");
             assert_eq!(matches!(refusal, StreamCycleError::Closed), ends_session);

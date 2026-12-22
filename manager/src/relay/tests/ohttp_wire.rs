@@ -28,15 +28,15 @@ const TARGET: &str = "pi/ohttp-target";
 const SOURCE: &str = "pi/ohttp-source";
 const BYTES: &[u8] = b"ohttp-e2ee-payload";
 
-pub(super) struct OhttpFixture {
+pub(crate) struct OhttpFixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
-    pub(super) addr: SocketAddr,
-    pub(super) pin: [u8; 32],
-    pub(super) mesh: InitializedMesh,
-    pub(super) temp: TempDir,
-    clock: Clock,
-    pub(super) key_ring: KeyRing,
+    pub(crate) addr: SocketAddr,
+    pub(crate) pin: [u8; 32],
+    pub(crate) mesh: InitializedMesh,
+    pub(crate) temp: TempDir,
+    pub(crate) clock: Clock,
+    pub(crate) key_ring: KeyRing,
 }
 
 impl OhttpFixture {
@@ -52,7 +52,7 @@ impl OhttpFixture {
         .await
     }
 
-    pub(super) async fn start_with<Z: super::super::policy::Authorizer>(
+    pub(crate) async fn start_with<Z: super::super::policy::Authorizer>(
         options: Options,
         authorizer: Z,
     ) -> Self {
@@ -76,7 +76,12 @@ impl OhttpFixture {
         let store = SqliteStore::open(&db, clock.clone(), Policy::default())
             .await
             .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Accepted sockets inherit the small buffer, so what a client does not
+        // read stays with the relay instead of vanishing into the kernel.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(16 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1024).unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let (obs, _events) = mpsc::channel(64);
@@ -120,19 +125,19 @@ impl OhttpFixture {
         }
     }
 
-    pub(super) fn origin_url(&self) -> reqwest::Url {
+    pub(crate) fn origin_url(&self) -> reqwest::Url {
         reqwest::Url::parse(&format!("http://{}/relay/v2", self.addr)).unwrap()
     }
 
-    pub(super) fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         self.clock.now_ms()
     }
 
-    pub(super) fn device_fp(&self) -> String {
+    pub(crate) fn device_fp(&self) -> String {
         identity::fingerprint(self.mesh.device.spki())
     }
 
-    pub(super) fn add_member(
+    pub(crate) fn add_member(
         &mut self,
         name: &str,
     ) -> (identity::JoinedMesh, identity::CredentialBytes) {
@@ -158,7 +163,7 @@ impl OhttpFixture {
         (joined, member)
     }
 
-    pub(super) async fn stop(self) {
+    pub(crate) async fn stop(self) {
         let _ = self.stop.send(());
         let _ = self.task.await.unwrap();
     }
@@ -410,7 +415,7 @@ async fn run_e2e_send_deliver_receipt(
         }
         .publish(
             now,
-            now + 20_000,
+            now + 60_000,
             vec![Row {
                 id: session.into(),
                 name: None,
@@ -828,7 +833,8 @@ async fn ohttp_security_boundaries() {
             }
         };
         assert_eq!(send_signed().await, 200);
-        assert_eq!(send_signed().await, 401);
+        // A replay says nothing about membership, so it is not a `401`.
+        assert_eq!(send_signed().await, 425);
 
         let _ = relay_stop.send(());
         fixture.stop().await;
@@ -953,7 +959,7 @@ async fn ohttp_tampered_response_signature_rejected_as_pin_error() {
 #[tokio::test]
 async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
     timeout(Duration::from_secs(20), async {
-        let mut fixture = OhttpFixture::start(Some(Duration::from_millis(300))).await;
+        let mut fixture = OhttpFixture::start(Some(Duration::from_secs(3))).await;
         let now = fixture.now();
         let (sender, sender_member) = fixture.add_member("sender");
         let root = fixture.mesh.authority.root_spki();
@@ -1070,7 +1076,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
             }
             .publish(
                 now,
-                now + 20_000,
+                now + 60_000,
                 vec![Row {
                     id: session.into(),
                     name: None,
@@ -1139,6 +1145,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
             acks: vec![],
             max_items: Some(1),
             wait_ms: Some(1000),
+            ..Default::default()
         })
         .unwrap();
         let first = raw_post(
@@ -1154,8 +1161,9 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
         assert_eq!(first_parsed.items.len(), 1);
         assert!(first_parsed.items[0].ack_id.is_some());
 
-        // Wait past the 300ms http_lease_ttl + 1s maintenance sweep so the lease expires.
-        tokio::time::sleep(Duration::from_millis(1800)).await;
+        // Past the 3 s lease TTL plus the 1 s maintenance interval. Only waiting
+        // too briefly could break this, and no request runs meanwhile.
+        tokio::time::sleep(Duration::from_millis(5500)).await;
 
         // The swept lease is refused with a signed, distinguishable status.
         let swept = raw_post(
@@ -1182,7 +1190,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
         }
         .publish(
             fixture.now(),
-            fixture.now() + 20_000,
+            fixture.now() + 60_000,
             vec![Row {
                 id: TARGET.into(),
                 name: None,

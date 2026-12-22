@@ -3,7 +3,6 @@
 use super::ohttp_wire::OhttpFixture;
 use super::*;
 use crate::relay::client::{Client, DialError};
-use crate::relay::http_api;
 use crate::relay::manifest::{self, Publisher, Row};
 use crate::relay::ohttp::{
     bhttp, chunked,
@@ -15,6 +14,7 @@ use crate::relay::serve::{Limits, Options};
 use crate::relay::store::recipient_receipt::{Binding, Status};
 use crate::relay::submission::{Routing, Submission};
 use crate::relay::wire::{Outcome, Push, Request, VERSION};
+use crate::relay::{http_api, http_auth};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::CONTENT_TYPE;
@@ -23,8 +23,9 @@ use hyper::service::service_fn;
 use hyper::{Method, Request as HyperRequest, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 
 const TARGET: &str = "pi/lifecycle-target";
 const SOURCE: &str = "pi/lifecycle-source";
@@ -57,6 +58,15 @@ struct Faults {
     lose_next_over: AtomicUsize,
     lost: AtomicUsize,
     chunked_requests: AtomicUsize,
+    requests: AtomicUsize,
+    /// Deliver every request twice and return the second reply.
+    duplicate: AtomicBool,
+    /// While true the network is gone: connections drop, new ones too.
+    cut: watch::Sender<bool>,
+    /// Status and signedness of `/relay/v2/rpc` replies seen by a gateway.
+    rpc_replies: std::sync::Mutex<Vec<(u16, bool)>>,
+    /// Non-zero: a gateway makes up this inner status itself.
+    inner_status: AtomicU16,
     largest_plain_response: AtomicUsize,
 }
 
@@ -101,6 +111,7 @@ async fn forward(
     origin: SocketAddr,
     request: HyperRequest<Incoming>,
 ) -> Result<Response<Body>, std::io::Error> {
+    faults.requests.fetch_add(1, Ordering::SeqCst);
     let kind = request.headers()[CONTENT_TYPE].to_str().unwrap().to_owned();
     let chunked = kind == http_api::CT_OHTTP_CHUNKED_REQ;
     let mut status = faults.status.load(Ordering::SeqCst);
@@ -120,13 +131,18 @@ async fn forward(
         .await
         .map_err(std::io::Error::other)?
         .to_bytes();
-    let mut response = client
-        .post(format!("http://{origin}{}", http_api::OHTTP_POST_PATH))
-        .header(CONTENT_TYPE, &kind)
-        .body(body)
-        .send()
-        .await
-        .map_err(std::io::Error::other)?;
+    let post = || {
+        client
+            .post(format!("http://{origin}{}", http_api::OHTTP_POST_PATH))
+            .header(CONTENT_TYPE, &kind)
+            .body(body.clone())
+            .send()
+    };
+    if faults.duplicate.load(Ordering::SeqCst) {
+        let first = post().await.map_err(std::io::Error::other)?;
+        first.bytes().await.map_err(std::io::Error::other)?;
+    }
+    let mut response = post().await.map_err(std::io::Error::other)?;
     let status = response.status();
     let content_type = response
         .headers()
@@ -172,30 +188,41 @@ async fn forward(
 
 /// Edge gateway that accepts chunked OHTTP, but buffers the origin's reply and
 /// returns it with known-length Binary HTTP framing.
-async fn buffering_gateway(origin: SocketAddr) -> (String, JoinHandle<()>) {
+async fn buffering_gateway(origin: SocketAddr) -> (String, Arc<Faults>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let ring = KeyRing::single(KeyConfig::generate(9));
     let client = crate::intercom::config::http_client().build().unwrap();
+    let faults = Arc::new(Faults::default());
+    let shared = faults.clone();
     let task = tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            let (ring, client) = (ring.clone(), client.clone());
+            let (ring, client, faults) = (ring.clone(), client.clone(), shared.clone());
+            let mut cut = faults.cut.subscribe();
             tokio::spawn(async move {
                 let service = service_fn(move |request: HyperRequest<Incoming>| {
-                    gateway_request(ring.clone(), client.clone(), origin, request)
+                    gateway_request(
+                        ring.clone(),
+                        client.clone(),
+                        faults.clone(),
+                        origin,
+                        request,
+                    )
                 });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(tcp), service)
-                    .await;
+                tokio::select! {
+                    _ = cut.wait_for(|cut| *cut) => {},
+                    _ = http1::Builder::new().serve_connection(TokioIo::new(tcp), service) => {},
+                }
             });
         }
     });
-    (url, task)
+    (url, faults, task)
 }
 
 async fn gateway_request(
     ring: KeyRing,
     client: reqwest::Client,
+    faults: Arc<Faults>,
     origin: SocketAddr,
     request: HyperRequest<Incoming>,
 ) -> Result<Response<Body>, std::io::Error> {
@@ -207,6 +234,15 @@ async fn gateway_request(
     let body = request.into_body().collect().await.unwrap().to_bytes();
     let forward = |plain: Vec<u8>| async move {
         let inner = bhttp::decode_request(&plain).unwrap();
+        let made_up = faults.inner_status.load(Ordering::SeqCst);
+        if made_up != 0 {
+            let reply = bhttp::BhttpResponse {
+                status: made_up,
+                headers: Vec::new(),
+                content: Vec::new(),
+            };
+            return Ok(bhttp::encode_response(&reply).unwrap());
+        }
         let mut out = client
             .post(format!("http://{origin}{}", inner.path))
             .body(inner.content);
@@ -215,6 +251,10 @@ async fn gateway_request(
         }
         let reply = out.send().await.map_err(std::io::Error::other)?;
         let status = reply.status().as_u16();
+        if inner.path == http_api::RPC_PATH {
+            let signed = reply.headers().contains_key(&http_api::HDR_RELAY_SIG);
+            faults.rpc_replies.lock().unwrap().push((status, signed));
+        }
         let headers = reply
             .headers()
             .iter()
@@ -294,7 +334,7 @@ impl Peer {
         .await
     }
 
-    async fn publish(&self, fixture: &OhttpFixture, client: &mut Client) {
+    fn snapshot(&self, fixture: &OhttpFixture) -> Request {
         let now = fixture.now();
         let manifest = Publisher {
             state: &self.state,
@@ -316,16 +356,64 @@ impl Peer {
             None,
         )
         .unwrap();
-        let outcome = client
-            .call(Request::Snapshot {
-                v: VERSION,
-                id: uuid::Uuid::new_v4().to_string(),
-                member: base64_encode(&self.credential),
-                manifest: base64_encode(&manifest),
-            })
+        Request::Snapshot {
+            v: VERSION,
+            id: uuid::Uuid::new_v4().to_string(),
+            member: base64_encode(&self.credential),
+            manifest: base64_encode(&manifest),
+        }
+    }
+
+    async fn publish(&self, fixture: &OhttpFixture, client: &mut Client) {
+        let outcome = client.call(self.snapshot(fixture)).await.unwrap();
+        assert!(matches!(outcome, Outcome::Snapshot { applied, .. } if applied == [self.session]));
+    }
+
+    /// Sends a signed request straight to the origin over its own connection,
+    /// whose small receive buffer leaves the reply with the relay.
+    async fn raw(&self, fixture: &OhttpFixture, lease: &str, path: &str, body: &[u8]) -> TcpStream {
+        let root = identity::fingerprint(fixture.mesh.authority.root_spki());
+        let (now, nonce) = (fixture.now(), http_auth::random_nonce().unwrap());
+        let sig = http_auth::sign_request(
+            &self.device,
+            &fixture.pin,
+            "POST",
+            path,
+            &root,
+            &self.credential,
+            now,
+            &nonce,
+            body,
+            "",
+            false,
+            lease,
+        )
+        .unwrap();
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nhost: relay\r\nconnection: close\r\ncontent-length: {}\r\n",
+            body.len()
+        );
+        for (name, value) in [
+            (&http_api::HDR_ROOT, root),
+            (
+                &http_api::HDR_MEMBER,
+                http_auth::encode_b64(&self.credential),
+            ),
+            (&http_api::HDR_TS, now.to_string()),
+            (&http_api::HDR_NONCE, http_auth::encode_b64(&nonce)),
+            (&http_api::HDR_CLIENT_SIG, http_auth::encode_b64(&sig)),
+            (&http_api::HDR_LEASE, lease.to_owned()),
+        ] {
+            head += &format!("{name}: {value}\r\n");
+        }
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut tcp = socket.connect(fixture.addr).await.unwrap();
+        tcp.write_all(format!("{head}\r\n").as_bytes())
             .await
             .unwrap();
-        assert!(matches!(outcome, Outcome::Snapshot { applied, .. } if applied == [self.session]));
+        tcp.write_all(body).await.unwrap();
+        tcp
     }
 
     async fn online(
@@ -496,40 +584,50 @@ async fn new_dial_receives_messages_claimed_by_the_previous_session() {
     .unwrap();
 }
 
+async fn target_is_online(client: &mut Client) -> bool {
+    match client.call(list()).await.unwrap() {
+        Outcome::List { manifests } => manifests
+            .iter()
+            .any(|row| row.online.iter().any(|id| id == TARGET)),
+        _ => panic!("expected a list"),
+    }
+}
+
 #[tokio::test]
 async fn client_whose_lease_was_swept_never_looks_connected_while_offline() {
     timeout(LONG, async {
         let mut fixture = start(Options {
-            http_lease_ttl: Some(Duration::from_millis(300)),
+            http_lease_ttl: Some(Duration::from_secs(2)),
             ..Default::default()
         })
         .await;
-        let hop = hop(fixture.addr).await;
+        let (url, faults, task) = buffering_gateway(fixture.addr).await;
+        let keys = format!("{url}{}", http_api::OHTTP_KEYS_PATH);
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
-        let mut rx = target.online(&fixture, &hop.url, None, "poll").await;
-        // The device sleeps: nothing reaches the relay until the lease is swept.
-        hop.faults.status.store(502, Ordering::SeqCst);
-        // Outlasts a long poll that was already running at the relay.
-        hop.task.abort();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        let awake = self::hop(fixture.addr).await;
-        hop.faults.status.store(0, Ordering::SeqCst);
-        let still_online = match timeout(Duration::from_secs(5), rx.call(list())).await {
-            Ok(Ok(Outcome::List { manifests })) => manifests
-                .iter()
-                .any(|row| row.online.iter().any(|id| id == TARGET)),
-            // An explicit failure makes the supervisor reconnect and republish.
-            _ => true,
-        };
-        assert!(
-            still_online,
-            "RPC succeeded although the session is offline"
-        );
+        let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let mut tx = sender.online(&fixture, &direct, None, "poll").await;
+        let mut rx = target.online(&fixture, &url, Some(&keys), "poll").await;
+        assert!(target_is_online(&mut tx).await);
+        // The device sleeps. Its connections drop, so its long poll ends too.
+        faults.cut.send_replace(true);
+        while target_is_online(&mut tx).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The lease is gone at the relay. On waking, the client must be told so.
+        faults.rpc_replies.lock().unwrap().clear();
+        faults.cut.send_replace(false);
+        assert!(rx.call(list()).await.is_err());
+        assert_eq!(*faults.rpc_replies.lock().unwrap(), [(409, true)]);
+        // An idle client learns it from its receive loop.
+        assert!(timeout(Duration::from_secs(12), rx.next_push())
+            .await
+            .expect("the receive loop must end")
+            .is_err());
         drop(rx);
-        let mut rx = target.online(&fixture, &awake.url, None, "poll").await;
-        let mut tx = sender.online(&fixture, &awake.url, None, "poll").await;
+        let mut rx = target.online(&fixture, &url, Some(&keys), "poll").await;
         sender.send(&fixture, &mut tx, "awake-1", b"body").await;
         assert_eq!(next_message(&mut rx).await, "awake-1");
+        task.abort();
         fixture.stop().await;
     })
     .await
@@ -692,7 +790,7 @@ async fn auto_mode_polls_when_the_hop_rejects_chunked_with_other_statuses() {
 async fn known_length_stream_reply_from_an_edge_gateway_is_delivered() {
     timeout(LONG, async {
         let mut fixture = start(Options::default()).await;
-        let (url, task) = buffering_gateway(fixture.addr).await;
+        let (url, _faults, task) = buffering_gateway(fixture.addr).await;
         let keys = format!("{url}{}", http_api::OHTTP_KEYS_PATH);
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         let mut rx = target.online(&fixture, &url, Some(&keys), "chunked").await;
@@ -755,32 +853,438 @@ fn small(handshakes: usize, admitted: usize) -> Options {
     }
 }
 
-#[tokio::test]
-async fn slow_request_bodies_do_not_block_other_clients() {
+/// Keeps `count` connections open that sent `head` and never finish. Lost ones
+/// are replaced at 50 per second.
+fn flood(addr: SocketAddr, count: usize, head: String) -> (Arc<AtomicUsize>, JoinHandle<()>) {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let counter = opened.clone();
+    let task = tokio::spawn(async move {
+        let mut held: Vec<TcpStream> = Vec::new();
+        loop {
+            // Nothing to read means that the relay still holds the connection.
+            held.retain(|tcp| {
+                tcp.try_read(&mut [0; 512])
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+            });
+            if held.len() < count {
+                if let Ok(mut tcp) = TcpStream::connect(addr).await {
+                    let _ = tcp.write_all(head.as_bytes()).await;
+                    held.push(tcp);
+                }
+            }
+            if counter.fetch_add(1, Ordering::SeqCst) >= count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    (opened, task)
+}
+
+/// The real client and a WebSocket upgrade both have to work during `head`.
+async fn service_survives_a_flood(head: String) {
     timeout(LONG, async {
-        let fixture = start(small(64, 32)).await;
-        let mut slow = Vec::new();
-        for _ in 0..80 {
-            let mut tcp = TcpStream::connect(fixture.addr).await.unwrap();
-            tcp.write_all(
-                format!(
-                    "POST {} HTTP/1.1\r\nhost: relay\r\ncontent-type: {}\r\ncontent-length: 100000\r\n\r\nx",
-                    http_api::OHTTP_POST_PATH,
-                    http_api::CT_OHTTP_REQ
-                )
-                .as_bytes(),
+        let mut fixture = start(Options::default()).await;
+        let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+        let mut early = target.online(&fixture, &direct, None, "poll").await;
+        let (opened, attack) = flood(fixture.addr, 400, head);
+        while opened.load(Ordering::SeqCst) < 400 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let quick = Duration::from_secs(2);
+        let mut late = timeout(quick, sender.online(&fixture, &direct, None, "poll"))
+            .await
+            .expect("a new client must get in during the flood");
+        for index in 0..20 {
+            let id = format!("flood-{index}");
+            timeout(
+                quick,
+                sender.send(&fixture, &mut late, &id, &[b'x'; 40_000]),
             )
             .await
-            .unwrap();
-            slow.push(tcp);
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            .expect("RPCs must stay fast during the flood");
+            let got = timeout(quick, next_message(&mut early)).await;
+            assert_eq!(got.expect("delivery during the flood"), id);
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let host = fixture.addr.to_string();
+        let ws = Client::dial_proxy_plain(
+            fixture.addr,
+            fixture.pin,
+            fixture.mesh.authority.root_spki(),
+            &sender.device,
+            &sender.credential,
+            &host,
+        );
+        let mut ws = timeout(quick, ws).await.unwrap().unwrap();
+        assert!(ws.call(list()).await.is_ok());
+        assert!(!attack.is_finished());
+        attack.abort();
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn slow_request_bodies_do_not_block_other_clients() {
+    service_survives_a_flood(format!(
+        "POST {} HTTP/1.1\r\nhost: relay\r\ncontent-type: {}\r\ncontent-length: 100000\r\n\r\nx",
+        http_api::OHTTP_POST_PATH,
+        http_api::CT_OHTTP_REQ
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn unfinished_headers_do_not_block_other_clients() {
+    service_survives_a_flood("POST /ohttp HTTP/1.1\r\nhost: relay\r\n".into()).await;
+}
+
+#[tokio::test]
+async fn direct_requests_without_a_credential_are_refused_before_their_body() {
+    timeout(LONG, async {
+        let fixture = start(Options::default()).await;
+        let mut tcp = TcpStream::connect(fixture.addr).await.unwrap();
+        let head = "POST /relay/v2/rpc HTTP/1.1\r\nhost: relay\r\ncontent-length: 100000\r\n\r\n";
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        timeout(Duration::from_secs(2), tcp.read_to_end(&mut reply))
+            .await
+            .expect("the relay must not wait for this body")
+            .unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 401"));
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_peer_that_never_reads_is_disconnected_but_idle_ones_are_not() {
+    timeout(LONG, async {
+        let mut fixture = start(Options {
+            http_write_time: Some(Duration::from_millis(500)),
+            ..Default::default()
+        })
+        .await;
+        let hop = hop(fixture.addr).await;
+        let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+        let mut stream = target.online(&fixture, &hop.url, None, "chunked").await;
+        let mut ws = Client::dial_proxy_plain(
+            fixture.addr,
+            fixture.pin,
+            fixture.mesh.authority.root_spki(),
+            &sender.device,
+            &sender.credential,
+            &fixture.addr.to_string(),
+        )
+        .await
+        .unwrap();
+        let mut deaf = TcpStream::connect(fixture.addr).await.unwrap();
+        let ask = format!(
+            "GET {} HTTP/1.1\r\nhost: relay\r\n\r\n",
+            http_api::OHTTP_KEYS_PATH
+        )
+        .repeat(1000);
+        // The relay stops reading requests while its replies are stuck, so
+        // these writes end only when it drops the connection.
+        timeout(Duration::from_secs(20), async {
+            while deaf.write_all(ask.as_bytes()).await.is_ok() {}
+        })
+        .await
+        .expect("a peer that never reads must be disconnected");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(hop.faults.chunked_requests.load(Ordering::SeqCst) <= 2);
+        assert!(stream.call(list()).await.is_ok());
+        assert!(ws.call(list()).await.is_ok());
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn status(tcp: &mut TcpStream) -> String {
+    let mut line = [0; 12];
+    timeout(Duration::from_secs(5), tcp.read_exact(&mut line))
+        .await
+        .expect("a reply")
+        .unwrap();
+    String::from_utf8(line[9..].to_vec()).unwrap()
+}
+
+async fn json_reply(tcp: &mut TcpStream) -> serde_json::Value {
+    let mut reply = String::new();
+    tcp.read_to_string(&mut reply).await.unwrap();
+    let json = &reply[reply.find('{').unwrap()..=reply.rfind('}').unwrap()];
+    serde_json::from_str(json).unwrap()
+}
+
+/// The target online with a raw lease and three queued messages, and a sender.
+async fn raw_recipient(fixture: &mut OhttpFixture, size: usize) -> (Peer, String, Client) {
+    let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+    let (target, sender) = (Peer::target(fixture), Peer::sender(fixture));
+    let mut opened = target.raw(fixture, "", http_api::OPEN_PATH, b"{}").await;
+    let opened = json_reply(&mut opened).await;
+    let lease = opened["lease"].as_str().unwrap().to_owned();
+    let snapshot = serde_json::to_vec(&target.snapshot(fixture)).unwrap();
+    let mut published = target
+        .raw(fixture, &lease, http_api::RPC_PATH, &snapshot)
+        .await;
+    assert_eq!(status(&mut published).await, "200");
+    let mut tx = sender.online(fixture, &direct, None, "poll").await;
+    for index in 0..3 {
+        let id = format!("unread-{index}");
+        sender.send(fixture, &mut tx, &id, &vec![b'x'; size]).await;
+    }
+    (target, lease, tx)
+}
+
+#[tokio::test]
+async fn one_device_cannot_pile_up_unread_responses() {
+    timeout(LONG, async {
+        let mut fixture = start(Options::default()).await;
+        let (target, lease, mut tx) = raw_recipient(&mut fixture, 135_000).await;
+        let poll = || target.raw(&fixture, &lease, http_api::POLL_PATH, b"{}");
+        let mut unread = Vec::new();
+        for _ in 0..4 {
+            let mut tcp = poll().await;
+            assert_eq!(status(&mut tcp).await, "200");
+            unread.push(tcp);
+        }
+        assert_eq!(status(&mut poll().await).await, "503");
+        // Neither the device's RPCs nor other devices suffer from it.
+        let ask = serde_json::to_vec(&list()).unwrap();
+        let mut rpc = target.raw(&fixture, &lease, http_api::RPC_PATH, &ask).await;
+        assert_eq!(status(&mut rpc).await, "200");
+        assert!(tx.call(list()).await.is_ok());
+        drop(unread);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(status(&mut poll().await).await, "200");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unread_deliveries_use_up_the_memory_budget_of_their_device() {
+    timeout(LONG, async {
+        let mut fixture = start(Options::default()).await;
+        let (target, lease, _tx) = raw_recipient(&mut fixture, 200_000).await;
+        let poll = || {
+            let body = br#"{"wait_ms":300}"#;
+            target.raw(&fixture, &lease, http_api::POLL_PATH, body)
+        };
+        let mut unread = Vec::new();
+        for _ in 0..3 {
+            let mut tcp = poll().await;
+            assert_eq!(status(&mut tcp).await, "200");
+            unread.push(tcp);
+        }
+        let items = |reply: serde_json::Value| reply["items"].as_array().unwrap().len();
+        assert_eq!(items(json_reply(&mut poll().await).await), 0);
+        drop(unread);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(items(json_reply(&mut poll().await).await), 3);
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_a_signed_refusal_counts_as_an_admission_failure() {
+    use crate::relay::client::OnboardingError;
+    timeout(LONG, async {
+        let fixture = start(Options::default()).await;
+        let hop = hop(fixture.addr).await;
+        let target = Peer::target(&fixture);
+        let (url, gateway, task) = buffering_gateway(fixture.addr).await;
+        let keys = format!("{url}{}", http_api::OHTTP_KEYS_PATH);
+        let onboard = |relay: String, keys: Option<String>| {
+            let (origin, pin) = (fixture.origin_url(), fixture.pin);
+            let root = fixture.mesh.authority.root_spki();
+            let (device, credential) = (target.device.clone(), &target.credential);
+            async move {
+                Client::request_credential_ohttp_for_test(
+                    &origin,
+                    pin,
+                    root,
+                    &device,
+                    credential,
+                    "renew",
+                    &relay,
+                    keys.as_deref(),
+                )
+                .await
+            }
+        };
+        for status in [401, 403] {
+            // The hop refuses, for example because of its own access rules.
+            hop.faults.status.store(status, Ordering::SeqCst);
+            assert!(matches!(
+                target.dial(&fixture, &hop.url, None, "poll").await,
+                Err(DialError::Transport)
+            ));
+            assert!(matches!(
+                onboard(hop.url.clone(), None).await,
+                Err(OnboardingError::Transport)
+            ));
+            // A gateway makes the refusal up, inside the encryption.
+            gateway.inner_status.store(status, Ordering::SeqCst);
+            assert!(matches!(
+                target.dial(&fixture, &url, Some(&keys), "poll").await,
+                Err(DialError::Transport)
+            ));
+            assert!(matches!(
+                onboard(url.clone(), Some(keys.clone())).await,
+                Err(OnboardingError::Transport)
+            ));
+        }
+        hop.faults.status.store(0, Ordering::SeqCst);
+        // The hop delivers `open` twice; the relay recognizes the replay.
+        hop.faults.duplicate.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            target.dial(&fixture, &hop.url, None, "poll").await,
+            Err(DialError::Transport)
+        ));
+        hop.faults.duplicate.store(false, Ordering::SeqCst);
+        // The relay itself refuses a credential of a mesh it does not serve.
+        let other = fixture.temp.0.join("other-mesh");
+        let other = RootAuthority::init(&other, "other", fixture.now(), VALIDITY).unwrap();
+        assert!(matches!(
+            Client::dial_ohttp_for_test(
+                &fixture.origin_url(),
+                fixture.pin,
+                other.authority.root_spki(),
+                Arc::new(other.device),
+                other.credential.as_bytes(),
+                false,
+                &hop.url,
+                None,
+                "poll",
+            )
+            .await,
+            Err(DialError::Admission)
+        ));
+        // Clocks more than five minutes apart.
+        let skew = crate::relay::http_auth::CLOCK_SKEW_MS + 60_000;
+        fixture.clock.manual().unwrap().advance(skew);
+        assert!(matches!(
+            target.dial(&fixture, &hop.url, None, "poll").await,
+            Err(DialError::Transport)
+        ));
+        task.abort();
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn onboarding_requests_waiting_for_a_silent_root_leave_rpcs_available() {
+    timeout(LONG, async {
+        let mut fixture = start(small(16, 16)).await;
+        let url = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let target = Peer::target(&fixture);
+        let mut root = Client::dial_ohttp_for_test(
+            &fixture.origin_url(),
+            fixture.pin,
+            fixture.mesh.authority.root_spki(),
+            target.device.clone(),
+            &target.credential,
+            true,
+            &url,
+            None,
+            "poll",
+        )
+        .await
+        .unwrap();
+        let mut waiting = tokio::task::JoinSet::new();
+        for index in 0..40 {
+            let (joined, member) = fixture.add_member(&format!("renewing-{index}"));
+            let (origin, pin, url) = (fixture.origin_url(), fixture.pin, url.clone());
+            let root = fixture.mesh.authority.root_spki().to_vec();
+            waiting.spawn(async move {
+                Client::request_credential_ohttp_for_test(
+                    &origin,
+                    pin,
+                    &root,
+                    &joined.device,
+                    member.as_bytes(),
+                    "renew",
+                    &url,
+                    None,
+                )
+                .await
+                .is_ok()
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let started = Instant::now();
+        assert!(root.call(list()).await.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The root wakes up and answers what the relay kept for it.
+        let mut answered = 0;
+        while let Ok(push) = timeout(Duration::from_secs(1), root.next_push()).await {
+            let Push::AuthorityRequest(request) = push.unwrap() else {
+                continue;
+            };
+            let member = fixture
+                .mesh
+                .authority
+                .renew(
+                    &manifest::strict_base64(&request.presentation).unwrap(),
+                    &manifest::strict_base64(&request.device_spki).unwrap(),
+                    fixture.now(),
+                    VALIDITY,
+                )
+                .unwrap();
+            root.call(Request::AuthorityReply {
+                v: VERSION,
+                id: uuid::Uuid::new_v4().to_string(),
+                request_id: request.request_id,
+                member: Some(base64_encode(member.as_bytes())),
+                error: None,
+            })
+            .await
+            .unwrap();
+            answered += 1;
+        }
+        let mut renewed = 0;
+        while let Some(result) = waiting.join_next().await {
+            renewed += usize::from(result.unwrap());
+        }
+        assert_eq!((answered, renewed), (16, 16));
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_rpc_over_quota_waits_instead_of_ending_the_session() {
+    timeout(LONG, async {
+        let fixture = start(Options {
+            http_replay_cap: Some(6),
+            ..Default::default()
+        })
+        .await;
         let hop = hop(fixture.addr).await;
         let target = Peer::target(&fixture);
         let mut client = target.online(&fixture, &hop.url, None, "poll").await;
-        assert!(client.call(list()).await.is_ok());
-        drop(slow);
+        loop {
+            let before = hop.faults.requests.load(Ordering::SeqCst);
+            match timeout(Duration::from_secs(2), client.call(list())).await {
+                Ok(result) => assert!(result.is_ok(), "the session ended over a quota"),
+                Err(_) => {
+                    let tries = hop.faults.requests.load(Ordering::SeqCst) - before;
+                    assert!((3..=8).contains(&tries), "{tries} requests in two seconds");
+                    break;
+                }
+            }
+        }
         fixture.stop().await;
     })
     .await
@@ -817,7 +1321,7 @@ async fn malformed_upgrade_releases_its_handshake_slot() {
 #[tokio::test]
 async fn full_fleet_holding_streams_can_still_call_rpcs() {
     timeout(LONG, async {
-        let mut fixture = start(small(8, 2)).await;
+        let mut fixture = start(small(2, 2)).await;
         let hop = hop(fixture.addr).await;
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         let mut rx = target.online(&fixture, &hop.url, None, "chunked").await;

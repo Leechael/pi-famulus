@@ -1,10 +1,10 @@
-//! Per-request Ed25519 authentication and bounded O(1) replay guard for HTTP v2 / OHTTP.
+//! Per-request Ed25519 authentication and bounded replay guard for HTTP v2 / OHTTP.
 
 use super::config::RelayIdentity;
 use crate::intercom::mesh::identity::DeviceIdentity;
 use crate::intercom::mesh::{handshake, identity};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) const REQ_DOMAIN: &[u8] = b"pi-famulus/relay/http-req/v2";
@@ -225,7 +225,8 @@ pub(crate) fn decode_b64(value: &str) -> Option<Vec<u8>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Replay {
     Fresh,
-    /// Seen before, or outside the accepted clock window.
+    /// Seen before, or outside the accepted clock window. Says nothing about
+    /// the device's membership.
     Rejected,
     /// The quota is used up; the request may be retried later.
     Exhausted,
@@ -233,8 +234,8 @@ pub(crate) enum Replay {
 
 type NonceKey = [u8; 16];
 
-/// Bounded in-memory replay cache of `(device_id, nonce)` digests with O(1)
-/// amortized expiry eviction and per-device quotas so one abusive peer cannot
+/// Bounded in-memory replay cache of `(device_id, nonce)` digests, evicted in
+/// order of expiry, and per-device quotas so one abusive peer cannot
 /// exhaust the global cache.
 pub(crate) struct ReplayGuard {
     inner: std::sync::Mutex<ReplayInner>,
@@ -243,7 +244,8 @@ pub(crate) struct ReplayGuard {
 }
 
 struct ReplayInner {
-    queue: VecDeque<(u64, Arc<str>, NonceKey)>,
+    /// Ordered by expiry: clocks differ, so arrival order is not enough.
+    expiry: BTreeMap<(u64, NonceKey), Arc<str>>,
     seen: HashSet<NonceKey>,
     counts: HashMap<Arc<str>, usize>,
 }
@@ -261,7 +263,7 @@ impl ReplayGuard {
     pub(crate) fn with_caps(per_device_cap: usize, global_cap: usize) -> Self {
         Self {
             inner: std::sync::Mutex::new(ReplayInner {
-                queue: VecDeque::new(),
+                expiry: BTreeMap::new(),
                 seen: HashSet::new(),
                 counts: HashMap::new(),
             }),
@@ -298,21 +300,19 @@ impl ReplayGuard {
         inner.seen.insert(key);
         inner.counts.insert(Arc::clone(&device), count + 1);
         inner
-            .queue
-            .push_back((ts_ms.saturating_add(CLOCK_SKEW_MS), device, key));
+            .expiry
+            .insert((ts_ms.saturating_add(CLOCK_SKEW_MS), key), device);
         Replay::Fresh
     }
 }
 
 impl ReplayInner {
     fn gc(&mut self, now_ms: u64) {
-        while let Some((expires, _, _)) = self.queue.front() {
-            if *expires >= now_ms {
+        while let Some(entry) = self.expiry.first_entry() {
+            if entry.key().0 >= now_ms {
                 break;
             }
-            let Some((_, device, key)) = self.queue.pop_front() else {
-                break;
-            };
+            let ((_, key), device) = entry.remove_entry();
             self.seen.remove(&key);
             if let Some(count) = self.counts.get_mut(&device) {
                 *count = count.saturating_sub(1);
@@ -474,6 +474,19 @@ mod tests {
             guard.accept("dev-a", [5; 16], skewed, later),
             Replay::Rejected
         );
+    }
+
+    #[test]
+    fn one_fast_clock_does_not_delay_the_expiry_of_other_nonces() {
+        let guard = ReplayGuard::with_caps(8, 2);
+        let now = 10_000_000;
+        assert_eq!(
+            guard.accept("fast", [1; 16], now + CLOCK_SKEW_MS, now),
+            Replay::Fresh
+        );
+        assert_eq!(guard.accept("exact", [1; 16], now, now), Replay::Fresh);
+        let later = now + CLOCK_SKEW_MS + 1;
+        assert_eq!(guard.accept("exact", [2; 16], later, later), Replay::Fresh);
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub(crate) mod directory;
 pub(crate) mod endpoint;
 pub(crate) mod http_api;
 pub(crate) mod http_auth;
+pub(crate) mod http_conns;
 pub(crate) mod http_lease;
 pub(crate) mod manifest;
 pub(crate) mod ohttp;

@@ -337,27 +337,13 @@ async fn proxy_idle_and_non_ws_release_handshake_permit() {
                 },
                 plaintext_endpoints: true,
                 handshake: Some(Duration::from_millis(200)),
-                http_lease_ttl: None,
-                http_replay_cap: None,
+                ..Default::default()
             },
         )
         .await;
+        // Only an upgrade takes the handshake permit, so idle TCP blocks nobody.
         let idle = TcpStream::connect(fixture.addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            Client::dial_proxy_plain(
-                fixture.addr,
-                fixture.pin,
-                fixture.mesh.authority.root_spki(),
-                &fixture.mesh.device,
-                fixture.mesh.credential.as_bytes(),
-                &host(fixture.addr),
-            )
-            .await
-            .is_err(),
-            "idle TCP must occupy the only handshake permit"
-        );
-        tokio::time::sleep(Duration::from_millis(400)).await;
         connect_proxy(&fixture).await;
         drop(idle);
         let mut keep = TcpStream::connect(fixture.addr).await.unwrap();

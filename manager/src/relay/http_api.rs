@@ -1,6 +1,6 @@
 //! HTTP v2 paths, headers, limits, and JSON envelopes for proxy / OHTTP origin handling.
 
-use super::http_auth::{self, CLOCK_SKEW_MS, NONCE_LEN};
+use super::http_auth::{self, NONCE_LEN};
 use super::wire::Push;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::StatusCode;
@@ -73,6 +73,11 @@ pub(crate) struct OpenResponse {
     pub lease: String,
 }
 
+/// Sessions a receive may name as paused.
+pub(crate) const MAX_PAUSED: usize = 64;
+
+/// `max_deliveries` and `paused` say how much the recipient can take. Receipts
+/// and authority requests are never held back by them.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PollRequest {
@@ -82,6 +87,12 @@ pub(crate) struct PollRequest {
     pub max_items: Option<usize>,
     #[serde(default)]
     pub wait_ms: Option<u64>,
+    /// Unlimited when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deliveries: Option<usize>,
+    /// Sessions whose deliveries stay at the relay for now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +128,12 @@ pub(crate) struct StreamRequest {
     pub acks: Vec<String>,
     #[serde(default)]
     pub wait_ms: Option<u64>,
+    /// Unlimited when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deliveries: Option<usize>,
+    /// Sessions whose deliveries stay at the relay for now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused: Vec<String>,
 }
 
 /// NDJSON frame emitted by `/relay/v2/stream`. Each item carries an origin
@@ -166,19 +183,13 @@ pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Optio
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-pub(crate) fn parse_client_auth(
-    headers: &HeaderMap,
-    now_ms: u64,
-) -> Result<HttpClientAuth, StatusCode> {
+pub(crate) fn parse_client_auth(headers: &HeaderMap) -> Result<HttpClientAuth, StatusCode> {
     let root = header_str(headers, &HDR_ROOT).ok_or(StatusCode::UNAUTHORIZED)?;
     let member_b64 = header_str(headers, &HDR_MEMBER).ok_or(StatusCode::UNAUTHORIZED)?;
     let ts_raw = header_str(headers, &HDR_TS).ok_or(StatusCode::UNAUTHORIZED)?;
     let nonce_b64 = header_str(headers, &HDR_NONCE).ok_or(StatusCode::UNAUTHORIZED)?;
     let sig_b64 = header_str(headers, &HDR_CLIENT_SIG).ok_or(StatusCode::UNAUTHORIZED)?;
     let ts_ms: u64 = ts_raw.parse().map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if ts_ms.abs_diff(now_ms) > CLOCK_SKEW_MS {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     let member = http_auth::decode_b64(member_b64).ok_or(StatusCode::UNAUTHORIZED)?;
     let nonce_bytes = http_auth::decode_b64(nonce_b64).ok_or(StatusCode::UNAUTHORIZED)?;
     let nonce: [u8; NONCE_LEN] = nonce_bytes

@@ -693,6 +693,8 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         http_lease_ttl: None,
         #[cfg(test)]
         http_replay_cap: None,
+        #[cfg(test)]
+        http_write_time: None,
     };
     let sqlite_path = dir.join("relay.sqlite3");
     let mut server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
@@ -867,6 +869,8 @@ async fn serve(path: &Path) -> io::Result<()> {
         http_lease_ttl: None,
         #[cfg(test)]
         http_replay_cap: None,
+        #[cfg(test)]
+        http_write_time: None,
     };
     let mut server =
         RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
