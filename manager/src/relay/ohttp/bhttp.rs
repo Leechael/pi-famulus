@@ -99,20 +99,8 @@ pub(crate) fn decode_varint(input: &mut &[u8]) -> Result<u64, BhttpError> {
         raw = (raw << 8) | u64::from(byte);
     }
     *input = &input[len..];
-    let value = raw & mask;
-    let minimal = if value < 64 {
-        1
-    } else if value < 16_384 {
-        2
-    } else if value < 1_073_741_824 {
-        4
-    } else {
-        8
-    };
-    if minimal != len {
-        return Err(BhttpError::Invalid);
-    }
-    Ok(value)
+    // RFC 9000 §16: senders need not use the shortest encoding.
+    Ok(raw & mask)
 }
 
 fn encode_slice(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BhttpError> {
@@ -634,12 +622,19 @@ mod tests {
     }
 
     #[test]
-    fn varint_rejects_non_minimal() {
-        let mut input: &[u8] = &[0x40, 0x05];
-        assert_eq!(decode_varint(&mut input), Err(BhttpError::Invalid));
-        let mut buf = Vec::new();
-        encode_varint(&mut buf, 5).unwrap();
-        assert_eq!(buf, vec![5]);
+    fn varint_accepts_every_encoding_length() {
+        // RFC 9000 §A.1 lists 0x4025 as a valid two-byte encoding of 37.
+        for wire in [
+            &[0x25][..],
+            &[0x40, 0x25],
+            &[0x80, 0, 0, 0x25],
+            &[0xc0, 0, 0, 0, 0, 0, 0, 0x25],
+        ] {
+            let mut input = wire;
+            assert_eq!(decode_varint(&mut input), Ok(37));
+            assert!(input.is_empty());
+        }
+        assert_eq!(decode_varint(&mut &[0x40][..]), Err(BhttpError::Truncated));
     }
 
     #[test]
