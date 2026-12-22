@@ -210,6 +210,8 @@ impl ValidatedDelivery {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DialError {
     Transport,
+    /// The relay itself refused the timestamp or a repeated request.
+    Clock,
     Pin,
     Admission,
 }
@@ -217,6 +219,7 @@ pub(crate) enum DialError {
 #[derive(Clone, Debug)]
 pub(crate) enum OnboardingError {
     Transport,
+    Clock,
     Pin,
     RootOffline,
     Refused(#[allow(dead_code)] String),
@@ -715,6 +718,7 @@ impl Client {
         match resp.status {
             200 => {}
             401 | 403 => return Err(DialError::Admission),
+            425 => return Err(DialError::Clock),
             _ => return Err(DialError::Transport),
         }
         ctx.lease = serde_json::from_slice::<http_api::OpenResponse>(&resp.content)
@@ -834,10 +838,12 @@ impl Client {
             DialError::Pin => OnboardingError::Pin,
             DialError::Admission => OnboardingError::Refused("admission rejected".into()),
             DialError::Transport => OnboardingError::Transport,
+            DialError::Clock => OnboardingError::Clock,
         })?;
         match resp.status {
             200 => {}
             401 | 403 => return Err(OnboardingError::Refused("admission rejected".into())),
+            425 => return Err(OnboardingError::Clock),
             _ => return Err(OnboardingError::Transport),
         }
         #[derive(Deserialize)]

@@ -1348,7 +1348,7 @@ async fn only_a_signed_refusal_counts_as_an_admission_failure() {
         hop.faults.duplicate.store(true, Ordering::SeqCst);
         assert!(matches!(
             target.dial(&fixture, &hop.url, None, "poll").await,
-            Err(DialError::Transport)
+            Err(DialError::Clock)
         ));
         hop.faults.duplicate.store(false, Ordering::SeqCst);
         // The relay itself refuses a credential of a mesh it does not serve.
@@ -1374,7 +1374,11 @@ async fn only_a_signed_refusal_counts_as_an_admission_failure() {
         fixture.clock.manual().unwrap().advance(skew);
         assert!(matches!(
             target.dial(&fixture, &hop.url, None, "poll").await,
-            Err(DialError::Transport)
+            Err(DialError::Clock)
+        ));
+        assert!(matches!(
+            onboard(hop.url.clone(), None).await,
+            Err(OnboardingError::Clock)
         ));
         task.abort();
         fixture.stop().await;
