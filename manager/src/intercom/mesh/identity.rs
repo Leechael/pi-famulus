@@ -2868,6 +2868,7 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
 
 /// Atomically write inside an existing identity directory while holding its registry lock.
 pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    #[cfg(unix)]
     let dir = path.parent().ok_or(IdentityError::Io)?;
     #[cfg(unix)]
     {
@@ -2875,6 +2876,16 @@ pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityErr
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|_| IdentityError::Io)?;
     }
+    write_private_file(path, bytes)
+}
+
+/// Atomically writes an owner-only file without touching the permissions of a
+/// directory that may be shared with other services.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    let dir = match path.parent().ok_or(IdentityError::Io)? {
+        dir if dir.as_os_str().is_empty() => Path::new("."),
+        dir => dir,
+    };
     let tmp = dir.join(format!(".mesh-{}.tmp", uuid::Uuid::new_v4()));
     if let Err(error) = write_new_synced_file(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);

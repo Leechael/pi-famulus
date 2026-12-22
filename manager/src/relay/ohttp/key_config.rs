@@ -237,7 +237,7 @@ impl KeyRing {
             blob.extend_from_slice(&sk_len.to_be_bytes());
             blob.extend_from_slice(sk);
         }
-        identity::private_write(path, blob.as_slice()).map_err(|e| e.to_string())
+        identity::write_private_file(path, blob.as_slice()).map_err(|e| e.to_string())
     }
 
     pub(crate) fn load_private(path: &Path) -> Result<Self, String> {

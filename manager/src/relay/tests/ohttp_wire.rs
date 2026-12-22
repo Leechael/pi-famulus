@@ -1180,3 +1180,14 @@ fn ohttp_keys_file_persists_with_private_mode() {
         assert_eq!(mode, 0o600);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn creating_ohttp_keys_leaves_a_shared_config_directory_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new();
+    std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    KeyRing::load_or_generate(&temp.0.join("ohttp-keys.bin")).unwrap();
+    let mode = std::fs::metadata(&temp.0).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+}
