@@ -1426,7 +1426,11 @@ async fn onboarding_requests_waiting_for_a_silent_root_leave_rpcs_available() {
                 .is_ok()
             });
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // Everything over the limit is refused at once; the rest waits.
+        for _ in 0..24 {
+            let refused = timeout(Duration::from_secs(8), waiting.join_next()).await;
+            assert!(!refused.expect("a quick refusal").unwrap().unwrap());
+        }
         let started = Instant::now();
         assert!(root.call(list()).await.is_ok());
         assert!(started.elapsed() < Duration::from_secs(2));
