@@ -212,7 +212,7 @@ describe.each(hosts)("pi host compaction ($label)", (host) => {
     const during = snapshot.compact.filter((entry) => entry.reason === "threshold" || entry.reason === "overflow");
     expect(during.length).toBeGreaterThan(0);
     // Measured on dependency 1.0.0 and a local global 1.4.0 only. CI matrix
-    // also runs 1.0.4 and latest via test:compat, which does not include this file.
+    // also runs latest via test:compat, which does not include this file.
     // compact-host's optional global 1.4 lane is skipped when npm root -g has no SDK.
     const measuredStreamingTrue = version === "1.0.0" || version === "1.4.0";
     if (measuredStreamingTrue) {
