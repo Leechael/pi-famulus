@@ -477,7 +477,7 @@ async fn relay_candidate_scan_defers_raw_time_to_exact_claim_and_persists_expiry
     let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
 
     clock.resume_at(1_500);
-    let candidates = relay.delivery_candidates(&recipient, None).await.unwrap();
+    let candidates = relay.delivery_candidates(&recipient, None, &[]).await.unwrap();
     assert_eq!(candidates.len(), 1, "metadata scan sampled unpersisted raw time");
     assert_eq!(candidates[0].message_id, "expires-after-scan");
     assert_eq!(candidates[0].origin_device_id, "sender");
@@ -503,7 +503,7 @@ async fn relay_candidate_scan_defers_raw_time_to_exact_claim_and_persists_expiry
     ).unwrap(), "expired");
 
     clock.resume_at(1_000);
-    assert!(relay.delivery_candidates(&recipient, None).await.unwrap().is_empty(),
+    assert!(relay.delivery_candidates(&recipient, None, &[]).await.unwrap().is_empty(),
         "rollback revived an expired candidate");
     assert!(relay.claim_delivery(&recipient, candidate).await.unwrap().is_none(),
         "rollback revived an expired exact claim");
@@ -520,7 +520,7 @@ async fn relay_claim_delivery_rejects_future_lease_without_mutating_claim_or_att
         .await.unwrap();
     confirm_submit(&store, &sender, &outcome).await;
     let relay = RelayStore::new(store, std::sync::Arc::new(Faults::default()));
-    let candidate = relay.delivery_candidates(&recipient, None).await.unwrap().pop().unwrap();
+    let candidate = relay.delivery_candidates(&recipient, None, &[]).await.unwrap().pop().unwrap();
     let mut future = recipient.clone();
     future.credential.not_before_ms = 1_001;
 
@@ -563,7 +563,7 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
     let mut delivery_after = None;
     let mut deliveries = Vec::new();
     loop {
-        let page = relay.delivery_candidates(&recipient, delivery_after.clone()).await.unwrap();
+        let page = relay.delivery_candidates(&recipient, delivery_after.clone(), &[]).await.unwrap();
         if page.is_empty() { break; }
         delivery_after = page.last().cloned();
         deliveries.extend(page.into_iter().map(|c| (c.message_id, c.origin_device_id)));
@@ -1414,7 +1414,10 @@ async fn sqlite_store_candidate_continuations_use_index_seek_bounds() {
     let delivery_sql = super::sqlite::relay_connect::delivery_candidates_sql(true);
     assert!(!delivery_sql.contains("(?4 IS NULL OR"), "{delivery_sql}");
     let delivery = explain_query_plan(&connection, delivery_sql,
-        rusqlite::params!["tenant", "device", 1_000_i64, 1_000_i64, "message", "origin", 64_i64]);
+        rusqlite::params!["tenant", "device", 1_000_i64, 1_000_i64, "message", "origin", 64_i64, "[]"]);
+    // The paused list is read once, not for every message.
+    assert!(!delivery.contains("CORRELATED"), "{delivery}");
+    assert!(!delivery.contains("TEMP B-TREE"), "{delivery}");
     assert!(delivery.contains("messages_replay_device"), "{delivery}");
     assert!(delivery.contains("(created_at_ms,message_id,origin_device_id)>(?,?,?)"), "{delivery}");
 

@@ -63,6 +63,8 @@ const HANDSHAKE_LIMIT: usize = 64;
 const ADMITTED_LIMIT: usize = 128;
 const POLL_TIME: Duration = Duration::from_millis(250);
 const DENIED_SCAN_BACKOFF: Duration = Duration::from_secs(1);
+/// Pages of refused candidates one HTTP claim looks through at once.
+const SCAN_PAGES: usize = 64;
 const RPC_TIME: Duration = Duration::from_secs(15);
 const MAINTENANCE_TIME: Duration = Duration::from_secs(1);
 const PUSH_BUDGET_MIB: usize = 64;
@@ -2430,6 +2432,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             Ok(false) => HttpClaim::Idle,
             Err(end) => end,
         };
+        scan.delivery.after = None;
+        scan.receipt.after_event_id = None;
         let _ = tokio::time::timeout(RPC_TIME, self.store.release_claim(&bound.lease, token)).await;
         refused
     }
@@ -2442,49 +2446,56 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if Instant::now() < scan.receipt.resume_at {
             return Ok(None);
         }
-        let candidates = http_store(
-            tokio::time::timeout(
-                RPC_TIME,
-                self.store
-                    .receipt_candidates(&bound.lease, scan.receipt.after_event_id),
-            )
-            .await,
-        )?;
-        let full_page = candidates.len() == RECEIPT_POLICY_PAGE;
-        for candidate in candidates {
-            let event_id = candidate.event_id;
-            let allowed = self.policy.allows(
-                &bound.principal,
-                Action::Deliver {
-                    origin: candidate.recipient_device_id.as_deref(),
-                    target_device: bound.lease.device_id(),
-                    target: candidate.to_session.as_deref(),
-                    message_id: &candidate.message_id,
-                    kind: DeliveryKind::DeviceReceipt,
-                },
-            );
-            if allowed {
-                let pools = [&self.http_receipt_share, &self.receipt_budget];
-                let Some(outgoing) = Outgoing::reserve(&pools, KIB_PER_MIB) else {
-                    return Ok(None);
-                };
-                let claim = self.store.claim_receipt(&bound.lease, candidate);
-                if let Some(Outbound::Receipt(attempt)) =
-                    http_store(tokio::time::timeout(RPC_TIME, claim).await)?
-                {
-                    scan.receipt.reset();
-                    let push = wire::Push::try_from(&attempt).map_err(|_| HttpClaim::Lost)?;
-                    return Ok(Some((push, attempt.token, outgoing)));
+        for _ in 0..SCAN_PAGES {
+            let candidates = http_store(
+                tokio::time::timeout(
+                    RPC_TIME,
+                    self.store
+                        .receipt_candidates(&bound.lease, scan.receipt.after_event_id),
+                )
+                .await,
+            )?;
+            let full_page = candidates.len() == RECEIPT_POLICY_PAGE;
+            for candidate in candidates {
+                let event_id = candidate.event_id;
+                let allowed = self.policy.allows(
+                    &bound.principal,
+                    Action::Deliver {
+                        origin: candidate.recipient_device_id.as_deref(),
+                        target_device: bound.lease.device_id(),
+                        target: candidate.to_session.as_deref(),
+                        message_id: &candidate.message_id,
+                        kind: DeliveryKind::DeviceReceipt,
+                    },
+                );
+                if allowed {
+                    let pools = [&self.http_receipt_share, &self.receipt_budget];
+                    let Some(outgoing) = Outgoing::reserve(&pools, KIB_PER_MIB) else {
+                        return Ok(None);
+                    };
+                    let claim = self.store.claim_receipt(&bound.lease, candidate);
+                    if let Some(Outbound::Receipt(attempt)) =
+                        http_store(tokio::time::timeout(RPC_TIME, claim).await)?
+                    {
+                        let push = wire::Push::try_from(&attempt).map_err(|_| HttpClaim::Lost)?;
+                        return Ok(Some((push, attempt.token, outgoing)));
+                    }
                 }
+                scan.receipt.after_event_id = Some(event_id);
             }
-            scan.receipt.after_event_id = Some(event_id);
-        }
-        if !full_page && scan.receipt.after_event_id.is_some() {
-            scan.receipt.completed();
+            if !full_page {
+                if scan.receipt.after_event_id.is_some() {
+                    scan.receipt.completed();
+                }
+                break;
+            }
         }
         Ok(None)
     }
 
+    /// Goes on to the next page at once, so messages this device may not have
+    /// do not hide those behind them. The scan position stays with the last
+    /// skipped message: a claimed one is no candidate any more.
     async fn claim_http_delivery(
         &self,
         bound: &HttpBoundLease,
@@ -2493,52 +2504,57 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         if scan.deliveries_left == 0 || Instant::now() < scan.delivery.resume_at {
             return Ok(None);
         }
-        let candidates = http_store(
-            tokio::time::timeout(
-                RPC_TIME,
-                self.store
-                    .delivery_candidates(&bound.lease, scan.delivery.after.clone()),
-            )
-            .await,
-        )?;
-        let full_page = candidates.len() == DELIVERY_POLICY_PAGE;
-        for candidate in candidates {
-            let paused = scan.paused.contains(&candidate.to_session);
-            let allowed = !paused
-                && self.policy.allows(
-                &bound.principal,
-                Action::Deliver {
-                    origin: Some(&candidate.origin_device_id),
-                    target_device: bound.lease.device_id(),
-                    target: Some(&candidate.to_session),
-                    message_id: &candidate.message_id,
-                    kind: DeliveryKind::Device,
-                },
-            );
-            if allowed {
-                let pools = [
-                    &bound.device.delivery_kib,
-                    &self.http_delivery_share,
-                    &self.delivery_budget,
-                ];
-                let slot = PUSH_SLOT_MIB as usize * KIB_PER_MIB;
-                let Some(outgoing) = Outgoing::reserve(&pools, slot) else {
-                    return Ok(None);
-                };
-                let claim = self.store.claim_delivery(&bound.lease, candidate.clone());
-                if let Some(Outbound::Delivery(attempt)) =
-                    http_store(tokio::time::timeout(RPC_TIME, claim).await)?
-                {
-                    scan.delivery.reset();
-                    scan.deliveries_left -= 1;
-                    scan.delivered = true;
-                    return Ok(Some((wire::Push::from(&attempt), attempt.token, outgoing)));
+        for _ in 0..SCAN_PAGES {
+            let candidates = http_store(
+                tokio::time::timeout(
+                    RPC_TIME,
+                    self.store.delivery_candidates(
+                        &bound.lease,
+                        scan.delivery.after.clone(),
+                        &scan.paused,
+                    ),
+                )
+                .await,
+            )?;
+            let full_page = candidates.len() == DELIVERY_POLICY_PAGE;
+            for candidate in candidates {
+                let allowed = self.policy.allows(
+                    &bound.principal,
+                    Action::Deliver {
+                        origin: Some(&candidate.origin_device_id),
+                        target_device: bound.lease.device_id(),
+                        target: Some(&candidate.to_session),
+                        message_id: &candidate.message_id,
+                        kind: DeliveryKind::Device,
+                    },
+                );
+                if allowed {
+                    let pools = [
+                        &bound.device.delivery_kib,
+                        &self.http_delivery_share,
+                        &self.delivery_budget,
+                    ];
+                    let slot = PUSH_SLOT_MIB as usize * KIB_PER_MIB;
+                    let Some(outgoing) = Outgoing::reserve(&pools, slot) else {
+                        return Ok(None);
+                    };
+                    let claim = self.store.claim_delivery(&bound.lease, candidate.clone());
+                    if let Some(Outbound::Delivery(attempt)) =
+                        http_store(tokio::time::timeout(RPC_TIME, claim).await)?
+                    {
+                        scan.deliveries_left -= 1;
+                        scan.delivered = true;
+                        return Ok(Some((wire::Push::from(&attempt), attempt.token, outgoing)));
+                    }
                 }
+                scan.delivery.after = Some(candidate);
             }
-            scan.delivery.after = Some(candidate);
-        }
-        if !full_page && scan.delivery.after.is_some() {
-            scan.delivery.completed();
+            if !full_page {
+                if scan.delivery.after.is_some() {
+                    scan.delivery.completed();
+                }
+                break;
+            }
         }
         Ok(None)
     }
@@ -3061,7 +3077,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let candidates = match tokio::time::timeout(
             RPC_TIME,
             self.store
-                .delivery_candidates(lease, state.delivery.after.clone()),
+                .delivery_candidates(lease, state.delivery.after.clone(), &[]),
         )
         .await
         {

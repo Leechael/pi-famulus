@@ -289,7 +289,7 @@ struct Peer {
     device: Arc<DeviceIdentity>,
     credential: Vec<u8>,
     state: PathBuf,
-    session: &'static str,
+    sessions: Vec<String>,
 }
 
 impl Peer {
@@ -299,7 +299,7 @@ impl Peer {
             device: Arc::new(DeviceIdentity::load(&state).unwrap()),
             credential: fixture.mesh.credential.as_bytes().to_vec(),
             state,
-            session: TARGET,
+            sessions: vec![TARGET.into()],
         }
     }
 
@@ -309,7 +309,7 @@ impl Peer {
             device: Arc::new(joined.device),
             credential: member.as_bytes().to_vec(),
             state: fixture.temp.0.join("sender"),
-            session: SOURCE,
+            sessions: vec![SOURCE.into()],
         }
     }
 
@@ -345,14 +345,17 @@ impl Peer {
         .publish(
             now,
             now + 60_000,
-            vec![Row {
-                id: self.session.into(),
-                name: None,
-                harness: "pi".into(),
-                cwd: None,
-                plaintext: None,
-                endpoint: None,
-            }],
+            self.sessions
+                .iter()
+                .map(|id| Row {
+                    id: id.clone(),
+                    name: None,
+                    harness: "pi".into(),
+                    cwd: None,
+                    plaintext: None,
+                    endpoint: None,
+                })
+                .collect(),
             None,
         )
         .unwrap();
@@ -366,7 +369,7 @@ impl Peer {
 
     async fn publish(&self, fixture: &OhttpFixture, client: &mut Client) {
         let outcome = client.call(self.snapshot(fixture)).await.unwrap();
-        assert!(matches!(outcome, Outcome::Snapshot { applied, .. } if applied == [self.session]));
+        assert!(matches!(outcome, Outcome::Snapshot { applied, .. } if applied == self.sessions));
     }
 
     /// Sends a signed request straight to the origin over its own connection,
@@ -429,6 +432,17 @@ impl Peer {
     }
 
     async fn send(&self, fixture: &OhttpFixture, client: &mut Client, id: &str, body: &[u8]) {
+        self.send_to(fixture, client, TARGET, id, body).await;
+    }
+
+    async fn send_to(
+        &self,
+        fixture: &OhttpFixture,
+        client: &mut Client,
+        session: &str,
+        id: &str,
+        body: &[u8],
+    ) {
         let now = fixture.now();
         let submission = Submission::sign(
             fixture.mesh.authority.root_spki(),
@@ -437,7 +451,7 @@ impl Peer {
             Routing {
                 message_id: id.into(),
                 expected_recipient_device_id: fixture.device_fp(),
-                to_session: TARGET.into(),
+                to_session: session.into(),
                 from_session: Some(SOURCE.into()),
                 reply_to: Some(SOURCE.into()),
                 from_mode: "prompting".into(),
@@ -820,26 +834,102 @@ impl Authorizer for DenyPrefix {
 }
 
 #[tokio::test]
-async fn allowed_message_behind_a_page_of_denied_ones_is_delivered() {
+async fn allowed_messages_behind_many_denied_ones_are_delivered_promptly() {
     timeout(LONG, async {
         let mut fixture = OhttpFixture::start_with(Options::default(), DenyPrefix).await;
         let hop = hop(fixture.addr).await;
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         let mut rx = target.online(&fixture, &hop.url, None, "poll").await;
         let mut tx = sender.online(&fixture, &hop.url, None, "poll").await;
-        for index in 0..130 {
+        for index in 0..700 {
             let id = format!("a-deny-{index}");
             sender.send(&fixture, &mut tx, &id, b"body").await;
         }
-        sender.send(&fixture, &mut tx, "z-allow-1", b"body").await;
-        let got = timeout(Duration::from_secs(8), next_message(&mut rx))
-            .await
-            .expect("denied messages must not block allowed ones");
-        assert_eq!(got, "z-allow-1");
+        let allowed: BTreeSet<_> = (0..10).map(|index| format!("z-allow-{index}")).collect();
+        for id in &allowed {
+            sender.send(&fixture, &mut tx, id, b"body").await;
+        }
+        let mut got = BTreeSet::new();
+        timeout(Duration::from_secs(5), async {
+            while got != allowed {
+                got.insert(next_message(&mut rx).await);
+            }
+        })
+        .await
+        .expect("denied messages must not hold up allowed ones");
         fixture.stop().await;
     })
     .await
     .unwrap();
+}
+
+/// Sessions that take messages without ever settling them must not keep others
+/// from receiving. `backlog` messages wait for each of `stuck` sessions.
+async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming: &str) {
+    const HEALTHY: &str = "pi/healthy";
+    timeout(Duration::from_secs(150), async {
+        let mut fixture = start(Options::default()).await;
+        let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let (mut target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+        target.sessions = (0..stuck)
+            .map(|index| format!("pi/stuck-{index}"))
+            .collect();
+        target.sessions.push(HEALTHY.into());
+        target.sessions.sort();
+        let mut rx = target.online(&fixture, &direct, None, streaming).await;
+        let mut tx = sender.online(&fixture, &direct, None, "poll").await;
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unsettled = held.clone();
+        let (healthy_tx, mut healthy) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            while let Ok(event) = rx.next_event().await {
+                let Some((Push::Deliver(delivery), slot)) = event else {
+                    continue;
+                };
+                if delivery.routing.to_session == HEALTHY {
+                    let _ = healthy_tx.send(delivery.routing.message_id);
+                } else {
+                    unsettled.lock().unwrap().push(slot);
+                }
+            }
+        });
+        for index in 0..backlog * stuck {
+            let (id, to) = (format!("stuck-{index}"), index % stuck);
+            let to = format!("pi/stuck-{to}");
+            sender.send_to(&fixture, &mut tx, &to, &id, b"body").await;
+        }
+        // Every stuck session has taken what it may take.
+        let mut before = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let now = held.lock().unwrap().len();
+            if now == before {
+                break;
+            }
+            before = now;
+        }
+        assert!(before < backlog * stuck, "nothing was held back");
+        fixture.clock.manual().unwrap().advance(1);
+        for index in 0..5 {
+            let id = format!("healthy-{index}");
+            sender
+                .send_to(&fixture, &mut tx, HEALTHY, &id, b"body")
+                .await;
+            let got = timeout(Duration::from_secs(2), healthy.recv()).await;
+            assert_eq!(got.expect("prompt delivery").unwrap(), id);
+        }
+        assert!(!reader.is_finished());
+        reader.abort();
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_long_backlog_of_one_stuck_session_does_not_hide_other_sessions() {
+    healthy_session_receives_beside(1, 850, "poll").await;
+    healthy_session_receives_beside(1, 850, "chunked").await;
 }
 
 fn small(handshakes: usize, admitted: usize) -> Options {
@@ -1338,7 +1428,7 @@ async fn full_fleet_holding_streams_can_still_call_rpcs() {
             device: Arc::new(joined.device),
             credential: member.as_bytes().to_vec(),
             state: fixture.temp.0.join("third"),
-            session: "pi/third",
+            sessions: vec!["pi/third".into()],
         };
         assert!(matches!(
             third.dial(&fixture, &hop.url, None, "poll").await,

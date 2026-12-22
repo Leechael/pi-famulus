@@ -20,7 +20,7 @@
 //! | `poll` / `stream` starts | must be live, TTL refreshed, older receive superseded | named tokens confirmed, all other unconfirmed claims released |
 //! | item claimed | live, receive still current | claim and token created together, or the claim is released |
 //! | receive window full (tokens, bytes or `max_deliveries`) | live | response ends; the rest waits for the next receive |
-//! | session `paused` or `max_deliveries: 0` | live | its deliveries stay queued unclaimed; receipts and authority requests flow |
+//! | session `paused` or `max_deliveries: 0` | live | its deliveries stay queued unclaimed; other sessions, receipts and authority requests flow |
 //! | delivery budget used up | live | nothing claimed; the receive tries again shortly |
 //! | receive refused (`425`, `429`, `503`) | live | unchanged; the client repeats its acks |
 //! | response lost, client continues | live | released by the next receive |

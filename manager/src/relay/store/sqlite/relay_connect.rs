@@ -36,6 +36,7 @@ pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
             " AND messages.expires_at_ms > ?3
                AND messages.delivery_claim_generation IS NULL
                AND (messages.created_at_ms, messages.message_id, messages.origin_device_id) > (?4, ?5, ?6)
+               AND messages.to_session_id NOT IN (SELECT value FROM json_each(?8))
              ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?7",
         )
     } else {
@@ -49,6 +50,7 @@ pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
             undelivered_statuses!(),
             " AND messages.expires_at_ms > ?3
                AND messages.delivery_claim_generation IS NULL
+               AND messages.to_session_id NOT IN (SELECT value FROM json_each(?5))
              ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
         )
     }
@@ -238,12 +240,15 @@ impl RelayStore {
         &self.db
     }
 
+    /// `paused` names sessions whose messages stay out of the page.
     pub(in crate::relay) async fn delivery_candidates(
         &self,
         lease: &ConnectionLease,
         after: Option<DeliveryCandidate>,
+        paused: &[String],
     ) -> Result<Vec<DeliveryCandidate>, StoreError> {
         let lease = lease.clone();
+        let paused = serde_json::to_string(paused).map_err(|_| StoreError::InvalidInput)?;
         let (after_created, after_message, after_origin) = match after {
             Some(candidate) => (
                 Some(checked_i64(candidate.created_at_ms)?),
@@ -258,12 +263,12 @@ impl RelayStore {
                 Some(after_created) => query_delivery_candidates(
                     tx, delivery_candidates_sql(true),
                     params![lease.tenant_id, lease.device_id, now, after_created, after_message,
-                        after_origin, sqlite_limit(DELIVERY_POLICY_PAGE)],
+                        after_origin, sqlite_limit(DELIVERY_POLICY_PAGE), paused],
                 ),
                 None => query_delivery_candidates(
                     tx, delivery_candidates_sql(false),
                     params![lease.tenant_id, lease.device_id, now,
-                        sqlite_limit(DELIVERY_POLICY_PAGE)],
+                        sqlite_limit(DELIVERY_POLICY_PAGE), paused],
                 ),
             }
         })).await;
