@@ -34,6 +34,10 @@ impl VerifiedAdmission {
         &self.device
     }
 
+    pub(super) fn credential_evidence(&self) -> &super::store::MemberCredentialEvidence {
+        &self.member
+    }
+
     pub(super) fn into_device_parts(self) -> (String, MemberCredentialEvidence) {
         (self.device, self.member)
     }

@@ -852,6 +852,13 @@ pub(crate) struct PreWebSocket {
 }
 
 impl PreWebSocket {
+    pub(crate) fn from_upgraded_server(upgraded: hyper::upgrade::Upgraded) -> Self {
+        Self {
+            io: TokioIo::new(upgraded),
+            role: PreRole::Server,
+        }
+    }
+
     pub(crate) async fn send(&mut self, message: Message) -> Result<(), HandshakeError> {
         match message {
             Message::Text(text) => self.write_frame(0x1, text.as_bytes()).await,
@@ -1055,7 +1062,7 @@ fn valid_sec_websocket_key(value: Option<&hyper::header::HeaderValue>) -> bool {
         .is_some_and(|raw| raw.len() == 16)
 }
 
-fn valid_websocket_request(
+pub(crate) fn valid_websocket_request(
     request: &Request<hyper::body::Incoming>,
     path: &str,
     reject_extensions: bool,
@@ -1362,77 +1369,6 @@ pub(crate) async fn dial_https_relay_with_kx(
     .await
     .map_err(|_| HandshakeError::Timeout)??;
     Ok((socket.into_established().await, tls_kx))
-}
-
-pub(crate) async fn server_plain_websocket_upgrade(
-    tcp: TcpStream,
-    deadline: Instant,
-) -> Result<PreWebSocket, HandshakeError> {
-    timeout_at(deadline, server_websocket_upgrade_plain(tcp, RELAY_PATH))
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-}
-
-async fn server_websocket_upgrade_plain(
-    tcp: TcpStream,
-    path: &'static str,
-) -> Result<PreWebSocket, HandshakeError> {
-    let io = TokioIo::new(tcp);
-    let (upgrade_tx, upgrade_rx) = oneshot::channel();
-    let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
-    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-        let upgrade_tx = upgrade_tx.clone();
-        async move {
-            let mut response = Response::new(Empty::<Bytes>::new());
-            let websocket_accept = request
-                .headers()
-                .get(SEC_WEBSOCKET_KEY)
-                .filter(|_| valid_websocket_request(&request, path, false))
-                .and_then(|key| {
-                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                        key.as_bytes(),
-                    );
-                    hyper::header::HeaderValue::from_str(&accept).ok()
-                });
-            let result = if let Some(accept) = websocket_accept {
-                *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-                response.headers_mut().insert(
-                    CONNECTION,
-                    hyper::header::HeaderValue::from_static("Upgrade"),
-                );
-                response.headers_mut().insert(
-                    UPGRADE,
-                    hyper::header::HeaderValue::from_static("websocket"),
-                );
-                response.headers_mut().insert(SEC_WEBSOCKET_ACCEPT, accept);
-                Ok(hyper::upgrade::on(request))
-            } else {
-                *response.status_mut() = StatusCode::BAD_REQUEST;
-                Err(HandshakeError::Protocol)
-            };
-            let mut sender = upgrade_tx
-                .lock()
-                .map_err(|_| std::io::Error::other("WebSocket upgrade unavailable"))?;
-            if let Some(upgrade_tx) = sender.take() {
-                let _ = upgrade_tx.send(result);
-            }
-            Ok::<_, std::io::Error>(response)
-        }
-    });
-    let mut http = hyper::server::conn::http1::Builder::new();
-    http.max_buf_size(HELLO_MAX_BYTES);
-    let connection = http.serve_connection(io, service).with_upgrades();
-    let upgraded = async {
-        let on_upgrade = upgrade_rx.await.map_err(|_| HandshakeError::Io)??;
-        on_upgrade.await.map_err(|_| HandshakeError::Protocol)
-    };
-    let (upgraded, ()) = tokio::try_join!(upgraded, async {
-        connection.await.map_err(|_| HandshakeError::Io)
-    })?;
-    Ok(PreWebSocket {
-        io: TokioIo::new(upgraded),
-        role: PreRole::Server,
-    })
 }
 
 #[cfg(test)]

@@ -133,6 +133,8 @@ struct Config {
     transport: Option<String>,
     #[serde(default)]
     allow_non_loopback_http: bool,
+    #[serde(default)]
+    ohttp_gateway: bool,
     sqlite: PathBuf,
     tls_key: PathBuf,
     roots: Vec<Enrollment>,
@@ -271,6 +273,7 @@ pub struct RelayServeOptions {
     pub transport: Option<String>,
     pub http_bind: Option<String>,
     pub allow_non_loopback_http: bool,
+    pub ohttp_gateway: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -495,11 +498,13 @@ pub fn info_relay(home: &Path, dir: Option<&Path>, as_json: bool) -> Result<Stri
             )
         });
     if as_json {
+        let ohttp_keys_present = dir.join("ohttp-keys.bin").exists();
         return Ok(serde_json::json!({
             "dir": dir,
             "bind": bind_str,
             "spki_pin": key.pin(),
             "plaintext_endpoints": stored.plaintext_endpoints.unwrap_or(false),
+            "ohttp_keys_present": ohttp_keys_present,
             "roots": stored.roots.iter().map(|r| {
                 let fp = identity::parse_root_pubkey(&r.pubkey)
                     .map(|b| identity::fingerprint(&b))
@@ -684,9 +689,11 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
             || stored.plaintext_endpoints.unwrap_or(false),
         #[cfg(test)]
         handshake: None,
+        #[cfg(test)]
+        http_lease_ttl: None,
     };
     let sqlite_path = dir.join("relay.sqlite3");
-    let server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
+    let mut server = RelayServer::prepare(&key, roots, policy, &sqlite_path, options)
         .await
         .map_err(|e| format!("relay preparation failed ({}): {e}", sqlite_path.display()))?;
     let transport = opts.transport.as_deref().unwrap_or("rpk");
@@ -694,6 +701,15 @@ async fn serve_zero_config(home: &Path, opts: RelayServeOptions) -> Result<(), S
         return Err(format!(
             "invalid --transport {transport:?}; expected rpk, proxy, or dual"
         ));
+    }
+    if opts.ohttp_gateway {
+        if transport == "rpk" {
+            return Err(
+                "--ohttp-gateway requires --transport proxy or --transport dual".into(),
+            );
+        }
+        let ring = super::ohttp::key_config::KeyRing::load_or_generate(&dir.join("ohttp-keys.bin"))?;
+        server = server.with_ohttp_keys(ring);
     }
     let stop = stop_signal().map_err(|e| e.to_string())?;
     let http_bind: SocketAddr = opts
@@ -845,11 +861,23 @@ async fn serve(path: &Path) -> io::Result<()> {
         plaintext_endpoints: config.plaintext_endpoints,
         #[cfg(test)]
         handshake: None,
+        #[cfg(test)]
+        http_lease_ttl: None,
     };
-    let server =
+    let mut server =
         RelayServer::prepare(&key, roots, policy, &base.join(config.sqlite), options).await?;
-    let stop = stop_signal()?;
     let transport = config.transport.as_deref().unwrap_or("rpk");
+    if config.ohttp_gateway {
+        if transport == "rpk" {
+            return Err(io::Error::other(
+                "ohttp_gateway requires transport 'proxy' or 'dual'",
+            ));
+        }
+        let ring = super::ohttp::key_config::KeyRing::load_or_generate(&base.join("ohttp-keys.bin"))
+            .map_err(io::Error::other)?;
+        server = server.with_ohttp_keys(ring);
+    }
+    let stop = stop_signal()?;
     match transport {
         "proxy" => {
             let http_bind = config

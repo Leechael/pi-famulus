@@ -5,6 +5,7 @@ mod directory_wire;
 mod endpoint_wire;
 #[cfg(unix)]
 pub(crate) mod external_endpoint_relay;
+mod ohttp_wire;
 mod policy_wire;
 mod proxy_wire;
 use super::store::{

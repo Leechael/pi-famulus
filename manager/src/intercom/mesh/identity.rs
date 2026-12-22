@@ -2327,6 +2327,8 @@ pub struct InviteHints {
     pub peers: Vec<InvitePeerHint>,
     pub relay: Option<(String, String)>,
     pub relay_transport: Option<String>,
+    pub relay_ohttp_relay: Option<String>,
+    pub relay_ohttp_gateway: Option<String>,
 }
 
 pub fn encode_invite_peer(addr: &str, fp: &str, name: &str) -> String {
@@ -2338,11 +2340,31 @@ pub fn encode_invite_relay(url: &str, pin: &str) -> String {
 }
 
 pub fn encode_invite_relay_transport(url: &str, pin: &str, transport: &str) -> String {
+    encode_invite_relay_full(url, pin, transport, None, None)
+}
+
+pub fn encode_invite_relay_full(
+    url: &str,
+    pin: &str,
+    transport: &str,
+    ohttp_relay: Option<&str>,
+    ohttp_gateway: Option<&str>,
+) -> String {
     if transport == "rpk" {
-        format!("relay:{url}#{pin}")
-    } else {
-        format!("relay:{url}#{pin}|{transport}")
+        return format!("relay:{url}#{pin}");
     }
+    let mut s = format!("relay:{url}#{pin}|{transport}");
+    if transport == "ohttp" {
+        if let Some(r) = ohttp_relay {
+            s.push('|');
+            s.push_str(r);
+            if let Some(g) = ohttp_gateway {
+                s.push('|');
+                s.push_str(g);
+            }
+        }
+    }
+    s
 }
 
 pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
@@ -2364,15 +2386,20 @@ pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
             }
         } else if let Some(rest) = raw.strip_prefix("relay:") {
             if let Some((url, rest)) = rest.split_once('#') {
-                let (pin, transport) = rest
-                    .split_once('|')
-                    .map(|(p, t)| (p, Some(t)))
-                    .unwrap_or((rest, None));
+                let mut parts = rest.split('|');
+                let pin = parts.next().unwrap_or("");
+                let transport = parts.next();
+                let ohttp_relay = parts.next().filter(|s| !s.is_empty());
+                let ohttp_gateway = parts.next().filter(|s| !s.is_empty());
                 if !url.is_empty() && is_fingerprint(pin) {
                     hints.relay = Some((url.to_string(), pin.to_ascii_lowercase()));
                     hints.relay_transport = transport
-                        .filter(|t| matches!(*t, "https" | "rpk"))
+                        .filter(|t| matches!(*t, "https" | "rpk" | "ohttp"))
                         .map(str::to_string);
+                    if hints.relay_transport.as_deref() == Some("ohttp") {
+                        hints.relay_ohttp_relay = ohttp_relay.map(str::to_string);
+                        hints.relay_ohttp_gateway = ohttp_gateway.map(str::to_string);
+                    }
                 }
             }
         } else if !raw.is_empty() {

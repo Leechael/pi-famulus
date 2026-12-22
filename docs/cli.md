@@ -87,7 +87,7 @@ pi-famulus mesh status [--json]               # identity, live peers, recorded I
 pi-famulus mesh pubkey [--format text|hex|der] [--out PATH]
 pi-famulus mesh peers ls|add|rm [ADDR]        # manage configured/recorded peers
 pi-famulus mesh reconnect                     # wake mesh dialers & relay immediately
-pi-famulus mesh relay set <url> --pin <hex> [--transport rpk|https]
+pi-famulus mesh relay set <url> --pin <hex> [--transport rpk|https|ohttp] [--ohttp-relay <url>] [--ohttp-gateway <url>] [--ohttp-streaming auto|chunked|poll]
 pi-famulus mesh relay clear                   # remove relay config & hot-reload
 pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE] [--demote]
 pi-famulus mesh import-root <path|'-'> [--passphrase-file FILE]
@@ -455,7 +455,7 @@ Prints `task_id=sh_… pid=12345`.
 
 ## External relay
 
-`pi-famulus relay serve` starts a standalone Rust relay immediately with zero configuration (defaulting to `<home>/relay`, `0.0.0.0:7443`, auto-generated Ed25519 TLS key, SQLite store, and auto-enrolled local mesh root when present). Pass `--config /path/to/relay.json` to supply explicit policy/limits. `--transport rpk|proxy|dual` selects the listener; `proxy`/`dual` bind HTTP/WS on `--http-bind` (loopback by default, e.g. behind `cloudflared tunnel --url http://127.0.0.1:7444`). Use `pi-famulus relay init`, `pi-famulus relay root ls|add|rm`, and `pi-famulus relay info` to inspect or manage roots. See [Standalone relay and hosted policy](relay-policy.md).
+`pi-famulus relay serve` starts a standalone Rust relay immediately with zero configuration (defaulting to `<home>/relay`, `0.0.0.0:7443`, auto-generated Ed25519 TLS key, SQLite store, and auto-enrolled local mesh root when present). Pass `--config /path/to/relay.json` to supply explicit policy/limits. `--transport rpk|proxy|dual` selects the listener; `proxy`/`dual` bind HTTP/WS on `--http-bind` (loopback by default, e.g. behind `cloudflared tunnel --url http://127.0.0.1:7444`) and expose `/relay/v2/{rpc,stream,poll,ack}`. Add `--ohttp-gateway` (forbidden with `transport = rpk`) to also serve `GET /.well-known/ohttp-gateway` and `POST /ohttp` (1 MiB RFC 9458 / 5 MiB Chunked OHTTP, 16 KiB max sealed chunk). Clients configure OHTTP with `pi-famulus mesh relay set https://<origin>/relay/v2 --pin <hex> --transport ohttp --ohttp-relay https://<relay>/ [--ohttp-gateway https://<gw>/.well-known/ohttp-gateway] [--ohttp-streaming auto|chunked|poll]`; `mesh invite` embeds relay OHTTP hints automatically. Use `pi-famulus relay init`, `pi-famulus relay root ls|add|rm`, and `pi-famulus relay info` to inspect or manage roots (and `ohttp_keys_present`). See [Standalone relay and hosted policy](relay-policy.md).
 
 ## Daemon
 

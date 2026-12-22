@@ -50,6 +50,24 @@ pub struct RelayConfig {
     key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "ohttpRelay"
+    )]
+    ohttp_relay: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "ohttpGateway"
+    )]
+    ohttp_gateway: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "ohttpStreaming"
+    )]
+    ohttp_streaming: Option<String>,
 }
 
 impl RelayConfig {
@@ -65,6 +83,18 @@ impl RelayConfig {
         self.transport.as_deref().unwrap_or("rpk")
     }
 
+    pub fn ohttp_relay(&self) -> Option<&str> {
+        self.ohttp_relay.as_deref()
+    }
+
+    pub fn ohttp_gateway(&self) -> Option<&str> {
+        self.ohttp_gateway.as_deref()
+    }
+
+    pub fn ohttp_streaming(&self) -> &str {
+        self.ohttp_streaming.as_deref().unwrap_or("auto")
+    }
+
     pub(super) fn endpoint(&self) -> Option<(reqwest::Url, [u8; 32])> {
         if !self.valid() {
             return None;
@@ -75,15 +105,53 @@ impl RelayConfig {
         ))
     }
 
+    fn valid_https_url(raw: &str) -> bool {
+        reqwest::Url::parse(raw).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|h| !h.is_empty())
+                && url.port_or_known_default().is_some_and(|port| port != 0)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        })
+    }
+
     fn valid(&self) -> bool {
         let transport = self.transport();
-        if !matches!(transport, "rpk" | "https") {
+        if !matches!(transport, "rpk" | "https" | "ohttp") {
+            return false;
+        }
+        if !matches!(self.ohttp_streaming(), "auto" | "chunked" | "poll") {
+            return false;
+        }
+        if transport == "ohttp" {
+            if self
+                .ohttp_relay
+                .as_deref()
+                .is_none_or(|u| !Self::valid_https_url(u))
+            {
+                return false;
+            }
+            if self
+                .ohttp_gateway
+                .as_deref()
+                .is_some_and(|u| !Self::valid_https_url(u))
+            {
+                return false;
+            }
+        } else if self.ohttp_relay.is_some()
+            || self.ohttp_gateway.is_some()
+            || self.ohttp_streaming.is_some()
+        {
             return false;
         }
         super::mesh::identity::is_fingerprint(&self.key)
             && reqwest::Url::parse(&self.url).is_ok_and(|url| {
-                let scheme_ok = url.scheme() == "wss";
-                let path_ok = url.path() == "/relay/v1";
+                let (scheme_ok, path_ok) = if transport == "ohttp" {
+                    (url.scheme() == "https", url.path() == "/relay/v2")
+                } else {
+                    (url.scheme() == "wss", url.path() == "/relay/v1")
+                };
                 scheme_ok
                     && url.host_str().is_some()
                     && url.port_or_known_default().is_some_and(|port| port != 0)

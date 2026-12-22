@@ -329,13 +329,19 @@ pub enum MeshCommand {
 
 #[derive(usage::Subcommands)]
 pub enum MeshRelayCommand {
-    /// Set relay URL (auto-completes wss:// and /relay/v1) and SPKI pin, then hot-reload.
+    /// Set relay URL (auto-completes scheme and path) and SPKI pin, then hot-reload.
     Set {
         url: String,
         #[usage(long)]
         pin: String,
         #[usage(long)]
         transport: Option<String>,
+        #[usage(long = "ohttp-relay")]
+        ohttp_relay: Option<String>,
+        #[usage(long = "ohttp-gateway")]
+        ohttp_gateway: Option<String>,
+        #[usage(long = "ohttp-streaming")]
+        ohttp_streaming: Option<String>,
     },
     /// Remove relay configuration and hot-reload.
     Clear,
@@ -427,9 +433,20 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
                 url,
                 pin,
                 transport,
+                ohttp_relay,
+                ohttp_gateway,
+                ohttp_streaming,
             } => {
                 should_reload = true;
-                super::mesh::commands::relay_set(home, &url, &pin, transport.as_deref())?
+                super::mesh::commands::relay_set(
+                    home,
+                    &url,
+                    &pin,
+                    transport.as_deref(),
+                    ohttp_relay.as_deref(),
+                    ohttp_gateway.as_deref(),
+                    ohttp_streaming.as_deref(),
+                )?
             }
             MeshRelayCommand::Clear => {
                 should_reload = true;
