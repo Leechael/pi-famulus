@@ -111,6 +111,7 @@ async fn supervise(
     closing: &mut watch::Receiver<bool>,
 ) {
     const SHORT: Duration = Duration::from_secs(1);
+    const UNAVAILABLE: &str = "relay connection or protocol unavailable";
     let dir = rt.cfg.state_dir.join("mesh");
     let mut backoff = SHORT;
     let mut last_stamp = None;
@@ -190,11 +191,20 @@ async fn supervise(
                 "relay refused mesh Member admission",
                 Duration::from_secs(300),
             ),
-            Err(Failure::Dial(DialError::Transport) | Failure::Protocol) => {
+            Err(Failure::Dial(error @ (DialError::Transport | DialError::Clock))) => {
+                failures = failures.saturating_add(1);
+                let reason = if matches!(error, DialError::Clock) {
+                    "relay refused a mistimed or repeated request; check this device's clock"
+                } else {
+                    UNAVAILABLE
+                };
+                ("retrying", reason, next_delay(&mut backoff, failures))
+            }
+            Err(Failure::Protocol) => {
                 failures = failures.saturating_add(1);
                 (
                     "retrying",
-                    "relay connection or protocol unavailable",
+                    UNAVAILABLE,
                     next_delay(&mut backoff, failures),
                 )
             }
@@ -312,6 +322,7 @@ async fn open(
                 Failure::Dial(DialError::Admission)
             }
             crate::relay::client::OnboardingError::Transport => Failure::Dial(DialError::Transport),
+            crate::relay::client::OnboardingError::Clock => Failure::Dial(DialError::Clock),
         })?;
         identity::install_own_member(
             dir,
@@ -387,6 +398,7 @@ async fn open(
                 Failure::Dial(DialError::Admission)
             }
             crate::relay::client::OnboardingError::Transport => Failure::Dial(DialError::Transport),
+            crate::relay::client::OnboardingError::Clock => Failure::Dial(DialError::Clock),
         })?;
         identity::install_own_member(
             dir,

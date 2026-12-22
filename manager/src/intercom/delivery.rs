@@ -186,16 +186,30 @@ impl<T: Send + 'static> Lanes<T> {
                 };
                 let Some(item) = next else { break };
                 (inner.run)(item).await;
+                // Retire an empty lane before giving up the permit. Waiting for
+                // another one, it would count as a busy lane while idle.
+                let mut queues = inner.queues.lock().unwrap();
+                if queues
+                    .lanes
+                    .get(&worker.key)
+                    .is_none_or(|queue| queue.is_empty())
+                {
+                    queues.lanes.remove(&worker.key);
+                    drop(queues);
+                    worker.retired = true;
+                    drop(worker);
+                    break;
+                }
             }
         });
         Ok(())
     }
 }
-const DELIVERY_WORKERS: usize = 32;
-const DELIVERY_PER_TARGET: usize = 256;
-const DELIVERY_TARGETS: usize = 1024;
-const DELIVERY_ITEMS: usize = 4096;
-const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const DELIVERY_WORKERS: usize = 32;
+pub(crate) const DELIVERY_PER_TARGET: usize = 256;
+pub(crate) const DELIVERY_TARGETS: usize = 1024;
+pub(crate) const DELIVERY_ITEMS: usize = 4096;
+pub(crate) const DELIVERY_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct MeshDelivery {
     pub(super) from_link: LinkId,
     pub(super) peer_label: String,

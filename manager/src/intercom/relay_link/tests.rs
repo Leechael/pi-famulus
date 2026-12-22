@@ -19,9 +19,13 @@ const SOURCE: &str = "pi/sender";
 const FIXTURE_KEY: [u8; 32] = [13; 32];
 
 fn manager(dir: &Path, session: &str) -> (Shared, mpsc::Receiver<LocalPush>) {
+    manager_at(dir, session, NOW)
+}
+
+fn manager_at(dir: &Path, session: &str, now: u64) -> (Shared, mpsc::Receiver<LocalPush>) {
     std::fs::create_dir_all(dir.join("mesh")).unwrap();
     let clock = Clock::manual_for_test();
-    clock.resume_at(NOW);
+    clock.resume_at(now);
     let rt = engine::transport_runtime_on(
         Config {
             state_dir: dir.into(),
@@ -29,6 +33,11 @@ fn manager(dir: &Path, session: &str) -> (Shared, mpsc::Receiver<LocalPush>) {
         },
         clock,
     );
+    let rx = add_session(&rt, session);
+    (rt, rx)
+}
+
+fn add_session(rt: &Shared, session: &str) -> mpsc::Receiver<LocalPush> {
     let (tx, rx) = mpsc::channel(8);
     rt.state.lock().unwrap().sessions.insert(
         session.into(),
@@ -42,7 +51,7 @@ fn manager(dir: &Path, session: &str) -> (Shared, mpsc::Receiver<LocalPush>) {
             idle_since: None,
         },
     );
-    (rt, rx)
+    rx
 }
 
 fn install_mesh(
@@ -99,10 +108,10 @@ fn relay_lane_full_requests_connection_teardown() {
             max_items: 0,
         },
         |_| 1,
-        Arc::new(|_: crate::relay::wire::Deliver| Box::pin(async {})),
+        Arc::new(|_: LaneItem| Box::pin(async {})),
         Arc::new(|_| {}),
     );
-    assert!(enqueue_relay_delivery(&lanes, relay_delivery("lane-full")).is_err());
+    assert!(enqueue_relay_delivery(&lanes, relay_delivery("lane-full"), Slot::default()).is_err());
 }
 
 #[test]
@@ -421,6 +430,7 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
             device: Arc::new(device),
             credential,
             fixture_key: FIXTURE_KEY,
+            ohttp: None,
         })
     };
     let recipient = peer(b.device, bm.as_bytes().to_vec());
@@ -778,4 +788,103 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         "relay replay emitted a direct receipt"
     );
     assert_eq!(receipts().len(), 1, "rejected reopen must not create another receipt");
+}
+
+#[tokio::test]
+async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
+    use crate::relay::{http_api, tests::ohttp_wire::OhttpFixture};
+    const OTHER: &str = "pi/other";
+    const BACKLOG: usize = 300;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let mut fixture =
+            OhttpFixture::start_with(Default::default(), crate::relay::policy::InNetwork).await;
+        let now = fixture.now();
+        let (a, am) = fixture.add_member("lane-sender");
+        let (b, bm) = fixture.add_member("lane-recipient");
+        let at = |session: &str, spki: &[u8]| format!("{session}@{}", identity::fingerprint(spki));
+        let target_route = at(TARGET, b.device.spki());
+        let other_route = at(OTHER, b.device.spki());
+        let source_route = at(SOURCE, a.device.spki());
+        let (tx_mgr, mut tx_plugin) = manager_at(&fixture.temp.0.join("tx"), SOURCE, now);
+        let (rx_mgr, mut stuck) = manager_at(&fixture.temp.0.join("rx"), TARGET, now);
+        let mut other = add_session(&rx_mgr, OTHER);
+        let hop = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let peer = |device, credential, streaming| {
+            Arc::new(Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: fixture.mesh.authority.root_spki().to_vec(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: FIXTURE_KEY,
+                ohttp: Some((hop.clone(), streaming)),
+            })
+        };
+        let receiver = attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec(), "chunked"))
+            .await
+            .unwrap();
+        let sender = attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec(), "poll"))
+            .await
+            .unwrap();
+        sender.refresh().await.unwrap();
+        receiver.refresh().await.unwrap();
+        // The target takes the first message and never confirms it.
+        for index in 0..BACKLOG {
+            // The relay delivers in the order of its own clock.
+            fixture.clock.manual().unwrap().advance(1);
+            let sent = tx_mgr
+                .send(
+                    SOURCE,
+                    &target_route,
+                    &format!("body {index}"),
+                    "",
+                    "bypass",
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent["authority"], "relay", "{sent}");
+        }
+        let first = next(&mut stuck).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // A link that gave up over a full lane no longer serves commands.
+        assert!(receiver.refresh().await.is_ok(), "the relay link ended");
+        // Other sessions and receipts pass the stuck one.
+        tx_mgr
+            .send(SOURCE, &other_route, "past", "", "bypass")
+            .await
+            .unwrap();
+        let passed = next(&mut other).await;
+        assert_eq!(passed.value["body"], "past");
+        passed.written.unwrap().send(Ok(())).unwrap();
+        let reply = rx_mgr
+            .send(OTHER, &source_route, "reply", "", "bypass")
+            .await
+            .unwrap();
+        let got = next(&mut tx_plugin).await;
+        got.written.unwrap().send(Ok(())).unwrap();
+        let mid = str_field(&reply, "message_id").to_owned();
+        tokio::time::timeout(BUDGET, async {
+            while rx_mgr.state.lock().unwrap().messages[&mid].status != "delivered" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a receipt must pass the stuck session");
+        // Once the session recovers, everything arrives once and in order.
+        let mut push = first;
+        for index in 0..BACKLOG {
+            assert_eq!(push.value["body"], format!("body {index}"));
+            push.written.unwrap().send(Ok(())).unwrap();
+            if index + 1 == BACKLOG {
+                break;
+            }
+            push = next(&mut stuck).await;
+        }
+        assert!(receiver.refresh().await.is_ok());
+        receiver.stop().await;
+        sender.stop().await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
 }

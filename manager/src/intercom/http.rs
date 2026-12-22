@@ -1737,7 +1737,7 @@ mod tests {
         );
         let peer = |device, credential| Arc::new(relay_link::Peer {
             addr: fixture.addr, pin: fixture.pin, root: root.clone(),
-            device: Arc::new(device), credential, fixture_key: [41; 32],
+            device: Arc::new(device), credential, fixture_key: [41; 32], ohttp: None,
         });
         let advertised = relay_link::attach(
             &remote,

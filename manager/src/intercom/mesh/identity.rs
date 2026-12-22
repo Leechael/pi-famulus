@@ -2329,6 +2329,7 @@ pub struct InviteHints {
     pub relay_transport: Option<String>,
     pub relay_ohttp_relay: Option<String>,
     pub relay_ohttp_gateway: Option<String>,
+    pub relay_ohttp_streaming: Option<String>,
 }
 
 pub fn encode_invite_peer(addr: &str, fp: &str, name: &str) -> String {
@@ -2340,7 +2341,7 @@ pub fn encode_invite_relay(url: &str, pin: &str) -> String {
 }
 
 pub fn encode_invite_relay_transport(url: &str, pin: &str, transport: &str) -> String {
-    encode_invite_relay_full(url, pin, transport, None, None)
+    encode_invite_relay_full(url, pin, transport, None, None, None)
 }
 
 pub fn encode_invite_relay_full(
@@ -2349,6 +2350,7 @@ pub fn encode_invite_relay_full(
     transport: &str,
     ohttp_relay: Option<&str>,
     ohttp_gateway: Option<&str>,
+    ohttp_streaming: Option<&str>,
 ) -> String {
     if transport == "rpk" {
         return format!("relay:{url}#{pin}");
@@ -2358,9 +2360,15 @@ pub fn encode_invite_relay_full(
         if let Some(r) = ohttp_relay {
             s.push('|');
             s.push_str(r);
-            if let Some(g) = ohttp_gateway {
+            // `auto` is the joiner's default; older joiners ignore the field.
+            let streaming = ohttp_streaming.filter(|mode| *mode != "auto");
+            if ohttp_gateway.is_some() || streaming.is_some() {
                 s.push('|');
-                s.push_str(g);
+                s.push_str(ohttp_gateway.unwrap_or(""));
+            }
+            if let Some(mode) = streaming {
+                s.push('|');
+                s.push_str(mode);
             }
         }
     }
@@ -2391,6 +2399,9 @@ pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
                 let transport = parts.next();
                 let ohttp_relay = parts.next().filter(|s| !s.is_empty());
                 let ohttp_gateway = parts.next().filter(|s| !s.is_empty());
+                let ohttp_streaming = parts
+                    .next()
+                    .filter(|mode| matches!(*mode, "auto" | "chunked" | "poll"));
                 if !url.is_empty() && is_fingerprint(pin) {
                     hints.relay = Some((url.to_string(), pin.to_ascii_lowercase()));
                     hints.relay_transport = transport
@@ -2399,6 +2410,7 @@ pub fn parse_invite_hints(entries: &[String]) -> InviteHints {
                     if hints.relay_transport.as_deref() == Some("ohttp") {
                         hints.relay_ohttp_relay = ohttp_relay.map(str::to_string);
                         hints.relay_ohttp_gateway = ohttp_gateway.map(str::to_string);
+                        hints.relay_ohttp_streaming = ohttp_streaming.map(str::to_string);
                     }
                 }
             }
@@ -2868,6 +2880,7 @@ fn commit_identity_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), Iden
 
 /// Atomically write inside an existing identity directory while holding its registry lock.
 pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    #[cfg(unix)]
     let dir = path.parent().ok_or(IdentityError::Io)?;
     #[cfg(unix)]
     {
@@ -2875,6 +2888,16 @@ pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> Result<(), IdentityErr
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|_| IdentityError::Io)?;
     }
+    write_private_file(path, bytes)
+}
+
+/// Atomically writes an owner-only file without touching the permissions of a
+/// directory that may be shared with other services.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    let dir = match path.parent().ok_or(IdentityError::Io)? {
+        dir if dir.as_os_str().is_empty() => Path::new("."),
+        dir => dir,
+    };
     let tmp = dir.join(format!(".mesh-{}.tmp", uuid::Uuid::new_v4()));
     if let Err(error) = write_new_synced_file(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);

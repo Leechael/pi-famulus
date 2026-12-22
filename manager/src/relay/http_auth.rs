@@ -1,18 +1,24 @@
-//! Per-request Ed25519 authentication and bounded O(1) replay guard for HTTP v2 / OHTTP.
+//! Per-request Ed25519 authentication and bounded replay guard for HTTP v2 / OHTTP.
 
 use super::config::RelayIdentity;
 use crate::intercom::mesh::identity::DeviceIdentity;
 use crate::intercom::mesh::{handshake, identity};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
-pub(crate) const REQ_DOMAIN: &[u8] = b"pi-famulus/relay/http-req/v1";
+pub(crate) const REQ_DOMAIN: &[u8] = b"pi-famulus/relay/http-req/v2";
 pub(crate) const RES_DOMAIN: &[u8] = b"pi-famulus/relay/http-res/v1";
 pub(crate) const STREAM_ITEM_DOMAIN: &[u8] = b"pi-famulus/relay/http-stream-item/v1";
 pub(crate) const NONCE_LEN: usize = 16;
 pub(crate) const CLOCK_SKEW_MS: u64 = identity::SKEW_MS;
-const PER_DEVICE_REPLAY_CAP: usize = 2_048;
-const GLOBAL_REPLAY_CAP: usize = 65_536;
+/// A nonce is remembered for up to five minutes when clocks agree. The manager's
+/// fixed timers alone make about 8 requests/s with a plaintext endpoint and a
+/// pending endpoint receipt; messages, acks and receives come on top. This
+/// allows a sustained 54 requests/s per device.
+const PER_DEVICE_REPLAY_CAP: usize = 16_384;
+/// 27 requests/s for each of 128 admitted devices, at roughly 100 bytes a nonce.
+const GLOBAL_REPLAY_CAP: usize = 1_048_576;
 
 pub(crate) fn random_nonce() -> Result<[u8; NONCE_LEN], ()> {
     let mut nonce = [0_u8; NONCE_LEN];
@@ -51,6 +57,7 @@ pub(crate) fn request_transcript(
     body_digest: &[u8; 32],
     presentation_kind: &str,
     mesh_root: bool,
+    lease: &str,
 ) -> Option<Vec<u8>> {
     let mut t = Vec::new();
     put_len(&mut t, relay_pin)?;
@@ -63,6 +70,7 @@ pub(crate) fn request_transcript(
     put_len(&mut t, body_digest)?;
     put_len(&mut t, presentation_kind.as_bytes())?;
     t.push(u8::from(mesh_root));
+    put_len(&mut t, lease.as_bytes())?;
     Some(t)
 }
 
@@ -103,6 +111,7 @@ pub(crate) fn sign_request(
     body: &[u8],
     presentation_kind: &str,
     mesh_root: bool,
+    lease: &str,
 ) -> Result<[u8; 64], ()> {
     let transcript = request_transcript(
         relay_pin,
@@ -115,6 +124,7 @@ pub(crate) fn sign_request(
         &sha256(body),
         presentation_kind,
         mesh_root,
+        lease,
     )
     .ok_or(())?;
     device
@@ -135,6 +145,7 @@ pub(crate) fn verify_request(
     body: &[u8],
     presentation_kind: &str,
     mesh_root: bool,
+    lease: &str,
     signature: &[u8],
 ) -> bool {
     let Some(transcript) = request_transcript(
@@ -148,6 +159,7 @@ pub(crate) fn verify_request(
         &sha256(body),
         presentation_kind,
         mesh_root,
+        lease,
     ) else {
         return false;
     };
@@ -210,8 +222,20 @@ pub(crate) fn decode_b64(value: &str) -> Option<Vec<u8>> {
     handshake::base64_decode(value)
 }
 
-/// Bounded in-memory replay cache keyed by `(device_id, nonce)` with O(1)
-/// amortized expiry eviction and per-device quotas so one abusive peer cannot
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    Fresh,
+    /// Seen before, or outside the accepted clock window. Says nothing about
+    /// the device's membership.
+    Rejected,
+    /// The quota is used up; the request may be retried later.
+    Exhausted,
+}
+
+type NonceKey = [u8; 16];
+
+/// Bounded in-memory replay cache of `(device_id, nonce)` digests, evicted in
+/// order of expiry, and per-device quotas so one abusive peer cannot
 /// exhaust the global cache.
 pub(crate) struct ReplayGuard {
     inner: std::sync::Mutex<ReplayInner>,
@@ -220,9 +244,15 @@ pub(crate) struct ReplayGuard {
 }
 
 struct ReplayInner {
-    queue: VecDeque<(u64, String, [u8; NONCE_LEN])>,
-    seen: HashMap<(String, [u8; NONCE_LEN]), u64>,
-    counts: HashMap<String, usize>,
+    /// Ordered by expiry: clocks differ, so arrival order is not enough.
+    expiry: BTreeMap<(u64, NonceKey), Arc<str>>,
+    seen: HashSet<NonceKey>,
+    counts: HashMap<Arc<str>, usize>,
+}
+
+fn nonce_key(device_id: &str, nonce: &[u8; NONCE_LEN]) -> NonceKey {
+    let digest = sha256(&[nonce.as_slice(), device_id.as_bytes()].concat());
+    digest[..16].try_into().expect("16-byte digest prefix")
 }
 
 impl ReplayGuard {
@@ -233,8 +263,8 @@ impl ReplayGuard {
     pub(crate) fn with_caps(per_device_cap: usize, global_cap: usize) -> Self {
         Self {
             inner: std::sync::Mutex::new(ReplayInner {
-                queue: VecDeque::new(),
-                seen: HashMap::new(),
+                expiry: BTreeMap::new(),
+                seen: HashSet::new(),
                 counts: HashMap::new(),
             }),
             per_device_cap,
@@ -248,46 +278,46 @@ impl ReplayGuard {
         nonce: [u8; NONCE_LEN],
         ts_ms: u64,
         now_ms: u64,
-    ) -> bool {
+    ) -> Replay {
         if ts_ms.abs_diff(now_ms) > CLOCK_SKEW_MS {
-            return false;
+            return Replay::Rejected;
         }
         let Ok(mut inner) = self.inner.lock() else {
-            return false;
+            return Replay::Exhausted;
         };
         inner.gc(now_ms);
-        let key = (device_id.to_string(), nonce);
-        if inner.seen.contains_key(&key) {
-            return false;
+        let key = nonce_key(device_id, &nonce);
+        if inner.seen.contains(&key) {
+            return Replay::Rejected;
         }
-        if inner.seen.len() >= self.global_cap {
-            return false;
+        let (device, count) = match inner.counts.get_key_value(device_id) {
+            Some((device, count)) => (Arc::clone(device), *count),
+            None => (Arc::from(device_id), 0),
+        };
+        if inner.seen.len() >= self.global_cap || count >= self.per_device_cap {
+            return Replay::Exhausted;
         }
-        let dev_count = inner.counts.get(device_id).copied().unwrap_or(0);
-        if dev_count >= self.per_device_cap {
-            return false;
-        }
-        let expires = ts_ms.saturating_add(CLOCK_SKEW_MS);
-        inner.seen.insert(key.clone(), expires);
-        *inner.counts.entry(key.0.clone()).or_insert(0) += 1;
-        inner.queue.push_back((expires, key.0, key.1));
-        true
+        inner.seen.insert(key);
+        inner.counts.insert(Arc::clone(&device), count + 1);
+        inner
+            .expiry
+            .insert((ts_ms.saturating_add(CLOCK_SKEW_MS), key), device);
+        Replay::Fresh
     }
 }
 
 impl ReplayInner {
     fn gc(&mut self, now_ms: u64) {
-        while let Some((expires, _, _)) = self.queue.front() {
-            if *expires >= now_ms {
+        while let Some(entry) = self.expiry.first_entry() {
+            if entry.key().0 >= now_ms {
                 break;
             }
-            let (_, device, nonce) = self.queue.pop_front().unwrap();
-            if self.seen.remove(&(device.clone(), nonce)).is_some() {
-                if let Some(count) = self.counts.get_mut(&device) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.counts.remove(&device);
-                    }
+            let ((_, key), device) = entry.remove_entry();
+            self.seen.remove(&key);
+            if let Some(count) = self.counts.get_mut(&device) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.counts.remove(&device);
                 }
             }
         }
@@ -325,6 +355,7 @@ mod tests {
             body,
             "",
             false,
+            "lease-1",
         )
         .unwrap();
         assert!(verify_request(
@@ -339,6 +370,7 @@ mod tests {
             body,
             "",
             false,
+            "lease-1",
             &sig
         ));
         // Flipped mesh_root, method, path, member, or body all fail.
@@ -354,6 +386,7 @@ mod tests {
             body,
             "",
             true,
+            "lease-1",
             &sig
         ));
         assert!(!verify_request(
@@ -368,6 +401,7 @@ mod tests {
             body,
             "",
             false,
+            "lease-1",
             &sig
         ));
         assert!(!verify_request(
@@ -382,6 +416,7 @@ mod tests {
             body,
             "",
             false,
+            "lease-1",
             &sig
         ));
         assert!(!verify_request(
@@ -396,26 +431,74 @@ mod tests {
             body,
             "",
             false,
+            "lease-1",
+            &sig
+        ));
+        assert!(!verify_request(
+            device.spki(),
+            &pin,
+            "POST",
+            "/relay/v2/rpc",
+            "root-fp",
+            member,
+            1_000,
+            &nonce,
+            body,
+            "",
+            false,
+            "lease-2",
             &sig
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn replay_guard_enforces_per_device_cap_and_evicts() {
-        let guard = ReplayGuard::with_caps(2, 10);
+    fn replay_guard_separates_replays_from_exhausted_quota() {
+        let guard = ReplayGuard::with_caps(2, 3);
         let now = 10_000_000;
-        assert!(guard.accept("dev-a", [1; 16], now, now));
-        assert!(!guard.accept("dev-a", [1; 16], now, now));
-        assert!(guard.accept("dev-a", [2; 16], now, now));
-        // Per-device cap stops dev-a, but dev-b is unaffected.
-        assert!(!guard.accept("dev-a", [3; 16], now, now));
-        assert!(guard.accept("dev-b", [3; 16], now, now));
-        // After expiry window elapses, dev-a can send again.
+        assert_eq!(guard.accept("dev-a", [1; 16], now, now), Replay::Fresh);
+        assert_eq!(guard.accept("dev-a", [1; 16], now, now), Replay::Rejected);
+        assert_eq!(guard.accept("dev-a", [2; 16], now, now), Replay::Fresh);
+        // The per-device cap stops dev-a, but a replay is still a replay.
+        assert_eq!(guard.accept("dev-a", [3; 16], now, now), Replay::Exhausted);
+        assert_eq!(guard.accept("dev-a", [2; 16], now, now), Replay::Rejected);
+        // The same nonce from another device is unrelated.
+        assert_eq!(guard.accept("dev-b", [1; 16], now, now), Replay::Fresh);
+        // The global cap bounds everyone.
+        assert_eq!(guard.accept("dev-b", [2; 16], now, now), Replay::Exhausted);
+        // After the window elapses, dev-a can send again.
         let later = now + CLOCK_SKEW_MS + 1;
-        assert!(guard.accept("dev-a", [4; 16], later, later));
-        // Skewed timestamps fail.
-        assert!(!guard.accept("dev-a", [5; 16], later + CLOCK_SKEW_MS + 1, later));
+        assert_eq!(guard.accept("dev-a", [4; 16], later, later), Replay::Fresh);
+        let skewed = later + CLOCK_SKEW_MS + 1;
+        assert_eq!(
+            guard.accept("dev-a", [5; 16], skewed, later),
+            Replay::Rejected
+        );
+    }
+
+    #[test]
+    fn one_fast_clock_does_not_delay_the_expiry_of_other_nonces() {
+        let guard = ReplayGuard::with_caps(8, 2);
+        let now = 10_000_000;
+        assert_eq!(
+            guard.accept("fast", [1; 16], now + CLOCK_SKEW_MS, now),
+            Replay::Fresh
+        );
+        assert_eq!(guard.accept("exact", [1; 16], now, now), Replay::Fresh);
+        let later = now + CLOCK_SKEW_MS + 1;
+        assert_eq!(guard.accept("exact", [2; 16], later, later), Replay::Fresh);
+    }
+
+    #[test]
+    fn replay_quota_covers_a_busy_device_for_the_whole_window() {
+        let guard = ReplayGuard::new();
+        // 25 requests/s for ten minutes.
+        for index in 0..15_000_u64 {
+            let now = 10_000_000 + index * 40;
+            let mut nonce = [0; 16];
+            nonce[..8].copy_from_slice(&index.to_be_bytes());
+            assert_eq!(guard.accept("busy", nonce, now, now), Replay::Fresh);
+        }
     }
 
     #[test]

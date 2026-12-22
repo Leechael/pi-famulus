@@ -15,7 +15,7 @@ use crate::intercom::mesh::handshake::base64_encode;
 #[cfg(test)]
 use crate::relay::client::ValidatedDelivery;
 use crate::relay::{
-    client::Client,
+    client::{Client, Slot},
     directory::{Directory, Target},
     manifest::{self, Invalid, Publisher},
     store::recipient_receipt::{Binding, Status},
@@ -50,6 +50,8 @@ pub(crate) struct Peer {
     pub(crate) credential: Vec<u8>,
     // A harness-provisioned shared fixture key, not a production key agreement.
     pub(crate) fixture_key: [u8; 32],
+    /// OHTTP relay URL and streaming mode instead of the pinned WebSocket.
+    pub(crate) ohttp: Option<(String, &'static str)>,
 }
 
 struct LinkConfig {
@@ -175,8 +177,25 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
     }
     let admission = Admitting(rt);
     let p = &handle.config;
-    let mut client =
-        Client::connect(peer.addr, peer.pin, &p.root, &p.device, &p.credential).await?;
+    let mut client = match &peer.ohttp {
+        None => Client::connect(peer.addr, peer.pin, &p.root, &p.device, &p.credential).await?,
+        Some((hop, streaming)) => {
+            let url = format!("http://{}/relay/v2", peer.addr);
+            Client::dial_ohttp_for_test(
+                &reqwest::Url::parse(&url).map_err(|_| Invalid)?,
+                peer.pin,
+                &p.root,
+                p.device.clone(),
+                &p.credential,
+                false,
+                hop,
+                None,
+                streaming,
+            )
+            .await
+            .map_err(|_| Invalid)?
+        }
+    };
     publish(rt, &handle, &mut client).await?;
     list(rt, &handle, &mut client).await?;
     if !handle.active_config(rt) {
@@ -326,9 +345,11 @@ async fn drive(
                     None => break,
                 },
                 push = client.next_event() => match push? {
-                    Some(Push::Deliver(deliver)) => enqueue_relay_delivery(&deliveries, deliver)?,
-                    Some(Push::Receipt(receipt)) => project(&rt, &handle, receipt).await,
-                    Some(Push::AuthorityRequest(req)) => {
+                    Some((Push::Deliver(deliver), slot)) => {
+                        enqueue_relay_delivery(&deliveries, deliver, slot)?
+                    }
+                    Some((Push::Receipt(receipt), _)) => project(&rt, &handle, receipt).await,
+                    Some((Push::AuthorityRequest(req), _)) => {
                         handle_authority_request(&rt, &mut client, req).await?;
                     }
                     None => {}
@@ -549,15 +570,25 @@ fn log_relay_rejection(deliver: &crate::relay::wire::Deliver, reason: &str) {
     );
 }
 
+/// The slot keeps the delivery in the client's receive window until its worker
+/// has settled it.
+type LaneItem = (crate::relay::wire::Deliver, Slot);
+
 fn enqueue_relay_delivery(
-    deliveries: &super::delivery::Lanes<crate::relay::wire::Deliver>,
+    deliveries: &super::delivery::Lanes<LaneItem>,
     deliver: crate::relay::wire::Deliver,
+    slot: Slot,
 ) -> Result<(), Invalid> {
     let target = deliver.routing.to_session.clone();
-    deliveries.push(&target, deliver).map_err(|deliver| {
-        log_relay_rejection(&deliver, "delivery lane full; reconnecting to release claim");
-        Invalid
-    })
+    deliveries
+        .push(&target, (deliver, slot))
+        .map_err(|(deliver, _)| {
+            log_relay_rejection(
+                &deliver,
+                "delivery lane full; reconnecting to release claim",
+            );
+            Invalid
+        })
 }
 
 fn relay_delivery_failed(failed: Option<()>) -> Result<(), Invalid> {
@@ -570,20 +601,18 @@ fn relay_delivery_failed(failed: Option<()>) -> Result<(), Invalid> {
 fn relay_lanes(
     rt: &Shared,
     handle: &Handle,
-) -> (
-    super::delivery::Lanes<crate::relay::wire::Deliver>,
-    mpsc::Receiver<()>,
-) {
+) -> (super::delivery::Lanes<LaneItem>, mpsc::Receiver<()>) {
     let rt = rt.clone();
     let handle = handle.clone();
     let (failed, failures) = mpsc::channel(1);
     let lanes = super::delivery::session_lanes(
-        |deliver| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
-        Arc::new(move |deliver| {
+        |(deliver, _)| serde_json::to_vec(deliver).map_or(usize::MAX, |bytes| bytes.len()),
+        Arc::new(move |(deliver, slot)| {
             let rt = rt.clone();
             let handle = handle.clone();
             let failed = failed.clone();
             Box::pin(async move {
+                let _slot = slot;
                 // No reservation until a worker takes the item. Full or
                 // abandoned queues leave relay ciphertext eligible to retry.
                 if !handle.active_config(&rt) {

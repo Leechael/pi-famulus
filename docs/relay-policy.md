@@ -29,14 +29,40 @@ are created with mode `0600` or stricter. Secure any existing SQLite sidecar
 files to owner-only access, too. Limits are required and can be lowered from
 the values shown. Default `transport` is `rpk`: TLS 1.3 raw public keys with hybrid post-quantum key exchange (`X25519MLKEM768`, `0x11ec`) preferred and automatic `X25519` fallback for classical peers. Set `transport` to `proxy` or `dual` to accept standard HTTPS WebSocket behind Cloudflare Proxy, `cloudflared` Tunnel, Caddy, or Nginx. `http_bind` defaults to loopback (`127.0.0.1:7444`); a non-loopback HTTP bind requires `allow_non_loopback_http`. Reverse-proxy identity headers are never trusted; the client still pins the origin Relay `spki_pin` with an application-layer Ed25519 challenge.
 
-Setting `ohttp_gateway: true` (CLI `--ohttp-gateway`; forbidden with `transport: "rpk"`) enables the origin OHTTP Gateway alongside the plain HTTP v2 endpoints (`/relay/v2/{rpc,stream,poll,ack}`):
+Setting `ohttp_gateway: true` (CLI `--ohttp-gateway`; forbidden with `transport: "rpk"`) enables the origin OHTTP Gateway alongside the plain HTTP v2 endpoints (`/relay/v2/{open,rpc,stream,poll,ack}`):
 
 - `GET /.well-known/ohttp-gateway` serves the RFC 9458 `application/ohttp-keys` list persisted in `ohttp-keys.bin` (mode `0600`).
-- `POST /ohttp` decapsulates RFC 9458 (`message/ohttp-req`, max **1 MiB**) and Chunked OHTTP (`message/ohttp-chunked-req`, max **5 MiB**, sealed chunks **16 KiB** max) BHTTP requests and routes only `POST /relay/v2/{rpc,stream,poll,ack}`.
+- `POST /ohttp` decapsulates RFC 9458 (`message/ohttp-req`, max **1 MiB**) and Chunked OHTTP (`message/ohttp-chunked-req`, max **5 MiB**, sealed chunks **16 KiB** max) BHTTP requests and routes only `POST /relay/v2/{open,rpc,stream,poll,ack}`.
 - **Topology A** (self-hosted gateway behind an oblivious relay): `Client -> Cloudflare OHTTP Relay -> Self-hosted Relay (/ohttp)`.
 - **Topology B** (edge gateway in front of origin HTTP v2): `Client -> non-CF OHTTP Relay -> Cloudflare OHTTP Gateway -> Self-hosted Relay (/relay/v2/*)`. Note: Cloudflare OHTTP Gateway rejects traffic relayed from Cloudflare's own OHTTP Relay, so Topology B requires a non-Cloudflare relay hop.
 
-HTTP v2 / OHTTP authenticates every request with Ed25519 signatures bound to `spki_pin`, method, path, timestamp, nonce, and body digest, protected by a bounded replay cache and short-TTL leases backed by the existing SQLite `ConnectionLease` table with explicit `/relay/v2/ack` (or piggybacked `acks`) confirmation.
+HTTP v2 / OHTTP authenticates every request with Ed25519 signatures bound to `spki_pin`, method, path, timestamp, nonce, body digest, and lease, protected by a bounded replay cache. Refusals the relay signs mean what they say; an unsigned status can come from any hop or gateway, so the client treats it as a connection problem and never as a verdict on its membership:
+
+- `401` / `403`: the credential was refused. The client waits several minutes before it dials again.
+- `409`: the lease ended (see below).
+- `425`: the timestamp is more than five minutes off, or the request was already seen. The relay did not carry out this copy. An RPC refused this way ends the session and the client reconnects; a refused receive is tried again, and the client reconnects if none succeeds for 45 seconds. If a connection attempt is refused this way, the link status tells the user to check the clock.
+- `429`: the device is over its request quota and nothing was carried out. The client repeats the RPC with a growing delay until the RPC's own deadline (five seconds), then reconnects.
+- `503`: the relay is busy.
+
+With `--ohttp-streaming auto` the client streams and falls back to polling when the path cannot stream. `415` and `501` cause that at once, other refusals such as `400` or `404` at the second one. Errors that may pass (`429`, `5xx`, timeouts, broken replies) have to last for 5 seconds, or for 15 seconds once streaming has worked in this session. If the path swallows streams without an answer, noticing takes the client's 35-second request timeout. While polling, the client tries a short stream after 5 minutes, then after 10, up to once an hour, and streams again if it works. Only statuses that the relay did not sign count here.
+
+One lease is one client session, backed by the existing SQLite `ConnectionLease` table. `POST /relay/v2/open` starts it, ends any earlier HTTP or WebSocket session of that device, and returns the lease id that every other request must carry in `x-relay-lease`. A lease ends after 60 seconds without requests, on relay restart, or when the device connects elsewhere. Requests naming an ended lease get a signed `409`; the client must open a new one and republish its snapshot. Items are confirmed through `/relay/v2/ack` or the `acks` of the next receive. Anything unconfirmed when the next `poll` or `stream` starts is delivered again, so recipients must tolerate duplicates.
+
+A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveries beyond that stay queued at the relay, while receipts and authority requests still arrive. The manager uses this so that sessions that stopped reading can neither overflow its queues and force a reconnect nor keep other sessions from receiving: one is paused at 128 unsettled deliveries or 4 MiB, and at 16 or 1 MiB once half of the manager's queue space is taken.
+
+Limits of the HTTP listener:
+
+- At most `2 * (admitted + handshakes)` connections that are not doing authenticated work. A new one beyond that closes the oldest such connection instead of being refused. Upgraded WebSockets, running requests, waiting receives, and the protected answers described below do not count.
+- A request body has to arrive within 5 seconds and takes no request slot meanwhile. A complete request waits at most 2 seconds for a slot, then gets `503`. Bodies and unsent whole responses share 64 MiB; beyond that the oldest unfinished uploads and unprotected responses are dropped. A body stops counting once the relay has decoded it, so a waiting receive holds none of this.
+- The answer to an admitted request is safe from being closed that way until it is sent, because the request may already have taken effect. This covers at most 8 answers and 6 MiB per device, and 32 MiB in total. Answers beyond that are sent too, but may be dropped when the listener is full. Receives have their own limit below.
+- The decoded body of anything but an RPC may have at most 64 KiB, otherwise the relay answers `413`. That fits 512 acks and 64 paused sessions.
+- `/relay/v2/*` requests without a current credential and timestamp are refused before their body is read.
+- A connection whose peer accepts no data for 10 seconds while some is waiting is closed. Idle WebSockets and streams are not affected.
+- One current `poll` or `stream` per lease, and at most 4 per device including responses not fully read. Unsent deliveries over HTTP use at most half of the relay's delivery memory, so WebSocket clients keep the rest.
+- At most 32 first-credential or renewal requests wait for a mesh root, 16 per root and 2 per device.
+- Live HTTP sessions count against `admitted`.
+
+These limits keep the relay usable during a flood of unauthenticated connections, but they do not stop one. An attacker who opens connections faster than real requests complete still displaces some of them, and invalid OHTTP requests cost the relay decryption time. Put a proxy with connection and rate limits in front of a public listener.
 
 Provision a dedicated Ed25519 PKCS#8 DER TLS key and keep it across restarts
 (e.g. `umask 077; openssl genpkey -algorithm ED25519 -outform DER -out relay.pkcs8`).

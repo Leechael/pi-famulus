@@ -750,6 +750,46 @@ async fn delivery_lanes_charge_the_full_encoded_frame_and_cap_global_items() {
 }
 
 #[tokio::test]
+async fn a_finished_lane_makes_room_while_every_worker_is_busy() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let wait = gate.clone();
+    let lanes = Lanes::new(
+        LaneCaps {
+            workers: 1,
+            per_key: 8,
+            keys: 2,
+            budget: usize::MAX,
+            max_items: usize::MAX,
+        },
+        |_: &&str| 1,
+        std::sync::Arc::new(move |item: &str| {
+            let wait = wait.clone();
+            Box::pin(async move {
+                match item {
+                    // Long enough for the next worker to queue for the permit.
+                    "quick" => tokio::time::sleep(Duration::from_millis(100)).await,
+                    "stuck" => drop(wait.acquire().await),
+                    _ => {}
+                }
+            })
+        }),
+        std::sync::Arc::new(|_: Vec<&str>| {}),
+    );
+    lanes.push("pi/quick", "quick").unwrap();
+    lanes.push("pi/stuck", "stuck").unwrap();
+    let freed = async {
+        while lanes.push("pi/next", "next").is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), freed)
+        .await
+        .expect("a lane without work still counted");
+    gate.close();
+    lanes.shutdown().await;
+}
+
+#[tokio::test]
 async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() {
     let rt = transport_runtime(Config::default());
     // A dead writer for generation 1: the frame cannot be delivered and must

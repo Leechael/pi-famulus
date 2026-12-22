@@ -13,6 +13,7 @@ pub(in crate::relay) struct Faults {
     pub(in crate::relay) ready_write: Pause,
     pub(in crate::relay) delivery_candidates: Pause,
     pub(in crate::relay) claim_delivery: Pause,
+    pub(in crate::relay) authorize_outbound: Pause,
     pub(in crate::relay) receipt_candidates: Pause,
     pub(in crate::relay) receipt_candidate_calls: AtomicU64,
 }
@@ -36,6 +37,7 @@ pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
             " AND messages.expires_at_ms > ?3
                AND messages.delivery_claim_generation IS NULL
                AND (messages.created_at_ms, messages.message_id, messages.origin_device_id) > (?4, ?5, ?6)
+               AND messages.to_session_id NOT IN (SELECT value FROM json_each(?8))
              ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?7",
         )
     } else {
@@ -49,6 +51,7 @@ pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
             undelivered_statuses!(),
             " AND messages.expires_at_ms > ?3
                AND messages.delivery_claim_generation IS NULL
+               AND messages.to_session_id NOT IN (SELECT value FROM json_each(?5))
              ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
         )
     }
@@ -238,12 +241,15 @@ impl RelayStore {
         &self.db
     }
 
+    /// `paused` names sessions whose messages stay out of the page.
     pub(in crate::relay) async fn delivery_candidates(
         &self,
         lease: &ConnectionLease,
         after: Option<DeliveryCandidate>,
+        paused: &[String],
     ) -> Result<Vec<DeliveryCandidate>, StoreError> {
         let lease = lease.clone();
+        let paused = serde_json::to_string(paused).map_err(|_| StoreError::InvalidInput)?;
         let (after_created, after_message, after_origin) = match after {
             Some(candidate) => (
                 Some(checked_i64(candidate.created_at_ms)?),
@@ -258,12 +264,12 @@ impl RelayStore {
                 Some(after_created) => query_delivery_candidates(
                     tx, delivery_candidates_sql(true),
                     params![lease.tenant_id, lease.device_id, now, after_created, after_message,
-                        after_origin, sqlite_limit(DELIVERY_POLICY_PAGE)],
+                        after_origin, sqlite_limit(DELIVERY_POLICY_PAGE), paused],
                 ),
                 None => query_delivery_candidates(
                     tx, delivery_candidates_sql(false),
                     params![lease.tenant_id, lease.device_id, now,
-                        sqlite_limit(DELIVERY_POLICY_PAGE)],
+                        sqlite_limit(DELIVERY_POLICY_PAGE), paused],
                 ),
             }
         })).await;
@@ -482,6 +488,69 @@ impl RelayStore {
         })).await
     }
 
+    /// Return every claim of this lease that was never confirmed as written, so
+    /// the items are offered again. Confirmed deliveries stay claimed until
+    /// the recipient settles them or the lease ends.
+    pub(in crate::relay) async fn release_unconfirmed(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<(), StoreError> {
+        let lease = lease.clone();
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
+            let owner = params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?,
+                lease.nonce.as_slice()];
+            tx.execute(
+                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL
+                 WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL
+                   AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4
+                   AND delivery_written_at_ms IS NULL",
+                owner,
+            ).map_err(map_sql_error)?;
+            // Confirming a receipt clears its claim, so any claim is unconfirmed.
+            tx.execute(
+                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL
+                 WHERE tenant_id = ?1 AND origin_device_id = ?2 AND receipt_claim_generation IS NOT NULL
+                   AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4",
+                owner,
+            ).map_err(map_sql_error)?;
+            Ok(())
+        })).await
+    }
+
+    /// Return one claim that was taken but not handed to a response.
+    pub(in crate::relay) async fn release_claim(
+        &self,
+        lease: &ConnectionLease,
+        token: OutboundToken,
+    ) -> Result<(), StoreError> {
+        let lease = lease.clone();
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
+            let generation = checked_i64(token.generation)?;
+            match token.kind {
+                TokenKind::Delivery => tx.execute(
+                    "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL
+                     WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3
+                       AND to_device_id = ?4 AND delivery_claim_generation = ?5
+                       AND delivery_claim_nonce = ?6 AND delivery_written_at_ms IS NULL",
+                    params![token.tenant_id, token.message_id, token.origin_device_id,
+                        lease.device_id, generation, token.nonce.as_slice()],
+                ),
+                _ => tx.execute(
+                    "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL
+                     WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3 AND id = ?4
+                       AND receipt_claim_generation = ?5 AND receipt_claim_nonce = ?6",
+                    params![token.tenant_id, token.message_id, token.origin_device_id,
+                        token.event_id, generation, token.nonce.as_slice()],
+                ),
+            }.map_err(map_sql_error)?;
+            Ok(())
+        })).await
+    }
+
     /// Recheck immediately before the actor verifies its principal generation
     /// and starts the writer.
     pub(in crate::relay) async fn authorize_outbound(
@@ -489,6 +558,10 @@ impl RelayStore {
         lease: &ConnectionLease,
         token: &OutboundToken,
     ) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        if !self.faults.authorize_outbound.pass().await {
+            return Err(StoreError::Busy);
+        }
         let lease = lease.clone();
         let token = token.clone();
         let clock = self.db.clock.clone();

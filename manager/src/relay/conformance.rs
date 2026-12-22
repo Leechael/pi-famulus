@@ -135,7 +135,7 @@ impl Listener {
             .map_err(|err| match err {
                 DialError::Admission => AdmissionFailure::Rejected,
                 DialError::Pin => AdmissionFailure::Pin,
-                DialError::Transport => AdmissionFailure::Transport,
+                DialError::Transport | DialError::Clock => AdmissionFailure::Transport,
             })
     }
 }
