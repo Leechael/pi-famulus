@@ -37,6 +37,7 @@ pub(crate) struct OhttpFixture {
     pub(crate) temp: TempDir,
     pub(crate) clock: Clock,
     pub(crate) key_ring: KeyRing,
+    pub(super) faults: Arc<Faults>,
 }
 
 impl OhttpFixture {
@@ -85,6 +86,7 @@ impl OhttpFixture {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
         let (obs, _events) = mpsc::channel(64);
+        let faults = Arc::new(Faults::default());
         let task = tokio::spawn(serve::run_proxy_with_ohttp(
             listener,
             identity,
@@ -102,7 +104,7 @@ impl OhttpFixture {
             (
                 Observer {
                     events: Some(obs),
-                    faults: Arc::new(Faults::default()),
+                    faults: faults.clone(),
                     connect_grant_gate: Arc::new(Gate::default()),
                     request_gate: Arc::new(Gate::default()),
                     shutdown_gate: Arc::new(Gate::default()),
@@ -122,6 +124,7 @@ impl OhttpFixture {
             temp,
             clock,
             key_ring,
+            faults,
         }
     }
 

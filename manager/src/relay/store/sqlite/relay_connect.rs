@@ -13,6 +13,7 @@ pub(in crate::relay) struct Faults {
     pub(in crate::relay) ready_write: Pause,
     pub(in crate::relay) delivery_candidates: Pause,
     pub(in crate::relay) claim_delivery: Pause,
+    pub(in crate::relay) authorize_outbound: Pause,
     pub(in crate::relay) receipt_candidates: Pause,
     pub(in crate::relay) receipt_candidate_calls: AtomicU64,
 }
@@ -557,6 +558,10 @@ impl RelayStore {
         lease: &ConnectionLease,
         token: &OutboundToken,
     ) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        if !self.faults.authorize_outbound.pass().await {
+            return Err(StoreError::Busy);
+        }
         let lease = lease.clone();
         let token = token.clone();
         let clock = self.db.clock.clone();

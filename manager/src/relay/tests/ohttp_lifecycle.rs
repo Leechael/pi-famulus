@@ -487,6 +487,20 @@ impl Peer {
         id: &str,
         body: &[u8],
     ) {
+        self.send_for(fixture, client, session, id, body, VALIDITY)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_for(
+        &self,
+        fixture: &OhttpFixture,
+        client: &mut Client,
+        session: &str,
+        id: &str,
+        body: &[u8],
+        lifetime: u64,
+    ) {
         let now = fixture.now();
         let submission = Submission::sign(
             fixture.mesh.authority.root_spki(),
@@ -500,7 +514,7 @@ impl Peer {
                 reply_to: Some(SOURCE.into()),
                 from_mode: "prompting".into(),
                 created_at_ms: now + 1,
-                expires_at_ms: now + VALIDITY + 1,
+                expires_at_ms: now + lifetime + 1,
             },
             body,
         )
@@ -1177,6 +1191,41 @@ async fn raw_recipient(fixture: &mut OhttpFixture, size: usize) -> (Peer, String
         sender.send(fixture, &mut tx, &id, &vec![b'x'; size]).await;
     }
     (target, lease, tx)
+}
+
+#[tokio::test]
+async fn a_message_that_expires_while_it_is_claimed_does_not_use_up_the_receive() {
+    timeout(LONG, async {
+        let mut fixture = start(Options::default()).await;
+        let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+        let mut opened = target.raw(&fixture, "", http_api::OPEN_PATH, b"{}").await;
+        let opened = json_reply(&mut opened).await;
+        let lease = opened["lease"].as_str().unwrap();
+        let snapshot = serde_json::to_vec(&target.snapshot(&fixture)).unwrap();
+        let mut published = target
+            .raw(&fixture, lease, http_api::RPC_PATH, &snapshot)
+            .await;
+        assert_eq!(status(&mut published).await, "200");
+        let mut tx = sender.online(&fixture, &direct, None, "poll").await;
+        sender
+            .send_for(&fixture, &mut tx, TARGET, "a-expires", b"body", 1000)
+            .await;
+        sender.send(&fixture, &mut tx, "b-lasts", b"body").await;
+        let (claimed, authorize) = fixture.faults.authorize_outbound.arm();
+        let body = br#"{"max_deliveries":1,"wait_ms":3000}"#;
+        let mut poll = target.raw(&fixture, lease, http_api::POLL_PATH, body).await;
+        claimed.await.unwrap();
+        fixture.clock.manual().unwrap().advance(2000);
+        authorize.send(true).unwrap();
+        let reply = json_reply(&mut poll).await;
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{reply}");
+        assert!(items[0].to_string().contains("b-lasts"), "{reply}");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

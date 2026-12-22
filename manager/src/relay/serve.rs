@@ -239,7 +239,8 @@ type PrincipalSlot = Mutex<Option<ActorSlot>>;
 struct HttpScan {
     delivery: DeliveryPolicyScan,
     receipt: ReceiptPolicyScan,
-    /// Deliveries this receive may still carry.
+    /// Deliveries this receive may still carry. One that expired between claim
+    /// and authorization was not carried.
     deliveries_left: usize,
     delivered: bool,
     paused: Vec<String>,
@@ -2519,9 +2520,17 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         ) {
             Ok(true) => {
                 let size = http_item_size(&push);
+                // The size is only known after the claim. Handing it back leaves
+                // the message `accepted` with one more attempt, which is also
+                // what a lost response does: nothing depends on the number and
+                // the next receive finds the message again.
                 if room.is_some_and(|room| size > room) {
                     HttpClaim::Done
                 } else if let Some(ack_id) = self.http_leases.register_token(bound, token.clone()) {
+                    if token.kind == super::store::TokenKind::Delivery {
+                        scan.deliveries_left -= 1;
+                        scan.delivered = true;
+                    }
                     let ack_id = Some(ack_id);
                     let item = super::http_api::PollItem { ack_id, push };
                     outgoing.shrink(size);
@@ -2644,8 +2653,6 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                     if let Some(Outbound::Delivery(attempt)) =
                         http_store(tokio::time::timeout(RPC_TIME, claim).await)?
                     {
-                        scan.deliveries_left -= 1;
-                        scan.delivered = true;
                         return Ok(Some((wire::Push::from(&attempt), attempt.token, outgoing)));
                     }
                 }
