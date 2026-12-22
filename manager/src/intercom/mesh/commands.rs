@@ -370,6 +370,7 @@ pub fn invite_with_options(
                 relay.transport(),
                 relay.ohttp_relay(),
                 relay.ohttp_gateway(),
+                Some(relay.ohttp_streaming()),
             ));
         }
     }
@@ -510,6 +511,9 @@ pub fn join_with_home(
                             }
                             if let Some(g) = &hints.relay_ohttp_gateway {
                                 relay["ohttpGateway"] = json!(g);
+                            }
+                            if let Some(mode) = &hints.relay_ohttp_streaming {
+                                relay["ohttpStreaming"] = json!(mode);
                             }
                         }
                     }
@@ -762,8 +766,24 @@ pub fn pubkey(config: &Config, format: &str, out: Option<&Path>) -> Result<Comma
     }
 }
 
-pub fn normalize_relay_url(raw: &str) -> Result<String, String> {
-    normalize_relay_url_for(raw, "rpk")
+/// Changes only the URL of the configured relay, in the form its transport
+/// requires.
+pub fn set_relay_url(
+    messaging: &mut serde_json::Map<String, serde_json::Value>,
+    raw: &str,
+) -> Result<(), String> {
+    let relay = messaging
+        .entry("relay")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("messaging.relay must be a JSON object")?;
+    let transport = relay
+        .get("transport")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("rpk");
+    let url = normalize_relay_url_for(raw, transport)?;
+    relay.insert("url".into(), json!(url));
+    Ok(())
 }
 
 fn normalize_relay_url_for(raw: &str, transport: &str) -> Result<String, String> {
@@ -1863,6 +1883,76 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap()).unwrap();
         assert_eq!(saved_cfg["messaging"]["relay"]["url"], "wss://relay.example.com:7443/relay/v1");
         assert_eq!(saved_cfg["messaging"]["relay"]["key"], pin);
+    }
+
+    #[test]
+    fn joining_by_invite_copies_every_ohttp_relay_setting() {
+        for (gateway, streaming) in [
+            (None, None),
+            (Some("https://gw.example/keys"), None),
+            (None, Some("poll")),
+            (Some("https://gw.example/keys"), Some("chunked")),
+        ] {
+            let (root_home, home) = (temp("ohttp-root"), temp("ohttp-leaf"));
+            relay_set(
+                &root_home,
+                "https://relay.example",
+                &"ab".repeat(32),
+                Some("ohttp"),
+                Some("https://hop.example/"),
+                gateway,
+                streaming,
+            )
+            .unwrap();
+            let configured = |home: &Path| -> serde_json::Value {
+                let path = crate::intercom::config::unified_path(home);
+                let root: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                root["messaging"]["relay"].clone()
+            };
+            let inviter = configured(&root_home);
+            let mut root_config = config_at(&root_home);
+            root_config.relay = serde_json::from_value(json!({"relay": inviter}))
+                .map(|parsed: Config| parsed.relay)
+                .unwrap();
+            create(&root_config, Some("root"), 5_000_000).unwrap();
+            let addr = Some("127.0.0.1:7443");
+            let invite =
+                invite_with_options(&root_config, None, addr, false, false, 5_000_000).unwrap();
+            let token = invite.stdout.trim().to_string();
+            let leaf_config = config_at(&home);
+            join_with_home(Some(&home), &leaf_config, &token, Some("leaf"), 5_000_000).unwrap();
+            assert_eq!(configured(&home), inviter);
+        }
+    }
+
+    #[test]
+    fn changing_the_relay_url_keeps_each_transport_valid() {
+        for (transport, raw, expected) in [
+            (None, "https://new.example", "wss://new.example/relay/v1"),
+            (Some("https"), "new.example", "wss://new.example/relay/v1"),
+            (
+                Some("ohttp"),
+                "https://new.example",
+                "https://new.example/relay/v2",
+            ),
+        ] {
+            let mut relay = json!({"url": "old", "key": "ab".repeat(32)});
+            if let Some(transport) = transport {
+                relay["transport"] = json!(transport);
+            }
+            if transport == Some("ohttp") {
+                relay["ohttpRelay"] = json!("https://hop.example/");
+            }
+            let mut messaging = serde_json::Map::from_iter([("relay".to_string(), relay)]);
+            set_relay_url(&mut messaging, raw).unwrap();
+            assert_eq!(messaging["relay"]["url"], expected);
+            let parsed: Config = serde_json::from_value(messaging.into()).unwrap();
+            assert!(matches!(
+                parsed.relay,
+                Some(crate::intercom::config::RelaySection::Valid(_))
+            ));
+        }
     }
 
     #[test]

@@ -377,13 +377,7 @@ async fn async_main() {
                                 mesh.insert("lanDiscovery".into(), serde_json::json!(b));
                             }
                             "relay.url" => {
-                                let norm = intercom::mesh::commands::normalize_relay_url(&value)?;
-                                let relay = m
-                                    .entry("relay")
-                                    .or_insert_with(|| serde_json::json!({}))
-                                    .as_object_mut()
-                                    .ok_or("messaging.relay must be a JSON object")?;
-                                relay.insert("url".into(), serde_json::json!(norm));
+                                intercom::mesh::commands::set_relay_url(m, &value)?;
                             }
                             "relay.key" => {
                                 let pin = value.trim().to_ascii_lowercase();
