@@ -12,8 +12,8 @@ use crate::relay::serve::Options;
 use crate::relay::store::recipient_receipt::{Binding, Status};
 use crate::relay::submission::{Routing, Submission};
 use crate::relay::wire::{Outcome, Push, Request, VERSION};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -28,19 +28,34 @@ const TARGET: &str = "pi/ohttp-target";
 const SOURCE: &str = "pi/ohttp-source";
 const BYTES: &[u8] = b"ohttp-e2ee-payload";
 
-struct OhttpFixture {
+pub(super) struct OhttpFixture {
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
-    addr: SocketAddr,
-    pin: [u8; 32],
-    mesh: InitializedMesh,
-    temp: TempDir,
+    pub(super) addr: SocketAddr,
+    pub(super) pin: [u8; 32],
+    pub(super) mesh: InitializedMesh,
+    pub(super) temp: TempDir,
     clock: Clock,
-    key_ring: KeyRing,
+    pub(super) key_ring: KeyRing,
 }
 
 impl OhttpFixture {
     async fn start(http_lease_ttl: Option<Duration>) -> Self {
+        Self::start_with(
+            Options {
+                plaintext_endpoints: true,
+                http_lease_ttl,
+                ..Default::default()
+            },
+            super::super::policy::InNetwork,
+        )
+        .await
+    }
+
+    pub(super) async fn start_with<Z: super::super::policy::Authorizer>(
+        options: Options,
+        authorizer: Z,
+    ) -> Self {
         let wall_now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -73,7 +88,7 @@ impl OhttpFixture {
                 super::super::admission::Roots::new(vec![root]).unwrap(),
                 super::super::policy::RelayPolicy::new(
                     super::super::policy::MemberAuthenticator,
-                    super::super::policy::InNetwork,
+                    authorizer,
                     tenants,
                 ),
             ),
@@ -89,11 +104,7 @@ impl OhttpFixture {
                     write_gate: Arc::new(Gate::default()),
                     accept_faults: None,
                 },
-                Options {
-                    plaintext_endpoints: true,
-                    http_lease_ttl,
-                    ..Default::default()
-                },
+                options,
             ),
             stopped,
         ));
@@ -109,19 +120,22 @@ impl OhttpFixture {
         }
     }
 
-    fn origin_url(&self) -> reqwest::Url {
+    pub(super) fn origin_url(&self) -> reqwest::Url {
         reqwest::Url::parse(&format!("http://{}/relay/v2", self.addr)).unwrap()
     }
 
-    fn now(&self) -> u64 {
+    pub(super) fn now(&self) -> u64 {
         self.clock.now_ms()
     }
 
-    fn device_fp(&self) -> String {
+    pub(super) fn device_fp(&self) -> String {
         identity::fingerprint(self.mesh.device.spki())
     }
 
-    fn add_member(&mut self, name: &str) -> (identity::JoinedMesh, identity::CredentialBytes) {
+    pub(super) fn add_member(
+        &mut self,
+        name: &str,
+    ) -> (identity::JoinedMesh, identity::CredentialBytes) {
         let now = self.now();
         let invite = self
             .mesh
@@ -144,7 +158,7 @@ impl OhttpFixture {
         (joined, member)
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         let _ = self.stop.send(());
         let _ = self.task.await.unwrap();
     }
@@ -192,12 +206,12 @@ async fn spawn_oblivious_relay(
                             return Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-                                    .body(Full::new(Bytes::new()))
+                                    .body(Full::new(Bytes::new()).boxed_unsync())
                                     .unwrap(),
                             );
                         }
                         let body = req.into_body().collect().await.unwrap().to_bytes();
-                        let resp = client
+                        let mut resp = client
                             .post(&target)
                             .header(CONTENT_TYPE, &ct)
                             .body(body)
@@ -211,12 +225,23 @@ async fn spawn_oblivious_relay(
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("application/octet-stream")
                             .to_string();
-                        let resp_bytes = resp.bytes().await.unwrap();
+                        // Forward as it arrives; a stream stays open while idle.
+                        let (tx, rx) = mpsc::channel(4);
+                        tokio::spawn(async move {
+                            while let Ok(Some(bytes)) = resp.chunk().await {
+                                if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async {
+                            rx.recv().await.map(|frame| (frame, rx))
+                        });
                         Ok(Response::builder()
                             .status(status)
                             .header(CONTENT_TYPE, resp_ct)
                             .header(CACHE_CONTROL, "private, no-store")
-                            .body(Full::new(resp_bytes))
+                            .body(StreamBody::new(stream).boxed_unsync())
                             .unwrap())
                     }
                 });
@@ -738,12 +763,12 @@ async fn ohttp_security_boundaries() {
         let root_fp = identity::fingerprint(fixture.mesh.authority.root_spki());
         let ts = fixture.now();
         let nonce = http_auth::random_nonce().unwrap();
-        let body = br#"{"acks":[]}"#;
+        let body = b"{}";
         let sig = http_auth::sign_request(
             &dev,
             &fixture.pin,
             "POST",
-            http_api::ACK_PATH,
+            http_api::OPEN_PATH,
             &root_fp,
             fixture.mesh.credential.as_bytes(),
             ts,
@@ -751,6 +776,7 @@ async fn ohttp_security_boundaries() {
             body,
             "",
             false,
+            "",
         )
         .unwrap();
         let send_signed = || {
@@ -758,7 +784,7 @@ async fn ohttp_security_boundaries() {
                 method: "POST".into(),
                 scheme: "http".into(),
                 authority: fixture.addr.to_string(),
-                path: http_api::ACK_PATH.into(),
+                path: http_api::OPEN_PATH.into(),
                 headers: vec![
                     bhttp::Field {
                         name: http_api::HDR_ROOT.as_str().into(),
@@ -935,77 +961,103 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
         let key_cfg = fixture.key_ring.get(1).unwrap().clone();
         let ohttp_post = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
 
-        let raw_post = |device: &DeviceIdentity, cred: &[u8], path: &str, body: Vec<u8>| {
-            let root_fp = identity::fingerprint(root);
-            let ts = fixture.now();
-            let nonce = http_auth::random_nonce().unwrap();
-            let sig = http_auth::sign_request(
-                device,
-                &fixture.pin,
-                "POST",
-                path,
-                &root_fp,
-                cred,
-                ts,
-                &nonce,
-                &body,
-                "",
-                false,
-            )
-            .unwrap();
-            let bhttp_req = bhttp::encode_request(&bhttp::BhttpRequest {
-                method: "POST".into(),
-                scheme: "http".into(),
-                authority: fixture.addr.to_string(),
-                path: path.into(),
-                headers: vec![
-                    bhttp::Field {
-                        name: http_api::HDR_ROOT.as_str().into(),
-                        value: root_fp.as_bytes().to_vec(),
-                    },
-                    bhttp::Field {
-                        name: http_api::HDR_MEMBER.as_str().into(),
-                        value: http_auth::encode_b64(cred).into_bytes(),
-                    },
-                    bhttp::Field {
-                        name: http_api::HDR_TS.as_str().into(),
-                        value: ts.to_string().into_bytes(),
-                    },
-                    bhttp::Field {
-                        name: http_api::HDR_NONCE.as_str().into(),
-                        value: http_auth::encode_b64(&nonce).into_bytes(),
-                    },
-                    bhttp::Field {
-                        name: http_api::HDR_CLIENT_SIG.as_str().into(),
-                        value: http_auth::encode_b64(&sig).into_bytes(),
-                    },
-                ],
-                content: body,
-            })
-            .unwrap();
-            let (enc, ex) = rfc9458::ClientExchange::encapsulate(&key_cfg, &bhttp_req).unwrap();
-            let http = http.clone();
-            let ohttp_post = ohttp_post.clone();
+        let raw_post =
+            |device: &DeviceIdentity, cred: &[u8], lease: &str, path: &str, body: Vec<u8>| {
+                let root_fp = identity::fingerprint(root);
+                let ts = fixture.now();
+                let nonce = http_auth::random_nonce().unwrap();
+                let sig = http_auth::sign_request(
+                    device,
+                    &fixture.pin,
+                    "POST",
+                    path,
+                    &root_fp,
+                    cred,
+                    ts,
+                    &nonce,
+                    &body,
+                    "",
+                    false,
+                    lease,
+                )
+                .unwrap();
+                let bhttp_req = bhttp::encode_request(&bhttp::BhttpRequest {
+                    method: "POST".into(),
+                    scheme: "http".into(),
+                    authority: fixture.addr.to_string(),
+                    path: path.into(),
+                    headers: vec![
+                        bhttp::Field {
+                            name: http_api::HDR_ROOT.as_str().into(),
+                            value: root_fp.as_bytes().to_vec(),
+                        },
+                        bhttp::Field {
+                            name: http_api::HDR_MEMBER.as_str().into(),
+                            value: http_auth::encode_b64(cred).into_bytes(),
+                        },
+                        bhttp::Field {
+                            name: http_api::HDR_TS.as_str().into(),
+                            value: ts.to_string().into_bytes(),
+                        },
+                        bhttp::Field {
+                            name: http_api::HDR_NONCE.as_str().into(),
+                            value: http_auth::encode_b64(&nonce).into_bytes(),
+                        },
+                        bhttp::Field {
+                            name: http_api::HDR_CLIENT_SIG.as_str().into(),
+                            value: http_auth::encode_b64(&sig).into_bytes(),
+                        },
+                        bhttp::Field {
+                            name: http_api::HDR_LEASE.as_str().into(),
+                            value: lease.as_bytes().to_vec(),
+                        },
+                    ],
+                    content: body,
+                })
+                .unwrap();
+                let (enc, ex) = rfc9458::ClientExchange::encapsulate(&key_cfg, &bhttp_req).unwrap();
+                let http = http.clone();
+                let ohttp_post = ohttp_post.clone();
+                async move {
+                    let resp = http
+                        .post(&ohttp_post)
+                        .header(CONTENT_TYPE, http_api::CT_OHTTP_REQ)
+                        .body(enc)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status().as_u16(), 200);
+                    let plain = ex.open_response(&resp.bytes().await.unwrap()).unwrap();
+                    bhttp::decode_response(&plain).unwrap()
+                }
+            };
+
+        let open = |device, cred| {
+            let opened = raw_post(device, cred, "", http_api::OPEN_PATH, b"{}".to_vec());
             async move {
-                let resp = http
-                    .post(&ohttp_post)
-                    .header(CONTENT_TYPE, http_api::CT_OHTTP_REQ)
-                    .body(enc)
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(resp.status().as_u16(), 200);
-                let plain = ex.open_response(&resp.bytes().await.unwrap()).unwrap();
-                bhttp::decode_response(&plain).unwrap()
+                let opened = opened.await;
+                assert_eq!(opened.status, 200);
+                serde_json::from_slice::<http_api::OpenResponse>(&opened.content)
+                    .unwrap()
+                    .lease
             }
         };
+        let sender_lease = open(&sender.device, sender_member.as_bytes()).await;
+        let lease = open(&fixture.mesh.device, fixture.mesh.credential.as_bytes()).await;
 
         // Publish recipient and sender snapshots.
-        for (dev, cred, session, dir) in [
-            (&sender.device, sender_member.as_bytes(), SOURCE, "sender"),
+        for (dev, cred, lease, session, dir) in [
+            (
+                &sender.device,
+                sender_member.as_bytes(),
+                &sender_lease,
+                SOURCE,
+                "sender",
+            ),
             (
                 &fixture.mesh.device,
                 fixture.mesh.credential.as_bytes(),
+                &lease,
                 TARGET,
                 "mesh",
             ),
@@ -1038,7 +1090,9 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
             })
             .unwrap();
             assert_eq!(
-                raw_post(dev, cred, http_api::RPC_PATH, body).await.status,
+                raw_post(dev, cred, lease, http_api::RPC_PATH, body)
+                    .await
+                    .status,
                 200
             );
         }
@@ -1071,6 +1125,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
             raw_post(
                 &sender.device,
                 sender_member.as_bytes(),
+                &sender_lease,
                 http_api::RPC_PATH,
                 send_body
             )
@@ -1089,6 +1144,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
         let first = raw_post(
             &fixture.mesh.device,
             fixture.mesh.credential.as_bytes(),
+            &lease,
             http_api::POLL_PATH,
             poll_body.clone(),
         )
@@ -1100,6 +1156,22 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
 
         // Wait past the 300ms http_lease_ttl + 1s maintenance sweep so the lease expires.
         tokio::time::sleep(Duration::from_millis(1800)).await;
+
+        // The swept lease is refused with a signed, distinguishable status.
+        let swept = raw_post(
+            &fixture.mesh.device,
+            fixture.mesh.credential.as_bytes(),
+            &lease,
+            http_api::POLL_PATH,
+            poll_body.clone(),
+        )
+        .await;
+        assert_eq!(swept.status, 409);
+        assert!(swept
+            .headers
+            .iter()
+            .any(|field| field.name == http_api::HDR_RELAY_SIG.as_str()));
+        let lease = open(&fixture.mesh.device, fixture.mesh.credential.as_bytes()).await;
 
         // Reconnect flow republishes the recipient's Snapshot on the fresh lease.
         let reconnect_manifest = Publisher {
@@ -1133,6 +1205,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
             raw_post(
                 &fixture.mesh.device,
                 fixture.mesh.credential.as_bytes(),
+                &lease,
                 http_api::RPC_PATH,
                 snap_body
             )
@@ -1144,6 +1217,7 @@ async fn ohttp_unacked_delivery_redelivered_after_lease_ttl() {
         let second = raw_post(
             &fixture.mesh.device,
             fixture.mesh.credential.as_bytes(),
+            &lease,
             http_api::POLL_PATH,
             poll_body,
         )

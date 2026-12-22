@@ -482,6 +482,69 @@ impl RelayStore {
         })).await
     }
 
+    /// Return every claim of this lease that was never confirmed as written, so
+    /// the items are offered again. Confirmed deliveries stay claimed until
+    /// the recipient settles them or the lease ends.
+    pub(in crate::relay) async fn release_unconfirmed(
+        &self,
+        lease: &ConnectionLease,
+    ) -> Result<(), StoreError> {
+        let lease = lease.clone();
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
+            let owner = params![lease.tenant_id, lease.device_id, checked_i64(lease.generation)?,
+                lease.nonce.as_slice()];
+            tx.execute(
+                "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL
+                 WHERE tenant_id = ?1 AND to_device_id = ?2 AND delivery_claim_generation IS NOT NULL
+                   AND delivery_claim_generation = ?3 AND delivery_claim_nonce = ?4
+                   AND delivery_written_at_ms IS NULL",
+                owner,
+            ).map_err(map_sql_error)?;
+            // Confirming a receipt clears its claim, so any claim is unconfirmed.
+            tx.execute(
+                "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL
+                 WHERE tenant_id = ?1 AND origin_device_id = ?2 AND receipt_claim_generation IS NOT NULL
+                   AND receipt_claim_generation = ?3 AND receipt_claim_nonce = ?4",
+                owner,
+            ).map_err(map_sql_error)?;
+            Ok(())
+        })).await
+    }
+
+    /// Return one claim that was taken but not handed to a response.
+    pub(in crate::relay) async fn release_claim(
+        &self,
+        lease: &ConnectionLease,
+        token: OutboundToken,
+    ) -> Result<(), StoreError> {
+        let lease = lease.clone();
+        let clock = self.db.clock.clone();
+        self.db.run(move |db| timed_transaction(db, &clock, |tx, now| {
+            verify_live_lease(tx, &lease, now)?;
+            let generation = checked_i64(token.generation)?;
+            match token.kind {
+                TokenKind::Delivery => tx.execute(
+                    "UPDATE messages SET delivery_claim_generation = NULL, delivery_claim_nonce = NULL
+                     WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3
+                       AND to_device_id = ?4 AND delivery_claim_generation = ?5
+                       AND delivery_claim_nonce = ?6 AND delivery_written_at_ms IS NULL",
+                    params![token.tenant_id, token.message_id, token.origin_device_id,
+                        lease.device_id, generation, token.nonce.as_slice()],
+                ),
+                _ => tx.execute(
+                    "UPDATE message_events SET receipt_claim_generation = NULL, receipt_claim_nonce = NULL
+                     WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?3 AND id = ?4
+                       AND receipt_claim_generation = ?5 AND receipt_claim_nonce = ?6",
+                    params![token.tenant_id, token.message_id, token.origin_device_id,
+                        token.event_id, generation, token.nonce.as_slice()],
+                ),
+            }.map_err(map_sql_error)?;
+            Ok(())
+        })).await
+    }
+
     /// Recheck immediately before the actor verifies its principal generation
     /// and starts the writer.
     pub(in crate::relay) async fn authorize_outbound(

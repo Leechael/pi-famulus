@@ -338,6 +338,7 @@ async fn proxy_idle_and_non_ws_release_handshake_permit() {
                 plaintext_endpoints: true,
                 handshake: Some(Duration::from_millis(200)),
                 http_lease_ttl: None,
+                http_replay_cap: None,
             },
         )
         .await;

@@ -39,6 +39,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 const PUSH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const OHTTP_MAX_PENDING_ACKS: usize = 512;
+/// Consecutive stream attempts answered without a usable frame before `auto`
+/// mode decides that this path cannot stream.
+const STREAM_FALLBACK_FAILURES: u32 = 2;
 
 type BufferedPush = (Push, usize);
 
@@ -67,6 +70,8 @@ struct OhttpCtx {
     device: Arc<DeviceIdentity>,
     credential: Vec<u8>,
     authority: bool,
+    /// Lease of this client session, assigned by the relay on `open`.
+    lease: String,
     ohttp_relay: String,
     ohttp_gateway: String,
     http: reqwest::Client,
@@ -636,7 +641,7 @@ impl Client {
         let http = build_ohttp_http_client(https_only)?;
         let (origin_scheme, origin_authority, default_gw) = origin_parts(url)?;
         let gateway = ohttp_gateway.unwrap_or(&default_gw).to_string();
-        let ctx = OhttpCtx {
+        let mut ctx = OhttpCtx {
             origin_scheme,
             origin_authority,
             pin,
@@ -644,6 +649,7 @@ impl Client {
             device,
             credential: credential.to_vec(),
             authority,
+            lease: String::new(),
             ohttp_relay: ohttp_relay.to_string(),
             ohttp_gateway: gateway,
             http,
@@ -651,12 +657,11 @@ impl Client {
             active_label: Arc::new(SyncMutex::new(initial_label)),
             pending_acks: Arc::new(SyncMutex::new(Vec::new())),
         };
-        // Authenticate eagerly and prime the cached KeyConfig before reporting connected.
+        // Authenticate eagerly, prime the cached KeyConfig and start a fresh
+        // session. This ends the previous one and releases its claims.
         let started = Instant::now();
-        let ack_body = serde_json::to_vec(&http_api::AckRequest { acks: Vec::new() })
-            .map_err(|_| DialError::Transport)?;
         let resp = ctx
-            .signed_post(http_api::ACK_PATH, &ack_body, "", authority)
+            .signed_post(http_api::OPEN_PATH, b"{}", "", authority)
             .await?;
         let rtt_ms = started.elapsed().as_millis() as u64;
         match resp.status {
@@ -664,6 +669,9 @@ impl Client {
             401 | 403 => return Err(DialError::Admission),
             _ => return Err(DialError::Transport),
         }
+        ctx.lease = serde_json::from_slice::<http_api::OpenResponse>(&resp.content)
+            .map_err(|_| DialError::Transport)?
+            .lease;
         let (events_tx, events_rx) = mpsc::channel(64);
         let (stop, stop_rx) = watch::channel(false);
         let bg_ctx = ctx.clone();
@@ -771,6 +779,7 @@ impl Client {
             b"{}",
             presentation_kind,
             false,
+            "",
         )
         .await
         .map_err(|err| match err {
@@ -1257,6 +1266,7 @@ fn build_signed_bhttp_request(
     body: &[u8],
     presentation_kind: &str,
     authority: bool,
+    lease: &str,
 ) -> Result<([u8; http_auth::NONCE_LEN], Vec<u8>), DialError> {
     let ts_ms = now_ms();
     let nonce = http_auth::random_nonce().map_err(|_| DialError::Transport)?;
@@ -1272,6 +1282,7 @@ fn build_signed_bhttp_request(
         body,
         presentation_kind,
         authority,
+        lease,
     )
     .map_err(|_| DialError::Admission)?;
     let mut headers = vec![
@@ -1312,6 +1323,12 @@ fn build_signed_bhttp_request(
             value: b"true".to_vec(),
         });
     }
+    if !lease.is_empty() {
+        headers.push(bhttp::Field {
+            name: http_api::HDR_LEASE.as_str().into(),
+            value: lease.as_bytes().to_vec(),
+        });
+    }
     let req = bhttp::BhttpRequest {
         method: "POST".into(),
         scheme: scheme.to_string(),
@@ -1347,6 +1364,7 @@ async fn ohttp_signed_post_raw(
     body: &[u8],
     presentation_kind: &str,
     authority: bool,
+    lease: &str,
 ) -> Result<bhttp::BhttpResponse, DialError> {
     let mut refreshed = false;
     loop {
@@ -1362,6 +1380,7 @@ async fn ohttp_signed_post_raw(
             body,
             presentation_kind,
             authority,
+            lease,
         )?;
         let (enc_req, exchange) =
             rfc9458::ClientExchange::encapsulate(&key_cfg, &bhttp_bytes)
@@ -1449,6 +1468,7 @@ impl OhttpCtx {
             body,
             presentation_kind,
             authority,
+            &self.lease,
         )
         .await
     }
@@ -1484,7 +1504,28 @@ impl OhttpCtx {
 enum StreamCycleError {
     FallbackPoll,
     Retry(Duration),
+    /// This session is over; the supervisor must dial again.
     Closed,
+}
+
+/// What one receive attempt learned, whatever its result.
+#[derive(Default)]
+struct ReceiveProgress {
+    /// Something between us and the relay answered, or held the request until
+    /// our own timeout.
+    answered: bool,
+    /// The relay itself answered with a signed response or frame.
+    relay_signed: bool,
+    /// The relay accepted the receive, which applies its acks first. Refusals
+    /// such as `429` and `503` are signed too, but come before that.
+    acks_applied: bool,
+}
+
+impl ReceiveProgress {
+    fn accepted(&mut self) {
+        self.relay_signed = true;
+        self.acks_applied = true;
+    }
 }
 
 async fn ohttp_receive_loop(
@@ -1496,17 +1537,37 @@ async fn ohttp_receive_loop(
     let mut use_poll = streaming_mode == "poll";
     let mut backoff = Duration::from_millis(250);
     let mut last_ok = Instant::now();
+    let mut stream_failures = 0_u32;
     while !*stop_rx.borrow() && !events_tx.is_closed() {
-        let outcome = if use_poll {
-            ohttp_poll_once(&ctx, &events_tx, &mut stop_rx).await
+        let acks = ctx.drain_acks();
+        let mut progress = ReceiveProgress::default();
+        let mut outcome = if use_poll {
+            ohttp_poll_once(&ctx, &acks, &mut progress, &events_tx, &mut stop_rx).await
         } else {
-            ohttp_stream_once(&ctx, &streaming_mode, &events_tx, &mut stop_rx).await
+            ohttp_stream_once(&ctx, &acks, &mut progress, &events_tx, &mut stop_rx).await
         };
+        if progress.relay_signed {
+            last_ok = Instant::now();
+            stream_failures = 0;
+        } else if progress.answered && !use_poll {
+            stream_failures += 1;
+        }
+        if !progress.acks_applied {
+            // Confirming twice is harmless, losing a confirmation is not.
+            ctx.requeue_acks(acks);
+        }
+        let fall_back = matches!(outcome, Err(StreamCycleError::FallbackPoll))
+            || (matches!(outcome, Err(StreamCycleError::Retry(_)))
+                && stream_failures >= STREAM_FALLBACK_FAILURES);
+        if fall_back {
+            outcome = if streaming_mode == "auto" && !use_poll {
+                Err(StreamCycleError::FallbackPoll)
+            } else {
+                Err(StreamCycleError::Retry(Duration::from_secs(2)))
+            };
+        }
         match outcome {
-            Ok(()) => {
-                backoff = Duration::from_millis(250);
-                last_ok = Instant::now();
-            }
+            Ok(()) => backoff = Duration::from_millis(250),
             Err(StreamCycleError::FallbackPoll) => {
                 use_poll = true;
                 *ctx.active_label.lock().unwrap() = "ohttp-poll";
@@ -1529,46 +1590,49 @@ async fn ohttp_receive_loop(
     }
 }
 
+/// Classifies a non-200 receive reply. Unsigned replies come from a gateway and
+/// prove nothing about this session.
+fn receive_refusal(
+    resp: &bhttp::BhttpResponse,
+    progress: &mut ReceiveProgress,
+) -> StreamCycleError {
+    // `verify_origin_response` accepted it, so a present signature is valid.
+    let signed = find_bhttp_header(&resp.headers, http_api::HDR_RELAY_SIG.as_str()).is_some();
+    progress.relay_signed = signed;
+    match resp.status {
+        401 | 403 | 409 if signed => StreamCycleError::Closed,
+        _ => StreamCycleError::Retry(Duration::from_secs(1)),
+    }
+}
+
 async fn ohttp_poll_once(
     ctx: &OhttpCtx,
+    acks: &[String],
+    progress: &mut ReceiveProgress,
     events_tx: &mpsc::Sender<Push>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), StreamCycleError> {
-    let acks = ctx.drain_acks();
     let req_body = serde_json::to_vec(&http_api::PollRequest {
-        acks: acks.clone(),
+        acks: acks.to_vec(),
         max_items: Some(32),
         wait_ms: Some(http_api::POLL_MAX_WAIT.as_millis() as u64),
     })
-    .map_err(|_| {
-        ctx.requeue_acks(acks.clone());
-        StreamCycleError::Retry(Duration::from_secs(1))
-    })?;
+    .map_err(|_| StreamCycleError::Retry(Duration::from_secs(1)))?;
     let resp = tokio::select! {
         biased;
-        _ = stop_rx.changed() => {
-            ctx.requeue_acks(acks);
-            return Err(StreamCycleError::Closed);
-        }
-        r = ctx.signed_post(http_api::POLL_PATH, &req_body, "", ctx.authority) => r,
-    };
-    let resp = match resp {
-        Ok(r) => r,
-        Err(DialError::Pin) => {
-            ctx.requeue_acks(acks);
-            return Err(StreamCycleError::Closed);
-        }
-        Err(_) => {
-            ctx.requeue_acks(acks);
-            return Err(StreamCycleError::Retry(Duration::from_millis(500)));
-        }
+        _ = stop_rx.changed() => return Err(StreamCycleError::Closed),
+        r = ctx.signed_post(http_api::POLL_PATH, &req_body, "", ctx.authority) => match r {
+            Ok(resp) => resp,
+            Err(DialError::Pin) => return Err(StreamCycleError::Closed),
+            Err(_) => return Err(StreamCycleError::Retry(Duration::from_millis(500))),
+        },
     };
     if resp.status != 200 {
-        ctx.requeue_acks(acks);
-        return Err(StreamCycleError::Retry(Duration::from_secs(1)));
+        return Err(receive_refusal(&resp, progress));
     }
     let parsed: http_api::PollResponse = serde_json::from_slice(&resp.content)
         .map_err(|_| StreamCycleError::Retry(Duration::from_secs(1)))?;
+    progress.accepted();
     for item in parsed.items {
         if let Some(ack_id) = item.ack_id {
             ctx.enqueue_ack(ack_id);
@@ -1582,36 +1646,23 @@ async fn ohttp_poll_once(
 
 async fn ohttp_stream_once(
     ctx: &OhttpCtx,
-    streaming_mode: &str,
+    acks: &[String],
+    progress: &mut ReceiveProgress,
     events_tx: &mpsc::Sender<Push>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), StreamCycleError> {
-    let acks = ctx.drain_acks();
+    let retry = || StreamCycleError::Retry(Duration::from_secs(1));
     let req_body = serde_json::to_vec(&http_api::StreamRequest {
-        acks: acks.clone(),
+        acks: acks.to_vec(),
         wait_ms: Some(http_api::STREAM_MAX_WAIT.as_millis() as u64),
     })
-    .map_err(|_| {
-        ctx.requeue_acks(acks.clone());
-        StreamCycleError::Retry(Duration::from_secs(1))
-    })?;
+    .map_err(|_| retry())?;
     let mut refreshed = false;
     let (nonce, client, mut resp) = loop {
-        let key_cfg = match get_cached_key_config(
-            &ctx.http,
-            &ctx.keys,
-            &ctx.ohttp_gateway,
-            refreshed,
-        )
-        .await
-        {
-            Ok(k) => k,
-            Err(_) => {
-                ctx.requeue_acks(acks);
-                return Err(StreamCycleError::Retry(Duration::from_secs(1)));
-            }
-        };
-        let Ok((nonce, bhttp_bytes)) = build_signed_bhttp_request(
+        let key_cfg = get_cached_key_config(&ctx.http, &ctx.keys, &ctx.ohttp_gateway, refreshed)
+            .await
+            .map_err(|_| retry())?;
+        let (nonce, bhttp_bytes) = build_signed_bhttp_request(
             &ctx.origin_scheme,
             &ctx.origin_authority,
             http_api::STREAM_PATH,
@@ -1622,15 +1673,11 @@ async fn ohttp_stream_once(
             &req_body,
             "",
             ctx.authority,
-        ) else {
-            ctx.requeue_acks(acks);
-            return Err(StreamCycleError::Retry(Duration::from_secs(1)));
-        };
-        let Ok((enc_req, client)) = chunked::encapsulate_chunked_request(&key_cfg, &bhttp_bytes)
-        else {
-            ctx.requeue_acks(acks);
-            return Err(StreamCycleError::Retry(Duration::from_secs(1)));
-        };
+            &ctx.lease,
+        )
+        .map_err(|_| retry())?;
+        let (enc_req, client) =
+            chunked::encapsulate_chunked_request(&key_cfg, &bhttp_bytes).map_err(|_| retry())?;
         let send_fut = ctx
             .http
             .post(&ctx.ohttp_relay)
@@ -1639,18 +1686,13 @@ async fn ohttp_stream_once(
             .send();
         let resp = tokio::select! {
             biased;
-            _ = stop_rx.changed() => {
-                ctx.requeue_acks(acks);
-                return Err(StreamCycleError::Closed);
-            }
-            r = send_fut => match r {
-                Ok(resp) => resp,
-                Err(_) => {
-                    ctx.requeue_acks(acks);
-                    return Err(StreamCycleError::Retry(Duration::from_millis(500)));
-                }
-            }
+            _ = stop_rx.changed() => return Err(StreamCycleError::Closed),
+            r = send_fut => r.map_err(|error| {
+                progress.answered = error.is_timeout() && !error.is_connect();
+                StreamCycleError::Retry(Duration::from_millis(500))
+            })?,
         };
+        progress.answered = true;
         let status = resp.status();
         if status == reqwest::StatusCode::BAD_REQUEST && !refreshed {
             refreshed = true;
@@ -1660,183 +1702,223 @@ async fn ohttp_stream_once(
             status,
             reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE | reqwest::StatusCode::NOT_IMPLEMENTED
         ) {
-            ctx.requeue_acks(acks);
-            if streaming_mode == "auto" {
-                return Err(StreamCycleError::FallbackPoll);
-            }
-            return Err(StreamCycleError::Retry(Duration::from_secs(2)));
+            return Err(StreamCycleError::FallbackPoll);
         }
         if !status.is_success() {
-            ctx.requeue_acks(acks);
-            return Err(StreamCycleError::Retry(Duration::from_secs(1)));
+            return Err(retry());
         }
         break (nonce, client, resp);
     };
 
+    let broken = || StreamCycleError::Retry(Duration::from_millis(500));
     let mut reader = client.response_reader();
-    let mut decoder: Option<bhttp::IndetResponseDecoder> = None;
-    let mut known_buf: Option<Vec<u8>> = None;
-    let mut relay_spki: Option<Vec<u8>> = None;
-    let mut line_buf = Vec::new();
-    let mut expected_seq = 0_u64;
-    let mut saw_eof = false;
-
+    let mut body = StreamBody::Unknown;
+    let mut frames = FrameReader {
+        ctx,
+        nonce,
+        line_buf: Vec::new(),
+        expected_seq: 0,
+        saw_eof: false,
+    };
     loop {
         let next = tokio::select! {
             biased;
             _ = stop_rx.changed() => return Err(StreamCycleError::Closed),
             chunk = resp.chunk() => chunk,
         };
-        let chunk = match next {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(_) => return Err(StreamCycleError::Retry(Duration::from_millis(500))),
+        let Some(chunk) = next.map_err(|_| broken())? else {
+            break;
         };
-        let plain = reader
-            .feed(&chunk)
-            .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-        if plain.is_empty() {
-            continue;
+        let plain = reader.feed(&chunk).map_err(|_| broken())?;
+        body.feed(&plain, &mut frames, progress, events_tx).await?;
+    }
+    let tail = reader.finish().map_err(|_| broken())?;
+    body.feed(&tail, &mut frames, progress, events_tx).await?;
+    if let StreamBody::Known(buf) = body {
+        // A gateway that buffers the relay's reply re-frames it as one
+        // known-length response; the whole body is signed in that case.
+        let reply = bhttp::decode_response(&buf).map_err(|_| broken())?;
+        verify_origin_response(&reply, ctx.pin, &nonce).map_err(|_| StreamCycleError::Closed)?;
+        if reply.status != 200 {
+            return Err(receive_refusal(&reply, progress));
         }
-        process_chunked_plain(
-            ctx,
-            &nonce,
-            &plain,
-            &mut decoder,
-            &mut known_buf,
-            &mut relay_spki,
-            &mut line_buf,
-            &mut expected_seq,
-            &mut saw_eof,
-            events_tx,
-        )
-        .await?;
+        progress.accepted();
+        let spki = find_bhttp_header(&reply.headers, http_api::HDR_SPKI.as_str())
+            .and_then(http_auth::decode_b64)
+            .ok_or(StreamCycleError::Closed)?;
+        frames
+            .feed(&spki, &reply.content, progress, events_tx)
+            .await?;
     }
-    let tail = reader
-        .finish()
-        .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-    if !tail.is_empty() {
-        process_chunked_plain(
-            ctx,
-            &nonce,
-            &tail,
-            &mut decoder,
-            &mut known_buf,
-            &mut relay_spki,
-            &mut line_buf,
-            &mut expected_seq,
-            &mut saw_eof,
-            events_tx,
-        )
-        .await?;
-    }
-    if let Some(buf) = known_buf {
-        if bhttp::decode_response(&buf).is_ok() {
-            return Err(StreamCycleError::Retry(Duration::from_secs(1)));
-        }
-        return Err(StreamCycleError::Retry(Duration::from_secs(1)));
-    }
-    if !saw_eof {
+    if !frames.saw_eof {
         return Err(StreamCycleError::Retry(Duration::from_millis(250)));
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_chunked_plain(
-    ctx: &OhttpCtx,
-    req_nonce: &[u8; http_auth::NONCE_LEN],
-    plain: &[u8],
-    decoder: &mut Option<bhttp::IndetResponseDecoder>,
-    known_buf: &mut Option<Vec<u8>>,
-    relay_spki: &mut Option<Vec<u8>>,
-    line_buf: &mut Vec<u8>,
-    expected_seq: &mut u64,
-    saw_eof: &mut bool,
-    events_tx: &mpsc::Sender<Push>,
-) -> Result<(), StreamCycleError> {
-    if decoder.is_none() && known_buf.is_none() {
-        if plain[0] == 3 {
-            *decoder = Some(bhttp::IndetResponseDecoder::new());
-        } else {
-            *known_buf = Some(Vec::new());
+/// The inner Binary HTTP response of a chunked reply, by framing.
+enum StreamBody {
+    Unknown,
+    Known(Vec<u8>),
+    Indeterminate {
+        decoder: Box<bhttp::IndetResponseDecoder>,
+        relay_spki: Option<Vec<u8>>,
+    },
+}
+
+impl StreamBody {
+    async fn feed(
+        &mut self,
+        plain: &[u8],
+        frames: &mut FrameReader<'_>,
+        progress: &mut ReceiveProgress,
+        events_tx: &mpsc::Sender<Push>,
+    ) -> Result<(), StreamCycleError> {
+        let Some(framing) = plain.first() else {
+            return Ok(());
+        };
+        if matches!(self, Self::Unknown) {
+            *self = if *framing == 3 {
+                Self::Indeterminate {
+                    decoder: Box::new(bhttp::IndetResponseDecoder::new()),
+                    relay_spki: None,
+                }
+            } else {
+                Self::Known(Vec::new())
+            };
         }
-    }
-    if let Some(buf) = known_buf.as_mut() {
-        buf.extend_from_slice(plain);
-        return Ok(());
-    }
-    let Some(dec) = decoder.as_mut() else {
-        return Ok(());
-    };
-    let emitted = dec
-        .feed(plain)
-        .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-    if dec.headers_ready() && relay_spki.is_none() {
-        if dec.status != 200 {
-            return Err(StreamCycleError::Retry(Duration::from_secs(1)));
+        let (decoder, relay_spki) = match self {
+            Self::Unknown => return Ok(()),
+            Self::Known(buf) => {
+                buf.extend_from_slice(plain);
+                return Ok(());
+            }
+            Self::Indeterminate {
+                decoder,
+                relay_spki,
+            } => (decoder, relay_spki),
+        };
+        let emitted = decoder
+            .feed(plain)
+            .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
+        if decoder.headers_ready() && relay_spki.is_none() {
+            if decoder.status != 200 {
+                return Err(StreamCycleError::Retry(Duration::from_secs(1)));
+            }
+            let spki = find_bhttp_header(&decoder.headers, http_api::HDR_SPKI.as_str())
+                .and_then(http_auth::decode_b64)
+                .filter(|spki| super::app_auth::pin_matches(spki, frames.ctx.pin))
+                .ok_or(StreamCycleError::Closed)?;
+            *relay_spki = Some(spki);
         }
-        let spki_b64 = find_bhttp_header(&dec.headers, http_api::HDR_SPKI.as_str())
-            .ok_or(StreamCycleError::Closed)?;
-        let spki = http_auth::decode_b64(spki_b64).ok_or(StreamCycleError::Closed)?;
-        if !super::app_auth::pin_matches(&spki, ctx.pin) {
-            return Err(StreamCycleError::Closed);
+        let Some(spki) = relay_spki.as_deref() else {
+            return Ok(());
+        };
+        for part in emitted {
+            frames.feed(spki, &part, progress, events_tx).await?;
         }
-        *relay_spki = Some(spki);
+        Ok(())
     }
-    let Some(spki) = relay_spki.as_deref() else {
-        return Ok(());
-    };
-    for part in emitted {
-        line_buf.extend_from_slice(&part);
-        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = line_buf.drain(..=pos).collect();
+}
+
+/// Verifies and dispatches the signed NDJSON frames of one stream response.
+struct FrameReader<'a> {
+    ctx: &'a OhttpCtx,
+    nonce: [u8; http_auth::NONCE_LEN],
+    line_buf: Vec<u8>,
+    expected_seq: u64,
+    saw_eof: bool,
+}
+
+impl FrameReader<'_> {
+    async fn feed(
+        &mut self,
+        spki: &[u8],
+        bytes: &[u8],
+        progress: &mut ReceiveProgress,
+        events_tx: &mpsc::Sender<Push>,
+    ) -> Result<(), StreamCycleError> {
+        let broken = || StreamCycleError::Retry(Duration::from_millis(500));
+        self.line_buf.extend_from_slice(bytes);
+        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.line_buf.drain(..=pos).collect();
             let trimmed = &line[..line.len() - 1];
             if trimmed.is_empty() {
                 continue;
             }
-            let frame: http_api::StreamFrame = serde_json::from_slice(trimmed)
-                .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-            match frame {
+            let frame = serde_json::from_slice(trimmed).map_err(|_| broken())?;
+            let (seq, sig, signable) = match &frame {
                 http_api::StreamFrame::Item {
                     seq,
                     ack_id,
                     push,
                     sig,
-                } => {
-                    if seq != *expected_seq {
-                        return Err(StreamCycleError::Retry(Duration::from_millis(500)));
-                    }
-                    let sig_bytes = http_auth::decode_b64(&sig)
-                        .ok_or(StreamCycleError::Retry(Duration::from_millis(500)))?;
-                    let signable = http_api::stream_item_signing_bytes(seq, &ack_id, &push)
-                        .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-                    if !http_auth::verify_stream_item(spki, req_nonce, seq, &signable, &sig_bytes) {
-                        return Err(StreamCycleError::Closed);
-                    }
-                    *expected_seq += 1;
+                } => (
+                    *seq,
+                    sig,
+                    http_api::stream_item_signing_bytes(*seq, ack_id, push),
+                ),
+                http_api::StreamFrame::Eof { seq, sig } => {
+                    (*seq, sig, http_api::stream_eof_signing_bytes(*seq))
+                }
+            };
+            if seq != self.expected_seq {
+                return Err(broken());
+            }
+            let sig = http_auth::decode_b64(sig).ok_or_else(broken)?;
+            let signable = signable.map_err(|_| broken())?;
+            if !http_auth::verify_stream_item(spki, &self.nonce, seq, &signable, &sig) {
+                return Err(StreamCycleError::Closed);
+            }
+            progress.accepted();
+            match frame {
+                http_api::StreamFrame::Item { ack_id, push, .. } => {
+                    self.expected_seq += 1;
                     if let Some(ack_id) = ack_id {
-                        ctx.enqueue_ack(ack_id);
+                        self.ctx.enqueue_ack(ack_id);
                     }
                     if events_tx.send(*push).await.is_err() {
                         return Err(StreamCycleError::Closed);
                     }
                 }
-                http_api::StreamFrame::Eof { seq, sig } => {
-                    if seq != *expected_seq {
-                        return Err(StreamCycleError::Retry(Duration::from_millis(500)));
-                    }
-                    let sig_bytes = http_auth::decode_b64(&sig)
-                        .ok_or(StreamCycleError::Retry(Duration::from_millis(500)))?;
-                    let signable = http_api::stream_eof_signing_bytes(seq)
-                        .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-                    if !http_auth::verify_stream_item(spki, req_nonce, seq, &signable, &sig_bytes) {
-                        return Err(StreamCycleError::Closed);
-                    }
-                    *saw_eof = true;
-                }
+                http_api::StreamFrame::Eof { .. } => self.saw_eof = true,
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_receive_keeps_its_acks_for_the_next_one() {
+        for (status, signed, ends_session) in [
+            (429, true, false),
+            (503, true, false),
+            (409, true, true),
+            (409, false, false),
+        ] {
+            let headers = signed
+                .then(|| bhttp::Field {
+                    name: http_api::HDR_RELAY_SIG.as_str().into(),
+                    value: b"sig".to_vec(),
+                })
+                .into_iter()
+                .collect();
+            let mut progress = ReceiveProgress::default();
+            let refusal = receive_refusal(
+                &bhttp::BhttpResponse {
+                    status,
+                    headers,
+                    content: Vec::new(),
+                },
+                &mut progress,
+            );
+            assert_eq!(progress.relay_signed, signed);
+            assert!(!progress.acks_applied, "{status} lost its acks");
+            assert_eq!(matches!(refusal, StreamCycleError::Closed), ends_session);
+        }
+    }
 }

@@ -7,6 +7,8 @@ use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Starts a client session and returns the lease every other request must name.
+pub(crate) const OPEN_PATH: &str = "/relay/v2/open";
 pub(crate) const RPC_PATH: &str = "/relay/v2/rpc";
 pub(crate) const STREAM_PATH: &str = "/relay/v2/stream";
 pub(crate) const POLL_PATH: &str = "/relay/v2/poll";
@@ -28,9 +30,14 @@ pub(crate) const MAX_OHTTP_REQ_BODY: usize = 1024 * 1024;
 /// Max outer `message/ohttp-chunked-req` body (matches Cloudflare 5 MB cap).
 pub(crate) const MAX_OHTTP_CHUNKED_REQ_BODY: usize = 5 * 1024 * 1024;
 /// Max aggregate JSON response for `/relay/v2/poll` (headroom under CF 1 MB cap).
+/// A single item over it (max opaque is 640 KiB, 854 KiB in base64) is still
+/// sent, alone.
 pub(crate) const POLL_BUDGET: usize = 850 * 1024;
 /// Max aggregate bytes emitted on a single `/relay/v2/stream` (headroom under CF 5 MB cap).
 pub(crate) const STREAM_BUDGET: usize = 4 * 1024 * 1024;
+/// Upper bound of what framing adds to a serialized push: ack id, sequence
+/// number and signature.
+pub(crate) const ITEM_OVERHEAD: usize = 256;
 pub(crate) const POLL_MAX_WAIT: Duration = Duration::from_secs(20);
 pub(crate) const STREAM_MAX_WAIT: Duration = Duration::from_secs(25);
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -43,6 +50,7 @@ pub(crate) static HDR_CLIENT_SIG: HeaderName = HeaderName::from_static("x-relay-
 pub(crate) static HDR_PRESENTATION_KIND: HeaderName =
     HeaderName::from_static("x-relay-presentation-kind");
 pub(crate) static HDR_AUTHORITY: HeaderName = HeaderName::from_static("x-relay-authority");
+pub(crate) static HDR_LEASE: HeaderName = HeaderName::from_static("x-relay-lease");
 pub(crate) static HDR_SPKI: HeaderName = HeaderName::from_static("x-relay-spki");
 pub(crate) static HDR_RELAY_SIG: HeaderName = HeaderName::from_static("x-relay-sig");
 
@@ -55,6 +63,14 @@ pub(crate) struct HttpClientAuth {
     pub sig: Vec<u8>,
     pub presentation_kind: String,
     pub authority: bool,
+    /// Empty on `open` and restricted credential requests.
+    pub lease: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenResponse {
+    pub lease: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -183,6 +199,10 @@ pub(crate) fn parse_client_auth(
     if !presentation_kind.is_empty() && authority {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let lease = header_str(headers, &HDR_LEASE).unwrap_or("").to_string();
+    if lease.len() > 64 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     Ok(HttpClientAuth {
         root: root.to_string(),
         member,
@@ -191,12 +211,16 @@ pub(crate) fn parse_client_auth(
         sig,
         presentation_kind,
         authority,
+        lease,
     })
 }
 
 /// Strict allowlist for inner BHTTP target paths (SSRF guard).
 pub(crate) fn allowed_v2_path(path: &str) -> bool {
-    matches!(path, RPC_PATH | STREAM_PATH | POLL_PATH | ACK_PATH)
+    matches!(
+        path,
+        OPEN_PATH | RPC_PATH | STREAM_PATH | POLL_PATH | ACK_PATH
+    )
 }
 
 /// Extracts media type (lowercased, ignoring parameters like `; charset=utf-8`).
@@ -218,6 +242,7 @@ mod tests {
 
     #[test]
     fn v2_paths_are_allowlisted_against_ssrf() {
+        assert!(allowed_v2_path(OPEN_PATH));
         assert!(allowed_v2_path(RPC_PATH));
         assert!(allowed_v2_path(STREAM_PATH));
         assert!(allowed_v2_path(POLL_PATH));
