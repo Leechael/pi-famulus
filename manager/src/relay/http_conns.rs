@@ -188,16 +188,23 @@ impl Charge {
         inner.enforce(self.crowd.guests, self.crowd.bytes);
         inner.members.contains_key(&self.id)
     }
+
+    /// Returns all but `bytes`, after the rest was really freed.
+    pub(crate) fn keep(&mut self, bytes: usize) {
+        let freed = self.bytes.saturating_sub(bytes);
+        self.bytes -= freed;
+        let mut inner = self.crowd.inner.lock().unwrap();
+        // An evicted or finished connection returned its bytes already.
+        if let Some(member) = inner.members.get_mut(&self.id) {
+            member.bytes = member.bytes.saturating_sub(freed);
+            inner.bytes = inner.bytes.saturating_sub(freed);
+        }
+    }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        let mut inner = self.crowd.inner.lock().unwrap();
-        // An evicted or finished connection returned its bytes already.
-        if let Some(member) = inner.members.get_mut(&self.id) {
-            member.bytes = member.bytes.saturating_sub(self.bytes);
-            inner.bytes = inner.bytes.saturating_sub(self.bytes);
-        }
+        self.keep(0);
     }
 }
 

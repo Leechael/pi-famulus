@@ -372,9 +372,13 @@ impl Peer {
         assert!(matches!(outcome, Outcome::Snapshot { applied, .. } if applied == self.sessions));
     }
 
-    /// Sends a signed request straight to the origin over its own connection,
-    /// whose small receive buffer leaves the reply with the relay.
-    async fn raw(&self, fixture: &OhttpFixture, lease: &str, path: &str, body: &[u8]) -> TcpStream {
+    fn signed_headers(
+        &self,
+        fixture: &OhttpFixture,
+        lease: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Vec<(&'static str, String)> {
         let root = identity::fingerprint(fixture.mesh.authority.root_spki());
         let (now, nonce) = (fixture.now(), http_auth::random_nonce().unwrap());
         let sig = http_auth::sign_request(
@@ -392,21 +396,24 @@ impl Peer {
             lease,
         )
         .unwrap();
+        vec![
+            ("x-relay-root", root),
+            ("x-relay-member", http_auth::encode_b64(&self.credential)),
+            ("x-relay-ts-ms", now.to_string()),
+            ("x-relay-nonce", http_auth::encode_b64(&nonce)),
+            ("x-relay-client-sig", http_auth::encode_b64(&sig)),
+            ("x-relay-lease", lease.to_owned()),
+        ]
+    }
+
+    /// Sends a signed request straight to the origin over its own connection,
+    /// whose small receive buffer leaves the reply with the relay.
+    async fn raw(&self, fixture: &OhttpFixture, lease: &str, path: &str, body: &[u8]) -> TcpStream {
         let mut head = format!(
             "POST {path} HTTP/1.1\r\nhost: relay\r\nconnection: close\r\ncontent-length: {}\r\n",
             body.len()
         );
-        for (name, value) in [
-            (&http_api::HDR_ROOT, root),
-            (
-                &http_api::HDR_MEMBER,
-                http_auth::encode_b64(&self.credential),
-            ),
-            (&http_api::HDR_TS, now.to_string()),
-            (&http_api::HDR_NONCE, http_auth::encode_b64(&nonce)),
-            (&http_api::HDR_CLIENT_SIG, http_auth::encode_b64(&sig)),
-            (&http_api::HDR_LEASE, lease.to_owned()),
-        ] {
+        for (name, value) in self.signed_headers(fixture, lease, path, body) {
             head += &format!("{name}: {value}\r\n");
         }
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -1182,6 +1189,105 @@ async fn unread_deliveries_use_up_the_memory_budget_of_their_device() {
         drop(unread);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(items(json_reply(&mut poll().await).await), 3);
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn padded_streams_do_not_use_up_the_upload_memory() {
+    timeout(Duration::from_secs(120), async {
+        let mut fixture = start(Options::default()).await;
+        let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+        let mut streams = Vec::new();
+        // Together more than the 64 MiB all uploads share.
+        for index in 0..15 {
+            let name = format!("padding-{index}");
+            let (joined, member) = fixture.add_member(&name);
+            let peer = Peer {
+                device: Arc::new(joined.device),
+                credential: member.as_bytes().to_vec(),
+                state: fixture.temp.0.join(&name),
+                sessions: Vec::new(),
+            };
+            let mut opened = peer.raw(&fixture, "", http_api::OPEN_PATH, b"{}").await;
+            let opened = json_reply(&mut opened).await;
+            let lease = opened["lease"].as_str().unwrap();
+            let mut plain = bhttp::encode_request(&bhttp::BhttpRequest {
+                method: "POST".into(),
+                scheme: "http".into(),
+                authority: fixture.addr.to_string(),
+                path: http_api::STREAM_PATH.into(),
+                headers: peer
+                    .signed_headers(&fixture, lease, http_api::STREAM_PATH, b"{}")
+                    .into_iter()
+                    .map(|(name, value)| bhttp::Field {
+                        name: name.into(),
+                        value: value.into_bytes(),
+                    })
+                    .collect(),
+                content: b"{}".to_vec(),
+            })
+            .unwrap();
+            plain.resize(5 * 1024 * 1024 - 64 * 1024, 0);
+            let key = fixture.key_ring.get(1).unwrap().clone();
+            let (sealed, _) = chunked::encapsulate_chunked_request(&key, &plain).unwrap();
+            let head = format!(
+                "POST {} HTTP/1.1\r\nhost: relay\r\ncontent-type: {}\r\ncontent-length: {}\r\n\r\n",
+                http_api::OHTTP_POST_PATH,
+                http_api::CT_OHTTP_CHUNKED_REQ,
+                sealed.len()
+            );
+            let mut tcp = TcpStream::connect(fixture.addr).await.unwrap();
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tcp.write_all(&sealed).await.unwrap();
+            assert_eq!(status(&mut tcp).await, "200", "stream {index}");
+            streams.push(tcp);
+        }
+        let mut rx = target.online(&fixture, &direct, None, "poll").await;
+        let mut tx = sender.online(&fixture, &direct, None, "poll").await;
+        sender
+            .send(&fixture, &mut tx, "roomy", &[b'x'; 300_000])
+            .await;
+        assert_eq!(next_message(&mut rx).await, "roomy");
+        // The streams were still open all the while.
+        for tcp in &streams {
+            assert!(tcp.try_read(&mut [0; 4096]).map_or(true, |read| read > 0));
+        }
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_requests_have_a_small_size_limit() {
+    timeout(LONG, async {
+        let mut fixture = start(Options::default()).await;
+        let (target, lease, _tx) = raw_recipient(&mut fixture, 100).await;
+        // The most a client ever sends still fits.
+        let ids = |count: usize, id: &str| vec![id.to_owned(); count];
+        let largest = http_api::PollRequest {
+            acks: ids(512, &uuid::Uuid::new_v4().to_string()),
+            max_items: Some(32),
+            wait_ms: Some(100),
+            max_deliveries: Some(128),
+            paused: ids(http_api::MAX_PAUSED, &format!("claude/{}", "s".repeat(128))),
+        };
+        let largest = serde_json::to_vec(&largest).unwrap();
+        let padded = [b"{".as_slice(), &[b' '; 70_000], b"}"].concat();
+        for (path, body, expected) in [
+            (http_api::POLL_PATH, &largest, "200"),
+            (http_api::POLL_PATH, &padded, "413"),
+            (http_api::STREAM_PATH, &padded, "413"),
+            (http_api::ACK_PATH, &padded, "413"),
+            (http_api::OPEN_PATH, &padded, "413"),
+        ] {
+            let mut reply = target.raw(&fixture, &lease, path, body).await;
+            assert_eq!(status(&mut reply).await, expected, "{path}");
+        }
         fixture.stop().await;
     })
     .await

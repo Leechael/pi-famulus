@@ -302,8 +302,10 @@ impl Outgoing {
 /// What a request holds while the relay works on it.
 struct Flight {
     permit: Option<OwnedSemaphorePermit>,
+    /// Before `active`: a connection that is evictable again must not be judged
+    /// by a body it no longer has.
+    body: Charge,
     active: Active,
-    _body: Charge,
 }
 
 impl Flight {
@@ -1513,16 +1515,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         let flight = Flight {
             permit: Some(permit),
+            body: charge,
             active,
-            _body: charge,
         };
         if ohttp {
             let media_type = media_type.unwrap_or_default();
             return self
-                .handle_ohttp_post(&media_type, &body, flight, shutdown)
+                .handle_ohttp_post(&media_type, body, flight, shutdown)
                 .await;
         }
-        self.dispatch_v2(&path, &headers, &body, flight, shutdown)
+        self.dispatch_v2(&path, headers, body, flight, shutdown)
             .await
     }
 
@@ -1544,8 +1546,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     async fn handle_ohttp_post(
         self: Arc<Self>,
         media_type: &str,
-        body: &[u8],
-        flight: Flight,
+        body: Vec<u8>,
+        mut flight: Flight,
         shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         use super::http_api;
@@ -1554,7 +1556,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             return box_status(StatusCode::NOT_FOUND);
         };
         if media_type == http_api::CT_OHTTP_REQ {
-            let (plain, server) = match rfc9458::ServerExchange::decapsulate(ring, body) {
+            let (plain, server) = match rfc9458::ServerExchange::decapsulate(ring, &body) {
                 Ok(v) => v,
                 Err(_) => return box_status(StatusCode::BAD_REQUEST),
             };
@@ -1562,12 +1564,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 Ok(r) => r,
                 Err(_) => return box_status(StatusCode::BAD_REQUEST),
             };
+            drop((body, plain));
+            flight.body.keep(req.content.len());
             if req.method != "POST" || !http_api::allowed_v2_path(&req.path) {
                 return box_status(StatusCode::FORBIDDEN);
             }
             let headers = bhttp_headers_to_hyper(&req.headers);
             let inner_resp = self
-                .dispatch_v2(&req.path, &headers, &req.content, flight, shutdown)
+                .dispatch_v2(&req.path, headers, req.content, flight, shutdown)
                 .await;
             let (bhttp_resp, hold) = hyper_to_bhttp_response(inner_resp).await;
             let sealed = bhttp::encode_response(&bhttp_resp)
@@ -1577,7 +1581,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
 
         // Chunked OHTTP (`message/ohttp-chunked-req`)
-        let (plain, server) = match chunked::decapsulate_chunked_request(ring, body) {
+        let (plain, server) = match chunked::decapsulate_chunked_request(ring, &body) {
             Ok(v) => v,
             Err(_) => return box_status(StatusCode::BAD_REQUEST),
         };
@@ -1585,17 +1589,19 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             Ok(r) => r,
             Err(_) => return box_status(StatusCode::BAD_REQUEST),
         };
+        drop((body, plain));
+        flight.body.keep(req.content.len());
         if req.method != "POST" || !http_api::allowed_v2_path(&req.path) {
             return box_status(StatusCode::FORBIDDEN);
         }
         let headers = bhttp_headers_to_hyper(&req.headers);
         if req.path == http_api::STREAM_PATH {
             return self
-                .dispatch_v2_stream_chunked_ohttp(&headers, &req.content, server, flight, shutdown)
+                .dispatch_v2_stream_chunked_ohttp(headers, req.content, server, flight, shutdown)
                 .await;
         }
         let inner_resp = self
-            .dispatch_v2(&req.path, &headers, &req.content, flight, shutdown)
+            .dispatch_v2(&req.path, headers, req.content, flight, shutdown)
             .await;
         chunked_encapsulated(&server, inner_resp).await
     }
@@ -1910,25 +1916,34 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
     async fn dispatch_v2(
         self: &Arc<Self>,
         path: &str,
-        headers: &HeaderMap,
-        body: &[u8],
+        headers: HeaderMap,
+        body: Vec<u8>,
         mut flight: Flight,
         shutdown: watch::Receiver<Option<Instant>>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         use super::http_api;
-        let (identity, auth, root, device_spki) = match self.authenticate_v2(path, headers, body) {
+        let (identity, auth, root, device_spki) = match self.authenticate_v2(path, &headers, &body)
+        {
             Ok(v) => v,
             Err(refusal) => return refused(refusal),
         };
         flight.active.authenticated();
+        drop(headers);
         let reply = |status, payload| signed_json_response(&identity, &auth.nonce, status, payload);
         let reject = |status| reply(status, Vec::new());
+        // Only an RPC carries content. The others wait or repeat often.
+        let rpc = path == http_api::RPC_PATH && auth.presentation_kind.is_empty();
+        if !rpc && body.len() > http_api::MAX_CONTROL_BODY {
+            return reject(StatusCode::PAYLOAD_TOO_LARGE);
+        }
         // Restricted credential flow (`first` / `renew`) over HTTP/OHTTP.
         if !auth.presentation_kind.is_empty() {
             if path != http_api::RPC_PATH {
                 return reject(StatusCode::FORBIDDEN);
             }
             // The root answers through the same slots, so do not wait in one.
+            drop(body);
+            flight.body.keep(0);
             flight.release_slot();
             let payload = self
                 .handle_restricted_credential_http(
@@ -1965,10 +1980,10 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         };
         match path {
             http_api::RPC_PATH => {
-                let Ok(text) = std::str::from_utf8(body) else {
+                let Ok(text) = String::from_utf8(body) else {
                     return reject(StatusCode::BAD_REQUEST);
                 };
-                let Some(request) = wire::Request::decode(Message::Text(text.to_owned().into()))
+                let Some(request) = wire::Request::decode(Message::Text(text.into()))
                 else {
                     return reject(StatusCode::BAD_REQUEST);
                 };
@@ -1993,7 +2008,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 }
             }
             http_api::ACK_PATH => {
-                let Ok(req) = serde_json::from_slice::<http_api::AckRequest>(body) else {
+                let Ok(req) = serde_json::from_slice::<http_api::AckRequest>(&body) else {
                     return reject(StatusCode::BAD_REQUEST);
                 };
                 let confirmed = self.confirm_http_acks(&bound, &req.acks).await;
@@ -2007,7 +2022,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let parsed = if body.is_empty() {
                     Ok(http_api::PollRequest::default())
                 } else if stream {
-                    serde_json::from_slice::<http_api::StreamRequest>(body).map(|req| {
+                    serde_json::from_slice::<http_api::StreamRequest>(&body).map(|req| {
                         http_api::PollRequest {
                             acks: req.acks,
                             max_items: None,
@@ -2017,7 +2032,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                         }
                     })
                 } else {
-                    serde_json::from_slice(body)
+                    serde_json::from_slice(&body)
                 };
                 let Some(req) = parsed
                     .ok()
@@ -2028,6 +2043,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 let Ok(receiving) = bound.device.receives.clone().try_acquire_owned() else {
                     return reject(StatusCode::SERVICE_UNAVAILABLE);
                 };
+                drop(body);
+                flight.body.keep(control_bytes(&req.acks, &req.paused));
                 flight.release_slot();
                 let longest = if stream {
                     http_api::STREAM_MAX_WAIT
@@ -2082,8 +2099,8 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
 
     async fn dispatch_v2_stream_chunked_ohttp(
         self: Arc<Self>,
-        headers: &HeaderMap,
-        body: &[u8],
+        headers: HeaderMap,
+        body: Vec<u8>,
         server: super::ohttp::chunked::ChunkedServer,
         mut flight: Flight,
         mut shutdown: watch::Receiver<Option<Instant>>,
@@ -2091,12 +2108,16 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         use super::http_api;
         use super::ohttp::bhttp;
         let (identity, auth, _, device_spki) =
-            match self.authenticate_v2(http_api::STREAM_PATH, headers, body) {
+            match self.authenticate_v2(http_api::STREAM_PATH, &headers, &body) {
                 Ok(v) => v,
                 Err(refusal) => return chunked_encapsulated(&server, refused(refusal)).await,
             };
         flight.active.authenticated();
+        drop(headers);
         let reject = |status| signed_json_response(&identity, &auth.nonce, status, Vec::new());
+        if body.len() > http_api::MAX_CONTROL_BODY {
+            return chunked_encapsulated(&server, reject(StatusCode::PAYLOAD_TOO_LARGE)).await;
+        }
         if !auth.presentation_kind.is_empty() {
             return chunked_encapsulated(&server, reject(StatusCode::FORBIDDEN)).await;
         }
@@ -2110,7 +2131,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let req: http_api::StreamRequest = if body.is_empty() {
             Default::default()
         } else {
-            match serde_json::from_slice::<http_api::StreamRequest>(body) {
+            match serde_json::from_slice::<http_api::StreamRequest>(&body) {
                 Ok(r) if r.paused.len() <= http_api::MAX_PAUSED => r,
                 _ => return chunked_encapsulated(&server, reject(StatusCode::BAD_REQUEST)).await,
             }
@@ -2118,10 +2139,14 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         let Ok(receiving) = bound.device.receives.clone().try_acquire_owned() else {
             return chunked_encapsulated(&server, reject(StatusCode::SERVICE_UNAVAILABLE)).await;
         };
+        drop(body);
         let Some(mut receive) = self.begin_http_receive(&bound, &req.acks).await else {
             self.end_http_lease(&bound, &shutdown).await;
             return chunked_encapsulated(&server, reject(StatusCode::CONFLICT)).await;
         };
+        let paused = req.paused;
+        drop(req.acks);
+        flight.body.keep(control_bytes(&[], &paused));
         flight.release_slot();
         let wait = Duration::from_millis(
             req.wait_ms
@@ -2174,7 +2199,7 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             let mut total_bytes = 0_usize;
             let mut seq = 0_u64;
             let mut retired = bound.retired.clone();
-            let mut scan = HttpScan::new(req.max_deliveries, req.paused);
+            let mut scan = HttpScan::new(req.max_deliveries, paused);
             loop {
                 if shutdown.borrow().is_some()
                     || relay.now() >= bound.lease.credential().not_after_ms
@@ -3681,6 +3706,11 @@ async fn run_to_end(
     let _ = finished.await;
 }
 
+/// What the parsed form of a receive request keeps in memory.
+fn control_bytes(acks: &[String], paused: &[String]) -> usize {
+    acks.iter().chain(paused).map(String::len).sum()
+}
+
 async fn collect_limited(
     body: Incoming,
     limit: usize,
@@ -3874,6 +3904,24 @@ mod tests {
         let mut left = std::mem::take(&mut *tasks.lock().unwrap());
         while left.join_next().await.is_some() {}
         assert_eq!(cleaned.available_permits(), 1);
+    }
+
+    #[test]
+    fn a_finished_request_is_not_judged_by_the_body_it_had() {
+        let crowd = Crowd::new(8, 100);
+        let guest = crowd.admit();
+        // The previous response on this connection is still being written.
+        let writing = guest.activate().unwrap();
+        let mut body = guest.charge();
+        assert!(body.add(150));
+        let flight = Flight {
+            permit: None,
+            body,
+            active: guest.activate().unwrap(),
+        };
+        drop(writing);
+        drop(flight);
+        assert!(guest.evicted().now_or_never().is_none());
     }
 
     #[test]

@@ -25,6 +25,9 @@ pub(crate) const CT_OHTTP_CHUNKED_RES: &str = "message/ohttp-chunked-res";
 
 /// Max decoded body for direct `/relay/v2/*` requests.
 pub(crate) const MAX_V2_REQ_BODY: usize = 1024 * 1024;
+/// Max decoded body of everything but an RPC. The largest one a client sends has
+/// 512 acks of 39 bytes and 64 paused sessions.
+pub(crate) const MAX_CONTROL_BODY: usize = 64 * 1024;
 /// Max outer `message/ohttp-req` body (matches Cloudflare 1 MB cap).
 pub(crate) const MAX_OHTTP_REQ_BODY: usize = 1024 * 1024;
 /// Max outer `message/ohttp-chunked-req` body (matches Cloudflare 5 MB cap).
