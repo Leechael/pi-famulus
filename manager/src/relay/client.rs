@@ -40,9 +40,21 @@ use tokio_tungstenite::tungstenite::Message;
 
 const PUSH_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const OHTTP_MAX_PENDING_ACKS: usize = 512;
-/// Consecutive stream attempts answered without a usable frame before `auto`
-/// mode decides that this path cannot stream.
-const STREAM_FALLBACK_FAILURES: u32 = 2;
+/// Refusals that speak against streaming at all before `auto` mode polls.
+const UNSUPPORTED_LIMIT: u32 = 2;
+/// How long errors that may pass have to last before `auto` mode polls. Longer
+/// once streaming has worked. Well below `SESSION_SILENCE` in any case.
+const NEW_STREAM_PATIENCE: Duration = Duration::from_secs(5);
+const PROVEN_STREAM_PATIENCE: Duration = Duration::from_secs(15);
+/// When `auto` mode tries streaming again. Doubles with each failure.
+const STREAM_PROBE_AFTER: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 300 });
+const STREAM_PROBE_AFTER_MAX: Duration = Duration::from_secs(3600);
+/// A stream after a failure is short: it only has to show that the path works,
+/// and a path that swallows it holds up deliveries for no longer than this.
+const SHORT_STREAM_WAIT: Duration = Duration::from_secs(3);
+const SHORT_STREAM_TIME: Duration = Duration::from_secs(8);
+/// A session without a successful receive for this long is given up.
+const SESSION_SILENCE: Duration = Duration::from_secs(45);
 /// Deliveries one receive may add, all of which may go to the same lane.
 const RECEIVE_WINDOW: usize = 128;
 /// A response may exceed its budget by framing and one item.
@@ -1664,7 +1676,6 @@ impl OhttpCtx {
 }
 
 enum StreamCycleError {
-    FallbackPoll,
     Retry(Duration),
     /// This session is over; the supervisor must dial again.
     Closed,
@@ -1673,9 +1684,9 @@ enum StreamCycleError {
 /// What one receive attempt learned, whatever its result.
 #[derive(Default)]
 struct ReceiveProgress {
-    /// Something between us and the relay answered, or held the request until
-    /// our own timeout.
-    answered: bool,
+    /// Set if something between us and the relay answered, or held the request
+    /// until our own timeout, without a word from the relay.
+    failure: Option<StreamFailure>,
     /// The relay itself answered with a signed response or frame.
     relay_signed: bool,
     /// The relay accepted the receive, which applies its acks first. Refusals
@@ -1690,56 +1701,175 @@ impl ReceiveProgress {
     }
 }
 
+/// What a failed stream says about the path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFailure {
+    /// The path does not know chunked OHTTP.
+    Never,
+    /// Probably not supported, but a hop may also be misconfigured for a moment.
+    Unsupported,
+    /// Overload, a restart or a timeout. A hop that cannot stream may answer
+    /// this way too, but then it does not stop.
+    Transient,
+}
+
+impl StreamFailure {
+    fn of(status: u16) -> Self {
+        match status {
+            415 | 501 => Self::Never,
+            408 | 425 | 429 | 500..=599 => Self::Transient,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+/// Chooses between streaming and polling. `chunked` and `poll` never change.
+///
+/// | `auto` mode, trigger | Next receive |
+/// |---|---|
+/// | the relay answers a stream, even with a refusal | stream |
+/// | `415`, `501` | poll |
+/// | second refusal such as `400`, `404`, `405`, `422` | poll |
+/// | `429`, `5xx`, timeout or broken reply | short stream |
+/// | the same for 5 s, or for 15 s and twice if streaming has worked | poll |
+/// | no answer at all | unchanged |
+/// | polling for 5 minutes, doubling up to an hour | short stream |
+/// | that one fails in any way | poll |
+struct StreamPolicy {
+    auto: bool,
+    poll: bool,
+    proven: bool,
+    /// This stream is a trial while polling.
+    probing: bool,
+    unsupported: u32,
+    transient: u32,
+    failing_since: Option<Instant>,
+    probe_at: Option<Instant>,
+    probe_after: Duration,
+}
+
+/// The kind of receive to send next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiveKind {
+    Stream,
+    ShortStream,
+    Poll,
+}
+
+impl StreamPolicy {
+    fn new(streaming_mode: &str) -> Self {
+        Self {
+            auto: streaming_mode == "auto",
+            poll: streaming_mode == "poll",
+            proven: false,
+            probing: false,
+            unsupported: 0,
+            transient: 0,
+            failing_since: None,
+            probe_at: None,
+            probe_after: STREAM_PROBE_AFTER,
+        }
+    }
+
+    fn next(&mut self, now: Instant) -> ReceiveKind {
+        self.probing = self.poll && self.probe_at.is_some_and(|at| now >= at);
+        if self.probing || (self.auto && !self.poll && self.failing_since.is_some()) {
+            ReceiveKind::ShortStream
+        } else if self.poll {
+            ReceiveKind::Poll
+        } else {
+            ReceiveKind::Stream
+        }
+    }
+
+    /// Takes in how a stream that began at `started` went. True if the next
+    /// receive should be a poll without further delay.
+    fn streamed(&mut self, progress: &ReceiveProgress, started: Instant, now: Instant) -> bool {
+        if !self.auto {
+            return false;
+        }
+        if progress.relay_signed {
+            *self = Self {
+                proven: true,
+                ..Self::new("auto")
+            };
+            return false;
+        }
+        let give_up = match progress.failure {
+            None => false,
+            Some(StreamFailure::Never) => true,
+            Some(StreamFailure::Unsupported) => {
+                self.unsupported += 1;
+                self.unsupported >= UNSUPPORTED_LIMIT
+            }
+            Some(StreamFailure::Transient) => {
+                self.transient += 1;
+                let lasted = now - *self.failing_since.get_or_insert(started);
+                if self.proven {
+                    lasted >= PROVEN_STREAM_PATIENCE && self.transient >= 2
+                } else {
+                    lasted >= NEW_STREAM_PATIENCE
+                }
+            }
+        };
+        if !give_up && !self.probing {
+            return false;
+        }
+        let probe_after = self.probe_after;
+        *self = Self {
+            poll: true,
+            proven: self.proven,
+            probe_at: Some(now + probe_after),
+            probe_after: (probe_after * 2).min(STREAM_PROBE_AFTER_MAX),
+            ..Self::new("auto")
+        };
+        true
+    }
+}
+
 async fn ohttp_receive_loop(
     ctx: OhttpCtx,
     streaming_mode: String,
     events_tx: mpsc::Sender<(Push, Slot)>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut use_poll = streaming_mode == "poll";
+    let mut policy = StreamPolicy::new(&streaming_mode);
     let mut backoff = Duration::from_millis(250);
     let mut last_ok = Instant::now();
-    let mut stream_failures = 0_u32;
     while !*stop_rx.borrow() && !events_tx.is_closed() {
         let acks = ctx.drain_acks();
         let mut progress = ReceiveProgress::default();
-        let mut outcome = if use_poll {
+        let started = Instant::now();
+        let kind = policy.next(started);
+        let outcome = if kind == ReceiveKind::Poll {
             ohttp_poll_once(&ctx, &acks, &mut progress, &events_tx, &mut stop_rx).await
         } else {
-            ohttp_stream_once(&ctx, &acks, &mut progress, &events_tx, &mut stop_rx).await
+            let short = kind == ReceiveKind::ShortStream;
+            ohttp_stream_once(&ctx, &acks, short, &mut progress, &events_tx, &mut stop_rx).await
         };
         if progress.acks_applied {
             last_ok = Instant::now();
-        }
-        if progress.relay_signed {
-            stream_failures = 0;
-        } else if progress.answered && !use_poll {
-            stream_failures += 1;
-        }
-        if !progress.acks_applied {
+        } else {
             // Confirming twice is harmless, losing a confirmation is not.
             ctx.requeue_acks(acks);
         }
-        let fall_back = matches!(outcome, Err(StreamCycleError::FallbackPoll))
-            || (matches!(outcome, Err(StreamCycleError::Retry(_)))
-                && stream_failures >= STREAM_FALLBACK_FAILURES);
-        if fall_back {
-            outcome = if streaming_mode == "auto" && !use_poll {
-                Err(StreamCycleError::FallbackPoll)
-            } else {
-                Err(StreamCycleError::Retry(Duration::from_secs(2)))
-            };
+        if kind != ReceiveKind::Poll {
+            let fall_back = policy.streamed(&progress, started, Instant::now());
+            if fall_back {
+                *ctx.active_label.lock().unwrap() = "ohttp-poll";
+            } else if progress.relay_signed {
+                *ctx.active_label.lock().unwrap() = "ohttp-chunked";
+            }
+            if fall_back && !matches!(outcome, Err(StreamCycleError::Closed)) {
+                backoff = Duration::from_millis(250);
+                continue;
+            }
         }
         match outcome {
             Ok(()) => backoff = Duration::from_millis(250),
-            Err(StreamCycleError::FallbackPoll) => {
-                use_poll = true;
-                *ctx.active_label.lock().unwrap() = "ohttp-poll";
-                backoff = Duration::from_millis(250);
-            }
             Err(StreamCycleError::Closed) => break,
             Err(StreamCycleError::Retry(wait)) => {
-                if last_ok.elapsed() >= Duration::from_secs(45) {
+                if last_ok.elapsed() >= SESSION_SILENCE {
                     break;
                 }
                 let delay = wait.max(backoff);
@@ -1758,6 +1888,7 @@ async fn ohttp_receive_loop(
 /// prove nothing about this session.
 fn receive_refusal(status: u16, signed: bool, progress: &mut ReceiveProgress) -> StreamCycleError {
     progress.relay_signed = signed;
+    progress.failure = (!signed).then(|| StreamFailure::of(status));
     match status {
         401 | 403 | 409 if signed => StreamCycleError::Closed,
         _ => StreamCycleError::Retry(Duration::from_secs(1)),
@@ -1809,12 +1940,18 @@ async fn ohttp_poll_once(
 async fn ohttp_stream_once(
     ctx: &OhttpCtx,
     acks: &[String],
+    short: bool,
     progress: &mut ReceiveProgress,
     events_tx: &mpsc::Sender<(Push, Slot)>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), StreamCycleError> {
     let retry = || StreamCycleError::Retry(Duration::from_secs(1));
-    let (max_deliveries, paused, wait_ms) = receive_window(ctx, http_api::STREAM_MAX_WAIT);
+    let longest = if short {
+        SHORT_STREAM_WAIT
+    } else {
+        http_api::STREAM_MAX_WAIT
+    };
+    let (max_deliveries, paused, wait_ms) = receive_window(ctx, longest);
     let req_body = serde_json::to_vec(&http_api::StreamRequest {
         acks: acks.to_vec(),
         wait_ms,
@@ -1843,35 +1980,34 @@ async fn ohttp_stream_once(
         .map_err(|_| retry())?;
         let (enc_req, client) =
             chunked::encapsulate_chunked_request(&key_cfg, &bhttp_bytes).map_err(|_| retry())?;
-        let send_fut = ctx
+        let mut request = ctx
             .http
             .post(&ctx.ohttp_relay)
             .header(reqwest::header::CONTENT_TYPE, http_api::CT_OHTTP_CHUNKED_REQ)
-            .body(enc_req)
-            .send();
+            .body(enc_req);
+        if short {
+            request = request.timeout(SHORT_STREAM_TIME);
+        }
         let resp = tokio::select! {
             biased;
             _ = stop_rx.changed() => return Err(StreamCycleError::Closed),
-            r = send_fut => r.map_err(|error| {
-                progress.answered = error.is_timeout() && !error.is_connect();
+            r = request.send() => r.map_err(|error| {
+                progress.failure = (error.is_timeout() && !error.is_connect())
+                    .then_some(StreamFailure::Transient);
                 StreamCycleError::Retry(Duration::from_millis(500))
             })?,
         };
-        progress.answered = true;
         let status = resp.status();
         if status == reqwest::StatusCode::BAD_REQUEST && !refreshed {
             refreshed = true;
             continue;
         }
-        if matches!(
-            status,
-            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE | reqwest::StatusCode::NOT_IMPLEMENTED
-        ) {
-            return Err(StreamCycleError::FallbackPoll);
-        }
         if !status.is_success() {
+            progress.failure = Some(StreamFailure::of(status.as_u16()));
             return Err(retry());
         }
+        // Unless the relay's signature turns up.
+        progress.failure = Some(StreamFailure::Transient);
         break (nonce, client, resp);
     };
 
@@ -2109,6 +2245,169 @@ mod receive_tests {
             assert!(!progress.acks_applied, "{status} lost its acks");
             assert_eq!(matches!(refusal, StreamCycleError::Closed), ends_session);
         }
+    }
+
+    /// Feeds streams that fail until `auto` polls, pausing as the receive loop
+    /// does. Returns after how long and how many streams that was.
+    fn until_poll(
+        policy: &mut StreamPolicy,
+        failure: StreamFailure,
+        takes: Duration,
+    ) -> Option<(Duration, u32)> {
+        let begin = Instant::now();
+        let mut now = begin;
+        let mut backoff = Duration::from_millis(250);
+        for attempt in 1..20 {
+            let kind = policy.next(now);
+            assert_ne!(kind, ReceiveKind::Poll);
+            let started = now;
+            now += match kind {
+                ReceiveKind::ShortStream => takes.min(SHORT_STREAM_TIME),
+                _ => takes,
+            };
+            let progress = ReceiveProgress {
+                failure: Some(failure),
+                ..Default::default()
+            };
+            if policy.streamed(&progress, started, now) {
+                assert_eq!(policy.next(now), ReceiveKind::Poll);
+                return Some((now - begin, attempt));
+            }
+            if now - begin >= SESSION_SILENCE {
+                return None;
+            }
+            now += backoff.max(Duration::from_secs(1));
+            backoff = (backoff * 2).min(Duration::from_secs(10));
+        }
+        None
+    }
+
+    fn signed() -> ReceiveProgress {
+        ReceiveProgress {
+            relay_signed: true,
+            ..Default::default()
+        }
+    }
+
+    fn failed(failure: StreamFailure) -> ReceiveProgress {
+        ReceiveProgress {
+            failure: Some(failure),
+            ..Default::default()
+        }
+    }
+
+    fn proven() -> StreamPolicy {
+        let (mut policy, now) = (StreamPolicy::new("auto"), Instant::now());
+        assert!(!policy.streamed(&signed(), now, now));
+        policy
+    }
+
+    #[test]
+    fn statuses_that_may_pass_differ_from_missing_support() {
+        for (statuses, failure) in [
+            (&[415, 501][..], StreamFailure::Never),
+            (&[400, 403, 404, 405, 422], StreamFailure::Unsupported),
+            (
+                &[408, 429, 500, 502, 503, 504, 530],
+                StreamFailure::Transient,
+            ),
+        ] {
+            for status in statuses {
+                assert_eq!(StreamFailure::of(*status), failure, "{status}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_support_leads_to_polling_at_once() {
+        let quick = Duration::from_millis(50);
+        for make in [|| StreamPolicy::new("auto"), proven] {
+            let never = until_poll(&mut make(), StreamFailure::Never, quick);
+            assert_eq!(never.unwrap().1, 1);
+            let unsupported = until_poll(&mut make(), StreamFailure::Unsupported, quick);
+            assert_eq!(unsupported.unwrap().1, 2);
+        }
+    }
+
+    #[test]
+    fn errors_that_do_not_pass_lead_to_polling_before_the_session_ends() {
+        let ms = Duration::from_millis;
+        for (takes, new_limit, proven_limit) in [
+            (ms(50), 7, 20),
+            // An edge that gives up on requests it cannot stream.
+            (ms(15_000), 15, 26),
+            // One that swallows them until our own timeout.
+            (ms(35_000), 35, 44),
+        ] {
+            let mut policy = StreamPolicy::new("auto");
+            let (after, _) = until_poll(&mut policy, StreamFailure::Transient, takes).unwrap();
+            assert!(after <= Duration::from_secs(new_limit), "{after:?}");
+            let mut policy = proven();
+            let (after, _) = until_poll(&mut policy, StreamFailure::Transient, takes).unwrap();
+            assert!(after <= Duration::from_secs(proven_limit), "{after:?}");
+            assert!(after >= PROVEN_STREAM_PATIENCE, "{after:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_outage_does_not_end_streaming() {
+        let second = Duration::from_secs(1);
+        for (mut policy, seconds) in [(StreamPolicy::new("auto"), 4), (proven(), 14)] {
+            let begin = Instant::now();
+            for at in 0..seconds {
+                let started = begin + second * at;
+                let progress = failed(StreamFailure::Transient);
+                assert!(!policy.streamed(&progress, started, started));
+            }
+            let now = begin + second * seconds;
+            assert_eq!(policy.next(now), ReceiveKind::ShortStream);
+            assert!(!policy.streamed(&signed(), now, now));
+            assert_eq!(policy.next(now), ReceiveKind::Stream);
+            // The next outage counts from its own beginning.
+            let later = now + second * 60;
+            let progress = failed(StreamFailure::Transient);
+            assert!(!policy.streamed(&progress, later, later));
+        }
+        // One connection that died silently is no reason either.
+        let (mut policy, now) = (proven(), Instant::now());
+        let progress = failed(StreamFailure::Transient);
+        assert!(!policy.streamed(&progress, now, now + second * 35));
+        assert_eq!(policy.next(now + second * 36), ReceiveKind::ShortStream);
+    }
+
+    #[test]
+    fn polling_tries_to_stream_again_now_and_then() {
+        let mut policy = StreamPolicy::new("auto");
+        let mut now = Instant::now();
+        assert!(policy.streamed(&failed(StreamFailure::Never), now, now));
+        let mut wait = STREAM_PROBE_AFTER;
+        for failure in [None, Some(StreamFailure::Transient)] {
+            let almost = now + wait - Duration::from_millis(1);
+            assert_eq!(policy.next(almost), ReceiveKind::Poll);
+            now += wait;
+            assert_eq!(policy.next(now), ReceiveKind::ShortStream);
+            let progress = ReceiveProgress {
+                failure,
+                ..Default::default()
+            };
+            assert!(policy.streamed(&progress, now, now), "one trial only");
+            wait *= 2;
+        }
+        now += wait;
+        assert_eq!(policy.next(now), ReceiveKind::ShortStream);
+        assert!(!policy.streamed(&signed(), now, now));
+        assert_eq!(policy.next(now), ReceiveKind::Stream);
+    }
+
+    #[test]
+    fn a_chosen_mode_is_kept() {
+        let (now, late) = (Instant::now(), Instant::now() + STREAM_PROBE_AFTER_MAX * 2);
+        let mut chunked = StreamPolicy::new("chunked");
+        for _ in 0..5 {
+            assert!(!chunked.streamed(&failed(StreamFailure::Never), now, late));
+            assert_eq!(chunked.next(late), ReceiveKind::Stream);
+        }
+        assert_eq!(StreamPolicy::new("poll").next(late), ReceiveKind::Poll);
     }
 
     #[test]

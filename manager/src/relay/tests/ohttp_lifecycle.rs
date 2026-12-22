@@ -878,6 +878,58 @@ async fn auto_mode_polls_when_the_hop_rejects_chunked_with_other_statuses() {
 }
 
 #[tokio::test]
+async fn a_streaming_session_polls_only_during_a_lasting_outage() {
+    timeout(Duration::from_secs(90), async {
+        let mut fixture = start(Options::default()).await;
+        let hop = hop(fixture.addr).await;
+        let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+        let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+        let mut rx = target.online(&fixture, &hop.url, None, "auto").await;
+        let mut tx = sender.online(&fixture, &direct, None, "poll").await;
+        let mut deliver = async |id: &str, within: u64| {
+            sender.send(&fixture, &mut tx, id, &[b'x'; LARGE]).await;
+            let got = timeout(Duration::from_secs(within), next_message(&mut rx)).await;
+            assert_eq!(got.expect(id), id);
+            rx.transport_label()
+        };
+        assert_eq!(deliver("steady", 5).await, "ohttp-chunked");
+        // A blip that also cuts the open stream and fails several attempts.
+        let faults = hop.faults.clone();
+        let recovery = tokio::spawn(async move {
+            faults.lose_next_over.store(LARGE, Ordering::SeqCst);
+            faults.chunked_status.store(502, Ordering::SeqCst);
+            let before = faults.chunked_requests.load(Ordering::SeqCst);
+            while faults.chunked_requests.load(Ordering::SeqCst) < before + 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            faults.chunked_status.store(0, Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(deliver("blip", 12).await, "ohttp-chunked");
+        recovery.await.unwrap();
+        assert_eq!(hop.faults.lost.load(Ordering::SeqCst), 1);
+        // This time the hop does not recover.
+        hop.faults.lose_next_over.store(LARGE, Ordering::SeqCst);
+        hop.faults.chunked_status.store(502, Ordering::SeqCst);
+        assert_eq!(deliver("polled", 30).await, "ohttp-poll");
+        // Now it does, and the client finds out.
+        hop.faults.chunked_status.store(0, Ordering::SeqCst);
+        let mut label = "";
+        for index in 0..30 {
+            label = deliver(&format!("recovering-{index}"), 12).await;
+            if label == "ohttp-chunked" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(label, "ohttp-chunked");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn known_length_stream_reply_from_an_edge_gateway_is_delivered() {
     timeout(LONG, async {
         let mut fixture = start(Options::default()).await;
