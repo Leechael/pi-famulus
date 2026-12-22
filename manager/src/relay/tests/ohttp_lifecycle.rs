@@ -67,6 +67,10 @@ struct Faults {
     rpc_replies: std::sync::Mutex<Vec<(u16, bool)>>,
     /// Non-zero: a gateway makes up this inner status itself.
     inner_status: AtomicU16,
+    /// A gateway answers chunked requests with indeterminate-length framing.
+    indeterminate: AtomicBool,
+    /// Non-zero: a gateway changes refusals of the relay to this status.
+    forged_status: AtomicU16,
     largest_plain_response: AtomicUsize,
 }
 
@@ -232,7 +236,9 @@ async fn gateway_request(
     }
     let chunked_request = request.headers()[CONTENT_TYPE] == http_api::CT_OHTTP_CHUNKED_REQ;
     let body = request.into_body().collect().await.unwrap().to_bytes();
+    let shared = faults.clone();
     let forward = |plain: Vec<u8>| async move {
+        let faults = shared;
         let inner = bhttp::decode_request(&plain).unwrap();
         let made_up = faults.inner_status.load(Ordering::SeqCst);
         if made_up != 0 {
@@ -250,7 +256,11 @@ async fn gateway_request(
             out = out.header(field.name.as_str(), field.value.as_slice());
         }
         let reply = out.send().await.map_err(std::io::Error::other)?;
-        let status = reply.status().as_u16();
+        let mut status = reply.status().as_u16();
+        let forged = faults.forged_status.load(Ordering::SeqCst);
+        if forged != 0 && status != 200 {
+            status = forged;
+        }
         if inner.path == http_api::RPC_PATH {
             let signed = reply.headers().contains_key(&http_api::HDR_RELAY_SIG);
             faults.rpc_replies.lock().unwrap().push((status, signed));
@@ -276,7 +286,16 @@ async fn gateway_request(
     };
     if chunked_request {
         let (plain, server) = chunked::decapsulate_chunked_request(&ring, &body).unwrap();
-        let sealed = server.encapsulate_response(&forward(plain).await?).unwrap();
+        let mut reply = forward(plain).await?;
+        if faults.indeterminate.load(Ordering::SeqCst) {
+            let whole = bhttp::decode_response(&reply).unwrap();
+            reply = bhttp::encode_indet_response_header(whole.status, &whole.headers).unwrap();
+            if !whole.content.is_empty() {
+                bhttp::encode_indet_chunk(&mut reply, &whole.content).unwrap();
+            }
+            bhttp::encode_indet_end(&mut reply).unwrap();
+        }
+        let sealed = server.encapsulate_response(&reply).unwrap();
         return Ok(full(StatusCode::OK, http_api::CT_OHTTP_CHUNKED_RES, sealed));
     }
     let (plain, server) = rfc9458::ServerExchange::decapsulate(&ring, &body).unwrap();
@@ -879,6 +898,49 @@ async fn known_length_stream_reply_from_an_edge_gateway_is_delivered() {
     })
     .await
     .unwrap();
+}
+
+/// Whether the client notices within a few seconds that its session is over.
+async fn session_ends(client: &mut Client) -> bool {
+    let end = async { while client.next_push().await.is_ok() {} };
+    timeout(Duration::from_secs(4), end).await.is_ok()
+}
+
+#[tokio::test]
+async fn refused_streams_are_judged_by_their_signature_in_either_framing() {
+    for indeterminate in [false, true] {
+        timeout(LONG, async {
+            let mut fixture = start(Options::default()).await;
+            let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
+            let (url, faults, task) = buffering_gateway(fixture.addr).await;
+            faults.indeterminate.store(indeterminate, Ordering::SeqCst);
+            let keys = format!("{url}{}", http_api::OHTTP_KEYS_PATH);
+            let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
+            let mut tx = sender.online(&fixture, &direct, None, "poll").await;
+            let online = || target.online(&fixture, &url, Some(&keys), "chunked");
+            // A gateway cannot end a session by making up a refusal.
+            let mut rx = online().await;
+            faults.inner_status.store(409, Ordering::SeqCst);
+            // Ends the stream that is already waiting.
+            sender.send(&fixture, &mut tx, "refused-1", b"body").await;
+            assert!(!session_ends(&mut rx).await);
+            faults.inner_status.store(0, Ordering::SeqCst);
+            sender.send(&fixture, &mut tx, "refused-2", b"body").await;
+            while next_message(&mut rx).await != "refused-2" {}
+            // The relay can.
+            let _next = target.dial(&fixture, &direct, None, "poll").await.unwrap();
+            assert!(session_ends(&mut rx).await, "{indeterminate}");
+            // Whoever changes a signed answer is no path to this relay.
+            let mut rx = online().await;
+            faults.forged_status.store(503, Ordering::SeqCst);
+            let _next = target.dial(&fixture, &direct, None, "poll").await.unwrap();
+            assert!(session_ends(&mut rx).await, "{indeterminate}");
+            task.abort();
+            fixture.stop().await;
+        })
+        .await
+        .unwrap();
+    }
 }
 
 struct DenyPrefix;

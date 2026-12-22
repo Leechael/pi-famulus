@@ -444,6 +444,13 @@ impl IndetResponseDecoder {
         matches!(self.state, RespState::Content | RespState::Done)
     }
 
+    /// Whether the message may end here. Empty content at the end may be left
+    /// out (RFC 9292, section 3.8).
+    pub(crate) fn is_complete(&self) -> bool {
+        self.state == RespState::Done
+            || (self.state == RespState::Content && self.total_content == 0 && self.buf.is_empty())
+    }
+
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, BhttpError> {
         self.buf.extend_from_slice(bytes);
         let mut emitted = Vec::new();

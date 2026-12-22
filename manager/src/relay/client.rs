@@ -1899,10 +1899,10 @@ async fn ohttp_stream_once(
     }
     let tail = reader.finish().map_err(|_| broken())?;
     body.feed(&tail, &mut frames, progress, events_tx).await?;
-    if let StreamBody::Known(buf) = body {
-        // A gateway that buffers the relay's reply re-frames it as one
-        // known-length response; the whole body is signed in that case.
-        let reply = bhttp::decode_response(&buf).map_err(|_| broken())?;
+    // A gateway that buffers the relay's reply re-frames it as one known-length
+    // response; the whole body is signed in that case. So is a refusal, however
+    // it is framed.
+    if let Some(reply) = body.into_whole_reply()? {
         let signed = verify_origin_response(&reply, ctx.pin, &nonce)
             .map_err(|_| StreamCycleError::Closed)?;
         if reply.status != 200 {
@@ -1929,10 +1929,37 @@ enum StreamBody {
     Indeterminate {
         decoder: Box<bhttp::IndetResponseDecoder>,
         relay_spki: Option<Vec<u8>>,
+        /// Content of a refusal, to verify once it is complete.
+        refusal: Vec<u8>,
     },
 }
 
+/// The relay's own refusals have no content at all.
+const MAX_REFUSAL: usize = 64 * 1024;
+
 impl StreamBody {
+    /// What is signed as a whole instead of frame by frame.
+    fn into_whole_reply(self) -> Result<Option<bhttp::BhttpResponse>, StreamCycleError> {
+        let broken = || StreamCycleError::Retry(Duration::from_millis(500));
+        match self {
+            Self::Known(buf) => bhttp::decode_response(&buf).map(Some).map_err(|_| broken()),
+            Self::Indeterminate {
+                decoder, refusal, ..
+            } if decoder.headers_ready() && decoder.status != 200 => {
+                // A cut reply must not look like one with a bad signature.
+                if !decoder.is_complete() {
+                    return Err(broken());
+                }
+                Ok(Some(bhttp::BhttpResponse {
+                    status: decoder.status,
+                    headers: decoder.headers,
+                    content: refusal,
+                }))
+            }
+            Self::Indeterminate { .. } | Self::Unknown => Ok(None),
+        }
+    }
+
     async fn feed(
         &mut self,
         plain: &[u8],
@@ -1948,12 +1975,13 @@ impl StreamBody {
                 Self::Indeterminate {
                     decoder: Box::new(bhttp::IndetResponseDecoder::new()),
                     relay_spki: None,
+                    refusal: Vec::new(),
                 }
             } else {
                 Self::Known(Vec::new())
             };
         }
-        let (decoder, relay_spki) = match self {
+        let (decoder, relay_spki, refusal) = match self {
             Self::Unknown => return Ok(()),
             Self::Known(buf) => {
                 buf.extend_from_slice(plain);
@@ -1962,15 +1990,22 @@ impl StreamBody {
             Self::Indeterminate {
                 decoder,
                 relay_spki,
-            } => (decoder, relay_spki),
+                refusal,
+            } => (decoder, relay_spki, refusal),
         };
         let emitted = decoder
             .feed(plain)
             .map_err(|_| StreamCycleError::Retry(Duration::from_millis(500)))?;
-        if decoder.headers_ready() && relay_spki.is_none() {
-            if decoder.status != 200 {
-                return Err(StreamCycleError::Retry(Duration::from_secs(1)));
+        if decoder.headers_ready() && decoder.status != 200 {
+            for part in emitted {
+                if refusal.len() + part.len() > MAX_REFUSAL {
+                    return Err(StreamCycleError::Retry(Duration::from_secs(1)));
+                }
+                refusal.extend_from_slice(&part);
             }
+            return Ok(());
+        }
+        if decoder.headers_ready() && relay_spki.is_none() {
             let spki = find_bhttp_header(&decoder.headers, http_api::HDR_SPKI.as_str())
                 .and_then(http_auth::decode_b64)
                 .filter(|spki| super::app_auth::pin_matches(spki, frames.ctx.pin))
@@ -2074,6 +2109,37 @@ mod receive_tests {
             assert!(!progress.acks_applied, "{status} lost its acks");
             assert_eq!(matches!(refusal, StreamCycleError::Closed), ends_session);
         }
+    }
+
+    #[test]
+    fn a_refusal_that_was_cut_short_is_not_judged() {
+        let mut whole = bhttp::encode_indet_response_header(409, &[]).unwrap();
+        let bare = whole.len();
+        bhttp::encode_indet_chunk(&mut whole, b"details").unwrap();
+        bhttp::encode_indet_end(&mut whole).unwrap();
+        let reply = |bytes: &[u8]| {
+            let mut decoder = Box::new(bhttp::IndetResponseDecoder::new());
+            let refusal = decoder.feed(bytes).unwrap().concat();
+            let relay_spki = None;
+            StreamBody::Indeterminate {
+                decoder,
+                relay_spki,
+                refusal,
+            }
+            .into_whole_reply()
+        };
+        for cut in bare + 1..whole.len() - 1 {
+            assert!(matches!(
+                reply(&whole[..cut]),
+                Err(StreamCycleError::Retry(_))
+            ));
+        }
+        for end in [whole.len() - 1, whole.len()] {
+            let reply = reply(&whole[..end]).ok().flatten().unwrap();
+            assert_eq!((reply.status, reply.content), (409, b"details".to_vec()));
+        }
+        // Empty sections at the end may be left out.
+        assert!(matches!(reply(&whole[..bare]), Ok(Some(reply)) if reply.content.is_empty()));
     }
 }
 
