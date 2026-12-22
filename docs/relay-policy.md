@@ -40,18 +40,19 @@ HTTP v2 / OHTTP authenticates every request with Ed25519 signatures bound to `sp
 
 - `401` / `403`: the credential was refused. The client waits several minutes before it dials again.
 - `409`: the lease ended (see below).
-- `425`: the timestamp is more than five minutes off, or the request was already seen. The relay did not carry out this copy. An RPC refused this way ends the session and the client reconnects; a refused receive is tried again, and the client reconnects if none succeeds for 45 seconds.
+- `425`: the timestamp is more than five minutes off, or the request was already seen. The relay did not carry out this copy. An RPC refused this way ends the session and the client reconnects; a refused receive is tried again, and the client reconnects if none succeeds for 45 seconds. If a connection attempt is refused this way, the link status tells the user to check the clock.
 - `429`: the device is over its request quota and nothing was carried out. The client repeats the RPC with a growing delay until the RPC's own deadline (five seconds), then reconnects.
 - `503`: the relay is busy.
 
 One lease is one client session, backed by the existing SQLite `ConnectionLease` table. `POST /relay/v2/open` starts it, ends any earlier HTTP or WebSocket session of that device, and returns the lease id that every other request must carry in `x-relay-lease`. A lease ends after 60 seconds without requests, on relay restart, or when the device connects elsewhere. Requests naming an ended lease get a signed `409`; the client must open a new one and republish its snapshot. Items are confirmed through `/relay/v2/ack` or the `acks` of the next receive. Anything unconfirmed when the next `poll` or `stream` starts is delivered again, so recipients must tolerate duplicates.
 
-A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveries beyond that stay queued at the relay, while receipts and authority requests still arrive. The manager uses this so that a session that stopped reading cannot overflow its queue and force a reconnect.
+A receive may set `max_deliveries` and list up to 64 `paused` sessions. Deliveries beyond that stay queued at the relay, while receipts and authority requests still arrive. The manager uses this so that sessions that stopped reading can neither overflow its queues and force a reconnect nor keep other sessions from receiving: one is paused at 128 unsettled deliveries or 4 MiB, and at 16 or 1 MiB once half of the manager's queue space is taken.
 
 Limits of the HTTP listener:
 
 - At most `2 * (admitted + handshakes)` connections that are not doing authenticated work. A new one beyond that closes the oldest such connection instead of being refused. Upgraded WebSockets, running requests, and waiting receives do not count.
-- A request body has to arrive within 5 seconds and takes no request slot meanwhile. A complete request waits at most 2 seconds for a slot, then gets `503`. Bodies and unsent whole responses share 64 MiB; beyond that the oldest unfinished uploads are dropped.
+- A request body has to arrive within 5 seconds and takes no request slot meanwhile. A complete request waits at most 2 seconds for a slot, then gets `503`. Bodies and unsent whole responses share 64 MiB; beyond that the oldest unfinished uploads are dropped. A body stops counting once the relay has decoded it, so a waiting receive holds none of this.
+- The decoded body of anything but an RPC may have at most 64 KiB, otherwise the relay answers `413`. That fits 512 acks and 64 paused sessions.
 - `/relay/v2/*` requests without a current credential and timestamp are refused before their body is read.
 - A connection whose peer accepts no data for 10 seconds while some is waiting is closed. Idle WebSockets and streams are not affected.
 - One current `poll` or `stream` per lease, and at most 4 per device including responses not fully read. Unsent deliveries over HTTP use at most half of the relay's delivery memory, so WebSocket clients keep the rest.
