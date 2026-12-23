@@ -555,6 +555,8 @@ fn wheel(state: &mut TopState, down: bool) {
     match (state.detail.as_mut(), down) {
         (Some(d), true) => detail_scroll_down(d, 3),
         (Some(d), false) => detail_scroll_up(d, 3),
+        // The Network tab's cursor stays on PEERS; the wheel scrolls REMOTE AGENTS.
+        (None, _) if state.tab == Tab::Network => state.scroll_remote(if down { 1 } else { -1 }),
         (None, true) => state.move_sel(1),
         (None, false) => state.move_sel(-1),
     }
@@ -1089,6 +1091,11 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
         }
         KeyCode::Left | KeyCode::Char('h') => state.fold(),
         KeyCode::Right | KeyCode::Char('l') => state.unfold(),
+        // The Network tab's cursor stays on PEERS; these scroll REMOTE AGENTS.
+        KeyCode::PageUp if state.tab == Tab::Network => state.page_remote(-1),
+        KeyCode::PageDown if state.tab == Tab::Network => state.page_remote(1),
+        KeyCode::Home | KeyCode::Char('g') if state.tab == Tab::Network => state.scroll_remote(isize::MIN),
+        KeyCode::End | KeyCode::Char('G') if state.tab == Tab::Network => state.scroll_remote(isize::MAX),
         KeyCode::PageUp => state.page(-1, 16),
         KeyCode::PageDown => state.page(1, 16),
         KeyCode::Home | KeyCode::Char('g') => state.jump_home(),
