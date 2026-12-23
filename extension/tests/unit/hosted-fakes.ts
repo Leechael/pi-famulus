@@ -340,6 +340,9 @@ export async function startHostedExtension(opts: { sessionId: string; cwd: strin
   const pi = fakeHostPi();
   const ctx = fakeHostCtx(opts.sessionId, opts.cwd, { idle: opts.idle, mode: opts.mode, sessionFile: opts.sessionFile });
   const { default: extension } = await import("../../src/index");
+  // FakeHostedManager has no messaging bridge: load the extension the way a
+  // harness without one does, so it registers no messaging.
+  process.env.PI_FAMULUS_NO_INTERCOM = "1";
   extension(pi.api);
   await pi.emit("session_start", { reason: opts.reason ?? "startup" }, ctx);
   const state = hostedFakeState();

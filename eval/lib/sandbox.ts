@@ -86,7 +86,10 @@ export function createSandbox(opts: SandboxOptions = {}): Sandbox {
     cwd,
     famulusHome,
     tracePath,
-    env: { PI_FAMULUS_HOME: famulusHome, PI_FAMULUS_MANAGER_PATH: mgr, TMPDIR: tmp },
+    // Episodes run without the messaging bridge: it is per user, not per
+    // home (default socket, Claude Code's session registry), and its tools
+    // and prompt section are not part of what an episode measures.
+    env: { PI_FAMULUS_HOME: famulusHome, PI_FAMULUS_MANAGER_PATH: mgr, TMPDIR: tmp, PI_FAMULUS_NO_INTERCOM: "1" },
     cleanup() {
       // The manager exits by itself 5s after its last client; do not wait.
       spawnSync(mgr, ["--home", famulusHome, "shutdown"], { stdio: "ignore", timeout: 5000 });

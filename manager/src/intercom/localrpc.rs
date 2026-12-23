@@ -5,6 +5,19 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+/// What `bind` answers when a live listener already holds the socket.
+pub const IN_USE: &str = "intercom socket already in use";
+/// Whether a live listener answers on `path`.
+pub async fn answers(path: &Path) -> bool {
+    #[cfg(unix)]
+    return tokio::net::UnixStream::connect(path).await.is_ok();
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(unix)]
 pub async fn bind(path: &Path) -> Result<(tokio::net::UnixListener, (u64, u64)), String> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
@@ -29,7 +42,7 @@ pub async fn bind(path: &Path) -> Result<(tokio::net::UnixListener, (u64, u64)),
             return Err("refusing to replace unowned or non-socket path".into());
         }
         if tokio::net::UnixStream::connect(path).await.is_ok() {
-            return Err("intercom socket already in use".into());
+            return Err(IN_USE.into());
         }
         let now = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         if (m.dev(), m.ino()) != (now.dev(), now.ino()) {

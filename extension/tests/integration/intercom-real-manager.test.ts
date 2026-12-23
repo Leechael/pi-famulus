@@ -41,7 +41,6 @@ writeFileSync(
   join(home, "config.json"),
   JSON.stringify({
     messaging: {
-      enabled: true,
       localOnly: true,
       name: "intercom-integ-host",
       sock: bridgeSock,

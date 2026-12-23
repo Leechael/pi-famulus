@@ -541,9 +541,6 @@ pub fn join_with_home(
     if relay_saved {
         summary.push_str("\nconfigured relay from invite");
     }
-    if config.enabled == Some(false) {
-        summary.push_str("\nnote: messaging.enabled is explicitly false in config.json");
-    }
     Ok(CommandOutput::line(summary))
 }
 

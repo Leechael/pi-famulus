@@ -97,7 +97,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: "Network (Mesh & Relay)",
     applies: "hot-reload or restart daemon",
     specs: [
-      { path: ["messaging", "enabled"], kind: "bool", default: "auto", description: "Enable cross-session messaging (auto-enabled once mesh keys exist unless false).", applies: "reload extension and run 'pi-famulus reload'" },
       { path: ["messaging", "name"], kind: "text", default: hostname(), description: "Device name shown to peers; the hostname when unset." },
       { path: ["messaging", "localOnly"], kind: "bool", default: "false", description: "Only local sessions; no mesh dial or listen." },
       { path: ["messaging", "mesh", "listen"], kind: "text", default: "0.0.0.0:7447", description: "Mesh TCP listen address (host:port)." },

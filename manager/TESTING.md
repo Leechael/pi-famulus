@@ -17,7 +17,7 @@ gaps are. Contract sources: `docs/design.md` §3 and `docs/cli.md`.
 | `tests/upgrade.rs` | black box | in-place upgrade: exec handover, rollback, restore failure, carried watches, N−1 hello (u1–u12) |
 | `tests/timing_canary.rs` | black box, real time | the actual 5s idle grace and 2s kill grace (always on the real clock) |
 | `tests/cli.rs` | black box | CLI help/version, completion scripts, strict parser errors (no daemon / no `--home`) |
-| `tests/intercom.rs`, `tests/intercom_contracts/**` | black box, real Unix sockets and WebSockets | opt-in intercom enable/upgrade/shutdown; Pi, Claude and Codex routing; receipts, quotas, receiver deduplication, physical and remote idle; MCP HTTP; CLI, enrollment and relay fallback |
+| `tests/intercom.rs`, `tests/intercom_contracts/**` | black box, real Unix sockets and WebSockets | intercom start/upgrade/shutdown; Pi, Claude and Codex routing; receipts, quotas, receiver deduplication, physical and remote idle; MCP HTTP; CLI, enrollment and relay fallback |
 | `tests/platform.rs` | black box, every OS | the lifecycle cells that hold on every platform, stated with `taskkit` instead of `sh` (the only daemon suite on Windows); see [Windows](#windows) |
 | `tests/resource_bench.rs` | benchmark, opt-in | daemon memory, handles/fds and CPU under idle, spawn, 20 running tasks, churn, leftovers and 128 MiB of output, against budgets; see [Windows](#windows) |
 | `tests/common/mod.rs` | helpers | wire client, isolated `--home`, process probes, crashable helper client, clock stepping (`Home::advance*`) |
@@ -97,9 +97,11 @@ concurrent copies of the integration suites.
 
 ## Intercom client contracts
 
-The intercom client is native Rust inside the manager. It is opt-in: enabling
-it in a running manager must preserve the manager PID and its existing tasks.
-Without intercom, the normal manager idle lifecycle is unchanged. These tests
+The intercom client is native Rust inside the manager. Every manager runs it
+unless `PI_FAMULUS_NO_INTERCOM` is set, which is how the other suites start
+theirs (`famulus_command`); restarting it in a running manager must preserve
+the manager PID and its existing tasks. Without intercom, the normal manager
+idle lifecycle is unchanged. These tests
 do not require the old Go client as a runtime dependency or start its server.
 
 Run Cargo commands serially when sharing this checkout with another worker:

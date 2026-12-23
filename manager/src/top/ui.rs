@@ -4043,6 +4043,44 @@ mod tests {
         state
     }
 
+    /// The report of a machine with no mesh identity and no relay, as the
+    /// manager sends it (tests/messaging_relay.rs).
+    #[test]
+    fn a_machine_with_no_mesh_identity_and_no_relay_shows_local_only_and_no_error() {
+        let mut snap = snap();
+        snap.daemon = Some(
+            serde_json::from_value(serde_json::json!({
+                "version": "0.2.11", "pid": 42, "uptime_ms": 1, "sessions": [],
+                "task_counts": {"running": 0, "terminal": 0},
+                "messaging": {
+                    "state": "localOnly", "name": "castle", "connected_peers": 0, "known_peers": 0,
+                    "mesh_state": "inactive", "listen": "0.0.0.0:7447", "relay_state": "off"
+                }
+            }))
+            .unwrap(),
+        );
+        let mut state = TopState::new(1_000, None, None);
+        state.apply(&snap, &[], &HashMap::new());
+        state.network = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "state": "localOnly", "local_only": false,
+                "name": "castle", "machine": "me@castle",
+                "mesh": {"state": "inactive", "is_root": false, "listen": "0.0.0.0:7447", "advertised_addrs": []},
+                "peers": [], "remote_sessions": []
+            }))
+            .unwrap(),
+        );
+        let overview = render(120, 30, &mut state);
+        assert!(overview.contains("msg local-only · castle"), "{overview}");
+        state.tab = Tab::Network;
+        let network = render(120, 30, &mut state);
+        assert!(network.contains("  mesh   inactive · listen=0.0.0.0:7447"), "{network}");
+        for text in [&overview, &network] {
+            assert!(!text.contains("err"), "{text}");
+            assert!(!text.contains("mesh identity"), "{text}");
+        }
+    }
+
     #[test]
     fn header_and_network_tab_render_mesh_and_relay_errors() {
         let mut state = TopState::new(1000, None, None);

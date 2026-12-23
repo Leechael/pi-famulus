@@ -43,21 +43,58 @@ const NATIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Set by test harnesses that run managers without the messaging bridge, so
 /// they never bind the shared default intercom socket.
 pub const DISABLE_ENV: &str = "PI_FAMULUS_NO_INTERCOM";
-/// The opt-in manager messaging bridge: Famulus `config.json` only.
+/// Why Windows runs no bridge.
+const NO_BRIDGE_ON_WINDOWS: &str = "intercom native adapters support Linux/macOS only";
+/// The manager's messaging bridge: Famulus `config.json` only. Messaging has
+/// no on/off setting, so every home gets a bridge; the only refusals are
+/// [`DISABLE_ENV`] and Windows.
 pub fn bridge_config(home: &std::path::Path) -> Result<Config, String> {
     if std::env::var_os(DISABLE_ENV).is_some() {
         return Err(format!("disabled by {DISABLE_ENV}"));
     }
     let config = Config::load(home, &cli::Options::without_overrides())?;
-    if !config.effective_enabled() {
-        return Err(
-            "disabled by messaging.enabled; set messaging.enabled=true or create a mesh identity to enable messaging".into(),
-        );
-    }
     if cfg!(windows) {
-        return Err("intercom native adapters support Linux/macOS only".into());
+        return Err(NO_BRIDGE_ON_WINDOWS.into());
     }
     Ok(config)
+}
+/// Whether `bridge_error` says the bridge is off on purpose ([`DISABLE_ENV`],
+/// or Windows) instead of having failed to start. Off on purpose is reported
+/// as `inactive` / `E_INTERCOM_DISABLED` with no error; a failure is
+/// `unavailable` / `E_INTERCOM_UNAVAILABLE` and carries its reason.
+pub fn bridge_off_on_purpose(bridge_error: &str) -> bool {
+    bridge_error.starts_with("disabled by")
+        || bridge_error == NO_BRIDGE_ON_WINDOWS
+        || bridge_error == BRIDGE_ELSEWHERE
+}
+/// Why a home has no bridge while another home of the same user runs it.
+/// Homes that set no `sock` share the per-user default socket, and one daemon
+/// holds it: there is one bridge per user there. The home without it is not
+/// broken. It shows this reason, and it tries again whenever one of its
+/// sessions asks for messaging (`daemon::encode_bridge_down`).
+pub const BRIDGE_ELSEWHERE: &str =
+    "another pi-famulus home of this user runs the messaging bridge; this home gets it when that one stops";
+/// What a status shows as its error while no bridge runs: nothing for a
+/// bridge that is switched off (harness, Windows), the reason when another
+/// home has it, the failure otherwise.
+pub fn bridge_error_shown(bridge_error: &str) -> &str {
+    if bridge_error != BRIDGE_ELSEWHERE && bridge_off_on_purpose(bridge_error) {
+        ""
+    } else {
+        bridge_error
+    }
+}
+/// Whether a mesh that is not running for `mesh_reason` is simply a machine
+/// with no mesh identity, no relay and no mesh peers configured. Its sessions
+/// message each other and nothing asked for more, so it is reported the way
+/// `localOnly` is: no error, the mesh shown as not running. With a relay or
+/// peers configured the missing identity stays a problem: whoever wrote them
+/// meant to reach other machines, and neither works without the credential.
+fn local_by_default(cfg: &Config, mesh_reason: &str) -> bool {
+    !cfg.local_only
+        && cfg.relay.is_none()
+        && cfg.mesh.as_ref().is_none_or(|mesh| mesh.peers.is_empty())
+        && mesh_reason == "absent"
 }
 
 pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> crate::proto::NetworkStatusOk {
@@ -95,6 +132,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             format!("corrupt: {r}"),
         ),
     };
+    let reason = if local_by_default(&cfg, &reason) { String::new() } else { reason };
     let book = mesh::peers::load_peers(&cfg.state_dir);
     let static_peers = cfg.mesh.as_ref().map(|m| m.peers.clone()).unwrap_or_default();
     let targets = mesh::peers::merged_dial_targets(&static_peers, &book, &device_fp);
@@ -162,7 +200,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
         }),
         None => None,
     };
-    let disabled = bridge_error.starts_with("disabled by");
+    let disabled = bridge_off_on_purpose(bridge_error);
     let state = if cfg.local_only {
         "localOnly"
     } else if disabled || bridge_error.is_empty() {
@@ -171,12 +209,13 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
         "unavailable"
     };
     crate::proto::NetworkStatusOk {
-        enabled: cfg.effective_enabled(),
+        // No bridge is running: that is the only case this function describes.
+        enabled: false,
         state: state.into(),
         local_only: cfg.local_only,
         name,
         machine,
-        error: if disabled { String::new() } else { bridge_error.to_string() },
+        error: bridge_error_shown(bridge_error).to_string(),
         mesh: Some(crate::proto::MeshDetailStatus {
             state: "inactive".into(),
             reason,
@@ -497,12 +536,12 @@ impl Runtime {
             Some(config::RelaySection::Invalid(_)) => (String::new(), true),
             None => (String::new(), false),
         };
-        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status) = {
+        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status, local_default) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
             let relay_status = state.incoming.replay.relay_status.clone();
             if self.cfg.local_only {
-                ("localOnly".to_string(), 0, 0, None, String::new(), false, relay_status)
+                ("localOnly".to_string(), 0, 0, None, String::new(), false, relay_status, false)
             } else if mesh.state == "active" {
                 let bind_failed = mesh.listener.starts_with("bind failed:");
                 let err = if bind_failed {
@@ -518,14 +557,18 @@ impl Runtime {
                     err,
                     bind_failed,
                     relay_status,
+                    false,
                 )
             } else {
+                let local_default = local_by_default(&self.cfg, &mesh.reason);
                 let (err, fatal) = match mesh.reason.as_str() {
                     "" => (String::new(), false),
+                    "absent" if local_default => (String::new(), false),
                     "absent" => ("mesh identity is missing".into(), false),
                     reason => (format!("mesh identity unavailable: {reason}"), true),
                 };
-                ("inactive".to_string(), 0, mesh.peers.len(), None, err, fatal, relay_status)
+                // The mesh sub-state stays `inactive`: it is not running.
+                ("inactive".to_string(), 0, mesh.peers.len(), None, err, fatal, relay_status, local_default)
             }
         };
         let relay_state = if self.cfg.relay.is_none() {
@@ -540,7 +583,7 @@ impl Runtime {
         } else {
             relay_status.reason.to_string()
         };
-        let overall = if self.cfg.local_only {
+        let overall = if self.cfg.local_only || local_default {
             "localOnly"
         } else if mesh_state == "active" || relay_state == "connected" {
             "active"
@@ -702,7 +745,8 @@ impl Runtime {
             None => None,
         };
         crate::proto::NetworkStatusOk {
-            enabled: self.cfg.effective_enabled(),
+            // The bridge is running: this is its own report.
+            enabled: true,
             state: summary.state.clone(),
             local_only: self.cfg.local_only,
             name: summary.name.clone(),
@@ -710,7 +754,10 @@ impl Runtime {
             error: summary.error.clone(),
             mesh: Some(crate::proto::MeshDetailStatus {
                 state: summary.mesh_state.clone(),
-                reason: self.state.lock().unwrap().mesh.reason.clone(),
+                reason: {
+                    let reason = self.state.lock().unwrap().mesh.reason.clone();
+                    if local_by_default(&self.cfg, &reason) { String::new() } else { reason }
+                },
                 mesh_id: mesh_id_hex,
                 device_fp,
                 is_root,
@@ -755,6 +802,12 @@ impl Runtime {
 }
 pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Running, String> {
     cfg.validate()?;
+    // One bridge per user on the default socket: while another home's daemon
+    // answers there, this home starts none and writes nothing.
+    let shared_sock = cfg.sock == Config::default().sock;
+    if shared_sock && localrpc::answers(&cfg.sock).await {
+        return Err(BRIDGE_ELSEWHERE.into());
+    }
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
     let identity = Identity::load(&cfg.state_dir)?;
@@ -775,6 +828,13 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             "intercom: leftover relay settings ignored: {}",
             leftover.join(", ")
         );
+    }
+    match cfg.leftover_enabled() {
+        Some(true) => eprintln!("intercom: messaging.enabled ignored: messaging is always on"),
+        Some(false) => eprintln!(
+            "intercom: messaging.enabled=false read as localOnly: this machine stays off the mesh and relay"
+        ),
+        None => {}
     }
     let host = config::hostname();
     let name = if cfg.name.is_empty() {
@@ -824,7 +884,10 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             mesh: Default::default(),
         }),
     });
-    let (listener, socket_identity) = localrpc::bind(&runtime.cfg.sock).await?;
+    let (listener, socket_identity) = localrpc::bind(&runtime.cfg.sock).await.map_err(|error| {
+        // Another home took the socket since the check above.
+        if shared_sock && error == localrpc::IN_USE { BRIDGE_ELSEWHERE.to_string() } else { error }
+    })?;
     let rt = runtime.clone();
     let mut tasks = vec![tokio::spawn(async move {
         localrpc::serve(rt, listener).await;
@@ -1528,6 +1591,11 @@ impl Runtime {
         if !leftover.is_empty() {
             report["legacyRelayIgnored"] = json!(leftover);
         }
+        match self.cfg.leftover_enabled() {
+            Some(true) => report["legacyEnabledIgnored"] = json!(true),
+            Some(false) => report["legacyEnabledFalseAsLocalOnly"] = json!(true),
+            None => {}
+        }
         report
     }
     pub async fn receipt(&self, mid: &str, reporter: &str, status: &str) {
@@ -1995,7 +2063,7 @@ mod tests {
             (json!([url, key]), "InvalidRelayConfig"),
         ] {
             std::fs::write(root.join("config.json"), json!({"messaging":{
-                "enabled":true, "relay":relay, "sock":socket
+                "relay":relay, "sock":socket
             }}).to_string()).unwrap();
             let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
             let running = tokio::time::timeout(Duration::from_secs(2), start(cfg, crate::clock::Clock::default()))
@@ -2027,11 +2095,65 @@ mod tests {
     }
 
     #[test]
-    fn hosted_messaging_defaults_to_disabled() {
+    fn the_default_config_carries_no_enabled_key() {
         let def = Config::default();
-        assert!(!def.effective_enabled());
+        assert!(def.leftover_enabled().is_none());
         let cfg = serde_json::to_value(&def).unwrap();
-        assert!(cfg["enabled"].is_null());
+        assert!(cfg.get("enabled").is_none());
+    }
+
+    #[test]
+    fn only_a_missing_identity_without_a_relay_or_peers_is_local_by_default() {
+        let plain = Config::default();
+        let with_relay: Config = serde_json::from_value(json!({
+            "relay": {"url": "wss://relay.example/relay/v1", "key": "ab".repeat(32)}
+        }))
+        .unwrap();
+        let with_peers: Config = serde_json::from_value(json!({
+            "mesh": {"peers": [{"address": "192.0.2.1:7447"}]}
+        }))
+        .unwrap();
+        // A mesh section that names no peer only tunes the defaults.
+        let mesh_without_peers: Config = serde_json::from_value(json!({
+            "mesh": {"listen": "127.0.0.1:0", "lanDiscovery": false, "peers": []}
+        }))
+        .unwrap();
+        let local_only = Config { local_only: true, ..Config::default() };
+        assert!(local_by_default(&plain, "absent"));
+        assert!(local_by_default(&mesh_without_peers, "absent"));
+        // The relay needs the credential, and so does dialling a peer.
+        assert!(!local_by_default(&with_relay, "absent"));
+        assert!(!local_by_default(&with_peers, "absent"));
+        // An identity that is there and unusable, or a mesh that is starting.
+        assert!(!local_by_default(&plain, "corrupt: malformed"));
+        assert!(!local_by_default(&plain, ""));
+        // `localOnly` is reported as itself.
+        assert!(!local_by_default(&local_only, "local_only"));
+        assert!(!local_by_default(&local_only, "absent"));
+    }
+
+    /// Only a bridge that is off on purpose is `inactive` with no error:
+    /// the harness switch, and Windows, which has no bridge at all.
+    #[test]
+    fn a_bridge_off_on_purpose_is_inactive_and_a_failed_one_is_unavailable() {
+        let home = std::env::temp_dir().join(format!("fbo-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        std::fs::create_dir_all(&home).unwrap();
+        for (error, off, state) in [
+            (format!("disabled by {DISABLE_ENV}"), true, "inactive"),
+            (NO_BRIDGE_ON_WINDOWS.to_string(), true, "inactive"),
+            (BRIDGE_ELSEWHERE.to_string(), true, "inactive"),
+            ("intercom socket already in use".to_string(), false, "unavailable"),
+            ("parse config.json messaging: unknown field".to_string(), false, "unavailable"),
+        ] {
+            assert_eq!(bridge_off_on_purpose(&error), off, "{error}");
+            let status = offline_network_status(&home, &error);
+            assert_eq!(status.state, state, "{error}");
+            // Switched off shows nothing; "another home has it" shows why.
+            let shown = if off && error != BRIDGE_ELSEWHERE { "" } else { error.as_str() };
+            assert_eq!(status.error, shown, "{error}");
+            assert!(!status.enabled, "no bridge is running: {error}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
 }

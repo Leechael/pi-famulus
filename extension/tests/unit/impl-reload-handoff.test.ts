@@ -3,7 +3,7 @@
  * instance adopts the runtime (manager connection, subagents, monitors) the
  * old one parked, while quit and session replacement still tear it down.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +30,9 @@ const home = mkdtempSync(join(tmpdir(), "pi-famulus-reload-"));
 process.env.PI_FAMULUS_HOME = home;
 // The daemon is fake, so the hosted child is never started; any argv will do.
 process.env.PI_FAMULUS_PI = JSON.stringify(["pi"]);
+// The fake manager has no messaging bridge, so the extension is loaded the way
+// a harness without one loads it. The messaging tests below clear the switch.
+process.env.PI_FAMULUS_NO_INTERCOM = "1";
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 // Each test evaluates the whole extension graph one to three times; on a
 // loaded runner one evaluation takes seconds, so 5s is not a liveness bound.
@@ -131,6 +134,7 @@ describe("extension across /reload", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   it("keeps the manager session and hands the runtime to the reloaded instance", async () => {
@@ -155,7 +159,8 @@ describe("extension across /reload", () => {
     expect(managers[0].closeCalls).toBe(1);
   });
 
-  it("applies messaging opt-in on reload without replacing the existing manager runtime", async () => {
+  // Not on Windows: the manager runs no bridge there, so the extension registers no messaging.
+  it.skipIf(process.platform === "win32")("registers messaging again on reload, and drops it under the environment switch, without replacing the manager runtime", async () => {
     const before = fakePi();
     await loadExtension(before.api);
     expect(before.tools).not.toContain("SendMessage");
@@ -194,7 +199,7 @@ describe("extension across /reload", () => {
     expect(retryTimers.size).toBe(0);
     expect(eventListeners.size).toBe(0);
     await before.emit("session_shutdown", { reason: "reload" });
-    writeFileSync(join(home, "config.json"), JSON.stringify({ messaging: { enabled: true } }));
+    vi.stubEnv("PI_FAMULUS_NO_INTERCOM", undefined);
     const enabled = fakePi();
     await loadExtension(enabled.api);
     expect(enabled.tools).toContain("SendMessage");
@@ -209,7 +214,7 @@ describe("extension across /reload", () => {
     expect(retryTimers.size).toBe(0);
     expect(eventListeners.size).toBe(0);
     expect(reconnectListeners.size).toBe(0);
-    writeFileSync(join(home, "config.json"), JSON.stringify({ messaging: { enabled: false } }));
+    vi.stubEnv("PI_FAMULUS_NO_INTERCOM", "1");
     const disabled = fakePi();
     await loadExtension(disabled.api);
     expect(disabled.tools).not.toContain("SendMessage");
@@ -228,27 +233,6 @@ describe("extension across /reload", () => {
     offReconnectSpy.mockRestore();
     intervalSpy.mockRestore();
     clearSpy.mockRestore();
-  });
-
-  // Not on Windows: the manager runs no bridge there, so nothing auto-enables.
-  it.skipIf(process.platform === "win32")("registers messaging on a machine that joined the mesh, with no messaging.enabled", async () => {
-    const before = fakePi();
-    await loadExtension(before.api);
-    expect(before.tools).not.toContain("SendMessage");
-    expect(before.commands.has("rename")).toBe(false);
-    // What `pi-famulus mesh join` leaves in the messaging state directory; the
-    // manager runs messaging from then on (has_mesh_identity in identity.rs).
-    const stateDir = join(home, "messaging");
-    mkdirSync(join(stateDir, "mesh"), { recursive: true });
-    writeFileSync(join(stateDir, "mesh", "mesh-membership.bin"), "x");
-    try {
-      const joined = fakePi();
-      await loadExtension(joined.api);
-      expect(joined.tools).toEqual(expect.arrayContaining(["SendMessage", "ListSessions"]));
-      expect(joined.commands.has("rename")).toBe(true);
-    } finally {
-      rmSync(stateDir, { recursive: true, force: true });
-    }
   });
 
   it("does not replay unknown finished shells after a same-version reload", async () => {
@@ -317,6 +301,55 @@ describe("extension across /reload", () => {
     expect(dispose).toHaveBeenCalledTimes(1);
     expect(managers).toHaveLength(1);
     expect(pi.tools).toContain("bash");
+  });
+});
+
+describe("messaging has no on/off setting", () => {
+  beforeEach(() => {
+    resetHostedFakes();
+    takeParkedRuntime();
+    rmSync(join(home, "config.json"), { force: true });
+    rmSync(join(home, "messaging"), { recursive: true, force: true });
+    vi.stubEnv("PI_FAMULUS_NO_INTERCOM", undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const surface = (pi: ReturnType<typeof fakePi>) => ({
+    SendMessage: pi.tools.includes("SendMessage"),
+    ListSessions: pi.tools.includes("ListSessions"),
+    rename: pi.commands.has("rename"),
+  });
+  const ALL = { SendMessage: true, ListSessions: true, rename: true };
+  const NONE = { SendMessage: false, ListSessions: false, rename: false };
+  // Not on Windows: the manager runs no bridge there, so the extension registers nothing.
+  const itWithBridge = it.skipIf(process.platform === "win32");
+
+  itWithBridge("registers SendMessage, ListSessions and /rename with no config and no mesh identity on disk", async () => {
+    expect(existsSync(join(home, "config.json"))).toBe(false);
+    expect(existsSync(join(home, "messaging"))).toBe(false);
+    const pi = fakePi();
+    await loadExtension(pi.api);
+    expect(surface(pi)).toEqual(ALL);
+  });
+
+  itWithBridge.each([false, true, null, "no"])("registers them whatever an `enabled` left in config.json says: %j", async (enabled) => {
+    writeFileSync(join(home, "config.json"), JSON.stringify({ messaging: { enabled } }));
+    const pi = fakePi();
+    await loadExtension(pi.api);
+    expect(surface(pi)).toEqual(ALL);
+  });
+
+  it("registers none of them while PI_FAMULUS_NO_INTERCOM is set, and the rest of the extension still loads", async () => {
+    vi.stubEnv("PI_FAMULUS_NO_INTERCOM", "1");
+    writeFileSync(join(home, "config.json"), JSON.stringify({ messaging: { localOnly: true } }));
+    const pi = fakePi();
+    await loadExtension(pi.api);
+    expect(surface(pi)).toEqual(NONE);
+    expect(pi.tools).toEqual(expect.arrayContaining(["bash", "subagent", "monitor", "task_list"]));
+    expect([...pi.commands.keys()].sort()).toEqual(["attach", "famulus", "reply", "tasks"]);
   });
 });
 

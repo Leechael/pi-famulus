@@ -1,14 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   DEFAULT_SUBAGENT_CONFIG,
-  effectiveMessagingEnabled,
   loadConfig,
   MAX_TIMER_DELAY_MS,
-  MESH_MEMBERSHIP_FILE,
-  MESH_ROOT_KEY_FILE,
   resolveSubagentConfig,
   shouldDetachOnShutdown,
 } from "../../src/config";
@@ -23,133 +20,6 @@ function makeConfig(subagent?: FamulusConfig["subagent"]): FamulusConfig {
     ...(subagent !== undefined ? { subagent } : {}),
   };
 }
-
-describe("messaging opt-in config", () => {
-  it.each([
-    [{}, false],
-    [{ messaging: { server: "https://relay.example", token: "legacy" } }, false],
-    [{ messaging: { enabled: false } }, false],
-    [{ messaging: { enabled: "true" } }, false],
-    [{ messaging: { enabled: 1 } }, false],
-    [{ messaging: { enabled: true } }, true],
-  ])("requires the literal enabled boolean: %j", (raw, enabled) => {
-    const home = mkdtempSync(join(tmpdir(), "famulus-msg-cfg-"));
-    try {
-      expect(effectiveMessagingEnabled(home, loadConfig(home))).toBe(false);
-      writeFileSync(join(home, "config.json"), JSON.stringify(raw));
-      expect(effectiveMessagingEnabled(home, loadConfig(home))).toBe(enabled);
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-});
-
-/**
- * The manager decides whether messaging runs: `Config::effective_enabled` in
- * manager/src/intercom/config.rs, with `has_mesh_identity` in
- * manager/src/intercom/mesh/identity.rs. The extension has to reach the same
- * answer from the same files, or it registers no messaging tools while the
- * manager runs the bridge. Every identity file below is one the manager writes.
- */
-describe("messaging auto-enable follows the manager", () => {
-  const MEMBERSHIP = "mesh-membership.bin";
-  const ROOT_KEY = "mesh-root.pk8";
-  const RELAY = { url: "wss://relay.example/relay/v1", key: "ab".repeat(32) };
-  const ENDPOINT = { name: "hook", url: "https://hook.example/in" };
-  const TRIGGERS = { localOnly: true, relay: RELAY, mcpListen: "127.0.0.1:7448", endpoints: [ENDPOINT] };
-
-  let root: string;
-  let home: string;
-  beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "famulus-msg-auto-"));
-    home = join(root, "home");
-    mkdirSync(home);
-  });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-  const put = (...parts: string[]) => {
-    const file = join(...parts);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, "x");
-  };
-  const configure = (messaging: unknown) => writeFileSync(join(home, "config.json"), JSON.stringify({ messaging }));
-  // The platform is pinned so the cases mean the same on every CI runner.
-  const enabled = (platform: NodeJS.Platform = "linux") => effectiveMessagingEnabled(home, loadConfig(home), platform);
-
-  it("checks the identity file names the manager writes", () => {
-    const identityRs = readFileSync(join(import.meta.dirname, "../../../manager/src/intercom/mesh/identity.rs"), "utf8");
-    const rustConst = (name: string) => new RegExp(`const ${name}: &str = "([^"]+)";`).exec(identityRs)?.[1];
-    expect(rustConst("MEMBERSHIP_FILE")).toBe(MEMBERSHIP);
-    expect(rustConst("ROOT_KEY_FILE")).toBe(ROOT_KEY);
-    expect(MESH_MEMBERSHIP_FILE).toBe(MEMBERSHIP);
-    expect(MESH_ROOT_KEY_FILE).toBe(ROOT_KEY);
-  });
-
-  it.each([
-    [MEMBERSHIP, true],
-    [ROOT_KEY, true],
-    // has_mesh_identity counts the membership and the root key, not the device key.
-    ["mesh-device.pk8", false],
-  ])("<home>/messaging/mesh/%s alone -> %s", (file, expected) => {
-    expect(enabled()).toBe(false);
-    put(home, "messaging", "mesh", file);
-    expect(enabled()).toBe(expected);
-  });
-
-  it.each(["mesh/device.pkcs8", "mesh/membership"])("<home>/%s, which the manager never writes, alone -> false", (path) => {
-    put(home, ...path.split("/"));
-    expect(enabled()).toBe(false);
-  });
-
-  it("follows an absolute messaging.stateDir instead of the default directory", () => {
-    const state = join(root, "state");
-    configure({ stateDir: state });
-    put(home, "messaging", "mesh", MEMBERSHIP);
-    expect(enabled()).toBe(false);
-    put(state, "mesh", MEMBERSHIP);
-    expect(enabled()).toBe(true);
-  });
-
-  it.each([
-    [{ localOnly: true }, true],
-    [{ localOnly: false }, false],
-    [{ relay: RELAY }, true],
-    [{ relay: null }, false],
-    [{ mcpListen: "127.0.0.1:7448" }, true],
-    [{ mcpListen: "" }, false],
-    [{ endpoints: [ENDPOINT] }, true],
-    [{ endpoints: [] }, false],
-  ])("no identity on disk, messaging %j -> %s", (messaging, expected) => {
-    configure(messaging);
-    expect(enabled()).toBe(expected);
-  });
-
-  it("lets an explicit enabled: false beat the identity files and every trigger", () => {
-    put(home, "messaging", "mesh", MEMBERSHIP);
-    put(home, "messaging", "mesh", ROOT_KEY);
-    configure(TRIGGERS);
-    expect(enabled()).toBe(true);
-    configure({ ...TRIGGERS, enabled: false });
-    expect(enabled()).toBe(false);
-  });
-
-  it("auto-enables nothing on Windows, where the manager runs no bridge, and still obeys an explicit enabled", () => {
-    put(home, "messaging", "mesh", MEMBERSHIP);
-    configure(TRIGGERS);
-    expect(enabled("darwin")).toBe(true);
-    expect(enabled("win32")).toBe(false);
-    configure({ enabled: true });
-    expect(enabled("win32")).toBe(true);
-  });
-
-  it("needs nothing on disk for an explicit enabled: true, and stays off with nothing at all", () => {
-    expect(enabled()).toBe(false);
-    configure({});
-    expect(enabled()).toBe(false);
-    configure({ enabled: true });
-    expect(enabled()).toBe(true);
-  });
-});
 
 describe("resolveSubagentConfig stall retries", () => {
   it("defaults to one auto-resume after a 5s delay", () => {

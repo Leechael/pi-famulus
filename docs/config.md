@@ -48,22 +48,23 @@ These keys belong in the `subagent` object unless noted otherwise.
 
 ## Messaging bridge settings
 
-These keys belong in the `messaging` object in the same `config.json`. When `messaging.enabled` is set, it decides: `true` turns messaging on and `false` turns it off. When it is not set, messaging is on if at least one of these holds, and off otherwise:
+These keys belong in the `messaging` object in the same `config.json`. Messaging is always on under Linux and macOS and has no setting that turns it off: the daemon starts its bridge with or without a `messaging` object and with or without a mesh identity, and the plugin registers the messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts and completion in every parent session. The keys below decide how far messages travel, not whether messaging runs: `localOnly` keeps them on this machine, and a mesh identity (`pi-famulus mesh init`, `pi-famulus mesh join`) or a `relay` section reaches other machines.
 
-- a mesh identity exists: `mesh-membership.bin` or `mesh-root.pk8` in `stateDir/mesh/`, which `pi-famulus mesh init` and `pi-famulus mesh join` write;
-- `localOnly` is `true`;
-- a `relay` section is present;
-- `mcpListen` is not empty;
-- `endpoints` is not empty.
+A machine with no mesh identity and no relay is local-only: its sessions message each other and no other machine. That is not an error. While a daemon is running, `pi-famulus doctor` prints `ok    messaging bridge: sessions on this machine can message each other; ...` and points at `pi-famulus mesh init` and `pi-famulus mesh join`, `/famulus` and `pi-famulus top` show `local-only`, and the pi footer shows no messaging text, which it only does for a problem. A relay or `mesh.peers` configured without a mesh identity, and a mesh identity that cannot be read, are still reported as errors.
 
-The daemon runs no messaging bridge on Windows, so there the unset case is always off.
+There is one bridge per user on the default socket. When several homes (`PI_FAMULUS_HOME`) set no `sock`, the daemon that starts first holds it. Another home's daemon then runs no bridge and is not broken: its sessions get no messaging for now, `pi-famulus doctor` warns that another pi-famulus home of this user runs the messaging bridge, `/famulus` and `pi-famulus status` show the same reason, and it starts its own bridge once the first daemon is gone. A `sock` the config names and that something else already listens on is still an error.
 
-While messaging is off, the plugin registers no messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts or completion, and the daemon starts no bridge. `PI_FAMULUS_NO_INTERCOM` also disables messaging. Other messaging settings have no environment-variable or alternate-file overrides. Reload the extension after a change that turns messaging on or off, such as `mesh init`, `mesh join` or editing `enabled`; daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
+On a machine that never configured messaging the bridge does this much. It listens on its own Unix socket (`$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory) and keeps its state in `<home>/messaging/`. It publishes itself and the pi sessions registered with it into Claude Code's session registry, `~/.claude/sessions` (created if missing), each with a socket in the directory running Claude Code sessions use, or else in `cc-socks` under `/run/user/<uid>` or `/tmp`, so that Claude Code sessions on the machine and pi sessions can message each other; Codex sessions take part while the daemon is supervised by `pi-famulus serve` or the service. Each published pi session has one helper process of its own. It opens no network listener and connects to no other machine until the machine has a mesh identity.
+
+An `enabled` key left in a `config.json` written for an earlier version is accepted and is not a switch. `"enabled": true` is ignored. `"enabled": false` is treated as `"localOnly": true`: messaging still runs and sessions on the machine message each other, but the machine stays off the mesh and the relay, so upgrading does not put it on the network. Write `"localOnly": true` instead, or delete the key to reach other machines. `pi-famulus doctor` warns about either value, `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` for `true` and `"legacyEnabledFalseAsLocalOnly": true` for `false`, and `pi-famulus config get messaging.enabled` and `pi-famulus config set messaging.enabled <value>` fail with a message that the key was removed. Nothing rewrites the file.
+
+The daemon runs no messaging bridge on Windows, and the plugin registers no messaging there.
+
+`PI_FAMULUS_NO_INTERCOM` is for test harnesses that start managers or pi sessions which must stay out of messaging. While it is present in the daemon's environment the daemon starts no bridge: it binds no bridge socket, writes no messaging state and answers messaging requests with `E_INTERCOM_DISABLED`. While it is present in pi's environment the plugin registers no messaging tools, commands, prompts or completion. Other messaging settings have no environment-variable or alternate-file overrides. Daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
 
 ```json
 {
   "messaging": {
-    "enabled": false,
     "name": "",
     "sock": "/run/user/1000/pi-famulus/client.sock",
     "stateDir": "~/.pi/agent/pi-famulus/messaging",
@@ -84,7 +85,7 @@ While messaging is off, the plugin registers no messaging tools (`SendMessage`, 
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `auto` | Not set means the rule above decides; `true`/`false` override it. |
+| `enabled` | leftover | Accepted on parse; not a switch, messaging is always on. `true` is ignored, `false` is treated as `"localOnly": true`. `pi-famulus doctor` warns when it is set and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` or `"legacyEnabledFalseAsLocalOnly": true`. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
 | `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus status --tools --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
 | `sock` | See below | Local bridge socket path. |
@@ -131,7 +132,7 @@ For the complete create → invite → join → `mesh.listen` / `mesh.peers.addr
 | `PI_FAMULUS_PAGER` | Select the pager for CLI listings. |
 | `PI_FAMULUS_NO_NATIVE_FETCH` | Set to `1` to skip restoring a missing native manager package. |
 | `PI_OFFLINE` | Set to `1` to disable native package downloads. |
-| `PI_FAMULUS_NO_INTERCOM` | Disable the messaging bridge when present. |
+| `PI_FAMULUS_NO_INTERCOM` | For test harnesses: when present, the daemon starts no messaging bridge and the plugin registers no messaging. |
 | `HERDR_SOCKET_PATH` | Override the Herdr socket path. |
 | `HERDR_SESSION` | Select the Herdr session socket namespace. |
 | `HERDR_PANE_ID` | Include Herdr pane metadata when registering a session. |

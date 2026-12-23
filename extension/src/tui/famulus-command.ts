@@ -16,7 +16,7 @@ export interface FamulusCommandDeps {
   /** Where the binary was looked for, shown when none was found. */
   describeSearch: () => string;
   getClient: () => ManagerClient | null;
-  /** Effective plugin opt-in, including the environment disable override. */
+  /** False where this session registers no messaging (PI_FAMULUS_NO_INTERCOM, Windows): shown as inactive without asking the manager. */
   messagingEnabled?: boolean;
   /** `<binary> --version`; null when it cannot be run. */
   binaryVersion?: (path: string) => Promise<string | null>;

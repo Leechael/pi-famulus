@@ -192,9 +192,6 @@ impl Fixture {
             }
         }
         camel_keys(&mut messaging);
-        if let Some(object) = messaging.as_object_mut() {
-            object.entry("enabled").or_insert(json!(true));
-        }
         let manager = self.root.join("manager");
         fs::create_dir_all(&manager).unwrap();
         fs::write(
@@ -1730,16 +1727,15 @@ fn manager_status_connection(fixture: &Fixture) -> common::Conn {
     }
 }
 
+/// The harness switch is the only way to run a manager without its bridge:
+/// whatever the config says, nothing is bound, written or dialed under it.
 #[test]
-fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
-    for (mut settings, disabled_env) in [
-        (json!({}), false),
-        (
-            json!({"server":"http://127.0.0.1:1","token":"bootstrap"}),
-            false,
-        ),
-        (json!({"enabled":false,"localOnly":true}), false),
-        (json!({"enabled":true,"localOnly":true}), true),
+fn hosted_manager_messaging_is_off_only_under_the_environment_switch() {
+    for mut settings in [
+        json!({}),
+        json!({"server":"http://127.0.0.1:1","token":"bootstrap"}),
+        json!({"localOnly":true}),
+        json!({"enabled":true,"localOnly":true}),
     ] {
         let mut fixture = Fixture::with_private_binary();
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1755,9 +1751,7 @@ fn hosted_manager_messaging_is_disabled_until_explicitly_enabled() {
             serde_json::to_vec(&json!({"messaging":settings})).unwrap(),
         )
         .unwrap();
-        if disabled_env {
-            command.env("PI_FAMULUS_NO_INTERCOM", "1");
-        }
+        command.env("PI_FAMULUS_NO_INTERCOM", "1");
         let log = fs::File::create(fixture.root.join("serve.log")).unwrap();
         fixture.child = Some(
             command

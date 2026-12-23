@@ -8,19 +8,19 @@ it("prunes an empty mesh when clearing the listen address, but keeps configured 
   try {
     const path = join(dir, "config.json");
     const listen = ["messaging", "mesh", "listen"];
-    writeConfigText(path, JSON.stringify({ messaging: { enabled: true }, unrelated: {} }));
+    writeConfigText(path, JSON.stringify({ messaging: { name: "castle" }, unrelated: {} }));
     setConfigValue(path, listen, "localhost:7443");
     expect(readConfig(path)).toEqual({
-      messaging: { enabled: true, mesh: { listen: "localhost:7443" } }, unrelated: {},
+      messaging: { name: "castle", mesh: { listen: "localhost:7443" } }, unrelated: {},
     });
     setConfigValue(path, listen, undefined);
-    expect(readConfig(path)).toEqual({ messaging: { enabled: true }, unrelated: {} });
+    expect(readConfig(path)).toEqual({ messaging: { name: "castle" }, unrelated: {} });
 
     const peers = [{ address: "remote.lan:7443" }];
     setConfigValue(path, ["messaging", "mesh", "peers"], peers);
     setConfigValue(path, listen, "localhost:7443");
     setConfigValue(path, listen, undefined);
-    expect(readConfig(path)).toEqual({ messaging: { enabled: true, mesh: { peers } }, unrelated: {} });
+    expect(readConfig(path)).toEqual({ messaging: { name: "castle", mesh: { peers } }, unrelated: {} });
   } finally {
     cleanup();
   }

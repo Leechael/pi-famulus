@@ -77,7 +77,7 @@ fn manager_config(f: &mut Fixture, name: &str, pin: [u8; 32]) -> (Config, String
     let socket = sockdir.join("s.sock");
     let endpoint = format!("wss://{}/relay/v1", f.addr);
     let key = pin.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    std::fs::write(state.join("config.json"), json!({"messaging":{"enabled":true,"sock":socket,"stateDir":state,"mesh":{"listen":"","lanDiscovery":false},"relay":{"url":endpoint,"key":key}}}).to_string()).unwrap();
+    std::fs::write(state.join("config.json"), json!({"messaging":{"sock":socket,"stateDir":state,"mesh":{"listen":"","lanDiscovery":false},"relay":{"url":endpoint,"key":key}}}).to_string()).unwrap();
     let cfg = Config::load(&state, &cli::Options::without_overrides()).unwrap();
     (cfg, identity::fingerprint(joined.device.spki()))
 }
@@ -1103,7 +1103,6 @@ async fn production_first_onboards_and_renews_over_relay_only() {
         f.temp.0.join("config.json"),
         json!({
             "messaging": {
-                "enabled": true,
                 "sock": root_sock,
                 "stateDir": f.temp.0,
                 "mesh": { "listen": "127.0.0.1:0" },
@@ -1133,7 +1132,6 @@ async fn production_first_onboards_and_renews_over_relay_only() {
         leaf_state.join("config.json"),
         json!({
             "messaging": {
-                "enabled": true,
                 "sock": leaf_sock,
                 "stateDir": leaf_state,
                 "mesh": { "listen": "127.0.0.1:0" },

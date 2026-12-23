@@ -4,9 +4,9 @@
  * Config file: <famulus-home>/config.json
  * Base directory resolution: PI_FAMULUS_HOME env > ~/.pi/agent/pi-famulus
  */
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, win32 } from "node:path";
+import { delimiter, join, win32 } from "node:path";
 import { describeNativeLookup, resolveNativeManagerPath } from "./native-manager.js";
 
 export interface FamulusConfig {
@@ -17,8 +17,6 @@ export interface FamulusConfig {
   /** Explicit path to the pi-famulus binary, or null for auto-resolution. */
   managerPath: string | null;
   logLevel: "debug" | "info" | "warn" | "error";
-  /** Cross-session messaging, as effectiveMessagingEnabled reads it. `autoEnable`: `localOnly`, `relay`, `mcpListen` or `endpoints` is set. */
-  messaging?: { enabled?: boolean; stateDir?: string; autoEnable?: boolean };
   /** End a run that keeps making only no-op/status calls (src/idle-turn-guard.ts). */
   idleTurnGuard?: boolean;
   /** Block bash that waits (`sleep N`, sleep loops) or detaches (`&`, nohup); src/wait-guard.ts. */
@@ -140,7 +138,6 @@ export const DEFAULT_CONFIG: FamulusConfig = {
   subagentBudgetMs: 45000,
   managerPath: null,
   logLevel: "info",
-  messaging: {},
   idleTurnGuard: true,
   waitGuard: true,
   pollGuard: true,
@@ -216,19 +213,6 @@ export function loadConfig(home: string = getFamulusHome()): FamulusConfig {
   if (typeof raw !== "object" || raw === null) return { ...DEFAULT_CONFIG };
   const obj = raw as Record<string, unknown>;
   const config = { ...DEFAULT_CONFIG };
-  if (typeof obj.messaging === "object" && obj.messaging !== null && !Array.isArray(obj.messaging)) {
-    const { enabled, stateDir, localOnly, relay, mcpListen, endpoints } = obj.messaging as Record<string, unknown>;
-    const messaging: NonNullable<FamulusConfig["messaging"]> = {};
-    if (typeof enabled === "boolean") messaging.enabled = enabled;
-    if (typeof stateDir === "string" && stateDir.length > 0) messaging.stateDir = stateDir;
-    const autoEnable =
-      localOnly === true ||
-      (relay !== undefined && relay !== null) ||
-      (typeof mcpListen === "string" && mcpListen.length > 0) ||
-      (Array.isArray(endpoints) && endpoints.length > 0);
-    if (autoEnable) messaging.autoEnable = true;
-    config.messaging = messaging;
-  }
   if (obj.idleTurnGuard === false) config.idleTurnGuard = false;
   if (obj.waitGuard === false) config.waitGuard = false;
   if (obj.pollGuard === false) config.pollGuard = false;
@@ -355,32 +339,6 @@ export function resolveManagerPath(
     if (managerCandidateProblem(candidate) === null) return candidate;
   }
   return null;
-}
-
-/** Mesh identity files in `<stateDir>/mesh`; must equal MEMBERSHIP_FILE / ROOT_KEY_FILE in manager/src/intercom/mesh/identity.rs. */
-export const MESH_MEMBERSHIP_FILE = "mesh-membership.bin";
-export const MESH_ROOT_KEY_FILE = "mesh-root.pk8";
-
-/**
- * Mirror manager's Config::effective_enabled(): an explicit `enabled` wins; otherwise on once a mesh identity
- * exists in the state directory (`<home>/messaging` unless `stateDir` moves it) or `autoEnable` is set.
- * Nothing auto-enables on Windows: the manager runs no bridge there (bridge_config in manager/src/intercom/mod.rs).
- */
-export function effectiveMessagingEnabled(
-  home: string,
-  config: FamulusConfig,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  const messaging = config.messaging;
-  if (messaging?.enabled !== undefined) return messaging.enabled;
-  if (platform === "win32") return false;
-  const stateDir = messaging?.stateDir && isAbsolute(messaging.stateDir) ? messaging.stateDir : join(home, "messaging");
-  const meshDir = join(stateDir, "mesh");
-  return (
-    existsSync(join(meshDir, MESH_MEMBERSHIP_FILE)) ||
-    existsSync(join(meshDir, MESH_ROOT_KEY_FILE)) ||
-    messaging?.autoEnable === true
-  );
 }
 
 /** Close the socket on shutdown without aborting hosted work or stopping tasks. */

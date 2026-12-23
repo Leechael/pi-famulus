@@ -29,6 +29,8 @@ const managers = hostedFakeState().instances;
 const home = mkdtempSync(join(tmpdir(), "pi-famulus-replace-"));
 process.env.PI_FAMULUS_HOME = home;
 process.env.PI_FAMULUS_PI = JSON.stringify(["pi"]);
+// The fake manager has no messaging bridge (see FakeHostedManager).
+process.env.PI_FAMULUS_NO_INTERCOM = "1";
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 // Each test evaluates the whole extension graph; on a loaded runner that
 // takes seconds, so 5s is not a liveness bound.

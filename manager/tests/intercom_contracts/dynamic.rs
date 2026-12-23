@@ -78,15 +78,19 @@ fn manager_status_distinguishes_missing_mesh_identity_from_local_only() {
         assert!(deadline.alive(), "missing identity not recorded");
         fixture.tick_within(&deadline);
     }
+    // No identity and no relay is a healthy machine with the overall state
+    // `localOnly` has; the mesh sub-state says the mesh is not running.
     let status = manager(&fixture).request_ok(json!({"type":"status"}));
-    assert_eq!(status["messaging"]["state"], "inactive", "{status}");
-    assert_eq!(status["messaging"]["error"], "mesh identity is missing", "{status}");
+    assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+    assert_eq!(status["messaging"]["mesh_state"], "inactive", "{status}");
+    assert!(status["messaging"].get("error").is_none(), "{status}");
 
     let mut local = Fixture::with_private_binary();
     local.config("[mesh]\nlisten='127.0.0.1:0'\n");
     local.start();
     let status = manager(&local).request_ok(json!({"type":"status"}));
     assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+    assert_eq!(status["messaging"]["mesh_state"], "localOnly", "{status}");
     assert!(status["messaging"].get("error").is_none(), "{status}");
 }
 

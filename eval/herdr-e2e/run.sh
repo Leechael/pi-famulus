@@ -96,7 +96,6 @@ cat > "$PFH/config.json" <<EOF
 {
   "managerPath": "$BIN",
   "messaging": {
-    "enabled": true,
     "localOnly": true,
     "mcpListen": "127.0.0.1:0",
     "sock": "$PFH/messaging.sock",
