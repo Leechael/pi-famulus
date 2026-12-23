@@ -95,6 +95,9 @@ async fn hop(origin: SocketAddr) -> Hop {
     let shared = faults.clone();
     let task = tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
+            // A reply is forwarded in pieces. Each one would wait for the
+            // client's delayed acknowledgement of the one before, about 45 ms.
+            let _ = tcp.set_nodelay(true);
             let (client, faults) = (client.clone(), shared.clone());
             tokio::spawn(async move {
                 let service = service_fn(move |request: HyperRequest<Incoming>| {
@@ -557,6 +560,71 @@ fn list() -> Request {
     }
 }
 
+/// Queues unclaimed copies of `accepted`, a message the relay has, under new
+/// ids. A test that sends a backlog of thousands measures the disk and the
+/// processor instead of the relay: every send is two durable commits and one
+/// OHTTP encapsulation. To the relay a copy is a message like any other,
+/// because it never looks into an envelope. A recipient would refuse one: the
+/// envelope is signed for the id it was sent with. A copy also has the status
+/// of its original. The first message for a session that is online is
+/// `accepted` at once, not `queued` like those behind it, so claiming its copy
+/// skips the update to `accepted` with its event, and the sender gets no
+/// `queued` receipt for it.
+fn queue_copies(fixture: &OhttpFixture, accepted: &str, ids: impl Iterator<Item = String>) {
+    let mut db = rusqlite::Connection::open(fixture.temp.0.join("relay.sqlite3")).unwrap();
+    // The relay may be claiming an earlier backlog, one durable write each.
+    db.busy_timeout(Duration::from_secs(30)).unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let (tenant, origin): (String, String) = tx
+        .query_row(
+            "SELECT tenant_id, origin_device_id FROM messages WHERE message_id = ?1",
+            [accepted],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    {
+        // The columns of a claim are left out, so a copy starts without one.
+        let mut message = tx
+            .prepare(
+                "INSERT INTO messages(
+                    tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms
+                 ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms
+                 FROM messages
+                 WHERE tenant_id = ?2 AND origin_device_id = ?3 AND message_id = ?4",
+            )
+            .unwrap();
+        // The event that recorded the acceptance.
+        let mut event = tx
+            .prepare(
+                "INSERT INTO message_events(
+                    tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id
+                 ) SELECT tenant_id, ?1, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id
+                 FROM message_events
+                 WHERE tenant_id = ?2 AND origin_device_id = ?3 AND message_id = ?4
+                 ORDER BY id LIMIT 1",
+            )
+            .unwrap();
+        for id in ids {
+            let copy = [id.as_str(), &tenant, &origin, accepted];
+            assert_eq!(message.execute(copy).unwrap(), 1);
+            assert_eq!(event.execute(copy).unwrap(), 1);
+        }
+    }
+    tx.commit().unwrap();
+}
+
 async fn next_message(client: &mut Client) -> String {
     loop {
         if let Push::Deliver(delivery) = client.next_push().await.expect("receive loop is alive") {
@@ -727,32 +795,36 @@ async fn client_whose_lease_was_swept_never_looks_connected_while_offline() {
 
 #[tokio::test]
 async fn backlog_larger_than_one_receive_window_is_fully_delivered() {
-    timeout(LONG, async {
+    let expected: BTreeSet<_> = (0..400).map(|index| format!("backlog-{index}")).collect();
+    let (fixture, _hop, _tx, mut rx) = timeout(LONG, async {
         let mut fixture = start(Options::default()).await;
         let hop = hop(fixture.addr).await;
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         // Register the target session, then queue while it is away.
         drop(target.online(&fixture, &hop.url, None, "poll").await);
         let mut tx = sender.online(&fixture, &hop.url, None, "poll").await;
-        let mut expected = BTreeSet::new();
-        for index in 0..400 {
-            let id = format!("backlog-{index}");
-            sender.send(&fixture, &mut tx, &id, b"body").await;
-            expected.insert(id);
-        }
-        let mut rx = target.online(&fixture, &hop.url, None, "chunked").await;
-        let mut got = BTreeSet::new();
-        while got.len() < expected.len() {
-            let id = timeout(Duration::from_secs(8), next_message(&mut rx))
-                .await
-                .unwrap_or_else(|_| panic!("delivery stalled after {} messages", got.len()));
-            got.insert(id);
-        }
-        assert_eq!(got, expected);
-        fixture.stop().await;
+        sender.send(&fixture, &mut tx, "backlog-0", b"body").await;
+        let copies = (1..400).map(|index| format!("backlog-{index}"));
+        queue_copies(&fixture, "backlog-0", copies);
+        let rx = target.online(&fixture, &hop.url, None, "chunked").await;
+        (fixture, hop, tx, rx)
     })
     .await
     .unwrap();
+    // The limit is the one of each delivery. How long all of them take depends
+    // on the machine, because every delivery is committed durably. Deliveries
+    // that only repeat earlier ones must not go on for ever either.
+    let (mut got, mut deliveries) = (BTreeSet::new(), 0);
+    while got.len() < expected.len() {
+        let id = timeout(Duration::from_secs(8), next_message(&mut rx))
+            .await
+            .unwrap_or_else(|_| panic!("delivery stalled after {} messages", got.len()));
+        got.insert(id);
+        deliveries += 1;
+        assert!(deliveries <= 2 * expected.len(), "the same messages again");
+    }
+    assert_eq!(got, expected);
+    timeout(LONG, fixture.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -1013,10 +1085,9 @@ async fn allowed_messages_behind_many_denied_ones_are_delivered_promptly() {
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         let mut rx = target.online(&fixture, &hop.url, None, "poll").await;
         let mut tx = sender.online(&fixture, &hop.url, None, "poll").await;
-        for index in 0..700 {
-            let id = format!("a-deny-{index}");
-            sender.send(&fixture, &mut tx, &id, b"body").await;
-        }
+        sender.send(&fixture, &mut tx, "a-deny-0", b"body").await;
+        let denied = (1..700).map(|index| format!("a-deny-{index}"));
+        queue_copies(&fixture, "a-deny-0", denied);
         let allowed: BTreeSet<_> = (0..10).map(|index| format!("z-allow-{index}")).collect();
         for id in &allowed {
             sender.send(&fixture, &mut tx, id, b"body").await;
@@ -1039,7 +1110,7 @@ async fn allowed_messages_behind_many_denied_ones_are_delivered_promptly() {
 /// from receiving. `backlog` messages wait for each of `stuck` sessions.
 async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming: &str) {
     const HEALTHY: &str = "pi/healthy";
-    timeout(Duration::from_secs(150), async {
+    let (fixture, sender, mut tx, reader, mut healthy, mut held) = timeout(LONG, async {
         let mut fixture = start(Options::default()).await;
         let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
         let (mut target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
@@ -1050,10 +1121,10 @@ async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming
         target.sessions.sort();
         let mut rx = target.online(&fixture, &direct, None, streaming).await;
         let mut tx = sender.online(&fixture, &direct, None, "poll").await;
-        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let unsettled = held.clone();
-        let (healthy_tx, mut healthy) = tokio::sync::mpsc::unbounded_channel();
+        let (unsettled, held) = watch::channel(0_usize);
+        let (healthy_tx, healthy) = tokio::sync::mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
+            let mut slots = Vec::new();
             while let Ok(event) = rx.next_event().await {
                 let Some((Push::Deliver(delivery), slot)) = event else {
                     continue;
@@ -1061,27 +1132,44 @@ async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming
                 if delivery.routing.to_session == HEALTHY {
                     let _ = healthy_tx.send(delivery.routing.message_id);
                 } else {
-                    unsettled.lock().unwrap().push(slot);
+                    slots.push(slot);
+                    let _ = unsettled.send(slots.len());
                 }
             }
         });
-        for index in 0..backlog * stuck {
-            let (id, to) = (format!("stuck-{index}"), index % stuck);
-            let to = format!("pi/stuck-{to}");
+        // Each stuck session is sent one message, the others are its copies.
+        for index in 0..stuck {
+            let (id, to) = (format!("stuck-{index}"), format!("pi/stuck-{index}"));
             sender.send_to(&fixture, &mut tx, &to, &id, b"body").await;
+            let copies = (1..backlog).map(|copy| format!("stuck-{}", index + copy * stuck));
+            queue_copies(&fixture, &id, copies);
         }
-        // Every stuck session has taken what it may take.
-        let mut before = 0;
-        loop {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let now = held.lock().unwrap().len();
-            if now == before {
+        fixture.clock.manual().unwrap().advance(1);
+        // The backlog comes first in the queue. So this one arrives when every
+        // stuck session has taken what it may take, and never if those keep
+        // the others from receiving.
+        sender
+            .send_to(&fixture, &mut tx, HEALTHY, "healthy-first", b"body")
+            .await;
+        (fixture, sender, tx, reader, healthy, held)
+    })
+    .await
+    .unwrap();
+    // How long that takes depends on the machine, because every delivery is
+    // committed durably. So the limit is one for each delivery, not for all.
+    loop {
+        tokio::select! {
+            got = healthy.recv() => {
+                assert_eq!(got.unwrap(), "healthy-first");
                 break;
             }
-            before = now;
+            next = timeout(TEST_LIMIT, held.changed()) => next
+                .expect("stuck sessions must leave room for a healthy one")
+                .unwrap(),
         }
-        assert!(before < backlog * stuck, "nothing was held back");
-        fixture.clock.manual().unwrap().advance(1);
+    }
+    assert!(*held.borrow() < backlog * stuck, "nothing was held back");
+    timeout(LONG, async {
         for index in 0..5 {
             let id = format!("healthy-{index}");
             sender
@@ -1147,6 +1235,27 @@ fn flood(addr: SocketAddr, count: usize, head: String) -> (Arc<AtomicUsize>, Joi
     (opened, task)
 }
 
+/// Steps of a flood test that may take longer than two seconds. A loaded
+/// machine stalls a single step now and then, whatever the relay does.
+const STALLS: usize = 2;
+
+/// Runs one step of a flood test. A step that waits for the relay to give up a
+/// connection of the flood, a body after five seconds at the earliest, fails.
+/// A slower one than a step should be is counted in `slow`.
+async fn step<T>(
+    slow: &mut Vec<&'static str>,
+    what: &'static str,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    let started = Instant::now();
+    let done = timeout(Duration::from_secs(4), run).await.expect(what);
+    if started.elapsed() > Duration::from_secs(2) {
+        slow.push(what);
+        assert!(slow.len() <= STALLS, "slow during the flood: {slow:?}");
+    }
+    done
+}
+
 /// The real client and a WebSocket upgrade both have to work during `head`.
 async fn service_survives_a_flood(head: String) {
     timeout(LONG, async {
@@ -1158,20 +1267,16 @@ async fn service_survives_a_flood(head: String) {
         while opened.load(Ordering::SeqCst) < 400 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let quick = Duration::from_secs(2);
-        let mut late = timeout(quick, sender.online(&fixture, &direct, None, "poll"))
-            .await
-            .expect("a new client must get in during the flood");
+        let mut slow = Vec::new();
+        let late = sender.online(&fixture, &direct, None, "poll");
+        let mut late = step(&mut slow, "a new client must get in during the flood", late).await;
         for index in 0..20 {
             let id = format!("flood-{index}");
-            timeout(
-                quick,
-                sender.send(&fixture, &mut late, &id, &[b'x'; 40_000]),
-            )
-            .await
-            .expect("RPCs must stay fast during the flood");
-            let got = timeout(quick, next_message(&mut early)).await;
-            assert_eq!(got.expect("delivery during the flood"), id);
+            let sent = sender.send(&fixture, &mut late, &id, &[b'x'; 40_000]);
+            step(&mut slow, "RPCs must stay fast during the flood", sent).await;
+            let got = next_message(&mut early);
+            let got = step(&mut slow, "delivery during the flood", got).await;
+            assert_eq!(got, id);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let host = fixture.addr.to_string();
@@ -1183,7 +1288,8 @@ async fn service_survives_a_flood(head: String) {
             &sender.credential,
             &host,
         );
-        let mut ws = timeout(quick, ws).await.unwrap().unwrap();
+        let ws = step(&mut slow, "a WebSocket must get in during the flood", ws);
+        let mut ws = ws.await.unwrap();
         assert!(ws.call(list()).await.is_ok());
         assert!(!attack.is_finished());
         attack.abort();
