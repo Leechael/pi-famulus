@@ -3849,18 +3849,24 @@ fn live_rows(fixture: &Fixture) -> Vec<Value> {
 }
 
 /// Step the daemon clock until `reached` accepts the peer rows, for at most
-/// `budget_ms` of daemon time.
+/// `budget_ms` of daemon time. A dial takes real time, not daemon time: the
+/// clock is held while one is under way, so the budget is not spent on it.
 fn step_until(fixture: &Fixture, budget_ms: u64, why: &str, reached: impl Fn(&[Value]) -> bool) -> Vec<Value> {
-    for _ in 0..budget_ms / 250 {
+    let hold = Instant::now() + TIMEOUT;
+    let mut steps = budget_ms / 250;
+    loop {
         let rows = live_rows(fixture);
         if reached(&rows) {
             return rows;
         }
+        if rows.iter().any(|row| row["state"] == "connecting") && Instant::now() < hold {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        assert!(steps > 0, "{why}: {rows:?}");
         fixture.let_pass(250);
+        steps -= 1;
     }
-    let rows = live_rows(fixture);
-    assert!(reached(&rows), "{why}: {rows:?}");
-    rows
 }
 
 /// The link of a device ends while a row that carries its name stands ahead
@@ -3921,12 +3927,15 @@ struct Repointed {
 
 impl Repointed {
     fn to(target: &str) -> Self {
+        let host = Self::nowhere();
+        host.point_at(Some(target));
+        host
+    }
+
+    /// A name that leads nowhere until it is pointed at an address.
+    fn nowhere() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = Self {
-            address: listener.local_addr().unwrap().to_string(),
-            target: std::sync::Arc::new(std::sync::Mutex::new(Some(target.to_string()))),
-            passing: Default::default(),
-        };
+        let host = Self { address: listener.local_addr().unwrap().to_string(), target: Default::default(), passing: Default::default() };
         let (target, passing) = (host.target.clone(), host.passing.clone());
         thread::spawn(move || {
             for inbound in listener.incoming().flatten() {
@@ -4036,6 +4045,304 @@ fn mesh_status_folds_a_lan_address_into_the_device_that_answers_there() {
     assert_eq!(unnamed.len(), 1, "only the address that never answered is listed without a name:\n{text}");
     assert!(unnamed[0].contains("127.0.0.1:1"), "{text}");
     assert!(text.lines().any(|line| line.contains("rooty") && line.contains(&addr)), "{text}");
+}
+
+#[test]
+fn mesh_status_shows_the_retry_state_and_reason_of_every_failing_peer_address() {
+    let root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    // Nothing listens at these three: one is recorded for a device, one was
+    // heard in a beacon, one comes from the configuration.
+    recorded_for(&leaf, &"c".repeat(64), "castle", "127.0.0.1:1");
+    seen_on_lan(&leaf, "127.0.0.1:2");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n");
+    leaf.start();
+    let rows = wait_status_rows(&leaf, "an address whose dial fails does not show backoff", |rows| {
+        rows.len() == 3 && rows.iter().all(|row| row["state"] == "backoff")
+    });
+    for row in &rows {
+        assert!(row["reason"].as_str().unwrap_or_default().contains("refused"), "{row}");
+        assert!(row["retry_at_ms"].is_u64(), "{row}");
+    }
+    let text = mesh_status_text(&leaf);
+    for address in ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"] {
+        let line = text
+            .lines()
+            .find(|line| line.split_whitespace().any(|word| word == address))
+            .unwrap_or_else(|| panic!("{address} is not listed:\n{text}"));
+        assert!(line.contains("backoff") && line.contains("err=") && line.contains("refused"), "{address}:\n{text}");
+    }
+}
+
+#[test]
+fn mesh_status_puts_the_unused_addresses_of_a_linked_peer_on_standby() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    // The leaf has two addresses on record for the root; nothing answers at
+    // either. The root dials the leaf, so the link is not one the leaf made.
+    let root_fp = fingerprint(ready_mesh(&root).device.spki());
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:2");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    let rows = wait_status_rows(&leaf, "an address of a linked device that is not dialled does not show standby", |rows| {
+        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
+        states.iter().filter(|state| state.starts_with("connected")).count() == 1
+            && states.iter().all(|state| state.starts_with("connected") || *state == "standby")
+    });
+    assert!(rows.len() >= 2 && rows.iter().all(|row| row["name"] == "rooty"), "{rows:?}");
+    for spare in rows.iter().filter(|row| row["state"] == "standby") {
+        assert!(spare.get("reason").is_none() && spare.get("retry_at_ms").is_none(), "{spare}");
+    }
+}
+
+/// What the root's `mesh status` shows for the one address it dials, once
+/// that row has stopped saying `connecting`: the JSON row and the text line.
+fn settled_row(root: &Fixture, addr: &str) -> (Value, String) {
+    let rows = wait_status_rows(root, "a dial that was answered and left no link still says connecting", |rows| {
+        rows.len() == 1 && rows[0]["state"] == "backoff"
+    });
+    assert!(rows[0]["retry_at_ms"].is_u64(), "the row says when the address is dialled again: {}", rows[0]);
+    let text = mesh_status_text(root);
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().any(|word| word == addr))
+        .unwrap_or_else(|| panic!("{addr} is not listed:\n{text}"));
+    assert!(line.contains("backoff") && line.contains("err="), "{text}");
+    (rows[0].clone(), line.to_string())
+}
+
+/// The root dials a member it has revoked: the handshake itself refuses.
+#[test]
+fn mesh_status_says_why_the_root_keeps_no_link_to_a_revoked_peer() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    let leaf_fp = fingerprint(local_identity(&leaf).device_spki());
+    revoke(&mesh_home(&root), Some(&leaf_fp), None).unwrap();
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start();
+    let (row, line) = settled_row(&root, &addr);
+    assert!(row["reason"].as_str().unwrap_or_default().to_lowercase().contains("revoked"), "{row}");
+    assert!(line.to_lowercase().contains("revoked"), "{line}");
+}
+
+/// The root dials a member whose credential has run out. The member answers
+/// and takes its renewal over that dial, which leaves no link: the member
+/// has to connect again, or the root dials once more.
+#[test]
+fn mesh_status_says_why_an_answered_dial_left_no_link_to_the_peer() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // Both machines start after the member's seven days are over.
+    let late = (7 * 86_400_000u64 + 5 * 60_000 + 2_000).to_string();
+    let late = [("PI_FAMULUS_TEST_CLOCK_START_MS", late.as_str())];
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start_with(&[], &late);
+    let addr = wait_listening(&leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start_with(&[], &late);
+    let (row, line) = settled_row(&root, &addr);
+    assert_eq!(row["name"], "leaf", "the dial did reach the member: {row}");
+    assert!(
+        row["reason"].as_str().unwrap_or_default().contains("was renewed over this dial"),
+        "the row says why no link was kept: {row}"
+    );
+    assert!(line.contains("was renewed over this dial"), "{line}");
+    // The retry finds the member with its new credential.
+    wait_peer_state(&root, "connected");
+}
+
+/// The same dial while the root cannot write its registry, because a root
+/// transfer is in progress. Nothing is renewed, and the row must not say so.
+#[test]
+fn mesh_status_says_when_the_root_could_not_renew_an_expired_peer() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // Both machines start after the member's seven days are over.
+    let late_ms = 7 * 86_400_000u64 + 5 * 60_000 + 2_000;
+    let started_at = |ms: u64| ms.to_string();
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms))]);
+    let addr = wait_listening(&leaf);
+    // The root renews its own credential a minute after it started. It has
+    // no peer to dial yet.
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms))]);
+    root.let_pass(61_000);
+    let renewed = Instant::now() + TIMEOUT;
+    while !daemon_status(&root)["mesh"]["credentialNotAfter"].as_u64().is_some_and(|until| until > late_ms) {
+        assert!(Instant::now() < renewed, "the root never renewed its own credential");
+        thread::sleep(Duration::from_millis(20));
+    }
+    root.stop();
+    // A root transfer holds this lock while it runs, beside the mesh
+    // directory, and the registry is read-only for that time.
+    let transfer = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.root.join("state/.mesh-root-transfer.lock"))
+        .unwrap();
+    transfer.lock().unwrap();
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms + 62_000))]);
+    let (row, line) = settled_row(&root, &addr);
+    assert_eq!(row["name"], "leaf", "the dial did reach the member: {row}");
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("could not be renewed") && reason.contains("root transfer"), "the row says what failed and why: {row}");
+    assert!(line.contains("could not be renewed") && !line.contains("was renewed"), "nothing was renewed: {line}");
+    // The transfer is over: the next dial renews the member, and the one
+    // after that finds it with its new credential.
+    drop(transfer);
+    step_until(&root, 30_000, "the member was not linked after the transfer ended", |rows| {
+        rows.len() == 1 && rows[0]["state"].as_str().is_some_and(|state| state.starts_with("connected"))
+    });
+}
+
+/// A dial to one address of a device is still under way when the device
+/// links from its side, and that link ends before the dial does.
+#[test]
+fn mesh_status_drops_standby_when_the_link_of_the_peer_ends() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // An address that takes a connection and then says nothing: a dial to
+    // it stays under way until the test lets go of the connection.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at_silent = silent.local_addr().unwrap().to_string();
+    let held: std::sync::Arc<std::sync::Mutex<Option<Vec<TcpStream>>>> = std::sync::Arc::new(Some(Vec::new()).into());
+    let holding = held.clone();
+    thread::spawn(move || {
+        for stream in silent.incoming().flatten() {
+            // Kept open while the test holds on; closed at once after that.
+            if let Some(open) = holding.lock().unwrap().as_mut() {
+                open.push(stream);
+            }
+        }
+    });
+    // The leaf has two addresses on record for the root: one where nothing
+    // answers, and the silent one. The root dials the leaf.
+    let root_fp = fingerprint(ready_mesh(&root).device.spki());
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
+    recorded_for(&leaf, &root_fp, "rooty", &at_silent);
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    let state_of = |rows: &[Value], address: &str| {
+        let row = rows.iter().find(|row| row["address"] == address);
+        row.and_then(|row| row["state"].as_str()).unwrap_or("-").to_string()
+    };
+    let linked = |rows: &[Value]| rows.iter().any(|row| row["state"].as_str().is_some_and(|state| state.starts_with("connected")));
+    wait_status_rows(&leaf, "the address still being dialled is not on standby while the root is linked", |rows| {
+        linked(rows) && state_of(rows, &at_silent) == "standby"
+    });
+
+    // The root goes away while that dial is still under way.
+    root.stop();
+    let rows = wait_status_rows(&leaf, "the root is gone and still listed as connected", |rows| !linked(rows));
+    assert_ne!(state_of(&rows, &at_silent), "standby", "nothing is linked, so no address is on standby: {rows:?}");
+
+    // The dial ends: its row says that it failed and when it is tried again.
+    held.lock().unwrap().take();
+    let rows = wait_status_rows(&leaf, "the dial that failed after the link ended left no trace in its row", |rows| {
+        state_of(rows, &at_silent) == "backoff"
+    });
+    let failed = rows.iter().find(|row| row["address"] == at_silent.as_str()).unwrap();
+    assert!(failed.get("reason").is_some() && failed["retry_at_ms"].is_u64(), "{failed}");
+    let text = mesh_status_text(&leaf);
+    assert!(!text.contains("standby") && text.contains("err="), "{text}");
+}
+
+/// Two machines dial each other and the tie-break keeps one of the two
+/// connections. On the side whose own dial was refused, that dial was
+/// answered and left no link, but the peer is linked: nothing has failed.
+#[test]
+fn mesh_status_shows_the_link_in_use_where_the_tie_break_refused_a_dial() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    provision_root(&a, "alpha");
+    join_from(&a, &b, "beta");
+    redeem_member(&a, &b);
+    // The tie-break keeps the connection that the machine with the smaller
+    // key dialled. That machine links first, so the dial of the other one
+    // is the one refused, whichever of the two it is.
+    let a_is_kept = ready_mesh(&a).device.spki() < ready_mesh(&b).device.spki();
+    let (mut kept, mut refused) = if a_is_kept { (a, b) } else { (b, a) };
+    // Each has to know where the other listens before it starts. The second
+    // is given a name for the first, which leads there once the first is
+    // linked: no port is picked for a machine and let go of before the
+    // machine takes it, for another process to take meanwhile.
+    let name = Repointed::nowhere();
+    configure_mesh(&refused, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n", name.address));
+    refused.start();
+    let at_refused = wait_listening(&refused);
+    configure_mesh(&kept, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_refused}'\n"));
+    kept.start();
+    let linked = |rows: &[Value]| rows.iter().any(|row| row["state"].as_str().is_some_and(|state| state.starts_with("connected")));
+    wait_status_rows(&kept, "the first machine never linked to the second", linked);
+    wait_status_rows(&refused, "the second machine never saw the link of the first", linked);
+    // The second machine dials the name again when its backoff is over, and
+    // now reaches the first, which it is linked to.
+    name.point_at(Some(&wait_listening(&kept)));
+    let handshakes = |fixture: &Fixture| daemon_status(fixture)["mesh"]["handshakes"].as_u64().unwrap_or(0);
+    step_until(&refused, 30_000, "the second machine never dialled the first through the name", |_| handshakes(&kept) >= 2);
+    // The refused connection is read for a while and then closed.
+    wait_arbitration_settled(&kept, &refused);
+    kept.let_pass(1_000);
+    refused.let_pass(1_000);
+    for fixture in [&kept, &refused] {
+        let rows = mesh_status_rows(fixture);
+        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
+        assert_eq!(states.iter().filter(|state| state.starts_with("connected")).count(), 1, "{rows:?}");
+        assert!(
+            states.iter().all(|state| state.starts_with("connected") || *state == "standby"),
+            "the peer is linked, so no address of it is dialled or has failed: {rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+        let text = mesh_status_text(fixture);
+        assert!(!text.contains("err=") && !text.contains("backoff"), "{text}");
+    }
 }
 
 #[test]
