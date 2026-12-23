@@ -20,6 +20,8 @@ fn command(home: &Home) -> std::process::Command {
         .env("HOME", &home.path)
         .env("XDG_CONFIG_HOME", home.path.join("config"))
         .env("HERDR_SOCKET_PATH", home.path.join("absent-herdr.sock"))
+        // The bridge's sockets for Claude Code stay in the test's home too.
+        .env("PI_FAMULUS_TEST_CC_SOCKS_ROOT", &home.path)
         .arg("--home")
         .arg(&home.path)
         .arg("daemon")
@@ -761,4 +763,22 @@ fn a_leftover_enabled_false_keeps_a_machine_with_a_mesh_identity_off_the_network
         "the mesh listener never came up on {listen}"
     );
     assert_eq!(status_json(&home)["messaging"]["state"], "active");
+}
+
+// ---------------------------------------------------------------------------
+// Where these tests' daemons put their sockets
+// ---------------------------------------------------------------------------
+
+/// The bridge publishes sockets for Claude Code into a directory the whole
+/// machine shares. A test daemon keeps them in its own home instead.
+#[test]
+fn a_test_daemon_keeps_its_claude_sockets_out_of_the_shared_directory() {
+    let home = bridge_home("ccdir", json!({"localOnly": true}));
+    let daemon = start_daemon(&home, &[]);
+    let mut alice = session(&home, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+    let name = format!("{}.sock", daemon.id());
+    let own = home.path.join("cc-socks").join(&name);
+    assert!(poll_true(Duration::from_secs(10), || own.exists()), "no {}", own.display());
+    assert!(!std::path::Path::new("/tmp/cc-socks").join(&name).exists());
 }
