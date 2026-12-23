@@ -48,7 +48,17 @@ These keys belong in the `subagent` object unless noted otherwise.
 
 ## Messaging bridge settings
 
-These keys belong in the `messaging` object in the same `config.json`. Messaging is disabled unless `messaging.enabled` is explicitly `true`. While disabled, the plugin registers no messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts or completion, and the daemon starts no bridge. `PI_FAMULUS_NO_INTERCOM` also disables messaging. Other messaging settings have no environment-variable or alternate-file overrides. Reload the extension after changing `enabled`; daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
+These keys belong in the `messaging` object in the same `config.json`. When `messaging.enabled` is set, it decides: `true` turns messaging on and `false` turns it off. When it is not set, messaging is on if at least one of these holds, and off otherwise:
+
+- a mesh identity exists: `mesh-membership.bin` or `mesh-root.pk8` in `stateDir/mesh/`, which `pi-famulus mesh init` and `pi-famulus mesh join` write;
+- `localOnly` is `true`;
+- a `relay` section is present;
+- `mcpListen` is not empty;
+- `endpoints` is not empty.
+
+The daemon runs no messaging bridge on Windows, so there the unset case is always off.
+
+While messaging is off, the plugin registers no messaging tools (`SendMessage`, `ListSessions`, documented in [tools.md](tools.md)), commands, prompts or completion, and the daemon starts no bridge. `PI_FAMULUS_NO_INTERCOM` also disables messaging. Other messaging settings have no environment-variable or alternate-file overrides. Reload the extension after a change that turns messaging on or off, such as `mesh init`, `mesh join` or editing `enabled`; daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
 
 ```json
 {
@@ -74,7 +84,7 @@ These keys belong in the `messaging` object in the same `config.json`. Messaging
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `auto` | Auto-enabled once mesh keys exist; set `true`/`false` to override. |
+| `enabled` | `auto` | Not set means the rule above decides; `true`/`false` override it. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
 | `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus status --tools --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
 | `sock` | See below | Local bridge socket path. |
