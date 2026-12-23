@@ -160,6 +160,12 @@ pub(super) struct ConnectionState {
     pub(super) directory: Vec<Value>,
     /// The sessions sent in each snapshot, waiting for an in-order reply.
     pub(super) sent: VecDeque<Vec<Value>>,
+    /// A connection of this device that a newer one replaced. Nothing more is
+    /// written to it, and it is read until it closes.
+    pub(super) draining: Option<u64>,
+    /// The connection in use has published its sessions. Until then the
+    /// snapshot of the replaced connection stands.
+    pub(super) published: bool,
 }
 
 impl ConnectionState {
@@ -172,6 +178,36 @@ impl ConnectionState {
         self.mesh_root.clear();
         self.endpoint_snapshot = None;
         self.sent.clear();
+        self.draining = None;
+        self.published = false;
+    }
+
+    /// Whether frames read from `generation` are handled: it is the
+    /// connection in use, or the replaced one that is still being read.
+    pub(super) fn serves(&self, generation: u64) -> bool {
+        (self.generation == generation && self.writer.is_some())
+            || self.draining == Some(generation)
+    }
+
+    /// Read `generation` until it closes. One replaced connection is read at
+    /// a time: an earlier one ends here and its open requests are settled.
+    pub(super) fn drain(&mut self, generation: u64) {
+        if let Some(earlier) = self.draining.take() {
+            self.settle_generation(earlier);
+        }
+        self.draining = Some(generation);
+    }
+
+    /// Replace the connection in use with a newer one of the same device.
+    /// Requests it had not written fail now. Those it had written wait for
+    /// their replies on it, and the peer's sessions stay listed.
+    pub(super) fn supersede(&mut self) {
+        let generation = self.generation;
+        self.drain(generation);
+        self.settle(generation, false);
+        self.endpoint_snapshot = None;
+        self.sent.clear();
+        self.published = false;
     }
 
     pub(super) fn take_pending(
@@ -187,13 +223,22 @@ impl ConnectionState {
 
     /// Complete waiters for `generation`. Unwritten → unavailable; written → unknown.
     pub(super) fn settle_generation(&mut self, generation: u64) {
+        if self.draining == Some(generation) {
+            self.draining = None;
+        }
+        self.settle(generation, true);
+    }
+
+    /// Complete the unwritten waiters of `generation`, and with `written_too`
+    /// the written ones as well.
+    fn settle(&mut self, generation: u64, written_too: bool) {
         if self.generation == generation {
             self.writer = None;
         }
         let pending = std::mem::take(&mut self.pending);
         let written = std::mem::take(&mut self.written);
         for ((gen, pid), tx) in pending {
-            if gen != generation {
+            if gen != generation || (!written_too && written.contains(&(gen, pid.clone()))) {
                 self.pending.insert((gen, pid), tx);
                 continue;
             }
@@ -214,7 +259,7 @@ impl ConnectionState {
             }));
         }
         self.written
-            .extend(written.into_iter().filter(|(gen, _)| *gen != generation));
+            .extend(written.into_iter().filter(|(gen, _)| *gen != generation || !written_too));
     }
 }
 
@@ -315,6 +360,47 @@ mod tests {
         assert!(links.get_mut(id).connection.writer.is_none());
         links.remove(id);
         assert!(links.try_get(id).is_none());
+    }
+
+    #[test]
+    fn superseding_a_connection_keeps_its_written_requests_and_its_directory() {
+        let mut connection = ConnectionState {
+            generation: 1,
+            ..ConnectionState::default()
+        };
+        connection.writer = Some(mpsc::channel(1).0);
+        connection.directory = vec![json!({"id":"pi/peer"})];
+        let (written_tx, mut written) = oneshot::channel();
+        let (unwritten_tx, mut unwritten) = oneshot::channel();
+        connection.pending.insert((1, "written".into()), written_tx);
+        connection.pending.insert((1, "unwritten".into()), unwritten_tx);
+        connection.written.insert((1, "written".into()));
+
+        connection.supersede();
+        connection.generation = 2;
+
+        assert!(connection.writer.is_none(), "the replaced connection still takes writes");
+        assert_eq!(connection.directory.len(), 1, "the peer's sessions were dropped");
+        assert_eq!(unwritten.try_recv().unwrap()["code"], "unavailable");
+        assert!(written.try_recv().is_err(), "a written request was settled before its reply");
+        assert!(connection.serves(1), "the replaced connection is no longer read");
+        connection
+            .take_pending(1, "written")
+            .unwrap()
+            .send(json!({"status":"accepted"}))
+            .unwrap();
+        assert_eq!(written.try_recv().unwrap()["status"], "accepted");
+
+        // Only one replaced connection is read: the next replacement ends it.
+        let (late_tx, mut late) = oneshot::channel();
+        connection.pending.insert((1, "late".into()), late_tx);
+        connection.written.insert((1, "late".into()));
+        connection.supersede();
+        assert_eq!(late.try_recv().unwrap()["code"], "unknown");
+        assert!(!connection.serves(1) && connection.serves(2));
+
+        connection.settle_generation(2);
+        assert!(!connection.serves(2), "a closed connection is still read");
     }
 
     #[test]

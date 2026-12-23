@@ -2,10 +2,10 @@ use super::*;
 use serde_json::json;
 use pi_famulus::intercom::config::Config;
 use pi_famulus::intercom::mesh::commands::{create, invite, join, leave, revoke};
-use pi_famulus::intercom::mesh::handshake::{dial, LocalIdentity};
+use pi_famulus::intercom::mesh::handshake::{accept, dial, LocalIdentity};
 use pi_famulus::intercom::mesh::identity::{fingerprint, load_issued, load_mesh, CredentialKind, MeshIdentity};
 use pi_famulus::intercom::mesh::{
-    FIRST_BYTE_MS, PING_INTERVAL_MS, PONG_WAIT_MS, PRE_ADMISSION_LIMIT,
+    DRAIN_GRACE_MS, FIRST_BYTE_MS, PING_INTERVAL_MS, PONG_WAIT_MS, PRE_ADMISSION_LIMIT,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -4423,6 +4423,449 @@ fn same_direction_redial_after_peer_restart_replaces_the_dead_link() {
         })
         .count();
     assert_eq!(connected, 1, "{}", daemon_status(&root));
+}
+
+type RawPeer = pi_famulus::intercom::mesh::handshake::Established;
+
+/// A root daemon linked to one member device, played by the test. The device
+/// has published `pi/dest`; `first` is the connection the root uses.
+fn linked_raw_member() -> (Fixture, Fixture, tokio::runtime::Runtime, RawPeer, String) {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut first = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+    rt.block_on(first.send_text(RAW_MEMBER_SESSIONS)).unwrap();
+    wait_listed(&root, "pi/dest");
+    (root, leaf, rt, first, addr)
+}
+
+const RAW_MEMBER_SESSIONS: &str = r#"{"type":"snapshot","sessions":[{"id":"pi/dest","name":"dest","harness":"pi","status":"busy","notify_idle":true},{"id":"pi/leaf-session","name":"leaf-session","harness":"pi"}]}"#;
+
+/// Answer the root's dial as `leaf`.
+fn accept_dial(
+    rt: &tokio::runtime::Runtime,
+    listener: &tokio::net::TcpListener,
+    leaf: &Fixture,
+) -> RawPeer {
+    rt.block_on(async {
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the root never dialled its peer")
+            .unwrap();
+        let _ = tcp.set_nodelay(true);
+        accept(tcp, local_identity(leaf), 0).await.unwrap()
+    })
+}
+
+/// Dial the root again as the same device. The root replaces the connection
+/// it was using, and starts its session on the new one with a snapshot.
+fn redial(rt: &tokio::runtime::Runtime, leaf: &Fixture, addr: &str) -> RawPeer {
+    let mut next = dial_on(rt, local_identity(leaf), addr, 0).unwrap();
+    rt.block_on(read_frame(&mut next, |frame| frame["type"] == "snapshot"));
+    next
+}
+
+async fn read_frame(peer: &mut RawPeer, wanted: impl Fn(&Value) -> bool) -> Value {
+    let read = async {
+        loop {
+            let text = peer.read_text().await.expect("the daemon closed the connection");
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if wanted(&frame) {
+                return frame;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the daemon never wrote the expected frame")
+}
+
+async fn read_reply(peer: &mut RawPeer, id: &str) -> Value {
+    read_frame(peer, |frame| frame["rpc_reply"] == true && frame["id"] == id).await
+}
+
+/// The daemon has neither closed this connection nor has anything more to
+/// say on it.
+fn open_and_quiet(rt: &tokio::runtime::Runtime, peer: &mut RawPeer) -> bool {
+    rt.block_on(async {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(300), peer.read_text()).await {
+                Err(_) => return true,
+                Ok(Err(_)) => return false,
+                Ok(Ok(_)) => {}
+            }
+        }
+    })
+}
+
+fn closed(rt: &tokio::runtime::Runtime, peer: &mut RawPeer) -> bool {
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while peer.read_text().await.is_ok() {}
+        })
+        .await
+        .is_ok()
+    })
+}
+
+fn wait_established_tcp(fixture: &Fixture, want: usize) {
+    let pid = daemon_status(fixture)["pid"].as_u64().unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while established_tcp_for_pid(pid) != want {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon holds {} established TCP connections, expected {want}",
+            established_tcp_for_pid(pid)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn device_send(rpc: &str, mid: &str) -> String {
+    format!(
+        r#"{{"type":"send","id":"{rpc}","message_id":"{mid}","to":"pi/target","body":"once","reply_to":"pi/leaf-session","created_at_ms":0,"expires_at_ms":100000}}"#
+    )
+}
+
+#[test]
+fn replaced_connection_delivers_a_send_written_to_it_exactly_once() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut target = root.plugin("target", "idle");
+    let mut second = redial(&rt, &leaf, &addr);
+    let mid = uuid::Uuid::new_v4().to_string();
+    // The device wrote this before it learned that its redial had won.
+    let ack = rt.block_on(async {
+        first.send_text(&device_send("on-first", &mid)).await.unwrap();
+        read_reply(&mut first, "on-first").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "once", "{deliver}");
+    // The same message sent again on the connection in use is not a second delivery.
+    let ack = rt.block_on(async {
+        second.send_text(&device_send("on-second", &mid)).await.unwrap();
+        read_reply(&mut second, "on-second").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    root.let_pass(1_000);
+    target.no_event();
+}
+
+#[test]
+fn replaced_connection_delivers_an_idle_notice_written_to_it() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let watcher = root.plugin("watcher", "busy");
+    let subscribing = std::thread::spawn(move || {
+        let mut watcher = watcher;
+        let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+        (reply, watcher)
+    });
+    let subscribe = rt.block_on(read_frame(&mut first, |frame| frame["type"] == "idle_subscribe"));
+    let sub_id = subscribe["subscription_id"].as_str().unwrap().to_string();
+    rt.block_on(first.send_text(
+        &json!({"type":"idle_subscribe","id":subscribe["id"],"rpc_reply":true,
+            "subscription_id":sub_id,"status":"subscribed"})
+        .to_string(),
+    ))
+    .unwrap();
+    let (subscribed, mut watcher) = subscribing.join().unwrap();
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+    let _second = redial(&rt, &leaf, &addr);
+    rt.block_on(first.send_text(
+        &json!({"type":"idle_notice","subscription_id":sub_id,"watcher":"pi/watcher",
+            "from":"pi/dest","status":"idle"})
+        .to_string(),
+    ))
+    .unwrap();
+    let notice = watcher.event_stepping(&root, "idle_notice", 2_000);
+    assert_eq!(notice["subscription_id"], sub_id, "{notice}");
+    assert_eq!(notice["status"], "idle", "{notice}");
+}
+
+#[test]
+fn send_written_to_a_replaced_connection_is_acknowledged_and_not_repeated() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut sender = root.plugin("root-session", "idle");
+    let sending = std::thread::spawn(move || {
+        sender.call(json!({"op":"send","to":"pi/dest","body":"once"}))
+    });
+    let request = rt.block_on(read_frame(&mut first, |frame| frame["type"] == "send"));
+    let mut second = redial(&rt, &leaf, &addr);
+    rt.block_on(first.send_text(
+        &json!({"type":"send","id":request["id"],"rpc_reply":true,
+            "message_id":request["message_id"],"status":"accepted"})
+        .to_string(),
+    ))
+    .unwrap();
+    let sent = sending.join().unwrap();
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    assert_eq!(sent["message_id"], request["message_id"], "{sent}");
+    rt.block_on(assert_no_mesh_send(&mut second));
+}
+
+#[test]
+fn send_after_the_link_is_replaced_finds_the_session_and_uses_the_new_connection() {
+    let (root, leaf, rt, _first, addr) = linked_raw_member();
+    let mut sender = root.plugin("root-session", "idle");
+    // The device has not published its sessions on the new connection yet.
+    let mut second = redial(&rt, &leaf, &addr);
+    assert!(
+        root.sessions().iter().any(|row| row["id"] == "pi/dest"),
+        "the peer's sessions disappeared when its link was replaced: {:?}",
+        root.sessions()
+    );
+    let sending = std::thread::spawn(move || {
+        sender.call(json!({"op":"send","to":"pi/dest","body":"during"}))
+    });
+    let request = rt.block_on(read_frame(&mut second, |frame| frame["type"] == "send"));
+    assert_eq!(request["body"], "during", "{request}");
+    rt.block_on(second.send_text(
+        &json!({"type":"send","id":request["id"],"rpc_reply":true,
+            "message_id":request["message_id"],"status":"accepted"})
+        .to_string(),
+    ))
+    .unwrap();
+    let sent = sending.join().unwrap();
+    assert_eq!(sent["status"], "accepted", "{sent}");
+}
+
+#[test]
+fn replaced_connection_is_closed_when_its_grace_period_ends() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let _second = redial(&rt, &leaf, &addr);
+    root.let_pass(DRAIN_GRACE_MS - 500);
+    assert!(
+        open_and_quiet(&rt, &mut first),
+        "the replaced connection was closed, or written to, before its grace period ended"
+    );
+    wait_established_tcp(&root, 2);
+    root.let_pass(1_000);
+    assert!(closed(&rt, &mut first), "a silent replaced connection outlived its grace period");
+    wait_established_tcp(&root, 1);
+    let mesh = daemon_status(&root)["mesh"].clone();
+    assert_eq!(mesh["liveSockets"], 1, "{mesh}");
+    assert_eq!(mesh["liveGenerations"], 1, "{mesh}");
+    assert_eq!(mesh["meshLinks"], 1, "{mesh}");
+}
+
+#[test]
+fn only_the_latest_replaced_connection_is_kept_open() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut second = redial(&rt, &leaf, &addr);
+    let _third = redial(&rt, &leaf, &addr);
+    assert!(closed(&rt, &mut first), "two replaced connections of one device stayed open");
+    assert!(open_and_quiet(&rt, &mut second), "the latest replaced connection was not kept");
+    wait_established_tcp(&root, 2);
+}
+
+#[test]
+fn revoking_a_device_closes_its_replaced_connection_without_waiting() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut second = redial(&rt, &leaf, &addr);
+    assert!(open_and_quiet(&rt, &mut first), "the replaced connection was not kept");
+    let leaf_id = local_identity(&leaf);
+    revoke(&mesh_home(&root), Some(&fingerprint(leaf_id.device_spki())), None).unwrap();
+    // The root notices at its next identity check, well inside the grace period.
+    root.let_pass(DRAIN_GRACE_MS / 5);
+    assert!(closed(&rt, &mut first), "a revoked device kept its replaced connection");
+    assert!(closed(&rt, &mut second), "a revoked device kept its link");
+    wait_established_tcp(&root, 0);
+    let deadline = root.deadline(TIMEOUT);
+    while wait_listening(&root) == addr {
+        assert!(deadline.alive(), "the root never listened again after the revocation");
+        root.tick_within(&deadline);
+    }
+    assert!(dial_on(&rt, leaf_id, &wait_listening(&root), 0).is_err());
+}
+
+#[test]
+fn unauthenticated_dial_does_not_replace_the_link_or_stay_open() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut target = root.plugin("target", "idle");
+    let unauthenticated = local_identity(&leaf).with_replaced_presentation(Vec::new());
+    assert!(dial_on(&rt, unauthenticated, &addr, 0).is_err());
+    wait_established_tcp(&root, 1);
+    let mesh = daemon_status(&root)["mesh"].clone();
+    assert_eq!(mesh["liveSockets"], 1, "{mesh}");
+    // The link in use is still the first connection.
+    let ack = rt.block_on(async {
+        first.send_text(&device_send("in-use", &uuid::Uuid::new_v4().to_string())).await.unwrap();
+        read_reply(&mut first, "in-use").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    assert_eq!(target.event_stepping(&root, "deliver", 5_000)["body"], "once");
+}
+
+/// A member whose device key sorts after the root's (`root_first`) or before
+/// it. Of two crossing dials, the one from the smaller key is kept.
+fn member_ordered(root: &Fixture, root_first: bool) -> Fixture {
+    loop {
+        let leaf = Fixture::new();
+        join_from(root, &leaf, "leaf");
+        redeem_member(root, &leaf);
+        if (ready_mesh(root).device.spki() < ready_mesh(&leaf).device.spki()) == root_first {
+            return leaf;
+        }
+    }
+}
+
+/// The root and a member dial each other. Whichever connection the tie-break
+/// drops, a send the member had already written to it is delivered once and
+/// acknowledged on it.
+fn crossing_dial_delivers_what_the_dropped_connection_carried(root_keeps_its_dial: bool) {
+    let mut root = Fixture::new();
+    provision_root(&root, "rooty");
+    let leaf = member_ordered(&root, root_keeps_its_dial);
+    let rt = mesh_rt();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let leaf_addr = listener.local_addr().unwrap();
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{leaf_addr}'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    let mut target = root.plugin("target", "idle");
+    let mut sender = root.plugin("root-session", "idle");
+    // The root's dial is admitted first.
+    let mut accepted = accept_dial(&rt, &listener, &leaf);
+    rt.block_on(read_frame(&mut accepted, |frame| frame["type"] == "snapshot"));
+    if !root_keeps_its_dial {
+        rt.block_on(advertise_pi(&mut accepted, "pi/leaf-session"));
+        wait_listed(&root, "pi/leaf-session");
+    }
+    // The member's dial crosses it.
+    let mut dialled = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let (dropped, kept, kept_state) = if root_keeps_its_dial {
+        // The root refuses the member's dial when it admits it. The member
+        // had admitted its own dial first, and published its sessions on it.
+        rt.block_on(advertise_pi(&mut dialled, "pi/leaf-session"));
+        (&mut dialled, &mut accepted, "connected-outbound")
+    } else {
+        // The root moves to the member's dial and leaves its own.
+        rt.block_on(read_frame(&mut dialled, |frame| frame["type"] == "snapshot"));
+        (&mut accepted, &mut dialled, "connected-inbound")
+    };
+    let mid = uuid::Uuid::new_v4().to_string();
+    let ack = rt.block_on(async {
+        dropped.send_text(&device_send("crossed", &mid)).await.unwrap();
+        read_reply(dropped, "crossed").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["body"], "once", "{deliver}");
+    root.let_pass(1_000);
+    target.no_event();
+    let mesh = daemon_status(&root)["mesh"].clone();
+    assert_eq!(mesh["liveSockets"], 1, "{mesh}");
+    assert_eq!(mesh["liveGenerations"], 1, "{mesh}");
+    // The tie-break's choice stands: the root goes on sending on the
+    // connection it kept, not on the one it has only read.
+    assert_eq!(configured_peer_state(&root), kept_state, "{mesh}");
+    let sending = std::thread::spawn(move || {
+        sender.call(json!({"op":"send","to":"pi/leaf-session","body":"kept"}))
+    });
+    let request = rt.block_on(read_frame(kept, |frame| frame["type"] == "send"));
+    assert_eq!(request["body"], "kept", "{request}");
+    rt.block_on(kept.send_text(
+        &json!({"type":"send","id":request["id"],"rpc_reply":true,
+            "message_id":request["message_id"],"status":"accepted"})
+        .to_string(),
+    ))
+    .unwrap();
+    let sent = sending.join().unwrap();
+    assert_eq!(sent["status"], "accepted", "{sent}");
+}
+
+#[test]
+fn dial_refused_by_the_tie_break_is_read_and_does_not_replace_the_link() {
+    crossing_dial_delivers_what_the_dropped_connection_carried(true);
+}
+
+/// A root that has a member's address configured and dials it, with the
+/// member played by the test. The member's own dial was admitted first, and
+/// the root wrote a send to it. Then the member answered the root's dial,
+/// which replaced the member's: `first` is still read and its send is
+/// unanswered, `second` is in use. The root's key sorts first, so the
+/// tie-break refuses a further dial from the member.
+struct ReplacedDial {
+    root: Fixture,
+    leaf: Fixture,
+    rt: tokio::runtime::Runtime,
+    listener: tokio::net::TcpListener,
+    first: RawPeer,
+    second: RawPeer,
+    addr: String,
+    request: Value,
+    sending: std::thread::JoinHandle<Value>,
+}
+
+fn replaced_member_dial() -> ReplacedDial {
+    let mut root = Fixture::new();
+    provision_root(&root, "rooty");
+    let leaf = member_ordered(&root, true);
+    let rt = mesh_rt();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let leaf_addr = listener.local_addr().unwrap();
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{leaf_addr}'\n"),
+    );
+    root.start();
+    let addr = wait_listening(&root);
+    let mut sender = root.plugin("root-session", "idle");
+    // The member's dial is admitted while the root's own dial waits for an
+    // answer, and the root writes a send to it.
+    let mut first = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(first.send_text(RAW_MEMBER_SESSIONS)).unwrap();
+    wait_listed(&root, "pi/dest");
+    let sending = std::thread::spawn(move || {
+        sender.call(json!({"op":"send","to":"pi/dest","body":"open"}))
+    });
+    let request = rt.block_on(read_frame(&mut first, |frame| frame["type"] == "send"));
+    // The member answers the root's dial, which replaces the member's.
+    let mut second = accept_dial(&rt, &listener, &leaf);
+    rt.block_on(read_frame(&mut second, |frame| frame["type"] == "snapshot"));
+    assert!(open_and_quiet(&rt, &mut first), "the replaced connection was not kept");
+    ReplacedDial { root, leaf, rt, listener, first, second, addr, request, sending }
+}
+
+/// A replaced connection is still read and a request on it awaits its reply
+/// when the same device dials again and the tie-break refuses the dial. Only
+/// one connection is read besides the one in use: the refused dial takes the
+/// place of the replaced one, whose open request is reported as unknown.
+#[test]
+fn refused_dial_is_read_in_place_of_a_replaced_connection_with_an_open_request() {
+    let ReplacedDial { root, leaf, rt, listener: _listener, mut first, mut second, addr, request, sending } =
+        replaced_member_dial();
+    let mut target = root.plugin("target", "idle");
+    let mut refused = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let ack = rt.block_on(async {
+        refused.send_text(&device_send("refused", &uuid::Uuid::new_v4().to_string())).await.unwrap();
+        read_reply(&mut refused, "refused").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    assert_eq!(target.event_stepping(&root, "deliver", 5_000)["body"], "once");
+    let sent = sending.join().unwrap();
+    assert_eq!(sent["status"], "unknown", "{sent}");
+    assert_eq!(sent["message_id"], request["message_id"], "{sent}");
+    assert!(closed(&rt, &mut first), "two connections were read besides the one in use");
+    assert!(open_and_quiet(&rt, &mut refused), "the refused dial was not kept");
+    assert!(open_and_quiet(&rt, &mut second), "the link in use was closed");
+    assert_eq!(configured_peer_state(&root), "connected-outbound", "the refused dial replaced the link");
+    wait_established_tcp(&root, 2);
+}
+
+#[test]
+fn connection_dropped_for_a_crossing_dial_is_read_before_it_closes() {
+    crossing_dial_delivers_what_the_dropped_connection_carried(false);
 }
 
 #[test]
