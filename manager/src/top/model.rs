@@ -708,6 +708,10 @@ pub struct TopState {
     pub header: Header,
     pub network: Option<crate::proto::NetworkStatusOk>,
     pub network_sel: usize,
+    /// First REMOTE AGENTS row on screen, counted in the order it lists them.
+    pub remote_scroll: usize,
+    /// REMOTE AGENTS rows the last frame had room for; 0 before the first.
+    pub remote_page: usize,
     pub visible: Vec<VisibleRow>,
     pub now: u64,
     pub want_refresh: bool,
@@ -803,6 +807,8 @@ impl TopState {
             header: Header::default(),
             network: None,
             network_sel: 0,
+            remote_scroll: 0,
+            remote_page: 0,
             visible: Vec::new(),
             now: 0,
             want_refresh: false,
@@ -1497,6 +1503,28 @@ impl TopState {
             return;
         }
         self.network_sel = (self.network_sel as isize + delta).clamp(0, n as isize - 1) as usize;
+    }
+
+    /// Scroll REMOTE AGENTS by `delta` rows. It stops at the first row and
+    /// at the last screen of rows.
+    pub fn scroll_remote(&mut self, delta: isize) {
+        let total = self.network.as_ref().map_or(0, |net| net.remote_sessions.len());
+        let max = total.saturating_sub(self.remote_page.max(1));
+        self.remote_scroll = self.remote_scroll.saturating_add_signed(delta).min(max);
+    }
+
+    /// Scroll REMOTE AGENTS by `pages` screens of its rows.
+    pub fn page_remote(&mut self, pages: isize) {
+        self.scroll_remote(pages.saturating_mul(self.remote_page.max(1) as isize));
+    }
+
+    /// REMOTE AGENTS rows above and below the ones the last frame showed.
+    pub fn remote_hidden(&self) -> (usize, usize) {
+        let total = self.network.as_ref().map_or(0, |net| net.remote_sessions.len());
+        if self.remote_page == 0 {
+            return (0, 0);
+        }
+        (self.remote_scroll, total.saturating_sub(self.remote_scroll + self.remote_page))
     }
 }
 

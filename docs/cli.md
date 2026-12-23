@@ -270,6 +270,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 
 - Session rows lead with the working-directory name. Session-owned monitors hang directly under the session (the synthetic `main` bucket is omitted in Active); subagent work shows `Session → Run → Agent → Task`. Live branches expand to the running leaf.
 - Other views: `2` agents leaderboard, `3` flat task table, `4` merged events, `5` network (mesh identity, relay, and live peers with `kx` TLS key-exchange group and `rtt` latency color-coded green `<50ms`, amber `50–199ms`, red `>=200ms`).
+- In `5` network, REMOTE AGENTS lists the sessions on the other machines by machine label (case ignored), each row leading with its machine, and its header counts them per machine label. When they do not all fit, the header reads `REMOTE AGENTS (1–5 of 54)` and `PgUp` / `PgDn`, `g` / `G` (`Home` / `End`), or the wheel scroll the list; `↑` / `↓` still select a peer.
 - Work-kind slot and CPU pressure stay in the header and, in Active scope, count only running work.
 - The header shows mesh messaging state, connected-peer count, and device name: `active`, `local-only`, or `inactive`. Deliberately disabled messaging shows `msg inactive`; a bridge startup failure shows `msg unavailable`. Check `/famulus` or `pi-famulus status --json` for the reason for a bridge or mesh failure.
 - Monitors show their stored `description`, or a short guess from the command (incident folder, ssh host and what it tails). Subagent rows show token I/O on the node and in the TOK I/O column.

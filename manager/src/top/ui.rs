@@ -795,14 +795,22 @@ pub fn main_keys(state: &TopState) -> Vec<KeyHint> {
         return vec![("y ⏎", "confirm", 0), ("n esc", "cancel", 0)];
     }
     if state.tab == Tab::Network {
-        return vec![
+        let mut keys: Vec<KeyHint> = vec![
             ("r", "reconnect", 0),
             ("R", "reload", 0),
             ("c", "copy", 0),
             ("⏎", "details", 0),
-            ("?", "help", 0),
-            ("q", "quit", 0),
         ];
+        // Named only while REMOTE AGENTS has rows off screen that way.
+        let (above, below) = state.remote_hidden();
+        if above > 0 {
+            keys.push(("PgUp", "back", 2));
+        }
+        if below > 0 {
+            keys.push(("PgDn", "more", 1));
+        }
+        keys.extend([("?", "help", 0), ("q", "quit", 0)]);
+        return keys;
     }
     if state.filter_editing {
         return vec![("enter", "apply", 0), ("esc", "clear", 0)];
@@ -849,6 +857,9 @@ fn draw_workspace(frame: &mut Frame, area: Rect, state: &mut TopState, wclass: W
         hits.push(((rx + scope_w) as u16, (rx + scope_w + sort_w) as u16, TabHit::Sort));
         block = block.title(Line::from(right).right_aligned());
     }
+    // The Network tab is laid out before the footer, which names the scroll
+    // keys only while REMOTE AGENTS has rows off screen.
+    let network = (state.tab == Tab::Network).then(|| network_lines(state, block.inner(area)));
     // The position always shows; hints fit in what is left.
     let pos = trail(BOX_MAIN, position(state));
     let room = width.saturating_sub(spans_width(&pos) + 5);
@@ -864,8 +875,8 @@ fn draw_workspace(frame: &mut Frame, area: Rect, state: &mut TopState, wclass: W
         draw_events(frame, inner, state);
         return;
     }
-    if state.tab == Tab::Network {
-        draw_network(frame, inner, state);
+    if let Some(lines) = network {
+        frame.render_widget(Paragraph::new(lines), inner);
         return;
     }
     let cols = match state.tab {
@@ -992,13 +1003,32 @@ fn format_rtt(rtt_ms: Option<u64>) -> (String, Color) {
     }
 }
 
-fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
+/// A remote session's machine label: its name, or its id when it has none.
+fn machine_label(s: &crate::proto::RemoteSessionStatus) -> &str {
+    if s.machine_name.is_empty() {
+        &s.machine_id
+    } else {
+        &s.machine_name
+    }
+}
+
+/// Remote sessions in the order REMOTE AGENTS lists them: by machine label,
+/// case ignored, and within a machine as the manager sent them.
+fn remote_agents(net: &crate::proto::NetworkStatusOk) -> Vec<&crate::proto::RemoteSessionStatus> {
+    let mut agents: Vec<_> = net.remote_sessions.iter().collect();
+    agents.sort_by_cached_key(|s| (machine_label(s).to_lowercase(), s.machine_id.clone()));
+    agents
+}
+
+/// The Network tab's rows for `area`. REMOTE AGENTS comes last and scrolls
+/// in the rows left over; its window is fitted here, so the footer can tell
+/// whether any of its rows are off screen.
+fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
     let w = area.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let Some(net) = &state.network else {
         lines.push(Line::from(sp(fg(DIM), "  loading network status…")));
-        frame.render_widget(Paragraph::new(lines), area);
-        return;
+        return lines;
     };
     if !net.error.is_empty() {
         lines.push(Line::from(fit_spans(
@@ -1133,25 +1163,54 @@ fn draw_network(frame: &mut Frame, area: Rect, state: &TopState) {
             lines.push(line);
         }
     }
-    if !net.remote_sessions.is_empty() {
+    // REMOTE AGENTS has the rows left under its rule and header. The window
+    // is refitted on every frame, as both the box and the list change.
+    let agents = remote_agents(net);
+    let total = agents.len();
+    let page = (area.height as usize).saturating_sub(lines.len() + 2);
+    state.remote_page = page;
+    state.remote_scroll = state.remote_scroll.min(total.saturating_sub(page.max(1)));
+    if !agents.is_empty() {
+        let start = state.remote_scroll;
+        let shown = &agents[start..(start + page).min(total)];
+        let count = match shown.len() {
+            n if n == total => total.to_string(),
+            0 => format!("0 of {total}"),
+            n => format!("{}–{} of {total}", start + 1, start + n),
+        };
+        // One count per machine label, in the order of the rows.
+        let mut machines: Vec<(&str, usize)> = Vec::new();
+        for s in &agents {
+            let label = machine_label(s);
+            match machines.last_mut() {
+                Some((m, n)) if m.to_lowercase() == label.to_lowercase() => *n += 1,
+                _ => machines.push((label, 1)),
+            }
+        }
+        let mut head = vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  REMOTE AGENTS ({count})"))];
+        if machines.len() > 1 {
+            head.push(sp(fg(DIM), machines.iter().map(|(m, n)| format!(" · {m} {n}")).collect::<String>()));
+        }
         lines.push(Line::from(sp(fg(RULE), "─".repeat(w.min(120)))));
-        lines.push(Line::from(fit_spans(
-            vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  REMOTE AGENTS ({})", net.remote_sessions.len()))],
-            w,
-        )));
-        for s in &net.remote_sessions {
+        lines.push(Line::from(fit_spans(head, w)));
+        // The machine leads, in a cell as wide as the longest label (14 to
+        // 24 columns), so a narrow box cuts the other cells first. Cells are
+        // padded to display columns: a wide character takes two.
+        let mw = machines.iter().map(|(m, _)| fmt::display_width(m)).max().unwrap_or(0).clamp(14, 24);
+        let cell = |text: &str, width: usize| fmt::pad(&fmt::truncate_width(text, width), width);
+        for s in shown {
             lines.push(Line::from(fit_spans(
                 vec![
-                    sp(fg(TEXT), format!("    {:<18} ", fmt::truncate_width(&s.id, 18))),
-                    sp(fg(MUTED), format!("{:<8} ", s.harness)),
-                    sp(fg(ACCENT), format!("{:<14} ", fmt::truncate_width(&s.machine_name, 14))),
+                    sp(fg(ACCENT), format!("    {} ", cell(machine_label(s), mw))),
+                    sp(fg(TEXT), format!("{} ", cell(&s.id, 18))),
+                    sp(fg(MUTED), format!("{} ", fmt::pad(&s.harness, 8))),
                     sp(fg(DIM), format!("{:<8} {}", s.via, s.cwd)),
                 ],
                 w,
             )));
         }
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    lines
 }
 
 fn draw_events(frame: &mut Frame, area: Rect, state: &mut TopState) {
@@ -1213,6 +1272,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("1 2 3 4  Tab", "tree · agents · tasks · events"),
     ("↑↓ j k  PgUp PgDn", "move"),
     ("g G  Home End", "top / bottom"),
+    ("PgUp PgDn  g G", "scroll remote agents"),
     ("←→ h l  z", "fold · unfold · all"),
     ("Enter  dbl-click", "open detail"),
     ("v", "preview pane"),
@@ -2958,6 +3018,7 @@ mod tests {
     use crate::proto::{Origin, TaskKind, TaskRecord, TaskStatus};
     use crate::top::collector::open_detail;
     use crate::top::model::{width_class, TopState};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -4226,5 +4287,397 @@ mod tests {
                 "expected {expected_rtt:?} on {peer_name} line: {line}"
             );
         }
+    }
+
+    // ── Network tab: REMOTE AGENTS ─────────────────────────────────────────
+
+    /// One remote session as the manager reports it; the id's prefix is its harness.
+    fn remote(id: &str, machine: &str) -> crate::proto::RemoteSessionStatus {
+        crate::proto::RemoteSessionStatus {
+            id: id.into(),
+            name: String::new(),
+            harness: id.split('/').next().unwrap_or_default().into(),
+            machine_id: format!("{}@lan", machine.to_lowercase()),
+            machine_name: machine.into(),
+            status: "idle".into(),
+            cwd: "/work/app".into(),
+            via: "mesh".into(),
+        }
+    }
+
+    /// The Network tab on one machine of a four-machine mesh that sees `remote`.
+    fn mesh_state(remote: Vec<crate::proto::RemoteSessionStatus>) -> TopState {
+        let peer = |name: &str| crate::proto::PeerDetailStatus {
+            name: name.into(),
+            fingerprint: format!("fp-{name}"),
+            address: "192.168.1.20:7447".into(),
+            source: "lan".into(),
+            state: "connected-outbound".into(),
+            pinned: true,
+            ..Default::default()
+        };
+        let mut state = TopState::new(1000, None, None);
+        state.tab = Tab::Network;
+        state.network = Some(crate::proto::NetworkStatusOk {
+            enabled: true,
+            state: "active".into(),
+            name: "alpha".into(),
+            machine: "alpha@lan".into(),
+            mesh: Some(crate::proto::MeshDetailStatus {
+                state: "active".into(),
+                mesh_id: "m1".into(),
+                device_fp: "abcdef1234567890".into(),
+                is_root: true,
+                credential_kind: "member".into(),
+                listen: "0.0.0.0:7447".into(),
+                advertised_addrs: vec!["192.168.1.10:7447".into()],
+                lan_discovery: "active".into(),
+                ..Default::default()
+            }),
+            peers: vec![peer("castle"), peer("Leaf.local"), peer("minis")],
+            remote_sessions: remote,
+            ..Default::default()
+        });
+        state
+    }
+
+    /// 54 sessions on three machines in the manager's order, by session id:
+    /// Leaf.local's 21 lead, castle's 7 are rows 32-38, minis' 26 sit on both
+    /// sides of castle's.
+    fn many_remote() -> Vec<crate::proto::RemoteSessionStatus> {
+        let on = |machine: &'static str, prefix: &'static str, n: usize| (0..n).map(move |i| remote(&format!("{prefix}{i:02}"), machine));
+        on("Leaf.local", "claude/l", 21).chain(on("minis", "codex/m", 10)).chain(on("castle", "pi/c", 7)).chain(on("minis", "pi/m", 16)).collect()
+    }
+
+    /// `many_remote` as REMOTE AGENTS lists it, `machine id` per row: castle,
+    /// Leaf.local, minis, each machine's rows in the manager's order.
+    fn many_remote_listed() -> Vec<String> {
+        let on = |machine: &'static str, prefix: &'static str, n: usize| (0..n).map(move |i| format!("{machine} {prefix}{i:02}"));
+        on("castle", "pi/c", 7).chain(on("Leaf.local", "claude/l", 21)).chain(on("minis", "codex/m", 10)).chain(on("minis", "pi/m", 16)).collect()
+    }
+
+    /// A row of the main box without its border and padding.
+    fn boxed(line: &str) -> String {
+        line.trim_matches('│').trim().to_string()
+    }
+
+    /// The REMOTE AGENTS header as drawn, and the rows under it.
+    fn remote_section(text: &str) -> (String, Vec<String>) {
+        let mut lines = text.lines().skip_while(|l| !l.contains("REMOTE AGENTS"));
+        let head = lines.next().unwrap_or_else(|| panic!("no REMOTE AGENTS header:\n{text}"));
+        (boxed(head), lines.take_while(|l| l.starts_with('│')).map(boxed).filter(|r| !r.is_empty()).collect())
+    }
+
+    /// The first two cells of each row, `machine id` once the machine leads.
+    fn lead_cells(rows: &[String]) -> Vec<String> {
+        rows.iter().map(|r| r.split_whitespace().take(2).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    async fn press(state: &mut TopState, code: KeyCode) {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        crate::top::handle_key(state, key, &std::env::temp_dir()).await.unwrap();
+    }
+
+    #[test]
+    fn remote_agents_list_by_machine_and_lead_with_its_label() {
+        let mut state = mesh_state(many_remote());
+        let text = render(100, 24, &mut state);
+        let (_, rows) = remote_section(&text);
+        assert!((3..20).contains(&rows.len()), "a 24-row terminal has room for only some of the 54:\n{text}");
+        assert_eq!(
+            lead_cells(&rows),
+            many_remote_listed()[..rows.len()],
+            "each row leads with its machine; machines sort without case, a machine's rows keep the manager's order:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_network_tab_cuts_other_cells_before_the_machine_label() {
+        let mut state = mesh_state(vec![remote("claude/l00", "Leaf.local"), remote("pi/m00", "minis")]);
+        let text = render(40, 24, &mut state);
+        let (_, rows) = remote_section(&text);
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(rows[0].contains("Leaf.local") && rows[1].contains("minis"), "40 columns cut the machine label:\n{text}");
+        assert_eq!(lead_cells(&rows), ["Leaf.local claude/l00", "minis pi/m00"], "{text}");
+    }
+
+    #[test]
+    fn a_remote_agent_without_a_machine_name_shows_its_machine_id() {
+        let mut nameless = remote("pi/x", "");
+        nameless.machine_id = "delta@host".into();
+        let mut state = mesh_state(vec![remote("pi/a", "minis"), nameless]);
+        let text = render(100, 24, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert_eq!(lead_cells(&rows), ["delta@host pi/x", "minis pi/a"], "{text}");
+        assert_eq!(head, "REMOTE AGENTS (2) · delta@host 1 · minis 1", "{text}");
+    }
+
+    #[test]
+    fn the_remote_agents_header_counts_every_machine_and_says_which_rows_show() {
+        let mut state = mesh_state(many_remote());
+        let text = render(100, 24, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert!(!rows.iter().any(|r| r.contains("minis")), "minis' sessions start below the fold:\n{text}");
+        assert_eq!(
+            head,
+            format!("REMOTE AGENTS (1–{} of 54) · castle 7 · Leaf.local 21 · minis 26", rows.len()),
+            "the total, the rows on screen, and every machine with its count:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_network_footer_names_a_scroll_key_only_for_rows_off_screen_that_way() {
+        let mut state = mesh_state(many_remote());
+        // 80 columns have room for one scroll key beside the tab's own.
+        let text = render(80, 24, &mut state);
+        let bottom = text.lines().last().unwrap();
+        assert!(bottom.contains("PgDn more") && !bottom.contains("PgUp"), "rows below only: {bottom}");
+        assert!(bottom.contains("? help") && bottom.contains("q quit"), "the tab's other keys stay whole: {bottom}");
+
+        press(&mut state, KeyCode::PageDown).await;
+        let text = render(100, 24, &mut state);
+        let bottom = text.lines().last().unwrap();
+        assert!(bottom.contains("PgUp back") && bottom.contains("PgDn more"), "rows both ways: {bottom}");
+        let text = render(80, 24, &mut state);
+        let bottom = text.lines().last().unwrap();
+        assert!(!bottom.contains("PgUp") && bottom.contains("PgDn more"), "a narrow footer keeps the way on: {bottom}");
+        assert!(bottom.contains("? help") && bottom.contains("q quit"), "the tab's other keys stay whole: {bottom}");
+
+        press(&mut state, KeyCode::End).await;
+        let text = render(80, 24, &mut state);
+        let bottom = text.lines().last().unwrap();
+        assert!(bottom.contains("PgUp back") && !bottom.contains("PgDn"), "rows above only: {bottom}");
+    }
+
+    #[test]
+    fn a_pane_with_no_room_for_remote_agents_says_none_show() {
+        let mut state = mesh_state(many_remote());
+        // 15 rows: the section's header is the last line of the box.
+        let text = render(100, 15, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert!(rows.is_empty(), "{text}");
+        assert_eq!(head, "REMOTE AGENTS (0 of 54) · castle 7 · Leaf.local 21 · minis 26", "{text}");
+    }
+
+    #[tokio::test]
+    async fn paging_remote_agents_reaches_the_machines_below_the_fold() {
+        let mut state = mesh_state(many_remote());
+        let listed = many_remote_listed();
+        let (_, rows) = remote_section(&render(100, 24, &mut state));
+        let page = rows.len();
+        assert!((3..20).contains(&page), "a 24-row terminal has room for only some of the 54: {page}");
+        assert!(!rows.iter().any(|r| r.contains("minis")), "minis' sessions start below the fold: {rows:?}");
+        // Each PgDn is the next screen of rows, none skipped, up to the one
+        // holding row 29, minis' first.
+        let mut at = 0;
+        for _ in 0..28 / page {
+            press(&mut state, KeyCode::PageDown).await;
+            at += page;
+            let text = render(100, 24, &mut state);
+            let (head, rows) = remote_section(&text);
+            assert!(head.starts_with(&format!("REMOTE AGENTS ({}–{} of 54)", at + 1, at + page)), "PgDn to row {}:\n{text}", at + 1);
+            assert_eq!(lead_cells(&rows), listed[at..at + page], "{text}");
+        }
+        let text = render(100, 24, &mut state);
+        let (_, rows) = remote_section(&text);
+        assert!(rows.iter().any(|r| r.starts_with("minis ")), "minis' sessions are on screen now:\n{text}");
+        // The wheel moves one row per tick.
+        act(&mut state, crate::top::Action::Wheel(2));
+        let text = render(100, 24, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert!(head.starts_with(&format!("REMOTE AGENTS ({}–{} of 54)", at + 3, at + page + 2)), "two ticks down:\n{text}");
+        assert_eq!(lead_cells(&rows), listed[at + 2..at + page + 2], "{text}");
+        act(&mut state, crate::top::Action::Wheel(-1));
+        let text = render(100, 24, &mut state);
+        assert_eq!(lead_cells(&remote_section(&text).1), listed[at + 1..at + page + 1], "one tick up:\n{text}");
+    }
+
+    #[tokio::test]
+    async fn remote_agents_stop_scrolling_at_both_ends() {
+        let mut state = mesh_state(many_remote());
+        let listed = many_remote_listed();
+        let top = remote_section(&render(100, 24, &mut state));
+        let page = top.1.len();
+        assert!((3..20).contains(&page), "a 24-row terminal has room for only some of the 54: {page}");
+
+        // End is the last screen, still full of rows.
+        press(&mut state, KeyCode::End).await;
+        let text = render(100, 24, &mut state);
+        let end = remote_section(&text);
+        assert!(end.0.starts_with(&format!("REMOTE AGENTS ({}–54 of 54)", 55 - page)), "{text}");
+        assert_eq!(lead_cells(&end.1), listed[54 - page..], "the last rows, a full screen of them:\n{text}");
+        // Nothing scrolls past the last row.
+        for code in [KeyCode::PageDown, KeyCode::End, KeyCode::Char('G')] {
+            press(&mut state, code).await;
+            assert_eq!(remote_section(&render(100, 24, &mut state)), end, "{code:?} at the end");
+        }
+        act(&mut state, crate::top::Action::Wheel(9));
+        assert_eq!(remote_section(&render(100, 24, &mut state)), end, "the wheel at the end");
+        // One PgUp from there is one screen back: no overshoot to undo first.
+        press(&mut state, KeyCode::PageUp).await;
+        let text = render(100, 24, &mut state);
+        assert_eq!(lead_cells(&remote_section(&text).1), listed[54 - 2 * page..54 - page], "{text}");
+
+        // Home is the first screen again, and nothing scrolls above it.
+        press(&mut state, KeyCode::Home).await;
+        assert_eq!(remote_section(&render(100, 24, &mut state)), top, "Home");
+        for code in [KeyCode::PageUp, KeyCode::Home, KeyCode::Char('g')] {
+            press(&mut state, code).await;
+            assert_eq!(remote_section(&render(100, 24, &mut state)), top, "{code:?} at the top");
+        }
+        act(&mut state, crate::top::Action::Wheel(-9));
+        assert_eq!(remote_section(&render(100, 24, &mut state)), top, "the wheel at the top");
+        press(&mut state, KeyCode::PageDown).await;
+        let text = render(100, 24, &mut state);
+        assert_eq!(lead_cells(&remote_section(&text).1), listed[page..2 * page], "{text}");
+
+        // `G` and `g` jump like End and Home.
+        press(&mut state, KeyCode::Char('G')).await;
+        assert_eq!(remote_section(&render(100, 24, &mut state)), end, "G");
+        press(&mut state, KeyCode::Char('g')).await;
+        assert_eq!(remote_section(&render(100, 24, &mut state)), top, "g");
+
+        // A taller box at the end still shows a full screen of rows, and one
+        // tall enough shows them all with nothing left to scroll.
+        press(&mut state, KeyCode::End).await;
+        let text = render(100, 40, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert!(rows.len() > page, "{text}");
+        assert!(head.starts_with(&format!("REMOTE AGENTS ({}–54 of 54)", 55 - rows.len())), "{text}");
+        assert_eq!(lead_cells(&rows), listed[54 - rows.len()..], "{text}");
+        let text = render(100, 80, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert_eq!(head, "REMOTE AGENTS (54) · castle 7 · Leaf.local 21 · minis 26", "{text}");
+        assert_eq!(lead_cells(&rows), listed, "{text}");
+        assert!(!text.lines().last().unwrap().contains("Pg"), "no scroll keys once every row shows:\n{text}");
+
+        // A list that shrinks while scrolled is refitted, not left past its end.
+        render(100, 24, &mut state);
+        press(&mut state, KeyCode::End).await;
+        state.network.as_mut().unwrap().remote_sessions.truncate(3);
+        let text = render(100, 24, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert_eq!(head, "REMOTE AGENTS (3)", "{text}");
+        assert_eq!(lead_cells(&rows), listed[7..10], "{text}");
+    }
+
+    #[tokio::test]
+    async fn remote_agents_that_fit_change_only_their_order_and_label() {
+        // The manager's order: minis' row first, castle's two not by id.
+        let mut state = mesh_state(vec![remote("pi/b", "minis"), remote("pi/z", "castle"), remote("pi/a", "castle")]);
+        let text = render(100, 24, &mut state);
+        let (head, rows) = remote_section(&text);
+        assert_eq!(lead_cells(&rows), ["castle pi/z", "castle pi/a", "minis pi/b"], "by machine, then the manager's order:\n{text}");
+        assert_eq!(rows[0], format!("{:<14} {:<18} {:<8} {:<8} {}", "castle", "pi/z", "pi", "mesh", "/work/app"), "the other cells are as they were:\n{text}");
+        assert_eq!(head, "REMOTE AGENTS (3) · castle 2 · minis 1", "no rows are cut, so no range:\n{text}");
+        let bottom = text.lines().last().unwrap();
+        assert!(!bottom.contains("PgUp") && !bottom.contains("PgDn"), "nothing to scroll, so no scroll keys: {bottom}");
+        for hint in ["r reconnect", "R reload", "c copy", "⏎ details", "? help", "q quit"] {
+            assert!(bottom.contains(hint), "{hint}: {bottom}");
+        }
+        // The scroll keys and the wheel leave a list that fits alone.
+        for code in [KeyCode::PageDown, KeyCode::End, KeyCode::Char('G'), KeyCode::PageUp] {
+            press(&mut state, code).await;
+            assert_eq!(render(100, 24, &mut state), text, "{code:?}");
+        }
+        act(&mut state, crate::top::Action::Wheel(3));
+        assert_eq!(render(100, 24, &mut state), text, "the wheel");
+
+        // One machine: the header is as it was.
+        let mut state = mesh_state(vec![remote("pi/a", "castle"), remote("pi/b", "castle")]);
+        let text = render(100, 24, &mut state);
+        assert_eq!(remote_section(&text).0, "REMOTE AGENTS (2)", "{text}");
+    }
+
+    #[tokio::test]
+    async fn arrows_still_select_a_peer_and_leave_remote_agents_in_place() {
+        let mut state = mesh_state(many_remote());
+        press(&mut state, KeyCode::PageDown).await;
+        let before = remote_section(&render(100, 24, &mut state));
+        press(&mut state, KeyCode::Down).await;
+        let text = render(100, 24, &mut state);
+        let peers: Vec<&str> = text.lines().filter(|l| l.contains("connected-outbound")).collect();
+        assert_eq!(peers.len(), 3, "{text}");
+        assert!(!peers[0].contains('▌') && peers[1].contains('▌') && peers[1].contains("Leaf.local") && !peers[2].contains('▌'), "↓ selects the second peer:\n{text}");
+        assert_eq!(remote_section(&text), before, "↓ does not scroll REMOTE AGENTS");
+        press(&mut state, KeyCode::Up).await;
+        let text = render(100, 24, &mut state);
+        assert!(text.lines().any(|l| l.contains('▌') && l.contains("castle") && l.contains("connected-outbound")), "↑ selects the first peer:\n{text}");
+        assert_eq!(remote_section(&text), before, "↑ does not scroll REMOTE AGENTS");
+    }
+
+    #[test]
+    fn the_help_shows_the_network_scroll_keys_in_a_22_row_terminal() {
+        let mut state = mesh_state(many_remote());
+        state.help = true;
+        // Two columns in 22 rows: the panel has 18 rows for each.
+        let text = render(120, 22, &mut state);
+        let line = text
+            .lines()
+            .find(|l| l.contains("scroll remote agents"))
+            .unwrap_or_else(|| panic!("the network tab's row is cut off:\n{text}"));
+        assert!(line.contains("PgUp PgDn") && line.contains("g G"), "{line}");
+        for end in ["q  Ctrl+C", "drag in detail"] {
+            assert!(text.contains(end), "the end of a column is cut off ({end}):\n{text}");
+        }
+        // One column in 24 rows shows only the top of the list.
+        let text = render(80, 24, &mut state);
+        assert!(text.contains("scroll remote agents"), "{text}");
+    }
+
+    /// The screen column where `needle` starts on a rendered line. `render`
+    /// writes one character per cell and a space for the cell a wide
+    /// character covers, so the characters before it are columns.
+    fn column(line: &str, needle: &str) -> usize {
+        let at = line.find(needle).unwrap_or_else(|| panic!("no {needle:?} in {line:?}"));
+        line[..at].chars().count()
+    }
+
+    /// Where `needle` starts on each REMOTE AGENTS row, top to bottom.
+    fn remote_columns(text: &str, needle: &str) -> Vec<usize> {
+        text.lines().filter(|l| l.contains("/work/app")).map(|l| column(l, needle)).collect()
+    }
+
+    #[test]
+    fn wide_machine_names_keep_remote_agent_ids_in_one_column() {
+        // 工作站电脑 is 10 columns in 5 characters. Beside an ASCII name the
+        // machine cell is 14 columns, so every id starts 20 columns in:
+        // the border, 4 of indent, the cell, a space.
+        let mut state = mesh_state(vec![remote("pi/a1", "castle"), remote("pi/b2", "工作站电脑")]);
+        let text = render(120, 24, &mut state);
+        assert_eq!(remote_columns(&text, "pi/"), [20, 20], "ids start in one column:\n{text}");
+        assert_eq!(remote_columns(&text, "/work/app"), [57, 57], "{text}");
+    }
+
+    #[test]
+    fn a_wide_machine_name_never_takes_more_than_the_24_column_cell() {
+        // A name of 24 columns fills the widest cell there is, and one of 28
+        // is cut to it: ids start 30 columns in and never further.
+        let exact = "研发部门的测试用工作站甲";
+        let over = "研发部门的测试用工作站甲乙丙";
+        assert_eq!((fmt::display_width(exact), fmt::display_width(over)), (24, 28));
+        let mut state = mesh_state(vec![
+            remote("pi/a1", "castle"),
+            remote("pi/b2", "工作站电脑"),
+            remote("pi/c3", exact),
+            remote("pi/d4", over),
+        ]);
+        let text = render(120, 24, &mut state);
+        assert_eq!(remote_columns(&text, "pi/"), [30, 30, 30, 30], "the machine cell is 24 columns on every row:\n{text}");
+        assert_eq!(remote_columns(&text, "/work/app"), [67, 67, 67, 67], "{text}");
+        let rows: Vec<&str> = text.lines().filter(|l| l.contains("/work/app")).collect();
+        assert!(rows[2].contains('甲') && !rows[2][..rows[2].find("pi/").unwrap()].contains('…'), "24 columns fit whole:\n{text}");
+        assert!(rows[3].contains('…') && !rows[3].contains('丙'), "28 columns are cut:\n{text}");
+    }
+
+    #[test]
+    fn a_wide_remote_agent_id_or_harness_keeps_the_cells_after_it_aligned() {
+        let mut wide_harness = remote("pi/c3", "castle");
+        wide_harness.harness = "代理".into();
+        let mut state = mesh_state(vec![remote("pi/a1", "castle"), remote("pi/会话乙", "castle"), wide_harness]);
+        let text = render(120, 24, &mut state);
+        assert_eq!(remote_columns(&text, "pi/"), [20, 20, 20], "{text}");
+        assert_eq!(remote_columns(&text, "mesh"), [48, 48, 48], "the cell after the harness starts in one column:\n{text}");
+        assert_eq!(remote_columns(&text, "/work/app"), [57, 57, 57], "{text}");
     }
 }
