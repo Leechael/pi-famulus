@@ -361,9 +361,6 @@ pub enum Sub {
         /// Only events within this long (e.g. 30s, 10m, 2h).
         #[usage(long)]
         since: Option<String>,
-        /// Read messaging/delivery events instead of task events.
-        #[usage(long)]
-        messaging: bool,
         /// One raw JSON object per line.
         #[usage(long)]
         json: bool,

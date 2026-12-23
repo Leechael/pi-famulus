@@ -50,10 +50,6 @@ pub enum Command {
     Workspace {
         action: WorkspaceCommand,
     },
-    Events {
-        since: u64,
-        follow: bool,
-    },
     Message {
         id: String,
     },
@@ -798,9 +794,6 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                 json!({"op":"workspace_close","to":id,"machine":machine})
             }
         },
-        Command::Events { since, follow } => {
-            return super::http::inspect_events(&cfg, since, follow).await
-        }
         Command::Message { id } => json!({"op":"message_status","message_id":id}),
         Command::Codex { action } => return super::native::codex_helper(action).await,
         Command::Service { action } => {

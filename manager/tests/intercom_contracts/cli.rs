@@ -152,19 +152,29 @@ fn message_without_a_daemon_fails_without_starting_one() {
     assert!(!fixture.sock.exists());
 }
 
+/// `events` reads the task event log. The messaging event log that
+/// `--messaging` once selected is gone, and the flag with it: the parser
+/// refuses it like any other flag it does not know.
 #[test]
-fn inspection_without_discovery_fails_without_starting_a_separate_service() {
+fn events_refuses_the_removed_messaging_flag() {
     let fixture = Fixture::new();
     let output = fixture.run(&["events", "--messaging"]);
-    assert!(
-        !output.status.success(),
-        "unwired inspection unexpectedly fabricated history"
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    assert!(
-        error.contains("inspect") || error.contains("discovery"),
-        "wrong inspection failure: {error}"
-    );
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("unexpected argument '--messaging'"), "{error}");
+    assert!(error.contains("Usage: pi-famulus events"), "{error}");
+
+    let help = fixture.run(&["events", "--help"]);
+    assert_cli_ok(&help);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--follow"), "{text}");
+    assert!(!text.contains("messaging"), "{text}");
     assert!(!fixture.sock.exists());
 }
 
