@@ -2,26 +2,44 @@ use super::*;
 use crate::intercom::{
     self, cli,
     ingress::{Proven, Reservation, Semantics},
-    localrpc,
+    localrpc, port,
 };
 use std::os::unix::fs::PermissionsExt;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::sync::mpsc;
 
 mod endpoint;
 
 const MARKER: &str = "relay-e2ee-plain-marker-cf621-e943";
 const LIMIT: Duration = Duration::from_secs(10);
 
-struct Plugin(BufReader<UnixStream>);
+/// A pi session on a bridge, as its extension's manager connection has
+/// one: the session's port, and the frames pushed to it.
+struct Plugin {
+    port: Option<port::Port>,
+    pushed: mpsc::UnboundedReceiver<Value>,
+}
 
 impl Plugin {
-    async fn connect(cfg: &Config, session: &str) -> Self {
-        let mut p = Self(BufReader::new(
-            UnixStream::connect(&cfg.sock).await.unwrap(),
-        ));
+    async fn connect(bridge: &intercom::Running, session: &str) -> Self {
+        let (tx, mut pushes) = mpsc::channel::<intercom::Push>(128);
+        let (seen, pushed) = mpsc::unbounded_channel();
+        // The connection's writer: every frame is written as it comes.
+        tokio::spawn(async move {
+            while let Some(push) = pushes.recv().await {
+                let _ = seen.send(push.value);
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+        });
+        let origin = port::PortOrigin::Manager {
+            session_id: session.strip_prefix("pi/").unwrap_or(session).into(),
+            pi_pid: std::process::id(),
+        };
+        let mut p = Self {
+            port: Some(port::Port::new(bridge.runtime.clone(), tx, origin)),
+            pushed,
+        };
         let res = p
             .request(json!({"op":"register","session":{"id":session,"caps":["read_receipts"]}}))
             .await;
@@ -29,23 +47,22 @@ impl Plugin {
         p
     }
 
-    async fn request(&mut self, mut req: Value) -> Value {
-        let id = rpc_id();
-        req["id"] = json!(id);
-        self.0
-            .get_mut()
-            .write_all(format!("{req}\n").as_bytes())
-            .await
-            .unwrap();
-        self.until(|v| v["id"] == id).await
+    async fn request(&mut self, req: Value) -> Value {
+        match self.port.as_mut().unwrap().handle(&req).await {
+            Ok(mut v) => {
+                if intercom::str_field(&v, "error").is_empty() {
+                    v["ok"] = json!(true);
+                }
+                v
+            }
+            Err(e) => json!({"error":e}),
+        }
     }
 
     async fn until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
         tokio::time::timeout(LIMIT, async {
             loop {
-                let mut line = String::new();
-                assert_ne!(self.0.read_line(&mut line).await.unwrap(), 0);
-                let v = serde_json::from_str(&line).unwrap();
+                let v = self.pushed.recv().await.expect("plugin port closed");
                 if matches(&v) {
                     return v;
                 }
@@ -53,6 +70,16 @@ impl Plugin {
         })
         .await
         .expect("plugin frame not received")
+    }
+}
+
+impl Drop for Plugin {
+    /// The connection closes.
+    fn drop(&mut self) {
+        let mut port = self.port.take().unwrap();
+        tokio::spawn(async move {
+            port.close().await;
+        });
     }
 }
 
@@ -122,7 +149,7 @@ async fn idle_relay_does_not_rewrite_persistence() {
     let mesh = cfg.state_dir.join("mesh");
     let sequence = mesh.join("relay-manifest.sequence");
     let previous = std::fs::read(&sequence).unwrap();
-    let plugin = Plugin::connect(&cfg, SOURCE).await;
+    let plugin = Plugin::connect(&bridge, SOURCE).await;
     // A real directory change must still be published.
     wait_row(&f, "SELECT EXISTS(SELECT 1 FROM sessions WHERE owner_device_id=?1)", &device).await;
     let published = std::fs::read(&sequence).unwrap();
@@ -171,7 +198,7 @@ async fn slow_ingress_persistence_leaves_local_registration_responsive() {
     started.await.unwrap();
     // Span the periodic endpoint poll, which must also stay off the runtime worker.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let plugin = tokio::time::timeout(Duration::from_secs(1), Plugin::connect(&cfg, SOURCE)).await;
+    let plugin = tokio::time::timeout(Duration::from_secs(1), Plugin::connect(&bridge, SOURCE)).await;
     resume.send(()).unwrap();
     persistence.await.unwrap();
     drop(plugin.expect("blocked ingress persistence prevented local registration"));
@@ -257,9 +284,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     let (sender_cfg, sender_fp) = manager_config(&mut f, "sender", pin);
     let (recv_cfg, fingerprint) = manager_config(&mut f, "receiver", pin);
     let sender = intercom::start(sender_cfg.clone(), clock()).await.unwrap();
-    let mut tx = Plugin::connect(&sender_cfg, SOURCE).await;
+    let mut tx = Plugin::connect(&sender, SOURCE).await;
     let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
-    let rx = Plugin::connect(&recv_cfg, TARGET).await;
+    let rx = Plugin::connect(&recipient, TARGET).await;
     let qualified = format!("{TARGET}@{fingerprint}");
     tokio::time::timeout(LIMIT, async {
         loop {
@@ -323,7 +350,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .unwrap();
     assert!(!opaque.windows(MARKER.len()).any(|b| b == MARKER.as_bytes()));
     assert_eq!(status(&f, mid).as_deref(), Some("queued"));
-    let projection = tx.request(json!({"op":"message_status","message_id":mid})).await;
+    let projection = localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":mid}))
+        .await
+        .unwrap();
     assert_eq!(projection["status"], "queued", "{projection}");
     assert_eq!(projection["authority"], "relay");
     let identity::MeshIdentity::Ready(old) = identity::load_mesh(&mesh) else {
@@ -344,7 +373,7 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     )
     .unwrap();
     let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
-    let mut rx = Plugin::connect(&recv_cfg, TARGET).await;
+    let mut rx = Plugin::connect(&recipient, TARGET).await;
     let delivery = rx.until(|v| v["type"] == "deliver").await;
     assert_eq!(delivery["body"], MARKER);
     assert!(delivery.get("plaintext").is_none() && delivery.get("unverified_source").is_none());
@@ -402,16 +431,16 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     assert_eq!(cli_sent["status"], "queued", "{cli_sent}");
     let cli_mid = cli_sent["message_id"].as_str().unwrap();
     let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
-    let mut rx = Plugin::connect(&recv_cfg, TARGET).await;
+    let mut rx = Plugin::connect(&recipient, TARGET).await;
     let cli_delivery = rx
         .until(|v| v["type"] == "deliver" && v["body"] == "ledger-only CLI")
         .await;
     wait_projection(&sender_cfg, cli_mid, "delivered").await;
     tokio::time::timeout(LIMIT, async {
         loop {
-            if tx
-                .request(json!({"op":"message_status","message_id":cli_mid}))
-                .await["status"]
+            if localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":cli_mid}))
+                .await
+                .unwrap()["status"]
                 == "delivered"
             {
                 break;
@@ -428,9 +457,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     wait_projection(&sender_cfg, cli_mid, "read").await;
     tokio::time::timeout(LIMIT, async {
         loop {
-            if tx
-                .request(json!({"op":"message_status","message_id":cli_mid}))
-                .await["status"]
+            if localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":cli_mid}))
+                .await
+                .unwrap()["status"]
                 == "read"
             {
                 break;

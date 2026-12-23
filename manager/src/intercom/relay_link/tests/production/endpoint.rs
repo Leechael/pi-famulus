@@ -4,7 +4,7 @@ use crate::{
     relay::endpoint as protocol,
 };
 use rusqlite::params;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const HOOK: &str = "webhook/alerts";
 const SECRET: &str = "production-configured-test-secret";
@@ -547,9 +547,9 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         panic!("owner identity not loaded");
     };
     let hosting = intercom::start(owner_cfg.clone(), clock()).await.unwrap();
-    let owner_plugin = Plugin::connect(&owner_cfg, TARGET).await;
+    let owner_plugin = Plugin::connect(&hosting, TARGET).await;
     let sender = intercom::start(sender_cfg.clone(), clock()).await.unwrap();
-    let mut tx = Plugin::connect(&sender_cfg, SOURCE).await;
+    let mut tx = Plugin::connect(&sender, SOURCE).await;
     tokio::time::timeout(LIMIT, async {
         loop {
             let rows = tx.request(json!({"op":"list"})).await;
@@ -569,7 +569,7 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
 
     let qualified_hook = format!("{HOOK}@{owner}");
     let stale_origin = "codex/stale-endpoint-origin";
-    let stale = Plugin::connect(&sender_cfg, stale_origin).await;
+    let stale = Plugin::connect(&sender, stale_origin).await;
     drop(stale);
     tokio::time::timeout(LIMIT, async {
         while sender
@@ -706,7 +706,7 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
     hosting.shutdown().await;
     drop(rx);
     let hosting = intercom::start(owner_cfg.clone(), clock()).await.unwrap();
-    let mut wrong_reader = Plugin::connect(&owner_cfg, SOURCE).await;
+    let mut wrong_reader = Plugin::connect(&hosting, SOURCE).await;
     let wrong = wrong_reader
         .request(json!({"op":"receipt","status":"read","message_id":delivered["message_id"]}))
         .await;
@@ -723,7 +723,7 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         "mismatched reader advanced endpoint ingress"
     );
     drop(wrong_reader);
-    let mut rx = Plugin::connect(&owner_cfg, TARGET).await;
+    let mut rx = Plugin::connect(&hosting, TARGET).await;
     let read = rx
         .request(json!({"op":"receipt","status":"read","message_id":delivered["message_id"]}))
         .await;
