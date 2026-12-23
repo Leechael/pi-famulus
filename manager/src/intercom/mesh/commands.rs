@@ -308,7 +308,7 @@ pub fn create(config: &Config, name: Option<&str>, now_ms: u64) -> Result<Comman
     let name = name
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.display_name());
+        .unwrap_or_else(|| config.default_device_name());
     let initialized = RootAuthority::init(
         &identity_dir(config),
         &name,
@@ -479,7 +479,7 @@ pub fn join_with_home(
     let name = name
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.display_name());
+        .unwrap_or_else(|| config.default_device_name());
     let joined = join_local(&identity_dir(config), &token, &name, now_ms)
         .map_err(|error| error.to_string())?;
     let hints = parse_invite_hints(&joined.peers);
@@ -711,7 +711,7 @@ pub fn import_root(
         std::fs::read_to_string(path).map_err(|error| error.to_string())?
     };
     let backup = RootBackup::parse(body.trim());
-    let name = config.display_name();
+    let name = config.default_device_name();
     let imported = restore_root(
         &identity_dir(config),
         &backup,

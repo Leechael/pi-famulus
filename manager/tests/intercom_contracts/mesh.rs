@@ -6906,3 +6906,67 @@ fn mesh_status_names_this_machine_by_its_device_name() {
     apart.start();
     assert_eq!(status_names(&apart), [json!("fixture-host"), json!("fixture-host")]);
 }
+
+/// Leave `messaging.name` unset: the fixture is then named after its host.
+fn without_configured_name(fixture: &Fixture) {
+    configure_mesh(fixture, "");
+    let path = fixture.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name = 'fixture-host'\n"), "{text}");
+    fs::write(path, text.replace("name = 'fixture-host'\n", "")).unwrap();
+    fs::create_dir_all(fixture.root.join("state")).unwrap();
+}
+
+/// The name `mesh status --json` gives this machine, with no daemon running.
+fn offline_device_name(fixture: &Fixture) -> String {
+    let (ok, stdout, stderr) = run_cli(fixture, &["mesh", "status", "--json"]);
+    assert!(ok, "mesh status --json failed: {stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    status["name"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_device_named_after_its_host_drops_a_trailing_dot_local() {
+    let host = |name: &'static str| [("PI_FAMULUS_TEST_HOSTNAME", name)];
+    let created = |fixture: &Fixture, args: &[&str], hostname: &'static str| {
+        let output = fixture.run_env(args, &host(hostname));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        offline_device_name(fixture)
+    };
+    let root = Fixture::new();
+    without_configured_name(&root);
+    assert_eq!(created(&root, &["mesh", "init"], "Cube.local"), "Cube");
+
+    let (ok, token, stderr) = run_cli(&root, &["mesh", "invite"]);
+    assert!(ok, "{stderr}");
+    let member = Fixture::new();
+    without_configured_name(&member);
+    assert_eq!(created(&member, &["mesh", "join", token.trim()], "leaf.local"), "leaf");
+
+    // One suffix goes, in any case, and a host that is nothing else keeps it.
+    for (hostname, name) in [
+        ("nas.local.local", "nas.local"),
+        ("Mini.LOCAL", "Mini"),
+        (".local", ".local"),
+        ("minis", "minis"),
+    ] {
+        let fixture = Fixture::new();
+        without_configured_name(&fixture);
+        assert_eq!(created(&fixture, &["mesh", "init"], hostname), name, "host {hostname}");
+    }
+
+    // A name that was chosen is used as written.
+    let explicit = Fixture::new();
+    without_configured_name(&explicit);
+    assert_eq!(
+        created(&explicit, &["mesh", "init", "--name", "Box.local"], "Cube.local"),
+        "Box.local"
+    );
+    let configured = Fixture::new();
+    configure_mesh(&configured, "");
+    let path = configured.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(path, text.replace("name = 'fixture-host'", "name = 'Desk.local'")).unwrap();
+    fs::create_dir_all(configured.root.join("state")).unwrap();
+    assert_eq!(created(&configured, &["mesh", "init"], "Cube.local"), "Desk.local");
+}
