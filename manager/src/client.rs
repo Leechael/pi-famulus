@@ -1087,8 +1087,10 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
         }
     }
 
-    // Network (Mesh & Relay) checks.
-    match crate::intercom::config::Config::load(
+    // Network (Mesh & Relay) checks. The mesh identity is in the messaging
+    // state directory (`messaging.stateDir`, by default `<home>/messaging`),
+    // which only a loaded messaging config names.
+    let mesh_dir = match crate::intercom::config::Config::load(
         home,
         &crate::intercom::cli::Options::without_overrides(),
     ) {
@@ -1101,12 +1103,22 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                     mcfg.effective_mesh_listen()
                 ),
             );
+            Some(mcfg.state_dir.join("mesh"))
         }
-        Err(e) => r.fail("messaging config", e),
-    }
-    let mesh_dir = home.join("mesh");
-    match crate::intercom::mesh::identity::load_mesh(&mesh_dir) {
-        crate::intercom::mesh::identity::MeshIdentity::Ready(loaded) => {
+        Err(e) => {
+            r.fail("messaging config", e);
+            None
+        }
+    };
+    match mesh_dir
+        .as_deref()
+        .map(crate::intercom::mesh::identity::load_mesh)
+    {
+        None => r.warn(
+            "mesh identity",
+            "not checked (the messaging config did not load, so its state directory is unknown)",
+        ),
+        Some(crate::intercom::mesh::identity::MeshIdentity::Ready(loaded)) => {
             let now = now_ms();
             let role = if loaded.root.is_some() { "root" } else { "member" };
             if now >= loaded.not_after {
@@ -1128,13 +1140,13 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                 );
             }
         }
-        crate::intercom::mesh::identity::MeshIdentity::Absent => {
+        Some(crate::intercom::mesh::identity::MeshIdentity::Absent) => {
             r.ok(
                 "mesh identity",
                 "absent (run 'pi-famulus mesh init' or 'pi-famulus mesh join <token>')",
             );
         }
-        crate::intercom::mesh::identity::MeshIdentity::Corrupt(e) => {
+        Some(crate::intercom::mesh::identity::MeshIdentity::Corrupt(e)) => {
             r.fail("mesh identity", format!("corrupt: {e}"));
         }
     }

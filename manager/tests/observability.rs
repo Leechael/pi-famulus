@@ -1383,6 +1383,66 @@ fn c8_doctor_checks_and_exit_status() {
     assert!(out.stdout.contains("FAIL  socket path:"), "{}", out.stdout);
 }
 
+/// Doctor reports the mesh identity that `mesh init` / `mesh join` and the
+/// daemon use: `<messaging.stateDir>/mesh`, by default `<home>/messaging/mesh`.
+/// The identities here are written by `mesh init` itself.
+#[test]
+fn c8b_doctor_reads_the_mesh_identity_from_the_messaging_state_dir() {
+    fn mesh_line(out: &CliOut) -> &str {
+        out.stdout
+            .lines()
+            .find(|l| l.contains(" mesh identity: "))
+            .unwrap_or_else(|| panic!("no mesh identity line: {}", out.stdout))
+    }
+
+    // Default state directory.
+    let home = Home::new("c8b");
+    let out = run_cli(&home.path, &["doctor"], S(15));
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(mesh_line(&out).starts_with("ok    mesh identity: absent"), "{}", out.stdout);
+    cli_ok(&home, &["mesh", "init", "--name", "doc-root"]);
+    assert!(
+        home.path.join("messaging").join("mesh").join("mesh-root.pk8").exists(),
+        "mesh init keeps the identity under <home>/messaging/mesh"
+    );
+    let out = run_cli(&home.path, &["doctor"], S(15));
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(out.stdout.contains("ok    messaging config: effective_enabled=true"), "{}", out.stdout);
+    assert!(
+        mesh_line(&out).starts_with("ok    mesh identity: doc-root (root, expires in "),
+        "{}",
+        out.stdout
+    );
+
+    // `messaging.stateDir` moves it.
+    let moved = Home::new("c8b-moved");
+    let state = moved.path.join("elsewhere");
+    std::fs::write(
+        moved.path.join("config.json"),
+        json!({"messaging": {"stateDir": state}}).to_string(),
+    )
+    .unwrap();
+    cli_ok(&moved, &["mesh", "init", "--name", "doc-moved"]);
+    assert!(state.join("mesh").join("mesh-root.pk8").exists(), "mesh init follows messaging.stateDir");
+    assert!(!moved.path.join("messaging").exists(), "nothing is written to the default state directory");
+    let out = run_cli(&moved.path, &["doctor"], S(15));
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(
+        mesh_line(&out).starts_with("ok    mesh identity: doc-moved (root, expires in "),
+        "{}",
+        out.stdout
+    );
+
+    // A messaging section that does not load leaves the state directory
+    // unknown: doctor says so instead of calling the identity absent.
+    std::fs::write(home.path.join("config.json"), br#"{"messaging":{"stateDir":5}}"#).unwrap();
+    let out = run_cli(&home.path, &["doctor"], S(15));
+    assert_eq!(out.status.code(), Some(1), "{}", out.stdout);
+    assert!(out.stdout.contains("FAIL  messaging config: parse "), "{}", out.stdout);
+    assert!(mesh_line(&out).starts_with("warn  mesh identity: not checked"), "{}", out.stdout);
+    assert!(out.stdout.lines().any(|l| l == "1 problem(s) found"), "{}", out.stdout);
+}
+
 /// Gone-session retention: a disconnected session's files are deleted once
 /// `goneSessionRetention` passes, unless it still runs something; connected
 /// sessions are never touched. `0s` makes the next sweep (1 s cadence) act.
