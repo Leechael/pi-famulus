@@ -322,10 +322,6 @@ pub struct State {
     pub next_epoch: u64,
     pub next_conn: u64,
     links: link::Links,
-    /// Bridge-runtime connection ids owned by famulus manager-connection
-    /// ports (protocol 7 `intercom`): a legacy client socket refuses to
-    /// claim their sessions, and closing the port drops the mark.
-    pub port_conns: HashSet<u64>,
     pub aliases: HashMap<String, String>,
     pub mcp_status: String,
     pub native_status: String,
@@ -876,7 +872,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             next_epoch: 0,
             next_conn: 0,
             links: Default::default(),
-            port_conns: HashSet::new(),
             aliases: HashMap::new(),
             mcp_status,
             native_status: "starting".into(),

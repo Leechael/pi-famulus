@@ -1186,7 +1186,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         }
         // Intercom ops (protocol 7) are queued to the connection's own
         // worker instead of being dispatched as independent tasks: a
-        // connection's ops must apply in wire order, like a client socket.
+        // connection's ops must apply in wire order.
         if let RequestKind::Intercom { op } = req.kind {
             let id = req.id;
             match enqueue_intercom_op(&state, conn_id) {
@@ -3810,9 +3810,8 @@ async fn close_intercom_port(state: &Shared, conn_id: u64) {
 /// The one writer of a connection's intercom port: its push frames, as
 /// `intercom` events, and what its worker answers (op responses,
 /// `intercom_reset`), in the order they were queued. An answer is written
-/// after every push queued for the port before it, as a client socket
-/// connection's single writer had it; the worker never writes to the
-/// connection itself. The relay ends once the worker is done and
+/// after every push queued for the port before it; the worker never writes
+/// to the connection itself. The relay ends once the worker is done and
 /// everything it answered is written, or with the connection's output
 /// channel.
 async fn intercom_port_relay(
@@ -4042,10 +4041,10 @@ async fn intercom_worker(
             if let Some(rt) = current {
                 let created = crate::intercom::port::Port::new(
                     rt.clone(),
-                    push_tx.clone(),
                     crate::intercom::port::PortOrigin::Manager {
                         session_id: session_id.clone(),
                         pi_pid,
+                        tx: push_tx.clone(),
                     },
                 );
                 unpublished = created.disconnected();

@@ -35,9 +35,10 @@ impl Plugin {
         let origin = port::PortOrigin::Manager {
             session_id: session.strip_prefix("pi/").unwrap_or(session).into(),
             pi_pid: std::process::id(),
+            tx,
         };
         let mut p = Self {
-            port: Some(port::Port::new(bridge.runtime.clone(), tx, origin)),
+            port: Some(port::Port::new(bridge.runtime.clone(), origin)),
             pushed,
         };
         let res = p

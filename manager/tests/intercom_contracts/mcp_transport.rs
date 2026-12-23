@@ -735,9 +735,6 @@ fn session_status_reports_the_process_not_the_registry_status() {
         std::process::id(),
         json!({"name":"twin"}),
     );
-    // A client-socket registration's pid is self-declared, never vouched.
-    let mut client = fixture.connect();
-    client.ok(json!({"op":"register","session":{"id":"client-session","name":"client","status":"idle","pid":pid}}));
     let listed = list_sessions(address);
 
     let by_name = session_status(address, "alive-name").unwrap();
@@ -756,11 +753,7 @@ fn session_status_reports_the_process_not_the_registry_status() {
     assert_eq!(paned["herdr_pane_id"], "pane-7", "{paned}");
     assert_eq!(paned["state"], "alive", "{paned}");
 
-    for session in [
-        "pi/elsewhere-session",
-        "pi/init-session",
-        "pi/client-session",
-    ] {
+    for session in ["pi/elsewhere-session", "pi/init-session"] {
         let status = session_status(address, session).unwrap();
         assert_eq!(status["state"], "unknown", "{status}");
         assert!(status.get("pid").is_none(), "{status}");

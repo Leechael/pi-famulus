@@ -1827,6 +1827,15 @@ fn jsonl_fragmentation_pipelining_and_oversize_do_not_break_other_clients() {
         .unwrap();
     assert_eq!(peer.read()["id"], "split");
     assert_eq!(peer.read()["id"], "second");
+    // A line that is not a request is answered, then the connection ends.
+    let mut garbled = fixture.connect();
+    garbled.reader.get_mut().write_all(b"not a request\n").unwrap();
+    assert_eq!(garbled.read(), json!({"error":"invalid JSON request"}));
+    let closed = garbled.try_read(Instant::now() + TIMEOUT);
+    assert!(
+        matches!(&closed, Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "the connection stayed open after an invalid line: {closed:?}"
+    );
     let mut oversized = fixture.connect();
     let bytes = vec![b'x'; (1 << 20) + 1];
     let _ = oversized.reader.get_mut().write_all(&bytes);

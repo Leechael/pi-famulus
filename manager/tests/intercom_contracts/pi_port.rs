@@ -1,9 +1,10 @@
 //! Cross-session messaging over the manager connection (protocol 7 `intercom`).
 //!
-//! The pi-famulus extension serves the pi-famulus client protocol on its
-//! existing manager socket instead of the legacy client socket: one port per
-//! manager connection, push frames as `intercom` events, identity bound to
-//! the hello session, and `intercom_reset` when the bridge restarts.
+//! The pi-famulus extension registers its pi session on the manager socket
+//! it already holds: one port per manager connection, push frames as
+//! `intercom` events, identity bound to the hello session, and
+//! `intercom_reset` when the bridge restarts. The bridge's own socket
+//! registers no session.
 
 use super::*;
 use crate::common;
@@ -72,14 +73,6 @@ fn release_lease_and_wait_demoted(fixture: &mut Fixture) {
         );
         thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// A session registered on the bridge's own socket, as the old pi plugin
-/// registered one.
-fn socket_session(fixture: &Fixture, id: &str) -> Peer {
-    let mut peer = fixture.connect();
-    peer.register(id, "idle", &["read_receipts", "idle_state_v1"]);
-    peer
 }
 
 fn intercom(conn: &mut common::Conn, op: Value) -> Value {
@@ -235,34 +228,6 @@ fn manager_send_as_is_refused_without_reaching_the_target() {
 }
 
 #[test]
-fn intercom_exchanges_with_a_client_sock_peer() {
-    let mut fixture = Fixture::new();
-    fixture.start();
-    let mut alice = pi_conn(&fixture, "alice-session");
-    register(&mut alice, "alice-session", "alice");
-    let mut legacy = socket_session(&fixture, "legacy-peer");
-
-    let sent = intercom_ok(
-        &mut alice,
-        json!({"op":"send","to":"pi/legacy-peer","body":"over the bridge"}),
-    );
-    let deliver = legacy.event("deliver");
-    assert_eq!(deliver["body"], "over the bridge");
-    assert_eq!(deliver["message_id"], sent["message_id"]);
-
-    // The legacy peer answers over client.sock; alice gets an intercom frame.
-    legacy.ok(json!({"op":"receipt","message_id":sent["message_id"],"status":"read"}));
-    let receipt = intercom_frame(&mut alice, |frame| frame["type"] == "receipt");
-    assert_eq!(receipt["status"], "read");
-
-    // And the legacy peer can message the manager port.
-    legacy.ok(json!({"op":"send","to":"pi/alice-session","body":"back","reply_to":"pi/legacy-peer"}));
-    let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
-    assert_eq!(deliver["body"], "back");
-    assert_eq!(deliver["from"], "pi/legacy-peer");
-}
-
-#[test]
 fn manager_register_rejects_an_identity_mismatch() {
     let mut fixture = Fixture::new();
     fixture.start();
@@ -320,44 +285,54 @@ fn closing_the_manager_connection_cleans_up_the_port() {
     fixture.wait_absent("pi/alice-session");
 }
 
+/// The bridge's own socket registers no session. A client that registers
+/// there, such as the old pi messaging plugin when it is pointed at this
+/// socket, shows its user what it is told.
 #[test]
-fn a_client_socket_cannot_claim_a_manager_port_session() {
+fn the_bridge_socket_refuses_to_register_a_session_and_says_what_to_do() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut alice = pi_conn(&fixture, "alice-session");
     register(&mut alice, "alice-session", "alice");
     fixture.wait_session("pi/alice-session");
 
-    let mut legacy = fixture.connect();
-    let refused = legacy.call(json!({"op":"register","session":{"id":"alice-session","name":"thief","caps":["read_receipts"]}}));
-    assert_ne!(refused["ok"], true, "legacy claimed a port session: {refused}");
-    assert!(
-        refused["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("served by the pi-famulus extension")),
-        "{refused}"
+    let mut plugin = fixture.connect();
+    // Whether or not the id is taken, and whatever the plugin can do.
+    for session in [
+        json!({"id":"old-plugin-session","name":"old plugin","caps":["read_receipts","idle_state_v1"]}),
+        json!({"id":"alice-session","name":"thief"}),
+    ] {
+        let refused = plugin.call(json!({"op":"register","session":session}));
+        assert_ne!(refused["ok"], true, "the socket registered a session: {refused}");
+        assert_eq!(
+            refused["error"],
+            "this socket no longer registers sessions: the pi-famulus extension registers pi \
+             sessions itself. Remove the agent-intercom pi plugin (agent-intercom-pi) from pi",
+        );
+    }
+    // What only a registered session could ask is refused the same way.
+    plugin.reject(json!({"op":"unregister"}), "no longer registers sessions");
+    plugin.reject(
+        json!({"op":"receipt","message_id":"any","status":"read"}),
+        "no longer registers sessions",
     );
-    fixture.wait_session("pi/alice-session");
-}
 
-#[test]
-fn a_manager_port_takes_over_a_client_socket_session() {
-    let mut fixture = Fixture::new();
-    fixture.start();
-    let mut legacy = socket_session(&fixture, "shared-id");
-    fixture.wait_session("pi/shared-id");
+    // Nothing was registered and alice's session is still hers.
+    let pi_rows: Vec<Value> = fixture
+        .sessions()
+        .into_iter()
+        .filter(|row| row["harness"] == "pi")
+        .collect();
+    assert_eq!(pi_rows.len(), 1, "{pi_rows:?}");
+    assert_eq!(pi_rows[0]["id"], "pi/alice-session");
+    assert_eq!(pi_rows[0]["name"], "alice");
 
-    // The extension re-registers the same id over manager.sock and wins.
-    let mut alice = pi_conn(&fixture, "shared-id");
-    let reg = register(&mut alice, "shared-id", "from-extension");
-    assert_eq!(reg["session_id"], "pi/shared-id");
-    fixture.wait_session_field("pi/shared-id", "name", "from-extension");
-
-    // The legacy connection no longer owns the session: its bound ops end.
-    legacy.reject(
-        json!({"op":"send","to":"pi/shared-id","body":"stale"}),
-        "session ownership ended",
-    );
+    // The refused connection still serves what the CLI asks of the socket.
+    assert!(plugin.ok(json!({"op":"status"}))["report"].is_object());
+    let sent = plugin.ok(json!({"op":"send","to":"pi/alice-session","body":"from the socket"}));
+    let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
+    assert_eq!(deliver["message_id"], sent["message_id"]);
+    assert_eq!(deliver["body"], "from the socket");
 }
 
 #[test]
@@ -1119,8 +1094,8 @@ fn pushes_awaiting_write(fixture: &Fixture) -> usize {
 }
 
 /// A pi session reads its port's frames in the order the daemon queued
-/// them, as a client socket peer did: an answer never overtakes a push that
-/// was queued before the request was even sent.
+/// them: an answer never overtakes a push that was queued before the
+/// request was even sent.
 #[cfg(feature = "test-clock")]
 #[test]
 fn an_answer_is_written_after_the_pushes_queued_before_its_request() {

@@ -802,14 +802,8 @@ fn find_row<'a>(rows: &'a [Value], to: &str) -> Result<&'a Value, String> {
 /// What this daemon can tell about a listed row's process, and the
 /// `(pid, recorded start)` it vouches for.
 async fn row_liveness(rt: &Shared, row: &Value) -> (Liveness, Option<(u32, String)>) {
-    let manager_port = {
-        let state = rt.state.lock().unwrap();
-        state
-            .sessions
-            .get(str_field(row, "id"))
-            .is_some_and(|session| state.port_conns.contains(&session.owner))
-    };
-    let process = liveness::vouched_process(row, &rt.machine, manager_port);
+    let registered = rt.state.lock().unwrap().sessions.contains_key(str_field(row, "id"));
+    let process = liveness::vouched_process(row, &rt.machine, registered);
     let state = match process.clone() {
         Some((pid, start)) => probe(pid, start).await,
         None => Liveness::Unknown,

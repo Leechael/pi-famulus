@@ -44,7 +44,6 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
             next_epoch: 0,
             next_conn: 0,
             links: Default::default(),
-            port_conns: std::collections::HashSet::new(),
             aliases: HashMap::new(),
             mcp_status: String::new(),
             native_status: String::new(),
