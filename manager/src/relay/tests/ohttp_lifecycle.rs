@@ -95,6 +95,9 @@ async fn hop(origin: SocketAddr) -> Hop {
     let shared = faults.clone();
     let task = tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
+            // A reply is forwarded in pieces. Each one would wait for the
+            // client's delayed acknowledgement of the one before, about 45 ms.
+            let _ = tcp.set_nodelay(true);
             let (client, faults) = (client.clone(), shared.clone());
             tokio::spawn(async move {
                 let service = service_fn(move |request: HyperRequest<Incoming>| {
