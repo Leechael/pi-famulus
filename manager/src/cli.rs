@@ -211,7 +211,7 @@ pub enum Sub {
         #[usage(subcommand)]
         action: crate::intercom::cli::CodexCommand,
     },
-    /// Inspect delivery status of a sent message by id.
+    /// Latest delivery status of a message sent from this machine, by id.
     #[usage(display_order = 157, help_heading = "Agents")]
     Message { id: String },
     /// Read or update runtime daemon configuration (`max-load`, `mesh.listen`, `relay.url`, ...).

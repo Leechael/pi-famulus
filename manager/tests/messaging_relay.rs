@@ -367,6 +367,52 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
 }
 
 // ---------------------------------------------------------------------------
+// `pi-famulus message <id>`
+// ---------------------------------------------------------------------------
+
+/// `send` prints the id of the message it sent. `message <id>` asks the
+/// daemon what became of that message since: the latest delivery status it
+/// has recorded.
+#[test]
+fn message_prints_the_latest_delivery_status_of_a_sent_message() {
+    let home = bridge_home("msgstat", json!({"localOnly": true}));
+    let _daemon = start_daemon(&home, &[]);
+    let mut bob = session(&home, "bob-session");
+    assert_eq!(register(&mut bob, "bob-session", "bob")["ok"], true);
+
+    let out = run_cli(&home.path, &["send", "pi/bob-session", "ping"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let (id, status) = out
+        .stdout
+        .trim_end()
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("send printed {:?}", out.stdout));
+    assert_eq!(status, "delivered", "{}", out.stdout);
+    let deliver = frame(&mut bob, "deliver");
+    assert_eq!(deliver["message_id"], id, "{deliver}");
+
+    let out = run_cli(&home.path, &["message", id], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, format!("{id} delivered\n"), "{}", out.stderr);
+
+    let read = intercom(&mut bob, json!({"op":"receipt","message_id":id,"status":"read"}));
+    assert_eq!(read["ok"], true, "{read}");
+    let out = run_cli(&home.path, &["message", id], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, format!("{id} read\n"), "{}", out.stderr);
+
+    // An id the daemon has no record of is an error, not a status.
+    let out = run_cli(&home.path, &["message", "no-such-message"], Duration::from_secs(15));
+    assert_eq!(out.status.code(), Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    assert!(
+        out.stderr.contains("unknown message id \"no-such-message\""),
+        "{}",
+        out.stderr
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Keys left over from earlier versions
 // ---------------------------------------------------------------------------
 

@@ -139,20 +139,32 @@ fn list_and_send_without_a_daemon_never_open_a_network_connection() {
 }
 
 #[test]
+fn message_without_a_daemon_fails_without_starting_one() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["message", "missing-message"]);
+    assert!(!output.status.success(), "message answered with no daemon to ask");
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("client daemon is not running"),
+        "wrong no-daemon failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.sock.exists());
+}
+
+#[test]
 fn inspection_without_discovery_fails_without_starting_a_separate_service() {
     let fixture = Fixture::new();
-    for args in [vec!["events", "--messaging"], vec!["message", "missing-message"]] {
-        let output = fixture.run(&args);
-        assert!(
-            !output.status.success(),
-            "unwired inspection unexpectedly fabricated history"
-        );
-        let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
-        assert!(
-            error.contains("inspect") || error.contains("discovery"),
-            "wrong inspection failure: {error}"
-        );
-    }
+    let output = fixture.run(&["events", "--messaging"]);
+    assert!(
+        !output.status.success(),
+        "unwired inspection unexpectedly fabricated history"
+    );
+    let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    assert!(
+        error.contains("inspect") || error.contains("discovery"),
+        "wrong inspection failure: {error}"
+    );
     assert!(!fixture.sock.exists());
 }
 

@@ -801,7 +801,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         Command::Events { since, follow } => {
             return super::http::inspect_events(&cfg, since, follow).await
         }
-        Command::Message { id } => return super::http::inspect_message(&cfg, &id).await,
+        Command::Message { id } => json!({"op":"message_status","message_id":id}),
         Command::Codex { action } => return super::native::codex_helper(action).await,
         Command::Service { action } => {
             return super::service::run(&home, &cfg, &options, action).await
@@ -854,6 +854,23 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         if text(&req, "reply_to").is_empty() {
             eprintln!("note: no reply identity (--reply-to <session-id>); the recipient cannot reply to this message");
         }
+        return Ok(());
+    }
+    if op == "message_status" {
+        // The daemon answers `unknown` for an id it holds no record of. A
+        // record always says when it last changed.
+        if r.get("updated_at").is_none() {
+            return Err(format!(
+                "unknown message id {:?}: the daemon has no record of it",
+                text(&req, "message_id")
+            ));
+        }
+        let mut line = format!("{} {}", text(&r, "message_id"), text(&r, "status"));
+        let last_hop = text(&r, "last_hop");
+        if !last_hop.is_empty() {
+            line.push_str(&format!(" last_hop={last_hop}"));
+        }
+        crate::out::line(&line);
         return Ok(());
     }
     if matches!(op.as_str(), "subscribe_idle" | "idle_status") {

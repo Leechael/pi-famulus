@@ -1612,31 +1612,6 @@ fn inspect_config(c: &Config) -> Result<(String, String), String> {
     }
     Ok((url.into(), token.into()))
 }
-pub async fn inspect_message(c: &Config, id: &str) -> Result<(), String> {
-    let (url, token) = inspect_config(c)?;
-    let mut url = reqwest::Url::parse(&url).map_err(|e| e.to_string())?;
-    url.path_segments_mut()
-        .map_err(|_| "invalid URL")?
-        .extend(["v1", "messages", id]);
-    let client = super::config::http_client()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
-    let v: Value = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    super::cli::print_json(&v);
-    Ok(())
-}
 pub async fn inspect_events(c: &Config, mut since: u64, follow: bool) -> Result<(), String> {
     loop {
         let (url, token) = inspect_config(c)?;

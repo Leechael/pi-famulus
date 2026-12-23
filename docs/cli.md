@@ -130,6 +130,8 @@ Messaging is always on under Linux and macOS; there is nothing to enable. Withou
 
 `pi-famulus send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link. For a webhook hosted by a mesh peer, `accepted` means the host queued the POST, not that the endpoint received it; the final outcome is reported as a delivery receipt.
 
+`send` prints `<message-id> <status>`. `pi-famulus message <message-id>` asks the running daemon for the latest status it has recorded for that message and prints it the same way, for example `6f1c… read`, with `last_hop=unencrypted` appended for a webhook. The daemon keeps a message's status in memory for 10 minutes after it last changed; for an id it has no record of the command prints `unknown message id` on stderr and exits 1. It needs a running daemon and does not start one.
+
 ### `agents`
 
 ```text
