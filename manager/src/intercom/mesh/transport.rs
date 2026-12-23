@@ -3566,6 +3566,25 @@ fn teardown_with_packet(
     rx: &mut mpsc::Receiver<crate::intercom::Push>,
     packet: Option<crate::intercom::Push>,
 ) {
+    release_inbox(rt, id, generation, rx, packet);
+    #[cfg(test)]
+    AFTER_CONTROL_HANDOFF.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
+    end_session(rt, id, peer_id, fp, generation);
+}
+
+/// Stop taking writes for this connection. The idle controls it has not
+/// written go to the link's writer, or wait for the next one.
+fn release_inbox(
+    rt: &Shared,
+    id: LinkId,
+    generation: u64,
+    rx: &mut mpsc::Receiver<crate::intercom::Push>,
+    packet: Option<crate::intercom::Push>,
+) {
     rx.close();
     let mut unsent = std::collections::VecDeque::new();
     if let Some(packet) = packet.filter(|packet| engine::is_control(&packet.value)) {
@@ -3597,13 +3616,6 @@ fn teardown_with_packet(
             }
         }
     }
-    #[cfg(test)]
-    AFTER_CONTROL_HANDOFF.with(|hook| {
-        if let Some(run) = hook.take() {
-            run();
-        }
-    });
-    end_session(rt, id, peer_id, fp, generation);
 }
 
 fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
