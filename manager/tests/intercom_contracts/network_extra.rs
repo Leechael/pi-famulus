@@ -93,7 +93,14 @@ fn relay_incoming_native_1025_physical_deliveries_do_not_consume_outgoing_native
     assert_eq!(request["to"], "claude/outgoing-remote");
     let (last, remote_id) = last.unwrap();
     target.receipt(&last, "delivered");
-    let callback = relay.request("receipt");
+    let mut callback = relay.request("receipt");
+    if callback["status"] == "unknown" {
+        // A native write proves no delivery, so its lane reports `unknown`
+        // once the outcome is in the durable ledger. For the last body that
+        // can be after the frames above, which then did not read it away.
+        assert_eq!(callback["message_id"], remote_id);
+        callback = relay.request("receipt");
+    }
     assert_eq!(callback["message_id"], remote_id);
     assert_eq!(callback["status"], "delivered");
     assert_eq!(callback["from"], "claude/native-fixture");

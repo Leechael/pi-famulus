@@ -203,6 +203,21 @@ async fn next(rx: &mut mpsc::Receiver<LocalPush>) -> LocalPush {
         .unwrap()
 }
 
+/// Waits until `done`, for as long as the receipts counted by `receipts` keep
+/// coming: a link sends the receipts for what was confirmed one after another,
+/// each with durable writes, before it takes its next delivery or command. How
+/// long that takes depends on the machine, so the limit is the budget of one
+/// request for each receipt, not one for all of them.
+async fn while_receipts_flow(receipts: impl Fn() -> usize, done: impl std::future::Future) {
+    tokio::pin!(done);
+    let mut seen = receipts();
+    while tokio::time::timeout(BUDGET, &mut done).await.is_err() {
+        let now = receipts();
+        assert!(now > seen, "neither done nor one more receipt in time");
+        seen = now;
+    }
+}
+
 fn ack(rt: &Runtime, id: LinkId, reply: Value) {
     let rpc = str_field(&reply, "id");
     rt.state
@@ -795,7 +810,10 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
     use crate::relay::{http_api, tests::ohttp_wire::OhttpFixture};
     const OTHER: &str = "pi/other";
     const BACKLOG: usize = 300;
-    tokio::time::timeout(Duration::from_secs(120), async {
+    // Every request and every wait below has a limit of its own, most of them
+    // the budget of one request. Their sum, for a send, a delivery and a receipt
+    // of each message, is more than an hour, so the whole has a shorter one.
+    tokio::time::timeout(Duration::from_secs(15 * 60), async {
         let mut fixture =
             OhttpFixture::start_with(Default::default(), crate::relay::policy::InNetwork).await;
         let now = fixture.now();
@@ -845,15 +863,22 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
             assert_eq!(sent["authority"], "relay", "{sent}");
         }
         let first = next(&mut stuck).await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        // A link that gave up over a full lane no longer serves commands.
-        assert!(receiver.refresh().await.is_ok(), "the relay link ended");
-        // Other sessions and receipts pass the stuck one.
+        // Other sessions and receipts pass the stuck one. The relay's clock
+        // moves on once more, so this message is queued after the whole
+        // backlog: it arrives once the stuck session has taken all it may
+        // take, and not at all if that was more than its lane holds. The link
+        // may still be taking those when the message is sent.
+        fixture.clock.manual().unwrap().advance(1);
         tx_mgr
             .send(SOURCE, &other_route, "past", "", "bypass")
             .await
             .unwrap();
-        let passed = next(&mut other).await;
+        let passed = tokio::time::timeout(BUDGET * 4, other.recv()).await;
+        // A link that gave up over a full lane no longer serves commands.
+        assert!(receiver.refresh().await.is_ok(), "the relay link ended");
+        let passed = passed
+            .expect("the stuck session held another back")
+            .unwrap();
         assert_eq!(passed.value["body"], "past");
         passed.written.unwrap().send(Ok(())).unwrap();
         let reply = rx_mgr
@@ -871,6 +896,11 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
         .await
         .expect("a receipt must pass the stuck session");
         // Once the session recovers, everything arrives once and in order.
+        let receipts = || {
+            let state = tx_mgr.state.lock().unwrap();
+            let sent = state.messages.values();
+            sent.filter(|sent| sent.status == "delivered").count()
+        };
         let mut push = first;
         for index in 0..BACKLOG {
             assert_eq!(push.value["body"], format!("body {index}"));
@@ -878,12 +908,26 @@ async fn a_stuck_session_does_not_overflow_its_lane_over_http() {
             if index + 1 == BACKLOG {
                 break;
             }
-            push = next(&mut stuck).await;
+            let mut arrived = None;
+            while_receipts_flow(receipts, async { arrived = stuck.recv().await }).await;
+            push = arrived.unwrap();
         }
+        // The sender has a receipt for each one, and the link is idle again.
+        let all = async {
+            while receipts() <= BACKLOG {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        while_receipts_flow(receipts, all).await;
         assert!(receiver.refresh().await.is_ok());
-        receiver.stop().await;
-        sender.stop().await;
-        fixture.stop().await;
+        let stopped = async {
+            receiver.stop().await;
+            sender.stop().await;
+            fixture.stop().await;
+        };
+        tokio::time::timeout(BUDGET * 4, stopped)
+            .await
+            .expect("the links and the relay must stop");
     })
     .await
     .unwrap();
