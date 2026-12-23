@@ -4183,7 +4183,7 @@ fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
 /// with exactly `due_in_ms` of daemon time left. A task arms its timers anew
 /// each time it wakes, so the timer shows once the task has caught up with
 /// the last step.
-fn wait_timer(fixture: &Fixture, label: &str, due_in_ms: u64) {
+pub(crate) fn wait_timer(fixture: &Fixture, label: &str, due_in_ms: u64) {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
         let state =
