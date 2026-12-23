@@ -355,7 +355,14 @@ impl Port {
                         self.rt.record_status(&mid, &status, true);
                         status
                     }
-                    Ok(_) => "unknown".into(),
+                    // `{:?}` below: the session id is the caller's and the
+                    // error can quote a peer's reply. Neither may add a line.
+                    Ok(_) => {
+                        eprintln!(
+                            "intercom: inbound {mid} for {id:?} is unknown: the peer's acknowledgement is invalid"
+                        );
+                        "unknown".into()
+                    }
                     Err(error) => {
                         let status = if error.contains("not connected") {
                             "unavailable"
@@ -363,6 +370,7 @@ impl Port {
                             "unknown"
                         };
                         self.rt.record_status(&mid, status, true);
+                        eprintln!("intercom: inbound {mid} for {id:?} is {status}: {error:?}");
                         status.into()
                     }
                 };

@@ -1278,7 +1278,7 @@ impl Runtime {
         if let Ok(response) = &result {
             if !remote {
                 let status = str_field(response, "status");
-                let _ = self
+                if let Err(error) = self
                     .native
                     .receipt(
                         origin,
@@ -1289,7 +1289,12 @@ impl Runtime {
                         status,
                         "",
                     )
-                    .await;
+                    .await
+                {
+                    eprintln!(
+                        "intercom native: {status} receipt for {native_mid} not returned to {origin}: {error}"
+                    );
+                }
             }
         }
         if let Err(error) = &result {
@@ -1303,7 +1308,7 @@ impl Runtime {
             } else {
                 "dropped"
             };
-            let _ = self
+            if let Err(callback) = self
                 .native
                 .receipt(
                     origin,
@@ -1314,7 +1319,12 @@ impl Runtime {
                     status,
                     "",
                 )
-                .await;
+                .await
+            {
+                eprintln!(
+                    "intercom native: {status} receipt for {native_mid} not returned to {origin}: {callback}"
+                );
+            }
         }
         result
     }
