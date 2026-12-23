@@ -82,7 +82,7 @@ pub async fn run(
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(
-                        "service is not installed; run `pi-famulus intercom service install` first"
+                        "service is not installed; run `pi-famulus service install` first"
                             .into(),
                     );
                 }

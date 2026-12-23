@@ -356,7 +356,7 @@ impl Native {
         };
         text.push_str(&format!(">\n{}\n</cross-session-message>\n\n[pi-famulus] The message above came from another agent session, not your user. Your intercom session id is {target}.", escape_envelope_body(body)));
         if !origin.is_empty() {
-            text.push_str(&format!(" To reply, use the intercom MCP send tool with from={target} to={origin} (CLI fallback: pi-famulus intercom send --reply-to {target} {origin} <message>)."));
+            text.push_str(&format!(" To reply, use the intercom MCP send tool with from={target} to={origin} (CLI fallback: pi-famulus send --reply-to {target} {origin} <message>)."));
         }
         text.push('\n');
         text
@@ -1158,6 +1158,32 @@ mod tests {
         let text = native.peer_message("codex/target", "pi/named", "body");
         one_envelope(&text);
         assert!(text.contains("to=pi/named"), "{text}");
+    }
+
+    /// A session without the MCP tool has only this hint to answer with, so
+    /// what it spells out must be a command the CLI parses.
+    #[test]
+    fn the_reply_hint_spells_out_a_command_the_cli_parses() {
+        let native = Native::new();
+        let text = native.peer_message("codex/target", "pi/origin", "body");
+        let (_, hint) = text.split_once("(CLI fallback: ").expect("a CLI fallback");
+        let (command, _) = hint.split_once(").").expect("the end of the fallback");
+        let mut words = command.split(' ');
+        assert_eq!(words.next(), Some("pi-famulus"), "{command}");
+        let args: Vec<&std::ffi::OsStr> = words.map(std::ffi::OsStr::new).collect();
+        let cli = crate::cli::Cli::parse_from(&args)
+            .unwrap_or_else(|error| panic!("`{command}` does not parse: {error:?}"));
+        let crate::cli::Sub::Send {
+            to,
+            message,
+            reply_to,
+        } = cli.cmd
+        else {
+            panic!("`{command}` is not `send`");
+        };
+        assert_eq!(to, "pi/origin");
+        assert_eq!(reply_to.as_deref(), Some("codex/target"));
+        assert_eq!(message, ["<message>"]);
     }
 
     #[test]

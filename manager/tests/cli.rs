@@ -366,6 +366,378 @@ fn unknown_flags_remain_errors() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--definitely-unknown"));
 }
 
+// ---------------------------------------------------------------------------
+// Text that names a command
+// ---------------------------------------------------------------------------
+
+type CliCommand = usage::Command<'static>;
+
+/// The command among `commands` that answers to `name`.
+fn named(commands: &[&'static CliCommand], name: &str) -> Option<&'static CliCommand> {
+    commands
+        .iter()
+        .copied()
+        .find(|command| command.name == name || command.aliases.contains(&name))
+}
+
+/// What `pi-famulus <name>` runs, from the CLI's own definition.
+fn top_level(name: &str) -> Option<&'static CliCommand> {
+    named(pi_famulus::cli::Cli::command().subcommands, name)
+}
+
+/// A word shaped like a command name.
+fn is_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+const OPENING: [char; 5] = ['"', '\'', '`', '[', '('];
+
+/// A token without the quoting and punctuation around it: `"status"],` is
+/// `status`.
+fn bare(token: &str) -> &str {
+    token
+        .trim_start_matches(OPENING)
+        .trim_end_matches(['"', '\'', '`', ']', ')', ',', ';', ':', '.'])
+}
+
+/// What `token` holds before the binary's name, if it ends in that name: the
+/// binary on a command line, by name or by path, with whatever opens the
+/// text it stands in (`Err("pi-famulus`). `` `pi-famulus` `` and
+/// `pi-famulus:` are the name inside a sentence, `'pi-famulus',` is the name
+/// as a value, and `npm:pi-famulus` is a package.
+fn before_binary(token: &str) -> Option<&str> {
+    let before = token.strip_suffix("pi-famulus")?;
+    let part_of_a_longer_name =
+        |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '@');
+    (!before.ends_with(part_of_a_longer_name)).then_some(before)
+}
+
+/// A `--flag` or a `<placeholder>`: what follows a command, not a sentence.
+fn is_argument(token: &str) -> bool {
+    let token = token.trim_start_matches(['"', '\'']);
+    let flag = token.trim_start_matches('-');
+    (flag.len() < token.len() && flag.starts_with(|c: char| c.is_ascii_alphabetic()))
+        || (token.starts_with('<') && token.contains('>'))
+}
+
+/// The global flag of the binary that `token` spells, from the CLI's own
+/// definition: `--home`, `"--home",` or `--home=<dir>`.
+fn global_flag(token: &str) -> Option<&'static usage::Flag<'static>> {
+    let name = bare(token).strip_prefix("--")?.split('=').next()?;
+    pi_famulus::cli::Cli::command()
+        .flags
+        .iter()
+        .copied()
+        .find(|flag| flag.global && flag.longs.contains(&name))
+}
+
+/// What `--home` is given on a command line: a path, a variable or a
+/// placeholder, never a plain word of a sentence.
+fn is_home_value(token: &str) -> bool {
+    let value = bare(token);
+    value.len() > 1
+        && (value.starts_with(['$', '/', '~', '<', '{'])
+            || value.chars().any(|c| c.is_ascii_uppercase() || c == '.' || c == '_'))
+}
+
+/// The words that say which command runs: what follows the binary once the
+/// global flags and their values are passed over.
+fn past_global_flags<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
+    while let Some(flag) = tokens.first().and_then(|first| global_flag(first)) {
+        let own_value = flag.takes_value && !tokens[0].contains('=');
+        tokens = &tokens[(1 + usize::from(own_value)).min(tokens.len())..];
+    }
+    tokens
+}
+
+/// Whether a quotation mark closes `token` right after the word it holds:
+/// the end of a quoted command, or of one argument in a list.
+fn closes_quote(token: &str) -> bool {
+    token.trim_start_matches(OPENING)[bare(token).len()..].starts_with(['"', '\'', '`'])
+}
+
+/// Whether `rest` goes on as a command line does after a word that is no
+/// command: with a command that does exist, as in `intercom send`. A
+/// sentence can do that too ("will list the tasks"), so what comes after
+/// that command decides: a subcommand of it or anything that is not a plain
+/// word (a flag, a placeholder, a path, `|`) is a command line, another plain
+/// word is a sentence. Where nothing comes after it, the text has to end
+/// there as a command does: with the quotation mark around it, or at the
+/// end of a line that `ends_at_line_end` says is a command line.
+fn goes_on_with_a_command(rest: &[&str], ends_at_line_end: bool) -> bool {
+    let Some(command) = rest.first().and_then(|next| top_level(bare(next))) else {
+        return false;
+    };
+    match rest.get(1).map(|after| bare(after)) {
+        None => ends_at_line_end || closes_quote(rest[0]),
+        Some(after) => {
+            after.is_empty()
+                || !after.chars().all(|c| c.is_ascii_lowercase())
+                || named(command.subcommands, after).is_some()
+        }
+    }
+}
+
+/// The words one line of text uses as a `pi-famulus` command although the
+/// CLI has no such command.
+///
+/// Text names a command by putting a word after the binary's name. A
+/// sentence does that too ("pi-famulus is not running"), so a word that is
+/// no command counts only where what surrounds it is a command line.
+///
+/// After the binary's name, with its global flags passed over, the word
+/// counts when:
+/// - a command that does exist follows it and the text goes on as a command
+///   line (see `goes_on_with_a_command`): `pi-famulus intercom send <id>` is
+///   a command under a prefix the CLI does not have;
+/// - a flag or a placeholder follows it. One of the binary's own global
+///   flags does not count: "pi-famulus accepts --home" is about the binary;
+/// - it ends a command quoted in `'…'` or in a code span:
+///   `'pi-famulus enroll'`;
+/// - it ends a line that starts with the binary, as a line of a shell
+///   example does.
+///
+/// A command quoted in a sentence ends where its quotation mark closes, so
+/// the words of the sentence after it are not read as its arguments.
+///
+/// Scripts and argument lists hold the binary in a variable and say which
+/// command they run after `--home <value>`. The word after such a value
+/// counts when it ends the line or a quoted argument (`"inbox"]`), or when a
+/// flag, a placeholder or a command that goes on as a command line follows
+/// it. "Start one with --home /tmp/other and compare" is a sentence.
+fn unknown_commands(line: &str) -> Vec<&str> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut unknown = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let binary = before_binary(token);
+        let rest = if let Some(before) = binary {
+            let rest = &tokens[at + 1..];
+            let quote = before.chars().next_back().filter(|c| matches!(c, '"' | '\'' | '`'));
+            let end = quote
+                .and_then(|quote| rest.iter().position(|token| token.contains(quote)))
+                .map_or(rest.len(), |closing| closing + 1);
+            past_global_flags(&rest[..end])
+        } else if bare(token) == "--home"
+            && !token.contains('`')
+            && tokens.get(at + 1).is_some_and(|value| is_home_value(value))
+        {
+            past_global_flags(&tokens[at..])
+        } else {
+            continue;
+        };
+        let Some(first) = rest.first() else { continue };
+        let word = bare(first);
+        if !is_name(word) || word == "help" || top_level(word).is_some() {
+            continue;
+        }
+        let used_as_command = if let Some(before) = binary {
+            let starts_line = before.is_empty() && (at == 0 || (at == 1 && tokens[0] == "$"));
+            match rest.get(1) {
+                None => starts_line || (before.ends_with(['\'', '`']) && closes_quote(first)),
+                Some(next) => {
+                    (is_argument(next) && global_flag(next).is_none())
+                        || goes_on_with_a_command(&rest[1..], starts_line)
+                }
+            }
+        } else {
+            match rest.get(1) {
+                None => true,
+                Some(next) => {
+                    closes_quote(first)
+                        || is_argument(next)
+                        || goes_on_with_a_command(&rest[1..], true)
+                }
+            }
+        };
+        if used_as_command && !unknown.contains(&word) {
+            unknown.push(word);
+        }
+    }
+    unknown
+}
+
+#[test]
+fn the_command_scan_tells_a_missing_command_from_a_sentence() {
+    // The list of commands comes from the definition the binary parses with.
+    for name in ["status", "ls", "list", "send", "service", "mesh", "kill-session"] {
+        assert!(top_level(name).is_some(), "{name} is a command");
+    }
+    for name in ["intercom", "enroll", "device", "listen", "inbox"] {
+        assert!(top_level(name).is_none(), "{name} is no command");
+    }
+    let mut wrong = Vec::new();
+    for (line, word) in [
+        ("(CLI fallback: pi-famulus intercom send --reply-to a b <message>).", "intercom"),
+        ("json!(\"untrusted; run pi-famulus intercom codex setup\");", "intercom"),
+        ("\"service is not installed; run `pi-famulus intercom service install` first\"", "intercom"),
+        ("执行 `pi-famulus intercom session add --name t1 --cwd <repo> --agent pi`（herdr", "intercom"),
+        ("out = subprocess.run([BIN, \"--home\", PFH, \"intercom\", \"status\"], text=True)", "intercom"),
+        ("\"$BIN\" --home \"$PFH\" intercom status 2>/dev/null | grep -q running", "intercom"),
+        ("spawnSync(mgr, [\"--home\", sb.famulusHome, \"inbox\"], { encoding: \"utf8\" })", "inbox"),
+        ("start it with 'pi-famulus listen'", "listen"),
+        ("run `pi-famulus enroll <token>` on the new machine", "enroll"),
+        ("pi-famulus device --json", "device"),
+        ("$ pi-famulus inbox", "inbox"),
+        // A removed command in a code span of a sentence, on a line of a
+        // shell block, and after `--home <dir>`.
+        ("Run `pi-famulus intercom status` to see what the bridge reports.", "intercom"),
+        ("pi-famulus intercom status", "intercom"),
+        ("\"$BIN\" --home /tmp/other inbox", "inbox"),
+        ("mgr --home /tmp/other intercom agents --json", "intercom"),
+    ] {
+        if unknown_commands(line) != [word] {
+            wrong.push(format!("missed `{word}` in: {line}"));
+        }
+    }
+    for line in [
+        "None => Err(\"pi-famulus is not running\".into()),",
+        "notify(`pi-famulus intercom active as \"${sessionName}\"`, \"info\");",
+        "updateMessagingError(`pi-famulus messaging status unavailable: ${message}`)",
+        "stderr: `pi-famulus: pi-famulus is not running`, exit 1",
+        "\"pi-famulus daemon is not running; start it with 'pi-famulus serve'\"",
+        "(CLI fallback: pi-famulus send --reply-to a b <message>).",
+        "the `pi-famulus` binary and front ends such as `gui/`",
+        "(`pi-famulus --home X daemon`); never rely on the environment",
+        "let argv = [\"--home\", \"/tmp/pi-famulus\", \"ls\", \"-a\", \"--json\"].map(OsStr::new);",
+        "\"$BIN\" --home \"$PFH\" status --tools | grep -q running",
+        "/// Priority: --home flag > PI_FAMULUS_HOME env > ~/.pi/agent/pi-famulus.",
+        "(nothing has run with this --home / PI_FAMULUS_HOME)",
+        "strip_deleted_suffix(PathBuf::from(\"/tmp/pi-famulus (deleted)\")),",
+        "artifact('pi-famulus', 'bin', false, '/t/debug/pi-famulus'),",
+        "pi-famulus help list",
+        "pi-famulus",
+        // Sentences that put a word where a command would stand.
+        "Start a second one with --home /tmp/other and compare",
+        "Start a second one with --home /tmp/other and list the tasks of both.",
+        "pi-famulus accepts --home",
+        "pi-famulus reads --home first, then PI_FAMULUS_HOME.",
+        "Check what pi-famulus will list.",
+        "See what pi-famulus will list, then stop it.",
+    ] {
+        let found = unknown_commands(line);
+        if !found.is_empty() {
+            wrong.push(format!("took {found:?} for a command in: {line}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The files whose text names commands: what the binary and the extension
+/// print or tell the model, the docs, the evals and the scripts. Tracked
+/// files only, where this is a git checkout.
+fn text_files(repo: &Path) -> Vec<std::path::PathBuf> {
+    const ROOTS: [&str; 9] = [
+        "manager/src",
+        "manager/TESTING.md",
+        "extension/src",
+        "extension/prompts",
+        "docs",
+        "eval",
+        "scripts",
+        "README.md",
+        "README_CN.md",
+    ];
+    fn walk(path: &Path, files: &mut Vec<std::path::PathBuf>) {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if path.is_file() {
+            files.push(path.to_path_buf());
+        } else if !name.starts_with('.') && !matches!(name, "node_modules" | "target" | "dist") {
+            for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                walk(&entry.path(), files);
+            }
+        }
+    }
+    let tracked = common::command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-files", "-z", "--"])
+        .args(ROOTS)
+        .output()
+        .ok()
+        .filter(|output| output.status.success() && !output.stdout.is_empty());
+    let mut files = Vec::new();
+    match tracked {
+        Some(output) => files.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(|path| repo.join(path)),
+        ),
+        None => ROOTS.iter().for_each(|root| walk(&repo.join(root), &mut files)),
+    }
+    files.sort();
+    files
+}
+
+/// Text the scan would report and that stays as it is, each with the file it
+/// is in and the reason.
+const KEPT: [(&str, &str); 1] = [
+    // The comment that heads the launchd plist still names `intercom`.
+    // `service start` rewrites the installed plist and restarts the agent
+    // whenever the rendered text differs, so changing this comment alone
+    // would restart every installed agent once. It goes the next time the
+    // plist changes for another reason.
+    (
+        "src/intercom/service.rs",
+        "<!-- Generated by pi-famulus intercom service print. -->",
+    ),
+];
+
+/// Nothing tells a user, a model or a script to run a command the CLI does
+/// not have. `pi-famulus intercom …` was one: the subcommand is gone and its
+/// commands are top-level now.
+#[test]
+fn no_text_names_a_command_the_cli_does_not_have() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the repository");
+    // Proposals name commands that do not exist yet, and dated records the
+    // ones that existed then.
+    let not_current = repo.join("docs").join("plans");
+    let files = text_files(repo);
+    assert!(
+        files.iter().any(|file| file.ends_with("src/intercom/native.rs"))
+            && files.iter().any(|file| file.ends_with("docs/cli.md")),
+        "the text to check was not found under {}",
+        repo.display()
+    );
+    let mut stale = Vec::new();
+    let mut kept = [0; KEPT.len()];
+    for file in files {
+        if file.starts_with(&not_current) {
+            continue;
+        }
+        // A file that is not text names no command.
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        for (number, line) in text.lines().enumerate() {
+            let known = |(path, text): &(&str, &str)| file.ends_with(path) && line.contains(text);
+            if let Some(entry) = KEPT.iter().position(known) {
+                kept[entry] += 1;
+                continue;
+            }
+            for word in unknown_commands(line) {
+                let shown: String = line.trim().chars().take(160).collect();
+                stale.push(format!(
+                    "{}:{}: `{word}` is not a pi-famulus command: {shown}",
+                    file.strip_prefix(repo).unwrap_or(&file).display(),
+                    number + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "text names commands the CLI does not have. Name the command that exists. If a line \
+         is a sentence and not a command, reword it so that the word is not followed by a \
+         command, a flag or a placeholder; if the text has to stay as it is, add it to KEPT \
+         with the reason.\n{}",
+        stale.join("\n")
+    );
+    for ((path, text), seen) in KEPT.iter().zip(kept) {
+        assert_eq!(seen, 1, "{path} no longer holds {text:?} once: remove it from KEPT");
+    }
+}
+
 /// The manager binary without the messaging bridge: these tests do not use
 /// it, and it would bind the shared default intercom socket and publish into
 /// the real `~/.claude/sessions`.

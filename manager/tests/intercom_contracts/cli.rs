@@ -674,7 +674,7 @@ fn online_status_uses_live_codex_reachability_and_readonly_hook_trust() {
     assert_eq!(first["codex_app_server"], "external listener");
     assert_eq!(
         first["codex_hooks"],
-        "untrusted; run pi-famulus intercom codex setup"
+        "untrusted; run pi-famulus codex setup"
     );
     *host.hooks.lock().unwrap() = json!([
         hook("duplicate", "intercom@pi-famulus", "hash-A", "trusted"),
