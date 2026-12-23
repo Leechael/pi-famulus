@@ -3174,6 +3174,22 @@ fn mesh_duplicate_device_names_get_fingerprint_suffix_and_bare_name_is_refused()
         json!({"op":"send","to":"pi/a-session@castle","body":"x"}),
         "ambiguous",
     );
+    // The CLI names both devices when asked for the name they share, and
+    // one of them by its full label.
+    let mut candidates = labels.clone();
+    candidates.sort();
+    let commands: [&[&str]; 3] = [
+        &["agents", "--machine", "castle"],
+        &["status", "--machine", "Castle.local"],
+        &["workspace", "rm", "ws-x", "--machine", "castle"],
+    ];
+    for args in commands {
+        let (ok, stdout, stderr) = run_cli(&root, args);
+        assert!(!ok && stdout.is_empty(), "{args:?}: stdout {stdout:?} stderr {stderr}");
+        assert!(stderr.contains("ambiguous"), "{args:?}: {stderr}");
+        assert_eq!(listed_machines(&stderr, "candidates: "), candidates, "{args:?}: {stderr}");
+    }
+    assert_eq!(agents_on(&root, &labels[0]), ["pi/a-session"]);
 }
 
 #[test]
@@ -4893,4 +4909,341 @@ fn leftover_relay_settings_are_ignored_and_do_not_dial() {
         logs.contains("leftover relay settings ignored"),
         "{logs}"
     );
+}
+
+
+/// A root device and two members joined to it, named as given. Both members
+/// are admitted and their links are up on the root before this returns:
+/// `--machine` is tried on the root, which must know every member by then.
+fn named_mesh(names: [&str; 3]) -> [Fixture; 3] {
+    let mut root = Fixture::new();
+    let mut first = Fixture::new();
+    let mut second = Fixture::new();
+    provision_root(&root, names[0]);
+    join_from(&root, &first, names[1]);
+    join_from(&root, &second, names[2]);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    for member in [&mut first, &mut second] {
+        configure_mesh(
+            member,
+            &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+        );
+        member.start();
+        wait_peer_state(member, "connected");
+        wait_member(member);
+    }
+    for name in &names[1..] {
+        wait_connected_peer(&root, name);
+    }
+    [root, first, second]
+}
+
+fn wait_connected_peer(fixture: &Fixture, name: &str) {
+    let deadline = fixture.deadline(TIMEOUT);
+    loop {
+        let status = daemon_status(fixture);
+        let connected = status["mesh"]["peers"].as_array().is_some_and(|peers| {
+            peers.iter().any(|peer| {
+                peer["name"] == name
+                    && peer["state"].as_str().is_some_and(|state| state.starts_with("connected"))
+            })
+        });
+        if connected {
+            return;
+        }
+        assert!(deadline.alive(), "peer {name} never connected: {status}");
+        fixture.tick_within(&deadline);
+    }
+}
+
+/// Register one idle pi session on `owner` and wait until `viewer` lists it.
+fn publish(owner: &Fixture, viewer: &Fixture, id: &str) -> Peer {
+    let peer = owner.plugin(id, "idle");
+    owner.let_pass(500);
+    wait_listed_on(viewer, &format!("pi/{id}"), &[owner]);
+    peer
+}
+
+/// One CLI run as the user sees it: whether it exited 0, stdout, stderr.
+fn run_cli(fixture: &Fixture, args: &[&str]) -> (bool, String, String) {
+    let output = fixture.run(args);
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The session ids `agents --machine <name>` prints. It must exit 0.
+fn agents_on(fixture: &Fixture, name: &str) -> Vec<String> {
+    let (ok, stdout, stderr) = run_cli(fixture, &["agents", "--machine", name]);
+    assert!(ok, "agents --machine {name} failed: {stderr}");
+    stdout
+        .lines()
+        .map(|line| line.split('\t').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The machine names an error lists after `marker`, sorted.
+fn listed_machines(stderr: &str, marker: &str) -> Vec<String> {
+    let mut names: Vec<String> = stderr
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("no {marker:?} in {stderr:?}"))
+        .1
+        .trim()
+        .split(", ")
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn agents_shows_the_machine_of_local_and_remote_sessions() {
+    let [root, minis, leaf] = named_mesh(["atlas", "minis", "Leaf.local"]);
+    let _atlas = root.plugin("atlas-session", "idle");
+    let _minis = publish(&minis, &root, "minis-session");
+    let _leaf = publish(&leaf, &root, "leaf-session");
+    let directory = root.sessions();
+    let (ok, stdout, stderr) = run_cli(&root, &["agents"]);
+    assert!(ok, "{stderr}");
+    for (id, machine) in [
+        ("pi/atlas-session", "atlas"),
+        ("pi/minis-session", "minis"),
+        ("pi/leaf-session", "Leaf.local"),
+    ] {
+        let row = directory.iter().find(|row| row["id"] == id).unwrap();
+        let field = |key: &str| row[key].as_str().unwrap_or_default();
+        // The columns that were there before keep their content; the
+        // machine sits before the working directory.
+        let expected = format!(
+            "{id}\t{}\t{}\t{machine}\t{}",
+            field("name"),
+            field("status"),
+            field("cwd")
+        );
+        assert!(
+            stdout.lines().any(|line| line == expected),
+            "no line {expected:?} in:\n{stdout}"
+        );
+    }
+    let (ok, stdout, stderr) = run_cli(&root, &["agents", "--json"]);
+    assert!(ok, "{stderr}");
+    let rows: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows, json!(directory), "agents --json is no longer the directory rows");
+}
+
+#[test]
+fn agents_machine_ignores_case_and_a_trailing_dot_local() {
+    let [root, minis, leaf] = named_mesh(["atlas", "minis", "Leaf.local"]);
+    let _atlas = root.plugin("atlas-session", "idle");
+    let _minis = publish(&minis, &root, "minis-session");
+    let _leaf = publish(&leaf, &root, "leaf-session");
+    for name in ["minis", "Minis", "MINIS", "minis.local", "Minis.local", "MINIS.LOCAL"] {
+        assert_eq!(agents_on(&root, name), ["pi/minis-session"], "--machine {name}");
+    }
+    for name in ["Leaf.local", "leaf.local", "LEAF.LOCAL", "leaf", "Leaf", "LEAF"] {
+        assert_eq!(agents_on(&root, name), ["pi/leaf-session"], "--machine {name}");
+    }
+    // This machine answers to its own label the same way.
+    for name in ["atlas", "Atlas", "atlas.local"] {
+        assert_eq!(agents_on(&root, name), ["pi/atlas-session"], "--machine {name}");
+    }
+    let (ok, stdout, stderr) = run_cli(&root, &["agents", "--json", "--machine", "Minis.local"]);
+    assert!(ok, "{stderr}");
+    let rows: Value = serde_json::from_str(&stdout).unwrap();
+    let expected: Vec<Value> = root
+        .sessions()
+        .into_iter()
+        .filter(|row| row["machine_id"] == "minis")
+        .collect();
+    assert_eq!(expected.len(), 1, "{expected:?}");
+    assert_eq!(rows, json!(expected), "--machine changed the rows of agents --json");
+}
+
+#[test]
+fn an_unknown_machine_is_an_error_that_lists_the_known_ones() {
+    let [root, _minis, _leaf] = named_mesh(["atlas", "minis", "Leaf.local"]);
+    let commands: [&[&str]; 7] = [
+        &["agents", "--machine", "typo"],
+        &["status", "--machine", "typo"],
+        &["session", "list", "--machine", "typo"],
+        &["session", "add", "--name", "x", "--cwd", "/tmp", "--agent", "pi", "--machine", "typo"],
+        &["workspace", "list", "--machine", "typo"],
+        &["workspace", "add", "--name", "x", "--cwd", "/tmp", "--machine", "typo"],
+        &["workspace", "rm", "ws-x", "--machine", "typo"],
+    ];
+    for args in commands {
+        let (ok, stdout, stderr) = run_cli(&root, args);
+        assert!(!ok, "{args:?} exited 0 for an unknown machine (stdout {stdout:?})");
+        assert!(stdout.is_empty(), "{args:?} printed {stdout:?}");
+        assert!(stderr.contains("no machine named 'typo'"), "{args:?}: {stderr}");
+        assert_eq!(
+            listed_machines(&stderr, "known machines: "),
+            ["Leaf.local", "atlas", "minis"],
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_ambiguous_machine_names_its_candidates_and_an_exact_label_wins() {
+    let [root, plain, _dotted] = named_mesh(["atlas", "box", "Box.local"]);
+    let _session = publish(&plain, &root, "box-session");
+    for name in ["BOX", "Box", "box.local", "BOX.LOCAL"] {
+        let (ok, stdout, stderr) = run_cli(&root, &["agents", "--machine", name]);
+        assert!(!ok, "--machine {name} exited 0 (stdout {stdout:?})");
+        assert!(stdout.is_empty(), "--machine {name} printed {stdout:?}");
+        assert!(stderr.contains("ambiguous"), "--machine {name}: {stderr}");
+        assert_eq!(
+            listed_machines(&stderr, "candidates: "),
+            ["Box.local", "box"],
+            "--machine {name}: {stderr}"
+        );
+    }
+    assert_eq!(agents_on(&root, "box"), ["pi/box-session"]);
+    // A machine that is known but has no sessions is an ordinary empty result.
+    assert_eq!(agents_on(&root, "Box.local"), Vec::<String>::new());
+    let (ok, stdout, stderr) = run_cli(&root, &["session", "list", "--machine", "Box.local"]);
+    assert!(ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+}
+
+#[test]
+fn status_machine_resolves_names_like_agents() {
+    let [root, minis, _leaf] = named_mesh(["atlas", "minis", "Leaf.local"]);
+    // A status report names the socket of the daemon that produced it.
+    let socket_of = |name: &str| {
+        let (ok, stdout, stderr) = run_cli(&root, &["status", "--machine", name, "--json"]);
+        assert!(ok, "status --machine {name} failed: {stderr}");
+        serde_json::from_str::<Value>(&stdout).unwrap()["socket"].clone()
+    };
+    for name in ["minis", "Minis", "minis.local", "MINIS.LOCAL"] {
+        assert_eq!(socket_of(name), json!(minis.sock), "status --machine {name}");
+    }
+    for name in ["atlas", "Atlas.local"] {
+        assert_eq!(socket_of(name), json!(root.sock), "status --machine {name}");
+    }
+}
+
+
+/// A stand-in for the daemon's socket that answers every request with
+/// `reply`, a `list` reply as the daemon sends it. It shows the CLI rows that
+/// only a relay produces: owned by a device fingerprint, with no machine name.
+struct CannedDaemon {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl CannedDaemon {
+    fn new(fixture: &Fixture, reply: Value) -> Self {
+        let listener = common::bind_private_unix(&fixture.sock);
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let worker = thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                // BSD-derived systems inherit O_NONBLOCK from the listener.
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).is_err() {
+                    continue;
+                }
+                let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
+                let mut reply = reply.clone();
+                reply["id"] = request["id"].clone();
+                reply["ok"] = json!(true);
+                let mut out = &stream;
+                let _ = writeln!(out, "{reply}");
+            }
+        });
+        Self { stop, worker: Some(worker) }
+    }
+}
+
+impl Drop for CannedDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[test]
+fn agents_names_a_relayed_session_by_its_peer_label_or_a_short_fingerprint() {
+    let fixture = Fixture::new();
+    let peer = "ab".repeat(32);
+    let stranger = "cd".repeat(32);
+    // What the daemon lists when `minis` is a linked mesh peer, one of its
+    // sessions is known only through the relay, and another relayed session
+    // belongs to a device this machine has no link to.
+    let sessions = json!([
+        {"id":"pi/direct","name":"direct","harness":"pi","status":"idle","cwd":"/work","machine_id":"minis","machine_name":"minis"},
+        {"id":"pi/here","name":"here","harness":"pi","status":"busy","cwd":"/work"},
+        {"id":"pi/relayed","name":"relayed","harness":"pi","cwd":"/work","machine_id":peer},
+        {"id":"pi/stranger","name":"stranger","harness":"pi","cwd":"/work","machine_id":stranger}
+    ]);
+    let _daemon = CannedDaemon::new(
+        &fixture,
+        json!({
+            "sessions": sessions,
+            "machines": {"local":"alpha@host","label":"atlas","peers":[{"label":"minis","fingerprint":peer}]}
+        }),
+    );
+    let (ok, stdout, stderr) = run_cli(&fixture, &["agents"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout,
+        "pi/direct\tdirect\tidle\tminis\t/work\n\
+         pi/here\there\tbusy\tatlas\t/work\n\
+         pi/relayed\trelayed\t\tminis\t/work\n\
+         pi/stranger\tstranger\t\tcdcdcdcdcdcd\t/work\n"
+    );
+    for name in ["minis", "Minis.local", peer.as_str()] {
+        assert_eq!(agents_on(&fixture, name), ["pi/direct", "pi/relayed"], "--machine {name}");
+    }
+    for name in ["cdcdcdcdcdcd", stranger.as_str()] {
+        assert_eq!(agents_on(&fixture, name), ["pi/stranger"], "--machine {name}");
+    }
+    let (ok, stdout, stderr) = run_cli(&fixture, &["agents", "--machine", "typo"]);
+    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert_eq!(
+        stderr,
+        "pi-famulus: no machine named 'typo'; known machines: atlas, cdcdcdcdcdcd, minis\n"
+    );
+    // The rows themselves are printed as the daemon holds them.
+    let (ok, stdout, stderr) = run_cli(&fixture, &["agents", "--json"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), sessions);
+}
+
+#[test]
+fn a_label_this_machine_shares_with_a_peer_selects_the_peer() {
+    let fixture = Fixture::new();
+    let _daemon = CannedDaemon::new(
+        &fixture,
+        json!({
+            "sessions": [
+                {"id":"pi/far","name":"far","harness":"pi","status":"idle","cwd":"/work","machine_id":"minis","machine_name":"minis"},
+                {"id":"pi/here","name":"here","harness":"pi","status":"idle","cwd":"/work"}
+            ],
+            "machines": {"local":"alpha@host","label":"minis","peers":[{"label":"minis","fingerprint":"ab".repeat(32)}]}
+        }),
+    );
+    for name in ["minis", "Minis.local"] {
+        assert_eq!(agents_on(&fixture, name), ["pi/far"], "--machine {name}");
+    }
+    // This machine's own sessions are then reached by its identity.
+    assert_eq!(agents_on(&fixture, "alpha@host"), ["pi/here"]);
 }

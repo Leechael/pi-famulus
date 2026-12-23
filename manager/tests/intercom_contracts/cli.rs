@@ -916,3 +916,32 @@ fn mesh_import_root_from_stdin_requires_a_passphrase_file() {
         "mesh import-root unexpectedly started intercom"
     );
 }
+
+
+#[test]
+fn agents_outside_a_mesh_shows_a_dash_and_knows_only_this_machine() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let _session = fixture.plugin("solo", "idle");
+    let line = "pi/solo\tname-solo\tidle\t-\t/fixture/project\n";
+    let listed = fixture.run(&["agents"]);
+    assert_cli_ok(&listed);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), line);
+    let status = fixture.run(&["status", "--tools", "--json"]);
+    assert_cli_ok(&status);
+    let this = serde_json::from_slice::<Value>(&status.stdout).unwrap()["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The identity `status` reports for this machine selects it.
+    let own = fixture.run(&["agents", "--machine", &this]);
+    assert_cli_ok(&own);
+    assert_eq!(String::from_utf8_lossy(&own.stdout), line);
+    let unknown = fixture.run(&["agents", "--machine", "typo"]);
+    assert!(!unknown.status.success(), "an unknown machine exited 0");
+    assert!(unknown.stdout.is_empty(), "{}", String::from_utf8_lossy(&unknown.stdout));
+    assert_eq!(
+        String::from_utf8_lossy(&unknown.stderr),
+        format!("pi-famulus: no machine named 'typo'; known machines: {this}\n")
+    );
+}
