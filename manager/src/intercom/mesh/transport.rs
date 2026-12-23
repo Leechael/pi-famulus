@@ -2056,6 +2056,18 @@ async fn wait_install_gate() {
     }
 }
 
+/// Black-box tests stop a device between storing a credential and presenting
+/// it, for as long as the file that PI_FAMULUS_MESH_HOLD_PRESENT names exists.
+#[cfg(feature = "test-clock")]
+fn hold_presentation() {
+    let Ok(path) = std::env::var("PI_FAMULUS_MESH_HOLD_PRESENT") else {
+        return;
+    };
+    while Path::new(&path).exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 async fn handle_own_credential(rt: &Shared, v: &Value) {
     if v["v"] != 1 {
         return;
@@ -2073,7 +2085,7 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
     };
     let local = live.read().unwrap().clone();
     let now = rt.clock.now_ms();
-    let installed = tokio::task::spawn_blocking({
+    let _ = tokio::task::spawn_blocking({
         let rt = rt.clone();
         let live = live.clone();
         let dir = local.identity_dir().to_path_buf();
@@ -2104,14 +2116,16 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
                 }
                 state.mesh.wake.notify_waiters();
             }
-            Ok::<_, identity::IdentityError>(presentation)
+            #[cfg(feature = "test-clock")]
+            hold_presentation();
+            // Presented here and not after the await: the link that brought
+            // the credential may close meanwhile, which drops the caller, and
+            // the other peers are still owed what was installed.
+            broadcast_presentation(&rt, &presentation);
+            Ok::<_, identity::IdentityError>(())
         }
     })
     .await;
-    let Ok(Ok(presentation)) = installed else {
-        return;
-    };
-    broadcast_presentation(rt, &presentation);
 }
 
 async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value) {

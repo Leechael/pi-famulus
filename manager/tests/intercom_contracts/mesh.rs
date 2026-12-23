@@ -7059,6 +7059,72 @@ fn free_addrs<const N: usize>() -> [String; N] {
     })
 }
 
+/// A device presents a credential it has stored even when the link that
+/// brought the credential closes before it has been presented.
+#[test]
+fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let third = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &third, "third");
+    redeem_member(&root, &third);
+    let [addr_root] = free_addrs();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
+    let rt = mesh_rt();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr_third = listener.local_addr().unwrap();
+    configure_mesh(
+        &leaf,
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_third}'\n"
+        ),
+    );
+    // While the hold file exists, the leaf stops between storing a
+    // credential and presenting it.
+    let hold = leaf.root.join("hold-present");
+    root.start();
+    wait_listening(&root);
+    leaf.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_PRESENT", hold.to_str().unwrap())]);
+    wait_member(&leaf);
+    // The third machine, played by the test, is linked to the leaf.
+    let mut link = accept_dial(&rt, &listener, &third);
+    wait_peer_state(&root, "connected");
+    let before = ready_mesh(&leaf).not_after;
+
+    // Past the half-life of the leaf's credential the root sends a renewal.
+    // The leaf stores it and is held there.
+    fs::write(&hold, []).unwrap();
+    for fixture in [&leaf, &root] {
+        super::common::clock_request(
+            &fixture.root.join("manager"),
+            json!({"type":"clock_advance","ms":4 * 86_400_000_u64}),
+        );
+    }
+    let deadline = leaf.deadline(TIMEOUT);
+    while daemon_status(&leaf)["mesh"]["credentialNotAfter"].as_u64().unwrap_or(0) <= before {
+        assert!(deadline.alive(), "the renewal never reached the leaf: {}", daemon_status(&leaf));
+        leaf.tick_within(&deadline);
+        root.tick_within(&deadline);
+    }
+    let renewed = ready_mesh(&leaf);
+    assert!(renewed.not_after > before);
+
+    // The link to the root closes, and only then is the leaf let go.
+    root.stop();
+    let deadline = leaf.deadline(TIMEOUT);
+    while daemon_status(&leaf)["mesh"]["liveSockets"] != 1 {
+        assert!(deadline.alive(), "the link to the root stayed up: {}", daemon_status(&leaf));
+        leaf.tick_within(&deadline);
+    }
+    fs::remove_file(&hold).unwrap();
+    let wanted = test_b64(renewed.presentation.as_bytes());
+    rt.block_on(read_frame(&mut link, |frame| {
+        frame["type"] == "presentation" && frame["presentation"] == wanted.as_str()
+    }));
+}
+
 /// A device shows every peer the credential it holds. One that it receives
 /// while it is still opening a link is presented on that link too, although
 /// the handshake of the link began with the credential it had before.
