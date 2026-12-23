@@ -6970,3 +6970,77 @@ fn a_device_named_after_its_host_drops_a_trailing_dot_local() {
     fs::create_dir_all(configured.root.join("state")).unwrap();
     assert_eq!(created(&configured, &["mesh", "init"], "Cube.local"), "Desk.local");
 }
+
+fn device_fp(fixture: &Fixture) -> String {
+    fingerprint(ready_mesh(fixture).device.spki())
+}
+
+/// Store `name` in a root's registry for the device it knows as `known`. An
+/// earlier version stored any name a device joined under.
+fn store_registry_name(root: &Fixture, known: &str, name: &str) {
+    let path = root.root.join("state/mesh/mesh-registry.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let members = registry["members"].as_array_mut().unwrap();
+    let member = members.iter_mut().find(|member| member["name"] == known).unwrap();
+    member["name"] = json!(name);
+    fs::write(path, serde_json::to_vec(&registry).unwrap()).unwrap();
+}
+
+/// A name that moves the cursor up, clears the line and writes another.
+const FORGING_NAME: &str = "ghost\n\u{1b}[1A\u{1b}[2Kpi-famulus: nothing fits";
+
+#[test]
+fn a_listed_device_name_cannot_forge_or_hide_a_line() {
+    let root = Fixture::new();
+    provision_root(&root, "atlas");
+    // Members are added until two fingerprints begin with the same digit:
+    // that digit, as a device, fits both.
+    let mut members: Vec<(String, String)> = Vec::new();
+    let (forger, other) = loop {
+        let member = Fixture::new();
+        let name = format!("m{}", members.len());
+        join_from(&root, &member, &name);
+        redeem_member(&root, &member);
+        let fp = device_fp(&member);
+        if let Some((_, twin)) = members.iter().find(|(_, twin)| twin[..1] == fp[..1]) {
+            break ((name, fp.clone()), twin.clone());
+        }
+        members.push((name, fp));
+    };
+    store_registry_name(&root, &forger.0, FORGING_NAME);
+
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "revoke", &other[..1]]);
+    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(stderr.contains("ambiguous device"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "an escape sequence reached the terminal: {stderr:?}");
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr:?}");
+    let listed = format!("ghost[1A[2Kpi-famulus: nothing fits ({})", &forger.1[..12]);
+    assert!(stderr.contains(&listed), "{stderr:?}");
+    assert!(stderr.contains(&format!("({})", &other[..12])), "{stderr:?}");
+}
+
+#[test]
+fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
+    let root = Fixture::new();
+    let lower = Fixture::new();
+    let upper = Fixture::new();
+    provision_root(&root, "atlas");
+    for (member, name) in [(&lower, "twin"), (&upper, "Twin")] {
+        join_from(&root, member, name);
+        redeem_member(&root, member);
+    }
+    // A device name is matched without regard to case.
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "revoke", "twin"]);
+    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(stderr.contains("ambiguous device \"twin\""), "{stderr}");
+    let mut candidates = [
+        format!("twin ({})", &device_fp(&lower)[..12]),
+        format!("Twin ({})", &device_fp(&upper)[..12]),
+    ];
+    candidates.sort();
+    assert_eq!(listed_machines(&stderr, "candidates: "), candidates, "{stderr}");
+    // A fingerprint as it is listed names one of the two.
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "revoke", &device_fp(&upper)[..12]]);
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.trim(), format!("revoked {}", device_fp(&upper)));
+}

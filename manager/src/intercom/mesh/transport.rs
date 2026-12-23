@@ -3947,7 +3947,7 @@ async fn close_stream(stream: &mut (impl Sink<Message> + Unpin), code: CloseCode
     ).await;
 }
 
-fn sanitise_peer_name(name: &str) -> String {
+pub(super) fn sanitise_peer_name(name: &str) -> String {
     name.chars()
         .filter(|ch| !ch.is_control() && !is_format_char(*ch))
         .take(64)

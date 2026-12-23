@@ -1014,8 +1014,16 @@ impl RootAuthority {
             )),
             1 => Ok(matches.into_iter().next().unwrap().0),
             _ => Err(format!(
-                "ambiguous device {query:?} (matches {} members); specify the 64-hex fingerprint",
-                matches.len()
+                "ambiguous device {query:?}: pass a fingerprint; candidates: {}",
+                matches
+                    .iter()
+                    // A name is whatever its device joined under: it is
+                    // printed without anything that could redraw a terminal.
+                    .map(|(fp, name)| {
+                        format!("{} ({})", super::transport::sanitise_peer_name(name), &fp[..12])
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
         }
     }
