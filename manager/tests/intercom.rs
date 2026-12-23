@@ -1774,24 +1774,6 @@ fn publication_unpublish_restore_requires_fresh_registration() {
 }
 
 #[test]
-fn publication_restoring_rejects_inbound_until_fresh_registration() {
-    let mut fixture = Fixture::new();
-    fixture.start();
-    let target = fixture.plugin("target", "idle");
-    let mut admin = fixture.connect();
-    let mut inbound = fixture.connect();
-    let request =
-        json!({"op":"inbound","session":{"id":"target"},"body":"restoring must not forward"});
-    admin.ok(json!({"op":"session_unpublish","args":["pi/target"]}));
-    inbound.reject(request.clone(), "unpublished");
-    admin.ok(json!({"op":"session_restore","args":["pi/target"]}));
-    inbound.reject(request.clone(), "unpublished");
-    drop(target);
-    let _fresh = fixture.plugin("target", "idle");
-    inbound.ok(request);
-}
-
-#[test]
 fn publication_batch_validation_is_atomic_local_and_unbound_only() {
     let mut fixture = Fixture::new();
     fixture.start();

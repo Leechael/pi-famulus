@@ -88,8 +88,8 @@ impl Port {
         match self.origin {
             // A session's connection has the session ops and nothing else.
             // Before register, only registration and read-only lookups;
-            // spoofed origins (reply_to/inbound/session ops) are not
-            // available at all.
+            // spoofed origins (reply_to, session ops) are not available at
+            // all.
             PortOrigin::Manager { .. } => {
                 // `as` would name an arbitrary watcher; a manager connection
                 // only ever watches as its own bound session.
@@ -130,7 +130,7 @@ impl Port {
             }
         }
         if !self.bound.is_empty()
-            && ["send", "receipt", "subscribe_idle", "inbound"].contains(&op)
+            && ["send", "receipt", "subscribe_idle"].contains(&op)
             && self
                 .rt
                 .state
@@ -321,73 +321,6 @@ impl Port {
                     .await?;
                 Ok(result)
             }
-            "inbound" => {
-                if !req["session"].is_object() {
-                    return Ok(json!({}));
-                }
-                let raw = str_field(&req["session"], "id");
-                let id = if raw.starts_with("pi/") {
-                    raw.to_string()
-                } else {
-                    format!("pi/{raw}")
-                };
-                if self.rt.state.lock().unwrap().unpublished.contains_key(&id) {
-                    return Err("session is unpublished".into());
-                }
-                let mid = uuid::Uuid::new_v4().to_string();
-                let result = match self.rt.resolve_with_link(&id).await {
-                    Ok((_, None)) => Ok(json!({
-                        "type":"inbound",
-                        "message_id":mid,
-                        "status":"accepted"
-                    })),
-                    Ok((_, Some(_))) => {
-                        super::engine::call(
-                            &self.rt,
-                            json!({
-                                "type":"inbound",
-                                "message_id":mid,
-                                "session_id":id,
-                                "from":id,
-                                "body":req["body"].as_str().unwrap_or(""),
-                                "reply_to":req["reply_to"].as_str().unwrap_or("")
-                            }),
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                let status = match result {
-                    Ok(response)
-                        if response["type"] == "inbound"
-                            && response["message_id"] == mid
-                            && matches!(str_field(&response, "status"), "accepted" | "queued") =>
-                    {
-                        let status = str_field(&response, "status").to_string();
-                        self.rt.record_status(&mid, &status, true);
-                        status
-                    }
-                    // `{:?}` below: the session id is the caller's and the
-                    // error can quote a peer's reply. Neither may add a line.
-                    Ok(_) => {
-                        eprintln!(
-                            "intercom: inbound {mid} for {id:?} is unknown: the peer's acknowledgement is invalid"
-                        );
-                        "unknown".into()
-                    }
-                    Err(error) => {
-                        let status = if error.contains("not connected") {
-                            "unavailable"
-                        } else {
-                            "unknown"
-                        };
-                        self.rt.record_status(&mid, status, true);
-                        eprintln!("intercom: inbound {mid} for {id:?} is {status}: {error:?}");
-                        status.into()
-                    }
-                };
-                Ok(json!({"message_id":mid,"status":status}))
-            }
             "receipt" => {
                 let status = str_field(req, "status");
                 if !["read", "dropped"].contains(&status) || str_field(req, "message_id").is_empty()
@@ -537,17 +470,6 @@ impl Port {
                 let mut output = json!({"message_id":req["message_id"],"status":d.status,"updated_at":d.updated_at});
                 super::Runtime::add_message_provenance(d, &mut output);
                 Ok(output)
-            }
-            "session_name" => {
-                let row = self.rt.resolve(str_field(req, "to")).await?;
-                let id = str_field(&row, "id");
-                let name = str_field(req, "name");
-                if name.is_empty() {
-                    return Err("name required".into());
-                }
-                self.rt.native.rename(&row, name).await?;
-                self.rt.state.lock().unwrap().aliases.insert(id.into(), name.into());
-                Ok(json!({}))
             }
             "status" => {
                 let machine = str_field(req, "machine");

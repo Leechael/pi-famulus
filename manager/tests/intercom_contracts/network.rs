@@ -926,7 +926,7 @@ fn peer_replies(handler: &dyn Fn(&Value) -> Vec<Value>, value: &Value) -> Vec<Va
         .into_iter()
         .map(|mut reply| {
             let kind = reply["type"].as_str().unwrap_or("");
-            if matches!(kind, "send" | "idle_subscribe" | "idle_cancel" | "inbound") {
+            if matches!(kind, "send" | "idle_subscribe" | "idle_cancel") {
                 if reply["id"].as_str().unwrap_or("").is_empty() {
                     reply["id"] = value["id"].clone();
                 }
@@ -935,18 +935,6 @@ fn peer_replies(handler: &dyn Fn(&Value) -> Vec<Value>, value: &Value) -> Vec<Va
             reply
         })
         .collect()
-}
-
-fn publish_mesh_frame(tx: &mpsc::Sender<Value>, value: Value) {
-    if value["type"] == "send" {
-        let mut inbound = value.clone();
-        inbound["type"] = json!("inbound");
-        if inbound["session_id"].as_str().unwrap_or("").is_empty() {
-            inbound["session_id"] = inbound["to"].clone();
-        }
-        let _ = tx.send(inbound);
-    }
-    let _ = tx.send(value);
 }
 
 fn mesh_message_now_ms(manager_home: &std::path::Path) -> u64 {
@@ -1050,7 +1038,7 @@ pub(super) fn start_relay_options_env(
                                 return;
                             }
                         }
-                        publish_mesh_frame(&request_tx, value);
+                        let _ = request_tx.send(value);
                     }
                 }
                 let Ok(frame) = incoming.try_recv() else {
@@ -1065,7 +1053,7 @@ pub(super) fn start_relay_options_env(
                                         return;
                                     }
                                 }
-                                publish_mesh_frame(&request_tx, value);
+                                let _ = request_tx.send(value);
                             }
                         }
                         Ok(Err(_)) => return,

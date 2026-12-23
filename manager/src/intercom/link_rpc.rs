@@ -237,36 +237,6 @@ pub(super) async fn send_on(
         }
     }
 }
-pub async fn call(rt: &Runtime, mut req: Value) -> Result<Value, String> {
-    let to = {
-        let to = str_field(&req, "to");
-        if to.is_empty() {
-            str_field(&req, "session_id").to_string()
-        } else {
-            to.to_string()
-        }
-    };
-    if to.is_empty() {
-        return Err("not connected to peer".into());
-    }
-    let link_id = match rt.resolve_with_link(&to).await {
-        Ok((_, Some(link_id))) => link_id,
-        Ok((_, None)) => return Err("not connected to peer".into()),
-        Err(error) => return Err(error),
-    };
-    let inbound = req["type"] == "inbound";
-    if inbound && matches!(link_id, LinkId::Mesh(_)) {
-        req["type"] = json!("send");
-        if str_field(&req, "to").is_empty() {
-            req["to"] = json!(to);
-        }
-    }
-    let mut out = call_on_link(rt, link_id, req).await?;
-    if inbound {
-        out["type"] = json!("inbound");
-    }
-    Ok(out)
-}
 pub(super) async fn call_machine(rt: &Runtime, machine: &str, req: Value) -> Result<Value, String> {
     let link_id = {
         let state = rt.state.lock().unwrap();

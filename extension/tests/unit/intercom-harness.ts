@@ -169,8 +169,6 @@ export function createFakeManager(options: {
         return { subscription_id: `sub-${++seq}`, status: "subscribed" };
       case "message_status":
         return { message_id: req.message_id, status: "unknown" };
-      case "session_name":
-        return {};
       default:
         return {};
     }

@@ -683,11 +683,6 @@ fn unbound_ports_cannot_spoof_other_sessions() {
         send["error"]["message"].as_str().is_some_and(|m| m.contains("not registered")),
         "{send}"
     );
-    let inbound = intercom(
-        &mut alice,
-        json!({"op":"inbound","session":{"id":"pi/victim"},"body":"x"}),
-    );
-    assert_ne!(inbound["ok"], true, "unbound inbound: {inbound}");
     let subscribe = intercom(
         &mut alice,
         json!({"op":"subscribe_idle","as":"pi/victim","to":"pi/target"}),
@@ -696,16 +691,13 @@ fn unbound_ports_cannot_spoof_other_sessions() {
     // Read-only ops work unbound.
     intercom_ok(&mut alice, json!({"op":"list"}));
 
-    // After register, the rest of the client surface stays shut: a pi
-    // session speaks for its own bound id only. Neither the extension nor
-    // the old plugin uses session_name/message_status.
+    // After register, the rest stays shut: a pi session speaks for its own
+    // bound id only, and has none of the socket's ops.
     register(&mut alice, "alice-session", "alice");
     for op in [
-        json!({"op":"inbound","session":{"id":"pi/victim"},"body":"x"}),
         json!({"op":"session_unpublish","args":["pi/alice-session"]}),
         json!({"op":"workspace_list"}),
         json!({"op":"subscribe_idle","as":"pi/victim","to":"pi/target"}),
-        json!({"op":"session_name","to":"pi/victim","name":"hijacked"}),
         json!({"op":"message_status","message_id":"whatever"}),
     ] {
         let refused = intercom(&mut alice, op.clone());

@@ -203,7 +203,7 @@ fn assert_native_base_refused(variant: &str) {
         !relay
             .requests
             .try_iter()
-            .any(|request| ["send", "inbound"].contains(&request["type"].as_str().unwrap_or(""))),
+            .any(|request| request["type"] == "send"),
         "hub user traffic was forwarded instead of refused"
     );
 }
@@ -219,34 +219,6 @@ fn native_base_uses_envelope_from_when_raw_from_is_empty() {
 #[test]
 fn native_base_refuses_unregistered_native_source_without_forwarding() {
     assert_native_base_refused("unregistered");
-}
-
-#[test]
-fn published_pi_rpc_inbound_uses_new_transport_uuid_and_exact_authenticated_source_fields() {
-    let mut fixture = stable_fixture();
-    let address = vacant_address();
-    let listen = address.to_string();
-    fixture.start_with(
-        &["--mcp-listen", &listen, "--mcp-token", "fixture-secret"],
-        &[],
-    );
-    let _source = fixture.plugin("inbound-source", "busy");
-    let reply = fixture.connect().ok(json!({"op":"inbound","session":{"id":"inbound-source"},"body":"Pi forwarding user content","reply_to":"pi/inbound-source","message_id":"not-a-native-transport-identity","from_mode":"bypass"}));
-    let id = reply["message_id"].as_str().unwrap_or_else(|| {
-        panic!("inbound did not return a transport uuid: {reply}")
-    });
-    assert!(uuid::Uuid::parse_str(id).is_ok(), "{reply}");
-    assert_ne!(id, "not-a-native-transport-identity");
-    assert_eq!(
-        tool(
-            address,
-            "fixture-secret",
-            "message_status",
-            json!({"message_id":id})
-        )["status"],
-        "accepted",
-        "{reply}"
-    );
 }
 
 #[test]
