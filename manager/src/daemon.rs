@@ -601,7 +601,10 @@ async fn serve(
                 }
             },
             Some(request) = supervision_rx.recv(), if shutdown_task.is_none() => {
-                if request.reload {
+                // A home that waits for another home's bridge tries again here.
+                let waiting = intercom.is_none()
+                    && bridge_error.as_deref() == Some(crate::intercom::BRIDGE_ELSEWHERE);
+                if request.reload || waiting {
                     if let Some(current) = intercom.take() {
                         crate::intercom::carry_dedup(current.shutdown_for_handover().await);
                     }
@@ -3548,7 +3551,7 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
             let disabled = crate::intercom::bridge_off_on_purpose(&error);
             MessagingStatus {
                 state: if disabled { "inactive" } else { "unavailable" }.into(),
-                error: if disabled { String::new() } else { error },
+                error: crate::intercom::bridge_error_shown(&error).to_string(),
                 ..Default::default()
             }
         }
@@ -4147,12 +4150,20 @@ fn encode_ok_value(id: &str, body: &serde_json::Value) -> OutFrame {
 /// purpose (the harness switch, Windows), anything else is an outage the
 /// extension retries.
 fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
-    let error = state.lock().unwrap().intercom_error.clone();
+    let (error, supervision) = {
+        let st = state.lock().unwrap();
+        (st.intercom_error.clone(), st.supervision.clone())
+    };
     let message = error
         .lock()
         .unwrap()
         .clone()
         .unwrap_or_else(|| "bridge not running".to_string());
+    if message == crate::intercom::BRIDGE_ELSEWHERE {
+        // The home that had the bridge may be gone. Sessions ask every few
+        // seconds while they have no messaging, so asking is the retry.
+        let _ = supervision.send(SupervisionRequest { reload: false, reply: None });
+    }
     let disabled = crate::intercom::bridge_off_on_purpose(&message);
     encode_error(
         id,

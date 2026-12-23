@@ -572,3 +572,112 @@ fn a_corrupt_mesh_identity_is_still_a_failure() {
     );
     assert!(!out.stdout.contains("ok    messaging bridge"), "{}", out.stdout);
 }
+
+// ---------------------------------------------------------------------------
+// One bridge per user
+// ---------------------------------------------------------------------------
+
+const BRIDGE_ELSEWHERE: &str = "another pi-famulus home of this user runs the messaging bridge";
+
+/// Homes that configure no socket share the per-user default socket, and one
+/// daemon holds it. A second home's daemon is not broken: its bridge is off
+/// on purpose, says why, and starts by itself once the first daemon is gone.
+#[test]
+fn a_second_home_waits_for_the_bridge_and_gets_it_when_the_first_home_stops() {
+    let first = empty_home("home1");
+    let second = empty_home("home2");
+    // One per-user runtime directory for both homes, as on a real machine.
+    let runtime = runtime_dir(&first);
+    let _first_daemon = start_daemon(&first, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut one = current_session(&first, "one-session");
+    assert_eq!(register(&mut one, "one-session", "one")["ok"], true);
+
+    let _second_daemon = start_daemon(&second, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut two = current_session(&second, "two-session");
+    let refused = register(&mut two, "two-session", "two");
+    assert_ne!(refused["ok"], true, "{refused}");
+    assert_eq!(refused["error"]["code"], "E_INTERCOM_DISABLED", "{refused}");
+    assert!(
+        refused["error"]["message"].as_str().is_some_and(|m| m.contains(BRIDGE_ELSEWHERE)),
+        "{refused}"
+    );
+    let status = status_json(&second);
+    assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+    assert!(
+        status["messaging"]["error"].as_str().is_some_and(|e| e.contains(BRIDGE_ELSEWHERE)),
+        "{status}"
+    );
+    assert_eq!(status["network"]["enabled"], false, "{status}");
+    let out = doctor(&second);
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .lines()
+            .any(|line| line.starts_with("warn  messaging bridge: ") && line.contains(BRIDGE_ELSEWHERE)),
+        "{}",
+        out.stdout
+    );
+    // The home that has the bridge is not disturbed.
+    assert_eq!(intercom(&mut one, json!({"op":"list"}))["ok"], true);
+
+    // The first home's daemon stops. Nothing reloads the second one: its
+    // session keeps asking, as the extension does every few seconds.
+    drop(one);
+    let out = run_cli(&first.path, &["shutdown"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let registered = poll_until(Duration::from_secs(20), || {
+        let answer = register(&mut two, "two-session", "two");
+        (answer["ok"] == true).then_some(answer)
+    })
+    .expect("the second home never got the bridge");
+    assert_eq!(registered["session_id"], "pi/two-session", "{registered}");
+    let mut three = current_session(&second, "three-session");
+    assert_eq!(register(&mut three, "three-session", "three")["ok"], true);
+    let sent = intercom(
+        &mut two,
+        json!({"op":"send","to":"pi/three-session","body":"hello","reply_to":"pi/two-session"}),
+    );
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    assert_eq!(frame(&mut three, "deliver")["body"], "hello");
+    let status = status_json(&second);
+    assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+    assert!(status["messaging"].get("error").is_none(), "{status}");
+}
+
+/// Only the per-user default socket is shared on purpose. A socket the config
+/// names and that something else already listens on is a failure, as before.
+#[test]
+fn a_configured_socket_that_is_in_use_is_still_a_failure() {
+    let first = bridge_home("sock1", json!({}));
+    let _first_daemon = start_daemon(&first, &[]);
+    let mut one = current_session(&first, "one-session");
+    assert_eq!(register(&mut one, "one-session", "one")["ok"], true);
+
+    let second = empty_home("sock2");
+    fs::write(
+        second.path.join("config.json"),
+        json!({"messaging": {"sock": first.path.join("i.sock"), "stateDir": second.path.join("state")}})
+            .to_string(),
+    )
+    .unwrap();
+    let _second_daemon = start_daemon(&second, &[]);
+    let mut two = current_session(&second, "two-session");
+    let refused = register(&mut two, "two-session", "two");
+    assert_eq!(refused["error"]["code"], "E_INTERCOM_UNAVAILABLE", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("intercom socket already in use")),
+        "{refused}"
+    );
+    let status = status_json(&second);
+    assert_eq!(status["messaging"]["state"], "unavailable", "{status}");
+    let out = doctor(&second);
+    assert_eq!(out.status.code(), Some(1), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("FAIL  messaging bridge: intercom socket already in use"),
+        "{}",
+        out.stdout
+    );
+}

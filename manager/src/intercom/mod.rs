@@ -63,7 +63,26 @@ pub fn bridge_config(home: &std::path::Path) -> Result<Config, String> {
 /// as `inactive` / `E_INTERCOM_DISABLED` with no error; a failure is
 /// `unavailable` / `E_INTERCOM_UNAVAILABLE` and carries its reason.
 pub fn bridge_off_on_purpose(bridge_error: &str) -> bool {
-    bridge_error.starts_with("disabled by") || bridge_error == NO_BRIDGE_ON_WINDOWS
+    bridge_error.starts_with("disabled by")
+        || bridge_error == NO_BRIDGE_ON_WINDOWS
+        || bridge_error == BRIDGE_ELSEWHERE
+}
+/// Why a home has no bridge while another home of the same user runs it.
+/// Homes that set no `sock` share the per-user default socket, and one daemon
+/// holds it: there is one bridge per user there. The home without it is not
+/// broken. It shows this reason, and it tries again whenever one of its
+/// sessions asks for messaging (`daemon::encode_bridge_down`).
+pub const BRIDGE_ELSEWHERE: &str =
+    "another pi-famulus home of this user runs the messaging bridge; this home gets it when that one stops";
+/// What a status shows as its error while no bridge runs: nothing for a
+/// bridge that is switched off (harness, Windows), the reason when another
+/// home has it, the failure otherwise.
+pub fn bridge_error_shown(bridge_error: &str) -> &str {
+    if bridge_error != BRIDGE_ELSEWHERE && bridge_off_on_purpose(bridge_error) {
+        ""
+    } else {
+        bridge_error
+    }
 }
 /// Whether a mesh that is not running for `mesh_reason` is simply a machine
 /// with no mesh identity, no relay and no mesh peers configured. Its sessions
@@ -196,7 +215,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
         local_only: cfg.local_only,
         name,
         machine,
-        error: if disabled { String::new() } else { bridge_error.to_string() },
+        error: bridge_error_shown(bridge_error).to_string(),
         mesh: Some(crate::proto::MeshDetailStatus {
             state: "inactive".into(),
             reason,
@@ -783,6 +802,12 @@ impl Runtime {
 }
 pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Running, String> {
     cfg.validate()?;
+    // One bridge per user on the default socket: while another home's daemon
+    // answers there, this home starts none and writes nothing.
+    let shared_sock = cfg.sock == Config::default().sock;
+    if shared_sock && localrpc::answers(&cfg.sock).await {
+        return Err(BRIDGE_ELSEWHERE.into());
+    }
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
     let identity = Identity::load(&cfg.state_dir)?;
@@ -855,7 +880,10 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             mesh: Default::default(),
         }),
     });
-    let (listener, socket_identity) = localrpc::bind(&runtime.cfg.sock).await?;
+    let (listener, socket_identity) = localrpc::bind(&runtime.cfg.sock).await.map_err(|error| {
+        // Another home took the socket since the check above.
+        if shared_sock && error == localrpc::IN_USE { BRIDGE_ELSEWHERE.to_string() } else { error }
+    })?;
     let rt = runtime.clone();
     let mut tasks = vec![tokio::spawn(async move {
         localrpc::serve(rt, listener).await;
@@ -2107,13 +2135,16 @@ mod tests {
         for (error, off, state) in [
             (format!("disabled by {DISABLE_ENV}"), true, "inactive"),
             (NO_BRIDGE_ON_WINDOWS.to_string(), true, "inactive"),
+            (BRIDGE_ELSEWHERE.to_string(), true, "inactive"),
             ("intercom socket already in use".to_string(), false, "unavailable"),
             ("parse config.json messaging: unknown field".to_string(), false, "unavailable"),
         ] {
             assert_eq!(bridge_off_on_purpose(&error), off, "{error}");
             let status = offline_network_status(&home, &error);
             assert_eq!(status.state, state, "{error}");
-            assert_eq!(status.error, if off { "" } else { error.as_str() }, "{error}");
+            // Switched off shows nothing; "another home has it" shows why.
+            let shown = if off && error != BRIDGE_ELSEWHERE { "" } else { error.as_str() };
+            assert_eq!(status.error, shown, "{error}");
             assert!(!status.enabled, "no bridge is running: {error}");
         }
         std::fs::remove_dir_all(home).unwrap();

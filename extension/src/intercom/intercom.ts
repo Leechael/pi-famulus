@@ -475,7 +475,9 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     }
   }
 
-  const BRIDGE_DISABLED = "cross-session messaging is disabled on this machine";
+  // E_INTERCOM_DISABLED: the daemon runs no bridge on purpose. One sentence for the three ways that happens.
+  const BRIDGE_DISABLED =
+    "cross-session messaging is off in the running pi-famulus daemon: it is an older daemon (`pi-famulus upgrade` replaces it), another pi-famulus home of this user runs the messaging bridge, or it was started with PI_FAMULUS_NO_INTERCOM";
 
   function reportReceipt(messageId: string, status: "read" | "dropped") {
     // Best effort: with the bridge down the receipt is lost and the sender
