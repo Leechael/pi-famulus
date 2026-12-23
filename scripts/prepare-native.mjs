@@ -86,6 +86,24 @@ export function assertBinaryArch(binary, platform) {
   throw new Error(`unsupported OS for binary arch check: ${platform.os}`);
 }
 
+/**
+ * The entry `npm pack --json` prints for the one package it packed. npm up to
+ * 11 prints an array of entries, npm 12 an object that maps each package name
+ * to its entry; the entries are the same. Anything else, such as no output or
+ * no entry, is an error that shows what npm printed.
+ */
+export function packedEntry(stdout) {
+  let parsed;
+  try { parsed = JSON.parse(stdout); } catch { /* not JSON: reported below */ }
+  const entries = Array.isArray(parsed) ? parsed : Object.values(parsed !== null && typeof parsed === 'object' ? parsed : {});
+  const [entry] = entries;
+  assert.ok(
+    entries.length === 1 && entry !== null && typeof entry === 'object' && typeof entry.filename === 'string' && Array.isArray(entry.files),
+    `npm pack --json must print one packed package with its filename and files, got: ${JSON.stringify(String(stdout).slice(0, 300))}`,
+  );
+  return entry;
+}
+
 export function prepareNative(root, platform, destination, { cross = false } = {}) {
   const p = PLATFORMS.find(p => p.id === platform);
   assert.ok(p, `unsupported platform: ${platform}`);
@@ -118,7 +136,7 @@ export function prepareNative(root, platform, destination, { cross = false } = {
   }
   destination = resolve(destination);
   mkdirSync(destination, { recursive: true });
-  const [pack] = JSON.parse(npmSync(['pack', '--json', '--pack-destination', destination], { cwd: join(root, p.directory), encoding: 'utf8' }));
+  const pack = packedEntry(npmSync(['pack', '--json', '--pack-destination', destination], { cwd: join(root, p.directory), encoding: 'utf8' }));
   assert.equal(pack.name, p.name);
   assert.equal(pack.version, version);
   assert.ok(pack.files.some(f => f.path === p.binary && f.size > 0), 'packed artifact must contain native binary');
