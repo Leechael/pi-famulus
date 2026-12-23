@@ -171,3 +171,67 @@ fn reload_messaging_applies_changes_without_restarting_daemon() {
     assert_eq!(status["pid"], pid_before);
     assert_eq!(status["messaging"]["name"], "reloaded-node", "{status}");
 }
+
+/// `mesh status --json` of a running fixture daemon.
+fn mesh_status(fixture: &Fixture) -> Value {
+    let output = fixture.run(&["mesh", "status", "--json"]);
+    assert_cli_ok(&output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn on_loopback(addr: &Value) -> bool {
+    addr.as_str()
+        .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 7447)
+}
+
+/// A user's daemon with no `mesh.listen` binds `0.0.0.0:7447`, tells its
+/// peers every address of the machine on that port, and they dial them. A
+/// fixture daemon must not: on a developer's machine those addresses are the
+/// live daemon. The test environment names its listen address instead
+/// (`hermetic::MESH_LISTEN`), so it binds, advertises and is dialled on
+/// loopback only, and sends no beacons.
+#[test]
+fn a_fixture_daemon_without_a_listen_address_stays_on_loopback() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    super::mesh::provision_root(&root, "rooty");
+    super::mesh::join_from(&root, &leaf, "leaf");
+    // Neither configuration names a listen address.
+    super::mesh::configure_mesh(&root, "");
+    root.start();
+    let listening = super::mesh::wait_listening(&root);
+    assert!(on_loopback(&json!(listening)), "the root listens on {listening}");
+    assert!(on_loopback(&mesh_status(&root)["mesh"]["advertised_addrs"][0]), "{}", mesh_status(&root));
+    super::mesh::configure_mesh(
+        &leaf,
+        &format!("[mesh]\n[[mesh.peers]]\naddress = '{listening}'\n"),
+    );
+    leaf.start();
+    super::mesh::wait_peer_state(&leaf, "connected");
+    super::mesh::wait_peer_state(&root, "connected");
+    for fixture in [&root, &leaf] {
+        // Once the two have told each other where they listen, each knows
+        // an address to dial the other at.
+        let deadline = fixture.deadline(TIMEOUT);
+        let status = loop {
+            let status = mesh_status(fixture);
+            if status["peers"][0]["all_addrs"].as_array().is_some_and(|addrs| !addrs.is_empty()) {
+                break status;
+            }
+            assert!(deadline.alive(), "no address recorded for the peer: {status}");
+            fixture.tick_within(&deadline);
+        };
+        let mesh = &status["mesh"];
+        assert_eq!(mesh["listen"], common::hermetic::MESH_LISTEN, "{status}");
+        assert_eq!(mesh["lan_discovery"], "off", "{status}");
+        let advertised = mesh["advertised_addrs"].as_array().unwrap();
+        assert!(!advertised.is_empty() && advertised.iter().all(on_loopback), "{status}");
+        for peer in status["peers"].as_array().unwrap() {
+            let dialled = peer["address"].as_str().is_some_and(str::is_empty)
+                || on_loopback(&peer["address"]);
+            let known = peer["all_addrs"].as_array().unwrap();
+            assert!(dialled && known.iter().all(|row| on_loopback(&row["addr"])), "{status}");
+        }
+    }
+}

@@ -192,6 +192,17 @@ impl Fixture {
             }
         }
         camel_keys(&mut messaging);
+        // Fixture daemons stay on loopback: an address of one of the
+        // machine's interfaces would be bound, advertised or dialled there.
+        let mesh = &messaging["mesh"];
+        let peers = mesh["peers"].as_array().into_iter().flatten().map(|peer| &peer["address"]);
+        for addr in std::iter::once(&mesh["listen"]).chain(peers) {
+            let socket = addr.as_str().and_then(|addr| addr.parse::<std::net::SocketAddr>().ok());
+            assert!(
+                socket.is_none_or(|socket| socket.ip().is_loopback()),
+                "fixture mesh address {addr} is not on loopback"
+            );
+        }
         let manager = self.root.join("manager");
         fs::create_dir_all(&manager).unwrap();
         fs::write(
