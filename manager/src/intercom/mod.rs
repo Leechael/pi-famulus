@@ -829,8 +829,12 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             leftover.join(", ")
         );
     }
-    if cfg.leftover_enabled() {
-        eprintln!("intercom: messaging.enabled ignored: messaging is always on");
+    match cfg.leftover_enabled() {
+        Some(true) => eprintln!("intercom: messaging.enabled ignored: messaging is always on"),
+        Some(false) => eprintln!(
+            "intercom: messaging.enabled=false read as localOnly: this machine stays off the mesh and relay"
+        ),
+        None => {}
     }
     let host = config::hostname();
     let name = if cfg.name.is_empty() {
@@ -1587,8 +1591,10 @@ impl Runtime {
         if !leftover.is_empty() {
             report["legacyRelayIgnored"] = json!(leftover);
         }
-        if self.cfg.leftover_enabled() {
-            report["legacyEnabledIgnored"] = json!(true);
+        match self.cfg.leftover_enabled() {
+            Some(true) => report["legacyEnabledIgnored"] = json!(true),
+            Some(false) => report["legacyEnabledFalseAsLocalOnly"] = json!(true),
+            None => {}
         }
         report
     }
@@ -2091,7 +2097,7 @@ mod tests {
     #[test]
     fn the_default_config_carries_no_enabled_key() {
         let def = Config::default();
-        assert!(!def.leftover_enabled());
+        assert!(def.leftover_enabled().is_none());
         let cfg = serde_json::to_value(&def).unwrap();
         assert!(cfg.get("enabled").is_none());
     }

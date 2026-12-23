@@ -322,11 +322,21 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
     assert!(!unused(&out), "{}", out.stdout);
     assert!(out.stdout.contains("ok    messaging config: "), "{}", out.stdout);
 
+    // `true` does nothing. `false` is not a switch either: it is read as
+    // `localOnly: true`, and each surface says which of the two it found.
+    let local_only = |out: &CliOut| {
+        out.stdout.lines().any(|line| {
+            line.starts_with("warn  messaging config: \"enabled\": false")
+                && line.contains("\"localOnly\": true")
+                && line.contains("delete the key")
+        })
+    };
     for (name, value) in [("left1", false), ("left2", true)] {
         let home = bridge_home(name, json!({"enabled": value}));
         let out = run_cli(&home.path, &["doctor"], Duration::from_secs(15));
         assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
-        assert!(unused(&out), "enabled={value}: {}", out.stdout);
+        assert_eq!(unused(&out), value, "enabled={value}: {}", out.stdout);
+        assert_eq!(local_only(&out), !value, "enabled={value}: {}", out.stdout);
         assert!(!out.stdout.contains("effective_enabled"), "{}", out.stdout);
 
         let _daemon = start_daemon(&home, &[]);
@@ -335,7 +345,13 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
         let out = run_cli(&home.path, &["status", "--tools", "--json"], Duration::from_secs(15));
         assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
         let report: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.stdout));
-        assert_eq!(report["legacyEnabledIgnored"], true, "enabled={value}: {report}");
+        let (set, unset) = if value {
+            ("legacyEnabledIgnored", "legacyEnabledFalseAsLocalOnly")
+        } else {
+            ("legacyEnabledFalseAsLocalOnly", "legacyEnabledIgnored")
+        };
+        assert_eq!(report[set], true, "enabled={value}: {report}");
+        assert!(report.get(unset).is_none(), "enabled={value}: {report}");
     }
 
     let clean_daemon = start_daemon(&clean, &[]);
@@ -680,4 +696,69 @@ fn a_configured_socket_that_is_in_use_is_still_a_failure() {
         "{}",
         out.stdout
     );
+}
+
+// ---------------------------------------------------------------------------
+// A leftover `enabled: false`
+// ---------------------------------------------------------------------------
+
+/// `enabled: false` was written when the key was the switch. Reading it as
+/// "ignored" would put a machine that has a mesh identity on the network by
+/// upgrading alone, so it is read as `localOnly: true`: messaging runs, local
+/// sessions reach each other, nothing listens. Deleting the key joins the mesh.
+#[test]
+fn a_leftover_enabled_false_keeps_a_machine_with_a_mesh_identity_off_the_network() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap().to_string();
+    drop(free);
+    let mesh = json!({"listen": listen, "lanDiscovery": false});
+    let home = bridge_home("offmesh", json!({"enabled": false, "mesh": mesh}));
+    let out = run_cli(&home.path, &["mesh", "init", "--name", "kept-local"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let _daemon = start_daemon(&home, &[]);
+    let mut alice = current_session(&home, "alice-session");
+    let mut bob = current_session(&home, "bob-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+    assert_eq!(register(&mut bob, "bob-session", "bob")["ok"], true);
+    let sent = intercom(
+        &mut alice,
+        json!({"op":"send","to":"pi/bob-session","body":"ping","reply_to":"pi/alice-session"}),
+    );
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    assert_eq!(frame(&mut bob, "deliver")["body"], "ping");
+
+    let status = status_json(&home);
+    assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+    assert_eq!(status["messaging"]["mesh_state"], "localOnly", "{status}");
+    assert!(
+        std::net::TcpStream::connect(&listen).is_err(),
+        "the mesh listener is bound on {listen}"
+    );
+    let out = doctor(&home);
+    assert!(
+        out.stdout.lines().any(|line| {
+            line.starts_with("warn  messaging config: \"enabled\": false")
+                && line.contains("\"localOnly\": true")
+                && line.contains("delete the key")
+        }),
+        "{}",
+        out.stdout
+    );
+
+    // The key deleted: the same machine joins its mesh.
+    fs::write(
+        home.path.join("config.json"),
+        json!({"messaging": {
+            "mesh": mesh, "sock": home.path.join("i.sock"), "stateDir": home.path.join("state"),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out = run_cli(&home.path, &["reload"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert!(
+        poll_true(Duration::from_secs(15), || std::net::TcpStream::connect(&listen).is_ok()),
+        "the mesh listener never came up on {listen}"
+    );
+    assert_eq!(status_json(&home)["messaging"]["state"], "active");
 }

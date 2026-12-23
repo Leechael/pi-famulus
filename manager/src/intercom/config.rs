@@ -12,8 +12,9 @@ fn default_true() -> bool {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
     /// The former on/off switch. Accepted so that a config.json written for
-    /// it still loads, and never read as a switch: messaging is always on
-    /// (see [`Config::leftover_enabled`]).
+    /// it still loads, and never read as a switch: messaging is always on.
+    /// `true` does nothing; `false` is loaded as `local_only` (see
+    /// [`Config::load`] and [`Config::leftover_enabled`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     pub server: String,
@@ -381,14 +382,15 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
 }
 
 /// What `config get|set messaging.enabled` answers.
-pub const ENABLED_KEY_REMOVED: &str = "messaging.enabled was removed: messaging is always on, \
-     and an \"enabled\" key left in config.json is ignored";
+pub const ENABLED_KEY_REMOVED: &str = "messaging.enabled was removed: messaging is always on. \
+     An \"enabled\" key left in config.json is not a switch: true is ignored, \
+     false is read as \"localOnly\": true";
 
 impl Config {
-    /// `enabled` is set in the file. It turns nothing on or off; `doctor`
-    /// and the bridge's status report say so, like the leftover relay keys.
-    pub fn leftover_enabled(&self) -> bool {
-        self.enabled.is_some()
+    /// The value of an `enabled` left in the file. Neither value is a switch;
+    /// `doctor` and the bridge's status report say what each one does.
+    pub fn leftover_enabled(&self) -> Option<bool> {
+        self.enabled
     }
 
     pub fn effective_mesh_listen(&self) -> &str {
@@ -524,6 +526,10 @@ impl Config {
             c.state_dir = v.clone();
         }
         c.local_only |= opts.local_only;
+        // `enabled: false` was the off switch. There is no off state now, and
+        // ignoring the key would put a machine that has a mesh identity or a
+        // relay on the network by upgrading alone. It keeps the machine local.
+        c.local_only |= c.enabled == Some(false);
         if c.sock.is_relative() || c.state_dir.is_relative() {
             let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
             if c.sock.is_relative() {
@@ -1162,11 +1168,34 @@ mod tests {
         ] {
             let config: Config = serde_json::from_value(value.clone())
                 .unwrap_or_else(|error| panic!("{value}: {error}"));
-            assert_eq!(config.leftover_enabled(), leftover, "{value}");
+            assert_eq!(config.leftover_enabled().is_some(), leftover, "{value}");
             // Leftover relay keys are a separate list.
             assert!(config.leftover_relay_keys().is_empty(), "{value}");
         }
-        assert!(!Config::default().leftover_enabled());
+        assert!(Config::default().leftover_enabled().is_none());
+    }
+
+    #[test]
+    fn a_leftover_enabled_false_loads_as_local_only_and_true_changes_nothing() {
+        let opts = crate::intercom::cli::Options::without_overrides();
+        for (messaging, local_only) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"enabled": true}), false),
+            (serde_json::json!({"enabled": null}), false),
+            (serde_json::json!({"enabled": false}), true),
+            (serde_json::json!({"enabled": false, "localOnly": false}), true),
+            (serde_json::json!({"enabled": true, "localOnly": true}), true),
+        ] {
+            let dir = crate::relay::tests::TempDir::new();
+            std::fs::write(
+                dir.0.join("config.json"),
+                serde_json::json!({ "messaging": messaging }).to_string(),
+            )
+            .unwrap();
+            let config = Config::load(&dir.0, &opts).unwrap();
+            assert_eq!(config.local_only, local_only, "{messaging}");
+            assert_eq!(config.effective_mesh_listen().is_empty(), local_only, "{messaging}");
+        }
     }
 
     #[test]
