@@ -3,7 +3,7 @@
  * instance adopts the runtime (manager connection, subagents, monitors) the
  * old one parked, while quit and session replacement still tear it down.
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -228,6 +228,27 @@ describe("extension across /reload", () => {
     offReconnectSpy.mockRestore();
     intervalSpy.mockRestore();
     clearSpy.mockRestore();
+  });
+
+  // Not on Windows: the manager runs no bridge there, so nothing auto-enables.
+  it.skipIf(process.platform === "win32")("registers messaging on a machine that joined the mesh, with no messaging.enabled", async () => {
+    const before = fakePi();
+    await loadExtension(before.api);
+    expect(before.tools).not.toContain("SendMessage");
+    expect(before.commands.has("rename")).toBe(false);
+    // What `pi-famulus mesh join` leaves in the messaging state directory; the
+    // manager runs messaging from then on (has_mesh_identity in identity.rs).
+    const stateDir = join(home, "messaging");
+    mkdirSync(join(stateDir, "mesh"), { recursive: true });
+    writeFileSync(join(stateDir, "mesh", "mesh-membership.bin"), "x");
+    try {
+      const joined = fakePi();
+      await loadExtension(joined.api);
+      expect(joined.tools).toEqual(expect.arrayContaining(["SendMessage", "ListSessions"]));
+      expect(joined.commands.has("rename")).toBe(true);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   it("does not replay unknown finished shells after a same-version reload", async () => {
