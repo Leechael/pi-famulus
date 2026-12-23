@@ -505,9 +505,11 @@ fn exec_upgrade_keeps_restored_tasks_when_intercom_cannot_restart() {
     let task = manager.request_ok(json!({"type":"start","kind":"shell","command":"sleep 60","cwd":fixture.root,"env":{},"run_in_background":true}));
     let task_id = task["task_id"].clone();
     let task_pid = task["pid"].as_u64().unwrap() as u32;
-    // The new image reloads the device identity; an unreadable one fails
-    // intercom startup there and only there.
-    fs::write(fixture.root.join("state/device.json"), b"not json").unwrap();
+    // The new image prepares the bridge's state directory again; a path
+    // that is not a directory fails intercom startup there and only there.
+    let state = fixture.root.join("state");
+    fs::remove_dir_all(&state).unwrap();
+    fs::write(&state, b"not a directory").unwrap();
     let output = common::run_cli(
         &fixture.root.join("manager"),
         &["upgrade"],
@@ -528,6 +530,11 @@ fn exec_upgrade_keeps_restored_tasks_when_intercom_cannot_restart() {
     let mut manager =
         common::Conn::new(UnixStream::connect(fixture.root.join("manager/manager.sock")).unwrap());
     assert_eq!(manager.hello_ext("restore-degraded")["pid"], pid);
+    let status = manager.request_ok(json!({"type":"status"}));
+    assert_eq!(
+        status["messaging"]["state"], "unavailable",
+        "the bridge restarted after all: {status}"
+    );
     assert!(
         common::pid_alive(task_pid),
         "restored task process was killed"

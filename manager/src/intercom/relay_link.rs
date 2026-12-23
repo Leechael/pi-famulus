@@ -863,14 +863,6 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
         return;
     }
     match (r.authority, r.proof) {
-        (Authority::Relay, None) if matches!(r.status.as_str(), "held" | "queued" | "expired") => {
-            rt.record(
-                "relay_status",
-                &r.message_id,
-                &binding.to_session,
-                &r.status,
-            );
-        }
         (Authority::Recipient, Some(proof))
             if manifest::strict_base64(&proof)
                 .is_ok_and(|proof| binding.verify(&spki, &r.status, &proof).is_ok()) =>
@@ -886,12 +878,6 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
             ) {
                 return;
             }
-            rt.record(
-                "relay_receipt",
-                &r.message_id,
-                &binding.to_session,
-                &r.status,
-            );
             let route = {
                 let state = rt.state.lock().unwrap();
                 state
@@ -912,7 +898,7 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
                 } else {
                     // CLI and Codex origins have no receipt push session. The
                     // verified recipient proof still advances their status.
-                    let advanced = if let Some(delivery) = rt
+                    if let Some(delivery) = rt
                         .state
                         .lock()
                         .unwrap()
@@ -922,14 +908,9 @@ async fn project(rt: &Runtime, h: &Handle, r: crate::relay::wire::ReceiptPush) {
                             Arc::ptr_eq(&delivery.token, &token)
                                 && delivery.outbound_link.is_none()
                                 && delivery.target == binding.to_session
-                        }) {
+                        })
+                    {
                         delivery.consider(&r.status, true, rt.clock.now_ms());
-                        true
-                    } else {
-                        false
-                    };
-                    if advanced {
-                        rt.record("receipt", &r.message_id, &binding.to_session, &r.status);
                     }
                 }
             }

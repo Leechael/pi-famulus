@@ -139,20 +139,42 @@ fn list_and_send_without_a_daemon_never_open_a_network_connection() {
 }
 
 #[test]
-fn inspection_without_discovery_fails_without_starting_a_separate_service() {
+fn message_without_a_daemon_fails_without_starting_one() {
     let fixture = Fixture::new();
-    for args in [vec!["events", "--messaging"], vec!["message", "missing-message"]] {
-        let output = fixture.run(&args);
-        assert!(
-            !output.status.success(),
-            "unwired inspection unexpectedly fabricated history"
-        );
-        let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
-        assert!(
-            error.contains("inspect") || error.contains("discovery"),
-            "wrong inspection failure: {error}"
-        );
-    }
+    let output = fixture.run(&["message", "missing-message"]);
+    assert!(!output.status.success(), "message answered with no daemon to ask");
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("client daemon is not running"),
+        "wrong no-daemon failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.sock.exists());
+}
+
+/// `events` reads the task event log. The messaging event log that
+/// `--messaging` once selected is gone, and the flag with it: the parser
+/// refuses it like any other flag it does not know.
+#[test]
+fn events_refuses_the_removed_messaging_flag() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["events", "--messaging"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("unexpected argument '--messaging'"), "{error}");
+    assert!(error.contains("Usage: pi-famulus events"), "{error}");
+
+    let help = fixture.run(&["events", "--help"]);
+    assert_cli_ok(&help);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--follow"), "{text}");
+    assert!(!text.contains("messaging"), "{text}");
     assert!(!fixture.sock.exists());
 }
 
@@ -167,8 +189,8 @@ fn empty_codex_hook_is_a_side_effect_free_noop() {
     );
     assert!(!fixture.sock.exists());
     assert!(
-        !fixture.root.join("state/device.json").exists(),
-        "empty hook must not create device identity"
+        !fixture.root.join("state").exists(),
+        "empty hook must not create bridge state"
     );
 }
 
@@ -216,7 +238,7 @@ fn service_print_keeps_original_macos_only_boundary_without_side_effects() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("macOS"));
     assert_eq!(fs::read(fixture.root.join("client.toml")).unwrap(), before);
     assert!(!fixture.sock.exists());
-    assert!(!fixture.root.join("state/device.json").exists());
+    assert!(!fixture.root.join("state").exists());
 }
 
 #[cfg(target_os = "macos")]

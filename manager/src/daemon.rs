@@ -4177,9 +4177,8 @@ fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
 }
 
 /// The running bridge restarts when its configuration changed and also when
-/// the loaded identity changed: `device.json`-only updates (re-enrollment, a
-/// new identity) never touch the configuration file, but the bridge's device
-/// id came from the identity loaded at start.
+/// the mesh identity on disk changed: `mesh init`, `join` and `leave` never
+/// touch the configuration file, but the bridge loaded its identity at start.
 fn bridge_stale(
     current: &crate::intercom::Running,
     fresh: &crate::intercom::config::Config,
@@ -4187,8 +4186,7 @@ fn bridge_stale(
     if current.config() != fresh {
         return true;
     }
-    identity_changed_since(&current.runtime.identity, &fresh.state_dir)
-        || mesh_identity_changed(current, &fresh.state_dir)
+    mesh_identity_changed(current, &fresh.state_dir)
 }
 
 fn mesh_identity_changed(
@@ -4196,15 +4194,6 @@ fn mesh_identity_changed(
     state_dir: &std::path::Path,
 ) -> bool {
     current.runtime.mesh_identity_changed(state_dir)
-}
-fn identity_changed_since(
-    current: &crate::intercom::config::Identity,
-    state_dir: &std::path::Path,
-) -> bool {
-    match crate::intercom::config::Identity::load(state_dir) {
-        Ok(loaded) => loaded.device_id != current.device_id,
-        Err(_) => false,
-    }
 }
 /// Makes the bridge's Supervised-only capabilities match the leases held
 /// now, and describes the bridge for a lease holder. Becoming Supervised
@@ -5611,40 +5600,5 @@ mod tests {
         assert!(!e.record.queued);
         assert_eq!(e.record.end_reason.as_deref(), Some("spawn-failed"));
         let _ = std::fs::remove_dir_all(&home);
-    }
-}
-
-#[cfg(test)]
-mod intercom_bridge_tests {
-    use super::identity_changed_since;
-
-    #[test]
-    fn bridge_staleness_detects_device_json_only_identity_changes() {
-        let dir = std::env::temp_dir().join(format!(
-            "famulus-ident-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let enrolled = crate::intercom::config::Identity {
-            device_id: uuid::Uuid::new_v4().to_string(),
-        };
-        enrolled.save(&dir).unwrap();
-        assert!(
-            !identity_changed_since(&enrolled, &dir),
-            "an unchanged device.json must not restart the bridge"
-        );
-        // Re-enrollment rotates the device id in device.json alone; the
-        // configuration file never changes.
-        let rotated = crate::intercom::config::Identity {
-            device_id: uuid::Uuid::new_v4().to_string(),
-        };
-        rotated.save(&dir).unwrap();
-        assert!(
-            identity_changed_since(&enrolled, &dir),
-            "a device.json-only identity change must reload the bridge"
-        );
-        assert!(!identity_changed_since(&rotated, &dir));
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

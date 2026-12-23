@@ -803,7 +803,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::intercom::{
-        config::{Config, Identity},
+        config::Config,
         native::Native,
         Push, Runtime, Session,
     };
@@ -822,7 +822,6 @@ mod tests {
                 ..Config::default()
             },
             clock: crate::clock::Clock::default(),
-            identity: Identity::default(),
             machine: "receipt-retry-fixture".into(),
             stop: watch::channel(false).0,
             closing: watch::channel(false).0,
@@ -846,8 +845,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: HashSet::new(),
                 aliases: HashMap::new(),

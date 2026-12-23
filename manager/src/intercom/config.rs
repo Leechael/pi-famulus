@@ -28,7 +28,11 @@ pub struct Config {
     pub mcp_allow_non_loopback: bool,
     pub remote_messages: String,
     pub local_only: bool,
-    pub event_log_size: usize,
+    /// The size of the bridge's former in-memory event log. Accepted so that
+    /// a config.json written for it still loads, and never read (see
+    /// [`Config::leftover_event_log_size`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_log_size: Option<usize>,
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshConfig>,
@@ -273,7 +277,7 @@ impl Default for Config {
             mcp_allow_non_loopback: false,
             remote_messages: "allow".into(),
             local_only: false,
-            event_log_size: 4096,
+            event_log_size: None,
             endpoints: Vec::new(),
             mesh: None,
             relay: None,
@@ -393,6 +397,12 @@ impl Config {
         self.enabled
     }
 
+    /// Whether an `eventLogSize` is left in the file. The bridge keeps no
+    /// event log; `doctor` and the bridge's status report say so.
+    pub fn leftover_event_log_size(&self) -> bool {
+        self.event_log_size.is_some()
+    }
+
     pub fn effective_mesh_listen(&self) -> &str {
         if self.local_only {
             return "";
@@ -509,23 +519,9 @@ impl Config {
         if c.state_dir == Self::default().state_dir {
             c.state_dir = home.join("messaging");
         }
-        for (v, target) in [
-            (&opts.name, &mut c.name),
-            (&opts.mcp_listen, &mut c.mcp_listen),
-            (&opts.mcp_token, &mut c.mcp_token),
-            (&opts.remote_messages, &mut c.remote_messages),
-        ] {
-            if let Some(v) = v {
-                *target = v.clone();
-            }
-        }
         if let Some(v) = &opts.sock {
             c.sock = v.clone();
         }
-        if let Some(v) = &opts.state_dir {
-            c.state_dir = v.clone();
-        }
-        c.local_only |= opts.local_only;
         // `enabled: false` was the off switch. There is no off state now, and
         // ignoring the key would put a machine that has a mesh identity or a
         // relay on the network by upgrading alone. It keeps the machine local.
@@ -582,40 +578,6 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Identity {
-    pub device_id: String,
-}
-impl Identity {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        private_dir(dir)?;
-        let path = dir.join("device.json");
-        if !path.exists() {
-            let v = Self {
-                device_id: uuid::Uuid::new_v4().to_string(),
-            };
-            let tmp = dir.join(format!(".device-{}", uuid::Uuid::new_v4()));
-            private_write(&tmp, &serde_json::to_vec(&v).map_err(|e| e.to_string())?)?;
-            let result = std::fs::hard_link(&tmp, &path);
-            let _ = std::fs::remove_file(&tmp);
-            if let Err(e) = result {
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(e.to_string());
-                }
-            }
-        }
-        let v: Self = serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        uuid::Uuid::parse_str(&v.device_id).map_err(|_| "invalid device_id".to_string())?;
-        Ok(v)
-    }
-    pub fn save(&self, dir: &Path) -> Result<(), String> {
-        private_dir(dir)?;
-        let tmp = dir.join(format!(".device-{}", uuid::Uuid::new_v4()));
-        private_write(&tmp, &serde_json::to_vec(self).map_err(|e| e.to_string())?)?;
-        std::fs::rename(&tmp, dir.join("device.json")).map_err(|e| e.to_string())
-    }
-}
 pub const MCP_TOKEN_FILE: &str = "mcp-token";
 /// The MCP bearer token used when none is configured: generated once, kept
 /// owner-only in the state directory, and reused across restarts so client
@@ -717,35 +679,6 @@ mod tests {
             serde_json::from_value::<Config>(wire).unwrap(),
             Config::default()
         );
-    }
-
-    #[test]
-    fn legacy_device_identity_fields_are_ignored_and_not_resaved() {
-        let dir = std::env::temp_dir().join(format!(
-            "famulus-device-identity-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        private_dir(&dir).unwrap();
-        let device_id = uuid::Uuid::new_v4().to_string();
-        private_write(
-            &dir.join("device.json"),
-            serde_json::to_string(&serde_json::json!({
-                "device_id": device_id,
-                "tenant_id": "legacy-tenant",
-                "credential": "legacy-credential",
-                "server": "https://relay.invalid"
-            }))
-            .unwrap()
-            .as_bytes(),
-        )
-        .unwrap();
-        let identity = Identity::load(&dir).unwrap();
-        assert_eq!(identity.device_id, device_id);
-        identity.save(&dir).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("device.json")).unwrap()).unwrap();
-        assert_eq!(saved, serde_json::json!({"device_id":device_id}));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1173,6 +1106,32 @@ mod tests {
             assert!(config.leftover_relay_keys().is_empty(), "{value}");
         }
         assert!(Config::default().leftover_enabled().is_none());
+    }
+
+    #[test]
+    fn an_event_log_size_is_accepted_and_reported_as_leftover() {
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"eventLogSize": 4096})).unwrap();
+        assert!(config.leftover_event_log_size());
+        assert!(config.leftover_enabled().is_none());
+        assert!(config.leftover_relay_keys().is_empty());
+        assert!(!Config::default().leftover_event_log_size());
+        let written = serde_json::to_value(Config::default()).unwrap();
+        assert!(written.get("eventLogSize").is_none(), "{written}");
+        // `null` is an unset key, as it is for `enabled` and `relay`: there
+        // is no value to call ignored.
+        let unset: Config =
+            serde_json::from_value(serde_json::json!({"eventLogSize": null, "enabled": null}))
+                .unwrap();
+        assert!(!unset.leftover_event_log_size());
+        assert!(unset.leftover_enabled().is_none());
+        // What never was a size is still refused.
+        for value in [serde_json::json!("big"), serde_json::json!(-1), serde_json::json!(1.5)] {
+            let error =
+                serde_json::from_value::<Config>(serde_json::json!({"eventLogSize": value}))
+                    .unwrap_err();
+            assert!(error.to_string().contains("invalid"), "{value}: {error}");
+        }
     }
 
     #[test]

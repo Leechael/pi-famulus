@@ -355,12 +355,11 @@ impl Port {
                         self.rt.record_status(&mid, &status, true);
                         status
                     }
+                    // `{:?}` below: the session id is the caller's and the
+                    // error can quote a peer's reply. Neither may add a line.
                     Ok(_) => {
-                        self.rt.record(
-                            "error",
-                            &mid,
-                            &id,
-                            "protocol error: invalid inbound acknowledgement",
+                        eprintln!(
+                            "intercom: inbound {mid} for {id:?} is unknown: the peer's acknowledgement is invalid"
                         );
                         "unknown".into()
                     }
@@ -371,7 +370,7 @@ impl Port {
                             "unknown"
                         };
                         self.rt.record_status(&mid, status, true);
-                        self.rt.record("error", &mid, &id, &error);
+                        eprintln!("intercom: inbound {mid} for {id:?} is {status}: {error:?}");
                         status.into()
                     }
                 };

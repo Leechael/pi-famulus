@@ -1,5 +1,5 @@
 use super::liveness::{self, Liveness};
-use super::{config::Config, str_field, Shared};
+use super::{str_field, Shared};
 use hmac::{Hmac, Mac};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
@@ -1595,82 +1595,6 @@ fn tools() -> Vec<Value> {
     tools.sort_by(|a, b| str_field(a, "name").cmp(str_field(b, "name")));
     tools
 }
-fn inspect_config(c: &Config) -> Result<(String, String), String> {
-    let bytes = std::fs::read(c.state_dir.join("inspect.json"))
-        .map_err(|e| format!("inspection discovery: {e}"))?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let url = str_field(&v, "url");
-    let token = str_field(&v, "token");
-    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    if !parsed
-        .host_str()
-        .is_some_and(|host| localhost_host(&format!("{host}:0")))
-        || parsed.scheme() != "http"
-        || token.is_empty()
-    {
-        return Err("invalid local inspection capability".into());
-    }
-    Ok((url.into(), token.into()))
-}
-pub async fn inspect_message(c: &Config, id: &str) -> Result<(), String> {
-    let (url, token) = inspect_config(c)?;
-    let mut url = reqwest::Url::parse(&url).map_err(|e| e.to_string())?;
-    url.path_segments_mut()
-        .map_err(|_| "invalid URL")?
-        .extend(["v1", "messages", id]);
-    let client = super::config::http_client()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
-    let v: Value = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    super::cli::print_json(&v);
-    Ok(())
-}
-pub async fn inspect_events(c: &Config, mut since: u64, follow: bool) -> Result<(), String> {
-    loop {
-        let (url, token) = inspect_config(c)?;
-        let client = super::config::http_client()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
-        let v: Value = client
-            .get(format!("{url}/v1/events"))
-            .query(&[("since", since.to_string()), ("limit", "1000".into())])
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        for event in v.as_array().into_iter().flatten() {
-            let seq = event["seq"].as_u64().ok_or("invalid inspection sequence")?;
-            if seq <= since {
-                return Err("inspection sequence did not increase".into());
-            }
-            since = seq;
-            super::cli::print_json(event);
-        }
-        if !follow {
-            return Ok(());
-        }
-        tokio::select! {_=tokio::signal::ctrl_c()=>return Ok(()),_=tokio::time::sleep(Duration::from_millis(250))=>{}}
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1979,38 +1903,5 @@ mod tests {
             send["description"],
             "Send a message to another agent session over intercom"
         );
-    }
-
-    #[test]
-    fn inspection_discovery_accepts_bracketed_ipv6_loopback_only() {
-        let dir = std::env::temp_dir().join(format!("intercom-inspect-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let cfg = Config {
-            state_dir: dir.clone(),
-            ..Config::default()
-        };
-        let check = |url: &str| {
-            std::fs::write(
-                dir.join("inspect.json"),
-                json!({"url":url,"token":"t"}).to_string(),
-            )
-            .unwrap();
-            inspect_config(&cfg)
-        };
-        for url in [
-            "http://[::1]:4100",
-            "http://127.0.0.1:4100",
-            "http://localhost:4100",
-        ] {
-            assert_eq!(check(url).unwrap().0, url);
-        }
-        for url in [
-            "http://[2001:db8::1]:4100",
-            "http://192.0.2.1:4100",
-            "https://[::1]:4100",
-        ] {
-            assert!(check(url).is_err(), "{url}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

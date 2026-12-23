@@ -1,11 +1,9 @@
-#![allow(dead_code)] // The relay-path adapter is M2 slice 4b.
-
 use super::mesh::identity::{self, DeviceIdentity};
 use hpke::{
     kem::{X25519HkdfSha256, XWing},
     Deserializable, Kem as KemTrait, Serializable,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub(crate) const SUITE_X25519: u16 = 0x0001;
 pub(crate) const SUITE_XWING: u16 = 0x0002;
@@ -36,6 +34,7 @@ pub(crate) enum KemPrivateKey {
 }
 
 impl KemPrivateKey {
+    #[cfg(test)]
     pub(crate) fn suite(&self) -> u16 {
         match self {
             Self::X25519(_) => SUITE_X25519,
@@ -159,10 +158,6 @@ impl VerifiedPrekey {
         &self.public_key
     }
 
-    pub(crate) fn not_before_ms(&self) -> u64 {
-        self.not_before_ms
-    }
-
     pub(crate) fn not_after_ms(&self) -> u64 {
         self.not_after_ms
     }
@@ -215,30 +210,6 @@ struct PrivatePrekey {
     announcement: Vec<u8>,
 }
 
-/// Serialized retained-key state. Debug is deliberately redacted and the owned
-/// bytes are zeroized on drop, including decode errors. This cannot erase
-/// copies made by filesystems, allocators, crash dumps, or caller I/O buffers.
-struct ZeroizingSerialized<T: AsMut<[u8]>>(T);
-
-impl<T: AsMut<[u8]>> ZeroizingSerialized<T> {
-    fn new(bytes: T) -> Self {
-        Self(bytes)
-    }
-
-    fn as_bytes(&self) -> &[u8]
-    where
-        T: AsRef<[u8]>,
-    {
-        self.0.as_ref()
-    }
-}
-
-impl<T: AsMut<[u8]>> Drop for ZeroizingSerialized<T> {
-    fn drop(&mut self) {
-        self.0.as_mut().zeroize();
-    }
-}
-
 pub(crate) struct SecretStateBytes(Zeroizing<Vec<u8>>);
 
 impl SecretStateBytes {
@@ -287,35 +258,6 @@ impl PrekeyRing {
             self.reusable_current(device, trusted_root_spki, Some(credential), effective_now)
         {
             return Ok(current.announcement.clone());
-        }
-        self.rotate_new(
-            device,
-            credential,
-            effective_now,
-            credential_validity.not_after_ms,
-        )
-    }
-
-    pub(crate) fn rotate_for_credential_renewal(
-        &mut self,
-        device: &DeviceIdentity,
-        credential: &[u8],
-        trusted_root_spki: &[u8],
-        now_ms: u64,
-    ) -> Result<Vec<u8>, PrekeyError> {
-        let effective_now = self.observe_and_prune(now_ms);
-        let credential_validity =
-            verify_local_credential(device, credential, trusted_root_spki, effective_now)?;
-        let desired_not_after = effective_now
-            .checked_add(PREKEY_LIFETIME_MS)
-            .ok_or(PrekeyError::InvalidValidity)?
-            .min(credential_validity.not_after_ms);
-        if let Some(current) =
-            self.reusable_current(device, trusted_root_spki, Some(credential), effective_now)
-        {
-            if current_covers(current, desired_not_after) {
-                return Ok(current.announcement.clone());
-            }
         }
         self.rotate_new(
             device,
@@ -488,6 +430,8 @@ impl PrekeyRing {
             .map(|entry| entry.announcement.as_slice())
     }
 
+    /// The retained key for a prekey id, whenever the envelope was made.
+    #[cfg(test)]
     pub(crate) fn key_for_open(
         &mut self,
         suite: u16,
@@ -685,10 +629,6 @@ fn retention_deadline(prekey_not_after_ms: u64) -> u64 {
         .saturating_add(QUEUE_TTL_MS)
         .saturating_add(CLOCK_SKEW_MS)
         .saturating_add(CLOCK_SKEW_MS)
-}
-
-fn current_covers(entry: &PrivatePrekey, desired_not_after: u64) -> bool {
-    entry.not_after_ms >= desired_not_after
 }
 
 struct CredentialValidity {
@@ -1569,7 +1509,7 @@ mod tests {
             )
             .unwrap();
         let rotated = ring
-            .rotate_for_credential_renewal(
+            .current_or_rotate(
                 &initialized.device,
                 renewed.as_bytes(),
                 initialized.authority.root_spki(),
@@ -1606,7 +1546,7 @@ mod tests {
             .issue_for(initialized.device.spki(), now, PREKEY_LIFETIME_MS / 2)
             .unwrap();
         let returned = ring
-            .rotate_for_credential_renewal(
+            .current_or_rotate(
                 &initialized.device,
                 renewed.as_bytes(),
                 initialized.authority.root_spki(),

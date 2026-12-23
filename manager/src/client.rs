@@ -1110,6 +1110,12 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                 ),
                 None => {}
             }
+            if mcfg.leftover_event_log_size() {
+                r.warn(
+                    "messaging config",
+                    "\"eventLogSize\" is set and ignored: the bridge keeps no event log (remove the key from config.json)",
+                );
+            }
             Some(mcfg.state_dir.join("mesh"))
         }
         Err(e) => {

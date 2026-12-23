@@ -3604,7 +3604,6 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
-    rt.record("receipt", mid, reporter, status);
 }
 
 fn sanitise_label(name: &str) -> String {
@@ -3805,7 +3804,7 @@ fn mesh_log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{sanitise_label, sanitise_peer_name, teardown, Shared};
-    use crate::intercom::config::{Config, Identity};
+    use crate::intercom::config::Config;
     use crate::intercom::link::LinkId;
     use crate::intercom::{Runtime, State};
     use std::sync::{Arc, Mutex};
@@ -3825,14 +3824,11 @@ mod tests {
     }
 
     fn runtime() -> Shared {
-        use std::collections::{HashMap, HashSet, VecDeque};
+        use std::collections::{HashMap, HashSet};
         Arc::new(Runtime {
             persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
-            identity: Identity {
-                device_id: uuid::Uuid::new_v4().to_string(),
-            },
             machine: "deadlock-fixture".into(),
             stop: tokio::sync::watch::channel(false).0,
             closing: tokio::sync::watch::channel(false).0,
@@ -3856,8 +3852,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: HashSet::new(),
                 aliases: HashMap::new(),
@@ -4358,10 +4352,6 @@ mod tests {
                 })).await;
                 let state = rt.state.lock().unwrap();
                 assert_eq!(state.messages["mid"].status, status, "origin={origin:?}");
-                let event = state.events.back().expect("receipt event missing");
-                assert_eq!(event["kind"], "receipt");
-                assert_eq!(event["message_id"], "mid");
-                assert_eq!(event["status"], status);
             }
         }
     }

@@ -223,9 +223,11 @@ async fn root_revocation_preserves_endpoint_post_evidence_and_rejects_receipts()
         status: "delivered".into(), authority: Authority::Recipient,
         proof: Some(recipient_proof),
     }).await;
-    assert!(!rt.state.lock().unwrap().events.iter().any(|event| {
-        event["kind"] == "relay_receipt" && event["message_id"] == recipient_binding.message_id
-    }));
+    assert_eq!(
+        settled_proof(&cfg, &recipient_binding.message_id),
+        0,
+        "a revoked recipient's receipt was stored"
+    );
 
     let finish = crate::intercom::relay_link::endpoint::deliver(
         &rt,
