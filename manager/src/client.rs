@@ -333,10 +333,12 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
 
 /// How many peers a reconnect applies to, and how many of them are
 /// connected. The daemon lists a row for every address it dials, so a device
-/// is one peer however many rows it has: they share its fingerprint, and an
-/// address where nobody has answered yet stands for itself. Rows that
-/// nothing dials are left out: this machine's own address (`self`), and a
-/// device with neither a link nor an address, which only it can bring back.
+/// is one peer however many rows it has: they share its fingerprint. A
+/// configured address has none until it answers; it belongs to the device
+/// whose rows list it, and stands for itself when the peer book has recorded
+/// it for nobody. Rows that nothing dials are left out: this machine's own
+/// address (`self`), and a device with neither a link nor an address, which
+/// only it can bring back.
 fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
     let mut peers = std::collections::BTreeMap::new();
     for row in rows {
@@ -344,11 +346,16 @@ fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
         if row.state == "self" || (!connected && row.address.is_empty()) {
             continue;
         }
-        let device = if row.fingerprint.is_empty() {
-            row.address.clone()
+        let fingerprint = if row.fingerprint.is_empty() {
+            rows.iter()
+                .find(|other| {
+                    !other.fingerprint.is_empty() && other.all_addrs.iter().any(|known| known.addr == row.address)
+                })
+                .map(|owner| owner.fingerprint.as_str())
         } else {
-            row.fingerprint.to_ascii_lowercase()
+            Some(row.fingerprint.as_str())
         };
+        let device = fingerprint.map_or_else(|| row.address.clone(), str::to_ascii_lowercase);
         *peers.entry(device).or_insert(false) |= connected;
     }
     (peers.len(), peers.values().filter(|connected| **connected).count())
@@ -1363,7 +1370,7 @@ mod attach_only_tests {
 #[cfg(test)]
 mod reconnect_tests {
     use super::reconnect_summary;
-    use crate::proto::{NetworkStatusOk, PeerDetailStatus, RelayDetailStatus};
+    use crate::proto::{NetworkStatusOk, PeerAddrInfo, PeerDetailStatus, RelayDetailStatus};
 
     const NOTHING: &str = "nothing to reconnect: no mesh peer to dial and no relay is configured";
 
@@ -1432,6 +1439,27 @@ mod reconnect_tests {
         // Two addresses that no device has answered at are two peers to dial.
         let unidentified = [("", "10.0.0.8:7447", "backoff"), ("", "10.0.0.9:7447", "connecting")];
         assert_eq!(line(&unidentified, None).unwrap(), "reconnect requested for 2 mesh peers (0 connected)");
+    }
+
+    /// `mesh peers add` configures an address with no fingerprint. Once the
+    /// device there is in the peer book, each of its rows lists the address.
+    #[test]
+    fn a_configured_address_counts_with_the_device_recorded_at_it() {
+        let row = |fingerprint: &str, address: &str, state: &str| PeerDetailStatus {
+            fingerprint: fingerprint.into(),
+            address: address.into(),
+            state: state.into(),
+            all_addrs: ["10.0.0.2:7447", "192.168.1.2:7447"]
+                .iter()
+                .map(|addr| PeerAddrInfo { addr: addr.to_string(), source: "handshake".into(), last_seen_ms: 1 })
+                .collect(),
+            ..Default::default()
+        };
+        let peers = vec![row("", "10.0.0.2:7447", "backoff"), row("aa", "192.168.1.2:7447", "connected-outbound")];
+        assert_eq!(
+            reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() })).unwrap(),
+            "reconnect requested for 1 mesh peer (1 connected)"
+        );
     }
 
     /// The daemon takes the request whenever a relay section exists, but it
