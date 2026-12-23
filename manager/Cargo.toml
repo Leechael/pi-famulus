@@ -96,6 +96,10 @@ name = "protocol"
 required-features = ["test-clock"]
 
 [[test]]
+name = "relay_conformance"
+required-features = ["test-clock"]
+
+[[test]]
 name = "startup_retry"
 required-features = ["test-clock"]
 

@@ -2158,16 +2158,11 @@ fn h1b_every_test_spawn_goes_through_common_command() {
                 scan(root, &p, hits);
             } else if p.extension().is_some_and(|x| x == "rs") {
                 let text = std::fs::read_to_string(&p).unwrap();
-                // The frozen Go adapter's unqualified Command resolves to
-                // the facade in relay_conformance.rs, not std's constructor.
-                let go_facade = p == root.join("relay_conformance/go.rs")
-                    && text.lines().any(|line| line == "use std::process::{Child, Command, Output, Stdio};");
                 for (i, line) in text.lines().enumerate() {
-                    if line.match_indices(concat!("Command", "::new(")).any(|(start, _)| {
-                        !(go_facade && !line[..start].trim_end().ends_with(':')
-                            || p == root.join("common/command.rs")
-                                && line.trim() == concat!("let mut cmd = Command", "::new(program);"))
-                    }) {
+                    // The one constructor call there may be: the guard's own.
+                    let guard = p == root.join("common/command.rs")
+                        && line.trim() == concat!("let mut cmd = Command", "::new(program);");
+                    if line.contains(concat!("Command", "::new(")) && !guard {
                         hits.push(format!("{}:{}: {}", p.display(), i + 1, line.trim()));
                     }
                 }

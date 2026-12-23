@@ -296,8 +296,8 @@ impl RelayUnderTest for RustRelay {
     }
 
     async fn advance_clock(&mut self, duration: Duration) {
-        // Reopen the same Store just as the Go adapter restarts its server;
-        // advance virtual time instead of editing queued rows' deadlines.
+        // Restart the listener on the same Store with a later virtual time,
+        // instead of editing queued rows' deadlines.
         let listener = self.listener.take().unwrap();
         let now = listener.now() + u64::try_from(duration.as_millis()).unwrap();
         listener.stop().await;
