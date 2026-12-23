@@ -598,15 +598,35 @@ impl Runtime {
         if !["idle", "exited", "unavailable", "expired"].contains(&status) {
             return;
         }
-        let record = {
+        let ended = {
             let mut state = self.state.lock().unwrap();
-            terminal(&mut state.subscriptions, id, status, self.clock.now_ms())
+            self.end_idle(&mut state, id, status)
         };
-        if let Some(record) = record {
-            self.dispatch_idle(id, record).await;
+        if let Some((record, route)) = ended {
+            self.dispatch_idle(id, record, route).await;
         }
     }
-    async fn dispatch_idle(&self, id: &str, record: Idle) {
+    /// Ends a pending subscription with `status` and takes the route its
+    /// native watcher is answered on, both under the caller's state lock.
+    /// Route pruning keeps only the routes of pending subscriptions, so a
+    /// route left in place until `dispatch_idle` could be pruned first and
+    /// the watcher would never hear that its target went idle.
+    pub(super) fn end_idle(
+        &self,
+        state: &mut State,
+        id: &str,
+        status: &str,
+    ) -> Option<(Idle, Option<native::IdleReturn>)> {
+        let record = terminal(&mut state.subscriptions, id, status, self.clock.now_ms())?;
+        let route = self.native.take_idle_return(id, &record);
+        Some((record, route))
+    }
+    pub(super) async fn dispatch_idle(
+        &self,
+        id: &str,
+        record: Idle,
+        route: Option<native::IdleReturn>,
+    ) {
         if record.superseded {
             return;
         }
@@ -623,7 +643,9 @@ impl Runtime {
         } else if record.native {
             // Native peers own their own 12h timer. The adapter may release its
             // reverse route on expired but must not put it on the native wire.
-            let _ = self.native.idle_notice(id, &record.status).await;
+            if let Some(route) = route {
+                let _ = self.native.send_idle_notice(route, &record.status).await;
+            }
         } else if record.mode == "pi_push" {
             let tx = self
                 .state
@@ -827,10 +849,8 @@ impl Runtime {
                     .map(|(id, _)| id.clone())
                     .collect();
                 for id in ids {
-                    if let Some(record) =
-                        terminal(&mut state.subscriptions, &id, status, self.clock.now_ms())
-                    {
-                        notices.push((id, record));
+                    if let Some(ended) = self.end_idle(&mut state, &id, status) {
+                        notices.push((id, ended));
                     }
                 }
             }
@@ -844,19 +864,14 @@ impl Runtime {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
-                if let Some(record) = terminal(
-                    &mut state.subscriptions,
-                    &id,
-                    "expired",
-                    self.clock.now_ms(),
-                ) {
-                    notices.push((id, record));
+                if let Some(ended) = self.end_idle(&mut state, &id, "expired") {
+                    notices.push((id, ended));
                 }
             }
         }
         futures_util::stream::iter(notices)
-            .for_each_concurrent(IDLE_PENDING, |(id, record)| async move {
-                self.dispatch_idle(&id, record).await;
+            .for_each_concurrent(IDLE_PENDING, |(id, (record, route))| async move {
+                self.dispatch_idle(&id, record, route).await;
             })
             .await;
     }
@@ -933,16 +948,16 @@ impl Runtime {
                 .collect();
             ids.into_iter()
                 .filter_map(|id| {
-                    terminal(&mut state.subscriptions, &id, status, self.clock.now_ms())
-                        .map(|record| (id, record))
+                    let ended = self.end_idle(&mut state, &id, status)?;
+                    Some((id, ended))
                 })
                 .collect::<Vec<_>>()
         };
         let notifications = futures_util::stream::iter(notices).for_each_concurrent(
             None,
-            |(id, record)| async move {
+            |(id, (record, route))| async move {
                 self.cancel_observer(&id, &record).await;
-                self.dispatch_idle(&id, record).await;
+                self.dispatch_idle(&id, record, route).await;
             },
         );
         let _ = tokio::time::timeout(IDLE_FLUSH, notifications).await;

@@ -2,6 +2,7 @@ mod alias;
 mod codex;
 mod desktop;
 mod idle;
+pub(super) use idle::Return as IdleReturn;
 #[cfg(unix)]
 mod policy;
 use super::{str_field, Shared};

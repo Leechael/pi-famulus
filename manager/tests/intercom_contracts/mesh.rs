@@ -225,6 +225,26 @@ fn wait_listed_on(fixture: &Fixture, id: &str, publishers: &[&Fixture]) {
     }
 }
 
+/// Waits until `fixture`'s daemon records idle subscription `id` as `status`.
+/// A subscription crosses processes and a link, which takes real time and
+/// no daemon time, so the clock is not stepped.
+fn wait_idle_record(fixture: &Fixture, id: &str, status: &str) {
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        let reply = fixture
+            .connect()
+            .call(json!({"op":"idle_status","subscription_id":id}));
+        if reply["status"] == status {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle subscription {id} never became {status}: {reply}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn connect_listed_pair(root: &mut Fixture, leaf: &mut Fixture) {
     provision_root(root, "rooty");
     join_from(root, leaf, "leaf");
@@ -1546,10 +1566,16 @@ fn mesh_native_idle_refresh_cancels_previous_watch_and_only_notifies_latest() {
         );
     };
     subscribe(first);
+    wait_idle_record(&root, first, "subscribed");
     leaf.let_pass(1_000);
     root.let_pass(1_000);
     native.no_frame();
     subscribe(latest);
+    // The target's daemon holds the latest watch, and no longer the first,
+    // before the target goes idle.
+    wait_idle_record(&root, latest, "subscribed");
+    wait_idle_record(&root, first, "unavailable");
+    wait_idle_record(&leaf, first, "cancelled");
     leaf.let_pass(1_000);
     root.let_pass(1_000);
     native.no_frame();
