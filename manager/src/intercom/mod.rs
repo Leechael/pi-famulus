@@ -65,6 +65,18 @@ pub fn bridge_config(home: &std::path::Path) -> Result<Config, String> {
 pub fn bridge_off_on_purpose(bridge_error: &str) -> bool {
     bridge_error.starts_with("disabled by") || bridge_error == NO_BRIDGE_ON_WINDOWS
 }
+/// Whether a mesh that is not running for `mesh_reason` is simply a machine
+/// with no mesh identity, no relay and no mesh peers configured. Its sessions
+/// message each other and nothing asked for more, so it is reported the way
+/// `localOnly` is: no error, the mesh shown as not running. With a relay or
+/// peers configured the missing identity stays a problem: whoever wrote them
+/// meant to reach other machines, and neither works without the credential.
+fn local_by_default(cfg: &Config, mesh_reason: &str) -> bool {
+    !cfg.local_only
+        && cfg.relay.is_none()
+        && cfg.mesh.as_ref().is_none_or(|mesh| mesh.peers.is_empty())
+        && mesh_reason == "absent"
+}
 
 pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> crate::proto::NetworkStatusOk {
     let cfg = Config::load(home, &cli::Options::without_overrides()).unwrap_or_default();
@@ -101,6 +113,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
             format!("corrupt: {r}"),
         ),
     };
+    let reason = if local_by_default(&cfg, &reason) { String::new() } else { reason };
     let book = mesh::peers::load_peers(&cfg.state_dir);
     let static_peers = cfg.mesh.as_ref().map(|m| m.peers.clone()).unwrap_or_default();
     let targets = mesh::peers::merged_dial_targets(&static_peers, &book, &device_fp);
@@ -504,12 +517,12 @@ impl Runtime {
             Some(config::RelaySection::Invalid(_)) => (String::new(), true),
             None => (String::new(), false),
         };
-        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status) = {
+        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status, local_default) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
             let relay_status = state.incoming.replay.relay_status.clone();
             if self.cfg.local_only {
-                ("localOnly".to_string(), 0, 0, None, String::new(), false, relay_status)
+                ("localOnly".to_string(), 0, 0, None, String::new(), false, relay_status, false)
             } else if mesh.state == "active" {
                 let bind_failed = mesh.listener.starts_with("bind failed:");
                 let err = if bind_failed {
@@ -525,14 +538,18 @@ impl Runtime {
                     err,
                     bind_failed,
                     relay_status,
+                    false,
                 )
             } else {
+                let local_default = local_by_default(&self.cfg, &mesh.reason);
                 let (err, fatal) = match mesh.reason.as_str() {
                     "" => (String::new(), false),
+                    "absent" if local_default => (String::new(), false),
                     "absent" => ("mesh identity is missing".into(), false),
                     reason => (format!("mesh identity unavailable: {reason}"), true),
                 };
-                ("inactive".to_string(), 0, mesh.peers.len(), None, err, fatal, relay_status)
+                // The mesh sub-state stays `inactive`: it is not running.
+                ("inactive".to_string(), 0, mesh.peers.len(), None, err, fatal, relay_status, local_default)
             }
         };
         let relay_state = if self.cfg.relay.is_none() {
@@ -547,7 +564,7 @@ impl Runtime {
         } else {
             relay_status.reason.to_string()
         };
-        let overall = if self.cfg.local_only {
+        let overall = if self.cfg.local_only || local_default {
             "localOnly"
         } else if mesh_state == "active" || relay_state == "connected" {
             "active"
@@ -718,7 +735,10 @@ impl Runtime {
             error: summary.error.clone(),
             mesh: Some(crate::proto::MeshDetailStatus {
                 state: summary.mesh_state.clone(),
-                reason: self.state.lock().unwrap().mesh.reason.clone(),
+                reason: {
+                    let reason = self.state.lock().unwrap().mesh.reason.clone();
+                    if local_by_default(&self.cfg, &reason) { String::new() } else { reason }
+                },
                 mesh_id: mesh_id_hex,
                 device_fp,
                 is_root,
@@ -2046,6 +2066,36 @@ mod tests {
         assert!(!def.leftover_enabled());
         let cfg = serde_json::to_value(&def).unwrap();
         assert!(cfg.get("enabled").is_none());
+    }
+
+    #[test]
+    fn only_a_missing_identity_without_a_relay_or_peers_is_local_by_default() {
+        let plain = Config::default();
+        let with_relay: Config = serde_json::from_value(json!({
+            "relay": {"url": "wss://relay.example/relay/v1", "key": "ab".repeat(32)}
+        }))
+        .unwrap();
+        let with_peers: Config = serde_json::from_value(json!({
+            "mesh": {"peers": [{"address": "192.0.2.1:7447"}]}
+        }))
+        .unwrap();
+        // A mesh section that names no peer only tunes the defaults.
+        let mesh_without_peers: Config = serde_json::from_value(json!({
+            "mesh": {"listen": "127.0.0.1:0", "lanDiscovery": false, "peers": []}
+        }))
+        .unwrap();
+        let local_only = Config { local_only: true, ..Config::default() };
+        assert!(local_by_default(&plain, "absent"));
+        assert!(local_by_default(&mesh_without_peers, "absent"));
+        // The relay needs the credential, and so does dialling a peer.
+        assert!(!local_by_default(&with_relay, "absent"));
+        assert!(!local_by_default(&with_peers, "absent"));
+        // An identity that is there and unusable, or a mesh that is starting.
+        assert!(!local_by_default(&plain, "corrupt: malformed"));
+        assert!(!local_by_default(&plain, ""));
+        // `localOnly` is reported as itself.
+        assert!(!local_by_default(&local_only, "local_only"));
+        assert!(!local_by_default(&local_only, "absent"));
     }
 
     /// Only a bridge that is off on purpose is `inactive` with no error:

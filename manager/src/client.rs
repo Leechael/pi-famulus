@@ -1157,6 +1157,12 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
             if let Ok(net) = c.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await {
                 if !net.error.is_empty() {
                     r.fail("messaging bridge", net.error.clone());
+                } else if net.enabled && net.state == "localOnly" && !net.local_only {
+                    // No mesh identity, relay or mesh peers: a normal machine.
+                    r.ok(
+                        "messaging bridge",
+                        "sessions on this machine can message each other; run 'pi-famulus mesh init' or 'pi-famulus mesh join <token>' to reach other machines",
+                    );
                 }
                 if let Some(m) = &net.mesh {
                     if m.state == "active" {

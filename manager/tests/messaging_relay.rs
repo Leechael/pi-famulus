@@ -347,3 +347,228 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
     assert!(report.get("legacyEnabledIgnored").is_none(), "{report}");
     drop(clean_daemon);
 }
+
+// ---------------------------------------------------------------------------
+// A machine with no mesh identity
+// ---------------------------------------------------------------------------
+
+/// A pi session connected the way the extension connects it: it announces
+/// the protocol the manager speaks, so `doctor` has no remark about it.
+fn current_session(home: &Home, id: &str) -> Conn {
+    let protocol = home.connect().hello_cli()["protocol"].clone();
+    assert!(protocol.is_u64(), "the manager did not say which protocol it speaks");
+    let mut conn = home.connect();
+    let hello = conn.request(json!({
+        "type":"hello","client_kind":"extension","session_id":id,
+        "pi_pid":std::process::id(),"protocol":protocol,
+    }));
+    assert_eq!(hello["ok"], true, "hello {id}: {hello}");
+    conn
+}
+
+/// `pi-famulus status --json`: the `messaging` object the extension's footer,
+/// `/famulus` and `top` read, and the `network` object behind `mesh status`.
+fn status_json(home: &Home) -> Value {
+    let out = run_cli(&home.path, &["status", "--json"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.stdout))
+}
+
+fn doctor(home: &Home) -> CliOut {
+    run_cli(&home.path, &["doctor"], Duration::from_secs(15))
+}
+
+/// The premise of a bridge in every home: with no `config.json` at all (no
+/// `localOnly`, no mesh identity, no relay) two sessions on the machine
+/// exchange a message and the sender gets its receipt.
+#[test]
+fn two_sessions_of_a_home_with_no_config_exchange_a_message_and_a_receipt() {
+    let home = empty_home("nocfg2");
+    let runtime = runtime_dir(&home);
+    let _daemon = start_daemon(&home, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut alice = session(&home, "alice-session");
+    let mut bob = session(&home, "bob-session");
+
+    let registered = register(&mut alice, "alice-session", "alice");
+    assert_eq!(registered["ok"], true, "{registered}");
+    assert_eq!(registered["session_id"], "pi/alice-session", "{registered}");
+    let registered = register(&mut bob, "bob-session", "bob");
+    assert_eq!(registered["ok"], true, "{registered}");
+    let list = intercom(&mut alice, json!({"op":"list"}));
+    assert_eq!(list["ok"], true, "{list}");
+    assert!(listed(&list, "pi/bob-session"), "bob missing from {list}");
+
+    let sent = intercom(
+        &mut alice,
+        json!({"op":"send","to":"pi/bob-session","body":"ping","reply_to":"pi/alice-session"}),
+    );
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    let deliver = frame(&mut bob, "deliver");
+    assert_eq!(deliver["body"], "ping", "{deliver}");
+    assert_eq!(deliver["from"], "pi/alice-session", "{deliver}");
+    assert_eq!(deliver["message_id"], sent["message_id"], "{deliver}");
+
+    let read = intercom(
+        &mut bob,
+        json!({"op":"receipt","message_id":sent["message_id"],"status":"read"}),
+    );
+    assert_eq!(read["ok"], true, "{read}");
+    let receipt = frame(&mut alice, "receipt");
+    assert_eq!(receipt["status"], "read", "{receipt}");
+    assert_eq!(receipt["from"], "pi/bob-session", "{receipt}");
+    assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
+    assert!(!home.path.join("config.json").exists());
+}
+
+/// No mesh identity and no relay is a normal machine: its sessions message
+/// each other, so nothing reports an error. The overall state is the one
+/// `localOnly` has; the mesh itself is reported as not running.
+#[test]
+fn a_machine_with_no_mesh_identity_and_no_relay_is_local_only_and_healthy() {
+    let home = empty_home("local");
+    // With no manager running the CLI describes the machine from disk, and
+    // calls the missing identity no error there either.
+    let out = run_cli(&home.path, &["mesh", "status"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("mesh:     inactive"), "{}", out.stdout);
+    assert!(!out.stdout.contains("err"), "{}", out.stdout);
+
+    let runtime = runtime_dir(&home);
+    let _daemon = start_daemon(&home, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut alice = current_session(&home, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+
+    let status = status_json(&home);
+    let messaging = &status["messaging"];
+    assert_eq!(messaging["state"], "localOnly", "{messaging}");
+    assert!(messaging.get("error").is_none(), "{messaging}");
+    assert_eq!(messaging["mesh_state"], "inactive", "{messaging}");
+    assert_eq!(messaging["relay_state"], "off", "{messaging}");
+    assert_eq!(messaging["connected_peers"], 0, "{messaging}");
+    let network = &status["network"];
+    assert_eq!(network["enabled"], true, "{network}");
+    assert_eq!(network["state"], "localOnly", "{network}");
+    // `local_only` is the setting, which this machine does not have.
+    assert_eq!(network["local_only"], false, "{network}");
+    assert!(network.get("error").is_none(), "{network}");
+    assert_eq!(network["mesh"]["state"], "inactive", "{network}");
+    assert!(network["mesh"].get("reason").is_none(), "{network}");
+    assert!(network.get("relay").is_none(), "{network}");
+
+    let out = doctor(&home);
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(!out.stdout.contains("FAIL"), "{}", out.stdout);
+    let bridge = out
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("ok    messaging bridge: "))
+        .unwrap_or_else(|| panic!("no messaging bridge line: {}", out.stdout));
+    assert!(bridge.contains("sessions on this machine can message each other"), "{bridge}");
+    assert!(bridge.contains("pi-famulus mesh init") && bridge.contains("mesh join"), "{bridge}");
+
+    // The text commands call nothing an error either.
+    let out = run_cli(&home.path, &["status"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("mesh:     inactive"), "{}", out.stdout);
+    assert!(!out.stdout.contains("err"), "{}", out.stdout);
+    let out = run_cli(&home.path, &["mesh", "status"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("mesh:     inactive"), "{}", out.stdout);
+    assert!(!out.stdout.contains("err"), "{}", out.stdout);
+}
+
+/// A relay cannot work without a credential: configuring one on a machine
+/// with no mesh identity stays a reported problem.
+#[test]
+fn a_relay_configured_without_a_mesh_identity_is_still_a_problem() {
+    let home = bridge_home(
+        "relayid",
+        json!({"relay": {"url": "wss://127.0.0.1:1/relay/v1", "key": "ab".repeat(32)}}),
+    );
+    let _daemon = start_daemon(&home, &[]);
+    let mut alice = current_session(&home, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+
+    let status = status_json(&home);
+    let messaging = &status["messaging"];
+    assert_eq!(messaging["error"], "mesh identity is missing", "{messaging}");
+    assert_eq!(messaging["state"], "inactive", "{messaging}");
+    let network = &status["network"];
+    assert_eq!(network["error"], "mesh identity is missing", "{network}");
+    assert_eq!(network["state"], "inactive", "{network}");
+    assert_eq!(network["mesh"]["reason"], "absent", "{network}");
+
+    let out = doctor(&home);
+    assert_eq!(out.status.code(), Some(1), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("FAIL  messaging bridge: mesh identity is missing"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("ok    messaging bridge"), "{}", out.stdout);
+}
+
+/// Whoever wrote peers into the config meant to be in a mesh, and peers
+/// cannot be dialled without a credential: that stays a reported problem too.
+#[test]
+fn mesh_peers_configured_without_a_mesh_identity_are_still_a_problem() {
+    let home = bridge_home(
+        "peersid",
+        json!({"mesh": {"peers": [{"address": "127.0.0.1:1"}]}}),
+    );
+    let _daemon = start_daemon(&home, &[]);
+    let mut alice = current_session(&home, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+
+    let status = status_json(&home);
+    let messaging = &status["messaging"];
+    assert_eq!(messaging["error"], "mesh identity is missing", "{messaging}");
+    assert_eq!(messaging["state"], "inactive", "{messaging}");
+    let network = &status["network"];
+    assert_eq!(network["error"], "mesh identity is missing", "{network}");
+    assert_eq!(network["state"], "inactive", "{network}");
+    assert_eq!(network["mesh"]["reason"], "absent", "{network}");
+
+    let out = doctor(&home);
+    assert_eq!(out.status.code(), Some(1), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("FAIL  messaging bridge: mesh identity is missing"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("ok    messaging bridge"), "{}", out.stdout);
+}
+
+/// An identity that is there and cannot be used stays a failure.
+#[test]
+fn a_corrupt_mesh_identity_is_still_a_failure() {
+    let home = bridge_home("corrupt", json!({}));
+    let out = run_cli(&home.path, &["mesh", "init", "--name", "broken"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let membership = home.path.join("state/mesh/mesh-membership.bin");
+    assert!(membership.exists(), "mesh init wrote no membership");
+    fs::write(&membership, b"not a credential").unwrap();
+    let _daemon = start_daemon(&home, &[]);
+    let mut alice = current_session(&home, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+
+    let status = status_json(&home);
+    let messaging = &status["messaging"];
+    assert_eq!(messaging["state"], "unavailable", "{messaging}");
+    assert!(
+        messaging["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("mesh identity unavailable: ")),
+        "{messaging}"
+    );
+    assert_eq!(status["network"]["state"], "unavailable", "{status}");
+
+    let out = doctor(&home);
+    assert_eq!(out.status.code(), Some(1), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("FAIL  messaging bridge: mesh identity unavailable: "),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("ok    messaging bridge"), "{}", out.stdout);
+}

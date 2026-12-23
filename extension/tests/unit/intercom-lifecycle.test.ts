@@ -165,6 +165,25 @@ it("keeps a mesh startup footer short, sanitized, and current", async () => {
   await h.emit("session_shutdown");
 });
 
+// What the manager reports for a machine with no mesh identity and no relay
+// (manager/tests/messaging_relay.rs): local-only, mesh not running, no error.
+it("shows no footer text and no warning on a machine with no mesh identity and no relay", async () => {
+  const h = lifecycleHarness({
+    messaging: { state: "localOnly", name: "primary", connected_peers: 0 },
+  });
+  const setStatus = vi.fn();
+  h.ctx.ui.setStatus = setStatus;
+  await h.emit("session_start");
+  [...h.intervals][0].callback();
+  await flush();
+  expect(h.registrations).toHaveLength(1);
+  expect(setStatus.mock.calls.filter(([key, text]) => key === "famulus-messaging" && text !== undefined)).toEqual([]);
+  // The one notice every registering session gets; nothing about the mesh.
+  expect(h.notices()).toHaveLength(1);
+  expect(h.notices()[0]).toMatch(/^pi-famulus intercom active as "/);
+  await h.emit("session_shutdown");
+});
+
 it("shows the inactive mesh error but not healthy inactive status", async () => {
   const h = lifecycleHarness({ messaging: { state: "inactive", name: "primary", connected_peers: 0, error: "mesh identity is missing" } });
   const setStatus = vi.fn();

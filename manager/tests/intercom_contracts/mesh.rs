@@ -4666,14 +4666,12 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     assert!(status["mesh"].get("legacyRelay").is_none(), "{status}");
     let mut manager = manager_status_connection(&fixture);
     let manager_status = manager.request_ok(json!({"type":"status"}));
-    assert_eq!(manager_status["messaging"]["state"], "inactive", "{manager_status}");
+    // Not an error: without a relay, a machine with no identity is local-only.
+    assert_eq!(manager_status["messaging"]["state"], "localOnly", "{manager_status}");
+    assert_eq!(manager_status["messaging"]["mesh_state"], "inactive", "{manager_status}");
     assert_eq!(manager_status["messaging"]["name"], "fixture-host", "{manager_status}");
     assert_eq!(manager_status["messaging"]["connected_peers"], 0, "{manager_status}");
-    assert_eq!(
-        manager_status["messaging"]["error"],
-        "mesh identity is missing",
-        "{manager_status}"
-    );
+    assert!(manager_status["messaging"].get("error").is_none(), "{manager_status}");
     assert!(
         std::net::TcpListener::bind(&addr).is_ok(),
         "inactive mesh bound listen"

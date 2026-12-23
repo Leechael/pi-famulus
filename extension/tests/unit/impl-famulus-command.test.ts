@@ -137,6 +137,36 @@ describe("/famulus status", () => {
     expect(formatFamulusInfo(info).split("\n")).toContain(line);
   });
 
+  // What the manager reports (manager/tests/messaging_relay.rs) and what /famulus makes of it.
+  it.each([
+    [
+      "no mesh identity and no relay: local-only, no error text",
+      { state: "localOnly", name: "castle", connected_peers: 0, mesh_state: "inactive", listen: "0.0.0.0:7447", relay_state: "off" },
+      { enabled: true, state: "localOnly", local_only: false, name: "castle", machine: "me@castle", mesh: { state: "inactive", is_root: false, listen: "0.0.0.0:7447", advertised_addrs: [] }, peers: [], remote_sessions: [] },
+      ["Messaging: local-only · castle", "Mesh: inactive · 0.0.0.0:7447"],
+    ],
+    [
+      "no mesh identity but a relay configured: still a problem",
+      { state: "inactive", name: "castle", connected_peers: 0, error: "mesh identity is missing", mesh_state: "inactive", listen: "0.0.0.0:7447", relay_state: "disabled" },
+      { enabled: true, state: "inactive", local_only: false, name: "castle", machine: "me@castle", error: "mesh identity is missing", mesh: { state: "inactive", reason: "absent", is_root: false, listen: "0.0.0.0:7447", advertised_addrs: [] }, relay: { url: "wss://relay.example/relay/v1", pin: "ab", state: "disabled", reason: "mesh identity missing; enroll this device" }, peers: [], remote_sessions: [] },
+      ["Messaging: inactive · castle (mesh identity is missing)", "Mesh: inactive · 0.0.0.0:7447 (absent)", "Relay: disabled · wss://relay.example/relay/v1 (mesh identity missing; enroll this device)"],
+    ],
+  ])("%s", async (_name, messaging, network, lines) => {
+    const manager = {
+      isAvailable: () => true,
+      managerInfo: () => ({ version: "0.2.11", pid: 4242 }),
+      lastError: () => "",
+      status: async () => ({ sessions: [], messaging }),
+      networkStatus: async () => network,
+    } as unknown as ManagerClient;
+    const info = await collectFamulusInfo({
+      extensionVersion: "0.2.11", configPath: "/c.json", managerPath: null,
+      describeSearch: () => "PATH", getClient: () => manager, messagingEnabled: true,
+    });
+    const shown = formatFamulusInfo(info).split("\n").filter((line) => /^(Messaging|Mesh|Relay): /.test(line));
+    expect(shown).toEqual(lines);
+  });
+
   it("reports messaging as inactive where the session registers none, without asking the manager", async () => {
     const manager = client(true, "", { state: "active", name: "castle", connected_peers: 1 });
     const status = vi.spyOn(manager, "status");

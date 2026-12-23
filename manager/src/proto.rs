@@ -779,6 +779,9 @@ pub struct ReloadMessagingOk {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MessagingStatus {
     /// `inactive`, `localOnly`, `active`, or `unavailable` when startup failed.
+    /// `localOnly` is also a machine with no mesh identity, no relay and no
+    /// mesh peers configured: its sessions message each other, and
+    /// `mesh_state` says `inactive`.
     pub state: String,
     /// `messaging.name`, or the hostname when it is unset.
     #[serde(default)]

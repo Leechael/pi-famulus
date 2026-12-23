@@ -241,7 +241,7 @@ export interface ManagerStatusResponse {
 }
 
 export interface MessagingStatus {
-  /** `inactive`, `localOnly`, `active`, or `unavailable` (bridge failed to start). */
+  /** `inactive`, `localOnly`, `active`, or `unavailable` (bridge failed to start). `localOnly` is also a machine with no mesh identity, no relay and no mesh peers configured. */
   state: string;
   /** `messaging.name`, or the hostname when it is unset. */
   name: string;
