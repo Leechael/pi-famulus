@@ -97,13 +97,14 @@ The daemon runs no messaging bridge on Windows, and the plugin registers no mess
 | `mcpToken` | `""` | MCP bearer token. When empty, the daemon generates and privately stores a stable token. |
 | `mcpAllowNonLoopback` | `false` | Explicitly permit a non-loopback MCP listener. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
-| `localOnly` | `false` | Use only local sessions; no mesh listen or dial. |
+| `localOnly` | `false` | Use only local sessions: no mesh listener, no dialing, no LAN discovery and no relay connection. |
 | `eventLogSize` | leftover | Accepted on parse and ignored: the bridge keeps no event log. `pi-famulus doctor` warns when it is set and `pi-famulus status --tools --json` reports `"legacyEventLogSizeIgnored": true`. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
 | `mesh` | auto when keys exist | Mesh networking. Auto-starts once local identity exists under `stateDir/mesh/`. Use `pi-famulus reload` (or `pi-famulus config set ...`) to hot-reload without restarting the daemon. |
 | `mesh.listen` | `0.0.0.0:7447` | `host:port` to accept mesh connections. Use brackets around IPv6 addresses, e.g. `[::1]:7447`. Empty means dial only; port conflicts return an explicit error. |
 | `mesh.lanDiscovery` | `true` | Broadcast and listen for LAN peers on UDP `239.255.74.47:7447`. |
 | `mesh.peers` | `[]` | `{ "address": "host:port", "key": "<fingerprint or SPKI hex>" }`. Duplicate addresses and port `0` are refused. |
+| `relay` | unset | Relay for machines of one mesh that cannot connect to each other directly: `{ "url": "wss://host[:port]/relay/v1", "key": "<64 hex digits>" }`. `key` is the relay's SHA-256 TLS SPKI fingerprint, not a token or the mesh root. Optional `transport`: `rpk` (default), `https` or `ohttp`. With `ohttp` the `url` is `https://host[:port]/relay/v2`, `ohttpRelay` (an `https` URL) is required, and `ohttpGateway` (an `https` URL) and `ohttpStreaming` (`auto` by default, `chunked` or `poll`) are optional; the three `ohttp…` keys are refused with any other transport. Written by `pi-famulus mesh relay set` and by `pi-famulus mesh join` when the invite carries a relay. |
 
 Each webhook endpoint has:
 
@@ -120,9 +121,11 @@ A non-loopback `mcpListen` requires `mcpAllowNonLoopback: true` and a non-empty 
 
 Hosted enrollment is gone, and `server` / `token` / `tlsInsecure` are leftover keys (see above). Mesh identity lives under `stateDir/mesh/`. A `device.json` that an earlier version wrote into `stateDir` is no longer read or written: the daemon leaves it where it is, and it can be deleted. Set `localOnly: true` for same-machine messaging only.
 
-For the complete create → invite → join → `mesh.listen` / `mesh.peers.address` / `mesh.peers.key` → status setup, see the [two-machine walkthrough](cli.md#two-machine-walkthrough).
+For the complete `mesh init` → `mesh invite` → `mesh join` → `mesh status` setup, see the [two-step LAN walkthrough](cli.md#two-step-lan-walkthrough).
 
-`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes mesh dialers. Currently, peers must be directly reachable on the same LAN; there is no cross-network path, discovery, NAT traversal, or hosted endpoint yet.
+`/famulus` distinguishes disabled messaging from connection failures. **Reconnect messaging now** wakes the mesh dialers and the relay connection instead of waiting for their backoff.
+
+Machines of one mesh connect to each other directly where they can. On the same LAN they find each other (`mesh.lanDiscovery`). Elsewhere one of them dials an address of the other, taken from `mesh.peers`, `pi-famulus mesh peers add` or the invite, and has to reach that machine's `mesh.listen` port: there is no NAT traversal. Machines that cannot connect directly exchange messages through a relay that both can reach, named in the `relay` section (`pi-famulus mesh relay set <url> --pin <hex>`, or carried by the invite). A relay is a separate process, `pi-famulus relay serve`, and none is configured by default: starting the manager never starts one. See [External relay](cli.md#external-relay) and [Standalone relay and hosted policy](relay-policy.md).
 
 ## Environment variables
 
