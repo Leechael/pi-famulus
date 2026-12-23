@@ -314,6 +314,27 @@ async fn proxy_first_and_renew_reach_restricted_path() {
     .unwrap();
 }
 
+/// Connects to a relay whose handshake window was made short. On a loaded
+/// machine a handshake can run out of that window after its upgrade got the
+/// permit. That says nothing about the permit, so it is tried again: only a
+/// refused upgrade is a failure, and that one is no `Admission`.
+async fn connect_within_short_window(fixture: &Fixture) -> Client {
+    loop {
+        let dialed = Client::dial_proxy_plain(
+            fixture.addr,
+            fixture.pin,
+            fixture.mesh.authority.root_spki(),
+            &fixture.mesh.device,
+            fixture.mesh.credential.as_bytes(),
+            &host(fixture.addr),
+        )
+        .await;
+        if !matches!(dialed, Err(DialError::Admission)) {
+            return dialed.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn proxy_idle_and_non_ws_release_handshake_permit() {
     timeout(TEST_LIMIT, async {
@@ -344,17 +365,17 @@ async fn proxy_idle_and_non_ws_release_handshake_permit() {
         // Only an upgrade takes the handshake permit, so idle TCP blocks nobody.
         let idle = TcpStream::connect(fixture.addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        connect_proxy(&fixture).await;
+        connect_within_short_window(&fixture).await;
         drop(idle);
         let mut keep = TcpStream::connect(fixture.addr).await.unwrap();
         keep.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await;
-        connect_proxy(&fixture).await;
+        connect_within_short_window(&fixture).await;
         drop(keep);
         let hung = TcpStream::connect(fixture.addr).await.unwrap();
-        let _ws = client_plain_websocket_upgrade(
+        let mut silent = client_plain_websocket_upgrade(
             hung,
             &host(fixture.addr),
             Instant::now() + Duration::from_secs(5),
@@ -374,8 +395,10 @@ async fn proxy_idle_and_non_ws_release_handshake_permit() {
             .is_err(),
             "upgraded WS waiting for relay_init must occupy the handshake permit"
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        connect_proxy(&fixture).await;
+        // The relay hangs up when the window of the silent handshake ends, and
+        // gives the permit back with that.
+        while silent.next().await.is_some_and(|frame| frame.is_ok()) {}
+        connect_within_short_window(&fixture).await;
         fixture.stop().await;
     })
     .await
