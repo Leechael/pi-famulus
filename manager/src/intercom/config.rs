@@ -1118,6 +1118,20 @@ mod tests {
         assert!(!Config::default().leftover_event_log_size());
         let written = serde_json::to_value(Config::default()).unwrap();
         assert!(written.get("eventLogSize").is_none(), "{written}");
+        // `null` is an unset key, as it is for `enabled` and `relay`: there
+        // is no value to call ignored.
+        let unset: Config =
+            serde_json::from_value(serde_json::json!({"eventLogSize": null, "enabled": null}))
+                .unwrap();
+        assert!(!unset.leftover_event_log_size());
+        assert!(unset.leftover_enabled().is_none());
+        // What never was a size is still refused.
+        for value in [serde_json::json!("big"), serde_json::json!(-1), serde_json::json!(1.5)] {
+            let error =
+                serde_json::from_value::<Config>(serde_json::json!({"eventLogSize": value}))
+                    .unwrap_err();
+            assert!(error.to_string().contains("invalid"), "{value}: {error}");
+        }
     }
 
     #[test]
