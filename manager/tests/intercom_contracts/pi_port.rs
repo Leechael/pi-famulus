@@ -101,6 +101,60 @@ fn intercom_frame(conn: &mut common::Conn, pred: impl Fn(&Value) -> bool) -> Val
     event["frame"].clone()
 }
 
+/// Everything a pi session does with the bridge, over the connection its
+/// extension has.
+#[test]
+fn a_pi_session_lists_sends_receives_and_gets_receipts_and_idle_notices() {
+    let caps = ["read_receipts", "idle_state_v1"];
+    let mut fixture = Fixture::new();
+    fixture.start_clocked();
+    let mut alice = fixture.session("alice");
+    let mut bob = fixture.session("bob");
+    // Before it registers, a session can only look.
+    alice.reject(json!({"op":"send","to":"pi/bob","body":"too early"}), "session not registered");
+    alice.register("alice", "busy", &caps);
+    bob.register("bob", "busy", &caps);
+
+    let listed = alice.ok(json!({"op":"list"}));
+    for id in ["pi/alice", "pi/bob"] {
+        assert!(
+            listed["sessions"].as_array().unwrap().iter().any(|row| row["id"] == id && row["harness"] == "pi"),
+            "{id} missing from {listed}"
+        );
+    }
+
+    let sent = alice.ok(json!({"op":"send","to":"pi/bob","body":"ping","reply_to":"pi/alice"}));
+    assert_eq!(sent["status"], "delivered");
+    let deliver = bob.event("deliver");
+    assert_eq!(deliver["message_id"], sent["message_id"]);
+    assert_eq!(deliver["session_id"], "pi/bob");
+    assert_eq!(deliver["from"], "pi/alice");
+    assert_eq!(deliver["body"], "ping");
+
+    bob.ok(json!({"op":"receipt","message_id":sent["message_id"],"status":"read"}));
+    let receipt = alice.event("receipt");
+    assert_eq!(receipt["message_id"], sent["message_id"]);
+    assert_eq!(receipt["from"], "pi/bob");
+    assert_eq!(receipt["status"], "read");
+
+    let watch = alice.ok(json!({"op":"subscribe_idle","to":"pi/bob"}));
+    assert_eq!(watch["status"], "subscribed");
+    alice.quiet_for(&fixture, IDLE_QUIET_MS);
+    bob.register("bob", "idle", &caps);
+    fixture.let_pass(IDLE_SETTLED_MS);
+    let notice = alice.event("idle_notice");
+    assert_eq!(notice["subscription_id"], watch["subscription_id"]);
+    assert_eq!(notice["session_id"], "pi/alice");
+    assert_eq!(notice["from"], "pi/bob");
+    assert_eq!(notice["status"], "idle");
+
+    bob.ok(json!({"op":"unregister"}));
+    fixture.wait_absent("pi/bob");
+    alice.reject(json!({"op":"send","to":"pi/bob","body":"gone"}), "unknown");
+    alice.no_event();
+    bob.no_event();
+}
+
 #[test]
 fn register_send_deliver_receipt_between_two_pi_connections() {
     let mut fixture = Fixture::new();
