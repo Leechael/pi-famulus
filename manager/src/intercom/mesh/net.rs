@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::Path;
 
 pub const LAN_DISCOVERY_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 74, 47);
 pub const LAN_DISCOVERY_PORT: u16 = 7447;
@@ -11,9 +12,24 @@ pub fn lan_discovery_disabled_by_env() -> bool {
         || std::env::var_os("PI_FAMULUS_TEST_CLOCK").is_some()
 }
 
+/// 198.18.0.0/15 is set aside for benchmarks. Proxy tools that hand out
+/// fake IPs put it on a local TUN device, so no other machine reaches it.
+fn is_fake_ip_range(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    a == 198 && (b & 0xfe) == 18
+}
+
+/// Whether another mesh device can use `addr`, as far as the address itself
+/// tells: what is passed on about other devices is checked with this.
+pub fn usable_by_peers(addr: &str) -> bool {
+    !matches!(addr.parse::<SocketAddr>(), Ok(SocketAddr::V4(v4)) if is_fake_ip_range(*v4.ip()))
+}
+
 fn is_usable_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast(),
+        IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast() && !is_fake_ip_range(v4)
+        }
         IpAddr::V6(v6) => {
             !v6.is_loopback()
                 && !v6.is_unspecified()
@@ -52,57 +68,53 @@ fn route_probe_ip() -> Option<IpAddr> {
     None
 }
 
-#[cfg(unix)]
-fn interface_ips() -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
-        return out;
-    }
-    let mut cur = ifap;
-    while !cur.is_null() {
-        let ifa = unsafe { &*cur };
-        let up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
-        let loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
-        if up && !loopback && !ifa.ifa_addr.is_null() {
-            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
-            if family == libc::AF_INET {
-                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                let ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
-                if is_usable_ip(ip) {
-                    out.push(ip);
-                }
-            } else if family == libc::AF_INET6 {
-                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                let ip = IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr));
-                if is_usable_ip(ip) {
-                    out.push(ip);
-                }
-            }
-        }
-        cur = ifa.ifa_next;
-    }
-    unsafe { libc::freeifaddrs(ifap) };
-    out
+/// Where Linux describes its network interfaces.
+const SYSFS_NET: &str = "/sys/class/net";
+
+/// A hardware interface has a `device` link; a bridge, bond or VLAN names
+/// the interfaces it runs on in `lower_*` links.
+fn backed_by_hardware(interface: &Path, depth: u8) -> bool {
+    interface.join("device").exists()
+        || (depth > 0
+            && std::fs::read_dir(interface).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("lower_") && backed_by_hardware(&entry.path(), depth - 1)
+                })
+            }))
 }
 
-#[cfg(not(unix))]
-fn interface_ips() -> Vec<IpAddr> {
-    Vec::new()
+/// Whether `name` carries a container or VM network that only this machine
+/// reaches. With sysfs (Linux) the kind decides: a bridge with no hardware
+/// interface below it (docker0, br-…, cni0, podman0, virbr0), and veth by
+/// name. Elsewhere only the name can tell: those, and on macOS the vmnet
+/// bridges (bridge100 and up) and the vmnet/vnic interfaces of VM tools.
+fn container_interface(sysfs: &Path, name: &str) -> bool {
+    let entry = sysfs.join(name);
+    if entry.exists() {
+        return name.starts_with("veth") || (entry.join("bridge").is_dir() && !backed_by_hardware(&entry, 4));
+    }
+    let vmnet_bridge = name.strip_prefix("bridge").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 100);
+    vmnet_bridge
+        || ["docker", "br-", "veth", "cni", "podman", "virbr", "vmnet", "vnic"].iter().any(|prefix| name.starts_with(prefix))
 }
 
-pub fn detect_local_ips() -> Vec<IpAddr> {
-    let primary = route_probe_ip();
-    let mut raw = interface_ips();
-    if let Some(ip) = primary {
-        raw.push(ip);
-    }
+/// The addresses of `interfaces` that other machines can be expected to
+/// reach, the one the default route uses first.
+fn usable_ips(sysfs: &Path, interfaces: &[(String, IpAddr)], primary: Option<IpAddr>) -> Vec<IpAddr> {
+    let mut raw: Vec<IpAddr> = interfaces
+        .iter()
+        .filter(|(name, ip)| is_usable_ip(*ip) && !container_interface(sysfs, name))
+        .map(|(_, ip)| *ip)
+        .collect();
+    // Where interfaces cannot be listed, the route's source address is all there is.
+    let primary = primary.filter(|ip| is_usable_ip(*ip) && (interfaces.is_empty() || raw.contains(ip)));
+    raw.extend(primary);
     let mut seen = HashSet::new();
     raw.retain(|ip| seen.insert(*ip));
     raw.sort_by_key(|ip| {
         let is_primary = Some(*ip) == primary;
         let tier = match ip {
-            IpAddr::V4(v4) if is_primary => 0,
+            IpAddr::V4(_) if is_primary => 0,
             IpAddr::V4(v4) if is_rfc1918(*v4) => 1,
             IpAddr::V4(v4) if is_cgnat(*v4) => 2,
             IpAddr::V4(_) => 3,
@@ -114,6 +126,44 @@ pub fn detect_local_ips() -> Vec<IpAddr> {
     raw
 }
 
+#[cfg(unix)]
+fn interface_addrs() -> Vec<(String, IpAddr)> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return out;
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+        let loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
+        if up && !loopback && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+            let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET {
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                out.push((name, IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))));
+            } else if family == libc::AF_INET6 {
+                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                out.push((name, IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr))));
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    out
+}
+
+#[cfg(not(unix))]
+fn interface_addrs() -> Vec<(String, IpAddr)> {
+    Vec::new()
+}
+
+pub fn detect_local_ips() -> Vec<IpAddr> {
+    usable_ips(Path::new(SYSFS_NET), &interface_addrs(), route_probe_ip())
+}
+
 pub fn format_host_port(ip: IpAddr, port: u16) -> String {
     match ip {
         IpAddr::V4(v4) => format!("{v4}:{port}"),
@@ -121,7 +171,14 @@ pub fn format_host_port(ip: IpAddr, port: u16) -> String {
     }
 }
 
+/// The addresses this device tells its peers and puts into invites: what
+/// `mesh.listen` names, then every local address a peer can be expected to
+/// reach (see `usable_ips`).
 pub fn advertised_addrs(listen: &str, bound_port: Option<u16>) -> Vec<String> {
+    advertised_from(listen, bound_port, detect_local_ips)
+}
+
+fn advertised_from(listen: &str, bound_port: Option<u16>, local_ips: impl FnOnce() -> Vec<IpAddr>) -> Vec<String> {
     if listen.is_empty() || listen == "off" {
         return Vec::new();
     }
@@ -145,7 +202,7 @@ pub fn advertised_addrs(listen: &str, bound_port: Option<u16>) -> Vec<String> {
     } else if let Some((host, _)) = listen.rsplit_once(':') {
         out.push(format!("{host}:{port}"));
     }
-    for ip in detect_local_ips() {
+    for ip in local_ips() {
         let candidate = format_host_port(ip, port);
         if !out.contains(&candidate) {
             out.push(candidate);
@@ -294,5 +351,104 @@ mod tests {
         );
         assert!(advertised_addrs("off", Some(7447)).is_empty());
         assert!(advertised_addrs("", Some(7447)).is_empty());
+    }
+
+    /// castle's interfaces, with a proxy tool's TUN device on the default route.
+    #[cfg(unix)]
+    fn interfaces() -> Vec<(String, IpAddr)> {
+        [
+            ("utun4", "198.18.0.1"),
+            ("enp4s0", "192.168.50.5"),
+            ("enp4s0", "fd12:3456:789a::5"),
+            ("enp4s0", "fe80::32c6:7096:1e38:5162"),
+            ("tailscale0", "100.86.59.51"),
+            ("tailscale0", "fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33"),
+            ("docker0", "172.17.0.1"),
+            ("br-82573706527d", "172.18.0.1"),
+            ("br-82573706527d", "fd00:dead:beef::1"),
+            ("veth49d4efc", "10.88.0.2"),
+            ("br-lan", "192.168.60.1"),
+        ]
+        .into_iter()
+        .map(|(name, ip)| (name.to_string(), ip.parse().unwrap()))
+        .collect()
+    }
+
+    /// What Linux shows in /sys/class/net for those interfaces: docker0 and
+    /// br-82573706527d are bridges with nothing but a veth below them, br-lan
+    /// is a bridge on a bond of the wired interface.
+    #[cfg(unix)]
+    fn sysfs() -> crate::relay::tests::TempDir {
+        let dir = crate::relay::tests::TempDir::new();
+        let mkdir = |path: &str| std::fs::create_dir_all(dir.0.join(path)).unwrap();
+        let lower = |upper: &str, name: &str| {
+            std::os::unix::fs::symlink(format!("../{name}"), dir.0.join(upper).join(format!("lower_{name}"))).unwrap()
+        };
+        for name in ["utun4", "tailscale0", "veth49d4efc", "bond0"] {
+            mkdir(name);
+        }
+        for bridge in ["docker0", "br-82573706527d", "br-lan"] {
+            mkdir(&format!("{bridge}/bridge"));
+        }
+        mkdir("enp4s0/device");
+        lower("br-82573706527d", "veth49d4efc");
+        lower("br-lan", "bond0");
+        lower("bond0", "enp4s0");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peers_are_told_only_addresses_they_can_reach() {
+        let sysfs = sysfs();
+        let primary: Option<IpAddr> = Some("198.18.0.1".parse().unwrap());
+        let told = |listen: &str| advertised_from(listen, None, || usable_ips(&sysfs.0, &interfaces(), primary));
+        let reachable = [
+            "192.168.50.5:7447",
+            "192.168.60.1:7447",
+            "100.86.59.51:7447",
+            "[fd12:3456:789a::5]:7447",
+            "[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447",
+        ];
+        assert_eq!(
+            told("0.0.0.0:7447"),
+            reachable,
+            "the LAN, a LAN bridge, Tailscale and ULAs stay; the proxy TUN, the container bridges and the veth go"
+        );
+        // An address `mesh.listen` names is advertised whatever it is.
+        for named in ["198.18.0.1:7447", "172.17.0.1:7447"] {
+            let mut expected = vec![named.to_string()];
+            expected.extend(reachable.iter().map(|addr| addr.to_string()));
+            assert_eq!(told(named), expected);
+        }
+    }
+
+    #[test]
+    fn without_sysfs_container_and_vm_interfaces_are_told_by_name() {
+        let nowhere = Path::new("/nonexistent/sys/class/net");
+        let dropped = ["docker0", "br-82573706527d", "veth49d4efc", "cni0", "podman0", "virbr0", "bridge100", "vmnet8", "vnic0"];
+        let kept = ["en0", "bridge0", "utun3", "tailscale0", "wg0", "eth0", "br0"];
+        for name in dropped {
+            assert!(container_interface(nowhere, name), "{name}");
+        }
+        for name in kept {
+            assert!(!container_interface(nowhere, name), "{name}");
+        }
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let interfaces = [("en0".to_string(), lan), ("bridge100".to_string(), "192.168.64.1".parse().unwrap())];
+        assert_eq!(usable_ips(nowhere, &interfaces, Some(lan)), [lan]);
+        // No interface list at all: the route's source address is advertised.
+        assert_eq!(usable_ips(nowhere, &[], Some(lan)), [lan]);
+        assert!(usable_ips(nowhere, &[], Some("198.18.0.1".parse().unwrap())).is_empty());
+    }
+
+    #[test]
+    fn fake_ip_addresses_of_other_devices_are_not_passed_on() {
+        for addr in ["198.18.0.1:7447", "198.19.255.254:7447"] {
+            assert!(!usable_by_peers(addr), "{addr}");
+        }
+        for addr in ["198.17.255.1:7447", "198.20.0.1:7447", "192.168.50.5:7447", "100.86.59.51:7447", "[fd7a:115c:a1e0::1]:7447", "castle.local:7447"] {
+            assert!(usable_by_peers(addr), "{addr}");
+        }
     }
 }

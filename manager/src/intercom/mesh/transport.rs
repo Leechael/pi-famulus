@@ -2440,17 +2440,7 @@ async fn drive_session(
                 );
                 let addrs = super::net::advertised_addrs(&listen, bound_port);
                 let book = super::peers::load_peers(&state_dir);
-                let known = book
-                    .peers
-                    .into_iter()
-                    .take(32)
-                    .map(|p| {
-                        let p_addrs: Vec<String> =
-                            p.addresses.into_iter().take(4).map(|a| a.addr).collect();
-                        json!({"fp": p.fingerprint, "name": p.name, "addrs": p_addrs})
-                    })
-                    .collect();
-                (addrs, known)
+                (addrs, gossip(book))
             })
             .await
             .unwrap_or_default();
@@ -2992,6 +2982,17 @@ async fn publish_snapshot(
     *last = encoded;
     *last_ms = now;
     true
+}
+
+/// What this device passes on about the others it knows: up to four
+/// addresses each, without those that no other machine can use.
+fn gossip(book: super::peers::PeerBook) -> Vec<Value> {
+    let told = |p: super::peers::RecordedPeer| {
+        let addrs: Vec<String> =
+            p.addresses.into_iter().map(|a| a.addr).filter(|addr| super::net::usable_by_peers(addr)).take(4).collect();
+        json!({"fp": p.fingerprint, "name": p.name, "addrs": addrs})
+    };
+    book.peers.into_iter().take(32).map(told).collect()
 }
 
 fn valid_endpoint_addr(addr: &str, allow_loopback: bool) -> bool {
@@ -4446,6 +4447,28 @@ mod tests {
             ]
         );
         assert!(live.peers[..2].iter().all(|p| p.reason.is_empty() && p.retry_at_ms.is_none()), "{:?}", live.peers);
+    }
+
+    #[test]
+    fn gossip_leaves_out_addresses_no_other_machine_can_use() {
+        // castle runs an older version and still advertises its proxy TUN.
+        let addresses = ["198.18.0.1:7447", "192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447", "10.0.0.9:7447"]
+            .iter()
+            .map(|addr| super::super::peers::PeerAddressRecord { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
+            .collect();
+        let castle = super::super::peers::RecordedPeer {
+            fingerprint: "c".repeat(64),
+            name: "castle".into(),
+            addresses,
+            last_connected_ms: None,
+            last_ip: None,
+        };
+        let told = super::gossip(super::super::peers::PeerBook { version: 1, peers: vec![castle] });
+        assert_eq!(
+            told[0]["addrs"],
+            super::json!(["192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447"]),
+            "the next four addresses, without the one in 198.18.0.0/15"
+        );
     }
 
     /// Run the dialer of `address`, pinned to `key`, until `settled` accepts
