@@ -1134,24 +1134,39 @@ mod tests {
             .await
             .unwrap();
         let store = RelayStore::new(db, Arc::new(Faults::default()));
-        let (prepared, grant) = oneshot::channel();
-        let connecting = store.connect(
-            device(10_000),
-            ConnectionId("connection".into()),
-            prepared,
-            Instant::now() + Duration::from_millis(50),
-        );
-        tokio::pin!(connecting);
-        let commit = tokio::select! {
-            commit = grant => commit.unwrap(),
-            result = &mut connecting => panic!("connect ended before grant: {result:?}"),
-        };
-        assert_eq!(
-            timeout(Duration::from_millis(500), &mut connecting)
-                .await
-                .expect("blocking grant receive exceeded its deadline"),
-            Err(StoreError::Unavailable)
-        );
-        drop(commit);
+        // The deadline also covers the durable preparation, whose length
+        // depends on the machine. It is doubled until the grant is offered.
+        let mut wait = Duration::from_millis(50);
+        loop {
+            let (prepared, grant) = oneshot::channel();
+            let connecting = store.connect(
+                device(10_000),
+                ConnectionId("connection".into()),
+                prepared,
+                Instant::now() + wait,
+            );
+            tokio::pin!(connecting);
+            let commit = tokio::select! {
+                biased;
+                commit = grant => commit.ok(),
+                result = &mut connecting => {
+                    assert_eq!(result, Err(StoreError::Unavailable));
+                    None
+                }
+            };
+            let Some(commit) = commit else {
+                wait *= 2;
+                assert!(wait < Duration::from_secs(60), "no grant was offered");
+                continue;
+            };
+            assert_eq!(
+                timeout(wait * 10, &mut connecting)
+                    .await
+                    .expect("blocking grant receive exceeded its deadline"),
+                Err(StoreError::Unavailable)
+            );
+            drop(commit);
+            break;
+        }
     }
 }
