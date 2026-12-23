@@ -2791,7 +2791,7 @@ fn mesh_reconnect_command_with_no_peer_and_no_relay_says_there_is_nothing_to_rec
         (
             Some(1),
             String::new(),
-            "pi-famulus: nothing to reconnect: no mesh peers are known and no relay is configured\n".into()
+            "pi-famulus: nothing to reconnect: no mesh peer to dial and no relay is configured\n".into()
         )
     );
 }

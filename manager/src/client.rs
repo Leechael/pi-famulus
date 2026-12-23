@@ -293,18 +293,41 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
         return Ok("reconnect requested for mesh peers and relay".into());
     };
     let mut targets = Vec::new();
-    if !net.peers.is_empty() {
-        let connected = net.peers.iter().filter(|peer| peer.state.starts_with("connected")).count();
-        let plural = if net.peers.len() == 1 { "" } else { "s" };
-        targets.push(format!("{} mesh peer{plural} ({connected} connected)", net.peers.len()));
+    let (peers, connected) = peers_to_reconnect(&net.peers);
+    if peers > 0 {
+        let plural = if peers == 1 { "" } else { "s" };
+        targets.push(format!("{peers} mesh peer{plural} ({connected} connected)"));
     }
     if let Some(relay) = &net.relay {
         targets.push(format!("the relay ({})", relay.state));
     }
     if targets.is_empty() {
-        return Err("nothing to reconnect: no mesh peers are known and no relay is configured".into());
+        return Err("nothing to reconnect: no mesh peer to dial and no relay is configured".into());
     }
     Ok(format!("reconnect requested for {}", targets.join(" and ")))
+}
+
+/// How many peers a reconnect applies to, and how many of them are
+/// connected. The daemon lists a row for every address it dials, so a device
+/// is one peer however many rows it has: they share its fingerprint, and an
+/// address where nobody has answered yet stands for itself. Rows that
+/// nothing dials are left out: this machine's own address (`self`), and a
+/// device with neither a link nor an address, which only it can bring back.
+fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
+    let mut peers = std::collections::BTreeMap::new();
+    for row in rows {
+        let connected = row.state.starts_with("connected");
+        if row.state == "self" || (!connected && row.address.is_empty()) {
+            continue;
+        }
+        let device = if row.fingerprint.is_empty() {
+            row.address.clone()
+        } else {
+            row.fingerprint.to_ascii_lowercase()
+        };
+        *peers.entry(device).or_insert(false) |= connected;
+    }
+    (peers.len(), peers.values().filter(|connected| **connected).count())
 }
 
 /// Connect to a running daemon and say hello; never spawns one.
@@ -1313,32 +1336,74 @@ mod reconnect_tests {
     use super::reconnect_summary;
     use crate::proto::{NetworkStatusOk, PeerDetailStatus, RelayDetailStatus};
 
-    fn status(peers: &[&str], relay: Option<&str>) -> NetworkStatusOk {
-        NetworkStatusOk {
-            peers: peers
-                .iter()
-                .map(|state| PeerDetailStatus { state: state.to_string(), ..Default::default() })
-                .collect(),
-            relay: relay.map(|state| RelayDetailStatus { state: state.into(), ..Default::default() }),
+    const NOTHING: &str = "nothing to reconnect: no mesh peer to dial and no relay is configured";
+
+    /// What a reconnect reports for a daemon that lists one row per
+    /// `(fingerprint, address, state)` and a relay link in `relay` state.
+    fn line(rows: &[(&str, &str, &str)], relay: Option<&str>) -> Result<String, String> {
+        let peers = rows
+            .iter()
+            .map(|(fingerprint, address, state)| PeerDetailStatus {
+                fingerprint: fingerprint.to_string(),
+                address: address.to_string(),
+                state: state.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let relay = relay.map(|state| RelayDetailStatus {
+            url: "wss://relay.example/relay/v1".into(),
+            state: state.into(),
             ..Default::default()
-        }
+        });
+        reconnect_summary(Some(&NetworkStatusOk { peers, relay, ..Default::default() }))
     }
 
     #[test]
     fn the_line_names_the_peers_and_the_relay_a_reconnect_covers() {
-        let line = |peers: &[&str], relay| reconnect_summary(Some(&status(peers, relay)));
-        assert_eq!(line(&["backoff"], None).unwrap(), "reconnect requested for 1 mesh peer (0 connected)");
+        // An address where nobody has answered yet has no fingerprint.
         assert_eq!(
-            line(&["connected-outbound", "backoff"], Some("retrying")).unwrap(),
+            line(&[("", "10.0.0.2:7447", "backoff")], None).unwrap(),
+            "reconnect requested for 1 mesh peer (0 connected)"
+        );
+        assert_eq!(
+            line(&[("aa", "10.0.0.2:7447", "connected-outbound"), ("bb", "10.0.0.3:7447", "backoff")], Some("retrying"))
+                .unwrap(),
             "reconnect requested for 2 mesh peers (1 connected) and the relay (retrying)"
         );
         assert_eq!(line(&[], Some("connected")).unwrap(), "reconnect requested for the relay (connected)");
-        assert_eq!(
-            line(&[], None).unwrap_err(),
-            "nothing to reconnect: no mesh peers are known and no relay is configured"
-        );
+        assert_eq!(line(&[], None).unwrap_err(), NOTHING);
         // A daemon too old to describe its network still took the request.
         assert_eq!(reconnect_summary(None).unwrap(), "reconnect requested for mesh peers and relay");
+    }
+
+    /// The daemon lists a row for every address it dials a device at, and a
+    /// link marks one of them connected.
+    #[test]
+    fn a_peer_with_several_addresses_is_counted_once() {
+        let one_device = [
+            ("aa", "10.0.0.2:7447", "connected-outbound"),
+            ("aa", "192.168.1.2:7447", "connecting"),
+            ("AA", "[fd00::2]:7447", "connecting"),
+        ];
+        assert_eq!(line(&one_device, None).unwrap(), "reconnect requested for 1 mesh peer (1 connected)");
+        // Two addresses that no device has answered at are two peers to dial.
+        let unidentified = [("", "10.0.0.8:7447", "backoff"), ("", "10.0.0.9:7447", "connecting")];
+        assert_eq!(line(&unidentified, None).unwrap(), "reconnect requested for 2 mesh peers (0 connected)");
+    }
+
+    #[test]
+    fn rows_that_nothing_dials_are_not_peers_to_reconnect() {
+        // This machine's own address, found among its peers.
+        let own = ("", "127.0.0.1:7447", "self");
+        assert_eq!(line(&[own], None).unwrap_err(), NOTHING);
+        // A device that connected to this machine and left, with no address
+        // recorded: only it can come back.
+        let gone = ("cc", "", "disconnected");
+        assert_eq!(line(&[gone], None).unwrap_err(), NOTHING);
+        assert_eq!(
+            line(&[own, gone, ("bb", "10.0.0.3:7447", "backoff")], None).unwrap(),
+            "reconnect requested for 1 mesh peer (0 connected)"
+        );
     }
 }
 
