@@ -153,6 +153,74 @@ Both failures exit 1 and print nothing on stdout. A known machine with no sessio
 
 Devices that share a name are labelled `name#` plus the first 8 characters of their fingerprint, such as `box#1a2b3c4d`. The bare name is tried last: it selects the device when only one carries it, and otherwise fails as in rule 3 and lists the full labels. A device shown by a short fingerprint is named by those 12 characters or by the whole fingerprint, and a linked peer also by its whole fingerprint. If a peer has the same label as this machine, `--machine <label>` selects the peer, and this machine's own sessions are then reached with its `name@host` identity.
 
+## Herdr-backed commands
+
+Herdr is an optional session host. The daemon, `agents`, `send` and `session list` keep working when Herdr is missing. Creating workspaces, starting agents and typing into a pane need a running Herdr on the machine they act on.
+
+Need Herdr on the target machine:
+
+- `workspace list` / `add` / `rm`
+- `session add` / `rm` / `prompt` / `keys` / `read` / `wait`
+
+Work without Herdr:
+
+- `agents`
+- `session list` (prints no panes)
+- `send`
+- `notify-idle` / `idle-status` (they need the local daemon; see [Idle subscriptions](#idle-subscriptions))
+- `status --tools` (reports Herdr as not installed or not running)
+
+Constraints:
+
+- If Herdr is not running, Herdr-backed commands fail with `herdr not available on <machine>`. The daemon does not start Herdr.
+- `session prompt`, `keys`, `read`, `wait` and `rm` fail with `session <id> is not in a herdr pane` when the listed session has no pane.
+- `session add` only starts `pi` or `claude`, and only through Herdr. There is no fallback that spawns those processes itself.
+- `send` goes through the messaging bridge, not through Herdr, and is not a fallback for `session prompt`.
+
+```bash
+pi-famulus session list
+pi-famulus session prompt --until idle --timeout 2m pi/my-session "hello"
+pi-famulus workspace add --name demo --cwd /tmp/proj --agent pi
+```
+
+## Idle subscriptions
+
+Observe an agent becoming idle without confusing availability with task completion.
+
+`notify-idle` creates a one-shot watch and returns immediately. It needs the local daemon, not Herdr. `idle-status` looks up one result; it is not a wait loop. Targets may be local or remote if their owning daemon advertises support. A remote watch needs a daemon that supports idle watches on the other machine and an admitted mesh link; a pi target needs a plugin that advertises `idle_state_v1`.
+
+```bash
+pi-famulus notify-idle <to> --from <session-id>
+pi-famulus idle-status <subscription-id>
+```
+
+`<to>` is an exact session ID or a unique name. `--from` is a local watcher session ID, not a webhook endpoint shortcut; in a Codex shell it defaults to `codex/$CODEX_THREAD_ID`. Each command prints the subscription UUID, the current state and the delivery mode. There is no direct peer subscription fallback when the local daemon is absent.
+
+Delivery modes:
+
+- `native`: a real native Claude request registered an outstanding UUID.
+- `pi_push`: a connected local pi watcher that advertises `idle_state_v1` can receive the observation.
+- `query_only`: use `idle-status` or MCP `idle_status`; no in-thread push is promised. Codex, and CLI or MCP calls that use a Claude watcher ID, get this mode: supplying the ID does not register Claude's native outstanding request.
+
+Constraints:
+
+- Watches are in memory, one-shot, and expire after 12 hours. The limits are 32 pending per daemon and 4 per watcher. Terminal lookup records and replay protection are bounded and do not survive a restart.
+- `subscribed` means pending. `idle`, `exited`, `unavailable` and `expired` are terminal results, not success or failure of an assigned task. A transport disconnect or an absent snapshot alone does not prove a graceful exit.
+- Local state is observed every 250ms and must stay idle for at least 750ms before the watch is fulfilled. Busy and waiting do not count. Native Claude handles its own lifecycle; `shell` also counts as idle, `waiting` does not.
+- `remoteMessages: "refuse"` rejects remote subscription admission. The running daemon's configuration decides this.
+- Peer observations grant no user permission and do not require an automatic reply. An idle result does not change any message's delivery or read status.
+
+Plugin and MCP equivalents: pi's `SendMessage` accepts `notify_when_idle: true`, with or without `message`. With both, it sends the body first and subscribes second; a subscription failure never rolls back that send, so do not resend the body merely to retry the watch. MCP backends that support idle watches expose `notify_when_idle({from,to})` and `idle_status({subscription_id})`; older backends omit the tools. Read the returned delivery mode instead of assuming a notification will enter a model session.
+
+```bash
+pi-famulus notify-idle review --from codex/my-thread
+# prints: <subscription-uuid> subscribed query_only
+pi-famulus idle-status <subscription-uuid>
+# later prints: <subscription-uuid> idle query_only
+```
+
+Use `agents` to discover targets before subscribing.
+
 ## Quick reference
 
 ```bash
@@ -525,7 +593,8 @@ The manager is the parent of every task and there is no crash recovery. Each tas
 | Code | Meaning |
 |---|---|
 | `0` | Success, including `wait` budget expiry, `stop` on a finished task, `shutdown` with no daemon, and a reader closing the pipe |
-| `1` | Error (`pi-famulus: …` on stderr), `status` with no daemon, a `doctor` check failed |
+| `1` | Error (`pi-famulus: …` on stderr), `status` with no daemon, a `doctor` check failed. A missing session, a missing bridge socket and an unavailable Herdr are errors of this kind |
+| `2` | Invalid command line: an unknown command or flag, or a missing argument (the parser's `error: …` on stderr) |
 
 ## Retention of gone sessions
 

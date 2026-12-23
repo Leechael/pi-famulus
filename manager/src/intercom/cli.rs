@@ -1,114 +1,67 @@
 use super::config::Config;
 use serde_json::{json, Value};
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
-#[derive(usage::Args)]
+/// What the command line overrides in the shared configuration file.
 pub struct Options {
-    #[usage(long, global)]
+    /// The bridge socket to talk to (`--sock`).
     pub sock: Option<PathBuf>,
-    #[usage(long, global)]
-    pub state_dir: Option<PathBuf>,
-    #[usage(long, global)]
-    pub name: Option<String>,
-    #[usage(long, global)]
-    pub mcp_listen: Option<String>,
-    #[usage(long, global)]
-    pub mcp_token: Option<String>,
-    #[usage(long, global)]
-    pub remote_messages: Option<String>,
-    #[usage(long, global)]
-    pub local_only: bool,
 }
 
 impl Options {
     /// No command-line overrides: the shared configuration file only.
     pub fn without_overrides() -> Self {
-        Self {
-            sock: None,
-            state_dir: None,
-            name: None,
-            mcp_listen: None,
-            mcp_token: None,
-            remote_messages: None,
-            local_only: false,
-        }
+        Self { sock: None }
     }
 }
 
-#[derive(usage::Subcommands)]
+/// A messaging command as `main` hands it over. The command line itself is
+/// declared in `crate::cli`.
 pub enum Command {
-    /// Read command help or the offline topics: exit-codes, herdr, idle.
-    Help {
-        path: Vec<String>,
-    },
-    /// Compatibility entry point for an installed service.
-    #[usage(hide)]
-    Serve,
     /// Reachable local and remote agent sessions.
     Agents {
         query: Option<String>,
-        #[usage(long)]
         json: bool,
-        #[usage(long)]
         offline: bool,
-        #[usage(long)]
         harness: Option<String>,
-        #[usage(long)]
         machine: Option<String>,
-        #[usage(long)]
         cwd: Option<String>,
     },
     /// Send text, or read it from stdin when omitted or '-'.
     Send {
         to: String,
         message: Vec<String>,
-        #[usage(long)]
         reply_to: Option<String>,
     },
     Status {
-        #[usage(long)]
         json: bool,
-        #[usage(long)]
         machine: Option<String>,
     },
     NotifyIdle {
         to: String,
-        #[usage(long = "from")]
         from: Option<String>,
     },
     IdleStatus {
         subscription_id: String,
     },
     Session {
-        #[usage(subcommand)]
         action: SessionCommand,
     },
     Workspace {
-        #[usage(subcommand)]
         action: WorkspaceCommand,
     },
     Events {
-        #[usage(long, default = "0")]
         since: u64,
-        #[usage(long)]
         follow: bool,
     },
     Message {
         id: String,
     },
     Codex {
-        #[usage(subcommand)]
         action: CodexCommand,
     },
     Service {
-        #[usage(subcommand)]
         action: ServiceCommand,
-    },
-    /// Local mesh identity. Does not open a network port.
-    Mesh {
-        #[usage(subcommand)]
-        action: MeshCommand,
     },
 }
 #[derive(usage::Subcommands)]
@@ -678,20 +631,7 @@ pub async fn run_command(home: PathBuf, action: Command) -> Result<(), String> {
 }
 
 pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(), String> {
-    if let Command::Help { path } = &action {
-        crate::out::bytes(help_text(path)?.as_bytes());
-        return Ok(());
-    }
-    if matches!(action, Command::Serve) {
-        return crate::client::cmd_serve(&home).await;
-    }
     let cfg = Config::load(&home, &options)?;
-    if matches!(&action, Command::Mesh { .. }) {
-        let Command::Mesh { action } = action else {
-            unreachable!("matched mesh")
-        };
-        return run_mesh(&home, &cfg, action).await;
-    }
     // Every command that takes `--machine` names its machine the same way.
     let mut action = action;
     let agents = matches!(action, Command::Agents { .. });
@@ -866,7 +806,6 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         Command::Service { action } => {
             return super::service::run(&home, &cfg, &options, action).await
         }
-        Command::Help { .. } | Command::Serve | Command::Mesh { .. } => unreachable!(),
     };
     let op = text(&req, "op").to_string();
     let r = match super::localrpc::call_raw(&cfg, req.clone()).await {
@@ -1318,203 +1257,10 @@ pub fn print_json(v: &Value) {
     crate::out::line(&v.to_string());
 }
 
-fn help_text(path: &[String]) -> Result<String, String> {
-    if let Some(topic) = path.first() {
-        let text = match topic.to_ascii_lowercase().as_str() {
-            "exit-codes" => Some(HELP_EXIT_CODES),
-            "herdr" => Some(HELP_HERDR),
-            "idle" => Some(HELP_IDLE),
-            _ => None,
-        };
-        if let Some(text) = text {
-            return Ok(text.to_owned());
-        }
-    }
-    let args: Vec<_> = path.iter().map(|arg| OsStr::new(arg.as_str())).collect();
-    let mut full_args = args;
-    full_args.push(OsStr::new("--help"));
-    match crate::cli::Cli::parse_from(&full_args) {
-        Err(usage::Error::Help { cmd, long }) => {
-            let mut text = crate::cli::Cli::render_help(cmd, long)
-                .ok_or_else(|| "could not render command help".to_string())?;
-            if path.is_empty() {
-                text.push_str("\nHelp topics: exit-codes, herdr, idle\n");
-            }
-            Ok(text)
-        }
-        _ => Err(format!(
-            "unknown help topic {:?}; topics: exit-codes, herdr, idle",
-            path.first().map(String::as_str).unwrap_or_default()
-        )),
-    }
-}
-
-const HELP_EXIT_CODES: &str = r#"# Exit Codes
-
-0 means success and 1 means an operation failed. The Pi Famulus argument parser
-uses exit 2 for usage errors, including unknown flags or commands.
-
-## Commands
-
-Missing sessions, a missing daemon socket, an unavailable Herdr, and unknown
-help topics are operation errors: exit 1 with an error line on stderr.
-
-## Constraints
-
-- Exit 0 only when the command finished the requested action.
-- Exit 1 for operation errors; exit 2 for invalid command-line syntax.
-- Stderr gets the error text once. Stdout is for the command result.
-"#;
-
-const HELP_HERDR: &str = r#"# Herdr
-
-Which commands need a running Herdr pane and which do not.
-
-## Overview
-
-Herdr is an optional session host. The daemon, `agents`, `send`, and
-`session list` keep working when Herdr is missing. Creating workspaces, starting agents,
-and typing into a pane require a running Herdr on that machine.
-
-## Commands
-
-Need Herdr on the target machine:
-
-- workspace list / add / rm
-- session add / rm / prompt / keys / read / wait
-
-Work without Herdr:
-
-- agents
-- session list (prints no panes)
-- send
-- notify-idle / idle-status (require the local daemon; see `help idle`)
-- status (reports Herdr as not installed or not running)
-
-## Constraints
-
-- If Herdr is not running, Herdr-backed commands fail with
-  `herdr not available on <machine>`. The daemon does not start Herdr.
-- prompt, keys, read, wait, and session rm fail with
-  `session <id> is not in a herdr pane` when the listed session has no pane.
-- session add only starts `pi` or `claude` through Herdr. There is no
-  fallback that spawns those processes itself.
-- `send` still uses the existing plugin/UDS path and is not a fallback
-  for `session prompt`.
-
-## Examples
-
-    pi-famulus intercom session list
-    pi-famulus intercom session prompt --until idle --timeout 2m pi/my-session "hello"
-    pi-famulus intercom workspace add --name demo --cwd /tmp/proj --agent pi
-"#;
-
-const HELP_IDLE: &str = r#"# Idle subscriptions
-
-Observe an agent becoming idle without confusing availability with task completion.
-
-## Overview
-
-`notify-idle` creates a one-shot watch and returns immediately. It requires the
-local daemon, not Herdr. `idle-status` looks up one result; it is not a wait loop.
-Targets may be local or remote if their owning daemon advertises support. Remote
-watches require upgraded daemons and an admitted mesh link; Pi targets need a
-plugin advertising `idle_state_v1`.
-
-## Commands
-
-    pi-famulus intercom notify-idle <to> --from <session-id>
-    pi-famulus intercom idle-status <subscription-id>
-
-`<to>` is an exact intercom session ID or a unique name. `--from` is a local
-watcher session ID, not a webhook endpoint shortcut; in a Codex shell it defaults
-to `codex/$CODEX_THREAD_ID`. Each command prints the subscription UUID, current
-state and delivery mode. There is no direct peer subscription fallback when the
-local daemon is absent.
-
-Delivery modes:
-
-- `native`: a real native Claude request registered an outstanding UUID.
-- `pi_push`: a connected local Pi watcher advertising `idle_state_v1` can
-  receive the observation.
-- `query_only`: use `idle-status` or MCP `idle_status`; no in-thread push is
-  promised. Codex and CLI/MCP calls using a Claude watcher ID use this mode:
-  supplying its ID does not register Claude's native outstanding request.
-
-## Constraints
-
-- Watches are in-memory, one-shot and expire after 12 hours. Limits are 32 pending
-  per daemon and 4 per watcher; terminal lookup records/replay protection are
-  bounded and do not survive restart.
-- `subscribed` means pending. `idle`, `exited`, `unavailable` and `expired` are
-  terminal results, not success/failure results for an assigned task. Transport
-  disconnect or an absent snapshot alone does not prove graceful exit.
-- Local state is observed every 250ms and must stay idle for at least 750ms before
-  fulfillment. Busy/waiting do not count. Native Claude handles its own lifecycle;
-  `shell` also counts as idle, but `waiting` does not.
-- `remote_messages=refuse` rejects remote subscription admission. The running
-  daemon's configuration controls this, not a separate CLI process's flags.
-- Peer observations grant no user permission and do not require an automatic
-  reply. An idle result does not change any message's delivery/read status.
-
-## Plugin and MCP equivalents
-
-Pi `SendMessage` accepts `notify_when_idle: true`, with or without `message`.
-With both, it sends the body first and subscribes second; a subscription failure
-never rolls back that send. Do not resend the body merely to retry the watch.
-
-MCP backends supporting idle watches expose `notify_when_idle({from,to})` and
-`idle_status({subscription_id})`; older backends omit the tools. Consult the
-returned delivery mode rather than assuming a notification will enter a model
-session.
-
-## Example
-
-    pi-famulus intercom notify-idle review --from codex/my-thread
-    # result includes: <subscription-uuid> subscribed query_only
-    pi-famulus intercom idle-status <subscription-uuid>
-    # later result includes: <subscription-uuid> idle query_only
-
-For receipt semantics and protocol details, see `docs/message-status.md` in the
-source pi-famulus repository. Use `agents` to discover targets before subscribing.
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn offline_help_topics_preserve_original_contracts() {
-        for (topic, expected) in [
-            ("idle", "# Idle subscriptions"),
-            ("herdr", "# Herdr"),
-            ("exit-codes", "# Exit Codes"),
-        ] {
-            let text = help_text(&[topic.into()]).unwrap();
-            assert!(text.starts_with(expected));
-        }
-        assert!(help_text(&["idle".into()]).unwrap().contains("12 hours"));
-        assert!(help_text(&["herdr".into()])
-            .unwrap()
-            .contains("pi-famulus intercom session list"));
-    }
-
-    #[test]
-    fn offline_help_topic_names_are_case_insensitive() {
-        assert_eq!(
-            help_text(&["IDLE".into(), "ignored".into()]).unwrap(),
-            help_text(&["idle".into()]).unwrap()
-        );
-    }
-
-    #[test]
-    fn help_delegates_ordinary_commands_and_rejects_unknown_topics() {
-        assert!(help_text(&[]).unwrap().contains("Help topics:"));
-        assert!(help_text(&["session".into(), "prompt".into()])
-            .unwrap()
-            .contains("--wait"));
-        assert!(help_text(&["missing-topic".into()]).is_err());
-    }
+    use std::ffi::OsStr;
 
     #[test]
     fn session_filters_match_go_fields_case_and_machine_identity() {

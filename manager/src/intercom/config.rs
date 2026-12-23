@@ -509,23 +509,9 @@ impl Config {
         if c.state_dir == Self::default().state_dir {
             c.state_dir = home.join("messaging");
         }
-        for (v, target) in [
-            (&opts.name, &mut c.name),
-            (&opts.mcp_listen, &mut c.mcp_listen),
-            (&opts.mcp_token, &mut c.mcp_token),
-            (&opts.remote_messages, &mut c.remote_messages),
-        ] {
-            if let Some(v) = v {
-                *target = v.clone();
-            }
-        }
         if let Some(v) = &opts.sock {
             c.sock = v.clone();
         }
-        if let Some(v) = &opts.state_dir {
-            c.state_dir = v.clone();
-        }
-        c.local_only |= opts.local_only;
         // `enabled: false` was the off switch. There is no off state now, and
         // ignoring the key would put a machine that has a mesh identity or a
         // relay on the network by upgrading alone. It keeps the machine local.
