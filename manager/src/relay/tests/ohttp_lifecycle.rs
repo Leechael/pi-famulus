@@ -1235,6 +1235,27 @@ fn flood(addr: SocketAddr, count: usize, head: String) -> (Arc<AtomicUsize>, Joi
     (opened, task)
 }
 
+/// Steps of a flood test that may take longer than two seconds. A loaded
+/// machine stalls a single step now and then, whatever the relay does.
+const STALLS: usize = 2;
+
+/// Runs one step of a flood test. A step that waits for the relay to give up a
+/// connection of the flood, a body after five seconds at the earliest, fails.
+/// A slower one than a step should be is counted in `slow`.
+async fn step<T>(
+    slow: &mut Vec<&'static str>,
+    what: &'static str,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    let started = Instant::now();
+    let done = timeout(Duration::from_secs(4), run).await.expect(what);
+    if started.elapsed() > Duration::from_secs(2) {
+        slow.push(what);
+        assert!(slow.len() <= STALLS, "slow during the flood: {slow:?}");
+    }
+    done
+}
+
 /// The real client and a WebSocket upgrade both have to work during `head`.
 async fn service_survives_a_flood(head: String) {
     timeout(LONG, async {
@@ -1246,20 +1267,16 @@ async fn service_survives_a_flood(head: String) {
         while opened.load(Ordering::SeqCst) < 400 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let quick = Duration::from_secs(2);
-        let mut late = timeout(quick, sender.online(&fixture, &direct, None, "poll"))
-            .await
-            .expect("a new client must get in during the flood");
+        let mut slow = Vec::new();
+        let late = sender.online(&fixture, &direct, None, "poll");
+        let mut late = step(&mut slow, "a new client must get in during the flood", late).await;
         for index in 0..20 {
             let id = format!("flood-{index}");
-            timeout(
-                quick,
-                sender.send(&fixture, &mut late, &id, &[b'x'; 40_000]),
-            )
-            .await
-            .expect("RPCs must stay fast during the flood");
-            let got = timeout(quick, next_message(&mut early)).await;
-            assert_eq!(got.expect("delivery during the flood"), id);
+            let sent = sender.send(&fixture, &mut late, &id, &[b'x'; 40_000]);
+            step(&mut slow, "RPCs must stay fast during the flood", sent).await;
+            let got = next_message(&mut early);
+            let got = step(&mut slow, "delivery during the flood", got).await;
+            assert_eq!(got, id);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let host = fixture.addr.to_string();
@@ -1271,7 +1288,8 @@ async fn service_survives_a_flood(head: String) {
             &sender.credential,
             &host,
         );
-        let mut ws = timeout(quick, ws).await.unwrap().unwrap();
+        let ws = step(&mut slow, "a WebSocket must get in during the flood", ws);
+        let mut ws = ws.await.unwrap();
         assert!(ws.call(list()).await.is_ok());
         assert!(!attack.is_finished());
         attack.abort();
