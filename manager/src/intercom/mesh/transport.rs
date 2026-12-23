@@ -3286,6 +3286,26 @@ async fn handle_mesh_idle(
         return true;
     }
     v["origin_machine"] = json!(fp);
+    if rt.idle_notice_unwatched(id, &v) {
+        // The peer chooses the id and how often it sends one: the id is cut
+        // and escaped, and the line is limited per peer.
+        let label = rt
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .try_get(id)
+            .map(|link| link.mesh_label.clone())
+            .unwrap_or_default();
+        log_refusal(
+            rt,
+            &format!("{label:?}"),
+            &format!(
+                "idle notice {:?} matches no watch",
+                sanitise_peer_name(str_field(&v, "subscription_id"))
+            ),
+        );
+    }
     let Some(mut reply) = rt.idle_wire_on(id, v).await else {
         return true;
     };

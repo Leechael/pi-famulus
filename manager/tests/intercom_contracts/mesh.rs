@@ -2057,6 +2057,90 @@ fn mesh_idle_notice_mismatch(from: &str, watcher_id: &str, sub: Option<&str>) {
     );
 }
 
+/// The daemon log lines about idle notices that answer no watch.
+fn unwatched_notice_lines(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .manager_log()
+        .lines()
+        .filter(|line| line.contains("matches no watch"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// An idle notice that answers no watch is dropped. The peer chooses the id
+/// it carries and how often it sends one, so the daemon says so in its
+/// rate-limited log for peers: one line for a burst, with the peer's label
+/// and the id escaped and cut, and nothing else of the frame.
+#[test]
+fn mesh_idle_notice_that_matches_no_watch_is_logged_once_per_burst_with_an_escaped_id() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut established = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    assert!(unwatched_notice_lines(&root).is_empty());
+
+    let notice = |subscription: &str, rpc: Option<&str>| {
+        let mut frame = json!({
+            "type":"idle_notice","subscription_id":subscription,"watcher":"pi/watcher",
+            "from":"pi/dest","status":"idle","body":"TEXT-THAT-MUST-NOT-BE-LOGGED",
+        });
+        if let Some(rpc) = rpc {
+            frame["id"] = json!(rpc);
+        }
+        frame.to_string()
+    };
+    // The link handles a peer's idle frames in order, so the answer to the
+    // last one of a burst means the daemon has handled all of it.
+    let mut burst = |first: &str, last: &str| {
+        rt.block_on(async {
+            established.send_text(&notice(first, None)).await.unwrap();
+            for n in 0..30 {
+                established.send_text(&notice(&format!("flood-{n}"), None)).await.unwrap();
+            }
+            established.send_text(&notice("the-last-one", Some(last))).await.unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let text = tokio::time::timeout(left, established.read_text())
+                    .await
+                    .expect("the last notice of the burst was never answered")
+                    .unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                if reply["id"] == last {
+                    assert_eq!(reply["type"], "error", "{reply}");
+                    return;
+                }
+            }
+        });
+    };
+
+    // An id with a line break and a quote in it cannot add or forge a line.
+    burst("first\n\"forged\" line", "burst-1");
+    assert_eq!(
+        unwatched_notice_lines(&root),
+        [r#"intercom mesh: "leaf": idle notice "first\"forged\" line" matches no watch"#]
+    );
+
+    // Past the log limit the next burst gets its own line, and an id of any
+    // length is cut to 64 characters.
+    root.let_pass(10_000);
+    burst(&"x".repeat(300), "burst-2");
+    let lines = unwatched_notice_lines(&root);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(
+        lines[1],
+        format!(r#"intercom mesh: "leaf": idle notice "{}" matches no watch"#, "x".repeat(64))
+    );
+    let log = root.manager_log();
+    assert!(!log.contains("TEXT-THAT-MUST-NOT-BE-LOGGED"), "{log}");
+    assert!(!log.contains("flood-"), "{log}");
+}
+
 #[test]
 fn mesh_idle_notice_from_a_third_member_never_consumes_the_ab_watch() {
     mesh_third_member_idle_frame("idle_notice");

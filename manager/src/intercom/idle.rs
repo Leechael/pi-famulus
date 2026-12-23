@@ -650,6 +650,25 @@ impl Runtime {
             }
         }
     }
+    /// The watch that an idle notice arriving on `source_link` answers, if
+    /// this bridge holds one.
+    fn watch_of_notice(&self, source_link: link::LinkId, frame: &Value) -> Option<Idle> {
+        self.state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .get(str_field(frame, "subscription_id"))
+            .filter(|record| record.remote_link == Some(source_link))
+            .filter(|record| notice_correlated(record, frame))
+            .cloned()
+    }
+    /// Whether `frame` is an idle notice from `source_link` that answers no
+    /// watch held here, which `idle_wire_on` drops.
+    pub(super) fn idle_notice_unwatched(&self, source_link: link::LinkId, frame: &Value) -> bool {
+        str_field(frame, "type") == "idle_notice"
+            && frame["rpc_reply"] != true
+            && self.watch_of_notice(source_link, frame).is_none()
+    }
     pub(super) async fn idle_wire_on(
         &self,
         source_link: link::LinkId,
@@ -706,16 +725,7 @@ impl Runtime {
                 Err(error) => Err(error),
             }
         } else {
-            let record = self
-                .state
-                .lock()
-                .unwrap()
-                .subscriptions
-                .get(id)
-                .filter(|record| record.remote_link == Some(source_link))
-                .filter(|record| notice_correlated(record, &frame))
-                .cloned();
-            match record {
+            match self.watch_of_notice(source_link, &frame) {
                 Some(_) => match str_field(&frame, "status") {
                     "idle" | "exited" | "unavailable" => {
                         self.complete_idle(id, str_field(&frame, "status")).await;
@@ -1148,6 +1158,44 @@ mod tests {
             runtime.state.lock().unwrap().subscriptions[&subscription_id].status,
             "idle"
         );
+    }
+
+    #[test]
+    fn only_a_notice_for_a_watch_on_its_own_link_counts_as_watched() {
+        let runtime = runtime();
+        let mut subscription = record("pi/watcher", "pi/target");
+        subscription.backend = "remote".into();
+        subscription.remote_link = Some(TEST_LINK);
+        runtime
+            .state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .insert("held".into(), subscription);
+        let notice = |id: &str, watcher: &str, from: &str| {
+            json!({"type":"idle_notice","origin_machine":"machine-A","subscription_id":id,
+                "watcher":watcher,"from":from,"status":"idle"})
+        };
+        let watched = notice("held", "pi/watcher", "pi/target");
+        assert!(!runtime.idle_notice_unwatched(TEST_LINK, &watched));
+        // The same notice on another link, and one that names another id,
+        // watcher or target, answer nothing.
+        assert!(runtime.idle_notice_unwatched(link::LinkId::Synthetic, &watched));
+        for stray in [
+            notice("other", "pi/watcher", "pi/target"),
+            notice("held", "pi/someone", "pi/target"),
+            notice("held", "pi/watcher", "pi/elsewhere"),
+        ] {
+            assert!(runtime.idle_notice_unwatched(TEST_LINK, &stray), "{stray}");
+        }
+        // Only a notice is a notice: the other idle frames and replies are
+        // answered or ignored by their own rules.
+        let mut cancel = notice("other", "pi/watcher", "pi/target");
+        cancel["type"] = json!("idle_cancel");
+        assert!(!runtime.idle_notice_unwatched(TEST_LINK, &cancel));
+        let mut reply = notice("other", "pi/watcher", "pi/target");
+        reply["rpc_reply"] = json!(true);
+        assert!(!runtime.idle_notice_unwatched(TEST_LINK, &reply));
     }
 
     #[tokio::test]
