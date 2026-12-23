@@ -266,18 +266,17 @@ async fn async_main() {
                         1
                     }
                 },
-                "messaging.enabled" | "mesh.listen" | "mesh.lan-discovery" | "relay.url"
-                | "relay.key" => {
+                "messaging.enabled" => {
+                    eprintln!("pi-famulus: {}", intercom::config::ENABLED_KEY_REMOVED);
+                    1
+                }
+                "mesh.listen" | "mesh.lan-discovery" | "relay.url" | "relay.key" => {
                     match intercom::config::Config::load(
                         &home,
                         &intercom::cli::Options::without_overrides(),
                     ) {
                         Ok(cfg) => {
                             let val = match key.as_str() {
-                                "messaging.enabled" => match cfg.enabled {
-                                    Some(b) => b.to_string(),
-                                    None => format!("auto (effective={})", cfg.effective_enabled()),
-                                },
                                 "mesh.listen" => cfg.effective_mesh_listen().to_string(),
                                 "mesh.lan-discovery" => cfg.lan_discovery_enabled().to_string(),
                                 "relay.url" => cfg
@@ -313,7 +312,7 @@ async fn async_main() {
                 }
                 _ => {
                     eprintln!(
-                        "unknown config key: {key} (supported: max-load, messaging.enabled, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
+                        "unknown config key: {key} (supported: max-load, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
                     );
                     1
                 }
@@ -340,20 +339,13 @@ async fn async_main() {
                         1
                     }
                 },
-                "messaging.enabled" | "mesh.listen" | "mesh.lan-discovery" | "relay.url"
-                | "relay.key" => {
+                "messaging.enabled" => {
+                    eprintln!("pi-famulus: {}", intercom::config::ENABLED_KEY_REMOVED);
+                    1
+                }
+                "mesh.listen" | "mesh.lan-discovery" | "relay.url" | "relay.key" => {
                     let res = intercom::mesh::commands::update_config_messaging(&home, |m| {
                         match key.as_str() {
-                            "messaging.enabled" => {
-                                if value == "auto" {
-                                    m.remove("enabled");
-                                } else {
-                                    let b = value.parse::<bool>().map_err(|_| {
-                                        "messaging.enabled must be true, false, or auto".to_string()
-                                    })?;
-                                    m.insert("enabled".into(), serde_json::json!(b));
-                                }
-                            }
                             "mesh.listen" => {
                                 if value.trim().is_empty() || !value.contains(':') {
                                     return Err("mesh.listen must be host:port".into());
@@ -408,7 +400,7 @@ async fn async_main() {
                 }
                 _ => {
                     eprintln!(
-                        "unknown config key: {key} (supported: max-load, messaging.enabled, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
+                        "unknown config key: {key} (supported: max-load, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
                     );
                     1
                 }

@@ -1,5 +1,6 @@
-//! Black-box contracts for a daemon whose spawner went away and for the
-//! reconnect control the extension drives.
+//! Black-box contracts for a daemon whose spawner went away, for the
+//! reconnect control the extension drives, and for the bridge every home
+//! runs (messaging has no on/off setting).
 #![cfg(unix)]
 
 mod common;
@@ -9,25 +10,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
-
-/// A real-time home whose manager config enables messaging.
-fn messaging_home(name: &str, messaging: Value) -> Home {
-    let home = Home::new_real(name);
-    fs::set_permissions(&home.path, fs::Permissions::from_mode(0o700)).unwrap();
-    let state = home.path.join("state");
-    fs::create_dir_all(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut messaging = messaging;
-    messaging["enabled"] = json!(true);
-    messaging["sock"] = json!(home.path.join("i.sock"));
-    messaging["stateDir"] = json!(state);
-    fs::write(
-        home.path.join("config.json"),
-        serde_json::to_vec(&json!({ "messaging": messaging })).unwrap(),
-    )
-    .unwrap();
-    home
-}
+use std::time::Duration;
 
 fn command(home: &Home) -> std::process::Command {
     let mut command = famulus_command(BIN);
@@ -78,17 +61,13 @@ fn contention_line_still_reaches_the_spawners_pipe() {
 #[test]
 fn reconnect_without_a_relay_is_refused_with_a_reason() {
     let cases = [
-        ("disabled", json!({"enabled": false}), "E_INTERCOM_DISABLED"),
-        ("local-only", json!({"localOnly": true}), "E_INTERCOM_DISABLED"),
+        ("disabled", json!({}), &[("PI_FAMULUS_NO_INTERCOM", "1")][..], "E_INTERCOM_DISABLED"),
+        ("no-mesh", json!({}), &[][..], "E_INTERCOM_DISABLED"),
+        ("local-only", json!({"localOnly": true}), &[][..], "E_INTERCOM_DISABLED"),
     ];
-    for (name, messaging, code) in cases {
-        let home = messaging_home(name, json!({}));
-        let mut config: Value = serde_json::from_slice(&fs::read(home.path.join("config.json")).unwrap()).unwrap();
-        for (key, value) in messaging.as_object().unwrap() {
-            config["messaging"][key] = value.clone();
-        }
-        fs::write(home.path.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
-        let _daemon = home.adopt(command(&home).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    for (name, messaging, env, code) in cases {
+        let home = bridge_home(name, messaging);
+        let _daemon = start_daemon(&home, env);
         let mut conn = status_conn(&home);
         let response = conn.request(json!({"type":"messaging_reconnect"}));
         assert_eq!(response["ok"], false, "{name}: {response}");
@@ -98,4 +77,273 @@ fn reconnect_without_a_relay_is_refused_with_a_reason() {
             "{name}: {response}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The bridge itself, as sessions on one machine use it
+// ---------------------------------------------------------------------------
+
+/// How long a bridge frame may take to arrive.
+const FRAME_WAIT: Duration = Duration::from_secs(15);
+
+/// A real-time home whose `messaging` object is `messaging` plus a socket and
+/// a state directory inside the home. Nothing else is written.
+fn bridge_home(name: &str, messaging: Value) -> Home {
+    let home = Home::new_real(name);
+    fs::set_permissions(&home.path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut messaging = messaging;
+    messaging["sock"] = json!(home.path.join("i.sock"));
+    messaging["stateDir"] = json!(home.path.join("state"));
+    fs::write(
+        home.path.join("config.json"),
+        serde_json::to_vec(&json!({ "messaging": messaging })).unwrap(),
+    )
+    .unwrap();
+    home
+}
+
+/// The daemon of `home`, with `env` on top of [`command`]'s environment.
+fn start_daemon(home: &Home, env: &[(&str, &str)]) -> DaemonChild {
+    let mut command = command(home);
+    command.envs(env.iter().copied());
+    home.adopt(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+}
+
+/// A pi session's connection to the manager.
+fn session(home: &Home, id: &str) -> Conn {
+    let mut conn = home.connect();
+    let hello = conn.hello_ext(id);
+    assert_eq!(hello["ok"], true, "hello {id}: {hello}");
+    conn
+}
+
+/// One messaging op, as the extension sends it over its manager connection.
+fn intercom(conn: &mut Conn, op: Value) -> Value {
+    conn.request(json!({"type":"intercom","op":op}))
+}
+
+fn register(conn: &mut Conn, id: &str, name: &str) -> Value {
+    intercom(
+        conn,
+        json!({"op":"register","session":{"id":id,"name":name,"caps":["read_receipts","idle_state_v1"]}}),
+    )
+}
+
+/// The next bridge frame of `kind` pushed to this session.
+fn frame(conn: &mut Conn, kind: &str) -> Value {
+    conn.wait_event(FRAME_WAIT, |event| event["event"] == "intercom" && event["frame"]["type"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} frame; events: {:?}", conn.events))["frame"]
+        .clone()
+}
+
+fn listed(list: &Value, id: &str) -> bool {
+    list["sessions"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+}
+
+/// The lifecycle every messaging change must keep: a home starts the bridge,
+/// two sessions on the machine register, one sends, the other receives and
+/// acknowledges. `localOnly` needs no mesh and no relay.
+#[test]
+fn two_local_sessions_exchange_a_message_through_the_bridge() {
+    let home = bridge_home("lifecycle", json!({"localOnly": true}));
+    let _daemon = start_daemon(&home, &[]);
+    let mut alice = session(&home, "alice-session");
+    let mut bob = session(&home, "bob-session");
+
+    let registered = register(&mut alice, "alice-session", "alice");
+    assert_eq!(registered["ok"], true, "{registered}");
+    assert_eq!(registered["session_id"], "pi/alice-session", "{registered}");
+    let registered = register(&mut bob, "bob-session", "bob");
+    assert_eq!(registered["ok"], true, "{registered}");
+
+    let list = intercom(&mut alice, json!({"op":"list"}));
+    assert_eq!(list["ok"], true, "{list}");
+    assert!(listed(&list, "pi/bob-session"), "bob missing from {list}");
+
+    let sent = intercom(
+        &mut alice,
+        json!({"op":"send","to":"pi/bob-session","body":"ping","reply_to":"pi/alice-session"}),
+    );
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    let deliver = frame(&mut bob, "deliver");
+    assert_eq!(deliver["body"], "ping", "{deliver}");
+    assert_eq!(deliver["from"], "pi/alice-session", "{deliver}");
+    assert_eq!(deliver["message_id"], sent["message_id"], "{deliver}");
+
+    let read = intercom(
+        &mut bob,
+        json!({"op":"receipt","message_id":sent["message_id"],"status":"read"}),
+    );
+    assert_eq!(read["ok"], true, "{read}");
+    let receipt = frame(&mut alice, "receipt");
+    assert_eq!(receipt["status"], "read", "{receipt}");
+    assert_eq!(receipt["from"], "pi/bob-session", "{receipt}");
+
+    let status = alice.request_ok(json!({"type":"status"}));
+    assert_eq!(status["messaging"]["state"], "localOnly", "{status}");
+}
+
+// ---------------------------------------------------------------------------
+// Messaging has no on/off setting
+// ---------------------------------------------------------------------------
+
+/// A home that configures no socket uses the per-user default,
+/// `$XDG_RUNTIME_DIR/pi-famulus/client.sock`. This is that directory for a
+/// test's home, so the test never binds the socket other tests would.
+fn runtime_dir(home: &Home) -> String {
+    home.path.join("r").to_string_lossy().into_owned()
+}
+
+/// A real-time home with nothing in it: no `config.json`, no mesh identity.
+fn empty_home(name: &str) -> Home {
+    let home = Home::new_real(name);
+    fs::set_permissions(&home.path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!home.path.join("config.json").exists());
+    home
+}
+
+#[test]
+fn a_home_with_no_config_runs_the_bridge() {
+    let home = empty_home("nocfg");
+    let runtime = runtime_dir(&home);
+    let _daemon = start_daemon(&home, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut alice = session(&home, "alice-session");
+
+    let registered = register(&mut alice, "alice-session", "alice");
+    assert_eq!(registered["ok"], true, "{registered}");
+    assert_eq!(registered["session_id"], "pi/alice-session", "{registered}");
+    let list = intercom(&mut alice, json!({"op":"list"}));
+    assert_eq!(list["ok"], true, "{list}");
+    assert!(listed(&list, "pi/alice-session"), "alice missing from {list}");
+
+    // A second session of the same machine reaches the first one.
+    let mut bob = session(&home, "bob-session");
+    assert_eq!(register(&mut bob, "bob-session", "bob")["ok"], true);
+    let sent = intercom(
+        &mut bob,
+        json!({"op":"send","to":"pi/alice-session","body":"hello","reply_to":"pi/bob-session"}),
+    );
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    assert_eq!(frame(&mut alice, "deliver")["body"], "hello");
+}
+
+#[test]
+fn an_enabled_false_left_in_the_config_loads_and_turns_nothing_off() {
+    let home = empty_home("off");
+    fs::write(home.path.join("config.json"), r#"{"messaging":{"enabled":false}}"#).unwrap();
+    let runtime = runtime_dir(&home);
+    let _daemon = start_daemon(&home, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut alice = session(&home, "alice-session");
+
+    let registered = register(&mut alice, "alice-session", "alice");
+    assert_eq!(registered["ok"], true, "{registered}");
+    let list = intercom(&mut alice, json!({"op":"list"}));
+    assert_eq!(list["ok"], true, "{list}");
+    assert!(listed(&list, "pi/alice-session"), "alice missing from {list}");
+    // A config that did not load would be reported as a bridge that did not start.
+    let status = alice.request_ok(json!({"type":"status"}));
+    assert_ne!(status["messaging"]["state"], "unavailable", "{status}");
+    // The file is the user's: the daemon leaves the key where it is.
+    assert_eq!(
+        fs::read_to_string(home.path.join("config.json")).unwrap(),
+        r#"{"messaging":{"enabled":false}}"#
+    );
+}
+
+/// The switch test harnesses use. It answers as it always has: a structured
+/// `E_INTERCOM_DISABLED`, a manager that keeps working, and no bridge state.
+#[test]
+fn the_no_intercom_environment_switch_still_disables_the_bridge() {
+    let home = empty_home("env");
+    let runtime = runtime_dir(&home);
+    let _daemon = start_daemon(
+        &home,
+        &[("XDG_RUNTIME_DIR", &runtime), ("PI_FAMULUS_NO_INTERCOM", "1")],
+    );
+    let mut alice = session(&home, "alice-session");
+
+    let refused = register(&mut alice, "alice-session", "alice");
+    assert_ne!(refused["ok"], true, "{refused}");
+    assert_eq!(refused["error"]["code"], "E_INTERCOM_DISABLED", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("disabled by PI_FAMULUS_NO_INTERCOM")),
+        "{refused}"
+    );
+    let status = alice.request_ok(json!({"type":"status"}));
+    assert_eq!(status["messaging"]["state"], "inactive", "{status}");
+    assert!(status["messaging"]["error"].as_str().unwrap_or("").is_empty(), "{status}");
+    assert!(!home.path.join("r").exists(), "a disabled bridge bound its socket");
+    assert!(!home.path.join("messaging").exists(), "a disabled bridge wrote state");
+}
+
+#[test]
+fn config_get_and_set_refuse_the_removed_enabled_key() {
+    let home = empty_home("cfgkey");
+    for args in [
+        &["config", "set", "messaging.enabled", "true"][..],
+        &["config", "set", "messaging.enabled", "false"],
+        &["config", "get", "messaging.enabled"],
+    ] {
+        let out = run_cli(&home.path, args, Duration::from_secs(15));
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("messaging.enabled was removed") && out.stderr.contains("always on"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout);
+    }
+    assert!(!home.path.join("config.json").exists(), "a refused set wrote config.json");
+    // The key is gone from what the CLI says it supports.
+    let out = run_cli(&home.path, &["config", "get", "no-such-key"], Duration::from_secs(15));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.contains("supported: max-load, mesh.listen"), "{}", out.stderr);
+    assert!(!out.stderr.contains("messaging.enabled"), "{}", out.stderr);
+}
+
+/// What tells a user that an `enabled` they once wrote does nothing now:
+/// `doctor`, and the bridge's own status report.
+#[test]
+fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
+    let unused = |out: &CliOut| {
+        out.stdout
+            .lines()
+            .any(|line| line.starts_with("warn  messaging config: \"enabled\"") && line.contains("ignored"))
+    };
+
+    // Nothing to report without the key.
+    let clean = bridge_home("left0", json!({}));
+    let out = run_cli(&clean.path, &["doctor"], Duration::from_secs(15));
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(!unused(&out), "{}", out.stdout);
+    assert!(out.stdout.contains("ok    messaging config: "), "{}", out.stdout);
+
+    for (name, value) in [("left1", false), ("left2", true)] {
+        let home = bridge_home(name, json!({"enabled": value}));
+        let out = run_cli(&home.path, &["doctor"], Duration::from_secs(15));
+        assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+        assert!(unused(&out), "enabled={value}: {}", out.stdout);
+        assert!(!out.stdout.contains("effective_enabled"), "{}", out.stdout);
+
+        let _daemon = start_daemon(&home, &[]);
+        let mut alice = session(&home, "alice-session");
+        assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+        let out = run_cli(&home.path, &["status", "--tools", "--json"], Duration::from_secs(15));
+        assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.stdout));
+        assert_eq!(report["legacyEnabledIgnored"], true, "enabled={value}: {report}");
+    }
+
+    let clean_daemon = start_daemon(&clean, &[]);
+    let mut alice = session(&clean, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+    let out = run_cli(&clean.path, &["status", "--tools", "--json"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(report.get("legacyEnabledIgnored").is_none(), "{report}");
+    drop(clean_daemon);
 }

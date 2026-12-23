@@ -11,6 +11,9 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
+    /// The former on/off switch. Accepted so that a config.json written for
+    /// it still loads, and never read as a switch: messaging is always on
+    /// (see [`Config::leftover_enabled`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     pub server: String,
@@ -377,21 +380,15 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
+/// What `config get|set messaging.enabled` answers.
+pub const ENABLED_KEY_REMOVED: &str = "messaging.enabled was removed: messaging is always on, \
+     and an \"enabled\" key left in config.json is ignored";
+
 impl Config {
-    /// Whether messaging is effectively enabled: explicit `enabled` wins,
-    /// otherwise auto-enables when mesh keys, relay, localOnly, mcpListen,
-    /// or webhook endpoints are present.
-    pub fn effective_enabled(&self) -> bool {
-        match self.enabled {
-            Some(enabled) => enabled,
-            None => {
-                super::mesh::identity::has_mesh_identity(&self.state_dir)
-                    || self.local_only
-                    || self.relay.is_some()
-                    || !self.mcp_listen.is_empty()
-                    || !self.endpoints.is_empty()
-            }
-        }
+    /// `enabled` is set in the file. It turns nothing on or off; `doctor`
+    /// and the bridge's status report say so, like the leftover relay keys.
+    pub fn leftover_enabled(&self) -> bool {
+        self.enabled.is_some()
     }
 
     pub fn effective_mesh_listen(&self) -> &str {
@@ -1156,23 +1153,27 @@ mod tests {
     }
 
     #[test]
-    fn effective_enabled_auto_enables_on_mesh_identity_and_defaults_listen_to_7447() {
-        let dir = crate::relay::tests::TempDir::new();
-        let mut cfg = Config {
-            state_dir: dir.0.clone(),
-            ..Config::default()
-        };
-        assert!(!cfg.effective_enabled());
+    fn an_enabled_key_is_accepted_and_reported_as_leftover() {
+        for (value, leftover) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"enabled": null}), false),
+            (serde_json::json!({"enabled": true}), true),
+            (serde_json::json!({"enabled": false}), true),
+        ] {
+            let config: Config = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{value}: {error}"));
+            assert_eq!(config.leftover_enabled(), leftover, "{value}");
+            // Leftover relay keys are a separate list.
+            assert!(config.leftover_relay_keys().is_empty(), "{value}");
+        }
+        assert!(!Config::default().leftover_enabled());
+    }
+
+    #[test]
+    fn mesh_listen_defaults_to_7447_and_can_be_turned_off() {
+        let mut cfg = Config::default();
         assert_eq!(cfg.effective_mesh_listen(), DEFAULT_MESH_LISTEN);
 
-        std::fs::create_dir_all(dir.0.join("mesh")).unwrap();
-        std::fs::write(dir.0.join("mesh/mesh-membership.bin"), b"stub").unwrap();
-        assert!(cfg.effective_enabled());
-
-        cfg.enabled = Some(false);
-        assert!(!cfg.effective_enabled());
-
-        cfg.enabled = None;
         cfg.mesh = Some(MeshConfig {
             listen: Some("off".into()),
             ..MeshConfig::default()

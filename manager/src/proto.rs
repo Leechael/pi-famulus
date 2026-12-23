@@ -814,6 +814,9 @@ pub struct MessagingStatus {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct NetworkStatusOk {
+    /// Whether the messaging bridge is running in this daemon. Messaging has
+    /// no on/off setting; the field keeps its name for extensions and daemons
+    /// that are upgraded separately.
     pub enabled: bool,
     pub state: String,
     pub local_only: bool,

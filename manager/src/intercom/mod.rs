@@ -43,21 +43,27 @@ const NATIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Set by test harnesses that run managers without the messaging bridge, so
 /// they never bind the shared default intercom socket.
 pub const DISABLE_ENV: &str = "PI_FAMULUS_NO_INTERCOM";
-/// The opt-in manager messaging bridge: Famulus `config.json` only.
+/// Why Windows runs no bridge.
+const NO_BRIDGE_ON_WINDOWS: &str = "intercom native adapters support Linux/macOS only";
+/// The manager's messaging bridge: Famulus `config.json` only. Messaging has
+/// no on/off setting, so every home gets a bridge; the only refusals are
+/// [`DISABLE_ENV`] and Windows.
 pub fn bridge_config(home: &std::path::Path) -> Result<Config, String> {
     if std::env::var_os(DISABLE_ENV).is_some() {
         return Err(format!("disabled by {DISABLE_ENV}"));
     }
     let config = Config::load(home, &cli::Options::without_overrides())?;
-    if !config.effective_enabled() {
-        return Err(
-            "disabled by messaging.enabled; set messaging.enabled=true or create a mesh identity to enable messaging".into(),
-        );
-    }
     if cfg!(windows) {
-        return Err("intercom native adapters support Linux/macOS only".into());
+        return Err(NO_BRIDGE_ON_WINDOWS.into());
     }
     Ok(config)
+}
+/// Whether `bridge_error` says the bridge is off on purpose ([`DISABLE_ENV`],
+/// or Windows) instead of having failed to start. Off on purpose is reported
+/// as `inactive` / `E_INTERCOM_DISABLED` with no error; a failure is
+/// `unavailable` / `E_INTERCOM_UNAVAILABLE` and carries its reason.
+pub fn bridge_off_on_purpose(bridge_error: &str) -> bool {
+    bridge_error.starts_with("disabled by") || bridge_error == NO_BRIDGE_ON_WINDOWS
 }
 
 pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> crate::proto::NetworkStatusOk {
@@ -162,7 +168,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
         }),
         None => None,
     };
-    let disabled = bridge_error.starts_with("disabled by");
+    let disabled = bridge_off_on_purpose(bridge_error);
     let state = if cfg.local_only {
         "localOnly"
     } else if disabled || bridge_error.is_empty() {
@@ -171,7 +177,8 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
         "unavailable"
     };
     crate::proto::NetworkStatusOk {
-        enabled: cfg.effective_enabled(),
+        // No bridge is running: that is the only case this function describes.
+        enabled: false,
         state: state.into(),
         local_only: cfg.local_only,
         name,
@@ -702,7 +709,8 @@ impl Runtime {
             None => None,
         };
         crate::proto::NetworkStatusOk {
-            enabled: self.cfg.effective_enabled(),
+            // The bridge is running: this is its own report.
+            enabled: true,
             state: summary.state.clone(),
             local_only: self.cfg.local_only,
             name: summary.name.clone(),
@@ -775,6 +783,9 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             "intercom: leftover relay settings ignored: {}",
             leftover.join(", ")
         );
+    }
+    if cfg.leftover_enabled() {
+        eprintln!("intercom: messaging.enabled ignored: messaging is always on");
     }
     let host = config::hostname();
     let name = if cfg.name.is_empty() {
@@ -1528,6 +1539,9 @@ impl Runtime {
         if !leftover.is_empty() {
             report["legacyRelayIgnored"] = json!(leftover);
         }
+        if self.cfg.leftover_enabled() {
+            report["legacyEnabledIgnored"] = json!(true);
+        }
         report
     }
     pub async fn receipt(&self, mid: &str, reporter: &str, status: &str) {
@@ -1995,7 +2009,7 @@ mod tests {
             (json!([url, key]), "InvalidRelayConfig"),
         ] {
             std::fs::write(root.join("config.json"), json!({"messaging":{
-                "enabled":true, "relay":relay, "sock":socket
+                "relay":relay, "sock":socket
             }}).to_string()).unwrap();
             let cfg = Config::load(&root, &cli::Options::without_overrides()).unwrap();
             let running = tokio::time::timeout(Duration::from_secs(2), start(cfg, crate::clock::Clock::default()))
@@ -2027,11 +2041,32 @@ mod tests {
     }
 
     #[test]
-    fn hosted_messaging_defaults_to_disabled() {
+    fn the_default_config_carries_no_enabled_key() {
         let def = Config::default();
-        assert!(!def.effective_enabled());
+        assert!(!def.leftover_enabled());
         let cfg = serde_json::to_value(&def).unwrap();
-        assert!(cfg["enabled"].is_null());
+        assert!(cfg.get("enabled").is_none());
+    }
+
+    /// Only a bridge that is off on purpose is `inactive` with no error:
+    /// the harness switch, and Windows, which has no bridge at all.
+    #[test]
+    fn a_bridge_off_on_purpose_is_inactive_and_a_failed_one_is_unavailable() {
+        let home = std::env::temp_dir().join(format!("fbo-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+        std::fs::create_dir_all(&home).unwrap();
+        for (error, off, state) in [
+            (format!("disabled by {DISABLE_ENV}"), true, "inactive"),
+            (NO_BRIDGE_ON_WINDOWS.to_string(), true, "inactive"),
+            ("intercom socket already in use".to_string(), false, "unavailable"),
+            ("parse config.json messaging: unknown field".to_string(), false, "unavailable"),
+        ] {
+            assert_eq!(bridge_off_on_purpose(&error), off, "{error}");
+            let status = offline_network_status(&home, &error);
+            assert_eq!(status.state, state, "{error}");
+            assert_eq!(status.error, if off { "" } else { error.as_str() }, "{error}");
+            assert!(!status.enabled, "no bridge is running: {error}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
 }

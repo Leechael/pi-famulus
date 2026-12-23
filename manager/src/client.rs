@@ -1097,12 +1097,14 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
         Ok(mcfg) => {
             r.ok(
                 "messaging config",
-                format!(
-                    "effective_enabled={}, listen={}",
-                    mcfg.effective_enabled(),
-                    mcfg.effective_mesh_listen()
-                ),
+                format!("listen={}", mcfg.effective_mesh_listen()),
             );
+            if mcfg.leftover_enabled() {
+                r.warn(
+                    "messaging config",
+                    "\"enabled\" is set and ignored: messaging is always on (remove the key from config.json)",
+                );
+            }
             Some(mcfg.state_dir.join("mesh"))
         }
         Err(e) => {

@@ -4357,16 +4357,15 @@ fn disabling_messaging_closes_listener_and_links() {
     wait_peer_state(&leaf, "connected");
     assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 1);
 
+    // No setting turns messaging off; only the harness switch does. Restart
+    // on the same address under it and check that the bridge stays down
+    // while the manager is up.
     let config_path = root.root.join("client.toml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(&config_path, format!("enabled = false\n{config}")).unwrap();
-    // Daemon-owned settings do not hot-reload. Restart on the same address
-    // and check that config keeps the bridge down while the manager is up.
     root.stop();
     let config = fs::read_to_string(&config_path).unwrap()
         .replace("listen = '127.0.0.1:0'", &format!("listen = '{addr}'"));
     fs::write(&config_path, config).unwrap();
-    root.spawn_serve(&[], &[]);
+    root.spawn_serve(&[], &[("PI_FAMULUS_NO_INTERCOM", "1")]);
     let mut manager = manager_status_connection(&root);
     let status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(status["messaging"]["state"], "inactive", "{status}");
