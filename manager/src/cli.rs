@@ -169,6 +169,7 @@ pub enum Sub {
         offline: bool,
         #[usage(long)]
         harness: Option<String>,
+        /// Only sessions on the named machine. Case and a trailing `.local` are ignored.
         #[usage(long)]
         machine: Option<String>,
         #[usage(long)]

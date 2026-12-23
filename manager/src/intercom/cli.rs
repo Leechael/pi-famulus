@@ -692,6 +692,21 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         };
         return run_mesh(&home, &cfg, action).await;
     }
+    // Every command that takes `--machine` names its machine the same way.
+    let mut action = action;
+    let agents = matches!(action, Command::Agents { .. });
+    let mut listing = Value::Null;
+    let mut machines = Machines::default();
+    if let Some(machine) = machine_arg(&mut action) {
+        let named = machine.clone().filter(|name| !name.is_empty());
+        if agents || named.is_some() {
+            listing = list_sessions(&cfg, true).await?;
+            machines = Machines::from_listing(&listing);
+        }
+        if let Some(name) = named {
+            *machine = Some(machines.resolve(&name)?);
+        }
+    }
     let (as_json, collection) = match &action {
         Command::Status { json, .. } => (*json, "report"),
         Command::Session {
@@ -726,8 +741,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
             machine,
             cwd,
         } => {
-            let r = list_sessions(&cfg, true).await?;
-            let rows: Vec<Value> = r["sessions"]
+            let rows: Vec<Value> = listing["sessions"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -740,6 +754,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                             query.as_deref(),
                             harness.as_deref(),
                             machine.as_deref(),
+                            &machines,
                             cwd.as_deref(),
                         )
                 })
@@ -750,10 +765,11 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
             } else {
                 for s in rows {
                     crate::out::line(&format!(
-                        "{}\t{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}\t{}",
                         text(&s, "id"),
                         text(&s, "name"),
                         text(&s, "status"),
+                        machines.label_of(&s),
                         text(&s, "cwd")
                     ));
                 }
@@ -947,6 +963,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                     query.as_deref(),
                     agent.as_deref(),
                     machine.as_deref(),
+                    &machines,
                     None,
                 )
         });
@@ -989,7 +1006,8 @@ fn no_daemon(error: &str) -> bool {
 }
 
 async fn list_sessions(cfg: &Config, all: bool) -> Result<Value, String> {
-    let reply = super::localrpc::call_raw(cfg, json!({"op":"list","all":all})).await?;
+    let reply =
+        super::localrpc::call_raw(cfg, json!({"op":"list","all":all,"machines":true})).await?;
     if !text(&reply, "error").is_empty() {
         return Err(text(&reply, "error").into());
     }
@@ -1034,6 +1052,7 @@ fn session_matches(
     query: Option<&str>,
     harness: Option<&str>,
     machine: Option<&str>,
+    machines: &Machines,
     cwd: Option<&str>,
 ) -> bool {
     query.is_none_or(|query| {
@@ -1047,12 +1066,159 @@ fn session_matches(
                 })
     }) && harness.is_none_or(|harness| {
         harness.is_empty() || text(row, "harness").eq_ignore_ascii_case(harness)
-    }) && machine.is_none_or(|machine| {
-        machine.is_empty()
-            || text(row, "machine_id") == machine
+    }) && machine.is_none_or(|machine| machine.is_empty() || machines.owns(row, machine))
+        && cwd.is_none_or(|cwd| text(row, "cwd").starts_with(cwd))
+}
+
+/// The `--machine` argument of the commands that take one.
+fn machine_arg(action: &mut Command) -> Option<&mut Option<String>> {
+    match action {
+        Command::Agents { machine, .. }
+        | Command::Status { machine, .. }
+        | Command::Session {
+            action: SessionCommand::List { machine, .. } | SessionCommand::Add { machine, .. },
+        }
+        | Command::Workspace {
+            action:
+                WorkspaceCommand::List { machine, .. }
+                | WorkspaceCommand::Add { machine, .. }
+                | WorkspaceCommand::Rm { machine, .. },
+        } => Some(machine),
+        _ => None,
+    }
+}
+
+/// The machine `arg` names among `known` labels: the label spelled exactly
+/// so, else the only one that matches once case and one trailing `.local`
+/// are ignored on both sides. Devices that share a name are labelled
+/// `name#<start of fingerprint>`; failing the above, `arg` is such a name.
+fn resolve_machine(arg: &str, known: &[String]) -> Result<String, String> {
+    if known.iter().any(|label| label == arg) {
+        return Ok(arg.into());
+    }
+    let fold = |name: &str| {
+        let name = name.to_lowercase();
+        name.strip_suffix(".local").map(str::to_string).unwrap_or(name)
+    };
+    let mut labels: Vec<&str> = known.iter().map(String::as_str).collect();
+    labels.sort_by_key(|label| (label.to_lowercase(), *label));
+    labels.dedup();
+    let wanted = fold(arg);
+    let mut hits: Vec<&str> = labels.iter().copied().filter(|label| fold(label) == wanted).collect();
+    if hits.is_empty() {
+        let shares = |label: &str| label.split_once('#').is_some_and(|(name, _)| fold(name) == wanted);
+        hits = labels.iter().copied().filter(|label| shares(label)).collect();
+    }
+    match hits.as_slice() {
+        [label] => Ok((*label).into()),
+        [] => Err(format!("no machine named '{arg}'; known machines: {}", labels.join(", "))),
+        _ => Err(format!("machine '{arg}' is ambiguous; candidates: {}", hits.join(", "))),
+    }
+}
+
+/// The machines `--machine` can name, from the daemon's session listing:
+/// this machine, the mesh peers the daemon can route to (with or without
+/// sessions) and the owner of every listed session.
+#[derive(Default)]
+struct Machines {
+    /// False for a daemon that predates the listing: names pass unchanged.
+    listed: bool,
+    /// This machine's identity, as session rows and the daemon spell it.
+    local: String,
+    /// This machine's device label in its mesh; empty outside one.
+    label: String,
+    /// The labels of the other machines, as the machine column shows them.
+    remote: Vec<String>,
+    /// The device fingerprint and the label of each mesh peer.
+    peers: Vec<(String, String)>,
+    /// Exact spellings the labels do not show, each with the machine it
+    /// stands for: this machine's identity and the name half of it, and the
+    /// owner of a listed session as its row spells it.
+    aliases: Vec<(String, String)>,
+}
+
+impl Machines {
+    fn from_listing(reply: &Value) -> Self {
+        let Some(info) = reply.get("machines") else {
+            return Self::default();
+        };
+        let (local, label) = (text(info, "local").to_string(), text(info, "label").to_string());
+        let mut known = Self { listed: true, local, label, ..Self::default() };
+        known.aliases.push((known.local.clone(), known.local.clone()));
+        if let Some((name, _)) = known.local.split_once('@') {
+            known.aliases.push((name.into(), known.local.clone()));
+        }
+        for peer in info["peers"].as_array().into_iter().flatten() {
+            known.remote.push(text(peer, "label").into());
+            known.peers.push((text(peer, "fingerprint").into(), text(peer, "label").into()));
+        }
+        for row in reply["sessions"].as_array().into_iter().flatten() {
+            let owner = text(row, "machine_id");
+            if !owner.is_empty() && owner != known.local {
+                let shown = [known.owner_label(owner), text(row, "machine_name")].map(String::from);
+                known.remote.extend(shown);
+                known.aliases.push((owner.into(), owner.into()));
+            }
+        }
+        known.remote.retain(|label| !label.is_empty());
+        known.remote.sort();
+        known.remote.dedup();
+        known
+    }
+
+    /// What to filter by or send to the daemon for `--machine <arg>`: a
+    /// machine's label, or this machine's identity.
+    fn resolve(&self, arg: &str) -> Result<String, String> {
+        if !self.listed {
+            return Ok(arg.into());
+        }
+        let labelled = |name: &str| self.remote.iter().any(|label| label == name);
+        let hit = match self.peers.iter().chain(&self.aliases).find(|(alias, _)| alias == arg) {
+            Some((_, machine)) if !labelled(arg) => machine.clone(),
+            _ => {
+                let own = if self.label.is_empty() { &self.local } else { &self.label };
+                let mut known = self.remote.clone();
+                known.push(own.clone());
+                resolve_machine(arg, &known)?
+            }
+        };
+        // This machine's label means this machine, unless a peer has it too.
+        Ok(if hit == self.label && !labelled(&hit) { self.local.clone() } else { hit })
+    }
+
+    /// How the owner of a remote session is shown when its row has no
+    /// machine name. A relayed session is owned by a device fingerprint: a
+    /// mesh peer's shows that peer's label, any other its first 12 digits.
+    fn owner_label<'a>(&'a self, owner: &'a str) -> &'a str {
+        match self.peers.iter().find(|(fingerprint, _)| fingerprint == owner) {
+            Some((_, label)) => label,
+            None if crate::relay::manifest::fingerprint(owner) => &owner[..12],
+            None => owner,
+        }
+    }
+
+    /// Whether a session row belongs to `machine`, a name `resolve` gave.
+    fn owns(&self, row: &Value, machine: &str) -> bool {
+        let owner = text(row, "machine_id");
+        // A session registered on this machine carries no owner.
+        (owner.is_empty() && machine == self.local)
+            || owner == machine
             || text(row, "machine_name") == machine
-            || text(row, "machine_id").starts_with(&format!("{machine}@"))
-    }) && cwd.is_none_or(|cwd| text(row, "cwd").starts_with(cwd))
+            || owner.starts_with(&format!("{machine}@"))
+            // A relayed session goes by the label shown for its device.
+            || self.owner_label(owner) == machine
+    }
+
+    /// The MACHINE column of a session row.
+    fn label_of<'a>(&'a self, row: &'a Value) -> &'a str {
+        let owner = text(row, "machine_id");
+        let names = if owner.is_empty() || owner == self.local {
+            [self.label.as_str(), "-"]
+        } else {
+            [text(row, "machine_name"), self.owner_label(owner)]
+        };
+        names.into_iter().find(|name| !name.is_empty()).unwrap_or("-")
+    }
 }
 
 fn codex_reply_to(id: Option<String>) -> Option<String> {
@@ -1358,11 +1524,13 @@ mod tests {
             Some("DEMO"),
             Some("PI"),
             Some("alpha"),
+            &Machines::default(),
             None
         ));
-        assert!(session_matches(&row, None, None, Some("alpha@host"), None));
-        assert!(!session_matches(&row, None, None, Some("pha"), None));
-        assert!(!session_matches(&row, Some("busy"), None, None, None));
+        let none = &Machines::default();
+        assert!(session_matches(&row, None, None, Some("alpha@host"), none, None));
+        assert!(!session_matches(&row, None, None, Some("pha"), none, None));
+        assert!(!session_matches(&row, Some("busy"), None, None, none, None));
         let args = ["session", "ls", "--agent", "CODEX", "--json"].map(OsStr::new);
         assert!(crate::cli::Cli::parse_from(&args).is_ok());
     }
@@ -1444,5 +1612,126 @@ mod tests {
             let args: Vec<_> = args.iter().map(|arg| OsStr::new(*arg)).collect();
             assert!(crate::cli::Cli::parse_from(&args).is_ok());
         }
+    }
+
+    #[test]
+    fn machine_names_resolve_exact_first_then_by_case_and_dot_local() {
+        let known = ["box", "Box.local", "minis", "leaf.local", "Castle"].map(String::from);
+        // 1. An exact label wins, even when another label differs from it
+        // only by case or `.local`.
+        assert_eq!(resolve_machine("box", &known).unwrap(), "box");
+        assert_eq!(resolve_machine("Box.local", &known).unwrap(), "Box.local");
+        // 2. Otherwise one match ignoring case and one trailing `.local`,
+        // whichever side has it.
+        for arg in ["Minis", "MINIS", "minis.local", "Minis.local", "minis.LOCAL"] {
+            assert_eq!(resolve_machine(arg, &known).unwrap(), "minis", "{arg}");
+        }
+        for arg in ["leaf", "LEAF", "Leaf.local"] {
+            assert_eq!(resolve_machine(arg, &known).unwrap(), "leaf.local", "{arg}");
+        }
+        for arg in ["castle", "castle.local"] {
+            assert_eq!(resolve_machine(arg, &known).unwrap(), "Castle", "{arg}");
+        }
+        // 3. More than one such match names the candidates and nothing else.
+        for arg in ["BOX", "box.local"] {
+            assert_eq!(
+                resolve_machine(arg, &known).unwrap_err(),
+                format!("machine '{arg}' is ambiguous; candidates: box, Box.local")
+            );
+        }
+        // 4. No match lists what is known. Neither a part of a label nor a
+        // second `.local` matches.
+        for arg in ["typo", "min", "minis.local.local"] {
+            assert_eq!(
+                resolve_machine(arg, &known).unwrap_err(),
+                format!(
+                    "no machine named '{arg}'; known machines: box, Box.local, Castle, leaf.local, minis"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn devices_sharing_a_name_are_named_by_their_full_labels() {
+        let known = ["box#aaaaaaaa", "box#bbbbbbbb", "Leaf.local#cccccccc", "minis", "minis#dddddddd"]
+            .map(String::from);
+        // The bare name of several devices is ambiguous and lists them.
+        for arg in ["box", "BOX", "box.local"] {
+            assert_eq!(
+                resolve_machine(arg, &known).unwrap_err(),
+                format!("machine '{arg}' is ambiguous; candidates: box#aaaaaaaa, box#bbbbbbbb")
+            );
+        }
+        // A full label names one device, whatever its case.
+        assert_eq!(resolve_machine("box#aaaaaaaa", &known).unwrap(), "box#aaaaaaaa");
+        assert_eq!(resolve_machine("BOX#BBBBBBBB", &known).unwrap(), "box#bbbbbbbb");
+        // The bare name of the only such device names it.
+        for arg in ["leaf", "Leaf.local", "LEAF.LOCAL"] {
+            assert_eq!(resolve_machine(arg, &known).unwrap(), "Leaf.local#cccccccc", "{arg}");
+        }
+        // A label that is the whole name comes before the name half of another.
+        assert_eq!(resolve_machine("minis", &known).unwrap(), "minis");
+        assert_eq!(resolve_machine("Minis.local", &known).unwrap(), "minis");
+        // Part of a name is still no match.
+        assert!(resolve_machine("bo", &known).unwrap_err().starts_with("no machine named 'bo'"));
+    }
+
+    #[test]
+    fn machine_resolution_knows_this_machine_peers_and_session_owners() {
+        let fingerprint = "ab".repeat(32);
+        let stranger = "cd".repeat(32);
+        let listing = json!({
+            "sessions": [
+                {"id":"pi/here"},
+                {"id":"pi/pane","machine_id":"alpha@host","machine_name":"alpha"},
+                {"id":"pi/far","machine_id":"minis","machine_name":"minis"},
+                {"id":"pi/relayed","machine_id":fingerprint},
+                {"id":"pi/stranger","machine_id":stranger}
+            ],
+            "machines": {"local":"alpha@host","label":"Castle.local",
+                "peers":[{"label":"minis","fingerprint":fingerprint},{"label":"cube","fingerprint":"ef".repeat(32)}]}
+        });
+        let machines = Machines::from_listing(&listing);
+        // This machine: its mesh label, and the identity it had before.
+        for arg in ["Castle.local", "castle", "alpha@host", "alpha"] {
+            assert_eq!(machines.resolve(arg).unwrap(), "alpha@host", "{arg}");
+        }
+        // A peer with or without sessions, by label or device fingerprint.
+        assert_eq!(machines.resolve("Minis.local").unwrap(), "minis");
+        assert_eq!(machines.resolve("CUBE").unwrap(), "cube");
+        assert_eq!(machines.resolve(&fingerprint).unwrap(), "minis");
+        // A relayed session names its device by fingerprint. A peer's shows
+        // that peer's label; any other shows its first 12 digits, and is
+        // named by those or by the whole fingerprint.
+        let rows = listing["sessions"].as_array().unwrap();
+        let shown: Vec<&str> = rows.iter().map(|row| machines.label_of(row)).collect();
+        assert_eq!(shown, ["Castle.local", "Castle.local", "minis", "minis", "cdcdcdcdcdcd"]);
+        assert_eq!(machines.resolve("cdcdcdcdcdcd").unwrap(), "cdcdcdcdcdcd");
+        assert_eq!(machines.resolve(&stranger).unwrap(), stranger);
+        assert_eq!(
+            machines.resolve("typo").unwrap_err(),
+            "no machine named 'typo'; known machines: Castle.local, cdcdcdcdcdcd, cube, minis"
+        );
+        // A daemon that does not list machines: the name is used as typed.
+        let older = Machines::from_listing(&json!({"sessions":[]}));
+        assert_eq!(older.resolve("Minis.local").unwrap(), "Minis.local");
+        assert_eq!(older.label_of(&rows[0]), "-");
+        assert_eq!(older.label_of(&rows[2]), "minis");
+        assert_eq!(older.label_of(&rows[4]), "cdcdcdcdcdcd");
+    }
+
+    #[test]
+    fn a_label_this_machine_shares_with_a_peer_names_the_peer() {
+        let listing = json!({
+            "sessions": [{"id":"pi/here"}, {"id":"pi/far","machine_id":"minis","machine_name":"minis"}],
+            "machines": {"local":"alpha@host","label":"minis",
+                "peers":[{"label":"minis","fingerprint":"ab".repeat(32)}]}
+        });
+        let machines = Machines::from_listing(&listing);
+        for arg in ["minis", "Minis.local"] {
+            assert_eq!(machines.resolve(arg).unwrap(), "minis", "{arg}");
+        }
+        // This machine is then reached by its identity.
+        assert_eq!(machines.resolve("alpha@host").unwrap(), "alpha@host");
     }
 }

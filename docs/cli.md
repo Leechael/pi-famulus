@@ -130,11 +130,35 @@ Messaging is always on under Linux and macOS; there is nothing to enable. Withou
 
 `pi-famulus send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link. For a webhook hosted by a mesh peer, `accepted` means the host queued the POST, not that the endpoint received it; the final outcome is reported as a delivery receipt.
 
+### `agents`
+
+```text
+pi/0199aaaa-…   review     idle   castle       /home/me/src/app
+pi/0199bbbb-…   build      busy   minis        /Users/me/src/app
+claude/7c1e…    notes      idle   leaf.local   /Users/me/notes
+```
+
+`pi-famulus agents [QUERY] [--machine NAME] [--harness NAME] [--cwd DIR] [--offline] [--json]` lists the agent sessions this machine can message: its own and those of the other machines. The columns are tab-separated, with no header: id, name, status, machine, working directory. The machine is the device label of the machine the session runs on. This machine's sessions show its own label, or `-` when it is not part of an active mesh. A session known only through the relay is owned by a device fingerprint: it shows that peer's label when the device is also a linked mesh peer, and otherwise the first 12 characters of the fingerprint.
+
+`QUERY` keeps the rows whose id, name, working directory or (for a remote row) machine contains it, ignoring case. `--harness` keeps one harness, such as `pi`, `claude` or `codex`, `--cwd` the sessions at or below a directory, and `--offline` adds sessions that are not running. `--json` prints the rows as the daemon holds them, with no machine column: a remote row carries `machine_id` and `machine_name`, and a local row usually carries neither.
+
+`--machine NAME` keeps the sessions of one machine. The same rules apply wherever `--machine` is accepted (`agents`, `status`, `session list`, `session add`, `workspace list`, `workspace add`, `workspace rm`):
+
+1. A label spelled exactly as given wins.
+2. Otherwise case is ignored, and so is one trailing `.local` on either side: `Minis.local`, `minis.local` and `MINIS` all name the device `minis`, and `leaf` names `leaf.local`.
+3. If that matches more than one machine (devices `box` and `Box.local`, asked for `BOX`), the command fails and names the candidates. Spell one of them exactly.
+4. If it matches none, the command fails with `no machine named 'NAME'` followed by the machines it knows.
+
+Both failures exit 1 and print nothing on stdout. A known machine with no sessions prints nothing and exits 0. Known machines are this one, the mesh peers the daemon has a link to, and every machine that owns a listed session; a peer that is offline is unknown until it connects again. This machine also answers to the `name@host` identity that `status --tools` shows as `machine`.
+
+Devices that share a name are labelled `name#` plus the first 8 characters of their fingerprint, such as `box#1a2b3c4d`. The bare name is tried last: it selects the device when only one carries it, and otherwise fails as in rule 3 and lists the full labels. A device shown by a short fingerprint is named by those 12 characters or by the whole fingerprint, and a linked peer also by its whole fingerprint. If a peer has the same label as this machine, `--machine <label>` selects the peer, and this machine's own sessions are then reached with its `name@host` identity.
+
 ## Quick reference
 
 ```bash
 pi-famulus status [--json]
 pi-famulus sessions [--json]
+pi-famulus agents [QUERY] [--machine NAME] [--harness NAME] [--cwd DIR] [--offline] [--json]
 pi-famulus ls [-a] [--session PREFIX] [--cwd DIR] [--since DUR] [--json]   # alias of list
 pi-famulus show <id> [--json]
 pi-famulus top [--once] [--interval DUR] [--session PREFIX] [--cwd DIR] [--json]

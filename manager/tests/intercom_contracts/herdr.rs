@@ -1209,3 +1209,22 @@ fn mesh_herdr_workspace_ops_return_to_the_initiator() {
     assert!(created["workspaces"].as_array().unwrap().iter().any(|w| w["id"] == "ws-new"));
     assert_eq!(herdr.request("workspace.create")["params"]["cwd"], json!(cwd));
 }
+
+
+#[test]
+fn workspace_list_machine_ignores_case_and_a_trailing_dot_local() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let exact = leaf.run(&["workspace", "list", "--machine", "rooty"]);
+    assert_cli_ok(&exact);
+    let listed = String::from_utf8_lossy(&exact.stdout).into_owned();
+    assert!(listed.contains("ws-one"), "the root's workspace is not listed: {listed:?}");
+    for name in ["Rooty", "rooty.local", "ROOTY.LOCAL"] {
+        let output = leaf.run(&["workspace", "list", "--machine", name]);
+        assert_cli_ok(&output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), listed, "--machine {name}");
+    }
+}
