@@ -266,11 +266,22 @@ pub async fn reload_messaging(home: &Path) -> Result<Option<ReloadMessagingOk>, 
 /// instead of waiting out their backoff: `mesh reconnect`, and `r` on the
 /// Network tab of `top`. `Ok` is the line that says what was asked, `Err`
 /// the one that says why nothing was. Never starts a daemon: one that
-/// starts dials at once.
+/// starts dials at once. "Not running" is said only when nothing listens on
+/// the manager socket; any other failure to reach the manager is passed on.
 pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
-    let mut conn = connect_existing(home, &HelloMode::Cli).await.map_err(|_| {
-        "pi-famulus daemon is not running; start it with 'pi-famulus serve'".to_string()
+    let stream = crate::ipc::connect(home).await.map_err(|error| match error.kind() {
+        // Nothing listens: there is no socket, or a manager that is gone
+        // left its socket behind.
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+            "pi-famulus daemon is not running; start it with 'pi-famulus serve'".to_string()
+        }
+        _ => format!("cannot reconnect: connect {}: {error}", lifecycle::socket_path(home).display()),
     })?;
+    // A manager that answers, if only to refuse, is running: what it said
+    // is the reason, and starting another would not help.
+    let mut conn = say_hello(stream, &HelloMode::Cli)
+        .await
+        .map_err(|error| format!("cannot reconnect: {error}"))?;
     // Read before asking: the request changes these states at once. A
     // daemon that predates `network_status` still reconnects.
     let before = conn.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await.ok();
@@ -349,6 +360,11 @@ pub async fn connect_existing(home: &Path, mode: &HelloMode) -> Result<Conn, Str
     let stream = crate::ipc::connect(home)
         .await
         .map_err(|e| format!("connect {}: {e}", sock.display()))?;
+    say_hello(stream, mode).await
+}
+
+/// The hello on a connection just made to the daemon.
+async fn say_hello(stream: Stream, mode: &HelloMode) -> Result<Conn, String> {
     let (rd, wr) = tokio::io::split(stream);
     let mut conn = Conn { rd, wr };
     let hello = match mode {

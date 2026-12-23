@@ -726,13 +726,57 @@ fn outcome(out: &CliOut) -> (Option<i32>, &str, &str) {
 /// starts dials at once, so there would be nothing left to ask it.
 #[test]
 fn mesh_reconnect_without_a_daemon_says_so_and_starts_none() {
+    let not_running = "pi-famulus: pi-famulus daemon is not running; start it with 'pi-famulus serve'\n";
     let home = bridge_home("rc-none", json!({}));
+    let out = mesh_reconnect(&home, &runtime_dir(&home));
+    assert_eq!(outcome(&out), (Some(1), "", not_running));
+    // The socket a manager left behind, with nobody listening, is the same case.
+    dead_socket(&home.sock());
+    let out = mesh_reconnect(&home, &runtime_dir(&home));
+    assert_eq!(outcome(&out), (Some(1), "", not_running));
+    assert!(home.pidfile_pid().is_none() && !home.reachable(), "the command started a daemon");
+}
+
+/// A manager that is there and refuses the connection is running: the
+/// command passes on what it answered, and does not advise starting one.
+#[test]
+fn mesh_reconnect_passes_on_why_a_running_manager_refused_the_connection() {
+    let home = bridge_home("rc-refused", json!({}));
+    let listener = bind_private_unix(&home.sock());
+    // What a manager answers to a hello while it shuts down.
+    let manager = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Conn::new(stream);
+        let Recv::Frame(hello) = conn.recv(std::time::Instant::now() + Duration::from_secs(15)) else {
+            panic!("the command sent no hello");
+        };
+        conn.send(&json!({
+            "v": 1, "id": hello["id"], "ok": false,
+            "error": {"code": "E_INTERNAL", "message": "manager is shutting down"},
+        }));
+    });
     let out = mesh_reconnect(&home, &runtime_dir(&home));
     assert_eq!(
         outcome(&out),
-        (Some(1), "", "pi-famulus: pi-famulus daemon is not running; start it with 'pi-famulus serve'\n")
+        (Some(1), "", "pi-famulus: cannot reconnect: E_INTERNAL: manager is shutting down\n")
     );
-    assert!(home.pidfile_pid().is_none() && !home.reachable(), "the command started a daemon");
+    manager.join().unwrap();
+}
+
+/// A manager socket this user may not open is not "nothing listens" either:
+/// the command says what the connect failed with.
+#[test]
+fn mesh_reconnect_says_when_the_manager_socket_cannot_be_opened() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root ignores file modes; the connect would succeed
+    }
+    let home = bridge_home("rc-denied", json!({}));
+    let _listener = bind_private_unix(&home.sock());
+    fs::set_permissions(home.sock(), fs::Permissions::from_mode(0o000)).unwrap();
+    let out = mesh_reconnect(&home, &runtime_dir(&home));
+    let said = format!("pi-famulus: cannot reconnect: connect {}: ", home.sock().display());
+    assert_eq!((out.status.code(), out.stdout.as_str()), (Some(1), ""), "{}", out.stderr);
+    assert!(out.stderr.starts_with(&said) && out.stderr.lines().count() == 1, "{}", out.stderr);
 }
 
 /// A daemon with nothing to reconnect refuses. The command passes its reason
