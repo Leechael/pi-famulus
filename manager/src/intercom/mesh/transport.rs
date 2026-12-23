@@ -1331,6 +1331,26 @@ async fn admit(
         return AdmitEnd::Lost;
     }
     if admitted.renewal_only {
+        if let Some(address) = configured_address {
+            // No link comes of this dial, but it did authenticate the device
+            // at the address. Record it on the peer row, as an admitted or a
+            // rejected dial does: the member dials back as soon as it holds
+            // the renewal, and a dialer that cannot tell it is the device it
+            // has just served dials the address again. That duplicate goes to
+            // the tie-break, which may replace the link already in use.
+            let fp = fingerprint(&admitted.peer_spki);
+            let name = sanitise_peer_name(&admitted.peer_name);
+            let name = if name.is_empty() { fp[..8].to_string() } else { name };
+            let mut state = rt.state.lock().unwrap();
+            let live = state.mesh.arbitration.get(&mesh_id(&admitted.peer_spki)).map(|row| {
+                if row.direction == Direction::Inbound {
+                    "connected-inbound"
+                } else {
+                    "connected-outbound"
+                }
+            });
+            attach_status(&mut state.mesh, Some(address), fp, name, false, live, None);
+        }
         send_renewal_credential(rt, local, &admitted, &mut stream).await;
         return AdmitEnd::Lost;
     }

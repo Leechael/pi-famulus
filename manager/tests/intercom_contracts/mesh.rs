@@ -513,9 +513,16 @@ fn mesh_expired_members_recover_when_the_root_returns() {
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
+    // Each daemon dials the other, and the root's redial backoff is daemon
+    // time, which the loop above steps while the member's handshake takes
+    // wall time: two connections can be in flight at once. The tie-break
+    // then closes one of them, with whatever was sent on it, so a
+    // "connected" row and a listed session may both belong to the
+    // connection about to lose. Wait for the one surviving link, as
+    // `simultaneous_dial_ends_with_one_link_each` does, and for the root's
+    // session to be listed over it.
+    wait_arbitration_settled(&leaf, &root);
     wait_listed_on(&leaf, "pi/root-session", &[&root]);
-    wait_peer_state(&leaf, "connected");
-    wait_peer_state(&root, "connected");
     let sent = leaf_peer.ok(json!({
         "op": "send",
         "to": "pi/root-session",
@@ -524,6 +531,115 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     assert_eq!(sent["status"], "accepted", "{sent}");
     let deliver = root_peer.event_stepping(&root, "deliver", 8_000);
     assert_eq!(deliver["body"], "after-recover", "{deliver}");
+}
+
+/// The root renews an expired member on the connection the root dialled, and
+/// no link comes of that connection: the member dials back with its new
+/// credential. The root has to know that member as the device behind the
+/// address it has just dialled. When it did not, the member's admission woke
+/// the root's dialer, which dialled the address again; the duplicate went to
+/// the tie-break, and for one of the two key orders that replaced the link
+/// the member was already sending on ("link closed", then "unknown session"
+/// until the replacement had a directory). No daemon clock is stepped from
+/// the restart until both daemons report the link, and nothing else wakes
+/// the root's dialer meanwhile, so a second dial can only be that one.
+#[test]
+fn mesh_root_does_not_redial_a_member_it_has_just_renewed() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_root = bind_root.local_addr().unwrap().to_string();
+    let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
+    drop(bind_root);
+    drop(bind_leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
+    );
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{addr_leaf}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    root.start();
+    leaf.start();
+    wait_peer_state(&root, "connected");
+    wait_peer_state(&leaf, "connected");
+    let mut leaf_peer = leaf.plugin("leaf-session", "idle");
+    wait_member(&leaf);
+    let before = ready_mesh(&leaf);
+    root.stop();
+    wait_peer_state(&leaf, "backoff");
+    let restart_ms = before.not_after + 5 * 60_000 + 2_000;
+    let leaf_now = super::common::clock_request(
+        &leaf.root.join("manager"),
+        json!({"type":"clock_status"}),
+    )["now_ms"]
+        .as_u64()
+        .unwrap();
+    super::common::clock_request(
+        &leaf.root.join("manager"),
+        json!({"type":"clock_advance","ms":restart_ms.checked_sub(leaf_now).unwrap()}),
+    );
+    // The jump fires the member's pending redial, which finds the root down.
+    // Let that attempt end, so the member dials next only once it is renewed.
+    let parked = Instant::now() + TIMEOUT;
+    loop {
+        let status = daemon_status(&leaf);
+        if status["mesh"]["peers"].as_array().is_some_and(|peers| {
+            peers.iter().any(|peer| peer["retryAt"].as_u64().is_some_and(|at| at > restart_ms))
+        }) {
+            break;
+        }
+        assert!(Instant::now() < parked, "member never went back to waiting: {status}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
+    let leaf_handshakes = daemon_status(&leaf)["mesh"]["handshakes"].as_u64().unwrap();
+    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())]);
+    wait_peer_state_wall(&root, "connected");
+    wait_peer_state_wall(&leaf, "connected");
+    wait_arbitration_settled(&leaf, &root);
+    let (on_root, on_leaf) = (daemon_status(&root), daemon_status(&leaf));
+    // The root: its own dial, which carried the renewal, and the member's.
+    assert_eq!(
+        on_root["mesh"]["handshakes"], 2,
+        "the root dialled a member that had just reconnected: root={on_root} leaf={on_leaf}"
+    );
+    assert_eq!(
+        on_leaf["mesh"]["handshakes"],
+        leaf_handshakes + 2,
+        "root={on_root} leaf={on_leaf}"
+    );
+    let mut root_peer = root.plugin("root-session", "idle");
+    wait_listed_on(&leaf, "pi/root-session", &[&root]);
+    let sent = leaf_peer.ok(json!({
+        "op": "send",
+        "to": "pi/root-session",
+        "body": "after-renewal"
+    }));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = root_peer.event_stepping(&root, "deliver", 8_000);
+    assert_eq!(deliver["body"], "after-renewal", "{deliver}");
+    // The first reading can come before a second dial has connected and been
+    // counted. Registering the root's session above also woke the root's
+    // dialer once more, as any local session change does, so a dialer that
+    // began waiting just after the member's admission dials now. A second
+    // dial from either wake has had every round trip since then to connect:
+    // let it finish, and read both counts again.
+    wait_arbitration_settled(&leaf, &root);
+    let (on_root, on_leaf) = (daemon_status(&root), daemon_status(&leaf));
+    assert_eq!(
+        on_root["mesh"]["handshakes"], 2,
+        "the root dialled the member again while its link was in use: root={on_root} leaf={on_leaf}"
+    );
+    assert_eq!(
+        on_leaf["mesh"]["handshakes"],
+        leaf_handshakes + 2,
+        "root={on_root} leaf={on_leaf}"
+    );
 }
 
 #[test]
