@@ -12,9 +12,9 @@ fn default_true() -> bool {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
     /// The former on/off switch. Accepted so that a config.json written for
-    /// it still loads, and never read as a switch: messaging is always on.
-    /// `true` does nothing; `false` is loaded as `local_only` (see
-    /// [`Config::load`] and [`Config::leftover_enabled`]).
+    /// it still loads, and its value is never read: messaging is always on,
+    /// and neither `true` nor `false` changes another setting (see
+    /// [`Config::leftover_enabled`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     pub server: String,
@@ -387,14 +387,14 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
 
 /// What `config get|set messaging.enabled` answers.
 pub const ENABLED_KEY_REMOVED: &str = "messaging.enabled was removed: messaging is always on. \
-     An \"enabled\" key left in config.json is not a switch: true is ignored, \
-     false is read as \"localOnly\": true";
+     An \"enabled\" key left in config.json is ignored whatever its value; \
+     to keep messaging on this machine only, set \"localOnly\": true";
 
 impl Config {
-    /// The value of an `enabled` left in the file. Neither value is a switch;
-    /// `doctor` and the bridge's status report say what each one does.
-    pub fn leftover_enabled(&self) -> Option<bool> {
-        self.enabled
+    /// Whether an `enabled` is left in the file. Its value is not read;
+    /// `doctor` and the bridge's status report say that the key is ignored.
+    pub fn leftover_enabled(&self) -> bool {
+        self.enabled.is_some()
     }
 
     /// Whether an `eventLogSize` is left in the file. The bridge keeps no
@@ -522,10 +522,6 @@ impl Config {
         if let Some(v) = &opts.sock {
             c.sock = v.clone();
         }
-        // `enabled: false` was the off switch. There is no off state now, and
-        // ignoring the key would put a machine that has a mesh identity or a
-        // relay on the network by upgrading alone. It keeps the machine local.
-        c.local_only |= c.enabled == Some(false);
         if c.sock.is_relative() || c.state_dir.is_relative() {
             let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
             if c.sock.is_relative() {
@@ -1101,11 +1097,11 @@ mod tests {
         ] {
             let config: Config = serde_json::from_value(value.clone())
                 .unwrap_or_else(|error| panic!("{value}: {error}"));
-            assert_eq!(config.leftover_enabled().is_some(), leftover, "{value}");
+            assert_eq!(config.leftover_enabled(), leftover, "{value}");
             // Leftover relay keys are a separate list.
             assert!(config.leftover_relay_keys().is_empty(), "{value}");
         }
-        assert!(Config::default().leftover_enabled().is_none());
+        assert!(!Config::default().leftover_enabled());
     }
 
     #[test]
@@ -1113,7 +1109,7 @@ mod tests {
         let config: Config =
             serde_json::from_value(serde_json::json!({"eventLogSize": 4096})).unwrap();
         assert!(config.leftover_event_log_size());
-        assert!(config.leftover_enabled().is_none());
+        assert!(!config.leftover_enabled());
         assert!(config.leftover_relay_keys().is_empty());
         assert!(!Config::default().leftover_event_log_size());
         let written = serde_json::to_value(Config::default()).unwrap();
@@ -1124,7 +1120,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"eventLogSize": null, "enabled": null}))
                 .unwrap();
         assert!(!unset.leftover_event_log_size());
-        assert!(unset.leftover_enabled().is_none());
+        assert!(!unset.leftover_enabled());
         // What never was a size is still refused.
         for value in [serde_json::json!("big"), serde_json::json!(-1), serde_json::json!(1.5)] {
             let error =
@@ -1135,14 +1131,16 @@ mod tests {
     }
 
     #[test]
-    fn a_leftover_enabled_false_loads_as_local_only_and_true_changes_nothing() {
+    fn a_leftover_enabled_key_loads_without_changing_local_only() {
         let opts = crate::intercom::cli::Options::without_overrides();
         for (messaging, local_only) in [
             (serde_json::json!({}), false),
+            (serde_json::json!({"enabled": false}), false),
             (serde_json::json!({"enabled": true}), false),
             (serde_json::json!({"enabled": null}), false),
-            (serde_json::json!({"enabled": false}), true),
-            (serde_json::json!({"enabled": false, "localOnly": false}), true),
+            (serde_json::json!({"enabled": false, "localOnly": false}), false),
+            // `localOnly` is the setting, whatever `enabled` says beside it.
+            (serde_json::json!({"enabled": false, "localOnly": true}), true),
             (serde_json::json!({"enabled": true, "localOnly": true}), true),
         ] {
             let dir = crate::relay::tests::TempDir::new();

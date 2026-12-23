@@ -1099,16 +1099,11 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                 "messaging config",
                 format!("listen={}", mcfg.effective_mesh_listen()),
             );
-            match mcfg.leftover_enabled() {
-                Some(true) => r.warn(
+            if mcfg.leftover_enabled() {
+                r.warn(
                     "messaging config",
-                    "\"enabled\" is set and ignored: messaging is always on (remove the key from config.json)",
-                ),
-                Some(false) => r.warn(
-                    "messaging config",
-                    "\"enabled\": false is no longer a switch: it is treated as \"localOnly\": true, so this machine stays off the mesh and relay (write \"localOnly\": true instead, or delete the key to reach other machines)",
-                ),
-                None => {}
+                    "\"enabled\" is set and ignored: messaging is always on (remove the key from config.json; to keep messaging on this machine only, set \"localOnly\": true)",
+                );
             }
             if mcfg.leftover_event_log_size() {
                 r.warn(
