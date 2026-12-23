@@ -1062,3 +1062,139 @@ fn bridge_peer(fixture: &Fixture) -> Option<Peer> {
     }
     Some(Peer::new(reader.into_inner()))
 }
+
+/// Pushes queued for a port or being written, on the manual clock: every
+/// push holds a write-ack timer from the moment it is queued.
+#[cfg(feature = "test-clock")]
+fn pushes_awaiting_write(fixture: &Fixture) -> usize {
+    let state = common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+    state["pending"]
+        .as_array()
+        .map(|timers| timers.iter().filter(|timer| timer["label"] == "intercom-write-ack").count())
+        .unwrap_or(0)
+}
+
+/// A pi session reads its port's frames in the order the daemon queued
+/// them, as a client socket peer did: an answer never overtakes a push that
+/// was queued before the request was even sent.
+#[cfg(feature = "test-clock")]
+#[test]
+fn an_answer_is_written_after_the_pushes_queued_before_its_request() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let mut alice = pi_conn(&fixture, "alice-session");
+    let mut carol = pi_conn(&fixture, "carol-session");
+    let mut bob = pi_conn(&fixture, "bob-session");
+    register(&mut alice, "alice-session", "alice");
+    register(&mut carol, "carol-session", "carol");
+    register(&mut bob, "bob-session", "bob");
+
+    // Park a first deliver mid-write in bob's capped, undrained receive
+    // buffer, then queue a second one behind it.
+    bob.stream.set_recv_buffer_size(64 * 1024).unwrap();
+    let body = "x".repeat(1024 * 1024);
+    alice.send(&json!({"v":1,"id":"first","type":"intercom","op":{"op":"send","to":"pi/bob-session","body":body}}));
+    wait_delivery_started(&mut bob);
+    carol.send(&json!({"v":1,"id":"second","type":"intercom","op":{"op":"send","to":"pi/bob-session","body":"second"}}));
+    let deadline = Instant::now() + TIMEOUT;
+    while pushes_awaiting_write(&fixture) < 2 {
+        assert!(Instant::now() < deadline, "the second deliver was never queued");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Only now does bob ask for something, and only then starts reading.
+    bob.send(&json!({"v":1,"id":"after","type":"intercom","op":{"op":"list"}}));
+    let mut order = Vec::new();
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    while order.len() < 3 {
+        match bob.recv(deadline) {
+            common::Recv::Frame(frame) if frame["id"] == "after" => order.push("answer"),
+            common::Recv::Frame(frame) if frame["event"] == "intercom" && frame["frame"]["type"] == "deliver" => {
+                order.push(if frame["frame"]["body"] == "second" { "second" } else { "first" });
+            }
+            common::Recv::Frame(_) => {}
+            _ => panic!("bob's connection ended after {order:?}: {}", bob.close_reason),
+        }
+    }
+    assert_eq!(order, ["first", "second", "answer"], "an answer overtook a deliver queued before its request");
+    assert_eq!(alice.wait_id("first", TIMEOUT).expect("first send")["status"], "delivered");
+    assert_eq!(carol.wait_id("second", TIMEOUT).expect("second send")["status"], "delivered");
+}
+
+/// A closing port is waiting for its relay, on the manual clock: it holds a
+/// drain timer for as long as it does.
+#[cfg(feature = "test-clock")]
+fn a_port_is_draining(fixture: &Fixture) -> bool {
+    let state = common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+    state["pending"]
+        .as_array()
+        .is_some_and(|timers| timers.iter().any(|timer| timer["label"] == "intercom-port-drain"))
+}
+
+/// A port that closes still writes what its worker already answered. The
+/// session reconnects while the answer to a send waits behind a deliver its
+/// old connection has not taken yet: that connection gets both before it
+/// is closed.
+#[cfg(feature = "test-clock")]
+#[test]
+fn a_closing_port_writes_the_answers_queued_behind_a_push() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let mut alice = pi_conn(&fixture, "alice-session");
+    let mut carol = pi_conn(&fixture, "carol-session");
+    let mut bob = pi_conn(&fixture, "bob-session");
+    register(&mut alice, "alice-session", "alice");
+    register(&mut carol, "carol-session", "carol");
+    register(&mut bob, "bob-session", "bob");
+
+    // Park a deliver mid-write in bob's capped, undrained receive buffer.
+    bob.stream.set_recv_buffer_size(64 * 1024).unwrap();
+    let body = "x".repeat(1024 * 1024);
+    alice.send(&json!({"v":1,"id":"parked","type":"intercom","op":{"op":"send","to":"pi/bob-session","body":body}}));
+    wait_delivery_started(&mut bob);
+
+    // Bob sends carol a message, then renames itself. Its worker serves ops
+    // in order, so once the new name is listed the answer to the send is
+    // queued, behind the parked deliver.
+    bob.send(&json!({"v":1,"id":"sent","type":"intercom","op":{"op":"send","to":"pi/carol-session","body":"from bob"}}));
+    bob.send(&json!({"v":1,"id":"renamed","type":"intercom","op":{"op":"register","session":{"id":"bob-session","name":"bob-renamed","caps":["read_receipts","idle_state_v1"]}}}));
+    let deliver = intercom_frame(&mut carol, |frame| frame["type"] == "deliver");
+    assert_eq!(deliver["body"], "from bob");
+    let deadline = Instant::now() + TIMEOUT;
+    while !fixture.sessions().iter().any(|row| row["id"] == "pi/bob-session" && row["name"] == "bob-renamed") {
+        assert!(Instant::now() < deadline, "bob's second op was never served");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // The session reconnects, which closes the port of its old connection.
+    // That port now waits for its relay.
+    let _rebound = pi_conn(&fixture, "bob-session");
+    let deadline = Instant::now() + TIMEOUT;
+    while !a_port_is_draining(&fixture) {
+        assert!(Instant::now() < deadline, "the closing port did not wait for its relay");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!fixture.sessions().iter().any(|row| row["id"] == "pi/bob-session"));
+
+    // Only now does the old connection read, to its end.
+    let mut delivered = 0;
+    let mut answered = None;
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        match bob.recv(deadline) {
+            common::Recv::Frame(frame) if frame["id"] == "sent" => answered = Some(frame),
+            common::Recv::Frame(frame) if frame["event"] == "intercom" && frame["frame"]["type"] == "deliver" => {
+                delivered = frame["frame"]["body"].as_str().map_or(0, str::len);
+            }
+            common::Recv::Frame(_) => {}
+            common::Recv::Closed => break,
+            common::Recv::Timeout => panic!("bob's old connection was never closed"),
+        }
+    }
+    assert_eq!(delivered, body.len(), "the parked deliver was cut short");
+    let answered = answered.expect("the answer to a send that was made went with the closing port");
+    assert_eq!(answered["ok"], true, "{answered}");
+    assert_eq!(answered["status"], "delivered", "{answered}");
+    // The deliver that was being written is acknowledged to its sender.
+    assert_eq!(alice.wait_id("parked", TIMEOUT).expect("alice's send")["status"], "delivered");
+}
