@@ -760,6 +760,30 @@ fn mesh_reconnect_says_why_there_is_nothing_to_reconnect() {
     }
 }
 
+/// A relay section the daemon cannot read (here a pin that is no
+/// fingerprint) and no mesh: the daemon takes the request, but it runs no
+/// relay link for such a section. The command fails and passes on what is
+/// wrong with the relay.
+#[test]
+fn mesh_reconnect_with_only_a_misconfigured_relay_says_what_is_wrong_with_it() {
+    let home = bridge_home(
+        "rc-badpin",
+        json!({"relay": {"url": "wss://127.0.0.1:1/relay/v1", "key": "bad-pin"}}),
+    );
+    let _daemon = start_daemon(&home, &[]);
+    let _ready = status_conn(&home);
+    let out = mesh_reconnect(&home, &runtime_dir(&home));
+    assert_eq!(
+        outcome(&out),
+        (
+            Some(1),
+            "",
+            "pi-famulus: nothing to reconnect: no mesh peer to dial and the relay is not configured correctly \
+             (InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin)\n"
+        )
+    );
+}
+
 /// In a home whose bridge another home runs, the command asks its own
 /// manager, which says who has the bridge. It does not reach the other
 /// home's bridge through the socket the two homes share.

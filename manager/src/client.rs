@@ -286,8 +286,9 @@ pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
 }
 
 /// What an accepted reconnect covers, from the status read just before it.
-/// A mesh that runs with nobody to dial and no relay accepts the request
-/// too: nothing was reconnected, so that is an error like a refusal.
+/// The daemon also accepts the request for a mesh with nobody to dial and
+/// for a relay section it cannot read. When that is all there is, nothing
+/// was reconnected, and that is an error like a refusal.
 fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String> {
     let Some(net) = before else {
         return Ok("reconnect requested for mesh peers and relay".into());
@@ -298,13 +299,25 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
         let plural = if peers == 1 { "" } else { "s" };
         targets.push(format!("{peers} mesh peer{plural} ({connected} connected)"));
     }
-    if let Some(relay) = &net.relay {
-        targets.push(format!("the relay ({})", relay.state));
+    // The daemon reports a relay section it could not read without a URL. It
+    // runs no link for one, so there is nothing to wake, only a reason.
+    let mut unreadable = None;
+    match &net.relay {
+        Some(relay) if relay.url.is_empty() => {
+            unreadable = Some(format!("the relay is not configured correctly ({})", relay.reason));
+        }
+        Some(relay) => targets.push(format!("the relay ({})", relay.state)),
+        None => {}
     }
     if targets.is_empty() {
-        return Err("nothing to reconnect: no mesh peer to dial and no relay is configured".into());
+        let relay = unreadable.unwrap_or_else(|| "no relay is configured".into());
+        return Err(format!("nothing to reconnect: no mesh peer to dial and {relay}"));
     }
-    Ok(format!("reconnect requested for {}", targets.join(" and ")))
+    let asked = format!("reconnect requested for {}", targets.join(" and "));
+    Ok(match unreadable {
+        Some(relay) => format!("{asked}; {relay}"),
+        None => asked,
+    })
 }
 
 /// How many peers a reconnect applies to, and how many of them are
@@ -1338,9 +1351,28 @@ mod reconnect_tests {
 
     const NOTHING: &str = "nothing to reconnect: no mesh peer to dial and no relay is configured";
 
+    /// The status of a relay link in `state`.
+    fn link(state: &str) -> Option<RelayDetailStatus> {
+        Some(RelayDetailStatus {
+            url: "wss://relay.example/relay/v1".into(),
+            state: state.into(),
+            ..Default::default()
+        })
+    }
+
+    /// The status of a relay section the daemon could not read: no URL, no
+    /// link, and what is wrong with it.
+    fn unreadable() -> Option<RelayDetailStatus> {
+        Some(RelayDetailStatus {
+            state: "disabled".into(),
+            reason: "InvalidRelayConfig: bad pin".into(),
+            ..Default::default()
+        })
+    }
+
     /// What a reconnect reports for a daemon that lists one row per
-    /// `(fingerprint, address, state)` and a relay link in `relay` state.
-    fn line(rows: &[(&str, &str, &str)], relay: Option<&str>) -> Result<String, String> {
+    /// `(fingerprint, address, state)` and has `relay` for its relay.
+    fn line(rows: &[(&str, &str, &str)], relay: Option<RelayDetailStatus>) -> Result<String, String> {
         let peers = rows
             .iter()
             .map(|(fingerprint, address, state)| PeerDetailStatus {
@@ -1350,11 +1382,6 @@ mod reconnect_tests {
                 ..Default::default()
             })
             .collect();
-        let relay = relay.map(|state| RelayDetailStatus {
-            url: "wss://relay.example/relay/v1".into(),
-            state: state.into(),
-            ..Default::default()
-        });
         reconnect_summary(Some(&NetworkStatusOk { peers, relay, ..Default::default() }))
     }
 
@@ -1366,11 +1393,11 @@ mod reconnect_tests {
             "reconnect requested for 1 mesh peer (0 connected)"
         );
         assert_eq!(
-            line(&[("aa", "10.0.0.2:7447", "connected-outbound"), ("bb", "10.0.0.3:7447", "backoff")], Some("retrying"))
+            line(&[("aa", "10.0.0.2:7447", "connected-outbound"), ("bb", "10.0.0.3:7447", "backoff")], link("retrying"))
                 .unwrap(),
             "reconnect requested for 2 mesh peers (1 connected) and the relay (retrying)"
         );
-        assert_eq!(line(&[], Some("connected")).unwrap(), "reconnect requested for the relay (connected)");
+        assert_eq!(line(&[], link("connected")).unwrap(), "reconnect requested for the relay (connected)");
         assert_eq!(line(&[], None).unwrap_err(), NOTHING);
         // A daemon too old to describe its network still took the request.
         assert_eq!(reconnect_summary(None).unwrap(), "reconnect requested for mesh peers and relay");
@@ -1389,6 +1416,22 @@ mod reconnect_tests {
         // Two addresses that no device has answered at are two peers to dial.
         let unidentified = [("", "10.0.0.8:7447", "backoff"), ("", "10.0.0.9:7447", "connecting")];
         assert_eq!(line(&unidentified, None).unwrap(), "reconnect requested for 2 mesh peers (0 connected)");
+    }
+
+    /// The daemon takes the request whenever a relay section exists, but it
+    /// starts no link for one it cannot read: there is nothing to wake.
+    #[test]
+    fn a_relay_section_the_daemon_cannot_read_is_not_reconnected() {
+        assert_eq!(
+            line(&[], unreadable()).unwrap_err(),
+            "nothing to reconnect: no mesh peer to dial and the relay is not configured correctly \
+             (InvalidRelayConfig: bad pin)"
+        );
+        assert_eq!(
+            line(&[("bb", "10.0.0.3:7447", "backoff")], unreadable()).unwrap(),
+            "reconnect requested for 1 mesh peer (0 connected); the relay is not configured correctly \
+             (InvalidRelayConfig: bad pin)"
+        );
     }
 
     #[test]

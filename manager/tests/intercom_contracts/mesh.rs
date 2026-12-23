@@ -2679,8 +2679,9 @@ fn expect_dial(listener: &TcpListener, why: &str) {
 
 /// A member whose only peer is `listener`: dialled once, refused, and now
 /// waiting out its backoff on the frozen clock. Nothing steps that clock, so
-/// a second connection can only come from a reconnect.
-fn leaf_with_a_peer_in_backoff() -> (Fixture, Fixture, TcpListener) {
+/// a second connection can only come from a reconnect. `more` is further
+/// configuration, such as a relay.
+fn leaf_with_a_peer_in_backoff(more: &str) -> (Fixture, Fixture, TcpListener) {
     let mut leaf = Fixture::new();
     let root = Fixture::new();
     provision_root(&root, "rooty");
@@ -2690,7 +2691,7 @@ fn leaf_with_a_peer_in_backoff() -> (Fixture, Fixture, TcpListener) {
     listener.set_nonblocking(true).unwrap();
     configure_mesh(
         &leaf,
-        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n"),
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n{more}"),
     );
     leaf.start();
     expect_dial(&listener, "missing initial dial");
@@ -2721,7 +2722,7 @@ fn leaf_with_a_peer_in_backoff() -> (Fixture, Fixture, TcpListener) {
 
 #[test]
 fn mesh_reconnect_skips_dial_backoff() {
-    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff();
+    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff("");
     // Observe an actual second connection without advancing daemon time.
     // Reconnect resets the jitter range, so both retryAt values can be identical.
     let mut conn = manager_conn(&leaf);
@@ -2744,7 +2745,7 @@ fn reconnect_command(fixture: &Fixture) -> (Option<i32>, String, String) {
 /// dialled again while its timer is still pending.
 #[test]
 fn mesh_reconnect_command_redials_a_peer_in_backoff_and_says_so() {
-    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff();
+    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff("");
     let status = daemon_status(&leaf);
     assert_eq!(status["mesh"]["peers"][0]["state"], "backoff", "{status}");
 
@@ -2753,6 +2754,26 @@ fn mesh_reconnect_command_redials_a_peer_in_backoff_and_says_so() {
         (Some(0), "reconnect requested for 1 mesh peer (0 connected)\n".into(), String::new())
     );
     expect_dial(&listener, "the command did not redial the peer in backoff without a clock advance");
+}
+
+/// Peers, and a relay section the daemon cannot read (here a pin that is no
+/// fingerprint): the peer is dialled again, the command succeeds, and its
+/// line says that the relay is not part of it and why.
+#[test]
+fn mesh_reconnect_command_redials_peers_and_reports_a_misconfigured_relay() {
+    let (leaf, _root, listener) =
+        leaf_with_a_peer_in_backoff("[relay]\nurl = 'wss://127.0.0.1:1/relay/v1'\nkey = 'bad-pin'\n");
+    assert_eq!(
+        reconnect_command(&leaf),
+        (
+            Some(0),
+            "reconnect requested for 1 mesh peer (0 connected); the relay is not configured correctly \
+             (InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin)\n"
+                .into(),
+            String::new()
+        )
+    );
+    expect_dial(&listener, "the command did not redial the peer beside a misconfigured relay");
 }
 
 /// A configured relay is part of what the command reconnects and reports,
