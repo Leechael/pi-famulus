@@ -622,10 +622,8 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
     lines.join("\n")
 }
 
-pub async fn run_command(home: PathBuf, action: Command) -> Result<(), String> {
-    run(home, Options::without_overrides(), action).await
-}
-
+/// Run a messaging command. The bridge socket it talks to is resolved here
+/// for all of them: the one in the configuration, or `--sock`.
 pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(), String> {
     let cfg = Config::load(&home, &options)?;
     // Every command that takes `--machine` names its machine the same way.

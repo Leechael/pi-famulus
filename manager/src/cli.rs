@@ -138,7 +138,36 @@ impl Sub {
             _ => false,
         }
     }
+
+    /// Whether the command talks to the messaging bridge over its client
+    /// socket, the one `--sock` names. `status` does for the bridge's own
+    /// report only. Of `service`, `status` asks the bridge and `install`
+    /// refuses a socket other than the one the launch agent will bind; the
+    /// other actions act on the configured socket whatever the flag says.
+    pub fn talks_to_bridge(&self) -> bool {
+        use crate::intercom::cli::ServiceCommand;
+        match self {
+            Sub::Agents { .. }
+            | Sub::Send { .. }
+            | Sub::NotifyIdle { .. }
+            | Sub::IdleStatus { .. }
+            | Sub::Session { .. }
+            | Sub::Workspace { .. }
+            | Sub::Message { .. } => true,
+            Sub::Service { action } => {
+                matches!(action, ServiceCommand::Status | ServiceCommand::Install)
+            }
+            Sub::Status { machine, tools, .. } => *tools || machine.is_some(),
+            _ => false,
+        }
+    }
 }
+
+/// What `--sock` is answered with on a command that does not talk to the
+/// bridge, where the flag would change nothing.
+pub const SOCK_UNUSED: &str = "--sock has no effect on this command; the commands that talk to \
+    the messaging bridge take it: agents, send, notify-idle, idle-status, session, workspace, \
+    message, service status, service install, status --tools, status --machine";
 
 // Help sections follow docs/cli.md. `completion` stays with the built-in
 // `help` under Commands: a heading equal to that default title would merge
@@ -509,9 +538,93 @@ pub enum Sub {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Sub};
+    use super::{Cli, Sub, SOCK_UNUSED};
     use std::ffi::OsStr;
     use std::path::Path;
+
+    /// `--sock` is read by the commands that talk to the bridge and refused
+    /// by every other one, so each command has to be one or the other.
+    #[test]
+    fn every_command_either_talks_to_the_bridge_or_does_not() {
+        let samples: &[(&[&str], bool)] = &[
+            (&["agents"], true),
+            (&["send", "pi/target", "hello"], true),
+            (&["notify-idle", "pi/target"], true),
+            (&["idle-status", "id"], true),
+            (&["session", "ls"], true),
+            (&["workspace", "ls"], true),
+            (&["message", "id"], true),
+            (&["service", "status"], true),
+            (&["service", "install"], true),
+            (&["status", "--tools"], true),
+            (&["status", "--machine", "minis"], true),
+            (&["status"], false),
+            (&["status", "--json"], false),
+            (&["service", "print"], false),
+            (&["service", "start"], false),
+            (&["service", "restart"], false),
+            (&["service", "stop"], false),
+            (&["service", "uninstall"], false),
+            (&["service", "logs"], false),
+            (&["mesh", "status"], false),
+            (&["relay", "info"], false),
+            (&["codex", "hook"], false),
+            (&["config", "get", "max-load"], false),
+            (&["reload"], false),
+            (&["sessions"], false),
+            (&["list"], false),
+            (&["show", "id"], false),
+            (&["top"], false),
+            (&["stats"], false),
+            (&["agent", "id"], false),
+            (&["events"], false),
+            (&["log"], false),
+            (&["tail", "id"], false),
+            (&["output", "id"], false),
+            (&["wait", "id"], false),
+            (&["completion", "--shell", "bash"], false),
+            (&["stop", "id"], false),
+            (&["kill-session", "id"], false),
+            (&["start", "--", "true"], false),
+            (&["attach", "ch_1"], false),
+            (&["doctor"], false),
+            (&["shutdown"], false),
+            (&["upgrade"], false),
+            (&["serve"], false),
+            (&["daemon"], false),
+        ];
+        for (argv, talks) in samples {
+            let args: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+            let cli = Cli::parse_from(&args).unwrap_or_else(|error| panic!("{argv:?}: {error:?}"));
+            assert_eq!(cli.cmd.talks_to_bridge(), *talks, "{argv:?}");
+        }
+        // A command added later has to be decided here too.
+        for command in Cli::command().subcommands {
+            assert!(
+                samples.iter().any(|(argv, _)| argv[0] == command.name),
+                "say above whether `{}` talks to the bridge",
+                command.name
+            );
+        }
+        // The refusal lists exactly the forms that take the flag: a command
+        // alone when every form of it does, else each form that does.
+        let (_, listed) = SOCK_UNUSED.rsplit_once(": ").expect("a list of commands");
+        let listed: Vec<&str> = listed.split(", ").collect();
+        let partly = |name: &str| samples.iter().any(|(argv, talks)| argv[0] == name && !talks);
+        let mut taking: Vec<String> = samples
+            .iter()
+            .filter(|(_, talks)| *talks)
+            .map(|(argv, _)| {
+                if partly(argv[0]) {
+                    argv[..2].join(" ")
+                } else {
+                    argv[0].to_string()
+                }
+            })
+            .collect();
+        taking.dedup();
+        assert_eq!(listed, taking);
+    }
 
     #[test]
     fn global_options_and_visible_alias_parse_with_usage() {

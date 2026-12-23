@@ -46,6 +46,13 @@ fn main() {
 
 async fn async_main() {
     let cli = Cli::parse();
+    // `--sock` names the bridge socket of the commands that talk to the
+    // bridge. On any other command it would be accepted and change nothing.
+    if cli.sock.is_some() && !cli.cmd.talks_to_bridge() {
+        eprintln!("error: {}", cli::SOCK_UNUSED);
+        std::process::exit(2);
+    }
+    let bridge = intercom::cli::Options { sock: cli.sock };
     let home = lifecycle::resolve_home(cli.home.as_deref());
     let pager = if !cli.no_pager && cli.cmd.pages() {
         pager::start()
@@ -142,11 +149,9 @@ async fn async_main() {
             machine,
             cwd,
         } => {
-            let mut opts = intercom::cli::Options::without_overrides();
-            opts.sock = cli.sock;
             run_client(intercom::cli::run(
                 home,
-                opts,
+                bridge,
                 intercom::cli::Command::Agents {
                     query,
                     json,
@@ -163,8 +168,9 @@ async fn async_main() {
             message,
             reply_to,
         } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::Send {
                     to,
                     message,
@@ -174,50 +180,57 @@ async fn async_main() {
             .await
         }
         Sub::NotifyIdle { to, from } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::NotifyIdle { to, from },
             ))
             .await
         }
         Sub::IdleStatus { subscription_id } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::IdleStatus { subscription_id },
             ))
             .await
         }
         Sub::Session { action } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::Session { action },
             ))
             .await
         }
         Sub::Workspace { action } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::Workspace { action },
             ))
             .await
         }
         Sub::Codex { action } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::Codex { action },
             ))
             .await
         }
         Sub::Message { id } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::Message { id },
             ))
             .await
         }
         Sub::Service { action } => {
-            run_client(intercom::cli::run_command(
+            run_client(intercom::cli::run(
                 home,
+                bridge,
                 intercom::cli::Command::Service { action },
             ))
             .await
@@ -245,8 +258,9 @@ async fn async_main() {
             tools,
         } => {
             if tools || machine.is_some() {
-                run_client(intercom::cli::run_command(
+                run_client(intercom::cli::run(
                     home,
+                    bridge,
                     intercom::cli::Command::Status { json, machine },
                 ))
                 .await
