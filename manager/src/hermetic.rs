@@ -9,6 +9,9 @@
 //! - `PATH` is the host PATH without `claude`, `pi`, `herdr` or `codex`
 //!   ([`HOST_TOOLS`]; everything else, `sh`, `python3`, `openssl`..., stays);
 //! - `TZ=UTC`, `LC_ALL=C`;
+//! - [`CC_SOCKS_ROOT_ENV`] is this process's own root, so the sockets its
+//!   daemons publish for Claude Code stay out of the directory the machine's
+//!   real Claude Code sessions share;
 //! - of the rest, only [`KEPT`] passes: no proxy, no `XDG_*`, no
 //!   `HERDR_*`/`CODEX_*`/`CLAUDE_*` endpoint, no `PI_FAMULUS_HOME`, no
 //!   `TERM`/`COLUMNS`/`NO_COLOR`.
@@ -29,6 +32,9 @@
 pub const MARKER_ENV: &str = "PI_FAMULUS_TEST_HERMETIC";
 /// The host PATH, for a test that opts in to host tools.
 pub const HOST_PATH_ENV: &str = "PI_FAMULUS_TEST_HOST_PATH";
+/// Where the daemons a test starts keep the sockets they publish for Claude
+/// Code (read by `namespace` in `src/intercom/native.rs`).
+pub const CC_SOCKS_ROOT_ENV: &str = "PI_FAMULUS_TEST_CC_SOCKS_ROOT";
 /// Programs a test must never reach on the host.
 pub const HOST_TOOLS: [&str; 4] = ["claude", "pi", "herdr", "codex"];
 /// Host variables a test binary keeps: the toolchain's and CI's own knobs,
@@ -136,6 +142,7 @@ mod reexec {
             .collect();
         env.extend([
             ("HOME".into(), home.into_os_string()),
+            (super::CC_SOCKS_ROOT_ENV.into(), root.clone().into_os_string()),
             ("PATH".into(), without_tools(&host_path, &root.join("path"))),
             ("TZ".into(), "UTC".into()),
             ("LC_ALL".into(), "C".into()),
@@ -213,7 +220,7 @@ pub fn violations() -> Vec<String> {
         found.push(format!("{MARKER_ENV} unset: the test binary did not re-execute"));
     }
     // macOS adds __CF_USER_TEXT_ENCODING to every process it starts.
-    let set = ["HOME", "PATH", "TZ", "LC_ALL", HOST_PATH_ENV, MARKER_ENV, "__CF_USER_TEXT_ENCODING"];
+    let set = ["HOME", "PATH", "TZ", "LC_ALL", HOST_PATH_ENV, MARKER_ENV, CC_SOCKS_ROOT_ENV, "__CF_USER_TEXT_ENCODING"];
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy();
         if !set.contains(&key.as_ref()) && !kept(&key) {

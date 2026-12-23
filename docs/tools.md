@@ -57,7 +57,7 @@ agent_message({ action: "send|reply|broadcast|list", to?, message?, delivery?: "
 Children additionally get `contact_supervisor({ reason: "need_decision"|"progress_update", message })` — `need_decision` blocks the child until the parent replies (10-minute timeout, `decisionTimeoutMs`). `agent_message` send to a finished child **errors** and tells you to resume with `subagent({ action: "resume", run_id, child_id, message })`. It does not resume the child.
 
 ### SendMessage / ListSessions (cross-session messaging)
-Registered only while messaging is on (see [config.md](config.md#messaging-bridge-settings) for when that is); with messaging off, or with `PI_FAMULUS_NO_INTERCOM` set, neither tool exists.
+Registered in every parent session under Linux and macOS: messaging is always on and has no setting that turns it off (see [config.md](config.md#messaging-bridge-settings)). Neither tool exists on Windows, where the daemon runs no bridge, or while `PI_FAMULUS_NO_INTERCOM` is set, which test harnesses do.
 ```
 SendMessage({ to, message?, summary?, notify_when_idle? })
 ListSessions({ query? })

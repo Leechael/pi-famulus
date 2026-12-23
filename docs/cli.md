@@ -77,7 +77,7 @@ sessions/<session_id>/agents/<child_id>.{json,jsonl}   # written by the extensio
 
 ## Mesh identity and LAN connectivity
 
-Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowercase hex SHA-256 of the device or root DER SPKI (64 characters). Once mesh keys exist on disk, any running `pi-famulus` instance automatically starts the mesh on `0.0.0.0:7447` (unless `messaging.enabled` is explicitly `false`), detects and records host & peer IPs (`mesh-peers.json`), and discovers LAN peers via UDP multicast `239.255.74.47:7447`.
+Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowercase hex SHA-256 of the device or root DER SPKI (64 characters). Once mesh keys exist on disk, any running `pi-famulus` instance automatically starts the mesh on `0.0.0.0:7447`, detects and records host & peer IPs (`mesh-peers.json`), and discovers LAN peers via UDP multicast `239.255.74.47:7447`.
 
 ```bash
 pi-famulus mesh init [--name NAME]            # alias: create
@@ -124,7 +124,7 @@ pi-famulus status --json | jq '{messaging, network}'
 
 ## Messaging status
 
-Messaging auto-enables once mesh keys exist (or set `messaging.enabled: true` / `pi-famulus config set messaging.enabled true`). Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
+Messaging is always on under Linux and macOS; there is nothing to enable. Without a mesh identity and without a relay it reaches the sessions on this machine only: `pi-famulus status --json` reports `messaging.state` as `"localOnly"` with `mesh_state` `"inactive"` and no `error`, and `pi-famulus doctor` reports the bridge as `ok` and names `pi-famulus mesh init` and `pi-famulus mesh join` as the way to reach other machines. An `enabled` key left in `config.json` is not a switch (`true` is ignored, `false` is treated as `localOnly: true`), and `pi-famulus config get messaging.enabled` and `pi-famulus config set messaging.enabled <value>` fail with a message that the key was removed. Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
 
 `pi-famulus status --json` exposes `messaging` and `network` (`mesh`, `relay`, `peers`, `remote_sessions`). `/famulus` and `pi-famulus top` (`5 network` tab) display live mesh/relay state and errors.
 

@@ -1407,7 +1407,7 @@ fn c8b_doctor_reads_the_mesh_identity_from_the_messaging_state_dir() {
     );
     let out = run_cli(&home.path, &["doctor"], S(15));
     assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
-    assert!(out.stdout.contains("ok    messaging config: effective_enabled=true"), "{}", out.stdout);
+    assert!(out.stdout.contains("ok    messaging config: listen=0.0.0.0:7447"), "{}", out.stdout);
     assert!(
         mesh_line(&out).starts_with("ok    mesh identity: doc-root (root, expires in "),
         "{}",

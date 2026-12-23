@@ -27,11 +27,11 @@ import { registerReplyCommand } from "./comms/reply-command";
 import { installIdleTurnGuard } from "./idle-turn-guard";
 import { installWaitGuard } from "./wait-guard";
 import { installPollGuard } from "./poll-guard";
-import { describeManagerSearch, effectiveMessagingEnabled, famulusPaths, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
+import { describeManagerSearch, famulusPaths, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
 import { ensureNativeManagerInstalled } from "./native-manager.js";
 import { formatDuration, formatExitFacts, formatMonitorTerminal, formatSubagentNotification, type TaskExitInfo } from "./format";
 import { EXTENSION_VERSION, ManagerClient, type ManagerEvent, type TaskRecord } from "./manager-client";
-import { registerIntercom } from "./intercom/intercom";
+import { messagingAvailable, registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
 import { attachCompactRecovery, NotifyCenter } from "./notify";
 import { onWakeMessageEnd, registryStatusLookup } from "./wake-delivery";
@@ -1698,10 +1698,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   };
   const runtime: FamulusRuntime = {
     attach: (host) => {
-      const enabled = effectiveMessagingEnabled(home, loadConfig(home)) && process.env.PI_FAMULUS_NO_INTERCOM === undefined;
+      const enabled = messagingAvailable();
       if (famulusInfo) famulusInfo.messagingEnabled = enabled;
       binding.attach(host);
-      // Messaging is session-scoped, not parked: reload must re-evaluate opt-in
+      // Messaging is session-scoped, not parked: reload registers it again
       // without replacing the manager connection or other background work.
       registerIntercom(host, {
         enabled,

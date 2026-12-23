@@ -614,7 +614,10 @@ describe("intercom behaviour", () => {
     const sendTool = h.pi.tools.get("SendMessage");
     const res = await sendTool.execute("1", { to: "someone", message: "hi" });
     expect(res.isError).toBe(true);
-    expect(res.content[0].text).toMatch(/disabled/);
+    // It names what leaves a running daemon without messaging, and the command for the one a user can fix.
+    expect(res.content[0].text).toBe(
+        "Error: cross-session messaging is off in the running pi-famulus daemon: it is an older daemon (`pi-famulus upgrade` replaces it), another pi-famulus home of this user runs the messaging bridge, or it was started with PI_FAMULUS_NO_INTERCOM.",
+    );
     expect(res.content[0].text).not.toMatch(/Tell the user to start it/);
     const prompt = await h.emit("before_agent_start", { prompt: "x", systemPrompt: "BASE" }, ctx);
     expect(prompt).toBeUndefined();

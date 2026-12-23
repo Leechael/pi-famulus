@@ -13,6 +13,7 @@ use common::*;
 use pi_famulus::daemon_binary::{self, DaemonBinary};
 use pi_famulus::top::controller::Controller;
 use pi_famulus::top::model::TopState;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -99,7 +100,20 @@ fn a_library_frontend_never_runs_itself_as_the_daemon() {
         }
 
         // The real binary declared: the frontend starts exactly one manager
-        // for the home, as `pi-famulus top` does, and attaches to it.
+        // for the home, as `pi-famulus top` does, and attaches to it. That
+        // manager runs the messaging bridge (nothing in this process's
+        // environment turns it off), so its socket and state are kept in the
+        // home instead of the per-user default socket other tests would share.
+        std::fs::set_permissions(&home.path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            home.path.join("config.json"),
+            serde_json::json!({"messaging": {
+                "sock": home.path.join("i.sock"),
+                "stateDir": home.path.join("state"),
+            }})
+            .to_string(),
+        )
+        .unwrap();
         daemon_binary::declare(Some(DaemonBinary::At(PathBuf::from(BIN))));
         let mut ctl = Controller::start(&home.path, 100, None, None, None);
         assert!(

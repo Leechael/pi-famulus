@@ -180,6 +180,7 @@ export interface PeerDetailStatus {
 }
 
 export interface NetworkStatusOk {
+  /** Whether the daemon's messaging bridge is running. A daemon from before `messaging.enabled` was removed reports that setting here. */
   enabled: boolean;
   state: string;
   local_only: boolean;
@@ -240,7 +241,7 @@ export interface ManagerStatusResponse {
 }
 
 export interface MessagingStatus {
-  /** `inactive`, `localOnly`, `active`, or `unavailable` (bridge failed to start). */
+  /** `inactive`, `localOnly`, `active`, or `unavailable` (bridge failed to start). `localOnly` is also a machine with no mesh identity, no relay and no mesh peers configured. */
   state: string;
   /** `messaging.name`, or the hostname when it is unset. */
   name: string;

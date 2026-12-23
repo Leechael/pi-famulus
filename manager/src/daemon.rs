@@ -511,8 +511,9 @@ fn ctrl_c_or_pending(
     }
 }
 
-/// Starts the opt-in messaging bridge; a failure leaves the
-/// manager (and its tasks) running without messaging.
+/// Starts the messaging bridge; a failure leaves the manager (and its
+/// tasks) running without messaging. A bridge that is off on purpose (the
+/// harness switch, Windows) is not logged as a failure.
 async fn start_bridge(
     home: &Path,
     clock: crate::clock::Clock,
@@ -523,7 +524,7 @@ async fn start_bridge(
     };
     match started {
         Ok(running) => (Some(running), None),
-        Err(error) if error.starts_with("disabled by") => (None, Some(error)),
+        Err(error) if crate::intercom::bridge_off_on_purpose(&error) => (None, Some(error)),
         Err(error) => {
             lifecycle::log_line(
                 home,
@@ -600,7 +601,10 @@ async fn serve(
                 }
             },
             Some(request) = supervision_rx.recv(), if shutdown_task.is_none() => {
-                if request.reload {
+                // A home that waits for another home's bridge tries again here.
+                let waiting = intercom.is_none()
+                    && bridge_error.as_deref() == Some(crate::intercom::BRIDGE_ELSEWHERE);
+                if request.reload || waiting {
                     if let Some(current) = intercom.take() {
                         crate::intercom::carry_dedup(current.shutdown_for_handover().await);
                     }
@@ -3544,10 +3548,10 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
         Some(rt) => rt.messaging_status(),
         None => {
             let error = error_slot.lock().unwrap().clone().unwrap_or_default();
-            let disabled = error.starts_with("disabled by");
+            let disabled = crate::intercom::bridge_off_on_purpose(&error);
             MessagingStatus {
                 state: if disabled { "inactive" } else { "unavailable" }.into(),
-                error: if disabled { String::new() } else { error },
+                error: crate::intercom::bridge_error_shown(&error).to_string(),
                 ..Default::default()
             }
         }
@@ -3596,7 +3600,7 @@ fn handle_messaging_reconnect(state: &Shared) -> Result<UnitOk, ProtoError> {
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| "bridge not running".to_string());
-            let code = if error.starts_with("disabled by") {
+            let code = if crate::intercom::bridge_off_on_purpose(&error) {
                 E_INTERCOM_DISABLED
             } else {
                 E_INTERCOM_UNAVAILABLE
@@ -3641,7 +3645,7 @@ async fn handle_mesh_transfer_root(
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| "bridge not running".to_string());
-            let code = if error.starts_with("disabled by") {
+            let code = if crate::intercom::bridge_off_on_purpose(&error) {
                 E_INTERCOM_DISABLED
             } else {
                 E_INTERCOM_UNAVAILABLE
@@ -4142,16 +4146,25 @@ fn encode_ok_value(id: &str, body: &serde_json::Value) -> OutFrame {
     })))
 }
 
-/// The structured bridge-down error: `disabled` is a deliberate off switch,
-/// anything else is an outage the extension retries.
+/// The structured bridge-down error: `disabled` is a bridge that is off on
+/// purpose (the harness switch, Windows), anything else is an outage the
+/// extension retries.
 fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
-    let error = state.lock().unwrap().intercom_error.clone();
+    let (error, supervision) = {
+        let st = state.lock().unwrap();
+        (st.intercom_error.clone(), st.supervision.clone())
+    };
     let message = error
         .lock()
         .unwrap()
         .clone()
         .unwrap_or_else(|| "bridge not running".to_string());
-    let disabled = message.starts_with("disabled by");
+    if message == crate::intercom::BRIDGE_ELSEWHERE {
+        // The home that had the bridge may be gone. Sessions ask every few
+        // seconds while they have no messaging, so asking is the retry.
+        let _ = supervision.send(SupervisionRequest { reload: false, reply: None });
+    }
+    let disabled = crate::intercom::bridge_off_on_purpose(&message);
     encode_error(
         id,
         if disabled {
@@ -4227,7 +4240,7 @@ async fn apply_supervision(
     let Some(running) = running.as_mut() else {
         if bridge_error
             .as_deref()
-            .is_some_and(|error| error.starts_with("disabled by"))
+            .is_some_and(crate::intercom::bridge_off_on_purpose)
         {
             return "disabled".into();
         }

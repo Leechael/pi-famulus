@@ -63,11 +63,11 @@ The retention keys take a duration such as `"30m"` or `"0s"` and are read when t
 
 ## Messaging bridge keys
 
-The messaging bridge reads only the `messaging` object in this same file. `messaging.enabled` turns it on or off; when that key is not set, the rule in [messaging bridge settings](config.md#messaging-bridge-settings) decides. `PI_FAMULUS_NO_INTERCOM` disables it.
+The messaging bridge reads only the `messaging` object in this same file. Messaging is always on under Linux and macOS: no key turns it on or off, and an `enabled` key left in the file is not a switch: `true` is ignored and `false` is treated as `localOnly: true` (see [messaging bridge settings](config.md#messaging-bridge-settings)). `PI_FAMULUS_NO_INTERCOM` is for test harnesses: while it is set, the daemon starts no bridge.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `auto` | Not set means the [auto rule](config.md#messaging-bridge-settings) decides; `true`/`false` override it. Run `pi-famulus reload` (or reload the extension) after changing it. |
+| `enabled` | leftover | Parsed; not a switch, messaging is always on. `true` is ignored, `false` is treated as `localOnly: true`. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` or `"legacyEnabledFalseAsLocalOnly": true`. |
 | `name` | `""` | Device name shown by messaging status surfaces; the hostname when empty. |
 | `server` / `token` / `tlsInsecure` | leftover | Parsed and ignored. Never dialed. Names that were set appear in the top-level `legacyRelayIgnored` array from `pi-famulus status --tools --json`. |
 | `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket. |
@@ -76,7 +76,7 @@ The messaging bridge reads only the `messaging` object in this same file. `messa
 | `mcpToken` | `""` | MCP bearer token; empty generates a stable private token. |
 | `mcpAllowNonLoopback` | `false` | Permit a non-loopback MCP listener. Also requires a non-empty `mcpToken`. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
-| `localOnly` | `false` | Local sessions only; no mesh or relay. Turns messaging on while `enabled` is not set. |
+| `localOnly` | `false` | Local sessions only; no mesh or relay. |
 | `eventLogSize` | `4096` | Maximum retained bridge events. |
 | `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), `auth` (default `"hmac"`), and `relayPlaintext` (default `false`). Secret-bearing webhooks require HTTPS or a loopback URL. |
 | `mesh.listen` | `0.0.0.0:7447` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |

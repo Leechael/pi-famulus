@@ -137,7 +137,37 @@ describe("/famulus status", () => {
     expect(formatFamulusInfo(info).split("\n")).toContain(line);
   });
 
-  it("reports an inactive plugin even when the daemon has messaging enabled", async () => {
+  // What the manager reports (manager/tests/messaging_relay.rs) and what /famulus makes of it.
+  it.each([
+    [
+      "no mesh identity and no relay: local-only, no error text",
+      { state: "localOnly", name: "castle", connected_peers: 0, mesh_state: "inactive", listen: "0.0.0.0:7447", relay_state: "off" },
+      { enabled: true, state: "localOnly", local_only: false, name: "castle", machine: "me@castle", mesh: { state: "inactive", is_root: false, listen: "0.0.0.0:7447", advertised_addrs: [] }, peers: [], remote_sessions: [] },
+      ["Messaging: local-only · castle", "Mesh: inactive · 0.0.0.0:7447"],
+    ],
+    [
+      "no mesh identity but a relay configured: still a problem",
+      { state: "inactive", name: "castle", connected_peers: 0, error: "mesh identity is missing", mesh_state: "inactive", listen: "0.0.0.0:7447", relay_state: "disabled" },
+      { enabled: true, state: "inactive", local_only: false, name: "castle", machine: "me@castle", error: "mesh identity is missing", mesh: { state: "inactive", reason: "absent", is_root: false, listen: "0.0.0.0:7447", advertised_addrs: [] }, relay: { url: "wss://relay.example/relay/v1", pin: "ab", state: "disabled", reason: "mesh identity missing; enroll this device" }, peers: [], remote_sessions: [] },
+      ["Messaging: inactive · castle (mesh identity is missing)", "Mesh: inactive · 0.0.0.0:7447 (absent)", "Relay: disabled · wss://relay.example/relay/v1 (mesh identity missing; enroll this device)"],
+    ],
+  ])("%s", async (_name, messaging, network, lines) => {
+    const manager = {
+      isAvailable: () => true,
+      managerInfo: () => ({ version: "0.2.11", pid: 4242 }),
+      lastError: () => "",
+      status: async () => ({ sessions: [], messaging }),
+      networkStatus: async () => network,
+    } as unknown as ManagerClient;
+    const info = await collectFamulusInfo({
+      extensionVersion: "0.2.11", configPath: "/c.json", managerPath: null,
+      describeSearch: () => "PATH", getClient: () => manager, messagingEnabled: true,
+    });
+    const shown = formatFamulusInfo(info).split("\n").filter((line) => /^(Messaging|Mesh|Relay): /.test(line));
+    expect(shown).toEqual(lines);
+  });
+
+  it("reports messaging as inactive where the session registers none, without asking the manager", async () => {
     const manager = client(true, "", { state: "active", name: "castle", connected_peers: 1 });
     const status = vi.spyOn(manager, "status");
     const info = await collectFamulusInfo({
@@ -261,21 +291,18 @@ describe("/famulus settings", () => {
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({});
   });
 
-  it("defaults messaging to disabled and explains both apply steps when enabled", async () => {
-    const configPath = freshConfig();
+  it("offers no switch for messaging, and leaves an `enabled` already in the file alone", async () => {
+    const configPath = freshConfig('{"messaging":{"enabled":false}}\n');
     let section = "";
-    let saved = "";
     await runInteractive(configPath, (screen) => {
-      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter);
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
       section = screen.render(160).join("\n");
-      press(screen, KEY.enter);
-      saved = screen.render(160).join("\n");
+      press(screen, KEY.down, KEY.enter); // localOnly: false → true
       press(screen, KEY.esc, KEY.esc);
     });
-    expect(section).toMatch(/enabled\s+auto/);
-    expect(saved).toContain("reload extension");
-    expect(saved).toContain("pi-famulus reload");
-    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { enabled: true } });
+    expect(section).not.toMatch(/enabled/);
+    expect(section).toMatch(/localOnly\s+false/);
+    expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({ messaging: { enabled: false, localOnly: true } });
   });
 
   it("toggles a messaging flag into the messaging object and shows the hostname as the default name", async () => {
@@ -284,7 +311,7 @@ describe("/famulus settings", () => {
     await runInteractive(configPath, (screen) => {
       press(screen, KEY.down, KEY.down, KEY.down, KEY.enter); // Messaging
       section = screen.render(120).join("\n");
-      press(screen, KEY.down, KEY.down, KEY.enter); // localOnly: false → true
+      press(screen, KEY.down, KEY.enter); // localOnly: false → true
       press(screen, KEY.esc, KEY.esc);
     });
     expect(section).toMatch(new RegExp(`name\\s+${hostname().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
@@ -325,7 +352,7 @@ describe("/famulus settings", () => {
   });
 
   it("cancelling the token prompt leaves configuration untouched", async () => {
-    const original = '{"messaging":{"enabled":false,"mcpToken":"existing-mcp-token"},"logLevel":"debug"}\n';
+    const original = '{"messaging":{"localOnly":true,"mcpToken":"existing-mcp-token"},"logLevel":"debug"}\n';
     const configPath = freshConfig(original);
     await runInteractive(configPath, (screen) => {
       openMessagingMcpToken(screen);
@@ -336,7 +363,7 @@ describe("/famulus settings", () => {
   });
 
   it("stores an entered MCP token directly without displaying it", async () => {
-    const configPath = freshConfig('{"messaging":{"enabled":false},"logLevel":"debug"}\n');
+    const configPath = freshConfig('{"messaging":{"localOnly":true},"logLevel":"debug"}\n');
     const credential = "private-mcp-token";
     await runInteractive(configPath, (screen) => {
       openMessagingMcpToken(screen);
@@ -348,7 +375,7 @@ describe("/famulus settings", () => {
       press(screen, KEY.esc, KEY.esc);
     });
     expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual({
-      messaging: { enabled: false, mcpToken: credential },
+      messaging: { localOnly: true, mcpToken: credential },
       logLevel: "debug",
     });
   });

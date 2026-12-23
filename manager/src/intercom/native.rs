@@ -888,6 +888,11 @@ async fn namespace() -> Result<PathBuf, String> {
     // listen; a test publishes into one under its own HOME instead.
     #[cfg(test)]
     let root = super::config::home();
+    // The daemons integration tests start are given their own directory
+    // (`CC_SOCKS_ROOT_ENV` in src/hermetic.rs), so they leave nothing in the
+    // one the machine's Claude Code sessions share.
+    #[cfg(all(feature = "test-clock", not(test)))]
+    let root = std::env::var_os("PI_FAMULUS_TEST_CC_SOCKS_ROOT").map_or(root, PathBuf::from);
     let primary = root.join("cc-socks");
     let safe = |p: &PathBuf| {
         std::fs::symlink_metadata(p)

@@ -747,6 +747,9 @@ fn d8c_cli_waits_for_slow_shutdown_before_spawning_successor() {
     let mut ls = CliGuard(Some(common::command("/bin/sh")
         .args(["-c", "sleep 7; exec \"$@\"", "delayed-cli", BIN])
         .args(["--home", home.path.to_str().unwrap(), "ls"])
+        // Not through `famulus_command`: a manager this CLI starts must not
+        // run the bridge either.
+        .env("PI_FAMULUS_NO_INTERCOM", "1")
         .env("PI_FAMULUS_TEST_CLOCK", "manual")
         .env("PI_FAMULUS_TEST_OWNER", test_owner())
         .stdout(std::process::Stdio::piped())

@@ -1097,12 +1097,19 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
         Ok(mcfg) => {
             r.ok(
                 "messaging config",
-                format!(
-                    "effective_enabled={}, listen={}",
-                    mcfg.effective_enabled(),
-                    mcfg.effective_mesh_listen()
-                ),
+                format!("listen={}", mcfg.effective_mesh_listen()),
             );
+            match mcfg.leftover_enabled() {
+                Some(true) => r.warn(
+                    "messaging config",
+                    "\"enabled\" is set and ignored: messaging is always on (remove the key from config.json)",
+                ),
+                Some(false) => r.warn(
+                    "messaging config",
+                    "\"enabled\": false is no longer a switch: it is treated as \"localOnly\": true, so this machine stays off the mesh and relay (write \"localOnly\": true instead, or delete the key to reach other machines)",
+                ),
+                None => {}
+            }
             Some(mcfg.state_dir.join("mesh"))
         }
         Err(e) => {
@@ -1153,8 +1160,16 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     if daemon_running {
         if let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await {
             if let Ok(net) = c.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await {
-                if !net.error.is_empty() {
+                if net.error == crate::intercom::BRIDGE_ELSEWHERE {
+                    r.warn("messaging bridge", net.error.clone());
+                } else if !net.error.is_empty() {
                     r.fail("messaging bridge", net.error.clone());
+                } else if net.enabled && net.state == "localOnly" && !net.local_only {
+                    // No mesh identity, relay or mesh peers: a normal machine.
+                    r.ok(
+                        "messaging bridge",
+                        "sessions on this machine can message each other; run 'pi-famulus mesh init' or 'pi-famulus mesh join <token>' to reach other machines",
+                    );
                 }
                 if let Some(m) = &net.mesh {
                     if m.state == "active" {
