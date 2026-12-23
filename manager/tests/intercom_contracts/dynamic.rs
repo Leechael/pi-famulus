@@ -115,7 +115,6 @@ fn an_unusable_bridge_configuration_leaves_the_manager_running_without_messaging
 
 #[test]
 fn shutdown_is_bounded_with_32_idle_notices_and_backpressured_nonreading_watchers() {
-    use std::io::Read;
     let mut fixture = Fixture::new();
     fixture.start();
     let pid = fixture.daemon_pid();
@@ -131,12 +130,8 @@ fn shutdown_is_bounded_with_32_idle_notices_and_backpressured_nonreading_watcher
     let body = "x".repeat(900_000);
     for (index, watcher) in watchers.iter_mut().enumerate() {
         watcher.write(&json!({"id":format!("block-{index}"),"op":"send","to":format!("pi/slow-{index}"),"body":body}));
-        let mut first = [0u8; 1];
-        watcher
-            .reader
-            .read_exact(&mut first)
-            .expect("backpressure barrier: large delivery entered socket");
-        assert_eq!(first[0], b'{');
+        // Backpressure barrier: the large delivery entered the socket.
+        watcher.wait_incoming();
     }
     let mut control = manager(&fixture);
     fixture.release_lease();

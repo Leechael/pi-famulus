@@ -606,8 +606,10 @@ impl Fixture {
         peer
     }
 
+    /// A pi session registered with the bridge by its extension, on the
+    /// manager connection.
     fn plugin(&self, id: &str, status: &str) -> Peer {
-        let mut peer = self.connect();
+        let mut peer = self.session(id);
         peer.register(id, status, &["read_receipts", "idle_state_v1"]);
         peer
     }
@@ -982,6 +984,14 @@ impl Peer {
         }
         self.reader.get_mut().set_read_timeout(Some(TIMEOUT)).unwrap();
         self.event(kind)
+    }
+
+    /// Block until the next frame has started to arrive, and leave it
+    /// unread. The daemon is then still writing a frame too large for the
+    /// socket's buffers.
+    fn wait_incoming(&mut self) {
+        let buffered = self.reader.fill_buf().expect("a frame entered the socket").len();
+        assert!(buffered > 0, "the connection closed before a frame arrived");
     }
 
     /// Nothing has been pushed to this peer. On the manual clock this is a
@@ -1448,7 +1458,7 @@ fn malformed_config_fails_cli_commands_and_leaves_serve_without_a_bridge() {
 }
 
 #[test]
-fn registration_refresh_switch_and_disconnect_keep_directory_live() {
+fn registration_refresh_and_disconnect_keep_directory_live() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut plugin = fixture.plugin("one", "busy");
@@ -1472,26 +1482,39 @@ fn registration_refresh_switch_and_disconnect_keep_directory_live() {
             .count(),
         1
     );
-    plugin.register("two", "idle", &["read_receipts", "idle_state_v1"]);
-    fixture.wait_absent("pi/one");
-    assert!(fixture.sessions().iter().any(|s| s["id"] == "pi/two"));
+    assert_eq!(
+        fixture.sessions().iter().find(|s| s["id"] == "pi/one").unwrap()["status"],
+        "waiting"
+    );
+    // The connection speaks for this one session and no other.
+    plugin.reject(
+        json!({"op":"register","session":{"id":"two","status":"idle"}}),
+        "session id mismatch",
+    );
+    assert!(!fixture.sessions().iter().any(|s| s["id"] == "pi/two"));
     drop(plugin);
-    fixture.wait_absent("pi/two");
+    fixture.wait_absent("pi/one");
 }
 
 #[test]
-fn replacement_owner_survives_old_unregister_and_rejects_old_send() {
+fn replacement_owner_survives_the_old_connection_and_rejects_old_send() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut old = fixture.plugin("owner", "busy");
     let mut replacement = fixture.plugin("owner", "idle");
     let mut target = fixture.plugin("target", "busy");
-    old.reject(
+    // The manager closes the connection a session was rebound from. A send
+    // already on its way is refused or never answered.
+    let stale = old.try_call(
         json!({"op":"send","to":"pi/target","body":"must not arrive"}),
-        "ownership",
+        Instant::now() + TIMEOUT,
+    );
+    assert!(
+        !matches!(&stale, Ok(reply) if reply["ok"] == true),
+        "the old connection still sent: {stale:?}"
     );
     target.no_event();
-    old.ok(json!({"op":"unregister"}));
+    drop(old);
     assert!(fixture.sessions().iter().any(|s| s["id"] == "pi/owner"));
     let sent = replacement.ok(json!({"op":"send","to":"pi/target","body":"current owner"}));
     assert_eq!(target.event("deliver")["message_id"], sent["message_id"]);
@@ -1543,13 +1566,13 @@ fn forged_cross_session_receipt_does_not_consume_the_real_target_route() {
 fn receipt_validation_and_unknown_operations_leave_connection_usable() {
     let mut fixture = Fixture::new();
     fixture.start();
-    let mut unbound = fixture.connect();
+    let mut unbound = fixture.session("target");
     unbound.reject(
         json!({"op":"receipt","message_id":"missing","status":"read"}),
         "registered",
     );
     unbound.reject(json!({"op":"register"}), "session.id");
-    unbound.reject(json!({"op":"not-an-operation"}), "unknown");
+    unbound.reject(json!({"op":"not-an-operation"}), "not registered");
     unbound.ok(json!({"op":"list"}));
     unbound.register("target", "busy", &["read_receipts"]);
     unbound.reject(
@@ -1557,7 +1580,12 @@ fn receipt_validation_and_unknown_operations_leave_connection_usable() {
         "read or dropped",
     );
     unbound.reject(json!({"op":"receipt","status":"read"}), "message_id");
+    unbound.reject(json!({"op":"not-an-operation"}), "not available");
     unbound.ok(json!({"op":"list"}));
+    // The bridge's own socket names an operation it does not know.
+    let mut cli = fixture.connect();
+    cli.reject(json!({"op":"not-an-operation"}), "unknown");
+    cli.ok(json!({"op":"list"}));
 }
 
 #[test]
@@ -1600,7 +1628,12 @@ fn idle_is_one_shot_bound_to_watcher_and_not_a_message_receipt() {
     let mut watcher = fixture.plugin("watcher", "busy");
     let mut target = fixture.plugin("target", "busy");
     let mut stranger = fixture.plugin("stranger", "busy");
-    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/target","as":"pi/stranger"}));
+    // A session watches as itself and as nobody else.
+    watcher.reject(
+        json!({"op":"subscribe_idle","to":"pi/target","as":"pi/stranger"}),
+        "as= is not available",
+    );
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/target"}));
     assert_eq!(subscribed["status"], "subscribed");
     assert!(!subscribed["delivery_mode"]
         .as_str()
@@ -1622,8 +1655,9 @@ fn idle_is_one_shot_bound_to_watcher_and_not_a_message_receipt() {
     assert_eq!(status["status"], "idle");
     stranger.reject(
         json!({"op":"idle_status","subscription_id":id}),
-        "another session",
+        "not available to a pi session",
     );
+    stranger.no_event();
     target.register("target", "busy", &["read_receipts", "idle_state_v1"]);
     target.register("target", "idle", &["read_receipts", "idle_state_v1"]);
     watcher.quiet_for(&fixture, IDLE_QUIET_MS);
@@ -1634,7 +1668,7 @@ fn idle_requires_capability_and_explicit_local_watcher() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut watcher = fixture.plugin("watcher", "busy");
-    let mut old = fixture.connect();
+    let mut old = fixture.session("legacy");
     old.register("legacy", "idle", &["read_receipts"]);
     watcher.reject(json!({"op":"subscribe_idle","to":"pi/legacy"}), "upgrade");
     fixture
@@ -1709,32 +1743,18 @@ fn publication_unpublish_restore_requires_fresh_registration() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut target = fixture.plugin("target", "busy");
-    // macOS rejects SO_RCVTIMEO with EINVAL once the peer has shut down.
-    target
-        .reader
-        .get_mut()
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
     let mut admin = fixture.connect();
     admin.ok(json!({"op":"session_unpublish","args":["pi/target"]}));
     fixture.wait_absent("pi/target");
-    let mut line = String::new();
-    assert_eq!(
-        target
-            .reader
-            .read_line(&mut line)
-            .expect("unpublish must close the idle owner connection"),
-        0,
-        "unpublish emitted a frame instead of EOF: {line}"
-    );
+    // The owner's port is closed under it, which its extension is told.
+    target.event("intercom_reset");
     let rows = admin.ok(json!({"op":"session_registrations","all":true}));
     assert!(rows["sessions"]
         .as_array()
         .unwrap()
         .iter()
         .any(|s| s["id"] == "pi/target" && s["status"] == "unpublished"));
-    let mut blocked = fixture.connect();
-    blocked.reject(
+    target.reject(
         json!({"op":"register","session":{"id":"target"}}),
         "unpublished",
     );
@@ -1746,8 +1766,7 @@ fn publication_unpublish_restore_requires_fresh_registration() {
         .unwrap()
         .iter()
         .any(|s| s["id"] == "pi/target" && s["status"] == "restoring"));
-    drop(target);
-    let mut target = fixture.plugin("target", "idle");
+    target.register("target", "idle", &["read_receipts", "idle_state_v1"]);
     assert!(fixture.sessions().iter().any(|s| s["id"] == "pi/target"));
     target.ok(json!({"op":"unregister"}));
 }
@@ -1777,7 +1796,7 @@ fn publication_batch_validation_is_atomic_local_and_unbound_only() {
     let mut plugin = fixture.plugin("keep", "busy");
     plugin.reject(
         json!({"op":"session_unpublish","args":["pi/keep"]}),
-        "unregistered",
+        "not available to a pi session",
     );
     let mut admin = fixture.connect();
     admin.reject(
@@ -2115,7 +2134,7 @@ fn mixed_version_watchers_share_one_target_without_pushing_to_legacy_plugin() {
     let mut fixture = Fixture::new();
     fixture.start_clocked();
     let mut modern = fixture.plugin("modern-watcher", "busy");
-    let mut legacy = fixture.connect();
+    let mut legacy = fixture.session("legacy-watcher");
     legacy.register("legacy-watcher", "busy", &["read_receipts"]);
     let mut target = fixture.plugin("mixed-target", "busy");
     let pushed = modern.ok(json!({"op":"subscribe_idle","to":"pi/mixed-target"}));
@@ -2128,7 +2147,7 @@ fn mixed_version_watchers_share_one_target_without_pushing_to_legacy_plugin() {
     assert_eq!(notice["subscription_id"], pushed["subscription_id"]);
     assert_eq!(notice["status"], "idle");
     assert_eq!(
-        legacy.ok(json!({"op":"idle_status","subscription_id":polled["subscription_id"]}))
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":polled["subscription_id"]}))
             ["status"],
         "idle"
     );

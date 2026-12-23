@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileTypeExt;
 
@@ -220,8 +219,7 @@ fn native_pi_read_before_physical_write_ack_keeps_read_ledger_and_still_acknowle
     let id = "223bfe8d-0039-4cbd-b1f9-a892a2773d41";
     let body = "r".repeat(900 * 1024);
     native.send_control(socket, native_user(&native, id, &body));
-    let mut prefix = [0u8; 1];
-    target.reader.get_mut().read_exact(&mut prefix).unwrap();
+    target.wait_incoming();
     native.no_frame();
     target.write(
         &json!({"id":"read-before-physical-ack","op":"receipt","message_id":id,"status":"read"}),
@@ -243,9 +241,7 @@ fn native_pi_read_before_physical_write_ack_keeps_read_ledger_and_still_acknowle
         );
         fixture.tick_within(&deadline);
     }
-    let mut line = String::from_utf8(prefix.to_vec()).unwrap();
-    target.reader.read_line(&mut line).unwrap();
-    let delivered: Value = serde_json::from_str(&line).unwrap();
+    let delivered = target.event("deliver");
     assert_eq!(delivered["message_id"], id);
     assert!(
         delivered["body"].as_str() == Some(body.as_str()),

@@ -74,6 +74,14 @@ fn release_lease_and_wait_demoted(fixture: &mut Fixture) {
     }
 }
 
+/// A session registered on the bridge's own socket, as the old pi plugin
+/// registered one.
+fn socket_session(fixture: &Fixture, id: &str) -> Peer {
+    let mut peer = fixture.connect();
+    peer.register(id, "idle", &["read_receipts", "idle_state_v1"]);
+    peer
+}
+
 fn intercom(conn: &mut common::Conn, op: Value) -> Value {
     conn.request(json!({"type":"intercom","op":op}))
 }
@@ -232,7 +240,7 @@ fn intercom_exchanges_with_a_client_sock_peer() {
     fixture.start();
     let mut alice = pi_conn(&fixture, "alice-session");
     register(&mut alice, "alice-session", "alice");
-    let mut legacy = fixture.plugin("legacy-peer", "idle");
+    let mut legacy = socket_session(&fixture, "legacy-peer");
 
     let sent = intercom_ok(
         &mut alice,
@@ -336,7 +344,7 @@ fn a_client_socket_cannot_claim_a_manager_port_session() {
 fn a_manager_port_takes_over_a_client_socket_session() {
     let mut fixture = Fixture::new();
     fixture.start();
-    let mut legacy = fixture.plugin("shared-id", "idle");
+    let mut legacy = socket_session(&fixture, "shared-id");
     fixture.wait_session("pi/shared-id");
 
     // The extension re-registers the same id over manager.sock and wins.
@@ -477,7 +485,7 @@ fn bridge_restart_pushes_intercom_reset_and_the_port_reregisters() {
     // a fresh register on the same connection lands on the new bridge.
     register(&mut alice, "alice-session", "alice-again");
     fixture.wait_session_field("pi/alice-session", "name", "alice-again");
-    let mut bob = fixture.plugin("bob-legacy", "idle");
+    let mut bob = fixture.plugin("bob-session", "idle");
     let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"after restart"}));
     let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
@@ -507,10 +515,9 @@ fn a_slow_op_on_one_connection_does_not_block_other_sessions_or_close() {
         .unwrap_or(0);
     assert_eq!(readable, 0, "alice's blocked op answered already");
 
-    // Meanwhile a third party messaging bob's OTHER direction and a legacy
-    // peer still work: carol registers and messages a legacy peer without
-    // waiting on alice (her op answers in well under the write-ack timeout
-    // alice is parked behind).
+    // Meanwhile other sessions still work: carol registers and dave
+    // messages her without waiting on alice (her op answers in well under
+    // the write-ack timeout alice is parked behind).
     let mut carol = pi_conn(&fixture, "carol-session");
     // Well under alice's 5s push write-ack timeout: the broken
     // global-lock version answers only after her op finishes (~5s), so
@@ -522,8 +529,8 @@ fn a_slow_op_on_one_connection_does_not_block_other_sessions_or_close() {
     );
     let registration = registration.expect("carol's register waited on alice's blocked op");
     assert_eq!(registration["ok"], true, "{registration}");
-    let mut legacy = fixture.plugin("legacy-peer", "idle");
-    let sent = legacy.ok(json!({"op":"send","to":"pi/carol-session","body":"while alice is stuck"}));
+    let mut dave = fixture.plugin("dave-session", "idle");
+    let sent = dave.ok(json!({"op":"send","to":"pi/carol-session","body":"while alice is stuck"}));
     assert_eq!(sent["status"], "delivered");
 
     // Alice's connection drops: her close must not wait out her blocked
@@ -558,8 +565,8 @@ fn dropping_the_old_connection_keeps_the_rebound_sessions_registration() {
     fixture.wait_session_field("pi/alice-session", "name", "alice-v2");
 
     // The new connection still owns the session end to end.
-    let mut legacy = fixture.plugin("bob-legacy", "idle");
-    let sent = legacy.ok(json!({"op":"send","to":"pi/alice-session","body":"after rebind"}));
+    let mut bob = fixture.plugin("bob-session", "idle");
+    let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"after rebind"}));
     let deliver = intercom_frame(&mut second, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
 }
@@ -605,8 +612,8 @@ fn a_failed_upgrade_leaves_the_ports_alive() {
         "a failed upgrade must not reset ports"
     );
     register(&mut alice, "alice-session", "alice-again");
-    let mut legacy = fixture.plugin("bob-legacy", "idle");
-    let sent = legacy.ok(json!({"op":"send","to":"pi/alice-session","body":"still serving"}));
+    let mut bob = fixture.plugin("bob-session", "idle");
+    let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"still serving"}));
     let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
 }
@@ -679,7 +686,7 @@ fn a_bridge_reset_finishes_the_in_flight_op_and_answers_queued_ops() {
     // One worker served everything: the same connection re-registers and
     // messaging works end to end.
     register(&mut alice, "alice-session", "alice");
-    let mut bob = fixture.plugin("bob-legacy", "idle");
+    let mut bob = fixture.plugin("bob-session", "idle");
     let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"after reset"}));
     let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
@@ -860,18 +867,18 @@ fn a_dead_pi_process_settles_unread_deliveries_as_dropped() {
     register(&mut alice, "alice-session", "alice");
     fixture.wait_session("pi/alice-session");
 
-    // A legacy peer sends a message alice never reads; then her connection
-    // dies for good along with the pi process. The sender must get a
-    // terminal dropped receipt.
-    let mut legacy = fixture.plugin("bob-legacy", "idle");
-    let sent = legacy.ok(json!({"op":"send","to":"pi/alice-session","body":"unread"}));
+    // Bob sends a message alice never reads; then her connection dies for
+    // good along with the pi process. The sender must get a terminal
+    // dropped receipt.
+    let mut bob = fixture.plugin("bob-session", "idle");
+    let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"unread"}));
     let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
     // The pi process dies first, then its connection goes.
     standin.kill().unwrap();
     standin.wait().unwrap();
     drop(alice);
-    let receipt = legacy.event("receipt");
+    let receipt = bob.event("receipt");
     assert_eq!(receipt["message_id"], sent["message_id"]);
     assert_eq!(receipt["status"], "dropped");
 }
@@ -885,8 +892,8 @@ fn a_reconnect_gap_does_not_settle_unread_deliveries() {
     let mut alice = pi_conn(&fixture, "alice-session");
     register(&mut alice, "alice-session", "alice");
     fixture.wait_session("pi/alice-session");
-    let mut legacy = fixture.plugin("bob-legacy", "idle");
-    let sent = legacy.ok(json!({"op":"send","to":"pi/alice-session","body":"unread"}));
+    let mut bob = fixture.plugin("bob-session", "idle");
+    let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"unread"}));
     let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
     drop(alice);
@@ -894,7 +901,7 @@ fn a_reconnect_gap_does_not_settle_unread_deliveries() {
     // The gap: no dropped receipt even though the connection is gone.
     // Daemon time: stepped on the manual clock, so every maintenance tick
     // that could settle the delivery runs inside the gap.
-    legacy.quiet_for(&fixture, 700);
+    bob.quiet_for(&fixture, 700);
 
     // The same session reconnects and re-registers; its late read receipt
     // for the pre-gap delivery is accepted, not settled over.
@@ -952,18 +959,18 @@ fn reregistration_and_pre_upgrade_receipts_survive_an_in_place_upgrade() {
     // A message delivered before the upgrade keeps its id; its read receipt
     // must be accepted after the upgrade the same way it is after any
     // reconnect to a still-running daemon.
-    let mut bob = fixture.plugin("bob-legacy", "idle");
+    let mut bob = fixture.plugin("bob-session", "idle");
     let sent = bob.ok(json!({"op":"send","to":"pi/alice-session","body":"before upgrade"}));
     let deliver = intercom_frame(&mut alice, |frame| frame["type"] == "deliver");
     assert_eq!(deliver["message_id"], sent["message_id"]);
     drop(bob);
 
     // Only the post-exec image can answer with a higher generation, so this
-    // is the deterministic new-image signal. The old image's client.sock
-    // peers see a refusal window while the old bridge dies and the new one
-    // rebinds — pre-existing product behavior on main (the serve loop shuts
-    // the bridge down before handover::perform), so legacy clients must
-    // retry; the test therefore never treats a bare connect as readiness.
+    // is the deterministic new-image signal. The bridge is down while the
+    // old one dies and the new one rebinds — pre-existing product behavior
+    // on main (the serve loop shuts the bridge down before
+    // handover::perform), so its users must retry; the test therefore
+    // never treats a bare connect as readiness.
     let generation = manager_status_generation(&fixture)
         .expect("read the current generation before requesting an upgrade");
     let mut manager =
@@ -993,11 +1000,11 @@ fn reregistration_and_pre_upgrade_receipts_survive_an_in_place_upgrade() {
     );
     assert_eq!(receipt["ok"], true);
 
-    // The bridge restarts under the new image: a legacy peer gets a full
-    // register round-trip (never a bare connect) before it is used.
+    // The bridge restarts under the new image: another session gets a
+    // full register round-trip (never a bare connect) before it is used.
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut bob = loop {
-        if let Some(peer) = bridge_peer(&fixture) {
+        if let Some(peer) = registered_peer(&fixture) {
             break peer;
         }
         assert!(
@@ -1090,31 +1097,14 @@ fn generation_probe_tolerates_a_peer_closed_before_status() {
     server.join().unwrap();
 }
 
-/// A fresh legacy peer that has JUST completed a register round-trip, or
-/// None while the bridge socket is unbound/refused. Readiness is the
-/// round-trip, never the connect: during an in-place upgrade the old
-/// image's listener can still accept (and then die mid-request), and the
-/// file can linger unbound between images.
-fn bridge_peer(fixture: &Fixture) -> Option<Peer> {
-    use std::io::{BufRead, Write as _};
-    let mut stream = UnixStream::connect(&fixture.sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-    let request =
-        json!({"id":"probe","op":"register","session":{"id":"probe-peer","name":"probe"}})
-            .to_string()
-            + "\n";
-    stream.write_all(request.as_bytes()).ok()?;
-    let mut reader = std::io::BufReader::new(stream);
-    let mut line = String::new();
-    if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
-        return None;
-    }
-    let response: Value = serde_json::from_str(&line).ok()?;
-    if response["id"] != "probe" || response["ok"] != true {
-        return None;
-    }
-    Some(Peer::new(reader.into_inner()))
+/// A fresh pi session that has JUST completed a register round-trip, or
+/// None while the bridge is down. Readiness is the round-trip, never the
+/// connect: during an in-place upgrade the manager answers before its
+/// bridge is back.
+fn registered_peer(fixture: &Fixture) -> Option<Peer> {
+    let mut peer = fixture.session("probe-peer");
+    let reply = peer.call(json!({"op":"register","session":{"id":"probe-peer","name":"probe"}}));
+    (reply["ok"] == true).then_some(peer)
 }
 
 /// Pushes queued for a port or being written, on the manual clock: every

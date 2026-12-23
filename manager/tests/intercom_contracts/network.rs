@@ -1095,7 +1095,7 @@ fn mcp_list_sessions_and_relay_snapshot_omit_internal_fields() {
         "",
         &["--mcp-listen", &listen, "--mcp-token", "fixture-secret"],
     );
-    let mut plugin = fixture.connect();
+    let mut plugin = fixture.session("leaky");
     plugin.ok(json!({"op":"register","session":{"id":"leaky","name":"leaky","cwd":"/fixture/leaky","pid":std::process::id(),"status":"busy","_socket":"/private/socket","_generation":"g1","caps":["read_receipts"]}}));
     let leaked = |row: &Value| {
         row.as_object()

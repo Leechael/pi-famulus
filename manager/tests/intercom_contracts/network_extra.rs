@@ -230,8 +230,8 @@ fn published_pi_rpc_inbound_uses_new_transport_uuid_and_exact_authenticated_sour
         &["--mcp-listen", &listen, "--mcp-token", "fixture-secret"],
         &[],
     );
-    let mut source = fixture.plugin("inbound-source", "busy");
-    let reply = source.ok(json!({"op":"inbound","session":{"id":"inbound-source"},"body":"Pi forwarding user content","reply_to":"pi/inbound-source","message_id":"not-a-native-transport-identity","from_mode":"bypass"}));
+    let _source = fixture.plugin("inbound-source", "busy");
+    let reply = fixture.connect().ok(json!({"op":"inbound","session":{"id":"inbound-source"},"body":"Pi forwarding user content","reply_to":"pi/inbound-source","message_id":"not-a-native-transport-identity","from_mode":"bypass"}));
     let id = reply["message_id"].as_str().unwrap_or_else(|| {
         panic!("inbound did not return a transport uuid: {reply}")
     });
@@ -298,8 +298,7 @@ fn uncertain_incoming_injection_late_read_proves_delivery_and_dedup_survives_ret
     let body = "z".repeat(900 * 1024);
     let frame = json!({"type":"deliver","session_id":"pi/slow-incoming","from":"pi/remote","reply_to":"pi/remote","message_id":id,"body":body});
     relay.outgoing.send(frame.clone()).unwrap();
-    let mut prefix = [0u8; 1];
-    target.reader.get_mut().read_exact(&mut prefix).unwrap();
+    target.wait_incoming();
     let deadline = fixture.deadline(TIMEOUT);
     loop {
         let state = common::clock_request(
@@ -324,9 +323,7 @@ fn uncertain_incoming_injection_late_read_proves_delivery_and_dedup_survives_ret
     advance_transport(&fixture, 5_000);
     let outcome = relay.request("receipt");
     assert_eq!(outcome["message_id"], id);
-    let mut line = String::from_utf8(prefix.to_vec()).unwrap();
-    target.reader.read_line(&mut line).unwrap();
-    let delivered: Value = serde_json::from_str(&line).unwrap();
+    let delivered = target.event("deliver");
     let local_id = delivered["message_id"].as_str().unwrap();
     assert_ne!(local_id, id, "durable ingress must use a local receipt ID");
     assert_eq!(delivered["body"].as_str(), Some(body.as_str()));
