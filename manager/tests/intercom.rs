@@ -1,4 +1,6 @@
-//! Intercom contracts exercise the installed Rust binary over the legacy Pi JSONL socket.
+//! Intercom contracts exercise the installed Rust binary: its pi sessions
+//! over the manager socket, as the extension holds them, and the CLI's ops
+//! over the bridge's own JSONL socket.
 #![cfg(unix)]
 
 #[path = "intercom_contracts/cli.rs"]
@@ -1855,20 +1857,33 @@ fn live_socket_is_never_stolen_by_a_second_manager_home() {
         .any(|row| row["id"] == "pi/first-home"));
 }
 
+/// A pi session's extension, as a process the manager hosts: it registers
+/// the session on the manager socket, watches `pi/target`, and appends every
+/// frame it is sent to a file.
 const TASK_WATCHER: &str = r#"
-import json, signal, socket, sys
+import json, os, signal, socket, struct, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 stream = socket.socket(socket.AF_UNIX)
 stream.connect(sys.argv[1])
 out = open(sys.argv[2], 'a')
 for request in [
-    {'id': 'register', 'op': 'register', 'session': {'id': 'task-watcher', 'name': 'task watcher', 'cwd': '/fixture/project', 'status': 'busy', 'caps': ['read_receipts', 'idle_state_v1'], 'updated_at': 1}},
-    {'id': 'subscribe', 'op': 'subscribe_idle', 'to': 'pi/target'},
+    {'id': 'hello', 'type': 'hello', 'client_kind': 'extension', 'session_id': 'task-watcher', 'pi_pid': os.getpid()},
+    {'id': 'register', 'type': 'intercom', 'op': {'op': 'register', 'session': {'id': 'task-watcher', 'name': 'task watcher', 'cwd': '/fixture/project', 'status': 'busy', 'caps': ['read_receipts', 'idle_state_v1'], 'updated_at': 1}}},
+    {'id': 'subscribe', 'type': 'intercom', 'op': {'op': 'subscribe_idle', 'to': 'pi/target'}},
 ]:
-    stream.sendall((json.dumps(request) + '\n').encode())
-for line in stream.makefile():
-    out.write(line)
-    out.flush()
+    body = json.dumps(dict(request, v=1)).encode()
+    stream.sendall(struct.pack('>I', len(body)) + body)
+received = b''
+while True:
+    while len(received) >= 4 and len(received) - 4 >= struct.unpack('>I', received[:4])[0]:
+        size = struct.unpack('>I', received[:4])[0]
+        out.write(received[4:4 + size].decode() + '\n')
+        out.flush()
+        received = received[4 + size:]
+    chunk = stream.recv(65536)
+    if not chunk:
+        break
+    received += chunk
 "#;
 
 
@@ -1884,7 +1899,7 @@ fn shutdown_notifies_a_task_hosted_idle_watcher_before_terminating_it() {
         UnixStream::connect(fixture.root.join("manager/manager.sock")).unwrap(),
     );
     manager.hello_ext("watcher-host");
-    manager.request_ok(json!({"type":"start","kind":"shell","command":format!("exec python3 {} {} {}", script.display(), fixture.sock.display(), frames.display()),"cwd":fixture.root,"env":{},"run_in_background":true}));
+    manager.request_ok(json!({"type":"start","kind":"shell","command":format!("exec python3 {} {} {}", script.display(), fixture.root.join("manager/manager.sock").display(), frames.display()),"cwd":fixture.root,"env":{},"run_in_background":true}));
     let deadline = Instant::now() + TIMEOUT;
     let subscription = loop {
         let subscribed = fs::read_to_string(&frames)
@@ -1911,7 +1926,8 @@ fn shutdown_notifies_a_task_hosted_idle_watcher_before_terminating_it() {
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|frame| frame["type"] == "idle_notice")
+        .filter(|frame| frame["event"] == "intercom" && frame["frame"]["type"] == "idle_notice")
+        .map(|mut frame| frame["frame"].take())
         .collect();
     assert!(
         notices
