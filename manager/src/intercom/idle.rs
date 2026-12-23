@@ -989,7 +989,6 @@ mod tests {
             persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
-            identity: Identity::default(),
             machine: "idle-wire-fixture".into(),
             stop,
             closing,

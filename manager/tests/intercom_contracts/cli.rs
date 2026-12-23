@@ -167,8 +167,8 @@ fn empty_codex_hook_is_a_side_effect_free_noop() {
     );
     assert!(!fixture.sock.exists());
     assert!(
-        !fixture.root.join("state/device.json").exists(),
-        "empty hook must not create device identity"
+        !fixture.root.join("state").exists(),
+        "empty hook must not create bridge state"
     );
 }
 
@@ -216,7 +216,7 @@ fn service_print_keeps_original_macos_only_boundary_without_side_effects() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("macOS"));
     assert_eq!(fs::read(fixture.root.join("client.toml")).unwrap(), before);
     assert!(!fixture.sock.exists());
-    assert!(!fixture.root.join("state/device.json").exists());
+    assert!(!fixture.root.join("state").exists());
 }
 
 #[cfg(target_os = "macos")]

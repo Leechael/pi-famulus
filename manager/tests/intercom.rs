@@ -1158,14 +1158,16 @@ fn existing_state_directory_and_symlink_target_permissions_are_preserved() {
         if symlink {
             std::os::unix::fs::symlink(&target, fixture.root.join("state")).unwrap();
         }
-        fixture.start();
+        // With an MCP listener and no configured token the bridge writes a
+        // generated one into the state directory.
+        fixture.start_with(&["--mcp-listen", "127.0.0.1:0"], &[]);
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o750,
             "serve chmodded existing state directory (symlink={symlink})"
         );
         assert_eq!(
-            fs::metadata(target.join("device.json"))
+            fs::metadata(target.join("mcp-token"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1182,18 +1184,12 @@ fn existing_state_directory_and_symlink_target_permissions_are_preserved() {
 }
 
 #[test]
-fn local_only_toml_starts_without_token_and_creates_private_stable_identity() {
+fn local_only_toml_starts_without_token_and_leaves_an_old_device_file_alone() {
     let mut fixture = Fixture::new();
     fixture.start();
     assert!(fixture.sessions().is_empty());
     let path = fixture.root.join("state/device.json");
-    let first: Value =
-        serde_json::from_slice(&fs::read(&path).expect("device identity created")).unwrap();
-    assert!(first["device_id"].as_str().is_some_and(|id| id.len() == 36));
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert!(!path.exists(), "the bridge wrote a device.json");
     assert_eq!(
         fs::metadata(&fixture.sock).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1206,12 +1202,17 @@ fn local_only_toml_starts_without_token_and_creates_private_stable_identity() {
             & 0o777,
         0o700
     );
-    let mut daemon = fixture.child.take().unwrap();
-    daemon.kill().unwrap();
-    daemon.wait().unwrap();
-    fixture.start();
-    let second: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(first["device_id"], second["device_id"]);
+    // Earlier versions kept a device id in this file and refused to start on
+    // one they could not parse. It is the user's file now: whatever it holds,
+    // the bridge starts and leaves it as it is.
+    fixture.stop();
+    for left in [&br#"{"device_id":"0d0f4c1e-6a55-4d0a-9d0e-0f2f3a4b5c6d"}"#[..], b"not json"] {
+        fs::write(&path, left).unwrap();
+        fixture.start();
+        assert!(fixture.sessions().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), left);
+        fixture.stop();
+    }
 }
 
 #[test]
@@ -1778,8 +1779,8 @@ fn hosted_manager_messaging_is_off_only_under_the_environment_switch() {
             "{response}"
         );
         assert!(!fixture.sock.exists());
-        assert!(!fixture.root.join("state/device.json").exists());
-        assert!(!fixture.root.join("manager/messaging/device.json").exists());
+        assert!(!fixture.root.join("state").exists());
+        assert!(!fixture.root.join("manager/messaging").exists());
         assert!(
             relay.accept().is_err(),
             "disabled messaging connected to the relay"

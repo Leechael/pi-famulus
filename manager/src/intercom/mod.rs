@@ -30,7 +30,7 @@ mod service;
 mod tls;
 mod webhook;
 
-use config::{Config, Identity};
+use config::Config;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -369,7 +369,6 @@ pub struct Runtime {
     pub cfg: Config,
     pub clock: crate::clock::Clock,
     persistence: replay::Persistence,
-    pub identity: Identity,
     pub machine: String,
     pub state: Mutex<State>,
     pub stop: watch::Sender<bool>,
@@ -810,7 +809,10 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     }
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
-    let identity = Identity::load(&cfg.state_dir)?;
+    // The state directory holds the MCP token and the mesh keys. It is made
+    // owner-only here, before anything is written below it: the mesh
+    // commands create a missing parent with the process umask.
+    config::private_dir(&cfg.state_dir)?;
     let mut mcp_token_error = None;
     if !cfg.mcp_listen.is_empty() && cfg.mcp_token.trim().is_empty() {
         match config::generated_mcp_token(&cfg.state_dir) {
@@ -848,7 +850,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         persistence: Default::default(),
         cfg,
         clock,
-        identity,
         machine: format!("{name}@{host}"),
         stop,
         closing,

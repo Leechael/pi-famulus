@@ -1,5 +1,4 @@
 use super::*;
-use super::super::config::Identity;
 use super::super::frame::MAX_FRAME;
 use super::super::link::LinkId;
 use crate::intercom::Runtime;
@@ -21,9 +20,6 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
             persistence: Default::default(),
         cfg,
         clock,
-        identity: Identity {
-            device_id: uuid::Uuid::new_v4().to_string(),
-        },
         machine: "transport-fixture".into(),
         stop: tokio::sync::watch::channel(false).0,
         closing: tokio::sync::watch::channel(false).0,

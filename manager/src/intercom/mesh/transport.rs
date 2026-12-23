@@ -3702,7 +3702,7 @@ fn mesh_log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{sanitise_label, sanitise_peer_name, teardown, Shared};
-    use crate::intercom::config::{Config, Identity};
+    use crate::intercom::config::Config;
     use crate::intercom::link::LinkId;
     use crate::intercom::{Runtime, State};
     use std::sync::{Arc, Mutex};
@@ -3727,9 +3727,6 @@ mod tests {
             persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
-            identity: Identity {
-                device_id: uuid::Uuid::new_v4().to_string(),
-            },
             machine: "deadlock-fixture".into(),
             stop: tokio::sync::watch::channel(false).0,
             closing: tokio::sync::watch::channel(false).0,

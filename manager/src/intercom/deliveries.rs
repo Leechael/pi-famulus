@@ -803,7 +803,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::intercom::{
-        config::{Config, Identity},
+        config::Config,
         native::Native,
         Push, Runtime, Session,
     };
@@ -822,7 +822,6 @@ mod tests {
                 ..Config::default()
             },
             clock: crate::clock::Clock::default(),
-            identity: Identity::default(),
             machine: "receipt-retry-fixture".into(),
             stop: watch::channel(false).0,
             closing: watch::channel(false).0,

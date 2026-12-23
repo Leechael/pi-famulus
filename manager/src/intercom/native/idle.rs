@@ -1549,7 +1549,7 @@ mod tests {
     #[cfg(unix)]
     fn runtime() -> Shared {
         use crate::intercom::{
-            config::{Config, Identity},
+            config::Config,
             Runtime, State,
         };
         let (stop, _) = watch::channel(false);
@@ -1562,7 +1562,6 @@ mod tests {
                 ..Config::default()
             },
             clock: crate::clock::Clock::default(),
-            identity: Identity::default(),
             machine: "native-idle-fixture".into(),
             stop,
             closing,

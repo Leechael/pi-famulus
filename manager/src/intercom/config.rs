@@ -582,40 +582,6 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Identity {
-    pub device_id: String,
-}
-impl Identity {
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        private_dir(dir)?;
-        let path = dir.join("device.json");
-        if !path.exists() {
-            let v = Self {
-                device_id: uuid::Uuid::new_v4().to_string(),
-            };
-            let tmp = dir.join(format!(".device-{}", uuid::Uuid::new_v4()));
-            private_write(&tmp, &serde_json::to_vec(&v).map_err(|e| e.to_string())?)?;
-            let result = std::fs::hard_link(&tmp, &path);
-            let _ = std::fs::remove_file(&tmp);
-            if let Err(e) = result {
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(e.to_string());
-                }
-            }
-        }
-        let v: Self = serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        uuid::Uuid::parse_str(&v.device_id).map_err(|_| "invalid device_id".to_string())?;
-        Ok(v)
-    }
-    pub fn save(&self, dir: &Path) -> Result<(), String> {
-        private_dir(dir)?;
-        let tmp = dir.join(format!(".device-{}", uuid::Uuid::new_v4()));
-        private_write(&tmp, &serde_json::to_vec(self).map_err(|e| e.to_string())?)?;
-        std::fs::rename(&tmp, dir.join("device.json")).map_err(|e| e.to_string())
-    }
-}
 pub const MCP_TOKEN_FILE: &str = "mcp-token";
 /// The MCP bearer token used when none is configured: generated once, kept
 /// owner-only in the state directory, and reused across restarts so client
@@ -717,35 +683,6 @@ mod tests {
             serde_json::from_value::<Config>(wire).unwrap(),
             Config::default()
         );
-    }
-
-    #[test]
-    fn legacy_device_identity_fields_are_ignored_and_not_resaved() {
-        let dir = std::env::temp_dir().join(format!(
-            "famulus-device-identity-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        private_dir(&dir).unwrap();
-        let device_id = uuid::Uuid::new_v4().to_string();
-        private_write(
-            &dir.join("device.json"),
-            serde_json::to_string(&serde_json::json!({
-                "device_id": device_id,
-                "tenant_id": "legacy-tenant",
-                "credential": "legacy-credential",
-                "server": "https://relay.invalid"
-            }))
-            .unwrap()
-            .as_bytes(),
-        )
-        .unwrap();
-        let identity = Identity::load(&dir).unwrap();
-        assert_eq!(identity.device_id, device_id);
-        identity.save(&dir).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("device.json")).unwrap()).unwrap();
-        assert_eq!(saved, serde_json::json!({"device_id":device_id}));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
