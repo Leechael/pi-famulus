@@ -582,17 +582,15 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
     } else {
         lines.push("relay:    off (not configured)".to_string());
     }
-    if net.peers.is_empty() {
+    // One row for each device, however many addresses are recorded for it.
+    let devices = super::mesh::devices::devices(&net.peers);
+    if devices.is_empty() {
         lines.push("peers:    (none)".to_string());
     } else {
-        lines.push(format!("peers:    {}", net.peers.len()));
-        for p in &net.peers {
-            let name = if p.name.is_empty() { "-" } else { &p.name };
-            let addr = if p.address.is_empty() {
-                "-"
-            } else {
-                &p.address
-            };
+        lines.push(format!("peers:    {}", super::mesh::devices::headline(&devices)));
+        for device in &devices {
+            let p = device.row;
+            let name = if device.name.is_empty() { "-" } else { device.name };
             let kx = if p.tls_kx.is_empty() {
                 String::new()
             } else {
@@ -608,8 +606,9 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
                 format!("  err={}", p.reason)
             };
             lines.push(format!(
-                "  {name:<16}  {:<12}  {addr}{kx}{rtt}{err}",
-                p.state
+                "  {name:<16}  {:<18}  {}{kx}{rtt}{err}",
+                p.state,
+                device.address_cell()
             ));
         }
     }
@@ -1271,6 +1270,103 @@ pub fn print_json(v: &Value) {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// One per-address row as the daemon reports it.
+    fn peer_row(name: &str, fp: &str, address: &str, state: &str) -> crate::proto::PeerDetailStatus {
+        crate::proto::PeerDetailStatus {
+            name: name.into(),
+            fingerprint: fp.into(),
+            address: address.into(),
+            source: "handshake".into(),
+            state: state.into(),
+            pinned: !fp.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    /// leaf's view of a four-machine mesh: cube and minis are linked, castle
+    /// is down and has four addresses on record.
+    fn four_machine_mesh() -> crate::proto::NetworkStatusOk {
+        let linked = |name: &str, fp: &str, address: &str, rtt_ms: u64| crate::proto::PeerDetailStatus {
+            tls_kx: "X25519MLKEM768".into(),
+            rtt_ms: Some(rtt_ms),
+            ..peer_row(name, fp, address, "connected-outbound")
+        };
+        let castle = |address: &str, state: &str, reason: &str, retry_at_ms: Option<u64>| crate::proto::PeerDetailStatus {
+            reason: reason.into(),
+            retry_at_ms,
+            all_addrs: ["192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447"]
+                .iter()
+                .map(|addr| crate::proto::PeerAddrInfo { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
+                .collect(),
+            ..peer_row("castle", "cc", address, state)
+        };
+        crate::proto::NetworkStatusOk {
+            enabled: true,
+            state: "active".into(),
+            name: "leaf.local".into(),
+            machine: "leaf.local@leaf".into(),
+            peers: vec![
+                linked("cube", "aa", "192.168.50.175:7447", 13),
+                linked("minis", "bb", "192.168.50.197:7447", 49),
+                castle("192.168.50.5:7447", "backoff", "connect timed out", Some(9_000)),
+                castle("100.86.59.51:7447", "backoff", "connect timed out", Some(4_000)),
+                castle("192.168.50.248:7447", "backoff", "No route to host (os error 113)", Some(2_000)),
+                castle("[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447", "backoff", "connect timed out", Some(7_000)),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// The `peers:` line of `mesh status` and the rows under it.
+    fn peers_section(net: &crate::proto::NetworkStatusOk) -> Vec<String> {
+        let text = format_network_status(net);
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.iter().position(|line| line.starts_with("peers:")).unwrap_or_else(|| panic!("no peers line:\n{text}"));
+        let rows = lines[start + 1..].iter().take_while(|line| line.starts_with("  "));
+        std::iter::once(&lines[start]).chain(rows).map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn mesh_status_counts_devices_and_gives_each_one_row() {
+        assert_eq!(
+            peers_section(&four_machine_mesh()),
+            [
+                "peers:    3 devices, 2 connected",
+                "  cube              connected-outbound  192.168.50.175:7447  kx=X25519MLKEM768  rtt=13ms",
+                "  minis             connected-outbound  192.168.50.197:7447  kx=X25519MLKEM768  rtt=49ms",
+                // The address that is retried next, and how many more castle has.
+                "  castle            backoff             192.168.50.248:7447 (+3 more)  err=No route to host (os error 113)",
+            ]
+        );
+    }
+
+    #[test]
+    fn mesh_status_shows_the_address_being_dialled_for_a_device_that_is_down() {
+        let mut net = four_machine_mesh();
+        let dialling = &mut net.peers[3];
+        (dialling.state, dialling.reason, dialling.retry_at_ms) = ("connecting".into(), String::new(), None);
+        assert_eq!(peers_section(&net)[3], "  castle            connecting          100.86.59.51:7447 (+3 more)");
+    }
+
+    #[test]
+    fn mesh_status_lists_an_address_no_device_answered_at_as_unidentified() {
+        let mut net = four_machine_mesh();
+        net.peers.insert(1, crate::proto::PeerDetailStatus {
+            reason: "Connection refused (os error 111)".into(),
+            source: "lan".into(),
+            ..peer_row("", "", "192.168.50.9:7447", "backoff")
+        });
+        let section = peers_section(&net);
+        assert_eq!(section[0], "peers:    3 devices, 2 connected, 1 unidentified address");
+        assert_eq!(
+            section[4],
+            "  -                 backoff             192.168.50.9:7447  err=Connection refused (os error 111)",
+            "after the devices: {section:?}"
+        );
+        net.peers.truncate(2);
+        assert_eq!(peers_section(&net)[0], "peers:    1 device, 1 connected, 1 unidentified address");
+    }
 
     #[test]
     fn session_filters_match_go_fields_case_and_machine_identity() {

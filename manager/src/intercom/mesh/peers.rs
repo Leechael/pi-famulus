@@ -47,6 +47,16 @@ impl Default for PeerBook {
     }
 }
 
+impl PeerBook {
+    /// The record of the device `fingerprint`. Without a fingerprint, or
+    /// for a device not on record, the first record that lists `address`.
+    pub fn record_for(&self, fingerprint: &str, address: &str) -> Option<&RecordedPeer> {
+        let of_device = |r: &&RecordedPeer| !fingerprint.is_empty() && r.fingerprint.eq_ignore_ascii_case(fingerprint);
+        let lists = |r: &&RecordedPeer| r.addresses.iter().any(|a| a.addr == address);
+        self.peers.iter().find(of_device).or_else(|| self.peers.iter().find(lists))
+    }
+}
+
 fn mesh_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("mesh")
 }

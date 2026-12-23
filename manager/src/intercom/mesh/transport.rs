@@ -4527,6 +4527,31 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    #[tokio::test]
+    async fn the_ip_of_a_link_comes_from_the_record_of_its_device() {
+        use super::super::peers::{record_connected, upsert_peer_addr};
+        let (rt, _local, temp) = root_runtime();
+        let (minis, cube) = ("f".repeat(64), "e".repeat(64));
+        // A beacon was heard from the address minis has now; cube had that
+        // address before. The beacon's record and cube's come first.
+        upsert_peer_addr(&temp, "", "", "192.168.50.20:7447", "lan", 1).unwrap();
+        for (fp, name, own, ip) in [(&cube, "cube", "10.0.0.2:7447", "10.0.0.2"), (&minis, "minis", "192.168.50.197:7447", "192.168.50.197")] {
+            upsert_peer_addr(&temp, fp, name, own, "gossip", 1).unwrap();
+            record_connected(&temp, fp, name, Some(ip), &["192.168.50.20:7447".into()], "handshake", 2).unwrap();
+        }
+        rt.state.lock().unwrap().mesh.peers = vec![
+            super::PeerLive { name: "minis".into(), ..row("192.168.50.20:7447", &minis, "connected-inbound") },
+            super::PeerLive { name: "cube".into(), ..row("10.0.0.2:7447", &cube, "connected-outbound") },
+        ];
+        let net = rt.network_status().await;
+        let shown: Vec<(&str, &str)> = net.peers.iter().map(|p| (p.name.as_str(), p.remote_ip.as_str())).collect();
+        assert_eq!(shown, [("minis", "192.168.50.197"), ("cube", "10.0.0.2")], "each link has the IP of its own device");
+        assert!(net.peers[0].all_addrs.iter().any(|a| a.addr == "192.168.50.197:7447"), "and that device's addresses: {:?}", net.peers[0]);
+        let devices = crate::intercom::mesh::devices::devices(&net.peers);
+        assert_eq!(devices[0].address_cell(), "192.168.50.197:7447", "`mesh status` shows where the inbound link comes from");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     fn runtime() -> Shared {
         use std::collections::{HashMap, HashSet};
         Arc::new(Runtime {

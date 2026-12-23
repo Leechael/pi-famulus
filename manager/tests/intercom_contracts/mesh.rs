@@ -3807,11 +3807,16 @@ fn mesh_status_text(fixture: &Fixture) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The per-address rows of `pi-famulus mesh status --json`.
-fn mesh_status_rows(fixture: &Fixture) -> Vec<Value> {
+/// What `pi-famulus mesh status --json` prints for this machine.
+fn mesh_status_json(fixture: &Fixture) -> Value {
     let out = fixture.run(&["mesh", "status", "--json"]);
     assert!(out.status.success(), "mesh status --json failed: {}", String::from_utf8_lossy(&out.stderr));
-    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The per-address rows of `pi-famulus mesh status --json`.
+fn mesh_status_rows(fixture: &Fixture) -> Vec<Value> {
+    let status = mesh_status_json(fixture);
     status["peers"].as_array().cloned().unwrap_or_else(|| panic!("no peers array: {status}"))
 }
 
@@ -4074,6 +4079,131 @@ fn mesh_status_shows_the_retry_state_and_reason_of_every_failing_peer_address() 
             .unwrap_or_else(|| panic!("{address} is not listed:\n{text}"));
         assert!(line.contains("backoff") && line.contains("err=") && line.contains("refused"), "{address}:\n{text}");
     }
+}
+
+/// The `peers:` line of `mesh status` and the rows under it.
+fn peers_section(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|line| line.starts_with("peers:")).unwrap_or_else(|| panic!("no peers line:\n{text}"));
+    let rows = lines[start + 1..].iter().take_while(|line| line.starts_with("  "));
+    std::iter::once(&lines[start]).chain(rows).copied().collect()
+}
+
+/// `mesh status --json` keeps the fields scripts read, with their types.
+fn assert_status_json_shape(status: &Value) {
+    for key in ["state", "name", "machine"] {
+        assert!(status[key].is_string(), "{key}: {status}");
+    }
+    assert!(status["enabled"].is_boolean() && status["local_only"].is_boolean(), "{status}");
+    assert!(status["remote_sessions"].is_array(), "{status}");
+    let mesh = &status["mesh"];
+    for key in ["state", "mesh_id", "device_fp", "listen", "lan_discovery"] {
+        assert!(mesh[key].is_string(), "mesh.{key}: {status}");
+    }
+    assert!(mesh["is_root"].is_boolean() && mesh["advertised_addrs"].is_array(), "{status}");
+    for row in status["peers"].as_array().unwrap() {
+        for key in ["name", "fingerprint", "address", "source", "state"] {
+            assert!(row[key].is_string(), "{key}: {row}");
+        }
+        assert!(row["pinned"].is_boolean() && row["configured"].is_boolean(), "{row}");
+        assert!(row["remote_sessions"].is_u64(), "{row}");
+        for addr in row["all_addrs"].as_array().unwrap_or_else(|| panic!("all_addrs: {row}")) {
+            assert!(addr["addr"].is_string() && addr["source"].is_string() && addr["last_seen_ms"].is_u64(), "{row}");
+        }
+        for key in ["reason", "tls_kx"] {
+            assert!(row.get(key).is_none_or(Value::is_string), "{key}: {row}");
+        }
+        for key in ["last_seen_ms", "retry_at_ms", "rtt_ms"] {
+            assert!(row.get(key).is_none_or(Value::is_u64), "{key}: {row}");
+        }
+    }
+}
+
+/// One machine of a four-machine mesh: cube and minis are linked, castle is
+/// down with three addresses on record, and the address minis answers at is
+/// known from a LAN beacon only.
+#[test]
+fn mesh_status_counts_peer_devices_and_lists_each_once() {
+    let mut cube = Fixture::new();
+    let mut minis = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&cube, "cube");
+    join_from(&cube, &minis, "minis");
+    join_from(&cube, &leaf, "leaf");
+    redeem_member(&cube, &minis);
+    redeem_member(&cube, &leaf);
+    configure_mesh(&cube, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    configure_mesh(&minis, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    cube.start();
+    minis.start();
+    let (at_cube, at_minis) = (wait_listening(&cube), wait_listening(&minis));
+    seen_on_lan(&leaf, &at_minis);
+    let castle = "c".repeat(64);
+    for address in ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"] {
+        recorded_for(&leaf, &castle, "castle", address);
+    }
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_cube}'\n"),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    // Wait on the wall clock: the dials to castle are refused at once and
+    // then wait for the daemon clock, which nothing advances here.
+    let settled = |text: &str| {
+        text.lines().filter(|line| line.contains("connected-")).count() == 2
+            && !text.lines().any(|line| line.contains("castle") && line.contains("connecting"))
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    let text = loop {
+        let text = mesh_status_text(&leaf);
+        if settled(&text) {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "the mesh never settled:\n{text}");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let section = peers_section(&text);
+    assert_eq!(section[0], "peers:    3 devices, 2 connected", "{text}");
+    assert_eq!(section.len(), 4, "one row for each device:\n{text}");
+    assert!(unnamed_rows(&text).is_empty(), "the address minis answered at is minis' row:\n{text}");
+    let row_of = |name: &str| -> &str {
+        let rows: Vec<&str> = section[1..].iter().filter(|line| line.split_whitespace().next() == Some(name)).copied().collect();
+        assert_eq!(rows.len(), 1, "{name} is listed once:\n{text}");
+        rows[0]
+    };
+    assert!(row_of("cube").contains("connected-outbound") && row_of("cube").contains(&at_cube), "{text}");
+    assert!(row_of("minis").contains("connected-outbound") && row_of("minis").contains(&at_minis), "{text}");
+    let down = row_of("castle");
+    assert!(down.contains("backoff") && down.contains("err=") && down.contains("refused"), "castle shows its retry state and why:\n{text}");
+    assert!(down.contains("127.0.0.1:") && down.contains("(+2 more)"), "and the address tried, with the count of the others:\n{text}");
+
+    // The JSON form still has one row for each address, with the fields it had.
+    let status = mesh_status_json(&leaf);
+    assert_status_json_shape(&status);
+    let rows = status["peers"].as_array().unwrap();
+    let of = |name: &str| rows.iter().filter(|row| row["name"] == name).count();
+    assert_eq!((rows.len(), of("cube"), of("minis"), of("castle")), (5, 1, 1, 3), "{status}");
+
+    // An address heard in a beacon where no device answers is counted apart.
+    seen_on_lan(&leaf, "127.0.0.1:4");
+    manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
+    let deadline = Instant::now() + TIMEOUT;
+    let text = loop {
+        let text = mesh_status_text(&leaf);
+        if settled(&text) && unnamed_rows(&text).iter().any(|line| line.contains("backoff")) {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "the beacon address never showed its retry state:\n{text}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let section = peers_section(&text);
+    assert_eq!(section[0], "peers:    3 devices, 2 connected, 1 unidentified address", "{text}");
+    let unnamed = unnamed_rows(&text);
+    assert_eq!(unnamed.len(), 1, "{text}");
+    assert!(unnamed[0].contains("127.0.0.1:4") && unnamed[0].contains("err="), "{text}");
+    assert_eq!(*section.last().unwrap(), unnamed[0], "unidentified addresses follow the devices:\n{text}");
 }
 
 #[test]

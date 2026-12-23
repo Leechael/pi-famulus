@@ -1,0 +1,215 @@
+//! One entry per mesh device. The daemon reports a row for every dial
+//! address; `mesh status` and `top` show each device once.
+
+use crate::proto::PeerDetailStatus;
+
+/// A device of the mesh, or an address where no device has answered yet.
+pub struct Device<'a> {
+    /// The row shown for it: its link, or else the address being tried.
+    pub row: &'a PeerDetailStatus,
+    /// Every per-address row of the device, `row` included.
+    pub rows: Vec<&'a PeerDetailStatus>,
+    /// Its name; empty for an address that no known device owns.
+    pub name: &'a str,
+    /// How many addresses are recorded for it besides the one shown.
+    pub more: usize,
+}
+
+impl Device<'_> {
+    pub fn connected(&self) -> bool {
+        self.row.state.starts_with("connected")
+    }
+
+    /// False for an address that was only heard of (a LAN beacon, `mesh
+    /// peers add`) and where no device has authenticated.
+    pub fn identified(&self) -> bool {
+        !self.row.fingerprint.is_empty() || !self.name.is_empty()
+    }
+
+    /// The address in use, or the one being tried; empty when none is
+    /// known. A link the other side opened did not use an address this
+    /// machine dials, so it has the recorded address at the IP it came from.
+    pub fn address(&self) -> &str {
+        let row = self.row;
+        let from = (row.state == "connected-inbound" && !row.remote_ip.is_empty()).then_some(row.remote_ip.as_str());
+        let at_ip = |addr: &&str| addr.parse::<std::net::SocketAddr>().is_ok_and(|a| Some(a.ip().to_string().as_str()) == from);
+        match from {
+            Some(ip) => row.all_addrs.iter().map(|a| a.addr.as_str()).find(at_ip).unwrap_or(ip),
+            None => &row.address,
+        }
+    }
+
+    /// `address`, and the count of the others while the device is not connected.
+    pub fn address_cell(&self) -> String {
+        let addr = if self.address().is_empty() { "-" } else { self.address() };
+        if self.connected() || self.more == 0 {
+            addr.to_string()
+        } else {
+            format!("{addr} (+{} more)", self.more)
+        }
+    }
+}
+
+/// What groups a row with others: the device's fingerprint. A configured
+/// address has none until it answers, but the peer book may record it for a
+/// device, whose rows then list it.
+fn device_key<'a>(row: &'a PeerDetailStatus, rows: &'a [PeerDetailStatus]) -> (u8, &'a str) {
+    let listed = |other: &&PeerDetailStatus| {
+        !other.fingerprint.is_empty() && other.all_addrs.iter().any(|a| a.addr == row.address)
+    };
+    if !row.fingerprint.is_empty() {
+        (0, &row.fingerprint)
+    } else if let Some(owner) = rows.iter().find(listed) {
+        (0, &owner.fingerprint)
+    } else if !row.name.is_empty() {
+        (1, &row.name)
+    } else {
+        (2, &row.address)
+    }
+}
+
+/// Which row speaks for a device: its link, then a dial in progress, then
+/// the address that is retried next.
+fn rank(row: &PeerDetailStatus) -> (u8, u64) {
+    let order = match row.state.as_str() {
+        state if state.starts_with("connected") => 0,
+        "connecting" => 1,
+        "backoff" => 2,
+        "disconnected" => 3,
+        "standby" => 4,
+        _ => 5,
+    };
+    (order, row.retry_at_ms.unwrap_or(u64::MAX))
+}
+
+/// Group the per-address rows by device, in the order the devices first
+/// appear; addresses that no device owns follow.
+pub fn devices(rows: &[PeerDetailStatus]) -> Vec<Device<'_>> {
+    let mut groups: Vec<((u8, &str), Vec<&PeerDetailStatus>)> = Vec::new();
+    for row in rows {
+        let key = device_key(row, rows);
+        match groups.iter_mut().find(|(other, _)| *other == key) {
+            Some((_, members)) => members.push(row),
+            None => groups.push((key, vec![row])),
+        }
+    }
+    let mut out: Vec<Device<'_>> = groups
+        .into_iter()
+        .map(|(_, rows)| {
+            let row = *rows.iter().min_by_key(|row| rank(row)).expect("a group has a row");
+            let name = rows.iter().map(|r| r.name.as_str()).find(|name| !name.is_empty()).unwrap_or("");
+            let mut others: Vec<&str> = rows
+                .iter()
+                .flat_map(|r| std::iter::once(r.address.as_str()).chain(r.all_addrs.iter().map(|a| a.addr.as_str())))
+                .filter(|addr| !addr.is_empty() && *addr != row.address)
+                .collect();
+            others.sort_unstable();
+            others.dedup();
+            Device { row, rows, name, more: others.len() }
+        })
+        .collect();
+    out.sort_by_key(|device| !device.identified());
+    out
+}
+
+/// `3 devices, 2 connected`, and the unidentified addresses when there are any.
+pub fn headline(devices: &[Device<'_>]) -> String {
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let known = devices.iter().filter(|device| device.identified()).count();
+    let connected = devices.iter().filter(|device| device.connected()).count();
+    let mut text = format!("{}, {connected} connected", plural(known, "device", "devices"));
+    if known < devices.len() {
+        text.push_str(&format!(", {}", plural(devices.len() - known, "unidentified address", "unidentified addresses")));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::PeerAddrInfo;
+
+    fn row(name: &str, fp: &str, address: &str, state: &str, recorded: &[&str]) -> PeerDetailStatus {
+        PeerDetailStatus {
+            name: name.into(),
+            fingerprint: fp.into(),
+            address: address.into(),
+            state: state.into(),
+            all_addrs: recorded
+                .iter()
+                .map(|addr| PeerAddrInfo { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `name state address` of every entry.
+    fn listed(rows: &[PeerDetailStatus]) -> Vec<String> {
+        devices(rows)
+            .iter()
+            .map(|d| format!("{} {} {}", if d.name.is_empty() { "-" } else { d.name }, d.row.state, d.address_cell()))
+            .collect()
+    }
+
+    #[test]
+    fn rows_with_one_fingerprint_are_one_device_and_its_link_speaks_for_it() {
+        let recorded = ["10.0.0.1:7447", "10.0.0.2:7447", "10.0.0.3:7447"];
+        let rows = [
+            row("cube", "aa", "10.0.0.1:7447", "standby", &recorded),
+            row("cube", "aa", "10.0.0.2:7447", "connected-outbound", &recorded),
+            row("minis", "bb", "10.0.1.1:7447", "connected-inbound", &[]),
+        ];
+        assert_eq!(listed(&rows), ["cube connected-outbound 10.0.0.2:7447", "minis connected-inbound 10.0.1.1:7447"]);
+        assert_eq!(headline(&devices(&rows)), "2 devices, 2 connected");
+    }
+
+    #[test]
+    fn a_device_that_is_down_shows_the_dial_in_progress_or_the_next_retry() {
+        let recorded = ["10.0.0.1:7447", "10.0.0.2:7447", "10.0.0.3:7447"];
+        let waiting = |address: &str, retry_at_ms: u64| PeerDetailStatus {
+            retry_at_ms: Some(retry_at_ms),
+            ..row("castle", "cc", address, "backoff", &recorded)
+        };
+        let mut rows = vec![waiting("10.0.0.1:7447", 9_000), waiting("10.0.0.2:7447", 3_000), waiting("10.0.0.3:7447", 5_000)];
+        assert_eq!(listed(&rows), ["castle backoff 10.0.0.2:7447 (+2 more)"], "the address retried next");
+        rows[2].state = "connecting".into();
+        assert_eq!(listed(&rows), ["castle connecting 10.0.0.3:7447 (+2 more)"], "a dial in progress comes first");
+        assert_eq!(headline(&devices(&rows)), "1 device, 0 connected");
+    }
+
+    #[test]
+    fn an_address_with_no_device_is_unidentified_and_listed_last() {
+        let rows = [
+            row("", "", "10.0.9.9:7447", "backoff", &["10.0.9.9:7447"]),
+            row("cube", "aa", "10.0.0.1:7447", "connected-outbound", &["10.0.0.1:7447"]),
+        ];
+        assert_eq!(listed(&rows), ["cube connected-outbound 10.0.0.1:7447", "- backoff 10.0.9.9:7447"]);
+        assert_eq!(headline(&devices(&rows)), "1 device, 1 connected, 1 unidentified address");
+        assert_eq!(headline(&devices(&rows[..1])), "0 devices, 0 connected, 1 unidentified address");
+    }
+
+    #[test]
+    fn a_configured_address_joins_the_device_the_peer_book_records_it_for() {
+        // `mesh peers add 10.0.0.1:7447`: no key, so no fingerprint until it
+        // answers; the peer book knows it as one of cube's addresses.
+        let recorded = ["10.0.0.1:7447", "10.0.0.2:7447"];
+        let rows = [
+            row("cube", "", "10.0.0.1:7447", "backoff", &recorded),
+            row("cube", "aa", "10.0.0.2:7447", "connecting", &recorded),
+        ];
+        assert_eq!(listed(&rows), ["cube connecting 10.0.0.2:7447 (+1 more)"]);
+        // Alone, it is still a device: it has answered under that name before.
+        assert_eq!(listed(&rows[..1]), ["cube backoff 10.0.0.1:7447 (+1 more)"]);
+    }
+
+    #[test]
+    fn a_link_the_other_side_opened_shows_the_address_it_came_from() {
+        let recorded = ["100.64.0.7:7447", "192.168.50.197:7447"];
+        let mut inbound = row("minis", "bb", "100.64.0.7:7447", "connected-inbound", &recorded);
+        assert_eq!(listed(std::slice::from_ref(&inbound)), ["minis connected-inbound 100.64.0.7:7447"], "an older daemon reports no IP");
+        inbound.remote_ip = "192.168.50.197".into();
+        assert_eq!(listed(std::slice::from_ref(&inbound)), ["minis connected-inbound 192.168.50.197:7447"]);
+        inbound.remote_ip = "192.168.50.4".into();
+        assert_eq!(listed(std::slice::from_ref(&inbound)), ["minis connected-inbound 192.168.50.4"], "no address is recorded at that IP");
+    }
+}

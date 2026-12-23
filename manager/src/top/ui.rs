@@ -4191,6 +4191,7 @@ mod tests {
                 remote_sessions: 1,
                 tls_kx: "X25519MLKEM768".into(),
                 rtt_ms: None,
+                remote_ip: String::new(),
             }],
             remote_sessions: vec![],
         });
@@ -4230,6 +4231,7 @@ mod tests {
             remote_sessions: 0,
             tls_kx: String::new(),
             rtt_ms,
+            remote_ip: String::new(),
         };
 
         let mut state = TopState::new(1000, None, None);
