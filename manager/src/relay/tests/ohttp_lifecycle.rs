@@ -557,6 +557,66 @@ fn list() -> Request {
     }
 }
 
+/// Queues unclaimed copies of `accepted`, a message the relay has, under new
+/// ids. A test that sends a backlog of thousands measures the disk and the
+/// processor instead of the relay: every send is two durable commits and one
+/// OHTTP encapsulation. To the relay a copy is a message like any other,
+/// because it never looks into an envelope. A recipient would refuse one: the
+/// envelope is signed for the id it was sent with.
+fn queue_copies(fixture: &OhttpFixture, accepted: &str, ids: impl Iterator<Item = String>) {
+    let mut db = rusqlite::Connection::open(fixture.temp.0.join("relay.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let (tenant, origin): (String, String) = tx
+        .query_row(
+            "SELECT tenant_id, origin_device_id FROM messages WHERE message_id = ?1",
+            [accepted],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    {
+        // The columns of a claim are left out, so a copy starts without one.
+        let mut message = tx
+            .prepare(
+                "INSERT INTO messages(
+                    tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms
+                 ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
+                    from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms
+                 FROM messages
+                 WHERE tenant_id = ?2 AND origin_device_id = ?3 AND message_id = ?4",
+            )
+            .unwrap();
+        // The event that recorded the acceptance.
+        let mut event = tx
+            .prepare(
+                "INSERT INTO message_events(
+                    tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id
+                 ) SELECT tenant_id, ?1, status, actor_device_id, detail_json, at_ms,
+                    origin_device_id
+                 FROM message_events
+                 WHERE tenant_id = ?2 AND origin_device_id = ?3 AND message_id = ?4
+                 ORDER BY id LIMIT 1",
+            )
+            .unwrap();
+        for id in ids {
+            let copy = [id.as_str(), &tenant, &origin, accepted];
+            assert_eq!(message.execute(copy).unwrap(), 1);
+            assert_eq!(event.execute(copy).unwrap(), 1);
+        }
+    }
+    tx.commit().unwrap();
+}
+
 async fn next_message(client: &mut Client) -> String {
     loop {
         if let Push::Deliver(delivery) = client.next_push().await.expect("receive loop is alive") {
@@ -1013,10 +1073,9 @@ async fn allowed_messages_behind_many_denied_ones_are_delivered_promptly() {
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         let mut rx = target.online(&fixture, &hop.url, None, "poll").await;
         let mut tx = sender.online(&fixture, &hop.url, None, "poll").await;
-        for index in 0..700 {
-            let id = format!("a-deny-{index}");
-            sender.send(&fixture, &mut tx, &id, b"body").await;
-        }
+        sender.send(&fixture, &mut tx, "a-deny-0", b"body").await;
+        let denied = (1..700).map(|index| format!("a-deny-{index}"));
+        queue_copies(&fixture, "a-deny-0", denied);
         let allowed: BTreeSet<_> = (0..10).map(|index| format!("z-allow-{index}")).collect();
         for id in &allowed {
             sender.send(&fixture, &mut tx, id, b"body").await;
@@ -1039,7 +1098,7 @@ async fn allowed_messages_behind_many_denied_ones_are_delivered_promptly() {
 /// from receiving. `backlog` messages wait for each of `stuck` sessions.
 async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming: &str) {
     const HEALTHY: &str = "pi/healthy";
-    timeout(Duration::from_secs(150), async {
+    let (fixture, sender, mut tx, reader, mut healthy, mut held) = timeout(LONG, async {
         let mut fixture = start(Options::default()).await;
         let direct = format!("http://{}{}", fixture.addr, http_api::OHTTP_POST_PATH);
         let (mut target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
@@ -1050,10 +1109,10 @@ async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming
         target.sessions.sort();
         let mut rx = target.online(&fixture, &direct, None, streaming).await;
         let mut tx = sender.online(&fixture, &direct, None, "poll").await;
-        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let unsettled = held.clone();
-        let (healthy_tx, mut healthy) = tokio::sync::mpsc::unbounded_channel();
+        let (unsettled, held) = watch::channel(0_usize);
+        let (healthy_tx, healthy) = tokio::sync::mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
+            let mut slots = Vec::new();
             while let Ok(event) = rx.next_event().await {
                 let Some((Push::Deliver(delivery), slot)) = event else {
                     continue;
@@ -1061,27 +1120,44 @@ async fn healthy_session_receives_beside(stuck: usize, backlog: usize, streaming
                 if delivery.routing.to_session == HEALTHY {
                     let _ = healthy_tx.send(delivery.routing.message_id);
                 } else {
-                    unsettled.lock().unwrap().push(slot);
+                    slots.push(slot);
+                    let _ = unsettled.send(slots.len());
                 }
             }
         });
-        for index in 0..backlog * stuck {
-            let (id, to) = (format!("stuck-{index}"), index % stuck);
-            let to = format!("pi/stuck-{to}");
+        // Each stuck session is sent one message, the others are its copies.
+        for index in 0..stuck {
+            let (id, to) = (format!("stuck-{index}"), format!("pi/stuck-{index}"));
             sender.send_to(&fixture, &mut tx, &to, &id, b"body").await;
+            let copies = (1..backlog).map(|copy| format!("stuck-{}", index + copy * stuck));
+            queue_copies(&fixture, &id, copies);
         }
-        // Every stuck session has taken what it may take.
-        let mut before = 0;
-        loop {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let now = held.lock().unwrap().len();
-            if now == before {
+        fixture.clock.manual().unwrap().advance(1);
+        // The backlog comes first in the queue. So this one arrives when every
+        // stuck session has taken what it may take, and never if those keep
+        // the others from receiving.
+        sender
+            .send_to(&fixture, &mut tx, HEALTHY, "healthy-first", b"body")
+            .await;
+        (fixture, sender, tx, reader, healthy, held)
+    })
+    .await
+    .unwrap();
+    // How long that takes depends on the machine, because every delivery is
+    // committed durably. So the limit is one for each delivery, not for all.
+    loop {
+        tokio::select! {
+            got = healthy.recv() => {
+                assert_eq!(got.unwrap(), "healthy-first");
                 break;
             }
-            before = now;
+            next = timeout(TEST_LIMIT, held.changed()) => next
+                .expect("stuck sessions must leave room for a healthy one")
+                .unwrap(),
         }
-        assert!(before < backlog * stuck, "nothing was held back");
-        fixture.clock.manual().unwrap().advance(1);
+    }
+    assert!(*held.borrow() < backlog * stuck, "nothing was held back");
+    timeout(LONG, async {
         for index in 0..5 {
             let id = format!("healthy-{index}");
             sender
