@@ -654,13 +654,15 @@ pub fn detail_tabs(kind: NodeKind) -> Vec<String> {
 pub fn open_detail(state: &TopState) -> Option<Detail> {
     if state.tab == crate::top::model::Tab::Network {
         let net = state.network.as_ref()?;
-        let p = net.peers.get(state.network_sel)?;
-        let title = format!("peer · {}", if p.name.is_empty() { &p.fingerprint } else { &p.name });
+        let devices = crate::intercom::mesh::devices::devices(&net.peers);
+        let device = devices.get(state.network_sel)?;
+        let p = device.row;
+        let title = format!("peer · {}", if device.name.is_empty() { &p.fingerprint } else { device.name });
         let mut lines = vec![
-            format!("name:            {}", if p.name.is_empty() { "-" } else { &p.name }),
+            format!("name:            {}", if device.name.is_empty() { "-" } else { device.name }),
             format!("fingerprint:     {}", if p.fingerprint.is_empty() { "-" } else { &p.fingerprint }),
             format!("state:           {}", p.state),
-            format!("active address:  {}", if p.address.is_empty() { "-" } else { &p.address }),
+            format!("active address:  {}", if device.address().is_empty() { "-" } else { device.address() }),
             format!("source:          {}", if p.source.is_empty() { "-" } else { &p.source }),
             format!("pinned:          {}", p.pinned),
             format!("configured:      {}", p.configured),
@@ -675,7 +677,13 @@ pub fn open_detail(state: &TopState) -> Option<Detail> {
             lines.push("  (none)".to_string());
         } else {
             for a in &p.all_addrs {
-                lines.push(format!("  {}  ({})", a.addr, a.source));
+                // What the dialer of this address reports, when it has a row.
+                let dial = match device.rows.iter().find(|row| row.address == a.addr) {
+                    Some(row) if row.reason.is_empty() => format!("  {}", row.state),
+                    Some(row) => format!("  {}: {}", row.state, row.reason),
+                    None => String::new(),
+                };
+                lines.push(format!("  {}  ({}){dial}", a.addr, a.source));
             }
         }
         return Some(Detail {
