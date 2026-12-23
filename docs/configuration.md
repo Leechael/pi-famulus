@@ -63,11 +63,11 @@ The retention keys take a duration such as `"30m"` or `"0s"` and are read when t
 
 ## Messaging bridge keys
 
-The messaging bridge reads only the `messaging` object in this same file. Messaging is always on under Linux and macOS: no key turns it on or off, and an `enabled` key left in the file is not a switch: `true` is ignored and `false` is treated as `localOnly: true` (see [messaging bridge settings](config.md#messaging-bridge-settings)). `PI_FAMULUS_NO_INTERCOM` is for test harnesses: while it is set, the daemon starts no bridge.
+The messaging bridge reads only the `messaging` object in this same file. Messaging is always on under Linux and macOS: no key turns it on or off, and an `enabled` key left in the file is ignored, whether it is `true` or `false`. Earlier versions read `"enabled": false` as off, so a machine upgraded with that key runs messaging afterwards, and joins the mesh or connects to the relay if it has a mesh identity or a `relay` section; set `localOnly: true` before upgrading to keep it off the network (see [messaging bridge settings](config.md#messaging-bridge-settings)). `PI_FAMULUS_NO_INTERCOM` is for test harnesses: while it is set, the daemon starts no bridge.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | leftover | Parsed; not a switch, messaging is always on. `true` is ignored, `false` is treated as `localOnly: true`. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` or `"legacyEnabledFalseAsLocalOnly": true`. |
+| `enabled` | leftover | Parsed and ignored, whether `true` or `false`: not a switch, messaging is always on. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true`. |
 | `name` | `""` | Device name shown by messaging status surfaces; the hostname when empty. |
 | `server` / `token` / `tlsInsecure` | leftover | Parsed; the hosted relay they configured is gone, so they are ignored and never dialed. `pi-famulus status --tools --json` reports the names that are set in `"legacyRelayIgnored"`. |
 | `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket. |
