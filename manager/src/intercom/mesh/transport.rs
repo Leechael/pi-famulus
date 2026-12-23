@@ -134,6 +134,15 @@ impl MeshLive {
         self.arbitration.contains_key(peer_id)
     }
 
+    /// This device's label as its mesh peers show it; empty outside a mesh.
+    pub(in crate::intercom) fn local_label(&self) -> String {
+        let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
+        local.map_or_else(String::new, |local| {
+            let name = sanitise_label(local.name());
+            if name.is_empty() { fingerprint(local.device_spki())[..8].to_string() } else { name }
+        })
+    }
+
     fn allocate_generation(&mut self) -> u64 {
         self.next_generation = self.next_generation.checked_add(1).expect("mesh generation exhausted");
         self.next_generation

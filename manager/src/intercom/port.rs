@@ -287,7 +287,13 @@ impl Port {
                 if req["all"] != true {
                     rows.retain(|r| r["all"] != true);
                 }
-                Ok(json!({"sessions":rows}))
+                let mut reply = json!({"sessions":rows});
+                // The CLI resolves `--machine` against this. A pi session on
+                // the manager connection keeps the old plugin's surface.
+                if req["machines"] == true && matches!(self.origin, PortOrigin::Client) {
+                    reply["machines"] = self.rt.machines();
+                }
+                Ok(reply)
             }
             "send" => {
                 let reply = str_field(req, "reply_to").to_string();
