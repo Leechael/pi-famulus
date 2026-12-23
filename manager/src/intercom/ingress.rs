@@ -241,6 +241,26 @@ impl Ledger {
         Ok(floor)
     }
 
+    // Removes endpoint records past their retention, as `floor` does, for a
+    // caller with no other reason to write. With none past it this only
+    // reads: the persisted floor moves together with a removal and not
+    // otherwise, so a pass over an idle ledger leaves the file as it is.
+    // True while more is past its retention than this bounded pass removed.
+    pub(super) fn collect(&mut self, now: u64) -> Result<bool, Unavailable> {
+        let now = self.observed_now(now)?;
+        if !endpoint::due(&self.db, now)? {
+            return Ok(false);
+        }
+        let tx = self.db.transaction().map_err(|_| Unavailable)?;
+        // How far a removal moves the floor is the time since the ledger
+        // was last written. That says nothing about the clock, so it is
+        // not recorded as a forward jump.
+        let floor = advance_floor(&tx, now, false)?;
+        endpoint::collect(&tx, floor)?;
+        tx.commit().map_err(|_| Unavailable)?;
+        endpoint::due(&self.db, now)
+    }
+
     // Authenticated attempts get one durable open opportunity. Even a crash
     // before HPKE completes consumes the attempt; it cannot become an oracle.
     pub(super) fn reserve_open(
@@ -694,6 +714,11 @@ fn origin_has_room(tx: &Transaction<'_>, key: &Key, now: u64) -> Result<bool, Un
 }
 
 fn advance(tx: &Transaction<'_>, now: u64) -> Result<u64, Unavailable> {
+    advance_floor(tx, now, true)
+}
+
+// `jumps` is whether a step of the floor may be recorded as a forward jump.
+fn advance_floor(tx: &Transaction<'_>, now: u64, jumps: bool) -> Result<u64, Unavailable> {
     let now = i64::try_from(now).map_err(|_| Unavailable)?;
     let previous: i64 = tx.query_row("SELECT floor FROM meta WHERE id=1", [], |r| r.get(0))
         .map_err(|_| Unavailable)?;
@@ -704,7 +729,7 @@ fn advance(tx: &Transaction<'_>, now: u64) -> Result<u64, Unavailable> {
         // forward delta over the clock-skew allowance, never an identity or
         // the persisted absolute clock.
         tx.execute("UPDATE meta SET floor=?1, forward_jump=max(forward_jump,?2) WHERE id=1",
-            params![floor, if previous != 0 && jump > CLOCK_SKEW_MS as i64 { jump } else { 0 }])
+            params![floor, if jumps && previous != 0 && jump > CLOCK_SKEW_MS as i64 { jump } else { 0 }])
             .map_err(|_| Unavailable)?;
     }
     tx.execute("DELETE FROM ingress WHERE rowid IN (SELECT rowid FROM ingress WHERE state<>0 AND boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor, GC_BATCH]).map_err(|_| Unavailable)?;

@@ -897,6 +897,10 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     }));
     let rt = runtime.clone();
     tasks.push(tokio::spawn(async move {
+        rt.collect_ingress_periodically().await;
+    }));
+    let rt = runtime.clone();
+    tasks.push(tokio::spawn(async move {
         let mut stop = rt.stop.subscribe();
         let mut closing = rt.closing.subscribe();
         tokio::select! {

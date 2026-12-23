@@ -208,6 +208,51 @@ async fn manual_clock_collects_endpoint_tables_and_reports_only_the_persisted_ju
     f.stop().await;
 }
 
+#[tokio::test]
+async fn a_relay_bridge_keeps_endpoint_records_for_the_same_seven_days() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, _) = manager_config(&mut f, "retention", pin);
+    let clock = clock();
+    let bridge = intercom::start(cfg.clone(), clock.clone()).await.unwrap();
+    relay_status(&cfg, |s| s["status"] == "connected").await;
+    let db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    let expiry = NOW + crate::relay::endpoint::ingress::LIFETIME_MS;
+    db.execute(
+        "INSERT INTO endpoint_ingress VALUES
+            ('due','source',?1,'delivered',?2,'pi/target'),
+            ('kept','source',?1+1,'delivered',?2,'pi/target')",
+        [expiry as i64, NOW as i64],
+    )
+    .unwrap();
+    let recorded = |id: &str| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM endpoint_ingress WHERE id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    // Seven days after the first record expired, to the millisecond. The
+    // link and the bridge's own collection both remove it, whichever comes
+    // first, and neither touches the record that expired a millisecond later.
+    clock
+        .manual()
+        .unwrap()
+        .advance(expiry - NOW + crate::intercom::prekey::QUEUE_TTL_MS);
+    tokio::time::timeout(LIMIT, async {
+        while recorded("due") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a bridge with a relay left a record past its retention on disk");
+    assert!(recorded("kept"), "a record inside its retention was removed");
+    bridge.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
+
 type Database = rusqlite::Connection;
 
 async fn wait_row(f: &Fixture, sql: &str, id: &str) {

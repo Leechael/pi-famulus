@@ -1,6 +1,10 @@
 use super::*;
 use crate::relay::endpoint::{Address, Binding, Status};
 
+// These drive the bridge over its Unix socket.
+#[cfg(unix)]
+mod collection;
+
 #[test]
 fn endpoint_posts_survive_expiry_and_skew_with_recorded_or_uncertain_outcomes() {
     let dir = crate::relay::tests::TempDir::new();
@@ -531,4 +535,165 @@ fn ingress_ledger_reopen_conflict_and_inclusive_expiry() {
         db.reserve(key, &semantic, relay, boundary + 1).unwrap(),
         Reservation::New(_)
     ));
+}
+
+fn persisted_floor(db: &Ledger) -> u64 {
+    db.db
+        .query_row("SELECT floor FROM meta", [], |row| row.get::<_, i64>(0))
+        .unwrap() as u64
+}
+
+fn rows(db: &Ledger, table: &str) -> i64 {
+    db.db
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn collect_removes_a_record_at_the_end_of_its_retention_and_writes_nothing_before() {
+    let expiry = 1_000_000_u64;
+    for (table, insert, end) in [
+        (
+            "endpoint_post",
+            "INSERT INTO endpoint_post VALUES ('root','owner','origin','id',X'00',?1,NULL)",
+            expiry + CLOCK_SKEW_MS + 1,
+        ),
+        (
+            "endpoint_submission",
+            "INSERT INTO endpoint_submission VALUES ('scope','id','session','binding',?1,'delivered',0)",
+            expiry + QUEUE_TTL_MS,
+        ),
+        (
+            "endpoint_ingress",
+            "INSERT INTO endpoint_ingress VALUES ('id','source',?1,'delivered',0,'pi/target')",
+            expiry + QUEUE_TTL_MS,
+        ),
+    ] {
+        let dir = crate::relay::tests::TempDir::new();
+        let mut db = Ledger::open(&dir.0).unwrap();
+        db.floor(expiry).unwrap();
+        db.db.execute(insert, [expiry as i64]).unwrap();
+
+        assert!(!db.collect(end - 1).unwrap(), "{table}");
+        assert_eq!(rows(&db, table), 1, "{table} lost a record inside its retention");
+        assert_eq!(
+            persisted_floor(&db),
+            expiry,
+            "{table}: a pass with nothing to remove moved the persisted floor"
+        );
+        assert_eq!(db.forward_jump().unwrap(), 0, "{table}");
+
+        assert!(!db.collect(end).unwrap(), "{table}");
+        assert_eq!(rows(&db, table), 0, "{table} kept a record past its retention");
+        assert_eq!(
+            persisted_floor(&db),
+            end,
+            "{table}: a removal did not persist the time it was decided at"
+        );
+        assert_eq!(
+            db.forward_jump().unwrap(),
+            0,
+            "{table}: a removal was recorded as a forward jump of the clock"
+        );
+    }
+}
+
+#[test]
+fn a_removal_after_a_quiet_week_is_no_forward_jump_and_a_late_message_still_is() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let post = |db: &mut Ledger, id: &str, now: u64| {
+        db.reserve_endpoint_ingress(id, "webhook/alerts", "pi/target", now + 60_000, now)
+            .unwrap()
+    };
+    let posted = 1_000_000;
+    assert!(post(&mut db, "posted", posted));
+    // Nothing else is written until the record's seven days are over.
+    let removed = posted + 60_000 + QUEUE_TTL_MS;
+    assert!(!db.collect(removed).unwrap());
+    assert!(db.endpoint_projection("posted").unwrap().is_none());
+    assert_eq!(persisted_floor(&db), removed);
+    assert_eq!(
+        db.forward_jump().unwrap(),
+        0,
+        "the quiet time before a removal was recorded as a forward jump of the clock"
+    );
+    // A message that finds the clock further ahead of the floor than the
+    // skew allowance is recorded, as before.
+    let late = removed + CLOCK_SKEW_MS + 1;
+    assert!(post(&mut db, "late", late));
+    assert_eq!(db.forward_jump().unwrap(), CLOCK_SKEW_MS + 1);
+}
+
+#[test]
+fn a_collected_post_cannot_be_recorded_again_under_an_earlier_clock() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let (posted, expiry) = (1_000_000_u64, 1_060_000_u64);
+    let post = |db: &mut Ledger, now| {
+        db.reserve_endpoint_ingress("hosted", "owner", "pi/target", expiry, now)
+            .unwrap()
+    };
+    assert!(post(&mut db, posted));
+    assert!(!post(&mut db, posted), "one id was recorded twice");
+    assert!(!db.collect(expiry + QUEUE_TTL_MS).unwrap());
+    assert!(db.endpoint_projection("hosted").unwrap().is_none());
+    assert!(
+        !post(&mut db, posted),
+        "a clock set back replayed a post whose record had been removed"
+    );
+}
+
+#[test]
+fn collect_works_through_a_backlog_one_bounded_pass_at_a_time() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    let now = 1_000_000 + QUEUE_TTL_MS;
+    db.db
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO endpoint_ingress
+             SELECT 'old-'||i, 'source', 1000000, 'delivered', 0, 'pi/target' FROM n",
+            [2 * GC_BATCH + 1],
+        )
+        .unwrap();
+    db.db
+        .execute(
+            "INSERT INTO endpoint_ingress VALUES ('young','source',1000001,'delivered',0,'pi/target')",
+            [],
+        )
+        .unwrap();
+    assert!(db.collect(now).unwrap());
+    assert_eq!(rows(&db, "endpoint_ingress"), GC_BATCH + 2);
+    assert!(db.collect(now).unwrap());
+    assert_eq!(rows(&db, "endpoint_ingress"), 2);
+    assert!(!db.collect(now).unwrap(), "a finished backlog asked for another pass");
+    assert_eq!(rows(&db, "endpoint_ingress"), 1);
+    assert_eq!(
+        db.endpoint_projection("young").unwrap().unwrap().0,
+        "delivered"
+    );
+}
+
+#[test]
+fn collect_fails_while_the_ledger_is_busy_and_removes_the_record_once_it_is_free() {
+    let dir = crate::relay::tests::TempDir::new();
+    let mut db = Ledger::open(&dir.0).unwrap();
+    db.db
+        .execute(
+            "INSERT INTO endpoint_ingress VALUES ('id','source',1000000,'delivered',0,'pi/target')",
+            [],
+        )
+        .unwrap();
+    let now = 1_000_000 + QUEUE_TTL_MS;
+    let writer = Connection::open(dir.0.join("device-ingress.sqlite3")).unwrap();
+    writer
+        .execute_batch("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;")
+        .unwrap();
+    assert!(db.collect(now).is_err());
+    assert_eq!(rows(&db, "endpoint_ingress"), 1);
+    assert_eq!(persisted_floor(&db), 0);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(!db.collect(now).unwrap());
+    assert_eq!(rows(&db, "endpoint_ingress"), 0);
 }

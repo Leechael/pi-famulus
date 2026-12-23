@@ -40,12 +40,35 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn collect(tx: &Transaction<'_>, now: u64) -> Result<(), Unavailable> {
-    for (table, horizon, comparison) in [
+// A row has outlived its retention once its expiry compares so to the horizon.
+fn retention(now: u64) -> [(&'static str, u64, &'static str); 3] {
+    [
         ("endpoint_post", now.saturating_sub(CLOCK_SKEW_MS), "<"),
         ("endpoint_submission", now.saturating_sub(QUEUE_TTL_MS), "<="),
         ("endpoint_ingress", now.saturating_sub(QUEUE_TTL_MS), "<="),
-    ] {
+    ]
+}
+
+// Whether `collect` has a row to remove: one probe of each expiry index,
+// and no write.
+pub(super) fn due(db: &Connection, now: u64) -> Result<bool, Unavailable> {
+    for (table, horizon, comparison) in retention(now) {
+        let due: bool = db
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE expiry{comparison}?1)"),
+                [horizon as i64],
+                |row| row.get(0),
+            )
+            .map_err(|_| Unavailable)?;
+        if due {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn collect(tx: &Transaction<'_>, now: u64) -> Result<(), Unavailable> {
+    for (table, horizon, comparison) in retention(now) {
         tx.execute(
             &format!(
                 "DELETE FROM {table} WHERE rowid IN
