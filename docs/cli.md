@@ -83,7 +83,7 @@ Mesh files live in `messaging.stateDir/mesh/` (mode 0700). Fingerprints are lowe
 pi-famulus mesh init [--name NAME]            # alias: create
 pi-famulus mesh invite [--ttl 24h] [--json]   # self-contained token (LAN IPs + optional relay)
 pi-famulus mesh join <token|'-'> [--name NAME]  # '-' reads stdin; an argument is stored in shell history
-pi-famulus mesh status [--json]               # identity, live peers, recorded IPs, relay status
+pi-famulus mesh status [--json]               # identity, advertised addresses, relay, one row per peer device
 pi-famulus mesh pubkey [--format text|hex|der] [--out PATH]
 pi-famulus mesh peers ls|add|rm [ADDR]        # manage configured/recorded peers
 pi-famulus mesh reconnect                     # wake mesh dialers & relay immediately
@@ -121,6 +121,45 @@ Both `pi-famulus` daemons auto-start the mesh on `0.0.0.0:7447` (explicit error 
 pi-famulus mesh status
 pi-famulus status --json | jq '{messaging, network}'
 ```
+
+### Reading `mesh status`
+
+`pi-famulus mesh status --help` prints the same explanation.
+
+```text
+identity: leaf.local (member, fp=eabf1bf522c7, expires in 6d23h)                      # 1
+mesh:     active (listen: 0.0.0.0:7447, lan-discovery: active)                        # 2
+addrs:    192.168.50.169:7447, 100.81.185.54:7447, [fd7a:115c:a1e0::7f11:b936]:7447   # 3
+relay:    off (not configured)                                                        # 4
+peers:    3 devices, 2 connected, 1 unidentified address                              # 5
+  cube              connected-outbound  192.168.50.175:7447  kx=X25519MLKEM768  rtt=13ms
+  minis             connected-inbound   192.168.50.197:7447  kx=X25519MLKEM768  rtt=49ms
+  castle            backoff             192.168.50.248:7447 (+3 more)  err=connect timed out
+  -                 backoff             192.168.50.9:7447  err=Connection refused (os error 111)
+remote:   54 session(s)                                                               # 6
+```
+
+1. `identity`: this machine's name, whether it is the mesh root or a member, the first 12 characters of its device fingerprint, and when its credential expires.
+2. `mesh`: `active` or `inactive`, the address it listens on, and whether LAN discovery runs. When it is inactive, a `mesh err` line gives the reason.
+3. `addrs`: the addresses this machine tells its peers and writes into invites. Addresses that no other machine can reach are left out: `198.18.0.0/15` (the range fake-IP proxy tools put on a local TUN device) and container or VM bridges. On Linux a bridge counts as one when no hardware interface is below it (`docker0`, `br-…`, `cni0`, `podman0`, `virbr0`), and `veth…` interfaces go by name; on macOS and the BSDs the interface name decides (those names, `vmnet…`, `vnic…`, and `bridge100` and up). An address that `mesh.listen` names is always kept. Naming one there is the only way to advertise an address these rules leave out, and it has a cost: the daemon then listens only on that address. It stops accepting connections on every other interface, although it still advertises their addresses, and no setting keeps `0.0.0.0` and adds one address to the list. A proxy TUN on another range, or a bridge with an unusual name on macOS, is not recognised and stays in the list; peers then show that address as one that fails.
+4. `relay`: `off` when no relay is configured; otherwise `starting`, `connected`, `retrying` or `disabled` (`offline` while no daemon runs), with the URL and the key pin. A `relay err` line gives the reason.
+5. `peers`: how many devices are known and how many are connected, then one row for each device with its name, state and address. A connected device shows the address of its link. A device that is not connected shows the address being dialled, or else the one that is retried next, and `(+N more)` for the other addresses recorded for it. An address heard in a LAN beacon or added with `mesh peers add`, where no device has answered yet, is counted as unidentified and listed as `-` after the devices; it gets a name as soon as a device answers there.
+6. `remote`: the sessions on other machines that this one can reach.
+
+| State | Meaning |
+| --- | --- |
+| `connected-outbound` | Linked; this machine dialled the address shown. |
+| `connected-inbound` | Linked; the peer dialled this machine. The address is the one recorded for the peer at the IP the link comes from. |
+| `connecting` | A dial to the address is in progress or about to start. |
+| `backoff` | The last dial failed, or the peer answered and no link was kept; `err=` says why. It is retried after a wait that starts at one second and grows to about 30 seconds while the address cannot be reached. |
+| `standby` | Not dialled, because the device is linked through another of its addresses. |
+| `disconnected` | The link ended; the address is dialled again shortly. |
+| `self` | The address leads back to this machine. It is not retried until the mesh restarts. |
+| `offline` | No daemon is running; the row comes from the peer book. |
+
+`kx=` is the TLS key exchange of the link (`X25519MLKEM768` or `X25519`) and `rtt=` the round trip of the last ping (`<1ms` or `Nms`).
+
+`mesh status --json` prints one row for each address instead of one for each device, with the same states: `peers[].state`, `reason`, `retry_at_ms`, `all_addrs`, and `remote_ip` for a connected device. Addresses that peers recorded from an older version stay in `mesh-peers.json`. They are still dialled while their device is not connected, and each one shows why it fails. `pi-famulus mesh peers rm <addr>` forgets the device recorded with that address, with all its addresses; it is recorded again when it next connects, and peers that still hold the old addresses may pass them on again.
 
 ## Messaging status
 
@@ -366,7 +405,7 @@ pi-famulus top [--once] [--interval 1s] [--session PREFIX] [--cwd DIR] [--json]
 **Views and scope.** The default view is scoped to **active work only**: running agents and tasks, plus the ancestors needed to reach them. Finished rows stay hidden; `a` cycles Active → Connected (connected sessions, including idle ones) → All Retained.
 
 - Session rows lead with the working-directory name. Session-owned monitors hang directly under the session (the synthetic `main` bucket is omitted in Active); subagent work shows `Session → Run → Agent → Task`. Live branches expand to the running leaf.
-- Other views: `2` agents leaderboard, `3` flat task table, `4` merged events, `5` network (mesh identity, relay, and live peers with `kx` TLS key-exchange group and `rtt` latency color-coded green `<50ms`, amber `50–199ms`, red `>=200ms`).
+- Other views: `2` agents leaderboard, `3` flat task table, `4` merged events, `5` network (mesh identity, relay, and one row for each peer device with `kx` TLS key-exchange group and `rtt` latency color-coded green `<50ms`, amber `50–199ms`, red `>=200ms`; the tab's badge and the `PEERS` header both count connected devices, and `Enter` lists every address recorded for a device).
 - In `5` network, REMOTE AGENTS lists the sessions on the other machines by machine label (case ignored), each row leading with its machine, and its header counts them per machine label. When they do not all fit, the header reads `REMOTE AGENTS (1–5 of 54)` and `PgUp` / `PgDn`, `g` / `G` (`Home` / `End`), or the wheel scroll the list; `↑` / `↓` still select a peer.
 - Work-kind slot and CPU pressure stay in the header and, in Active scope, count only running work.
 - The header shows mesh messaging state, connected-peer count, and device name: `active`, `local-only`, or `inactive`. Deliberately disabled messaging shows `msg inactive`; a bridge startup failure shows `msg unavailable`. Check `/famulus` or `pi-famulus status --json` for the reason for a bridge or mesh failure.

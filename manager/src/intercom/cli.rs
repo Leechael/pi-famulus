@@ -192,6 +192,49 @@ pub enum MeshPeersCommand {
     Rm { addr: String },
 }
 
+/// What `mesh status` prints, line by line. A test holds this and the
+/// manual to every state the daemon can report.
+const MESH_STATUS_HELP: &str = "\
+Lines:
+
+    identity  this machine: its name, root or member, the start of its device
+              fingerprint, and when its credential expires
+    mesh      active or inactive, the listen address, LAN discovery; a
+              `mesh err` line gives the reason when it is inactive
+    addrs     the addresses told to peers and written into invites. Left out:
+              198.18.0.0/15 and container or VM bridges, which no other
+              machine reaches. An address named in mesh.listen is always
+              kept, but the daemon then listens only on that address
+    relay     off without a relay; else starting, connected, retrying or
+              disabled (offline while no daemon runs), with URL and key pin
+    peers     how many devices are known and connected, then a row for each:
+              name, state, address. A device that is not connected shows the
+              address being dialled, or the one retried next, and `(+N more)`
+              for its other recorded addresses. An address where no device
+              has answered is counted as unidentified and listed as `-`
+    remote    sessions on other machines that this one can reach
+
+States of a peer row:
+
+    connected-outbound  linked; this machine dialled the address shown
+    connected-inbound   linked; the peer dialled. The address is the one
+                        recorded for it at the IP the link comes from
+    connecting          a dial to the address is in progress or about to start
+    backoff             the last dial failed or left no link, err= says why;
+                        it is retried after 1 to about 30 seconds
+    standby             not dialled, because the device is linked through
+                        another of its addresses
+    disconnected        the link ended; the address is dialled again shortly
+    self                the address leads back to this machine; not retried
+    offline             no daemon is running; the row comes from the peer book
+
+    kx=   the TLS key exchange of the link, for example X25519MLKEM768
+    rtt=  the round trip of the last ping: <1ms, or milliseconds
+
+--json prints one row for each address instead of one for each device, with
+the same states.
+";
+
 #[derive(usage::Subcommands)]
 pub enum MeshCommand {
     /// Create a mesh root on this machine (alias: `create`).
@@ -213,7 +256,8 @@ pub enum MeshCommand {
         #[usage(long)]
         name: Option<String>,
     },
-    /// Show local mesh identity, live peer states, recorded IPs, and relay status.
+    /// Show the mesh identity, advertised addresses, relay and peer devices of this machine.
+    #[usage(after_help = MESH_STATUS_HELP)]
     Status {
         #[usage(long)]
         json: bool,
@@ -1366,6 +1410,58 @@ mod tests {
         );
         net.peers.truncate(2);
         assert_eq!(peers_section(&net)[0], "peers:    1 device, 1 connected, 1 unidentified address");
+    }
+
+    /// Every state the daemon gives a peer row, the mesh or the relay entry
+    /// of `mesh status`, read from the code that writes them: `x.state =
+    /// "..."`, a `state: "..."` field and the `"connected-..."` literals.
+    fn states_the_code_writes() -> std::collections::BTreeSet<String> {
+        let mut found = std::collections::BTreeSet::new();
+        for source in [include_str!("mesh/transport.rs"), include_str!("mod.rs")] {
+            // The code above the unit tests, whatever the line endings of the checkout.
+            let source = source.replace("\r\n", "\n");
+            let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for marker in [".state = \"", "state: \"", "\"connected-"] {
+                for (at, _) in source.match_indices(marker) {
+                    let start = at + marker.find('"').unwrap() + 1;
+                    let literal = &source[start..start + source[start..].find('"').unwrap()];
+                    if !literal.is_empty() && literal.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                        found.insert(literal.to_string());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn mesh_status_help_and_the_manual_explain_every_line_and_every_state() {
+        let states = states_the_code_writes();
+        for known in ["connecting", "backoff", "standby", "self", "disconnected", "connected-inbound", "connected-outbound", "offline"] {
+            assert!(states.contains(known), "the scan of the code missed {known:?}: {states:?}");
+        }
+        let args = ["mesh", "status", "--help"].map(OsStr::new);
+        let help = match crate::cli::Cli::parse_from(&args) {
+            Err(usage::Error::Help { cmd, long }) => crate::cli::Cli::render_help(cmd, long).expect("mesh status has a help page"),
+            _ => panic!("`mesh status --help` did not print help"),
+        };
+        let manual = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/cli.md"));
+        let manual = &manual[manual.find("### Reading `mesh status`").expect("the manual has a section on reading mesh status")..];
+        let manual = &manual[..manual[4..].find("\n## ").unwrap_or(manual.len() - 4) + 4];
+        for (name, text) in [("`mesh status --help`", help.as_str()), ("docs/cli.md", manual)] {
+            for line in ["identity", "mesh", "addrs", "relay", "peers", "remote", "kx=", "rtt=", "--json", "unidentified"] {
+                assert!(text.contains(line), "{name} does not explain {line:?}:\n{text}");
+            }
+            assert!(
+                text.contains("listens only on that address"),
+                "{name} does not say what naming an address in mesh.listen costs:\n{text}"
+            );
+            let words: std::collections::BTreeSet<&str> =
+                text.split(|c: char| !(c.is_ascii_lowercase() || c == '-')).collect();
+            for state in &states {
+                assert!(words.contains(state.as_str()), "{name} does not explain the state {state:?}:\n{text}");
+            }
+        }
     }
 
     #[test]
