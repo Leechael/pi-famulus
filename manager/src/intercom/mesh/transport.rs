@@ -71,6 +71,11 @@ pub(in crate::intercom) struct MeshLive {
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
     admitted_members: std::collections::HashSet<[u8; 32]>,
+    /// Dial addresses the peer book lists for a device, address to
+    /// fingerprint. A dialer started for the bare address waits while that
+    /// device is linked. An address that only answered as a device is known
+    /// by the row of that device, and only while its link runs through it.
+    address_owner: HashMap<String, String>,
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
     pub(in crate::intercom) peers_wake: Arc<Notify>,
@@ -102,6 +107,7 @@ impl Default for MeshLive {
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
             admitted_members: std::collections::HashSet::new(),
+            address_owner: HashMap::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
             peers_wake: Arc::new(Notify::new()),
@@ -390,11 +396,16 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 address: target.peer.address.clone(),
                 pinned: !target.peer.key.is_empty(),
                 configured: target.configured,
-                fingerprint: target.peer.key.clone(),
+                fingerprint: target.fingerprint.clone(),
                 name: target.name.clone(),
                 state: "connecting".into(),
                 ..PeerLive::default()
             })
+            .collect();
+        state.mesh.address_owner = initial_targets
+            .iter()
+            .filter(|target| !target.fingerprint.is_empty())
+            .map(|target| (target.peer.address.clone(), target.fingerprint.clone()))
             .collect();
         state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
     }
@@ -499,14 +510,29 @@ fn sync_dynamic_dialers(
     });
     {
         let mut state = rt.state.lock().unwrap();
+        state.mesh.address_owner.retain(|addr, _| wanted.contains_key(addr));
         for (addr, target) in &wanted {
+            if !target.configured && !target.fingerprint.is_empty() {
+                // The peer book names the device at this address. A row that
+                // held the bare address becomes one of that device's rows.
+                state.mesh.address_owner.insert(addr.clone(), target.fingerprint.clone());
+                if let Some(row) = state
+                    .mesh
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.address == *addr && p.fingerprint.is_empty() && !p.configured)
+                {
+                    row.fingerprint = target.fingerprint.clone();
+                    row.name = target.name.clone();
+                }
+            }
             if !target.configured
-                && !target.peer.key.is_empty()
+                && !target.fingerprint.is_empty()
                 && state
                     .mesh
                     .peers
                     .iter()
-                    .any(|p| p.fingerprint == target.peer.key && p.state.starts_with("connected"))
+                    .any(|p| p.fingerprint == target.fingerprint && p.state.starts_with("connected"))
             {
                 continue;
             }
@@ -515,7 +541,7 @@ fn sync_dynamic_dialers(
                     address: addr.clone(),
                     pinned: !target.peer.key.is_empty(),
                     configured: target.configured,
-                    fingerprint: target.peer.key.clone(),
+                    fingerprint: target.fingerprint.clone(),
                     name: target.name.clone(),
                     state: "connecting".into(),
                     ..PeerLive::default()
@@ -1089,6 +1115,7 @@ fn active_peer_id(rt: &Shared, peer: &MeshPeer) -> Option<[u8; 32]> {
             .iter()
             .find(|p| p.address == peer.address && !p.fingerprint.is_empty())
             .map(|p| p.fingerprint.as_str())
+            .or_else(|| state.mesh.address_owner.get(&peer.address).map(String::as_str))
             .unwrap_or("")
     };
     if fp.is_empty() {
@@ -1647,15 +1674,25 @@ fn attach_status(
     connected: Option<&str>,
     tls_kx: Option<&str>,
 ) {
+    if let Some(address) = &configured_address {
+        // A dial to this address authenticated the device: a row that held
+        // the address bare is folded into the row of the device.
+        live.peers
+            .retain(|peer| peer.configured || !peer.fingerprint.is_empty() || &peer.address != address);
+    }
     let addr_idx = configured_address.as_ref().and_then(|address| {
         live.peers
             .iter()
             .position(|peer| peer.configured && &peer.address == address)
     });
+    // The row of the device: the one that shows its link, when it has one.
+    // A row that took its name later can stand ahead of that one.
+    let of_device = |peer: &PeerLive| !fp.is_empty() && peer.fingerprint == fp;
     let fp_idx = live
         .peers
         .iter()
-        .position(|peer| !fp.is_empty() && peer.fingerprint == fp);
+        .position(|peer| of_device(peer) && peer.state.starts_with("connected"))
+        .or_else(|| live.peers.iter().position(of_device));
     let idx = match (addr_idx, fp_idx) {
         (Some(addr), Some(other)) if addr != other => {
             live.peers.remove(other);
@@ -2534,7 +2571,7 @@ async fn drive_session(
                                         .mesh
                                         .peers
                                         .iter_mut()
-                                        .find(|peer| peer.fingerprint == fp)
+                                        .find(|peer| peer.fingerprint == fp && peer.state.starts_with("connected"))
                                     {
                                         peer.rtt_ms = Some(rtt);
                                     }
@@ -3732,12 +3769,9 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     }
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
-    if let Some(peer) = state
-        .mesh
-        .peers
-        .iter_mut()
-        .find(|peer| peer.fingerprint == fp)
-    {
+    // The device may have several rows, and the linked one need not be the
+    // first: a row that took its name later can stand ahead of it.
+    for peer in state.mesh.peers.iter_mut().filter(|peer| peer.fingerprint == fp) {
         if peer.state.starts_with("connected") {
             peer.state = "disconnected".into();
         }
@@ -3823,6 +3857,265 @@ mod tests {
         assert_eq!(sanitise_label("castle#a1b2c3d4"), "castle-a1b2c3d4");
         assert_eq!(sanitise_label("x@y"), "x-y");
         assert_eq!(sanitise_label("a b"), "a-b");
+    }
+
+    // ── Peer rows ──────────────────────────────────────────────────────────
+
+    fn row(address: &str, fingerprint: &str, state: &str) -> super::PeerLive {
+        super::PeerLive {
+            address: address.into(),
+            fingerprint: fingerprint.into(),
+            state: state.into(),
+            ..super::PeerLive::default()
+        }
+    }
+
+    /// `name state address` of every row, in the order `mesh status --json` lists them.
+    fn rows(live: &super::MeshLive) -> Vec<String> {
+        let name = |p: &super::PeerLive| if p.name.is_empty() { "-".to_string() } else { p.name.clone() };
+        live.peers.iter().map(|p| format!("{} {} {}", name(p), p.state, p.address)).collect()
+    }
+
+    fn bare(address: &str) -> crate::intercom::config::MeshPeer {
+        crate::intercom::config::MeshPeer { address: address.into(), key: String::new() }
+    }
+
+    #[test]
+    fn a_dial_that_reaches_a_device_folds_the_bare_row_of_that_address() {
+        // Two LAN beacons made bare rows; one of the addresses answers as minis.
+        let mut live = super::MeshLive {
+            peers: vec![row("192.168.50.197:7447", "", "connecting"), row("192.168.50.9:7447", "", "connecting")],
+            ..Default::default()
+        };
+        super::attach_status(
+            &mut live,
+            Some("192.168.50.197:7447".into()),
+            "f".repeat(64),
+            "minis".into(),
+            false,
+            Some("connected-outbound"),
+            Some("X25519"),
+        );
+        assert_eq!(
+            rows(&live),
+            ["- connecting 192.168.50.9:7447", "minis connected-outbound 192.168.50.197:7447"],
+            "the address that answered is minis' row; the one that never answered keeps its own"
+        );
+    }
+
+    #[test]
+    fn an_address_is_left_alone_only_while_the_link_of_its_device_runs_through_it() {
+        let rt = runtime();
+        let fp = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
+            state.mesh.peers = vec![row("192.168.50.197:7447", "", "connecting"), row("192.168.50.9:7447", "", "connecting")];
+            // minis answers at its LAN address.
+            super::attach_status(&mut state.mesh, Some("192.168.50.197:7447".into()), fp.clone(), "minis".into(), false, Some("connected-outbound"), None);
+        }
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
+            Some(TEST_PEER),
+            "minis is linked through this address: it is not dialled a second time"
+        );
+        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.9:7447")), None, "no device answered here: it is dialled");
+        // Later the link of minis is one dialled at its Tailscale address.
+        {
+            let mut state = rt.state.lock().unwrap();
+            super::attach_status(&mut state.mesh, Some("100.108.191.102:7447".into()), fp.clone(), "minis".into(), false, Some("connected-outbound"), None);
+            assert_eq!(rows(&state.mesh), ["- connecting 192.168.50.9:7447", "minis connected-outbound 100.108.191.102:7447"]);
+        }
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
+            None,
+            "the LAN address may have gone to another machine by now: it is dialled again"
+        );
+    }
+
+    #[test]
+    fn an_address_the_peer_book_lists_for_a_linked_device_is_not_dialled() {
+        let rt = runtime();
+        let fp = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
+            state.mesh.peers = vec![row("100.108.191.102:7447", &fp, "connected-outbound")];
+            // What the dial targets say: minis reported this address as its own.
+            state.mesh.address_owner.insert("192.168.50.197:7447".into(), fp.clone());
+        }
+        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.197:7447")), Some(TEST_PEER));
+        rt.state.lock().unwrap().mesh.arbitration.clear();
+        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.197:7447")), None, "minis is gone: its address is dialled again");
+    }
+
+    #[test]
+    fn a_link_that_ends_leaves_no_row_of_its_device_connected() {
+        let rt = runtime();
+        let fp = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
+            // A row that took the name of minis later stands ahead of the one its link is on.
+            state.mesh.peers = vec![
+                super::PeerLive { rtt_ms: Some(3), ..row("192.168.50.197:7447", &fp, "backoff") },
+                super::PeerLive { rtt_ms: Some(3), ..row("100.108.191.102:7447", &fp, "connected-inbound") },
+                row("192.168.50.175:7447", &"e".repeat(64), "connected-outbound"),
+            ];
+        }
+        super::end_session(&rt, TEST_LINK, TEST_PEER, &fp, 1);
+        let state = rt.state.lock().unwrap();
+        assert_eq!(
+            rows(&state.mesh),
+            [
+                "- backoff 192.168.50.197:7447",
+                "- disconnected 100.108.191.102:7447",
+                "- connected-outbound 192.168.50.175:7447",
+            ],
+            "the row the link was on says so; another device's link is untouched"
+        );
+        assert!(state.mesh.peers[..2].iter().all(|peer| peer.rtt_ms.is_none()), "{:?}", state.mesh.peers);
+    }
+
+    #[test]
+    fn rows_follow_the_link_in_use_not_a_replaced_connection_that_is_still_read() {
+        // The device of the test link has two rows, and the one its link is
+        // on is not the first.
+        let replaced = || {
+            let rt = runtime();
+            let _open_request = replaced_link(&rt);
+            rt.state.lock().unwrap().mesh.peers =
+                vec![row("192.168.50.197:7447", "trusted", "standby"), row("100.108.191.102:7447", "trusted", "connected-inbound")];
+            rt
+        };
+        let shown = |rt: &Shared| rows(&rt.state.lock().unwrap().mesh);
+        let linked = ["- standby 192.168.50.197:7447", "- connected-inbound 100.108.191.102:7447"];
+        let gone = ["- standby 192.168.50.197:7447", "- disconnected 100.108.191.102:7447"];
+
+        // The replaced connection ends first: the device is still linked.
+        let rt = replaced();
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(shown(&rt), linked, "the end of a replaced connection is not the end of the link");
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(shown(&rt), gone);
+
+        // The link in use ends first: the device is gone from then on.
+        let rt = replaced();
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(shown(&rt), gone);
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(shown(&rt), gone);
+    }
+
+    #[test]
+    fn a_new_connection_of_a_device_is_shown_on_the_row_its_link_was_on() {
+        let minis = "f".repeat(64);
+        // A row that took the name of minis later stands ahead of the one
+        // its link is on.
+        let before = |linked: &str| super::MeshLive {
+            peers: vec![
+                row("192.168.50.197:7447", &minis, "backoff"),
+                super::PeerLive { tls_kx: "X25519".into(), ..row("100.108.191.102:7447", &minis, linked) },
+            ],
+            ..Default::default()
+        };
+        let connected = |live: &super::MeshLive| -> Vec<String> {
+            let shown = |p: &super::PeerLive| format!("{} {} kx={}", p.state, p.address, p.tls_kx);
+            live.peers.iter().filter(|p| p.state.starts_with("connected")).map(shown).collect()
+        };
+
+        // minis connects from its side, and that connection replaces the link.
+        let mut live = before("connected-outbound");
+        super::attach_status(&mut live, None, minis.clone(), "minis".into(), false, Some("connected-inbound"), Some("X25519MLKEM768"));
+        assert_eq!(
+            connected(&live),
+            ["connected-inbound 100.108.191.102:7447 kx=X25519MLKEM768"],
+            "one row shows the link of minis: {:?}",
+            rows(&live)
+        );
+
+        // This machine dials minis and the tie-break refuses the dial: the
+        // link in use stays, and what its row says of it.
+        let mut live = before("connected-inbound");
+        super::attach_status(&mut live, Some("192.168.50.197:7447".into()), minis.clone(), "minis".into(), false, Some("connected-inbound"), None);
+        assert_eq!(connected(&live), ["connected-inbound 192.168.50.197:7447 kx=X25519"], "{:?}", rows(&live));
+        assert_eq!(live.peers.len(), 1, "{:?}", rows(&live));
+    }
+
+    #[tokio::test]
+    async fn a_ping_time_goes_to_the_row_the_link_is_on() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        // The fixture link's device is "trusted"; a row named for it later
+        // stands ahead of the one its link is on.
+        rt.state.lock().unwrap().mesh.peers = vec![row("192.168.50.197:7447", "trusted", "standby"), row("100.108.191.102:7447", "trusted", "connected-inbound")];
+        let work = new_work(&rt);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
+        let ping = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let super::Message::Ping(payload) = outgoing.recv().await.expect("socket closed before ping") {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("no ping was sent");
+        in_tx.send(Ok(super::Message::Pong(ping))).await.unwrap();
+        let measured = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rtt: Vec<bool> = rt.state.lock().unwrap().mesh.peers.iter().map(|peer| peer.rtt_ms.is_some()).collect();
+                if rtt.contains(&true) {
+                    return rtt;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no ping time was recorded");
+        assert_eq!(measured, [false, true], "the linked row has the ping time, the standby row has none");
+        driver.abort();
+        let _ = driver.await;
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bare_row_joins_the_device_the_peer_book_names_for_its_address() {
+        let (rt, local, temp) = root_runtime();
+        let work = new_work(&rt);
+        let mut dialers = std::collections::HashMap::new();
+        let castle = "c".repeat(64);
+        let named = |rt: &Shared| -> Vec<String> {
+            let state = rt.state.lock().unwrap();
+            state.mesh.peers.iter().map(|p| format!("{} {}", if p.name.is_empty() { "-" } else { &p.name }, p.address)).collect()
+        };
+        // A LAN beacon: an address, and no word of whose it is.
+        super::super::peers::upsert_peer_addr(&temp, "", "", "127.0.0.1:1", "lan", 1).unwrap();
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        assert_eq!(named(&rt), ["- 127.0.0.1:1"]);
+        // castle is then heard of at that address and at one more.
+        for address in ["127.0.0.1:2", "127.0.0.1:1"] {
+            super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2).unwrap();
+        }
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        let mut listed = named(&rt);
+        listed.sort();
+        assert_eq!(listed, ["castle 127.0.0.1:1", "castle 127.0.0.1:2"], "both addresses are castle's rows now");
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.peers.iter().filter(|p| p.fingerprint == castle).count(),
+            2,
+            "and carry its fingerprint"
+        );
+        for (_, task) in dialers {
+            task.abort();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     fn runtime() -> Shared {

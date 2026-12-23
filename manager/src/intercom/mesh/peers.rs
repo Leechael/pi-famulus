@@ -281,6 +281,9 @@ pub struct DialTarget {
     pub configured: bool,
     pub source: String,
     pub name: String,
+    /// The device the address is known to belong to: the one its dial is
+    /// pinned to, or else the one whose record lists it.
+    pub fingerprint: String,
     pub last_seen_ms: Option<u64>,
 }
 
@@ -306,6 +309,7 @@ pub fn merged_dial_targets(
                 configured: true,
                 source: "config".into(),
                 name: recorded.map(|r| r.name.clone()).unwrap_or_default(),
+                fingerprint: peer.key.clone(),
                 last_seen_ms: recorded.and_then(|r| r.last_connected_ms),
             });
         }
@@ -317,6 +321,21 @@ pub fn merged_dial_targets(
         }
         for addr in &recorded.addresses {
             if seen_addrs.insert(addr.addr.clone()) {
+                // A record without a fingerprint only says that the address
+                // exists. When the record of another device lists it too, the
+                // address is that device's: the one seen there last, whichever
+                // record comes first. Its dial stays as it was, without a pin.
+                let listed = |p: &&RecordedPeer| !p.fingerprint.is_empty() && !p.fingerprint.eq_ignore_ascii_case(own_fp);
+                let owner = if recorded.fingerprint.is_empty() {
+                    book.peers
+                        .iter()
+                        .filter(listed)
+                        .filter_map(|p| p.addresses.iter().find(|a| a.addr == addr.addr).map(|a| (a.last_seen_ms, p)))
+                        .min_by_key(|(seen, _)| std::cmp::Reverse(*seen))
+                        .map_or(recorded, |(_, p)| p)
+                } else {
+                    recorded
+                };
                 out.push(DialTarget {
                     peer: MeshPeer {
                         address: addr.addr.clone(),
@@ -324,7 +343,8 @@ pub fn merged_dial_targets(
                     },
                     configured: false,
                     source: addr.source.clone(),
-                    name: recorded.name.clone(),
+                    name: owner.name.clone(),
+                    fingerprint: owner.fingerprint.clone(),
                     last_seen_ms: Some(addr.last_seen_ms),
                 });
             }
@@ -378,5 +398,98 @@ mod tests {
         assert!(remove_peer(&dir.0, "10.0.0.5:7447").unwrap());
         let book2 = load_peers(&dir.0);
         assert_eq!(book2.peers[0].addresses.len(), 1);
+    }
+
+    fn record(fp: &str, name: &str, addrs: &[(&str, &str)]) -> RecordedPeer {
+        RecordedPeer {
+            fingerprint: fp.into(),
+            name: name.into(),
+            addresses: addrs
+                .iter()
+                .map(|(addr, source)| PeerAddressRecord { addr: (*addr).into(), source: (*source).into(), last_seen_ms: 1 })
+                .collect(),
+            last_connected_ms: None,
+            last_ip: None,
+        }
+    }
+
+    /// `(address, device, name, pin)` of every dial target.
+    fn dialled(book: &PeerBook, own_fp: &str) -> Vec<(String, String, String, String)> {
+        merged_dial_targets(&[], book, own_fp)
+            .into_iter()
+            .map(|t| (t.peer.address, t.fingerprint, t.name, t.peer.key))
+            .collect()
+    }
+
+    #[test]
+    fn an_address_a_device_also_lists_is_dialled_as_that_device() {
+        let castle = "c".repeat(64);
+        let own = "d".repeat(64);
+        // A LAN beacon was heard from 192.168.50.5 before castle said the
+        // address was its own, so the bare record comes first in the book.
+        let book = PeerBook {
+            version: 1,
+            peers: vec![
+                record("", "", &[("192.168.50.5:7447", "lan")]),
+                record(&castle, "castle", &[("100.86.59.51:7447", "handshake"), ("192.168.50.5:7447", "handshake")]),
+                record("", "", &[("192.168.50.9:7447", "lan")]),
+                record("", "", &[("192.168.50.169:7447", "lan")]),
+                record(&own, "leaf", &[("192.168.50.169:7447", "handshake")]),
+            ],
+        };
+        assert_eq!(
+            dialled(&book, &own),
+            [
+                // castle's, but dialled without a pin as before: only the beacon's record names no key.
+                ("192.168.50.5:7447".to_string(), castle.clone(), "castle".to_string(), String::new()),
+                ("100.86.59.51:7447".to_string(), castle.clone(), "castle".to_string(), castle.clone()),
+                // No device has claimed this one: it stays a bare address.
+                ("192.168.50.9:7447".to_string(), String::new(), String::new(), String::new()),
+                // Only this machine's own record lists this one. The beacon
+                // came from another device, so it is dialled as it was.
+                ("192.168.50.169:7447".to_string(), String::new(), String::new(), String::new()),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_address_this_machine_once_had_is_still_dialled_for_the_device_that_has_it_now() {
+        let (own, minis) = ("d".repeat(64), "b".repeat(64));
+        // An old DHCP lease of this machine, gossiped back to it, now belongs to minis.
+        let book = PeerBook {
+            version: 1,
+            peers: vec![
+                record("", "", &[("192.168.50.20:7447", "lan")]),
+                record(&own, "leaf", &[("192.168.50.20:7447", "gossip")]),
+                record(&minis, "minis", &[("192.168.50.20:7447", "handshake")]),
+            ],
+        };
+        assert_eq!(
+            dialled(&book, &own),
+            [("192.168.50.20:7447".to_string(), minis.clone(), "minis".to_string(), String::new())],
+            "the address is dialled, without a pin as before, and is listed under minis"
+        );
+    }
+
+    #[test]
+    fn an_address_two_devices_list_belongs_to_the_one_seen_there_last() {
+        let (castle, minis) = ("c".repeat(64), "b".repeat(64));
+        let seen = |fp: &str, name: &str, last_seen_ms: u64| {
+            let mut peer = record(fp, name, &[("192.168.50.20:7447", "handshake")]);
+            peer.addresses[0].last_seen_ms = last_seen_ms;
+            peer
+        };
+        let book = |castle_seen: u64, minis_seen: u64| PeerBook {
+            version: 1,
+            peers: vec![
+                record("", "", &[("192.168.50.20:7447", "lan")]),
+                seen(&castle, "castle", castle_seen),
+                seen(&minis, "minis", minis_seen),
+            ],
+        };
+        // castle had the address; minis was seen there later.
+        assert_eq!(dialled(&book(1_000, 2_000), "")[0].2, "minis");
+        assert_eq!(dialled(&book(2_000, 1_000), "")[0].2, "castle");
+        assert_eq!(dialled(&book(1_000, 1_000), "")[0].2, "castle", "seen at the same time: the first record, as before");
     }
 }

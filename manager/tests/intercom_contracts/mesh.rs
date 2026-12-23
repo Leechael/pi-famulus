@@ -3800,6 +3800,244 @@ fn mesh_status_report_does_not_reveal_the_mcp_token_location() {
     );
 }
 
+/// What `pi-famulus mesh status` prints for this machine.
+fn mesh_status_text(fixture: &Fixture) -> String {
+    let out = fixture.run(&["mesh", "status"]);
+    assert!(out.status.success(), "mesh status failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The per-address rows of `pi-famulus mesh status --json`.
+fn mesh_status_rows(fixture: &Fixture) -> Vec<Value> {
+    let out = fixture.run(&["mesh", "status", "--json"]);
+    assert!(out.status.success(), "mesh status --json failed: {}", String::from_utf8_lossy(&out.stderr));
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    status["peers"].as_array().cloned().unwrap_or_else(|| panic!("no peers array: {status}"))
+}
+
+/// Record `addr` as a LAN beacon does: an address, and no word of whose it is.
+fn seen_on_lan(fixture: &Fixture, addr: &str) {
+    pi_famulus::intercom::mesh::peers::upsert_peer_addr(&fixture.root.join("state"), "", "", addr, "lan", 1).unwrap();
+}
+
+/// The rows `mesh status` lists without a device name.
+fn unnamed_rows(text: &str) -> Vec<&str> {
+    text.lines().filter(|line| line.starts_with("  ") && line.trim_start().starts_with("- ")).collect()
+}
+
+/// Poll `mesh status --json` on the wall clock until `settled` accepts its rows.
+fn wait_status_rows(fixture: &Fixture, why: &str, settled: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let rows = mesh_status_rows(fixture);
+        if settled(&rows) {
+            return rows;
+        }
+        assert!(Instant::now() < deadline, "{why}: {rows:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Record `addr` for the device `fp` as an earlier link to it did.
+fn recorded_for(fixture: &Fixture, fp: &str, name: &str, addr: &str) {
+    pi_famulus::intercom::mesh::peers::upsert_peer_addr(&fixture.root.join("state"), fp, name, addr, "handshake", 1).unwrap();
+}
+
+/// The peer rows the daemon holds, as `mesh status --json` lists them.
+fn live_rows(fixture: &Fixture) -> Vec<Value> {
+    daemon_status(fixture)["mesh"]["peers"].as_array().cloned().unwrap_or_default()
+}
+
+/// Step the daemon clock until `reached` accepts the peer rows, for at most
+/// `budget_ms` of daemon time.
+fn step_until(fixture: &Fixture, budget_ms: u64, why: &str, reached: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    for _ in 0..budget_ms / 250 {
+        let rows = live_rows(fixture);
+        if reached(&rows) {
+            return rows;
+        }
+        fixture.let_pass(250);
+    }
+    let rows = live_rows(fixture);
+    assert!(reached(&rows), "{why}: {rows:?}");
+    rows
+}
+
+/// The link of a device ends while a row that carries its name stands ahead
+/// of the row the link was on.
+#[test]
+fn mesh_status_shows_a_peer_as_not_connected_after_its_link_ends() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    // The leaf heard a beacon from one address and has another on record for
+    // the root. Nothing answers at either; the root dials the leaf.
+    let root_fp = fingerprint(ready_mesh(&root).device.spki());
+    seen_on_lan(&leaf, "127.0.0.1:1");
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:2");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    // The root then names the beacon's address as one of its own, as a
+    // device does for every address it advertises.
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
+    manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
+    let rows = wait_status_rows(&leaf, "the beacon's row never took the root's name", |rows| {
+        rows.iter().any(|row| row["address"] == "127.0.0.1:1" && row["name"] == "rooty")
+            && rows.iter().any(|row| row["state"] == "connected-inbound")
+    });
+    let named = rows.iter().position(|row| row["address"] == "127.0.0.1:1").unwrap();
+    let linked = rows.iter().position(|row| row["state"] == "connected-inbound").unwrap();
+    assert!(named < linked, "the row named later stands ahead of the linked one: {rows:?}");
+
+    root.stop();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let (text, rows) = (mesh_status_text(&leaf), mesh_status_rows(&leaf));
+        let listed_as_connected = text.contains("connected-")
+            || rows.iter().any(|row| row["state"].as_str().is_some_and(|state| state.starts_with("connected")));
+        if !listed_as_connected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "rooty is gone and `mesh status` still lists it as connected:\n{text}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A listener that passes every connection on to the address it points at,
+/// as a host name does whose record changes.
+struct Repointed {
+    address: String,
+    target: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    passing: std::sync::Arc<std::sync::Mutex<Vec<TcpStream>>>,
+}
+
+impl Repointed {
+    fn to(target: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = Self {
+            address: listener.local_addr().unwrap().to_string(),
+            target: std::sync::Arc::new(std::sync::Mutex::new(Some(target.to_string()))),
+            passing: Default::default(),
+        };
+        let (target, passing) = (host.target.clone(), host.passing.clone());
+        thread::spawn(move || {
+            for inbound in listener.incoming().flatten() {
+                // Pointing nowhere: the connection is dropped at once.
+                let Some(to) = target.lock().unwrap().clone() else { continue };
+                let Ok(outbound) = TcpStream::connect(&to) else { continue };
+                passing.lock().unwrap().extend([inbound.try_clone().unwrap(), outbound.try_clone().unwrap()]);
+                for (mut from, mut into) in [(inbound.try_clone().unwrap(), outbound.try_clone().unwrap()), (outbound, inbound)] {
+                    thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut into);
+                        let _ = into.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        host
+    }
+
+    /// Point at `target`, or nowhere, and cut what was passing through.
+    fn point_at(&self, target: Option<&str>) {
+        *self.target.lock().unwrap() = target.map(str::to_string);
+        for stream in self.passing.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// `mesh peers add <host>:7447` without a key: the name leads to alpha, and
+/// later to beta while alpha stays linked through its own address.
+#[test]
+fn mesh_peer_address_that_moves_to_another_device_is_dialled_again() {
+    let mut alpha = Fixture::new();
+    let mut beta = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&alpha, "alpha");
+    join_from(&alpha, &beta, "beta");
+    join_from(&alpha, &leaf, "leaf");
+    redeem_member(&alpha, &beta);
+    redeem_member(&alpha, &leaf);
+    configure_mesh(&alpha, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    configure_mesh(&beta, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    alpha.start();
+    beta.start();
+    let (at_alpha, at_beta) = (wait_listening(&alpha), wait_listening(&beta));
+    let host = Repointed::to(&at_alpha);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n", host.address),
+    );
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    // alpha tells the leaf its own address, which the leaf records for it.
+    wait_status_rows(&leaf, "alpha's own address was never recorded", |rows| {
+        rows.iter().any(|row| {
+            row["all_addrs"].as_array().is_some_and(|addrs| addrs.iter().any(|a| a["addr"] == at_alpha.as_str()))
+        })
+    });
+    let linked = |rows: &[Value], name: &str| {
+        rows.iter().any(|row| row["name"] == name && row["state"].as_str().is_some_and(|state| state.starts_with("connected")))
+    };
+
+    // The name stops answering and the link that went through it ends. The
+    // leaf reaches alpha at alpha's own address instead.
+    host.point_at(None);
+    step_until(&leaf, 60_000, "the leaf never linked to alpha at its own address", |rows| {
+        rows.iter().any(|row| row["address"] == at_alpha.as_str() && row["state"] == "connected-outbound")
+    });
+
+    // The name now leads to beta. Only a dial to it can find that out.
+    host.point_at(Some(&at_beta));
+    step_until(
+        &leaf,
+        90_000,
+        "the address that now leads to beta was not dialled again while alpha stayed linked",
+        |rows| linked(rows, "alpha") && linked(rows, "beta"),
+    );
+}
+
+#[test]
+fn mesh_status_folds_a_lan_address_into_the_device_that_answers_there() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    // The leaf knows two addresses from beacons only: the root's, and one
+    // where nothing answers.
+    seen_on_lan(&leaf, &addr);
+    seen_on_lan(&leaf, "127.0.0.1:1");
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+
+    let rows = mesh_status_rows(&leaf);
+    let at_root: Vec<&Value> = rows.iter().filter(|row| row["address"] == addr.as_str()).collect();
+    assert_eq!(at_root.len(), 1, "the address that answered as rooty has one row, rooty's: {rows:?}");
+    assert_eq!(at_root[0]["name"], "rooty", "{rows:?}");
+    assert!(at_root[0]["state"].as_str().unwrap().starts_with("connected"), "{rows:?}");
+    let unanswered: Vec<&Value> = rows.iter().filter(|row| row["address"] == "127.0.0.1:1").collect();
+    assert_eq!(unanswered.len(), 1, "{rows:?}");
+    assert_eq!(unanswered[0]["fingerprint"], "", "an address that never answered stays unidentified: {rows:?}");
+
+    let text = mesh_status_text(&leaf);
+    let unnamed = unnamed_rows(&text);
+    assert_eq!(unnamed.len(), 1, "only the address that never answered is listed without a name:\n{text}");
+    assert!(unnamed[0].contains("127.0.0.1:1"), "{text}");
+    assert!(text.lines().any(|line| line.contains("rooty") && line.contains(&addr)), "{text}");
+}
+
 #[test]
 fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
     let mut root = Fixture::new();

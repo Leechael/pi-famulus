@@ -157,7 +157,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 .unwrap_or_default();
             crate::proto::PeerDetailStatus {
                 name: t.name,
-                fingerprint: t.peer.key.clone(),
+                fingerprint: t.fingerprint,
                 address: t.peer.address,
                 all_addrs,
                 source: t.source,
