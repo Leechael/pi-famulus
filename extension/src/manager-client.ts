@@ -180,6 +180,7 @@ export interface PeerDetailStatus {
 }
 
 export interface NetworkStatusOk {
+  /** Whether the daemon's messaging bridge is running. A daemon from before `messaging.enabled` was removed reports that setting here. */
   enabled: boolean;
   state: string;
   local_only: boolean;

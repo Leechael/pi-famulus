@@ -36,7 +36,6 @@ const writeConfig = (name = "intercom-integ-host") =>
     configPath,
     JSON.stringify({
       messaging: {
-        enabled: true,
         localOnly: true,
         name,
         sock: bridgeSock,

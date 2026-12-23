@@ -8,7 +8,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerIntercom } from "../../src/intercom/intercom";
+import { messagingAvailable, registerIntercom } from "../../src/intercom/intercom";
 import type { MessagingStatus } from "../../src/manager-client";
 import {
   createFakeCtx,
@@ -77,7 +77,7 @@ function lifecycleHarness(options: { autoUp?: boolean; messaging?: MessagingStat
   };
 }
 
-it.each([undefined, false])("does not register any messaging surface without opt-in (%s)", (enabled) => {
+it.each([undefined, false])("registers no messaging surface unless the caller asks for it (%s)", (enabled) => {
   const pi = createFakePi();
   const getClient = vi.fn(() => null);
   registerIntercom(pi.pi as any, { enabled, getClient });
@@ -88,7 +88,7 @@ it.each([undefined, false])("does not register any messaging surface without opt
   expect(getClient).not.toHaveBeenCalled();
 });
 
-it("preserves the environment disable override even with opt-in", () => {
+it("registers nothing under PI_FAMULUS_NO_INTERCOM, whatever the caller asks", () => {
   vi.stubEnv("PI_FAMULUS_NO_INTERCOM", "1");
   try {
     const pi = createFakePi();
@@ -99,6 +99,26 @@ it("preserves the environment disable override even with opt-in", () => {
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+// The extension entry point registers with `enabled: messagingAvailable()`.
+it.each(["linux", "darwin"] as const)("registers the whole messaging surface with no opt-in on %s", (platform) => {
+  const pi = createFakePi();
+  registerIntercom(pi.pi as any, { enabled: messagingAvailable({}, platform), getClient: () => null });
+  expect([...pi.tools.keys()].sort()).toEqual(["ListSessions", "SendMessage"]);
+  expect([...pi.commands.keys()]).toEqual(["rename"]);
+  expect(pi.handlers.has("session_start")).toBe(true);
+});
+
+it("registers no messaging surface on Windows, where the manager runs no bridge", () => {
+  const pi = createFakePi();
+  const getClient = vi.fn(() => null);
+  registerIntercom(pi.pi as any, { enabled: messagingAvailable({}, "win32"), getClient });
+  expect(pi.tools.size).toBe(0);
+  expect(pi.commands.size).toBe(0);
+  expect(pi.handlers.size).toBe(0);
+  expect(pi.messageRenderers.size).toBe(0);
+  expect(getClient).not.toHaveBeenCalled();
 });
 
 it("shows a mesh startup error in the footer without notifying", async () => {

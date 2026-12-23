@@ -12,10 +12,10 @@
  * connection (protocol 7 `intercom` request; frames arrive as `intercom`
  * events; the daemon pushes `intercom_reset` when its bridge restarts).
  *
- * Messaging is opt-in: disabled configuration or PI_FAMULUS_NO_INTERCOM
- * registers nothing. Enabled sessions report local bridge failures once per
- * error and probe for recovery every 3s; mesh startup errors update the
- * status footer only, never a notification.
+ * Messaging has no on/off setting: every session registers it, except
+ * where the manager runs no bridge (see messagingAvailable). Sessions report
+ * local bridge failures once per error and probe for recovery every 3s; mesh
+ * startup errors update the status footer only, never a notification.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -140,8 +140,21 @@ function formatSession(s: SessionRow): string {
   return displayText(`- ${s.id ?? "?"}  ${sessionAddress(s)}  ${s.harness ?? ""}  ${s.status ?? ""}  ${s.cwd ?? ""}  ${updatedLabel(s, Date.now()) ?? ""}`.trim());
 }
 
+/**
+ * Whether this process gets messaging. The manager runs its bridge for every
+ * home, so the answer does not depend on config.json: it is no only under
+ * PI_FAMULUS_NO_INTERCOM (test harnesses that run without the bridge) and on
+ * Windows, where the manager has no bridge.
+ */
+export function messagingAvailable(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return env.PI_FAMULUS_NO_INTERCOM === undefined && platform !== "win32";
+}
+
 export interface IntercomDeps {
-  /** Only literal true enables messaging registration. */
+  /** Whether to register at all: the extension passes messagingAvailable(). Only literal true registers. */
   enabled?: boolean;
   /** The current session's manager client (null before session_start).
    * Unused when a transport is injected directly. */
