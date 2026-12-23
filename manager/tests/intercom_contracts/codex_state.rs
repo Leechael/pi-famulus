@@ -389,7 +389,7 @@ fn codex_fresh_busy_blocks_cached_idle_until_a_real_fresh_idle_observation() {
     let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"codex/thread-first"}));
     fixture.during(1100, || {
         assert_eq!(
-            watcher.ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
+            fixture.connect().ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
                 ["status"],
             "subscribed",
             "cached idle overrode fresh active native turn"
@@ -428,7 +428,7 @@ fn codex_approval_requests_are_passive_needs_user_until_resolved() {
     );
     fixture.during(1100, || {
         assert_eq!(
-            watcher.ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
+            fixture.connect().ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
                 ["status"],
             "subscribed",
             "fresh idle thread/read ignored outstanding approval"
@@ -458,7 +458,7 @@ fn codex_fresh_read_identity_mismatch_cannot_complete_idle_watch_or_claim_exit()
     let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"codex/thread-first"}));
     fixture.during(1100, || {
         assert_eq!(
-            watcher.ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
+            fixture.connect().ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
                 ["status"],
             "subscribed",
             "unavailable identity observation completed an idle watch"

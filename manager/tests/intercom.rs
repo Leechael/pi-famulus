@@ -1618,7 +1618,7 @@ fn idle_is_one_shot_bound_to_watcher_and_not_a_message_receipt() {
     assert_eq!(notice["session_id"], "pi/watcher");
     assert_eq!(notice["from"], "pi/target");
     assert!(notice.get("body").is_none_or(|v| v == ""));
-    let status = watcher.ok(json!({"op":"idle_status","subscription_id":id}));
+    let status = fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}));
     assert_eq!(status["status"], "idle");
     stranger.reject(
         json!({"op":"idle_status","subscription_id":id}),
@@ -1640,7 +1640,7 @@ fn idle_requires_capability_and_explicit_local_watcher() {
     fixture
         .connect()
         .reject(json!({"op":"subscribe_idle","to":"pi/watcher"}), "watcher");
-    watcher.reject(
+    fixture.connect().reject(
         json!({"op":"idle_status","subscription_id":"missing"}),
         "unknown",
     );
@@ -1656,8 +1656,9 @@ fn idle_explicit_unregister_is_exit_but_transport_loss_is_not() {
     drop(target);
     fixture.wait_absent("pi/target");
     watcher.quiet_for(&fixture, IDLE_QUIET_MS);
-    let status =
-        watcher.ok(json!({"op":"idle_status","subscription_id":subscription["subscription_id"]}));
+    let status = fixture
+        .connect()
+        .ok(json!({"op":"idle_status","subscription_id":subscription["subscription_id"]}));
     assert_eq!(status["status"], "subscribed");
     target = fixture.plugin("target", "busy");
     target.ok(json!({"op":"unregister"}));
@@ -1697,7 +1698,7 @@ fn idle_per_watcher_capacity_rejects_fifth_without_evicting_first() {
     watcher.reject(json!({"op":"subscribe_idle","to":"pi/target"}), "capacity");
     for id in ids {
         assert_eq!(
-            watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+            fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
             "subscribed"
         );
     }

@@ -128,7 +128,7 @@ fn pending_idle_expires_at_twelve_hours_and_terminal_reads_do_not_renew_tombston
     let id = subscribed["subscription_id"].clone();
     advance(&fixture, 6 * HOUR);
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed"
     );
     advance(&fixture, 6 * HOUR + 1);
@@ -136,16 +136,16 @@ fn pending_idle_expires_at_twelve_hours_and_terminal_reads_do_not_renew_tombston
     assert_eq!(notice["subscription_id"], id);
     assert_eq!(notice["status"], "expired");
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "expired"
     );
     advance(&fixture, 6 * HOUR);
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "expired"
     );
     advance(&fixture, 6 * HOUR + 1);
-    watcher.reject(json!({"op":"idle_status","subscription_id":id}), "unknown");
+    fixture.connect().reject(json!({"op":"idle_status","subscription_id":id}), "unknown");
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn idle_settle_uses_shared_manual_clock_and_waiting_resets_the_candidate() {
     target.register("target", "idle", &["read_receipts", "idle_state_v1"]);
     advance(&fixture, 500);
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
             ["status"],
         "subscribed"
     );
@@ -169,14 +169,14 @@ fn idle_settle_uses_shared_manual_clock_and_waiting_resets_the_candidate() {
     maintenance_barrier(&fixture);
     advance(&fixture, 749);
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
             ["status"],
         "subscribed",
         "idle candidate survived waiting or fired before 750ms"
     );
     advance(&fixture, 251);
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":subscribed["subscription_id"]}))
             ["status"],
         "idle",
         "750ms settle used wall time rather than the shared manual clock"
