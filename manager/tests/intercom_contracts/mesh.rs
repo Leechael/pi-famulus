@@ -4854,15 +4854,27 @@ fn unauthenticated_dial_does_not_replace_the_link_or_stay_open() {
 
 /// A member whose device key sorts after the root's (`root_first`) or before
 /// it. Of two crossing dials, the one from the smaller key is kept.
+///
+/// The root, whose daemon must not have started, is given a new identity
+/// with every draw as well. Against one root the chance that a member's key
+/// falls on the wanted side is the place of the root's key among all keys,
+/// not one half: one root in a hundred needs more than a hundred members.
+/// With both keys new, a draw is a coin flip.
 fn member_ordered(root: &Fixture, root_first: bool) -> Fixture {
-    loop {
+    const DRAWS: usize = 64;
+    assert!(root.child.is_none(), "the root's daemon has loaded its identity");
+    let name = ready_mesh(root).name;
+    for _ in 0..DRAWS {
         let leaf = Fixture::new();
         join_from(root, &leaf, "leaf");
         redeem_member(root, &leaf);
         if (ready_mesh(root).device.spki() < ready_mesh(&leaf).device.spki()) == root_first {
             return leaf;
         }
+        fs::remove_dir_all(root.root.join("state")).unwrap();
+        provision_root(root, &name);
     }
+    panic!("{DRAWS} pairs of new device keys all sorted the same way (root first: {})", !root_first);
 }
 
 /// The root and a member dial each other. Whichever connection the tie-break
