@@ -1041,18 +1041,8 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
             }
         }
         KeyCode::Char('r') if state.tab == Tab::Network => {
-            let msg = match client::connect_existing(home, &HelloMode::Cli).await {
-                Ok(mut conn) => match conn
-                    .roundtrip::<serde_json::Value>(RequestKind::Intercom {
-                        op: serde_json::json!({"op":"mesh_reconnect"}),
-                    })
-                    .await
-                {
-                    Ok(_) => "mesh & relay reconnect triggered".to_string(),
-                    Err(e) => format!("reconnect failed: {e}"),
-                },
-                Err(e) => format!("reconnect failed: {e}"),
-            };
+            // Ok or Err, it is the line to show: what was asked, or why not.
+            let msg = client::reconnect_messaging(home).await.unwrap_or_else(|why| why);
             state.message = Some(msg);
             state.want_refresh = true;
         }
@@ -1416,6 +1406,25 @@ mod tests {
         assert!(!handle_key(&mut state, key(KeyCode::Char('N')), &home).await.unwrap());
         assert_eq!(state.message.as_deref(), Some("select a running or queued shell"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `r` on the Network tab asks what `mesh reconnect` asks, and shows the
+    /// same line: with no daemon, that there is none.
+    #[tokio::test]
+    async fn the_reconnect_key_says_when_no_daemon_is_running() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-top-reconnect-{}-{}",
+            std::process::id(),
+            crate::proto::now_ms()
+        ));
+        let mut state = TopState::new(1_000, None, None);
+        state.set_tab(Tab::Network);
+        assert!(!handle_key(&mut state, key(KeyCode::Char('r')), &home).await.unwrap());
+        assert_eq!(
+            state.message.as_deref(),
+            Some("pi-famulus daemon is not running; start it with 'pi-famulus serve'")
+        );
+        assert!(!home.exists(), "the key created a home or started a daemon");
     }
 
     #[tokio::test]

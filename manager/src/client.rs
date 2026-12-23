@@ -262,6 +262,51 @@ pub async fn reload_messaging(home: &Path) -> Result<Option<ReloadMessagingOk>, 
     Ok(Some(res))
 }
 
+/// Ask an already-running daemon to dial its mesh peers and relay now
+/// instead of waiting out their backoff: `mesh reconnect`, and `r` on the
+/// Network tab of `top`. `Ok` is the line that says what was asked, `Err`
+/// the one that says why nothing was. Never starts a daemon: one that
+/// starts dials at once.
+pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
+    let mut conn = connect_existing(home, &HelloMode::Cli).await.map_err(|_| {
+        "pi-famulus daemon is not running; start it with 'pi-famulus serve'".to_string()
+    })?;
+    // Read before asking: the request changes these states at once. A
+    // daemon that predates `network_status` still reconnects.
+    let before = conn.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await.ok();
+    conn.roundtrip::<UnitOk>(RequestKind::MessagingReconnect).await.map_err(|error| {
+        // The daemon's sentence says why; its code adds nothing for a reader.
+        let reason = ["E_INTERCOM_DISABLED: ", "E_INTERCOM_UNAVAILABLE: "]
+            .iter()
+            .find_map(|code| error.strip_prefix(code))
+            .unwrap_or(&error);
+        format!("cannot reconnect: {reason}")
+    })?;
+    reconnect_summary(before.as_ref())
+}
+
+/// What an accepted reconnect covers, from the status read just before it.
+/// A mesh that runs with nobody to dial and no relay accepts the request
+/// too: nothing was reconnected, so that is an error like a refusal.
+fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String> {
+    let Some(net) = before else {
+        return Ok("reconnect requested for mesh peers and relay".into());
+    };
+    let mut targets = Vec::new();
+    if !net.peers.is_empty() {
+        let connected = net.peers.iter().filter(|peer| peer.state.starts_with("connected")).count();
+        let plural = if net.peers.len() == 1 { "" } else { "s" };
+        targets.push(format!("{} mesh peer{plural} ({connected} connected)", net.peers.len()));
+    }
+    if let Some(relay) = &net.relay {
+        targets.push(format!("the relay ({})", relay.state));
+    }
+    if targets.is_empty() {
+        return Err("nothing to reconnect: no mesh peers are known and no relay is configured".into());
+    }
+    Ok(format!("reconnect requested for {}", targets.join(" and ")))
+}
+
 /// Connect to a running daemon and say hello; never spawns one.
 pub async fn connect_existing(home: &Path, mode: &HelloMode) -> Result<Conn, String> {
     let sock = lifecycle::socket_path(home);
@@ -1260,6 +1305,40 @@ mod attach_only_tests {
         let _ = std::fs::remove_dir_all(&home);
         assert!(error.contains(NO_DAEMON), "the caller is told why: {error}");
         assert!(!touched, "no home, spawn lock or manager.log is created when nothing may be started");
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::reconnect_summary;
+    use crate::proto::{NetworkStatusOk, PeerDetailStatus, RelayDetailStatus};
+
+    fn status(peers: &[&str], relay: Option<&str>) -> NetworkStatusOk {
+        NetworkStatusOk {
+            peers: peers
+                .iter()
+                .map(|state| PeerDetailStatus { state: state.to_string(), ..Default::default() })
+                .collect(),
+            relay: relay.map(|state| RelayDetailStatus { state: state.into(), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_line_names_the_peers_and_the_relay_a_reconnect_covers() {
+        let line = |peers: &[&str], relay| reconnect_summary(Some(&status(peers, relay)));
+        assert_eq!(line(&["backoff"], None).unwrap(), "reconnect requested for 1 mesh peer (0 connected)");
+        assert_eq!(
+            line(&["connected-outbound", "backoff"], Some("retrying")).unwrap(),
+            "reconnect requested for 2 mesh peers (1 connected) and the relay (retrying)"
+        );
+        assert_eq!(line(&[], Some("connected")).unwrap(), "reconnect requested for the relay (connected)");
+        assert_eq!(
+            line(&[], None).unwrap_err(),
+            "nothing to reconnect: no mesh peers are known and no relay is configured"
+        );
+        // A daemon too old to describe its network still took the request.
+        assert_eq!(reconnect_summary(None).unwrap(), "reconnect requested for mesh peers and relay");
     }
 }
 

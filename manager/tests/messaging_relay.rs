@@ -701,6 +701,94 @@ fn a_configured_socket_that_is_in_use_is_still_a_failure() {
 }
 
 // ---------------------------------------------------------------------------
+// `pi-famulus mesh reconnect` when there is nothing it can reconnect
+// ---------------------------------------------------------------------------
+
+/// `pi-famulus mesh reconnect` in `home`. The home and the runtime directory
+/// are the test's, as they are for its daemon: the command never looks at
+/// this machine's own bridge.
+fn mesh_reconnect(home: &Home, runtime: &str) -> CliOut {
+    let dir = home.path.to_string_lossy().into_owned();
+    run_cli_env(
+        &home.path,
+        &["mesh", "reconnect"],
+        Duration::from_secs(15),
+        &[("HOME", &dir), ("XDG_RUNTIME_DIR", runtime)],
+    )
+}
+
+/// What the command printed and how it ended.
+fn outcome(out: &CliOut) -> (Option<i32>, &str, &str) {
+    (out.status.code(), out.stdout.as_str(), out.stderr.as_str())
+}
+
+/// No daemon: the command says so, fails, and starts none. A daemon that
+/// starts dials at once, so there would be nothing left to ask it.
+#[test]
+fn mesh_reconnect_without_a_daemon_says_so_and_starts_none() {
+    let home = bridge_home("rc-none", json!({}));
+    let out = mesh_reconnect(&home, &runtime_dir(&home));
+    assert_eq!(
+        outcome(&out),
+        (Some(1), "", "pi-famulus: pi-famulus daemon is not running; start it with 'pi-famulus serve'\n")
+    );
+    assert!(home.pidfile_pid().is_none() && !home.reachable(), "the command started a daemon");
+}
+
+/// A daemon with nothing to reconnect refuses. The command passes its reason
+/// on in words and fails, as `mesh leave` does outside a mesh.
+#[test]
+fn mesh_reconnect_says_why_there_is_nothing_to_reconnect() {
+    let cases = [
+        ("rc-nomesh", json!({}), &[][..], "mesh is inactive; there is nothing to reconnect"),
+        (
+            "rc-local",
+            json!({"localOnly": true}),
+            &[][..],
+            "messaging is local-only; there is no mesh to reconnect",
+        ),
+        ("rc-off", json!({}), &[("PI_FAMULUS_NO_INTERCOM", "1")][..], "disabled by PI_FAMULUS_NO_INTERCOM"),
+    ];
+    for (name, messaging, env, reason) in cases {
+        let home = bridge_home(name, messaging);
+        let _daemon = start_daemon(&home, env);
+        // The manager answers a hello once its bridge has started or declined to.
+        let _ready = status_conn(&home);
+        let out = mesh_reconnect(&home, &runtime_dir(&home));
+        let said = format!("pi-famulus: cannot reconnect: {reason}\n");
+        assert_eq!(outcome(&out), (Some(1), "", said.as_str()), "{name}");
+    }
+}
+
+/// In a home whose bridge another home runs, the command asks its own
+/// manager, which says who has the bridge. It does not reach the other
+/// home's bridge through the socket the two homes share.
+#[test]
+fn mesh_reconnect_in_a_home_without_the_bridge_says_another_home_runs_it() {
+    let first = empty_home("rc-home1");
+    let second = empty_home("rc-home2");
+    let runtime = runtime_dir(&first);
+    let _first_daemon = start_daemon(&first, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut one = current_session(&first, "one-session");
+    assert_eq!(register(&mut one, "one-session", "one")["ok"], true);
+    let _second_daemon = start_daemon(&second, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut two = current_session(&second, "two-session");
+    let refused = register(&mut two, "two-session", "two");
+    assert!(
+        refused["error"]["message"].as_str().is_some_and(|m| m.contains(BRIDGE_ELSEWHERE)),
+        "{refused}"
+    );
+
+    let out = mesh_reconnect(&second, &runtime);
+    let said = format!(
+        "pi-famulus: cannot reconnect: {BRIDGE_ELSEWHERE}; this home gets it when that one stops\n"
+    );
+    assert_eq!(outcome(&out), (Some(1), "", said.as_str()));
+    // The home that has the bridge is not disturbed.
+    assert_eq!(intercom(&mut one, json!({"op":"list"}))["ok"], true);
+}
+
+// ---------------------------------------------------------------------------
 // A leftover `enabled: false`
 // ---------------------------------------------------------------------------
 
