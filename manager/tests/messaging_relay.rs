@@ -144,6 +144,27 @@ fn listed(list: &Value, id: &str) -> bool {
         .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
 }
 
+/// One op over the bridge's own socket, the way the CLI and a webhook's
+/// local adapter send it.
+fn bridge_op(home: &Home, mut op: Value) -> Value {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(home.path.join("i.sock"))
+        .expect("connect to the bridge socket");
+    stream.set_read_timeout(Some(FRAME_WAIT)).unwrap();
+    op["id"] = json!("op");
+    writeln!(stream, "{op}").unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("a reply from the bridge");
+        assert_ne!(read, 0, "the bridge closed the connection");
+        let reply: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        if reply["id"] == "op" {
+            return reply;
+        }
+    }
+}
+
 /// The lifecycle every messaging change must keep: a home starts the bridge,
 /// two sessions on the machine register, one sends, the other receives and
 /// acknowledges. `localOnly` needs no mesh and no relay.
@@ -412,6 +433,76 @@ fn message_prints_the_latest_delivery_status_of_a_sent_message() {
         "{}",
         out.stderr
     );
+}
+
+/// Most statuses live in the daemon's memory and go with it. A message
+/// that a webhook endpoint posts into a session is recorded in the endpoint
+/// ledger on disk instead, so `message <id>` still answers for it after the
+/// daemon restarts, when the status of an ordinary message is gone.
+#[test]
+fn message_still_answers_for_a_webhook_message_after_the_daemon_restarts() {
+    const SECRET: &str = "status-after-restart-test-secret";
+    let home = bridge_home(
+        "msgdisk",
+        json!({
+            "localOnly": true,
+            "endpoints": [{"name": "alerts", "url": "http://127.0.0.1:9/hook", "secret": SECRET}],
+        }),
+    );
+    let mut daemon = start_daemon(&home, &[]);
+    let mut bob = session(&home, "bob-session");
+    assert_eq!(register(&mut bob, "bob-session", "bob")["ok"], true);
+
+    // An ordinary message, for contrast.
+    let out = run_cli(&home.path, &["send", "pi/bob-session", "ping"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let ordinary = out.stdout.split_whitespace().next().expect("a message id").to_string();
+    assert_eq!(frame(&mut bob, "deliver")["message_id"], ordinary.as_str());
+
+    // The webhook's adapter posts into the session over the bridge socket.
+    let posted = bridge_op(
+        &home,
+        json!({"op":"endpoint_ingress","endpoint":"webhook/alerts","secret":SECRET,
+            "to":"pi/bob-session","body":"disk is full"}),
+    );
+    assert_eq!(posted["ok"], true, "{posted}");
+    assert_eq!(posted["status"], "delivered", "{posted}");
+    let id = posted["message_id"].as_str().expect("a message id").to_string();
+    let deliver = bob
+        .wait_event(FRAME_WAIT, |event| {
+            event["event"] == "intercom" && event["frame"]["message_id"] == id.as_str()
+        })
+        .unwrap_or_else(|| panic!("the post never reached the session: {:?}", bob.events))["frame"]
+        .clone();
+    assert_eq!(deliver["body"], "disk is full", "{deliver}");
+    let read = intercom(&mut bob, json!({"op":"receipt","message_id":id,"status":"read"}));
+    assert_eq!(read["ok"], true, "{read}");
+
+    let answer = format!("{id} read last_hop=unencrypted\n");
+    let out = run_cli(&home.path, &["message", &id], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, answer, "{}", out.stderr);
+    let out = run_cli(&home.path, &["message", &ordinary], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+
+    // The daemon stops and a new one starts on the same home.
+    drop(bob);
+    let out = run_cli(&home.path, &["shutdown"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert!(
+        wait_child(&mut daemon, Duration::from_secs(20)).is_some(),
+        "the daemon did not stop"
+    );
+    let _daemon = start_daemon(&home, &[]);
+    let mut bob = session(&home, "bob-session");
+    assert_eq!(register(&mut bob, "bob-session", "bob")["ok"], true);
+
+    let out = run_cli(&home.path, &["message", &id], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, answer, "{}", out.stderr);
+    let out = run_cli(&home.path, &["message", &ordinary], Duration::from_secs(15));
+    assert_eq!(out.status.code(), Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("unknown message id"), "{}", out.stderr);
 }
 
 // ---------------------------------------------------------------------------
