@@ -336,7 +336,8 @@ fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
     let mut manager = manager_status_connection(&leaf);
     let status = manager.request_ok(json!({"type":"status"}));
     assert_eq!(status["messaging"]["state"], "active", "{status}");
-    assert_eq!(status["messaging"]["name"], "fixture-host", "{status}");
+    // In a mesh a machine goes by its device name, not by `messaging.name`.
+    assert_eq!(status["messaging"]["name"], "leaf", "{status}");
     assert_eq!(status["messaging"]["connected_peers"], 1, "{status}");
     let bridge = daemon_status(&leaf);
     for removed in ["relay", "relay_error", "relay_retry_at", "relay_conflicts", "server"] {
@@ -6809,4 +6810,99 @@ fn a_label_this_machine_shares_with_a_peer_selects_the_peer() {
     }
     // This machine's own sessions are then reached by its identity.
     assert_eq!(agents_on(&fixture, "alpha@host"), ["pi/here"]);
+}
+
+// What a machine is called. In a mesh it is the device name it has there,
+// which is also what the other machines call it; `messaging.name` and the
+// hostname name a machine that is in no mesh.
+
+/// What `mesh status` says after `identity:`.
+fn identity_line(fixture: &Fixture) -> String {
+    let (ok, stdout, stderr) = run_cli(fixture, &["mesh", "status"]);
+    assert!(ok, "mesh status failed: {stderr}");
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("identity: "))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The names `status --json` gives this machine: in the daemon's summary and
+/// in its network report.
+fn status_names(fixture: &Fixture) -> [Value; 2] {
+    let (ok, stdout, stderr) = run_cli(fixture, &["status", "--json"]);
+    assert!(ok, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    [status["messaging"]["name"].clone(), status["network"]["name"].clone()]
+}
+
+#[test]
+fn a_machine_that_leaves_its_mesh_goes_by_its_configured_name_again() {
+    let configured = [json!("fixture-host"), json!("fixture-host")];
+    // Whether the daemon is told to start its bridge anew, as `mesh leave`
+    // tells it, or only finds the identity gone.
+    for told in [true, false] {
+        let mut root = Fixture::new();
+        provision_root(&root, "atlas");
+        configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+        root.start();
+        wait_listening(&root);
+        assert_eq!(status_names(&root), [json!("atlas"), json!("atlas")]);
+        if told {
+            let (ok, _, stderr) = run_cli(&root, &["mesh", "leave", "--yes", "--forget-root"]);
+            assert!(ok, "{stderr}");
+        } else {
+            leave(&mesh_home(&root), true, true, false).unwrap();
+        }
+        let deadline = root.deadline(TIMEOUT);
+        while status_names(&root) != configured {
+            assert!(
+                deadline.alive(),
+                "the machine kept its mesh name after leaving (told {told}): {:?}",
+                status_names(&root)
+            );
+            root.tick_within(&deadline);
+        }
+        let (ok, stdout, stderr) = run_cli(&root, &["status", "--tools", "--json"]);
+        assert!(ok, "{stderr}");
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["name"], "fixture-host", "{report}");
+    }
+}
+
+#[test]
+fn mesh_status_names_this_machine_by_its_device_name() {
+    // Every fixture sets `messaging.name` to `fixture-host`.
+    let [root, beta, _gamma] = named_mesh(["atlas", "beta", "gamma"]);
+    let line = identity_line(&root);
+    assert!(line.starts_with("atlas (root, fp="), "{line}");
+    let line = identity_line(&beta);
+    assert!(line.starts_with("beta (member, fp="), "{line}");
+    let (ok, stdout, stderr) = run_cli(&beta, &["status", "--json"]);
+    assert!(ok, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["messaging"]["name"], "beta", "{status}");
+    assert_eq!(status["network"]["name"], "beta", "{status}");
+    let (ok, stdout, stderr) = run_cli(&beta, &["status", "--tools", "--json"]);
+    assert!(ok, "{stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["name"], "beta", "{report}");
+    // A machine that is in no mesh keeps the name it is configured with.
+    let mut alone = Fixture::new();
+    alone.start();
+    let (ok, stdout, stderr) = run_cli(&alone, &["status", "--json"]);
+    assert!(ok, "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["messaging"]["name"], "fixture-host", "{status}");
+    assert_eq!(status["network"]["name"], "fixture-host", "{status}");
+    // Nor is a machine named after a mesh it holds an identity for and
+    // keeps out of with `localOnly`, whether its daemon runs or not.
+    let mut apart = Fixture::new();
+    provision_root(&apart, "omega");
+    let (ok, stdout, stderr) = run_cli(&apart, &["mesh", "status", "--json"]);
+    assert!(ok, "{stderr}");
+    let offline: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(offline["name"], "fixture-host", "{offline}");
+    apart.start();
+    assert_eq!(status_names(&apart), [json!("fixture-host"), json!("fixture-host")]);
 }

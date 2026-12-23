@@ -783,6 +783,7 @@ pub struct MessagingStatus {
     /// mesh peers configured: its sessions message each other, and
     /// `mesh_state` says `inactive`.
     pub state: String,
+    /// This machine's device name in the mesh it is part of; outside one,
     /// `messaging.name`, or the hostname when it is unset.
     #[serde(default)]
     pub name: String,

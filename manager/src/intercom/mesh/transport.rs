@@ -148,10 +148,7 @@ impl MeshLive {
     /// This device's label as its mesh peers show it; empty outside a mesh.
     pub(in crate::intercom) fn local_label(&self) -> String {
         let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
-        local.map_or_else(String::new, |local| {
-            let name = sanitise_label(local.name());
-            if name.is_empty() { fingerprint(local.device_spki())[..8].to_string() } else { name }
-        })
+        local.map_or_else(String::new, |local| device_label(local.name(), local.device_spki()))
     }
 
     fn allocate_generation(&mut self) -> u64 {
@@ -328,6 +325,8 @@ fn set_inactive(rt: &Shared, reason: &str) {
     state.mesh.reason = reason.into();
     state.mesh.listener = "unbound".into();
     state.mesh.live_sockets = 0;
+    // The machine takes no part in a mesh now, and is no longer named by one.
+    state.mesh.live_identity = None;
     links_ended(&mut state.mesh.peers, None);
 }
 
@@ -3788,6 +3787,12 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
+}
+
+/// A device's label as the other machines of its mesh show it.
+pub(in crate::intercom) fn device_label(name: &str, device_spki: &[u8]) -> String {
+    let name = sanitise_label(name);
+    if name.is_empty() { fingerprint(device_spki)[..8].to_string() } else { name }
 }
 
 fn sanitise_label(name: &str) -> String {
