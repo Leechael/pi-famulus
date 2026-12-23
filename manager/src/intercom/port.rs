@@ -355,15 +355,7 @@ impl Port {
                         self.rt.record_status(&mid, &status, true);
                         status
                     }
-                    Ok(_) => {
-                        self.rt.record(
-                            "error",
-                            &mid,
-                            &id,
-                            "protocol error: invalid inbound acknowledgement",
-                        );
-                        "unknown".into()
-                    }
+                    Ok(_) => "unknown".into(),
                     Err(error) => {
                         let status = if error.contains("not connected") {
                             "unavailable"
@@ -371,7 +363,6 @@ impl Port {
                             "unknown"
                         };
                         self.rt.record_status(&mid, status, true);
-                        self.rt.record("error", &mid, &id, &error);
                         status.into()
                     }
                 };

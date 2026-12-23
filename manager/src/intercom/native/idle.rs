@@ -1585,8 +1585,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: std::collections::VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: std::collections::HashSet::new(),
                 aliases: HashMap::new(),

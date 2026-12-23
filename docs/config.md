@@ -60,6 +60,8 @@ An `enabled` key left in a `config.json` written for an earlier version is accep
 
 `server`, `token` and `tlsInsecure` are left over the same way. They configured the hosted relay that earlier versions enrolled with. That client is gone, so the three keys are accepted and ignored, and nothing dials the server they name. `pi-famulus status --tools --json` lists the ones that are set (a non-empty `server` or `token`, `"tlsInsecure": true`) in `"legacyRelayIgnored"`, and the daemon logs `leftover relay settings ignored` with their names when the bridge starts. `pi-famulus doctor` does not mention them. Nothing rewrites the file; delete the keys to end the report. Other machines are reached through the mesh or the `relay` section.
 
+`eventLogSize` is left over too. It capped an in-memory log of bridge events that no command could read, and that log is gone. The key is still parsed as a non-negative integer and is otherwise ignored. `pi-famulus doctor` warns that it is set, `pi-famulus status --tools --json` reports `"legacyEventLogSizeIgnored": true`, and the daemon logs `messaging.eventLogSize ignored` when the bridge starts. Nothing rewrites the file; delete the key to end the report. `/famulus` no longer offers the setting.
+
 The daemon runs no messaging bridge on Windows, and the plugin registers no messaging there.
 
 `PI_FAMULUS_NO_INTERCOM` is for test harnesses that start managers or pi sessions which must stay out of messaging. While it is present in the daemon's environment the daemon starts no bridge: it binds no bridge socket, writes no messaging state and answers messaging requests with `E_INTERCOM_DISABLED`. While it is present in pi's environment the plugin registers no messaging tools, commands, prompts or completion. Other messaging settings have no environment-variable or alternate-file overrides. Daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
@@ -75,7 +77,6 @@ The daemon runs no messaging bridge on Windows, and the plugin registers no mess
     "mcpAllowNonLoopback": false,
     "remoteMessages": "allow",
     "localOnly": false,
-    "eventLogSize": 4096,
     "endpoints": [],
     "mesh": {
       "listen": "",
@@ -97,7 +98,7 @@ The daemon runs no messaging bridge on Windows, and the plugin registers no mess
 | `mcpAllowNonLoopback` | `false` | Explicitly permit a non-loopback MCP listener. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
 | `localOnly` | `false` | Use only local sessions; no mesh listen or dial. |
-| `eventLogSize` | `4096` | Maximum retained bridge event-log entries. |
+| `eventLogSize` | leftover | Accepted on parse and ignored: the bridge keeps no event log. `pi-famulus doctor` warns when it is set and `pi-famulus status --tools --json` reports `"legacyEventLogSizeIgnored": true`. |
 | `endpoints` | `[]` | Webhook endpoint objects. |
 | `mesh` | auto when keys exist | Mesh networking. Auto-starts once local identity exists under `stateDir/mesh/`. Use `pi-famulus reload` (or `pi-famulus config set ...`) to hot-reload without restarting the daemon. |
 | `mesh.listen` | `0.0.0.0:7447` | `host:port` to accept mesh connections. Use brackets around IPv6 addresses, e.g. `[::1]:7447`. Empty means dial only; port conflicts return an explicit error. |

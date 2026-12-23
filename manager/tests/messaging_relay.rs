@@ -322,6 +322,7 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
     let out = run_cli(&clean.path, &["doctor"], Duration::from_secs(15));
     assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
     assert!(!unused(&out), "{}", out.stdout);
+    assert!(!out.stdout.contains("eventLogSize"), "{}", out.stdout);
     assert!(out.stdout.contains("ok    messaging config: "), "{}", out.stdout);
 
     // `true` does nothing. `false` is not a switch either: it is read as
@@ -363,6 +364,7 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
     assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
     let report: Value = serde_json::from_str(&out.stdout).unwrap();
     assert!(report.get("legacyEnabledIgnored").is_none(), "{report}");
+    assert!(report.get("legacyEventLogSizeIgnored").is_none(), "{report}");
     drop(clean_daemon);
 }
 
@@ -460,19 +462,23 @@ fn a_config_with_every_leftover_key_loads_runs_the_bridge_and_is_reported() {
     let out = doctor(&home);
     assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
     assert!(out.stdout.contains("ok    messaging config: "), "{}", out.stdout);
-    assert!(
-        out.stdout
-            .lines()
-            .any(|line| line.starts_with("warn  messaging config: \"enabled\"") && line.contains("ignored")),
-        "{}",
-        out.stdout
-    );
+    for key in ["enabled", "eventLogSize"] {
+        let warning = format!("warn  messaging config: \"{key}\"");
+        assert!(
+            out.stdout
+                .lines()
+                .any(|line| line.starts_with(&warning) && line.contains("ignored")),
+            "{key}: {}",
+            out.stdout
+        );
+    }
 
     let out = run_cli(&home.path, &["status", "--tools", "--json"], Duration::from_secs(15));
     assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
     let report: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.stdout));
     assert_eq!(report["legacyRelayIgnored"], json!(["server", "token", "tlsInsecure"]), "{report}");
     assert_eq!(report["legacyEnabledIgnored"], true, "{report}");
+    assert_eq!(report["legacyEventLogSizeIgnored"], true, "{report}");
 
     assert_eq!(fs::read_to_string(home.path.join("config.json")).unwrap(), written);
 }

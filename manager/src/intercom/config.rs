@@ -28,7 +28,11 @@ pub struct Config {
     pub mcp_allow_non_loopback: bool,
     pub remote_messages: String,
     pub local_only: bool,
-    pub event_log_size: usize,
+    /// The size of the bridge's former in-memory event log. Accepted so that
+    /// a config.json written for it still loads, and never read (see
+    /// [`Config::leftover_event_log_size`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_log_size: Option<usize>,
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshConfig>,
@@ -273,7 +277,7 @@ impl Default for Config {
             mcp_allow_non_loopback: false,
             remote_messages: "allow".into(),
             local_only: false,
-            event_log_size: 4096,
+            event_log_size: None,
             endpoints: Vec::new(),
             mesh: None,
             relay: None,
@@ -391,6 +395,12 @@ impl Config {
     /// `doctor` and the bridge's status report say what each one does.
     pub fn leftover_enabled(&self) -> Option<bool> {
         self.enabled
+    }
+
+    /// Whether an `eventLogSize` is left in the file. The bridge keeps no
+    /// event log; `doctor` and the bridge's status report say so.
+    pub fn leftover_event_log_size(&self) -> bool {
+        self.event_log_size.is_some()
     }
 
     pub fn effective_mesh_listen(&self) -> &str {
@@ -1096,6 +1106,18 @@ mod tests {
             assert!(config.leftover_relay_keys().is_empty(), "{value}");
         }
         assert!(Config::default().leftover_enabled().is_none());
+    }
+
+    #[test]
+    fn an_event_log_size_is_accepted_and_reported_as_leftover() {
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"eventLogSize": 4096})).unwrap();
+        assert!(config.leftover_event_log_size());
+        assert!(config.leftover_enabled().is_none());
+        assert!(config.leftover_relay_keys().is_empty());
+        assert!(!Config::default().leftover_event_log_size());
+        let written = serde_json::to_value(Config::default()).unwrap();
+        assert!(written.get("eventLogSize").is_none(), "{written}");
     }
 
     #[test]

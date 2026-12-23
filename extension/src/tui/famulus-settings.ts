@@ -116,7 +116,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       { path: ["messaging", "mcpAllowNonLoopback"], kind: "bool", default: "false", description: "Permit a non-loopback MCP listener (needs mcpToken)." },
       { path: ["messaging", "sock"], kind: "text", default: "default", description: "Local bridge socket path." },
       { path: ["messaging", "stateDir"], kind: "text", default: "~/.pi/agent/pi-famulus/messaging", description: "Device identity and bridge state directory." },
-      int(["messaging", "eventLogSize"], "4096", "Maximum retained bridge event-log entries."),
     ],
   },
 ];

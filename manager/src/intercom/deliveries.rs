@@ -845,8 +845,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: HashSet::new(),
                 aliases: HashMap::new(),

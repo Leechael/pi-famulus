@@ -732,7 +732,6 @@ impl Runtime {
         };
         if kind == "idle_notice" {
             if let Err(error) = result {
-                self.record("error", "", str_field(&frame, "from"), &error);
                 if !str_field(&frame, "id").is_empty() {
                     return Some(
                         json!({"type":"error","id":frame["id"],"code":"unavailable","message":error}),
@@ -1012,8 +1011,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: HashSet::new(),
                 aliases: HashMap::new(),

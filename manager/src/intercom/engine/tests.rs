@@ -13,7 +13,7 @@ fn transport_runtime(cfg: Config) -> Shared {
 }
 pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
     use std::{
-        collections::{HashMap, HashSet, VecDeque},
+        collections::{HashMap, HashSet},
         sync::Mutex,
     };
     let rt = Arc::new(Runtime {
@@ -43,8 +43,6 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
             idle_stable: HashMap::new(),
             next_epoch: 0,
             next_conn: 0,
-            events: VecDeque::new(),
-            seq: 0,
             links: Default::default(),
             port_conns: std::collections::HashSet::new(),
             aliases: HashMap::new(),

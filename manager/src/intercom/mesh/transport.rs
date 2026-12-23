@@ -3513,7 +3513,6 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
-    rt.record("receipt", mid, reporter, status);
 }
 
 fn sanitise_label(name: &str) -> String {
@@ -3722,7 +3721,7 @@ mod tests {
     }
 
     fn runtime() -> Shared {
-        use std::collections::{HashMap, HashSet, VecDeque};
+        use std::collections::{HashMap, HashSet};
         Arc::new(Runtime {
             persistence: Default::default(),
             cfg: Config::default(),
@@ -3750,8 +3749,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: HashSet::new(),
                 aliases: HashMap::new(),
@@ -4241,10 +4238,6 @@ mod tests {
                 })).await;
                 let state = rt.state.lock().unwrap();
                 assert_eq!(state.messages["mid"].status, status, "origin={origin:?}");
-                let event = state.events.back().expect("receipt event missing");
-                assert_eq!(event["kind"], "receipt");
-                assert_eq!(event["message_id"], "mid");
-                assert_eq!(event["status"], status);
             }
         }
     }

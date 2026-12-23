@@ -77,7 +77,7 @@ The messaging bridge reads only the `messaging` object in this same file. Messag
 | `mcpAllowNonLoopback` | `false` | Permit a non-loopback MCP listener. Also requires a non-empty `mcpToken`. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
 | `localOnly` | `false` | Local sessions only; no mesh or relay. |
-| `eventLogSize` | `4096` | Maximum retained bridge events. |
+| `eventLogSize` | leftover | Parsed and ignored: the bridge keeps no event log. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEventLogSizeIgnored": true`. |
 | `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), `auth` (default `"hmac"`), and `relayPlaintext` (default `false`). Secret-bearing webhooks require HTTPS or a loopback URL. |
 | `mesh.listen` | `0.0.0.0:7447` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |
 | `mesh.lanDiscovery` | `true` | Broadcast and listen for LAN peers on UDP `239.255.74.47:7447`. |
