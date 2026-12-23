@@ -4179,6 +4179,33 @@ fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
     }
 }
 
+/// Waits, without stepping the clock, until the daemon has a timer `label`
+/// with exactly `due_in_ms` of daemon time left. A task arms its timers anew
+/// each time it wakes, so the timer shows once the task has caught up with
+/// the last step.
+fn wait_timer(fixture: &Fixture, label: &str, due_in_ms: u64) {
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        let state =
+            common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+        let armed = state["pending"]
+            .as_array()
+            .is_some_and(|pending| {
+                pending
+                    .iter()
+                    .any(|timer| timer["label"] == label && timer["due_in_ms"] == due_in_ms)
+            });
+        if armed {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {label} timer due in {due_in_ms}ms: {state}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -5001,14 +5028,27 @@ fn ping_timeout_closes_the_link() {
     let addr = wait_listening(&root);
     let local = local_identity(&leaf);
     let established = dial_addr(local, &addr, 0).unwrap();
-    wait_peer_state(&root, "connected");
+    // The link's session works in real time and only this test moves the
+    // clock. Before each stretch of steps the test waits, without stepping,
+    // until the session has armed the timer the stretch ends at, so the ping
+    // goes out and the link closes at a known daemon time.
+    wait_peer_state_wall(&root, "connected");
     let _hold = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(90));
         drop(established);
     });
+    // The first ping is due one interval after the session started.
+    wait_timer(&root, "intercom-mesh-ping", PING_INTERVAL_MS);
     root.let_pass(PING_INTERVAL_MS);
-    root.let_pass(PONG_WAIT_MS + 250);
-    wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+    // It went out when it was due: the peer has the whole wait to answer.
+    wait_timer(&root, "intercom-mesh-pong", PONG_WAIT_MS);
+    root.let_pass(PONG_WAIT_MS - 250);
+    wait_timer(&root, "intercom-mesh-pong", 250);
+    let status = daemon_status(&root);
+    assert_eq!(status["mesh"]["liveSockets"], 1, "closed before the pong was overdue: {status}");
+    // The peer never answered: the link closes as the wait ends.
+    root.let_pass(250);
+    wait_peer_state_wall(&root, "disconnected");
 }
 
 #[test]
