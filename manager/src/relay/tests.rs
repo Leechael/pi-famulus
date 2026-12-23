@@ -851,7 +851,7 @@ async fn relay_delayed_pre_ready_request_preserves_incumbent() {
 #[tokio::test]
 async fn relay_disconnect_fences_store_lease_when_replacement_holds_principal_slot() {
     timeout(TEST_LIMIT, async {
-        let fixture = Fixture::start().await;
+        let mut fixture = Fixture::start().await;
         let mut incumbent = fixture.admit().await;
         assert_eq!(fixture.generation_and_online(), (1, 1));
 
@@ -878,13 +878,16 @@ async fn relay_disconnect_fences_store_lease_when_replacement_holds_principal_sl
             .await
             .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
 
-        timeout(Duration::from_secs(1), async {
-            while fixture.generation_and_online().1 != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("incumbent lease remained online after replacement failed");
+        // Both connections end, the incumbent's after its cleanup. The durable
+        // part of that has no limit of its own, only the one of this test.
+        for _ in 0..2 {
+            while fixture.events.recv().await != Some(Phase::ConnectionEnded) {}
+        }
+        assert_eq!(
+            fixture.generation_and_online().1,
+            0,
+            "incumbent lease remained online after replacement failed"
+        );
         fixture.stop().await;
     })
     .await
