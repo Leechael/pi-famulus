@@ -1044,6 +1044,23 @@ impl Runtime {
         relay_link::merge(self, &mut rows);
         rows
     }
+    /// The machines a command can name besides the owners of listed
+    /// sessions: this one (`local`, and `label`, its device name in the mesh,
+    /// empty outside one) and every mesh peer the daemon can route to,
+    /// whether or not it has sessions.
+    pub(super) fn machines(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        let peers: Vec<Value> = state
+            .links
+            .mesh_identity_rows()
+            .into_iter()
+            .filter_map(|(id, _, fingerprint)| {
+                let label = &state.links.try_get(id)?.mesh_label;
+                (!label.is_empty()).then(|| json!({"label":label,"fingerprint":fingerprint}))
+            })
+            .collect();
+        json!({"local":self.machine,"label":state.mesh.local_label(),"peers":peers})
+    }
     pub fn local_agent(&self, row: &Value) -> bool {
         (str_field(row, "machine_id").is_empty() || str_field(row, "machine_id") == self.machine)
             && row["all"] != true

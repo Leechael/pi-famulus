@@ -211,6 +211,11 @@ impl LocalIdentity {
         self.device.spki()
     }
 
+    /// The device name in this identity's credential.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn root_spki(&self) -> &[u8] {
         &self.root_spki
     }
