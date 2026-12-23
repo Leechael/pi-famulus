@@ -580,7 +580,7 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = super::peers::upsert_runtime_peer_addr(&state_dir, "", "", &peer_addr, "lan", now_ms);
                             }).await;
-                            peers_wake.notify_waiters();
+                            peers_wake.notify_one();
                         }
                     }
                 }
@@ -2900,7 +2900,11 @@ async fn handle_mesh_endpoints(
     let fp = peer_fp.to_string();
     let name = peer_name.to_string();
     let remote_ip_str = remote_ip.map(|ip| ip.to_string());
-    let changed = tokio::task::spawn_blocking(move || {
+    let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+    // The link can end while this is written, and this task ends with it.
+    // The write is finished all the same, so it is the write that tells the
+    // mesh loop: dialers are started for the addresses that are in the book.
+    let _ = tokio::task::spawn_blocking(move || {
         let mut any = false;
         if !peer_addrs.is_empty() {
             let _ = super::peers::record_connected(
@@ -2920,13 +2924,11 @@ async fn handle_mesh_endpoints(
                 any = true;
             }
         }
-        any
+        if any {
+            peers_wake.notify_one();
+        }
     })
-    .await
-    .unwrap_or(false);
-    if changed {
-        rt.state.lock().unwrap().mesh.peers_wake.notify_waiters();
-    }
+    .await;
 }
 
 fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
@@ -3870,6 +3872,123 @@ mod tests {
         super::super::commands::create(&rt.cfg, Some("root"), rt.clock.now_ms()).unwrap();
         let local = super::load_snapshot(&rt.cfg).local.unwrap();
         (rt, local, temp)
+    }
+
+    /// A link can end while the addresses its peer reported are being written
+    /// to the peer book, and the task that handles the frame ends with it.
+    /// The write is finished all the same, so the addresses have to be dialled.
+    #[tokio::test]
+    async fn addresses_recorded_while_their_link_ends_are_still_dialled() {
+        let (rt, local, temp) = root_runtime();
+        let work = new_work(&rt);
+        let castle = "c".repeat(64);
+        let frame = super::json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": ["127.0.0.1:1"], "known": []});
+        // The mesh loop waits to be told that the peer book has changed.
+        let wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+        let told = wake.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        // Every writer of the peer book takes this lock first. Held here, it
+        // keeps the frame's addresses from being written until the link has
+        // ended, however the threads of this test are scheduled.
+        let book_lock = super::identity::sibling_lock_path(&temp.join("mesh"), "peers").unwrap();
+        let book_lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(book_lock).unwrap();
+        book_lock.lock().unwrap();
+        {
+            let from = Some(std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+            let handling = super::handle_mesh_endpoints(&rt, &castle, "castle", from, frame);
+            tokio::pin!(handling);
+            assert!(futures_util::poll!(handling.as_mut()).is_pending(), "the frame is handled up to the write");
+            // The link ends here: nothing waits for the write any more.
+        }
+        book_lock.unlock().unwrap();
+        let recorded = || super::super::peers::load_peers(&temp).peers.iter().any(|peer| peer.fingerprint == castle);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !recorded() {
+            assert!(std::time::Instant::now() < deadline, "the address was never written to the peer book");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), told).await.is_ok(),
+            "the address is in the peer book, and the mesh loop was never told"
+        );
+        // Told, the loop starts a dialer for every address in the book.
+        let mut dialers = std::collections::HashMap::new();
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        assert!(dialers.contains_key("127.0.0.1:1"), "{:?}", dialers.keys());
+        for (_, task) in dialers {
+            task.abort();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Word of a change in the peer book reaches the mesh loop while it is
+    /// busy with something else, here its check of the identity files. The
+    /// loop has to start the dialers for the new addresses when it is done
+    /// with that: nothing tells it a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_book_change_is_not_missed_while_the_mesh_loop_is_busy() {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()), ..Default::default()
+        });
+        rt.state.lock().unwrap().mesh.stamp = super::mesh_dir_stamp(local.identity_dir());
+        let work = new_work(&rt);
+        let runner = tokio::spawn({
+            let (rt, local, work) = (rt.clone(), local.clone(), work.clone());
+            async move { super::run(rt, local, &work).await }
+        });
+        let manual = clock.manual().unwrap();
+        let waiting = || manual.status().pending.iter().any(|timer| timer.label == "intercom-mesh-stamp");
+        let dialled = |address: &str| rt.state.lock().unwrap().mesh.peers.iter().any(|peer| peer.address == address);
+        let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+        let castle = "c".repeat(64);
+        // Once told by a link that reports an address, once by a request to reconnect.
+        for address in ["127.0.0.1:1", "127.0.0.1:2"] {
+            wait_for(|| waiting().then_some(())).await;
+            // The loop checks the identity files under this lock. Another
+            // thread takes it, and the loop is let out of its wait: it stands
+            // at the lock, with its own handle on it, and waits for nothing.
+            let handles = Arc::strong_count(&gate);
+            let (let_go, held) = std::sync::mpsc::channel::<()>();
+            let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn({
+                let gate = gate.clone();
+                move || {
+                    let _gate = gate.lock().unwrap();
+                    locked.send(()).unwrap();
+                    let _ = held.recv();
+                }
+            });
+            wait_for(|| is_locked.try_recv().ok()).await;
+            manual.advance(250);
+            wait_for(|| (Arc::strong_count(&gate) == handles + 2).then_some(())).await;
+
+            if address.ends_with(":1") {
+                let from = Some(std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+                let frame = super::json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": [address], "known": []});
+                super::handle_mesh_endpoints(&rt, &castle, "castle", from, frame).await;
+            } else {
+                super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2).unwrap();
+                rt.mesh_reconnect_now();
+            }
+            assert!(!dialled(address), "the loop is busy: it cannot have started a dialer yet");
+
+            let_go.send(()).unwrap();
+            holder.join().unwrap();
+            let started = tokio::time::timeout(Duration::from_secs(5), async {
+                while !dialled(address) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(started.await.is_ok(), "{address} is in the peer book, and the mesh loop never started a dialer for it");
+        }
+        rt.stop.send(true).unwrap();
+        runner.await.unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

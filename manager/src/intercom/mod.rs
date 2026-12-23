@@ -780,7 +780,7 @@ impl Runtime {
             state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
             (state.mesh.wake.clone(), state.mesh.peers_wake.clone())
         };
-        peers_wake.notify_waiters();
+        peers_wake.notify_one();
         wake.notify_waiters();
     }
 
