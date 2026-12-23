@@ -7044,3 +7044,61 @@ fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     assert!(ok, "{stderr}");
     assert_eq!(stdout.trim(), format!("revoked {}", device_fp(&upper)));
 }
+
+/// As many loopback addresses as asked for, each free when it was chosen.
+/// Their ports lie below those the system hands out by itself, so no other
+/// test is given one before the daemon it is meant for has bound it.
+fn free_addrs<const N: usize>() -> [String; N] {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::array::from_fn(|_| loop {
+        let turn = u64::from(std::process::id()) * 131 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let addr = format!("127.0.0.1:{}", 20_000 + turn % 10_000);
+        if TcpListener::bind(&addr).is_ok() {
+            break addr;
+        }
+    })
+}
+
+/// A device shows every peer the credential it holds. One that it receives
+/// while it is still opening a link is presented on that link too, although
+/// the handshake of the link began with the credential it had before.
+#[test]
+fn a_link_being_opened_when_a_credential_arrives_is_presented_it() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let third = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &third, "third");
+    redeem_member(&root, &third);
+    let [addr_root] = free_addrs();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
+    let rt = mesh_rt();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr_third = listener.local_addr().unwrap();
+    configure_mesh(
+        &leaf,
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_third}'\n"
+        ),
+    );
+    // The leaf dials the third machine, played by the test, while the root is
+    // not running: it holds the credential of its invite. The dial is taken
+    // and left unanswered.
+    leaf.start();
+    let (tcp, _) = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the leaf never dialled its peer")
+            .unwrap()
+    });
+    // The root admits the leaf, which replaces its invite credential.
+    root.start();
+    wait_member(&leaf);
+    let member = ready_mesh(&leaf);
+
+    let mut link = rt.block_on(accept(tcp, local_identity(&third), 0)).unwrap();
+    assert_eq!(link.admitted.kind, CredentialKind::First, "the dial was not under way before the admission");
+    let frame = rt.block_on(read_frame(&mut link, |frame| frame["type"] == "presentation"));
+    assert_eq!(frame["presentation"], test_b64(member.presentation.as_bytes()), "{frame}");
+}

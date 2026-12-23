@@ -216,6 +216,11 @@ impl LocalIdentity {
         &self.name
     }
 
+    /// The credential this identity presents.
+    pub(super) fn presentation(&self) -> &[u8] {
+        &self.presentation
+    }
+
     pub fn root_spki(&self) -> &[u8] {
         &self.root_spki
     }

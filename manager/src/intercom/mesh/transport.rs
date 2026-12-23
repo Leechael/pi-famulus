@@ -2351,6 +2351,17 @@ async fn drive_session(
     if redeemed_first && live {
         broadcast_bundle(&rt);
     }
+    // A credential this device installed while the connection was being set
+    // up was presented on the links it had then. Present it on this one too.
+    let current = current_local(&rt, &local);
+    if live && !Arc::ptr_eq(&current, &local) {
+        let frame = json!({
+            "type": "presentation",
+            "v": 1,
+            "presentation": base64_encode(current.presentation())
+        });
+        let _ = enqueue_write(out_tx, Message::Text(frame.to_string().into())).await;
+    }
     let (control_tx, mut control_rx) = mpsc::channel::<Value>(64);
     let mut control_worker = JoinSet::new();
     control_worker.spawn({
