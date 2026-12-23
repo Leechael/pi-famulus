@@ -4666,6 +4666,102 @@ fn only_the_latest_replaced_connection_is_kept_open() {
 }
 
 #[test]
+fn receipts_for_a_send_read_on_a_replaced_connection_use_the_connection_in_use() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut target = root.plugin("target", "idle");
+    let mut second = redial(&rt, &leaf, &addr);
+    let mid = uuid::Uuid::new_v4().to_string();
+    let ack = rt.block_on(async {
+        first.send_text(&device_send("on-first", &mid)).await.unwrap();
+        read_reply(&mut first, "on-first").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    let receipt = |frame: &Value| frame["type"] == "receipt" && frame["message_id"] == mid.as_str();
+    let delivered = rt.block_on(read_frame(&mut second, receipt));
+    assert_eq!(delivered["status"], "delivered", "{delivered}");
+    assert_eq!(delivered["from"], "pi/target", "{delivered}");
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    let read = rt.block_on(read_frame(&mut second, receipt));
+    assert_eq!(read["status"], "read", "{read}");
+    assert!(
+        open_and_quiet(&rt, &mut first),
+        "the replaced connection was closed, or a receipt was written to it"
+    );
+}
+
+fn assert_no_link(root: &Fixture) {
+    wait_peer_state(root, "disconnected");
+    root.wait_absent("pi/dest");
+    wait_established_tcp(root, 0);
+    let mesh = daemon_status(root)["mesh"].clone();
+    assert_eq!(mesh["liveSockets"], 0, "{mesh}");
+    assert_eq!(mesh["liveGenerations"], 0, "{mesh}");
+    assert_eq!(mesh["meshLinks"], 0, "{mesh}");
+}
+
+#[test]
+fn link_ending_while_a_replaced_connection_is_read_ends_both() {
+    let ReplacedDial { root, leaf: _leaf, rt, listener, mut first, second, addr: _addr, request, sending } =
+        replaced_member_dial();
+    // The link in use ends, and the root's next dial finds nobody.
+    drop(listener);
+    drop(second);
+    assert!(closed(&rt, &mut first), "the replaced connection outlived the link");
+    let sent = sending.join().unwrap();
+    assert_eq!(sent["status"], "unknown", "{sent}");
+    assert_eq!(sent["message_id"], request["message_id"], "{sent}");
+    assert_no_link(&root);
+}
+
+#[test]
+fn replaced_connection_ending_first_leaves_the_link_in_use() {
+    let (root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut target = root.plugin("target", "idle");
+    let mut sender = root.plugin("root-session", "idle");
+    let sending = std::thread::spawn(move || {
+        sender.call(json!({"op":"send","to":"pi/dest","body":"open"}))
+    });
+    rt.block_on(read_frame(&mut first, |frame| frame["type"] == "send"));
+    let mut second = redial(&rt, &leaf, &addr);
+    drop(first);
+    let sent = sending.join().unwrap();
+    assert_eq!(sent["status"], "unknown", "{sent}");
+    assert_eq!(sent["error"], "unknown: link closed", "{sent}");
+    wait_established_tcp(&root, 1);
+    assert!(root.sessions().iter().any(|row| row["id"] == "pi/dest"), "{:?}", root.sessions());
+    let mesh = daemon_status(&root)["mesh"].clone();
+    assert_eq!(mesh["liveSockets"], 1, "{mesh}");
+    assert_eq!(mesh["liveGenerations"], 1, "{mesh}");
+    assert_eq!(mesh["meshLinks"], 1, "{mesh}");
+    let ack = rt.block_on(async {
+        second.send_text(&device_send("in-use", &uuid::Uuid::new_v4().to_string())).await.unwrap();
+        read_reply(&mut second, "in-use").await
+    });
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    assert_eq!(target.event_stepping(&root, "deliver", 5_000)["body"], "once");
+    drop(second);
+    assert_no_link(&root);
+}
+
+#[test]
+fn shutdown_closes_a_replaced_connection_that_is_still_read() {
+    let (mut root, leaf, rt, mut first, addr) = linked_raw_member();
+    let mut second = redial(&rt, &leaf, &addr);
+    assert!(open_and_quiet(&rt, &mut first), "the replaced connection was not kept");
+    let pid = root.daemon_pid();
+    root.stop();
+    assert!(closed(&rt, &mut first), "shutdown left the replaced connection open");
+    assert!(closed(&rt, &mut second), "shutdown left the link open");
+    assert!(unsafe { libc::kill(pid as i32, 0) } != 0, "the daemon is still running");
+    assert!(
+        root.manager_log().contains("shutdown complete"),
+        "the daemon did not finish its own shutdown: {}",
+        root.manager_log()
+    );
+}
+
+#[test]
 fn revoking_a_device_closes_its_replaced_connection_without_waiting() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut second = redial(&rt, &leaf, &addr);

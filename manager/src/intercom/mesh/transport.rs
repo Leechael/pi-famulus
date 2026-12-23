@@ -4083,6 +4083,17 @@ mod tests {
         work: Arc<super::MeshWork>,
         incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
     ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        drive_test_generation(rt, local, work, 1, incoming)
+    }
+
+    /// Run a session on the test link as its connection `generation`.
+    fn drive_test_generation(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
         let (out, outgoing) = tokio::sync::mpsc::channel(64);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
@@ -4091,7 +4102,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false, None, None, &work, &out, incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, &work, &out, incoming).await;
         });
         (task, outgoing)
     }
@@ -4774,6 +4785,201 @@ mod tests {
         super::handle_presentation(&rt, TEST_LINK, 1, &frame(later.as_bytes())).await;
         assert_eq!((after_first, expiry()), (now + 60_000, now + 60_000), "First or revoked Member extended the link");
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Frames handed to a test session one at a time.
+    fn frame_feed() -> (
+        tokio::sync::mpsc::UnboundedSender<super::Message>,
+        impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) {
+        let (feed, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        (feed, futures_util::stream::poll_fn(move |cx| frames.poll_recv(cx).map(|frame| frame.map(Ok))))
+    }
+
+    /// Wait until the session has handled every credential and idle frame fed
+    /// so far: they share one ordered lane, which answers this request last.
+    async fn handled(
+        feed: &tokio::sync::mpsc::UnboundedSender<super::Message>,
+        outgoing: &mut tokio::sync::mpsc::Receiver<super::Message>,
+        step: &str,
+    ) {
+        feed.send(text(super::json!({
+            "type":"idle_subscribe", "id":step, "session_id":"pi/none", "watcher":"pi/nobody",
+            "subscription_id":"not-a-subscription"
+        }))).unwrap();
+        socket_text_until(outgoing, |frame| frame["id"] == step).await;
+    }
+
+    #[tokio::test]
+    async fn presentation_on_a_replaced_connection_can_only_raise_the_expiry_of_the_link() {
+        use super::{base64_encode, json, RootAuthority};
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let spki = peer.device.spki().to_vec();
+        let now = rt.clock.now_ms();
+        let mut root = RootAuthority::load(local.identity_dir()).unwrap();
+        let member = root.admit_first(peer.presentation.as_bytes(), &spki, now, 60_000).unwrap();
+        let longer = root.issue_for(&spki, now, 120_000).unwrap();
+        let longest = root.issue_for(&spki, now, 180_000).unwrap();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+            state.mesh.is_root = true;
+            let link = state.links.insert(TEST_LINK);
+            link.mesh_peer_spki = spki.clone();
+            link.connection.peer_not_after = now;
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            // Connection 1 is in use. Connection 2 was replaced and is still read.
+            link.connection.drain(2);
+        }
+        let (feed, incoming) = frame_feed();
+        let (session, mut outgoing) = drive_test_generation(&rt, local, new_work(&rt), 2, incoming);
+        let present = |bytes: &[u8]| text(json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)}));
+        let expiry = || rt.state.lock().unwrap().links.get(TEST_LINK).connection.peer_not_after;
+
+        feed.send(present(longer.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "longer").await;
+        assert_eq!(expiry(), now + 120_000, "a renewed credential did not extend the link in use");
+
+        feed.send(present(member.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "shorter").await;
+        assert_eq!(expiry(), now + 120_000, "an older credential shortened the link in use");
+
+        feed.send(present(peer.presentation.as_bytes())).unwrap();
+        feed.send(present(b"not a credential")).unwrap();
+        handled(&feed, &mut outgoing, "unverified").await;
+        assert_eq!(expiry(), now + 120_000, "a First or unverifiable presentation changed the link in use");
+
+        root.revoke(&spki).unwrap();
+        feed.send(present(longest.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "revoked").await;
+        assert_eq!(expiry(), now + 120_000, "a revoked member extended the link in use");
+
+        session.abort();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_on_a_replaced_connection_is_installed_only_if_newer() {
+        use super::{base64_encode, json, RootAuthority};
+        let (root_rt, root, temp) = root_runtime();
+        let peer = first_member(&root_rt, &temp);
+        let dir = peer.dir.clone();
+        let now = root_rt.clock.now_ms();
+        let mut authority = RootAuthority::load(root.identity_dir()).unwrap();
+        let member = authority.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
+        let newer = authority.issue_for(peer.device.spki(), now, 120_000).unwrap();
+        // This daemon is the member. Connection 1 to the root is in use;
+        // connection 2 was replaced and is still read.
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.join("peer");
+        let first = super::load_snapshot(&rt.cfg);
+        let local = first.local.unwrap();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.local_kind = Some("first".into());
+            state.mesh.local_not_after = first.not_after;
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+            let link = state.links.insert(TEST_LINK);
+            link.mesh_peer_spki = root.device_spki().to_vec();
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            link.connection.drain(2);
+        }
+        let (feed, incoming) = frame_feed();
+        let (session, mut outgoing) = drive_test_generation(&rt, local, new_work(&rt), 2, incoming);
+        let credential = |bytes: &[u8]| text(json!({"type":"credential","v":1,"credential":base64_encode(bytes)}));
+        let installed = || {
+            let super::MeshIdentity::Ready(stored) = super::load_mesh(&dir) else {
+                panic!("member identity disappeared");
+            };
+            stored.presentation.as_bytes().to_vec()
+        };
+
+        feed.send(credential(newer.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "newer").await;
+        assert!(installed() == newer.as_bytes(), "a renewed credential was not installed");
+        assert_eq!(rt.state.lock().unwrap().mesh.local_kind.as_deref(), Some("member"));
+
+        feed.send(credential(member.as_bytes())).unwrap();
+        feed.send(credential(b"not a credential")).unwrap();
+        handled(&feed, &mut outgoing, "older").await;
+        assert!(installed() == newer.as_bytes(), "an older or unverifiable credential replaced a newer one");
+
+        session.abort();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The test link after a newer connection replaced its first one, which
+    /// has a written request open: connection 2 is in use, 1 is still read.
+    fn replaced_link(rt: &Shared) -> tokio::sync::oneshot::Receiver<super::Value> {
+        let (reply, waiter) = tokio::sync::oneshot::channel();
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.force_up(TEST_PEER, TEST_LINK);
+        state.mesh.live_sockets = 1;
+        let link = state.links.insert(TEST_LINK);
+        link.mesh_raw_name = "trusted".into();
+        link.mesh_label = "trusted".into();
+        // The peer's address is configured, so its link outlives a connection.
+        link.mesh_configured.insert("peer.example:1".into());
+        link.connection.generation = 1;
+        link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        link.connection.directory = vec![super::json!({"id":"pi/peer"})];
+        link.connection.pending.insert((1, "written".into()), reply);
+        link.connection.written.insert((1, "written".into()));
+        // What admission does when the device's next connection wins.
+        super::supersede(&mut state, TEST_LINK);
+        let link = state.links.insert(TEST_LINK);
+        link.connection.generation = 2;
+        link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
+            generation: 2, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
+        });
+        state.mesh.live_sockets += 1;
+        state.mesh.mesh_links = state.links.mesh_count();
+        waiter
+    }
+
+    /// Whether connection 1 and connection 2 of the test link are served,
+    /// the peer's sessions are listed, and the link's counters.
+    fn link_standing(rt: &Shared) -> ([bool; 2], bool, (u64, usize, bool)) {
+        let served = [1, 2].map(|generation| super::serves(rt, TEST_LINK, TEST_PEER, generation));
+        let state = rt.state.lock().unwrap();
+        (
+            served,
+            !state.links.directory_rows().is_empty(),
+            (state.mesh.live_sockets, state.mesh.mesh_links, state.mesh.peer_up(&TEST_PEER)),
+        )
+    }
+
+    #[test]
+    fn link_ending_first_leaves_no_connection_served() {
+        let rt = runtime();
+        let mut waiter = replaced_link(&rt);
+        assert_eq!(link_standing(&rt), ([true, true], true, (1, 1, true)));
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)),
+            "the replaced connection is still read after its link ended");
+        assert!(
+            matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+            "a request on the replaced connection was left open"
+        );
+        // The replaced connection's own session ends next and changes nothing.
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)));
+    }
+
+    #[test]
+    fn replaced_connection_ending_first_leaves_the_link_served() {
+        let rt = runtime();
+        let mut waiter = replaced_link(&rt);
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(link_standing(&rt), ([false, true], true, (1, 1, true)),
+            "the end of the replaced connection disturbed the link in use");
+        assert_eq!(waiter.try_recv().unwrap()["code"], "unknown");
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)));
     }
 
     async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
