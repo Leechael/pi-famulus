@@ -513,9 +513,16 @@ fn mesh_expired_members_recover_when_the_root_returns() {
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
+    // Each daemon dials the other, and the root's redial backoff is daemon
+    // time, which the loop above steps while the member's handshake takes
+    // wall time: two connections can be in flight at once. The tie-break
+    // then closes one of them, with whatever was sent on it, so a
+    // "connected" row and a listed session may both belong to the
+    // connection about to lose. Wait for the one surviving link, as
+    // `simultaneous_dial_ends_with_one_link_each` does, and for the root's
+    // session to be listed over it.
+    wait_arbitration_settled(&leaf, &root);
     wait_listed_on(&leaf, "pi/root-session", &[&root]);
-    wait_peer_state(&leaf, "connected");
-    wait_peer_state(&root, "connected");
     let sent = leaf_peer.ok(json!({
         "op": "send",
         "to": "pi/root-session",
