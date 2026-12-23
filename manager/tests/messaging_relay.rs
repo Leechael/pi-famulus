@@ -367,6 +367,92 @@ fn doctor_and_status_report_an_enabled_key_left_in_the_config() {
 }
 
 // ---------------------------------------------------------------------------
+// Keys left over from earlier versions
+// ---------------------------------------------------------------------------
+
+/// A `config.json` written for an earlier version can carry every key that
+/// has lost its meaning since. The `messaging` object refuses unknown keys,
+/// so each of them has to stay accepted: the file loads, the bridge runs on
+/// it, two sessions exchange a message and a receipt, and `doctor` and the
+/// bridge's status report say what was left. Nothing rewrites the file.
+#[test]
+fn a_config_with_every_leftover_key_loads_runs_the_bridge_and_is_reported() {
+    let home = bridge_home(
+        "leftall",
+        json!({
+            "enabled": true,
+            "server": "https://relay.invalid",
+            "token": "old-token",
+            "tlsInsecure": true,
+            "eventLogSize": 64,
+        }),
+    );
+    let written = fs::read_to_string(home.path.join("config.json")).unwrap();
+    let _daemon = start_daemon(&home, &[]);
+    let mut alice = current_session(&home, "alice-session");
+    let mut bob = current_session(&home, "bob-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+    assert_eq!(register(&mut bob, "bob-session", "bob")["ok"], true);
+
+    let sent = intercom(
+        &mut alice,
+        json!({"op":"send","to":"pi/bob-session","body":"ping","reply_to":"pi/alice-session"}),
+    );
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    let deliver = frame(&mut bob, "deliver");
+    assert_eq!(deliver["body"], "ping", "{deliver}");
+    assert_eq!(deliver["message_id"], sent["message_id"], "{deliver}");
+    let read = intercom(
+        &mut bob,
+        json!({"op":"receipt","message_id":sent["message_id"],"status":"read"}),
+    );
+    assert_eq!(read["ok"], true, "{read}");
+    let receipt = frame(&mut alice, "receipt");
+    assert_eq!(receipt["status"], "read", "{receipt}");
+    assert_eq!(receipt["message_id"], sent["message_id"], "{receipt}");
+
+    let out = doctor(&home);
+    assert_eq!(out.status.code(), Some(0), "{}", out.stdout);
+    assert!(out.stdout.contains("ok    messaging config: "), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .lines()
+            .any(|line| line.starts_with("warn  messaging config: \"enabled\"") && line.contains("ignored")),
+        "{}",
+        out.stdout
+    );
+
+    let out = run_cli(&home.path, &["status", "--tools", "--json"], Duration::from_secs(15));
+    assert!(out.status.success(), "{}{}", out.stdout, out.stderr);
+    let report: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.stdout));
+    assert_eq!(report["legacyRelayIgnored"], json!(["server", "token", "tlsInsecure"]), "{report}");
+    assert_eq!(report["legacyEnabledIgnored"], true, "{report}");
+
+    assert_eq!(fs::read_to_string(home.path.join("config.json")).unwrap(), written);
+}
+
+/// The bridge keeps its state (the MCP token, the mesh keys) in
+/// `<home>/messaging`. A home that never had one gets it readable by its
+/// owner only, before anything is written into it.
+#[test]
+fn a_fresh_home_gets_an_owner_only_messaging_state_directory() {
+    let home = empty_home("statedir");
+    let state = home.path.join("messaging");
+    assert!(!state.exists());
+    let runtime = runtime_dir(&home);
+    let _daemon = start_daemon(&home, &[("XDG_RUNTIME_DIR", &runtime)]);
+    let mut alice = session(&home, "alice-session");
+    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
+
+    let mode = fs::metadata(&state)
+        .unwrap_or_else(|e| panic!("{}: {e}", state.display()))
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700, "{} has mode {mode:o}", state.display());
+}
+
+// ---------------------------------------------------------------------------
 // A machine with no mesh identity
 // ---------------------------------------------------------------------------
 
