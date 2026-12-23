@@ -58,6 +58,8 @@ On a machine that never configured messaging the bridge does this much. It liste
 
 An `enabled` key left in a `config.json` written for an earlier version is accepted and is not a switch. `"enabled": true` is ignored. `"enabled": false` is treated as `"localOnly": true`: messaging still runs and sessions on the machine message each other, but the machine stays off the mesh and the relay, so upgrading does not put it on the network. Write `"localOnly": true` instead, or delete the key to reach other machines. `pi-famulus doctor` warns about either value, `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` for `true` and `"legacyEnabledFalseAsLocalOnly": true` for `false`, and `pi-famulus config get messaging.enabled` and `pi-famulus config set messaging.enabled <value>` fail with a message that the key was removed. Nothing rewrites the file.
 
+`server`, `token` and `tlsInsecure` are left over the same way. They configured the hosted relay that earlier versions enrolled with. That client is gone, so the three keys are accepted and ignored, and nothing dials the server they name. `pi-famulus status --tools --json` lists the ones that are set (a non-empty `server` or `token`, `"tlsInsecure": true`) in `"legacyRelayIgnored"`, and the daemon logs `leftover relay settings ignored` with their names when the bridge starts. `pi-famulus doctor` does not mention them. Nothing rewrites the file; delete the keys to end the report. Other machines are reached through the mesh or the `relay` section.
+
 The daemon runs no messaging bridge on Windows, and the plugin registers no messaging there.
 
 `PI_FAMULUS_NO_INTERCOM` is for test harnesses that start managers or pi sessions which must stay out of messaging. While it is present in the daemon's environment the daemon starts no bridge: it binds no bridge socket, writes no messaging state and answers messaging requests with `E_INTERCOM_DISABLED`. While it is present in pi's environment the plugin registers no messaging tools, commands, prompts or completion. Other messaging settings have no environment-variable or alternate-file overrides. Daemon-owned settings are reloaded when supervision starts and otherwise require a daemon restart.
@@ -87,7 +89,7 @@ The daemon runs no messaging bridge on Windows, and the plugin registers no mess
 |---|---|---|
 | `enabled` | leftover | Accepted on parse; not a switch, messaging is always on. `true` is ignored, `false` is treated as `"localOnly": true`. `pi-famulus doctor` warns when it is set and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` or `"legacyEnabledFalseAsLocalOnly": true`. |
 | `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse, never dialed. `pi-famulus status --tools --json` lists names that were set in the top-level `legacyRelayIgnored` array. |
+| `server` / `token` / `tlsInsecure` | leftover | Accepted on parse; the hosted relay they configured is gone, so they are ignored and never dialed. `pi-famulus status --tools --json` reports the names that are set in `"legacyRelayIgnored"`. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
@@ -115,7 +117,7 @@ The default socket is `$XDG_RUNTIME_DIR/pi-famulus/client.sock` when `XDG_RUNTIM
 
 A non-loopback `mcpListen` requires `mcpAllowNonLoopback: true` and a non-empty `mcpToken`. A webhook with a secret must use HTTPS or a loopback URL.
 
-Hosted enrollment is gone. Leftover `server` / `token` / `tlsInsecure` parse and are ignored. Mesh identity lives under `stateDir/mesh/`. A `device.json` that an earlier version wrote into `stateDir` is no longer read or written: the daemon leaves it where it is, and it can be deleted. Set `localOnly: true` for same-machine messaging only.
+Hosted enrollment is gone, and `server` / `token` / `tlsInsecure` are leftover keys (see above). Mesh identity lives under `stateDir/mesh/`. A `device.json` that an earlier version wrote into `stateDir` is no longer read or written: the daemon leaves it where it is, and it can be deleted. Set `localOnly: true` for same-machine messaging only.
 
 For the complete create → invite → join → `mesh.listen` / `mesh.peers.address` / `mesh.peers.key` → status setup, see the [two-machine walkthrough](cli.md#two-machine-walkthrough).
 
