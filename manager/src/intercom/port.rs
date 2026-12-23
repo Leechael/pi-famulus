@@ -184,6 +184,11 @@ impl Port {
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
+                // deferred: taking `idle_state_v1` as given for every pi session | impact: none
+                // for a session the extension registers, which has always declared it; a
+                // registration without it still makes a `notify_idle: false` row, the only local
+                // row two native-alias contracts can revoke the idle capability of | trigger:
+                // when those contracts revoke it on a remote row instead
                 v["notify_idle"] = json!(caps.contains("idle_state_v1"));
                 if v.get("name").is_none() {
                     v["name"] = json!("");
