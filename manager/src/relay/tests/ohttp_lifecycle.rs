@@ -565,10 +565,15 @@ fn list() -> Request {
 /// processor instead of the relay: every send is two durable commits and one
 /// OHTTP encapsulation. To the relay a copy is a message like any other,
 /// because it never looks into an envelope. A recipient would refuse one: the
-/// envelope is signed for the id it was sent with.
+/// envelope is signed for the id it was sent with. A copy also has the status
+/// of its original. The first message for a session that is online is
+/// `accepted` at once, not `queued` like those behind it, so claiming its copy
+/// skips the update to `accepted` with its event, and the sender gets no
+/// `queued` receipt for it.
 fn queue_copies(fixture: &OhttpFixture, accepted: &str, ids: impl Iterator<Item = String>) {
     let mut db = rusqlite::Connection::open(fixture.temp.0.join("relay.sqlite3")).unwrap();
-    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    // The relay may be claiming an earlier backlog, one durable write each.
+    db.busy_timeout(Duration::from_secs(30)).unwrap();
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
@@ -790,32 +795,36 @@ async fn client_whose_lease_was_swept_never_looks_connected_while_offline() {
 
 #[tokio::test]
 async fn backlog_larger_than_one_receive_window_is_fully_delivered() {
-    timeout(LONG, async {
+    let expected: BTreeSet<_> = (0..400).map(|index| format!("backlog-{index}")).collect();
+    let (fixture, _hop, _tx, mut rx) = timeout(LONG, async {
         let mut fixture = start(Options::default()).await;
         let hop = hop(fixture.addr).await;
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         // Register the target session, then queue while it is away.
         drop(target.online(&fixture, &hop.url, None, "poll").await);
         let mut tx = sender.online(&fixture, &hop.url, None, "poll").await;
-        let mut expected = BTreeSet::new();
-        for index in 0..400 {
-            let id = format!("backlog-{index}");
-            sender.send(&fixture, &mut tx, &id, b"body").await;
-            expected.insert(id);
-        }
-        let mut rx = target.online(&fixture, &hop.url, None, "chunked").await;
-        let mut got = BTreeSet::new();
-        while got.len() < expected.len() {
-            let id = timeout(Duration::from_secs(8), next_message(&mut rx))
-                .await
-                .unwrap_or_else(|_| panic!("delivery stalled after {} messages", got.len()));
-            got.insert(id);
-        }
-        assert_eq!(got, expected);
-        fixture.stop().await;
+        sender.send(&fixture, &mut tx, "backlog-0", b"body").await;
+        let copies = (1..400).map(|index| format!("backlog-{index}"));
+        queue_copies(&fixture, "backlog-0", copies);
+        let rx = target.online(&fixture, &hop.url, None, "chunked").await;
+        (fixture, hop, tx, rx)
     })
     .await
     .unwrap();
+    // The limit is the one of each delivery. How long all of them take depends
+    // on the machine, because every delivery is committed durably. Deliveries
+    // that only repeat earlier ones must not go on for ever either.
+    let (mut got, mut deliveries) = (BTreeSet::new(), 0);
+    while got.len() < expected.len() {
+        let id = timeout(Duration::from_secs(8), next_message(&mut rx))
+            .await
+            .unwrap_or_else(|_| panic!("delivery stalled after {} messages", got.len()));
+        got.insert(id);
+        deliveries += 1;
+        assert!(deliveries <= 2 * expected.len(), "the same messages again");
+    }
+    assert_eq!(got, expected);
+    timeout(LONG, fixture.stop()).await.unwrap();
 }
 
 #[tokio::test]
