@@ -82,7 +82,7 @@ pub async fn run(
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(
-                        "service is not installed; run `pi-famulus intercom service install` first"
+                        "service is not installed; run `pi-famulus service install` first"
                             .into(),
                     );
                 }
@@ -93,7 +93,9 @@ pub async fn run(
             // An agent installed by an older release runs other arguments;
             // render it afresh so launchd reloads the current ones. If the
             // current configuration cannot render (install would refuse it),
-            // keep the installed agent: `intercom serve` still runs `serve`.
+            // keep the installed agent. One that still runs `intercom serve`
+            // does not start any more: the `intercom` subcommand is gone, so
+            // the binary exits 2 on it until a start or restart can render.
             let rendered = match prepare(home, cfg).await {
                 Ok(detected) => Ok(render_plist(&detected)),
                 Err(error) => Err(error),
