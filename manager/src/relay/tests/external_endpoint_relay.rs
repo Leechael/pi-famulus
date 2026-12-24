@@ -24,7 +24,8 @@ impl Fixture {
         let child_pid = child.id().expect("endpoint relay child PID unavailable");
         eprintln!("spawned endpoint relay child with PID {child_pid}");
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let addr = timeout(TEST_LIMIT, async {
+        let mut printed = Vec::new();
+        let ready = timeout(TEST_LIMIT, async {
             loop {
                 let mut line = String::new();
                 assert_ne!(
@@ -35,10 +36,16 @@ impl Fixture {
                 if let Some(address) = line.strip_prefix("ENDPOINT_RELAY_READY ") {
                     break address.trim().parse().unwrap();
                 }
+                printed.push(line);
             }
         })
-        .await
-        .unwrap();
+        .await;
+        let addr = ready.unwrap_or_else(|_| {
+            panic!(
+                "endpoint relay child {child_pid} did not report its address within {TEST_LIMIT:?}; \
+                 it printed: {printed:?}"
+            )
+        });
         let stdin = child.stdin.take().unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
