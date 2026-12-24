@@ -89,6 +89,7 @@ pub enum SessionCommand {
         name: String,
         #[usage(long)]
         cwd: String,
+        /// Herdr agent: pi, claude, or agy (agy is local only).
         #[usage(long)]
         agent: String,
         #[usage(long)]
@@ -143,6 +144,7 @@ pub enum WorkspaceCommand {
         name: String,
         #[usage(long)]
         cwd: String,
+        /// Herdr agent: pi, claude, or agy (agy is local only).
         #[usage(long)]
         agent: Option<String>,
         #[usage(long)]

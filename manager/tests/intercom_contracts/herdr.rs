@@ -504,10 +504,61 @@ fn herdr_session_create_keeps_an_explicit_agent_name_and_refuses_flag_like_names
             "an explicit agent --name was overridden or duplicated"
         );
     }
-    cli.reject(
-        json!({"op":"session_create","name":"--dangerously-skip-permissions","cwd":"/fixture/new","agent":"claude","workspace":"ws-one"}),
-        "must not start with '-'",
+    herdr.drain();
+    for agent in ["pi", "claude", "agy"] {
+        cli.reject(
+            json!({"op":"session_create","name":"--dangerously-skip-permissions","cwd":"/fixture/new","agent":agent,"workspace":"ws-one"}),
+            "must not start with '-'",
+        );
+    }
+    assert_no_herdr_method(&herdr, &["workspace.create", "tab.create", "agent.start"]);
+}
+
+/// agy never registers, so a local add answers with the pane id. The
+/// `session` commands take that id; `send` has no way to deliver to it.
+#[test]
+fn herdr_create_admits_agy_locally_and_answers_with_its_pane() {
+    let mut fixture = Fixture::new();
+    let herdr = Herdr::new(&fixture);
+    herdr.set_panes(vec![
+        json!({"pane_id":"pane-new","workspace_id":"ws-one","cwd":"/fixture/new","label":"agy-label","agent":"agy","agent_status":"blocked"}),
+    ]);
+    let path = herdr.path.to_str().unwrap().to_string();
+    fixture.start_with(&[], &[("HERDR_SOCKET_PATH", &path)]);
+    let mut cli = fixture.connect();
+    for op in ["session_create", "workspace_create"] {
+        let created =
+            cli.ok(json!({"op":op,"name":"agy-label","cwd":"/fixture/new","agent":"agy"}));
+        assert_eq!(created["pane_id"], "pane-new", "{op}: {created}");
+        assert_eq!(created["session_id"], "pane-new", "{op}: {created}");
+        let started = herdr.request("agent.start");
+        assert_eq!(started["params"]["kind"], "agy", "{op}");
+        assert_eq!(started["params"]["name"], "agy-label", "{op}");
+    }
+    cli.ok(json!({"op":"agent_read","to":"pane-new"}));
+    assert_eq!(herdr.request("agent.read")["params"]["target"], "pane-new");
+    cli.ok(json!({"op":"agent_keys","to":"pane-new","keys":["Enter"]}));
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-new"
     );
+    cli.reject(
+        json!({"op":"send","to":"pane-new","body":"hello"}),
+        "unsupported session harness",
+    );
+}
+
+#[test]
+fn herdr_session_create_passes_agy_args_through_without_a_name_flag() {
+    let mut fixture = Fixture::new();
+    let herdr = Herdr::new(&fixture);
+    let path = herdr.path.to_str().unwrap().to_string();
+    fixture.start_with(&[], &[("HERDR_SOCKET_PATH", &path)]);
+    let mut cli = fixture.connect();
+    let args = json!(["--model", "gemini-3.5-flash", "--mode", "plan"]);
+    cli.ok(json!({"op":"session_create","name":"agy-label","cwd":"/fixture/new","agent":"agy","workspace":"ws-one","args":args}));
+    let started = herdr.request("agent.start");
+    assert_eq!(started["params"]["args"], args, "agy has no --name flag");
 }
 
 /// `session add` whose agent fails to start leaves no pane behind, and says
@@ -1240,6 +1291,30 @@ fn mesh_herdr_started_agents_have_no_permission_bypass() {
             "bypass create reached Herdr: {request}"
         );
     }
+}
+
+#[test]
+fn mesh_herdr_refuses_agy_from_another_machine() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let cwd = root.root.to_str().unwrap().to_string();
+    let mut cli = leaf.connect();
+    // A regression that reaches Herdr must fail promptly instead of waiting
+    // for registration, and must not look like an allowlist refusal.
+    herdr.fail(&["agent.start"]);
+    herdr.drain();
+    for op in ["session_create", "workspace_create"] {
+        let reply = cli
+            .call(json!({"op":op,"name":"created-agy","cwd":cwd,"agent":"agy","machine":"rooty"}));
+        assert_eq!(
+            reply["error"], "unavailable: --agent must be pi or claude",
+            "{op}: {reply}"
+        );
+    }
+    assert_no_herdr_method(&herdr, &["workspace.create", "tab.create", "agent.start"]);
 }
 
 #[test]
