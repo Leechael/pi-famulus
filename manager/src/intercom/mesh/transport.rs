@@ -1481,10 +1481,6 @@ async fn admit(
     let peer_id = mesh_id(&peer_spki);
     let id = LinkId::Mesh(peer_id);
     let fp = fingerprint(&peer_spki);
-    let name = match registered {
-        Some(name) => shown_name(&fp, &name),
-        None => newest_name(&rt.state.lock().unwrap().mesh, &fp, &admitted.peer_name, not_after),
-    };
     let direction = admitted.direction;
     let pinned = configured_address
         .as_ref()
@@ -1506,6 +1502,13 @@ async fn admit(
     let mut reject = false;
     let generation = {
         let mut state = rt.state.lock().unwrap();
+        // The device is named under the lock that makes its link visible. A
+        // credential that a bundle brought before this is found here, and
+        // one that a bundle brings afterwards relabels the link.
+        let name = match &registered {
+            Some(name) => shown_name(&fp, name),
+            None => newest_name(&state.mesh, &fp, &admitted.peer_name, not_after),
+        };
         let now = rt.clock.now_ms();
         if let Some(existing) = state.mesh.arbitration.get(&peer_id).cloned() {
             if existing.direction != direction {
