@@ -902,23 +902,30 @@ impl Native {
         }
     }
     pub async fn maintain_idle(&self, runtime: &super::super::Runtime) {
-        let pending = runtime
-            .state
-            .lock()
-            .unwrap()
-            .subscriptions
-            .iter()
-            .filter(|(_, record)| record.status == "subscribed")
-            .map(|(id, _)| id.clone())
-            .collect::<HashSet<_>>();
         let due = {
             let mut state = self.idle_state.lock().unwrap();
-            let abandoned = state
-                .requests
-                .iter()
-                .filter(|(id, request)| request.slot.is_some() && !pending.contains(*id))
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
+            // A request whose subscription is no longer pending is abandoned.
+            // Which are pending is read while the requests cannot change: a
+            // subscription is recorded before its request takes a slot here,
+            // so one admitted after an earlier reading would be missing from
+            // it, and cancelled. The runtime state is locked inside this lock
+            // and never the other way round: `idle_now` takes `owner` under
+            // this lock, and `owner` is held while the runtime state is taken.
+            let abandoned = {
+                let runtime_state = runtime.state.lock().unwrap();
+                let pending = |id: &String| {
+                    runtime_state
+                        .subscriptions
+                        .get(id)
+                        .is_some_and(|record| record.status == "subscribed")
+                };
+                state
+                    .requests
+                    .iter()
+                    .filter(|(id, request)| request.slot.is_some() && !pending(id))
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>()
+            };
             for id in abandoned {
                 state.cancel(&id);
             }
@@ -2441,6 +2448,65 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         pruner.await.unwrap();
         runtime.native.stop_idle_state();
+    }
+    /// Maintenance cancels the requests whose subscription is no longer
+    /// pending. It used to read which subscriptions are pending first and
+    /// to look at the requests afterwards. A subscription admitted between
+    /// the two was not among those it had read, so its request counted as
+    /// abandoned and was cancelled: the target then went idle without that
+    /// watcher being told, or, for the target's first watcher, the watch
+    /// failed with "native idle subscription cancelled". Here a pass is
+    /// held where it looks at the requests while a second watcher of the
+    /// target is admitted.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_admitted_while_abandoned_requests_are_cancelled_keeps_its_place() {
+        let fixture = NativeFixture::new();
+        let native = &fixture.runtime.native;
+        let target = str_field(&fixture.peer.endpoint, "id").to_string();
+        let first = fixture.add("pi/first");
+        let request = fixture.proven(&first).await;
+        let second = uuid::Uuid::new_v4().to_string();
+        let endpoint = native.fresh_idle_endpoint(&fixture.peer.endpoint).unwrap();
+        // Nothing may panic while the guard is held: that would poison the
+        // lock the fixture takes again when it is dropped.
+        let (pass, step) = {
+            // The pass cannot look at the requests while this is held.
+            let mut requests = native.idle_state.lock().unwrap();
+            let pass = tokio::spawn({
+                let runtime = fixture.runtime.clone();
+                async move { runtime.native.maintain_idle(&runtime).await }
+            });
+            // Time for the pass to get as far as it can without them.
+            std::thread::sleep(Duration::from_millis(200));
+            child(&fixture.runtime, &second, "pi/second", &target);
+            let generation = Generation::from_endpoint(&endpoint);
+            let now = fixture.runtime.clock.now_ms();
+            let step =
+                native.admit_native_child(&mut requests, &target, "pi/second", &second, endpoint, generation, now);
+            (pass, step)
+        };
+        let serial = match step {
+            Ok(Step::Attached(serial)) => serial,
+            Ok(_) => panic!("the second watcher did not join the first one's subscription"),
+            Err(why) => panic!("the second watcher was refused: {why}"),
+        };
+        native.arm_native_timer(&target, &serial);
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the maintenance pass did not end")
+            .unwrap();
+        // The target goes idle: both watchers are told.
+        callback(&fixture.peer.endpoint, &request, "idle").await;
+        for (watcher, id) in [("first", &first), ("second", &second)] {
+            let told = tokio::time::timeout(Duration::from_secs(2), async {
+                while fixture.runtime.state.lock().unwrap().subscriptions[id.as_str()].status != "idle" {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(told.is_ok(), "the {watcher} watcher was not told that the target went idle");
+        }
     }
     #[cfg(unix)]
     #[tokio::test]
