@@ -510,10 +510,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn advance_store_time_floor(
-    tx: &Transaction<'_>,
-    measured: i64,
-) -> Result<i64, StoreError> {
+fn advance_store_time_floor(tx: &Transaction<'_>, measured: i64) -> Result<i64, StoreError> {
     let floor = store_time_floor(tx)?;
     let now = measured.max(floor);
     if now > floor {
@@ -938,7 +935,8 @@ impl Store for SqliteStore {
     async fn disconnect(&self, connection: &ConnectionLease) -> Result<(), StoreError> {
         let lease = connection.clone();
         let clock = self.clock.clone();
-        self.run(move |db| disconnect_device(db, &lease, &clock)).await
+        self.run(move |db| disconnect_device(db, &lease, &clock))
+            .await
     }
 
     async fn replace_sessions(
@@ -946,7 +944,11 @@ impl Store for SqliteStore {
         connection: &ConnectionLease,
         manifest: VerifiedManifest,
     ) -> Result<SnapshotResult, StoreError> {
-        let VerifiedManifest { evidence, sessions, endpoints } = manifest;
+        let VerifiedManifest {
+            evidence,
+            sessions,
+            endpoints,
+        } = manifest;
         let expiry = checked_i64(evidence.signed_expires_at_ms)?;
         let not_before = checked_i64(evidence.signer_credential.not_before_ms)?;
         let not_after = checked_i64(evidence.signer_credential.not_after_ms)?;
@@ -1708,7 +1710,14 @@ mod tests {
         let first = SqliteStore::open(&path, clock.clone(), Policy::default())
             .await
             .unwrap();
-        let inherited = first.inner._lock.as_ref().unwrap().file.try_clone().unwrap();
+        let inherited = first
+            .inner
+            ._lock
+            .as_ref()
+            .unwrap()
+            .file
+            .try_clone()
+            .unwrap();
         drop(first);
         let second = SqliteStore::open(&path, clock.clone(), Policy::default())
             .await
@@ -1753,7 +1762,10 @@ mod tests {
             SqliteStore::open(&path, Clock::manual_for_test(), Policy::default()).await,
             Err(StoreError::Unavailable)
         ));
-        assert!(!path.exists(), "database was opened before rejecting its sidecar");
+        assert!(
+            !path.exists(),
+            "database was opened before rejecting its sidecar"
+        );
         assert_eq!(
             std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
             0o644
@@ -1776,7 +1788,10 @@ mod tests {
             .filter(|sidecar| sidecar.exists())
             .collect::<Vec<_>>();
 
-        assert!(!sidecars.is_empty(), "opening the store created no sidecars");
+        assert!(
+            !sidecars.is_empty(),
+            "opening the store created no sidecars"
+        );
         for sidecar in sidecars {
             assert_eq!(
                 std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,

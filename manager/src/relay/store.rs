@@ -33,7 +33,11 @@ pub struct AuthenticatedDevice {
 impl super::admission::VerifiedAdmission {
     pub(super) fn into_device(self, tenant_id: TenantId) -> AuthenticatedDevice {
         let (device_id, credential) = self.into_device_parts();
-        AuthenticatedDevice { tenant_id, device_id, credential }
+        AuthenticatedDevice {
+            tenant_id,
+            device_id,
+            credential,
+        }
     }
 }
 
@@ -148,10 +152,18 @@ impl fmt::Debug for ManifestEvidence {
 
 impl super::manifest::Verified {
     pub(super) fn for_tenant(self, tenant: &str) -> VerifiedManifest {
-        let endpoints = self.rows().iter().filter_map(|row| row.endpoint.clone()).collect();
+        let endpoints = self
+            .rows()
+            .iter()
+            .filter_map(|row| row.endpoint.clone())
+            .collect();
         let (mut evidence, sessions) = self.into_store_parts();
         evidence.tenant_id = tenant.into();
-        VerifiedManifest { evidence, sessions, endpoints }
+        VerifiedManifest {
+            evidence,
+            sessions,
+            endpoints,
+        }
     }
 }
 

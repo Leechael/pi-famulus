@@ -288,8 +288,7 @@ impl super::Native {
             if let Some(connection) = connection {
                 if let Ok(listing) = connection.call("hooks/list", json!({"cwds":[]})).await {
                     if untrusted_plugin_hooks(&listing) {
-                        report["codex_hooks"] =
-                            json!("untrusted; run pi-famulus codex setup");
+                        report["codex_hooks"] = json!("untrusted; run pi-famulus codex setup");
                     }
                 }
             }
@@ -589,8 +588,14 @@ impl Client {
             tasks.retain(|task| !task.is_finished());
             tasks.push(task);
         }
-        connection.call("initialize", json!({"clientInfo":{"name":"pi-famulus","title":"pi-famulus","version":"0.1.0"},
-            "capabilities":{"optOutNotificationMethods":OPT_OUT}})).await.map_err(|e| format!("codex initialize: {}", e.message))?;
+        connection
+            .call(
+                "initialize",
+                json!({"clientInfo":{"name":"pi-famulus","title":"pi-famulus","version":"0.1.0"},
+            "capabilities":{"optOutNotificationMethods":OPT_OUT}}),
+            )
+            .await
+            .map_err(|e| format!("codex initialize: {}", e.message))?;
         connection
             .tx
             .send(Wire::Notify {

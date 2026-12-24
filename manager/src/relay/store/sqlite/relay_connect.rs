@@ -127,28 +127,40 @@ pub(in crate::relay) struct ReceiptCandidate {
 }
 
 fn query_delivery_candidates(
-    tx: &Transaction<'_>, sql: &str, params: impl rusqlite::Params,
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
 ) -> Result<Vec<DeliveryCandidate>, StoreError> {
     let mut statement = tx.prepare(sql).map_err(map_sql_error)?;
-    let rows = statement.query_map(params, |row| Ok(DeliveryCandidate {
-        message_id: row.get(0)?,
-        origin_device_id: row.get(1)?,
-        to_session: row.get(2)?,
-        created_at_ms: row_u64(row, 3)?,
-    })).map_err(map_sql_error)?;
+    let rows = statement
+        .query_map(params, |row| {
+            Ok(DeliveryCandidate {
+                message_id: row.get(0)?,
+                origin_device_id: row.get(1)?,
+                to_session: row.get(2)?,
+                created_at_ms: row_u64(row, 3)?,
+            })
+        })
+        .map_err(map_sql_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
 }
 
 fn query_receipt_candidates(
-    tx: &Transaction<'_>, sql: &str, params: impl rusqlite::Params,
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
 ) -> Result<Vec<ReceiptCandidate>, StoreError> {
     let mut statement = tx.prepare(sql).map_err(map_sql_error)?;
-    let rows = statement.query_map(params, |row| Ok(ReceiptCandidate {
-        event_id: row.get(0)?,
-        message_id: row.get(1)?,
-        recipient_device_id: row.get(2)?,
-        to_session: row.get(3)?,
-    })).map_err(map_sql_error)?;
+    let rows = statement
+        .query_map(params, |row| {
+            Ok(ReceiptCandidate {
+                event_id: row.get(0)?,
+                message_id: row.get(1)?,
+                recipient_device_id: row.get(2)?,
+                to_session: row.get(3)?,
+            })
+        })
+        .map_err(map_sql_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
 }
 
@@ -258,21 +270,41 @@ impl RelayStore {
             ),
             None => (None, String::new(), String::new()),
         };
-        let result = self.db.run(move |db| read_transaction(db, |tx, now| {
-            verify_live_lease(tx, &lease, now)?;
-            match after_created {
-                Some(after_created) => query_delivery_candidates(
-                    tx, delivery_candidates_sql(true),
-                    params![lease.tenant_id, lease.device_id, now, after_created, after_message,
-                        after_origin, sqlite_limit(DELIVERY_POLICY_PAGE), paused],
-                ),
-                None => query_delivery_candidates(
-                    tx, delivery_candidates_sql(false),
-                    params![lease.tenant_id, lease.device_id, now,
-                        sqlite_limit(DELIVERY_POLICY_PAGE), paused],
-                ),
-            }
-        })).await;
+        let result = self
+            .db
+            .run(move |db| {
+                read_transaction(db, |tx, now| {
+                    verify_live_lease(tx, &lease, now)?;
+                    match after_created {
+                        Some(after_created) => query_delivery_candidates(
+                            tx,
+                            delivery_candidates_sql(true),
+                            params![
+                                lease.tenant_id,
+                                lease.device_id,
+                                now,
+                                after_created,
+                                after_message,
+                                after_origin,
+                                sqlite_limit(DELIVERY_POLICY_PAGE),
+                                paused
+                            ],
+                        ),
+                        None => query_delivery_candidates(
+                            tx,
+                            delivery_candidates_sql(false),
+                            params![
+                                lease.tenant_id,
+                                lease.device_id,
+                                now,
+                                sqlite_limit(DELIVERY_POLICY_PAGE),
+                                paused
+                            ],
+                        ),
+                    }
+                })
+            })
+            .await;
         #[cfg(test)]
         if !self.faults.delivery_candidates.pass().await {
             return Err(StoreError::Busy);
@@ -387,23 +419,41 @@ impl RelayStore {
         after_event_id: Option<i64>,
     ) -> Result<Vec<ReceiptCandidate>, StoreError> {
         #[cfg(test)]
-        self.faults.receipt_candidate_calls.fetch_add(1, Ordering::Relaxed);
+        self.faults
+            .receipt_candidate_calls
+            .fetch_add(1, Ordering::Relaxed);
         let lease = lease.clone();
-        let result = self.db.run(move |db| read_transaction(db, |tx, now| {
-            verify_live_lease(tx, &lease, now)?;
-            match after_event_id {
-                Some(after_event_id) => query_receipt_candidates(
-                    tx, receipt_candidates_sql(true),
-                    params![lease.tenant_id, lease.device_id, now, after_event_id,
-                        sqlite_limit(RECEIPT_POLICY_PAGE)],
-                ),
-                None => query_receipt_candidates(
-                    tx, receipt_candidates_sql(false),
-                    params![lease.tenant_id, lease.device_id, now,
-                        sqlite_limit(RECEIPT_POLICY_PAGE)],
-                ),
-            }
-        })).await;
+        let result = self
+            .db
+            .run(move |db| {
+                read_transaction(db, |tx, now| {
+                    verify_live_lease(tx, &lease, now)?;
+                    match after_event_id {
+                        Some(after_event_id) => query_receipt_candidates(
+                            tx,
+                            receipt_candidates_sql(true),
+                            params![
+                                lease.tenant_id,
+                                lease.device_id,
+                                now,
+                                after_event_id,
+                                sqlite_limit(RECEIPT_POLICY_PAGE)
+                            ],
+                        ),
+                        None => query_receipt_candidates(
+                            tx,
+                            receipt_candidates_sql(false),
+                            params![
+                                lease.tenant_id,
+                                lease.device_id,
+                                now,
+                                sqlite_limit(RECEIPT_POLICY_PAGE)
+                            ],
+                        ),
+                    }
+                })
+            })
+            .await;
         #[cfg(test)]
         if !self.faults.receipt_candidates.pass().await {
             return Err(StoreError::Busy);
@@ -723,9 +773,7 @@ impl RelayStore {
             }
             if abandoned {
                 let Some(lease) = undelivered else { return };
-                let _ = run_with_busy_retry(&mut db, |db| {
-                    disconnect_device(db, &lease, &clock)
-                });
+                let _ = run_with_busy_retry(&mut db, |db| disconnect_device(db, &lease, &clock));
             }
         });
         let lease = result.await.map_err(|_| StoreError::Unavailable)??;
@@ -1030,13 +1078,9 @@ mod tests {
         let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
             .await
             .unwrap();
-        let lease = Store::connect(
-            &db,
-            device(1_500),
-            ConnectionId("connected".into()),
-        )
-        .await
-        .unwrap();
+        let lease = Store::connect(&db, device(1_500), ConnectionId("connected".into()))
+            .await
+            .unwrap();
         clock.resume_at(2_000);
         Store::disconnect(&db, &lease).await.unwrap();
         drop(db);
@@ -1061,13 +1105,9 @@ mod tests {
         let db = SqliteStore::open(&path.0, clock.clone(), Policy::default())
             .await
             .unwrap();
-        let lease = Store::connect(
-            &db,
-            device(1_500),
-            ConnectionId("connected".into()),
-        )
-        .await
-        .unwrap();
+        let lease = Store::connect(&db, device(1_500), ConnectionId("connected".into()))
+            .await
+            .unwrap();
         let store = RelayStore::new(db, Arc::new(Faults::default()));
         clock.resume_at(2_000);
         store
@@ -1095,13 +1135,9 @@ mod tests {
         let db = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
             .await
             .unwrap();
-        let lease = Store::connect(
-            &db,
-            device(10_000),
-            ConnectionId("connected".into()),
-        )
-        .await
-        .unwrap();
+        let lease = Store::connect(&db, device(10_000), ConnectionId("connected".into()))
+            .await
+            .unwrap();
         let store = RelayStore::new(db, Arc::new(Faults::default()));
         let shared = store.db.clone();
         let (started, waiting) = oneshot::channel();

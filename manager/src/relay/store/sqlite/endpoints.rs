@@ -121,13 +121,21 @@ pub(crate) struct EndpointState {
 }
 
 fn query_endpoint_candidates(
-    tx: &Transaction<'_>, sql: &str, params: impl rusqlite::Params,
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
 ) -> Result<Vec<EndpointCandidate>, StoreError> {
     let mut statement = tx.prepare(sql).map_err(map_sql_error)?;
-    let rows = statement.query_map(params, |row| Ok(EndpointCandidate {
-        position: row.get(0)?, endpoint: row.get(1)?, origin: row.get(2)?,
-        message_id: row.get(3)?,
-    })).map_err(map_sql_error)?;
+    let rows = statement
+        .query_map(params, |row| {
+            Ok(EndpointCandidate {
+                position: row.get(0)?,
+                endpoint: row.get(1)?,
+                origin: row.get(2)?,
+                message_id: row.get(3)?,
+            })
+        })
+        .map_err(map_sql_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_error)
 }
 
@@ -219,23 +227,42 @@ mod inbox {
             after_position: Option<i64>,
         ) -> Result<Vec<EndpointCandidate>, StoreError> {
             let lease = lease.clone();
-            self.run(move |database| read_transaction(database, |tx, now| {
-                verify_live_lease(tx, &lease, now)?;
-                let generation = checked_i64(lease.generation)?;
-                match after_position {
-                    Some(after_position) => query_endpoint_candidates(
-                        tx, endpoint_candidates_sql(true),
-                        params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
-                            lease.credential.signed_bytes, after_position,
-                            sqlite_limit(ENDPOINT_POLICY_PAGE)],
-                    ),
-                    None => query_endpoint_candidates(
-                        tx, endpoint_candidates_sql(false),
-                        params![lease.tenant_id, lease.device_id, now, generation, &lease.nonce[..],
-                            lease.credential.signed_bytes, sqlite_limit(ENDPOINT_POLICY_PAGE)],
-                    ),
-                }
-            })).await
+            self.run(move |database| {
+                read_transaction(database, |tx, now| {
+                    verify_live_lease(tx, &lease, now)?;
+                    let generation = checked_i64(lease.generation)?;
+                    match after_position {
+                        Some(after_position) => query_endpoint_candidates(
+                            tx,
+                            endpoint_candidates_sql(true),
+                            params![
+                                lease.tenant_id,
+                                lease.device_id,
+                                now,
+                                generation,
+                                &lease.nonce[..],
+                                lease.credential.signed_bytes,
+                                after_position,
+                                sqlite_limit(ENDPOINT_POLICY_PAGE)
+                            ],
+                        ),
+                        None => query_endpoint_candidates(
+                            tx,
+                            endpoint_candidates_sql(false),
+                            params![
+                                lease.tenant_id,
+                                lease.device_id,
+                                now,
+                                generation,
+                                &lease.nonce[..],
+                                lease.credential.signed_bytes,
+                                sqlite_limit(ENDPOINT_POLICY_PAGE)
+                            ],
+                        ),
+                    }
+                })
+            })
+            .await
         }
 
         /// Claim one exact policy-approved queue head. Races return `None`;
@@ -339,7 +366,13 @@ mod inbox {
                 return Err(StoreError::InvalidInput);
             }
             self.endpoint_transaction(lease, move |tx, lease, now| {
-                let (live, receipt, owner, endpoint, unknown): (bool, Option<String>, String, String, bool) = tx
+                let (live, receipt, owner, endpoint, unknown): (
+                    bool,
+                    Option<String>,
+                    String,
+                    String,
+                    bool,
+                ) = tx
                     .query_row(
                         "SELECT expires_at_ms>?4, receipt, owner_device_id, endpoint_id,
                             unknown != 0
@@ -352,7 +385,9 @@ mod inbox {
                     .map_err(map_sql_error)?
                     .ok_or(StoreError::NotFound)?;
                 Ok(EndpointState {
-                    live, owner, endpoint,
+                    live,
+                    owner,
+                    endpoint,
                     receipt: receipt
                         .map(|r| serde_json::from_str(&r).map_err(|_| StoreError::Corrupt))
                         .transpose()?,

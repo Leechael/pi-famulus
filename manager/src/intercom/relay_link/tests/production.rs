@@ -161,15 +161,27 @@ async fn idle_relay_does_not_rewrite_persistence() {
     let previous = std::fs::read(&sequence).unwrap();
     let plugin = Plugin::connect(&bridge, SOURCE).await;
     // A real directory change must still be published.
-    wait_row(&f, "SELECT EXISTS(SELECT 1 FROM sessions WHERE owner_device_id=?1)", &device).await;
+    wait_row(
+        &f,
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE owner_device_id=?1)",
+        &device,
+    )
+    .await;
     let published = std::fs::read(&sequence).unwrap();
     assert_ne!(previous, published);
     let db = Database::open(mesh.join("device-ingress.sqlite3")).unwrap();
-    let floor = || db.query_row("SELECT floor FROM meta", [], |r| r.get::<_, i64>(0)).unwrap();
+    let floor = || {
+        db.query_row("SELECT floor FROM meta", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
     let persisted_floor = floor();
     clock.manual().unwrap().advance(50);
     tokio::time::sleep(Duration::from_millis(3400)).await;
-    assert_eq!(std::fs::read(&sequence).unwrap(), published, "idle manifest write");
+    assert_eq!(
+        std::fs::read(&sequence).unwrap(),
+        published,
+        "idle manifest write"
+    );
     assert_eq!(floor(), persisted_floor, "idle ingress write");
     assert!(
         bridge
@@ -203,12 +215,14 @@ async fn slow_ingress_persistence_leaves_local_registration_responsive() {
             if stalled.recv_timeout(Duration::from_secs(5)).is_ok() {
                 db.floor(NOW + 1).unwrap();
             }
-        }).unwrap();
+        })
+        .unwrap();
     });
     started.await.unwrap();
     // Span the periodic endpoint poll, which must also stay off the runtime worker.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let plugin = tokio::time::timeout(Duration::from_secs(1), Plugin::connect(&bridge, SOURCE)).await;
+    let plugin =
+        tokio::time::timeout(Duration::from_secs(1), Plugin::connect(&bridge, SOURCE)).await;
     resume.send(()).unwrap();
     persistence.await.unwrap();
     drop(plugin.expect("blocked ingress persistence prevented local registration"));
@@ -236,9 +250,15 @@ async fn manual_clock_collects_endpoint_tables_and_reports_only_the_persisted_ju
     // this step's.
     assert!(bridge.runtime.status_report().await.get(JUMP).is_none());
     clock.manual().unwrap().advance(delta);
-    bridge.runtime.collect_ingress_for_test_clock().await.unwrap();
+    bridge
+        .runtime
+        .collect_ingress_for_test_clock()
+        .await
+        .unwrap();
     for table in ["endpoint_post", "endpoint_submission", "endpoint_ingress"] {
-        let rows: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        let rows: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
         assert_eq!(rows, 0, "{table}");
     }
     // A status read leaves the jump out while the ledger is in use, and
@@ -296,7 +316,10 @@ async fn a_relay_bridge_keeps_endpoint_records_for_the_same_seven_days() {
     })
     .await
     .expect("a bridge with a relay left a record past its retention on disk");
-    assert!(recorded("kept"), "a record inside its retention was removed");
+    assert!(
+        recorded("kept"),
+        "a record inside its retention was removed"
+    );
     bridge.shutdown().await;
     std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
     f.stop().await;
@@ -417,9 +440,10 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .unwrap();
     assert!(!opaque.windows(MARKER.len()).any(|b| b == MARKER.as_bytes()));
     assert_eq!(status(&f, mid).as_deref(), Some("queued"));
-    let projection = localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":mid}))
-        .await
-        .unwrap();
+    let projection =
+        localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":mid}))
+            .await
+            .unwrap();
     assert_eq!(projection["status"], "queued", "{projection}");
     assert_eq!(projection["authority"], "relay");
     let identity::MeshIdentity::Ready(old) = identity::load_mesh(&mesh) else {
@@ -442,7 +466,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
     let mut rx = Plugin::connect(&recipient, TARGET).await;
     let delivery = rx
-        .until("the message queued before the restart", |v| v["type"] == "deliver")
+        .until("the message queued before the restart", |v| {
+            v["type"] == "deliver"
+        })
         .await;
     assert_eq!(delivery["body"], MARKER);
     assert!(delivery.get("plaintext").is_none() && delivery.get("unverified_source").is_none());
@@ -513,9 +539,12 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     wait_projection(&sender_cfg, cli_mid, "delivered").await;
     tokio::time::timeout(LIMIT, async {
         loop {
-            if localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":cli_mid}))
-                .await
-                .unwrap()["status"]
+            if localrpc::call_raw(
+                &sender_cfg,
+                json!({"op":"message_status","message_id":cli_mid}),
+            )
+            .await
+            .unwrap()["status"]
                 == "delivered"
             {
                 break;
@@ -532,9 +561,12 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     wait_projection(&sender_cfg, cli_mid, "read").await;
     tokio::time::timeout(LIMIT, async {
         loop {
-            if localrpc::call_raw(&sender_cfg, json!({"op":"message_status","message_id":cli_mid}))
-                .await
-                .unwrap()["status"]
+            if localrpc::call_raw(
+                &sender_cfg,
+                json!({"op":"message_status","message_id":cli_mid}),
+            )
+            .await
+            .unwrap()["status"]
                 == "read"
             {
                 break;
@@ -705,9 +737,18 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
             dispatch_deadline_ms: u64::MAX,
         }
     };
-    let make_delivery = |sender: &LinkConfig, id: &str, target: &Target| make_delivery_from(sender, id, target, SOURCE);
+    let make_delivery = |sender: &LinkConfig, id: &str, target: &Target| {
+        make_delivery_from(sender, id, target, SOURCE)
+    };
     let (rt, mut rx) = manager(&target.state_dir, TARGET);
-    assert!(e2ee::validate(&rt, &handle, &keys, &make_delivery_from(&sender, "different-origin", &pinned, "pi/another")).await.is_err());
+    assert!(e2ee::validate(
+        &rt,
+        &handle,
+        &keys,
+        &make_delivery_from(&sender, "different-origin", &pinned, "pi/another")
+    )
+    .await
+    .is_err());
     // A definitive local refusal must leave the exact queued ciphertext usable.
     let retry = serde_json::to_vec(&make_delivery(&sender, "temporarily-absent", &pinned)).unwrap();
     let copy = || serde_json::from_slice::<Deliver>(&retry).unwrap();
@@ -717,7 +758,11 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         rt.inject_replay(verified, &label, &frame).await,
         replay::InjectionOutcome::RetryableNoWrite
     );
-    rt.state.lock().unwrap().sessions.insert(TARGET.into(), session);
+    rt.state
+        .lock()
+        .unwrap()
+        .sessions
+        .insert(TARGET.into(), session);
     let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &copy()).await.unwrap();
     let observe = async {
         let push = next(&mut rx).await;
@@ -736,29 +781,61 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         let mut state = rt.state.lock().unwrap();
         std::mem::replace(&mut state.sessions.get_mut(TARGET).unwrap().tx, dead)
     };
-    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
-    assert_eq!(rt.inject_replay(verified, &label, &frame).await, replay::InjectionOutcome::RetryableNoWrite);
-    rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
-    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery)
+        .await
+        .unwrap();
+    assert_eq!(
+        rt.inject_replay(verified, &label, &frame).await,
+        replay::InjectionOutcome::RetryableNoWrite
+    );
+    rt.state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(TARGET)
+        .unwrap()
+        .tx = live;
+    let (verified, label, frame, _) = e2ee::validate(&rt, &handle, &keys, &delivery)
+        .await
+        .unwrap();
     let observe = async {
         let push = next(&mut rx).await;
-        push.written.unwrap().send(Err("writer failed after dequeue".into())).unwrap();
+        push.written
+            .unwrap()
+            .send(Err("writer failed after dequeue".into()))
+            .unwrap();
     };
     let (result, ()) = tokio::join!(rt.inject_replay(verified, &label, &frame), observe);
     assert_eq!(result, replay::InjectionOutcome::Uncertain);
-    assert!(e2ee::validate(&rt, &handle, &keys, &delivery).await.is_err());
+    assert!(e2ee::validate(&rt, &handle, &keys, &delivery)
+        .await
+        .is_err());
 
     // A blocked target's second delivery cannot overtake it or prevent a
     // different target from completing. Exercise the actual relay worker.
     let other = "pi/unrelated";
     let (other_tx, mut other_rx) = mpsc::channel(1);
-    rt.state.lock().unwrap().sessions.insert(other.into(), Session {
-        value: json!({"id":other,"harness":"pi"}),
-        owner: 2, epoch: 1, tx: other_tx, disconnect: None,
-        caps: Default::default(), idle_since: None,
-    });
-    route_dir.refresh(vec![listed_manifest(&dir, &receiver, &ann, other).unwrap()], NOW).unwrap();
-    let other_target = route_dir.resolve(&format!("{other}@{recv_fp}"), NOW).unwrap();
+    rt.state.lock().unwrap().sessions.insert(
+        other.into(),
+        Session {
+            value: json!({"id":other,"harness":"pi"}),
+            owner: 2,
+            epoch: 1,
+            tx: other_tx,
+            disconnect: None,
+            caps: Default::default(),
+            idle_since: None,
+        },
+    );
+    route_dir
+        .refresh(
+            vec![listed_manifest(&dir, &receiver, &ann, other).unwrap()],
+            NOW,
+        )
+        .unwrap();
+    let other_target = route_dir
+        .resolve(&format!("{other}@{recv_fp}"), NOW)
+        .unwrap();
     let (lanes, mut lane_failures) = relay_lanes(&rt, &handle);
     let full = crate::intercom::delivery::Lanes::new(
         crate::intercom::delivery::LaneCaps {
@@ -810,22 +887,35 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let unrelated = next(&mut other_rx).await;
     assert_eq!(unrelated.value["session_id"], other);
     unrelated.written.unwrap().send(Ok(())).unwrap();
-    assert!(rx.try_recv().is_err(), "second item overtook the pending write");
+    assert!(
+        rx.try_recv().is_err(),
+        "second item overtook the pending write"
+    );
     first.written.unwrap().send(Ok(())).unwrap();
     let second = next(&mut rx).await;
     assert_eq!(second.value["session_id"], TARGET);
     second.written.unwrap().send(Ok(())).unwrap();
     tokio::time::timeout(LIMIT, async {
         loop {
-            let outbox = rt.with_ingress(|db| db.receipts(&handle.scope, NOW)).unwrap().unwrap();
-            if ["first-lane-item", "second-lane-item", "unrelated-lane-item"].iter().all(|mid| {
-                outbox.iter().any(|receipt| receipt.route.0.id == *mid && receipt.status == "delivered")
-            }) {
+            let outbox = rt
+                .with_ingress(|db| db.receipts(&handle.scope, NOW))
+                .unwrap()
+                .unwrap();
+            if ["first-lane-item", "second-lane-item", "unrelated-lane-item"]
+                .iter()
+                .all(|mid| {
+                    outbox
+                        .iter()
+                        .any(|receipt| receipt.route.0.id == *mid && receipt.status == "delivered")
+                })
+            {
                 break;
             }
             tokio::task::yield_now().await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 
     // A definitive local no-write must make the live relay generation retire
     // so its server-side claim can be released. The exact delivery remains
@@ -844,16 +934,27 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         .await
         .unwrap();
     assert!(relay_delivery_failed(failed).is_err());
-    rt.state.lock().unwrap().sessions.get_mut(TARGET).unwrap().tx = live;
+    rt.state
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(TARGET)
+        .unwrap()
+        .tx = live;
     assert!(lanes.push(TARGET, (retryable, Slot::default())).is_ok());
     let retried = next(&mut rx).await;
     assert_eq!(retried.value["body"], MARKER);
     retried.written.unwrap().send(Ok(())).unwrap();
     lanes.shutdown().await;
     assert!(
-        e2ee::validate(&rt, &handle, &keys, &make_delivery(&sender, "lane-no-write", &pinned))
-            .await
-            .is_err(),
+        e2ee::validate(
+            &rt,
+            &handle,
+            &keys,
+            &make_delivery(&sender, "lane-no-write", &pinned)
+        )
+        .await
+        .is_err(),
         "settled retry remained replayable"
     );
 
@@ -934,14 +1035,16 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         .is_ok());
     tokio::time::timeout(LIMIT, async {
         loop {
-            let refused = rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
-                .unwrap()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1 AND status='refused')",
-                    [conflict_id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .unwrap();
+            let refused = rusqlite::Connection::open(
+                rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"),
+            )
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1 AND status='refused')",
+                [conflict_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
             if refused {
                 break;
             }
@@ -962,20 +1065,27 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let exact_routing_wire = serde_json::to_vec(&exact_routing).unwrap();
     let mut mismatch = exact_routing;
     mismatch.routing.to_session = "pi/wrong".into();
-    assert!(e2ee::validate(&rt, &handle, &keys, &mismatch).await.is_err());
-    assert!(e2ee::validate(
-        &rt,
-        &handle,
-        &keys,
-        &serde_json::from_slice(&exact_routing_wire).unwrap()
-    ).await
-    .is_ok(), "bad outer routing must not spend the open");
+    assert!(e2ee::validate(&rt, &handle, &keys, &mismatch)
+        .await
+        .is_err());
+    assert!(
+        e2ee::validate(
+            &rt,
+            &handle,
+            &keys,
+            &serde_json::from_slice(&exact_routing_wire).unwrap()
+        )
+        .await
+        .is_ok(),
+        "bad outer routing must not spend the open"
+    );
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
         &make_delivery(&sender, "not-retained", &unretained)
-    ).await
+    )
+    .await
     .is_err());
     let exact = make_delivery(&sender, "once", &pinned);
     let exact_wire = serde_json::to_vec(&exact).unwrap();
@@ -1003,19 +1113,24 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let third_ann = PrekeyRing::default()
         .current_or_rotate(&third.device, &third.credential, &third.root, NOW)
         .unwrap();
-    handle.directory.lock().unwrap().refresh(
-        vec![
-            listed_manifest(&source_dir, &sender, &old_ann, SOURCE).unwrap(),
-            listed_manifest(
-                &third_cfg.state_dir.join("mesh"),
-                &third,
-                &third_ann,
-                SOURCE,
-            )
-            .unwrap(),
-        ],
-        NOW,
-    ).unwrap();
+    handle
+        .directory
+        .lock()
+        .unwrap()
+        .refresh(
+            vec![
+                listed_manifest(&source_dir, &sender, &old_ann, SOURCE).unwrap(),
+                listed_manifest(
+                    &third_cfg.state_dir.join("mesh"),
+                    &third,
+                    &third_ann,
+                    SOURCE,
+                )
+                .unwrap(),
+            ],
+            NOW,
+        )
+        .unwrap();
     let collision_delivery = make_delivery(&newer, "local-origin-collision", &pinned);
     let collision_wire = serde_json::to_vec(&collision_delivery).unwrap();
     let collision = json!({"id":SOURCE,"harness":"pi"});
@@ -1032,7 +1147,11 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
             idle_since: None,
         }
     };
-    rt.state.lock().unwrap().sessions.insert(SOURCE.into(), local_sender);
+    rt.state
+        .lock()
+        .unwrap()
+        .sessions
+        .insert(SOURCE.into(), local_sender);
     let (collision_lanes, mut collision_failures) = relay_lanes(&rt, &handle);
     assert!(collision_lanes
         .push(TARGET, (collision_delivery, Slot::default()))
@@ -1074,7 +1193,10 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         .is_err(),
         "terminal refusal allowed a second HPKE open",
     );
-    assert!(rx.try_recv().is_err(), "refused replay reached local injection");
+    assert!(
+        rx.try_recv().is_err(),
+        "refused replay reached local injection"
+    );
     let (third_link, _third) = install_mesh(&rt, third.device.spki(), &third.root, "third", SOURCE);
     let (_, _, _, local_collision) = e2ee::validate(
         &rt,
@@ -1084,8 +1206,18 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     )
     .await
     .unwrap();
-    assert!(!local_collision, "another peer's directory listing silenced the authenticated sender");
-    rt.state.lock().unwrap().links.get_mut(third_link).connection.directory.clear();
+    assert!(
+        !local_collision,
+        "another peer's directory listing silenced the authenticated sender"
+    );
+    rt.state
+        .lock()
+        .unwrap()
+        .links
+        .get_mut(third_link)
+        .connection
+        .directory
+        .clear();
     let newer_ann = PrekeyRing::default()
         .current_or_rotate(&newer.device, &newer.credential, &newer.root, NOW)
         .unwrap();
@@ -1101,16 +1233,24 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let rekeyed = make_delivery(&newer, "rekeyed-same-session", &pinned);
     let rekeyed_wire = serde_json::to_vec(&rekeyed).unwrap();
     let redeliver = || serde_json::from_slice::<Deliver>(&rekeyed_wire).unwrap();
-    let (_, _, frame, local_collision) = e2ee::validate(&rt, &handle, &keys, &redeliver()).await.unwrap();
+    let (_, _, frame, local_collision) = e2ee::validate(&rt, &handle, &keys, &redeliver())
+        .await
+        .unwrap();
     assert_eq!(frame["body"], MARKER);
-    assert!(!local_collision, "renewed credential with the same session id was rejected");
-    assert!(e2ee::validate(&rt, &handle, &keys, &redeliver()).await.is_err());
+    assert!(
+        !local_collision,
+        "renewed credential with the same session id was rejected"
+    );
+    assert!(e2ee::validate(&rt, &handle, &keys, &redeliver())
+        .await
+        .is_err());
     assert!(e2ee::validate(
         &rt,
         &handle,
         &keys,
         &make_delivery(&sender, "older-credential", &pinned)
-    ).await
+    )
+    .await
     .is_ok());
     drop(rt);
     drop(handle);
@@ -1129,14 +1269,16 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
         &handle,
         &keys,
         &make_delivery(&sender, "older-after-reopen", &pinned)
-    ).await
+    )
+    .await
     .is_ok());
     assert!(e2ee::validate(
         &reopened,
         &handle,
         &keys,
         &serde_json::from_slice(&exact_wire).unwrap()
-    ).await
+    )
+    .await
     .is_err());
 
     let (root_rt, _root_rx) = manager(&f.temp.0, TARGET);
@@ -1145,20 +1287,51 @@ async fn production_ingress_checks_routing_collision_keys_replay_renewal_and_rev
     let root_announcement = root_keys.publish(&root_config, NOW).unwrap();
     let root_handle = make_handle(&root_rt.cfg, root_config.clone(), root_keys.clone());
     let sender_query = format!("{SOURCE}@{sender_fp}");
-    root_handle.directory.lock().unwrap().refresh(vec![
-        listed_manifest(&source_dir, &newer, &newer_ann, SOURCE).unwrap(),
-        listed_manifest(&f.temp.0.join("mesh"), &root_config, &root_announcement, TARGET).unwrap(),
-    ], NOW).unwrap();
-    let root_query = format!("{TARGET}@{}", identity::fingerprint(root_config.device.spki()));
-    let root_target = root_handle.resolve_target(&root_rt, &root_query, NOW).unwrap().unwrap();
-    assert!(root_handle.resolve_target(&root_rt, &sender_query, NOW).unwrap().is_some());
+    root_handle
+        .directory
+        .lock()
+        .unwrap()
+        .refresh(
+            vec![
+                listed_manifest(&source_dir, &newer, &newer_ann, SOURCE).unwrap(),
+                listed_manifest(
+                    &f.temp.0.join("mesh"),
+                    &root_config,
+                    &root_announcement,
+                    TARGET,
+                )
+                .unwrap(),
+            ],
+            NOW,
+        )
+        .unwrap();
+    let root_query = format!(
+        "{TARGET}@{}",
+        identity::fingerprint(root_config.device.spki())
+    );
+    let root_target = root_handle
+        .resolve_target(&root_rt, &root_query, NOW)
+        .unwrap()
+        .unwrap();
+    assert!(root_handle
+        .resolve_target(&root_rt, &sender_query, NOW)
+        .unwrap()
+        .is_some());
     let accepted = make_delivery(&sender, "before-revocation", &root_target);
-    assert!(e2ee::validate(&root_rt, &root_handle, &root_keys, &accepted).await.is_ok());
+    assert!(
+        e2ee::validate(&root_rt, &root_handle, &root_keys, &accepted)
+            .await
+            .is_ok()
+    );
 
     f.mesh.authority.revoke(sender.device.spki()).unwrap();
-    assert!(root_handle.resolve_target(&root_rt, &sender_query, NOW).is_err());
+    assert!(root_handle
+        .resolve_target(&root_rt, &sender_query, NOW)
+        .is_err());
     let revoked = make_delivery(&sender, "after-revocation", &root_target);
-    assert!(e2ee::validate(&root_rt, &root_handle, &root_keys, &revoked).await.is_err());
+    assert!(e2ee::validate(&root_rt, &root_handle, &root_keys, &revoked)
+        .await
+        .is_err());
     f.stop().await;
 }
 
@@ -1216,10 +1389,16 @@ async fn production_first_onboards_and_renews_over_relay_only() {
     )
     .unwrap();
     let root_cfg = Config::load(&f.temp.0, &cli::Options::without_overrides()).unwrap();
-    let root_running = intercom::start(root_cfg.clone(), f.clock.clone()).await.unwrap();
+    let root_running = intercom::start(root_cfg.clone(), f.clock.clone())
+        .await
+        .unwrap();
     relay_status(&root_cfg, |r| r["status"] == "connected").await;
 
-    let invite = f.mesh.authority.create_invite(NOW, 3_600_000, vec![]).unwrap();
+    let invite = f
+        .mesh
+        .authority
+        .create_invite(NOW, 3_600_000, vec![])
+        .unwrap();
     let leaf_state = f.temp.0.join("leaf-relay-state");
     let leaf_mesh = leaf_state.join("mesh");
     identity::join_local(&leaf_mesh, invite.expose_secret(), "leaf-relay", NOW).unwrap();
@@ -1245,7 +1424,9 @@ async fn production_first_onboards_and_renews_over_relay_only() {
     )
     .unwrap();
     let leaf_cfg = Config::load(&leaf_state, &cli::Options::without_overrides()).unwrap();
-    let leaf_running = intercom::start(leaf_cfg.clone(), f.clock.clone()).await.unwrap();
+    let leaf_running = intercom::start(leaf_cfg.clone(), f.clock.clone())
+        .await
+        .unwrap();
     relay_status(&leaf_cfg, |r| r["status"] == "connected").await;
 
     let onboarded = match identity::load_mesh(&leaf_mesh) {
@@ -1259,9 +1440,13 @@ async fn production_first_onboards_and_renews_over_relay_only() {
 
     // Advance relay + root + leaf clock past Member expiry and verify Relay-only renewal.
     f.clock.resume_at(onboarded.not_after);
-    let root_running = intercom::start(root_cfg.clone(), f.clock.clone()).await.unwrap();
+    let root_running = intercom::start(root_cfg.clone(), f.clock.clone())
+        .await
+        .unwrap();
     relay_status(&root_cfg, |r| r["status"] == "connected").await;
-    let leaf_renewing = intercom::start(leaf_cfg.clone(), f.clock.clone()).await.unwrap();
+    let leaf_renewing = intercom::start(leaf_cfg.clone(), f.clock.clone())
+        .await
+        .unwrap();
     relay_status(&leaf_cfg, |r| r["status"] == "connected").await;
     let renewed = match identity::load_mesh(&leaf_mesh) {
         identity::MeshIdentity::Ready(loaded) => loaded,
