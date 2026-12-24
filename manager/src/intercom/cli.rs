@@ -358,25 +358,11 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
                 super::mesh::commands::peers_rm(home, cfg, &addr)?
             }
         },
-        MeshCommand::Reconnect => {
-            let reply = super::localrpc::call_raw(cfg, json!({"op":"mesh_reconnect"}))
-                .await
-                .map_err(|e| {
-                    if no_daemon(&e) {
-                        "pi-famulus daemon is not running; start it with 'pi-famulus serve'".into()
-                    } else {
-                        e
-                    }
-                })?;
-            if !text(&reply, "error").is_empty() {
-                return Err(text(&reply, "error").into());
-            }
-            super::mesh::commands::CommandOutput {
-                stdout: "reconnect triggered".into(),
-                stderr: String::new(),
-                secret: false,
-            }
-        }
+        MeshCommand::Reconnect => super::mesh::commands::CommandOutput {
+            stdout: crate::client::reconnect_messaging(home).await?,
+            stderr: String::new(),
+            secret: false,
+        },
         MeshCommand::Relay { action } => match action {
             MeshRelayCommand::Set {
                 url,

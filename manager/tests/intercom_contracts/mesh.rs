@@ -2662,8 +2662,26 @@ fn manager_conn(fixture: &Fixture) -> super::common::Conn {
     conn
 }
 
-#[test]
-fn mesh_reconnect_skips_dial_backoff() {
+/// The next connection the daemon opens to `listener`. The socket is dropped,
+/// so the handshake fails and the dialer goes into backoff.
+fn expect_dial(listener: &TcpListener, why: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("accept: {e}"),
+        }
+        assert!(Instant::now() < deadline, "{why}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A member whose only peer is `listener`: dialled once, refused, and now
+/// waiting out its backoff on the frozen clock. Nothing steps that clock, so
+/// a second connection can only come from a reconnect. `more` is further
+/// configuration, such as a relay.
+fn leaf_with_a_peer_in_backoff(more: &str) -> (Fixture, Fixture, TcpListener) {
     let mut leaf = Fixture::new();
     let root = Fixture::new();
     provision_root(&root, "rooty");
@@ -2671,24 +2689,12 @@ fn mesh_reconnect_skips_dial_backoff() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
-    let expect_dial = |why: &str| {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match listener.accept() {
-                Ok(_) => return, // Drop the socket so the handshake fails.
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => panic!("accept: {e}"),
-            }
-            assert!(Instant::now() < deadline, "{why}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    };
     configure_mesh(
         &leaf,
-        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n"),
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{address}'\n{more}"),
     );
     leaf.start();
-    expect_dial("missing initial dial");
+    expect_dial(&listener, "missing initial dial");
     // "backoff" is published before dialer_loop arms wake.notified() and
     // clock.sleep("intercom-mesh-dial"). Wait for that sleeper on wall time so
     // messaging_reconnect cannot lose the wakeup or step the frozen clock.
@@ -2711,12 +2717,104 @@ fn mesh_reconnect_skips_dial_backoff() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+    (leaf, root, listener)
+}
 
+#[test]
+fn mesh_reconnect_skips_dial_backoff() {
+    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff("");
     // Observe an actual second connection without advancing daemon time.
     // Reconnect resets the jitter range, so both retryAt values can be identical.
     let mut conn = manager_conn(&leaf);
     conn.request_ok(json!({"type":"messaging_reconnect"}));
-    expect_dial("reconnect did not skip backoff without a clock advance");
+    expect_dial(&listener, "reconnect did not skip backoff without a clock advance");
+}
+
+/// What `pi-famulus mesh reconnect` printed and how it ended.
+fn reconnect_command(fixture: &Fixture) -> (Option<i32>, String, String) {
+    let out = fixture.run(&["mesh", "reconnect"]);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `pi-famulus mesh reconnect` as a user types it: exit 0, one line saying
+/// what was asked to reconnect, and the peer that was waiting in backoff is
+/// dialled again while its timer is still pending.
+#[test]
+fn mesh_reconnect_command_redials_a_peer_in_backoff_and_says_so() {
+    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff("");
+    let status = daemon_status(&leaf);
+    assert_eq!(status["mesh"]["peers"][0]["state"], "backoff", "{status}");
+
+    assert_eq!(
+        reconnect_command(&leaf),
+        (Some(0), "reconnect requested for 1 mesh peer (0 connected)\n".into(), String::new())
+    );
+    expect_dial(&listener, "the command did not redial the peer in backoff without a clock advance");
+}
+
+/// Peers, and a relay section the daemon cannot read (here a pin that is no
+/// fingerprint): the peer is dialled again, the command succeeds, and its
+/// line says that the relay is not part of it and why.
+#[test]
+fn mesh_reconnect_command_redials_peers_and_reports_a_misconfigured_relay() {
+    let (leaf, _root, listener) =
+        leaf_with_a_peer_in_backoff("[relay]\nurl = 'wss://127.0.0.1:1/relay/v1'\nkey = 'bad-pin'\n");
+    assert_eq!(
+        reconnect_command(&leaf),
+        (
+            Some(0),
+            "reconnect requested for 1 mesh peer (0 connected); the relay is not configured correctly \
+             (InvalidRelayConfig: use wss://host[:port]/relay/v1 and a SHA-256 SPKI pin)\n"
+                .into(),
+            String::new()
+        )
+    );
+    expect_dial(&listener, "the command did not redial the peer beside a misconfigured relay");
+}
+
+/// A configured relay is part of what the command reconnects and reports,
+/// with the state the link was in.
+#[test]
+fn mesh_reconnect_command_names_the_relay_when_one_is_configured() {
+    let mut fixture = Fixture::new();
+    provision_root(&fixture, "rooty");
+    configure_mesh(
+        &fixture,
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[relay]\nurl = 'wss://127.0.0.1:1/relay/v1'\nkey = '{}'\n",
+            "ab".repeat(32)
+        ),
+    );
+    fixture.start();
+    let (code, stdout, stderr) = reconnect_command(&fixture);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert!(
+        stdout.starts_with("reconnect requested for the relay (") && stdout.ends_with(")\n"),
+        "{stdout}"
+    );
+}
+
+/// A mesh that runs with nobody to dial and no relay: the daemon takes the
+/// request, and it applies to nothing. The command says that and fails, as
+/// it does when the daemon itself refuses.
+#[test]
+fn mesh_reconnect_command_with_no_peer_and_no_relay_says_there_is_nothing_to_reconnect() {
+    let mut fixture = Fixture::new();
+    provision_root(&fixture, "rooty");
+    configure_mesh(&fixture, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    fixture.start();
+    assert_eq!(
+        reconnect_command(&fixture),
+        (
+            Some(1),
+            String::new(),
+            "pi-famulus: nothing to reconnect: no mesh peer to dial and no relay is configured\n".into()
+        )
+    );
 }
 
 #[test]
