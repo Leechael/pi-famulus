@@ -1426,6 +1426,11 @@ async fn admit(
     } else {
         None
     };
+    // The root is the authority on names: it goes by its registry, not by a
+    // credential. It reads the name here and not further down: once a device
+    // that joins has been sent its credential, nothing is waited for until
+    // its link is up.
+    let registered = if is_root { registry_name(local, &admitted.peer_spki).await } else { None };
     let own_first = rt.state.lock().unwrap().mesh.local_kind.as_deref() == Some("first");
     let mut not_after = admitted.credential_not_after;
     if let Some(credential) = &first_member {
@@ -1476,9 +1481,6 @@ async fn admit(
     let peer_id = mesh_id(&peer_spki);
     let id = LinkId::Mesh(peer_id);
     let fp = fingerprint(&peer_spki);
-    // The root is the authority on names: it goes by its registry, not by a
-    // credential.
-    let registered = if is_root { registry_name(local, &peer_spki).await } else { None };
     let name = match registered {
         Some(name) => shown_name(&fp, &name),
         None => newest_name(&rt.state.lock().unwrap().mesh, &fp, &admitted.peer_name, not_after),
