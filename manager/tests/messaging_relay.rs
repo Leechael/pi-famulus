@@ -1258,9 +1258,7 @@ fn mesh_reconnect_counts_the_devices_that_mesh_status_lists() {
 /// that with the leftover key beside it too.
 #[test]
 fn a_leftover_enabled_false_does_not_keep_a_machine_with_a_mesh_identity_off_the_network() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = free.local_addr().unwrap().to_string();
-    drop(free);
+    let listen = reserve_addr().local_addr().unwrap().to_string();
     let mesh = json!({"listen": listen, "lanDiscovery": false});
     let home = bridge_home("onmesh", json!({"enabled": false, "mesh": mesh}));
     let out = run_cli(&home.path, &["mesh", "init", "--name", "on-the-mesh"], Duration::from_secs(15));

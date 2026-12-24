@@ -8171,20 +8171,6 @@ fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     assert_eq!(stdout.trim(), format!("revoked {}", device_fp(&upper)));
 }
 
-/// As many loopback addresses as asked for, each free when it was chosen.
-/// Their ports lie below those the system hands out by itself, so no other
-/// test is given one before the daemon it is meant for has bound it.
-fn free_addrs<const N: usize>() -> [String; N] {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::array::from_fn(|_| loop {
-        let turn = u64::from(std::process::id()) * 131 + NEXT.fetch_add(1, Ordering::Relaxed);
-        let addr = format!("127.0.0.1:{}", 20_000 + turn % 10_000);
-        if TcpListener::bind(&addr).is_ok() {
-            break addr;
-        }
-    })
-}
-
 /// A device presents a credential it has stored even when the link that
 /// brought the credential closes before it has been presented.
 #[test]
@@ -8196,7 +8182,7 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
     join_from(&root, &leaf, "leaf");
     join_from(&root, &third, "third");
     redeem_member(&root, &third);
-    let [addr_root] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     let rt = mesh_rt();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -8263,7 +8249,7 @@ fn a_link_being_opened_when_a_credential_arrives_is_presented_it() {
     join_from(&root, &leaf, "leaf");
     join_from(&root, &third, "third");
     redeem_member(&root, &third);
-    let [addr_root] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     let rt = mesh_rt();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -8419,7 +8405,9 @@ fn linked_trio(names: [&str; 3]) -> [Fixture; 3] {
     provision_root(&root, names[0]);
     join_from(&root, &second, names[1]);
     join_from(&root, &third, names[2]);
-    let [addr_root, addr_second, addr_third] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
+    let addr_second = reserve_addr().local_addr().unwrap().to_string();
+    let addr_third = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
         &second,
@@ -8508,7 +8496,7 @@ fn trio_with_beta_out_of_reach_of_gamma(
     for addr in beacons {
         seen_on_lan(&gamma, addr);
     }
-    let addrs: [String; 3] = free_addrs();
+    let addrs: [String; 3] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     let [addr_root, addr_beta, addr_gamma] = &addrs;
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
@@ -8545,7 +8533,7 @@ fn trio_with_beta_out_of_reach_of_gamma(
 #[test]
 fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
     const CONFIGURED: &str = "127.0.0.1:2";
-    let [spare]: [String; 1] = free_addrs();
+    let spare = reserve_addr().local_addr().unwrap().to_string();
     let unanswered = ["127.0.0.1:1", spare.as_str(), CONFIGURED];
     let ([mut root, mut beta, mut gamma], [_, _, addr_gamma]) =
         trio_with_beta_out_of_reach_of_gamma(&unanswered, &[CONFIGURED], &[]);
@@ -8622,7 +8610,7 @@ fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
 /// by now, whatever name came with the address.
 #[test]
 fn an_address_recorded_for_a_renamed_device_is_listed_under_its_new_name() {
-    let [heard]: [String; 1] = free_addrs();
+    let heard = reserve_addr().local_addr().unwrap().to_string();
     let ([root, beta, gamma], _) =
         trio_with_beta_out_of_reach_of_gamma(&["127.0.0.1:1"], &[], &[&heard]);
     let fp = device_fp(&beta);
@@ -8705,7 +8693,8 @@ fn root_hub_and_leaf() -> [Fixture; 3] {
     provision_root(&root, "atlas");
     join_from(&root, &hub, "hub");
     join_from(&root, &leaf, "leaf");
-    let [addr_root, addr_hub] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
+    let addr_hub = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
         &hub,
@@ -8871,7 +8860,7 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     let rt = mesh_rt();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr_leaf = listener.local_addr().unwrap();
-    let [addr] = free_addrs();
+    let addr = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -8950,7 +8939,8 @@ fn an_earlier_credential_does_not_bring_back_a_former_name() {
         .unwrap()
         .issue_for(ready_mesh(&leaf).device.spki(), 1, 7 * 86_400_000)
         .unwrap();
-    let [addr_root, addr_gamma] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
+    let addr_gamma = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
         &gamma,

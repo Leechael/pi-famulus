@@ -1841,3 +1841,79 @@ pub fn daemon_diagnostics(home: &Home) -> String {
         home.pidfile_pid()
     )
 }
+
+/// A loopback address whose port no other process is given. A test that
+/// needs an address before a daemon binds it (two daemons that name each
+/// other as peers, a daemon that comes back where it was, a port nothing
+/// listens on) cannot bind a port the system chooses and release it: the
+/// port then goes to whoever asks the system next, another test's daemon or
+/// any outgoing connection ("Address already in use"). These ports lie below
+/// the ones the system hands out (32768 and up on Linux, 49152 and up on
+/// macOS), and a lock on one byte per port of a file the user's test
+/// processes share (`port_lock_path`), held until this process exits, keeps
+/// the others off them.
+#[cfg(unix)]
+pub struct ReservedAddr(std::net::SocketAddr);
+
+#[cfg(unix)]
+impl ReservedAddr {
+    pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        Ok(self.0)
+    }
+}
+
+/// The lock file of the ports `reserve_addr` hands out to user `uid`. It is
+/// machine-wide, not under a test process's own temporary root: all the test
+/// processes that run at once have to see one file, and each has a root of
+/// its own and may have been given another `TMPDIR`. It is per user because
+/// a second user can neither write the first one's file nor, where the
+/// system protects regular files in `/tmp`, create it anew. Two users can
+/// then be handed the same port; `reserve_addr` finds it taken only once
+/// the other's daemon listens there.
+#[cfg(unix)]
+pub fn port_lock_path(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/pi-famulus-test-ports-{uid}.lock"))
+}
+
+#[cfg(unix)]
+pub fn reserve_addr() -> ReservedAddr {
+    use std::os::unix::io::AsRawFd;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const FIRST: u16 = 20_000;
+    const PORTS: u16 = 10_000;
+    static LOCKS: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let locks = LOCKS.get_or_init(|| {
+        // SAFETY: getuid has no preconditions.
+        let path = port_lock_path(unsafe { libc::getuid() });
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|error| panic!("lock file {}: {error}", path.display()))
+    });
+    // Each process starts at a place of its own, so few tries meet a lock.
+    let start = u64::from(std::process::id()).wrapping_mul(7919);
+    for _ in 0..PORTS {
+        let next = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = FIRST + (next % u64::from(PORTS)) as u16;
+        // SAFETY: an all-zero flock is valid, and the descriptor is open.
+        let locked = unsafe {
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK as _;
+            lock.l_whence = libc::SEEK_SET as _;
+            lock.l_start = port.into();
+            lock.l_len = 1;
+            libc::fcntl(locks.as_raw_fd(), libc::F_SETLK, &lock) == 0
+        };
+        if !locked {
+            continue;
+        }
+        // Something that is not a test may listen in this range.
+        if let Ok(free) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return ReservedAddr(free.local_addr().unwrap());
+        }
+    }
+    panic!("no free port from {FIRST} to {}", FIRST + PORTS - 1);
+}
