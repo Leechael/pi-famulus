@@ -828,12 +828,8 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             leftover.join(", ")
         );
     }
-    match cfg.leftover_enabled() {
-        Some(true) => eprintln!("intercom: messaging.enabled ignored: messaging is always on"),
-        Some(false) => eprintln!(
-            "intercom: messaging.enabled=false read as localOnly: this machine stays off the mesh and relay"
-        ),
-        None => {}
+    if cfg.leftover_enabled() {
+        eprintln!("intercom: messaging.enabled ignored: messaging is always on");
     }
     if cfg.leftover_event_log_size() {
         eprintln!("intercom: messaging.eventLogSize ignored: the bridge keeps no event log");
@@ -1601,10 +1597,8 @@ impl Runtime {
         if !leftover.is_empty() {
             report["legacyRelayIgnored"] = json!(leftover);
         }
-        match self.cfg.leftover_enabled() {
-            Some(true) => report["legacyEnabledIgnored"] = json!(true),
-            Some(false) => report["legacyEnabledFalseAsLocalOnly"] = json!(true),
-            None => {}
+        if self.cfg.leftover_enabled() {
+            report["legacyEnabledIgnored"] = json!(true);
         }
         if self.cfg.leftover_event_log_size() {
             report["legacyEventLogSizeIgnored"] = json!(true);
@@ -2109,7 +2103,7 @@ mod tests {
     #[test]
     fn the_default_config_carries_no_enabled_key() {
         let def = Config::default();
-        assert!(def.leftover_enabled().is_none());
+        assert!(!def.leftover_enabled());
         let cfg = serde_json::to_value(&def).unwrap();
         assert!(cfg.get("enabled").is_none());
     }
