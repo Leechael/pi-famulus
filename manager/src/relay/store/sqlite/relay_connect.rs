@@ -713,7 +713,9 @@ impl RelayStore {
             });
             let undelivered = result.as_ref().ok().cloned();
             // The waiter can go away before the report or between the report
-            // and its acknowledgement; either way nobody took the result.
+            // and its acknowledgement; either way nobody took the result. A
+            // waiter that takes an error does not acknowledge it either:
+            // there is then no lease to undo.
             let abandoned = report.send(result).is_err() || delivery.blocking_recv().is_err();
             #[cfg(test)]
             if abandoned {
