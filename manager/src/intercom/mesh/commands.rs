@@ -355,6 +355,10 @@ pub fn invite_with_options(
     let device_fp = fingerprint(loaded.device.spki());
     let mut peer_hints = Vec::new();
     if let Some(explicit) = addr.map(str::trim).filter(|s| !s.is_empty()) {
+        // A machine that joins records only what it can dial.
+        if !super::peers::dialable(explicit) {
+            return Err(format!("invalid invite address {explicit:?}; expected host:port"));
+        }
         peer_hints.push(encode_invite_peer(explicit, &device_fp, &loaded.name));
     } else {
         let listen = config.effective_mesh_listen();
@@ -483,6 +487,9 @@ pub fn join_with_home(
     let joined = join_local(&identity_dir(config), &token, &name, now_ms)
         .map_err(|error| error.to_string())?;
     let hints = parse_invite_hints(&joined.peers);
+    // An invite is text from the machine that made it. What it lists is
+    // recorded only where it is an address this machine can dial.
+    let undialable = hints.peers.iter().filter(|peer| !super::peers::dialable(&peer.address)).count();
     for peer in &hints.peers {
         let _ = super::peers::upsert_peer_addr(
             &config.state_dir,
@@ -532,16 +539,23 @@ pub fn join_with_home(
         fingerprint(&joined.root_spki),
         fingerprint(joined.device.spki())
     );
-    if !hints.peers.is_empty() {
+    if hints.peers.len() > undialable {
         summary.push_str(&format!(
             "\nrecorded {} peer address(es) from invite",
-            hints.peers.len()
+            hints.peers.len() - undialable
         ));
     }
     if relay_saved {
         summary.push_str("\nconfigured relay from invite");
     }
-    Ok(CommandOutput::line(summary))
+    let mut output = CommandOutput::line(summary);
+    if undialable > 0 {
+        let (what, were) = if undialable == 1 { ("address", "it was") } else { ("addresses", "they were") };
+        output.stderr = format!(
+            "note: the invite lists {undialable} {what} that this machine cannot dial; {were} not recorded"
+        );
+    }
+    Ok(output)
 }
 
 pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
@@ -1090,7 +1104,7 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
 
 pub fn peers_add(home: &Path, addr: &str) -> Result<CommandOutput, String> {
     let addr = addr.trim();
-    if addr.is_empty() || addr.parse::<std::net::SocketAddr>().is_err() && !addr.contains(':') {
+    if !super::peers::dialable(addr) {
         return Err(format!("invalid peer address {addr:?}; expected host:port"));
     }
     let mut added = false;

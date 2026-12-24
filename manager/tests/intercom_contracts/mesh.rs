@@ -8458,3 +8458,66 @@ fn the_root_lists_a_renamed_member_it_has_no_link_to_under_its_new_name() {
     assert_eq!(section[1].split_whitespace().next(), Some("twig"), "{text}");
     assert!(!text.contains("leaf"), "{text}");
 }
+
+/// An invite lists addresses of the machines of its mesh, as text that the
+/// machine which made it wrote. A joining machine records the ones it can
+/// dial, under names that hold nothing but text, and says how many it left.
+#[test]
+fn a_joining_machine_records_only_addresses_it_can_dial() {
+    use pi_famulus::intercom::mesh::identity::RootAuthority;
+    let root = Fixture::new();
+    let member = Fixture::new();
+    provision_root(&root, "atlas");
+    let hints = vec![
+        format!("peer:castle.example:7447#{}@castle", "ab".repeat(32)),
+        "peer:[2001:db8::7]:7447".to_string(),
+        "peer:fd7a::7:7447".to_string(),
+        "peer:fe80::7%en0:7447".to_string(),
+        format!("peer:192.0.2.10:7447#{}@ghost\u{202e}\u{1b}[2K name", "cd".repeat(32)),
+        // A space, text that reads like the columns of a status row, and a
+        // character that reverses what follows it.
+        "peer:192.0.2.7:7447 connected-outbound".to_string(),
+        "peer:minis  backoff  192.0.2.9:7447".to_string(),
+        "peer:192.0.2.8:7447\u{202e}".to_string(),
+    ];
+    let token = RootAuthority::load(&root.root.join("state/mesh"))
+        .unwrap()
+        .create_invite(0, 3_600_000, hints)
+        .unwrap();
+    fs::create_dir_all(member.root.join("state")).unwrap();
+    let joined = join(&mesh_home(&member), token.expose_secret(), Some("beta"), 0).unwrap();
+    assert!(joined.stderr.contains("3 addresses"), "{joined:?}");
+    assert!(!joined.stderr.contains('\u{202e}') && !joined.stderr.contains("backoff"), "{joined:?}");
+
+    let book = pi_famulus::intercom::mesh::peers::load_peers(&member.root.join("state"));
+    let mut recorded: Vec<(&str, &str)> = book
+        .peers
+        .iter()
+        .flat_map(|peer| peer.addresses.iter().map(move |at| (at.addr.as_str(), peer.name.as_str())))
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(
+        recorded,
+        [
+            ("192.0.2.10:7447", "ghost[2K name"),
+            ("[2001:db8::7]:7447", ""),
+            ("castle.example:7447", "castle"),
+            ("fd7a::7:7447", ""),
+            ("fe80::7%en0:7447", ""),
+        ]
+    );
+    // `mesh peers add` takes the same addresses and no others.
+    let (ok, _, stderr) = run_cli(&member, &["mesh", "peers", "add", "minis  backoff  192.0.2.9:7447"]);
+    assert!(!ok && stderr.contains("invalid peer address"), "{stderr}");
+    for addr in ["minis.example:7447", "fd7a::9:7447", "fe80::9%en0:7447"] {
+        let (ok, _, stderr) = run_cli(&member, &["mesh", "peers", "add", addr]);
+        assert!(ok, "{addr}: {stderr}");
+    }
+    // A root does not make an invite for an address that the machines which
+    // join would leave out.
+    let home = mesh_home(&root);
+    let refused = invite_with_options(&home, Some("1h"), Some("minis  backoff  192.0.2.9:7447"), true, false, 0);
+    let refused = refused.expect_err("an invite was made for text that is no address");
+    assert!(refused.contains("invalid invite address") && refused.contains("host:port"), "{refused}");
+    invite_with_options(&home, Some("1h"), Some("fd7a::1:7447"), true, false, 0).unwrap();
+}
