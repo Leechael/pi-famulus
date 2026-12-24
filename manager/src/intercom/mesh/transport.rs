@@ -895,6 +895,9 @@ async fn listener_loop(
                     state.mesh.listener = format!("listening {bound}");
                     state.mesh.bound = super::net::bound(&listener);
                     state.mesh.listener_retry_at_ms = None;
+                    // The links that were up before the listener was tell
+                    // their peers of it now.
+                    state.mesh.wake.notify_waiters();
                 }
                 loop {
                     if *stop.borrow() {
@@ -3028,6 +3031,9 @@ async fn drive_session(
         return;
     }
     let mut endpoint_tasks = JoinSet::new();
+    // Set while the peer has been told of no listener because none was bound
+    // yet, and one is still to be.
+    let mut listener_untold = false;
     if live && (remote_ip.is_some() || configured_address.is_some()) {
         let rt_ep = rt.clone();
         let out_ep = out_tx.clone();
@@ -3036,11 +3042,11 @@ async fn drive_session(
         let cfg_addr_ep = configured_address.clone();
         let remote_ip_str = remote_ip.map(|ip| ip.to_string());
         let bound = rt.state.lock().unwrap().mesh.bound;
+        listener_untold = bound.is_none() && !rt.cfg.effective_mesh_listen().is_empty();
         let now_ep = rt.clock.now_ms();
         endpoint_tasks.spawn(async move {
             let state_dir = rt_ep.cfg.state_dir.clone();
-            let listen = rt_ep.cfg.effective_mesh_listen().to_string();
-            let (addrs, known): (Vec<String>, Vec<Value>) = tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 let initial_addrs: Vec<String> = cfg_addr_ep.into_iter().collect();
                 let _ = super::peers::record_connected(
                     &state_dir,
@@ -3051,25 +3057,9 @@ async fn drive_session(
                     "handshake",
                     now_ep,
                 );
-                let addrs = super::net::advertised_addrs(&listen, bound);
-                let book = super::peers::load_peers(&state_dir);
-                (addrs, gossip(book))
             })
-            .await
-            .unwrap_or_default();
-            // The peer records this port with the address the link comes
-            // from, which is the one it leaves this machine from.
-            let listen_port = super::net::port_at(bound, local_ip).unwrap_or(0);
-            let frame = json!({
-                "type": "mesh_endpoints",
-                "v": 1,
-                "listen_port": listen_port,
-                "addrs": addrs,
-                "known": known,
-            });
-            if !stale_generation(&rt_ep, peer_id, generation) {
-                let _ = out_ep.try_send(Message::Text(frame.to_string().into()));
-            }
+            .await;
+            tell_endpoints(&rt_ep, &out_ep, peer_id, generation, bound, local_ip).await;
         });
     }
     if live && admitted.kind == CredentialKind::Member && root_key_present(local.identity_dir()) {
@@ -3101,6 +3091,20 @@ async fn drive_session(
     // then only read, until its peer closes it or the grace period ends.
     let mut drain_until: Option<u64> = None;
     loop {
+        // Made before the state is looked at: it also completes for a wake
+        // that comes between that look and the wait below.
+        let woken = wake.notified();
+        if listener_untold {
+            let bound = rt.state.lock().unwrap().mesh.bound;
+            if bound.is_some() {
+                listener_untold = false;
+                let rt = rt.clone();
+                let out_tx = out_tx.clone();
+                endpoint_tasks.spawn(async move {
+                    tell_endpoints(&rt, &out_tx, peer_id, generation, bound, local_ip).await;
+                });
+            }
+        }
         let now = rt.clock.now_ms();
         if drain_until.is_none() && stale_generation(&rt, peer_id, generation) {
             if !superseded() {
@@ -3173,7 +3177,7 @@ async fn drive_session(
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
-            _ = wake.notified() => {
+            _ = woken => {
                 snap_deadline = rt.clock.now_ms();
                 continue;
             }
@@ -3625,6 +3629,40 @@ async fn publish_snapshot(
     *last = encoded;
     *last_ms = now;
     true
+}
+
+/// Tell the peer of a link where the listener of this machine takes
+/// connections, and the addresses it has on record for other devices. The
+/// peer adds what it is told to what it has: it can be told again.
+async fn tell_endpoints(
+    rt: &Shared,
+    out: &mpsc::Sender<Message>,
+    peer_id: [u8; 32],
+    generation: u64,
+    bound: Option<super::net::Bound>,
+    local_ip: Option<IpAddr>,
+) {
+    let state_dir = rt.cfg.state_dir.clone();
+    let listen = rt.cfg.effective_mesh_listen().to_string();
+    let (addrs, known) = tokio::task::spawn_blocking(move || {
+        let addrs = super::net::advertised_addrs(&listen, bound);
+        (addrs, gossip(super::peers::load_peers(&state_dir)))
+    })
+    .await
+    .unwrap_or_default();
+    // The peer records this port with the address the link comes from,
+    // which is the one it leaves this machine from.
+    let listen_port = super::net::port_at(bound, local_ip).unwrap_or(0);
+    let frame = json!({
+        "type": "mesh_endpoints",
+        "v": 1,
+        "listen_port": listen_port,
+        "addrs": addrs,
+        "known": known,
+    });
+    if !stale_generation(rt, peer_id, generation) {
+        let _ = out.try_send(Message::Text(frame.to_string().into()));
+    }
 }
 
 /// What this device passes on about the others it knows: up to four

@@ -10350,3 +10350,51 @@ fn a_link_that_leaves_from_an_address_the_listener_does_not_take_tells_no_port()
     });
     assert_eq!(recorded(&rows), [at_leaf], "{rows:?}");
 }
+
+/// A link can be up before the listener of a machine is: here something
+/// else holds its port when it starts. It has no address to tell its peer
+/// then, and tells it over the same link as soon as the listener is bound.
+#[test]
+fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
+    let at_leaf = reserve_addr().local_addr().unwrap().to_string();
+    let held = TcpListener::bind(&at_leaf).unwrap();
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let at_root = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{at_root}'\n"),
+    );
+    leaf.start();
+    wait_member(&leaf);
+    let mesh = [&root, &leaf];
+    let before = at_rest(&mesh);
+    let listener = daemon_status(&leaf)["mesh"]["listener"].clone();
+    assert!(listener.as_str().unwrap_or_default().contains("bind failed"), "the leaf's port was not held: {listener}");
+
+    let fp = device_fp(&leaf);
+    let recorded = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["fingerprint"] == fp.as_str())
+            .flat_map(|row| row["all_addrs"].as_array().cloned().unwrap_or_default())
+            .map(|at| at["addr"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let rows = mesh_status_rows(&root);
+    assert!(!recorded(&rows).contains(&at_leaf), "the root was told of a port nothing listens on: {rows:?}");
+
+    // The leaf waits longer after each bind that fails, up to 37.5 seconds.
+    drop(held);
+    within(&[&leaf], 38_000, "the leaf never bound its listener", || {
+        daemon_status(&leaf)["mesh"]["listener"] == format!("listening {at_leaf}").as_str()
+    });
+    wait_status_rows(&root, "the root was never told where the leaf listens", |rows| recorded(rows).contains(&at_leaf));
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&mesh), before, "a link was opened again");
+}
