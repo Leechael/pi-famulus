@@ -12461,8 +12461,8 @@ fn a_link_that_leaves_from_an_address_the_listener_does_not_take_tells_no_port()
 /// then, and tells it over the same link as soon as the listener is bound.
 #[test]
 fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
-    let at_leaf = reserve_addr().local_addr().unwrap().to_string();
-    let held = TcpListener::bind(&at_leaf).unwrap();
+    let held = super::common::reserve_listener();
+    let at_leaf = held.local_addr().unwrap().to_string();
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     provision_root(&root, "atlas");

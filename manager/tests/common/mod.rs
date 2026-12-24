@@ -2002,6 +2002,14 @@ pub fn port_lock_path(uid: u32) -> PathBuf {
 
 #[cfg(unix)]
 pub fn reserve_addr() -> ReservedAddr {
+    ReservedAddr(reserve_listener().local_addr().unwrap())
+}
+
+/// Keep the original listener when a test needs to occupy the reserved port.
+/// Even a close-on-exec socket can survive in a child between fork and exec,
+/// so dropping the probe and immediately binding again can fail with AddrInUse.
+#[cfg(unix)]
+pub fn reserve_listener() -> std::net::TcpListener {
     use std::os::unix::io::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
     const FIRST: u16 = 20_000;
@@ -2037,7 +2045,7 @@ pub fn reserve_addr() -> ReservedAddr {
         }
         // Something that is not a test may listen in this range.
         if let Ok(free) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            return ReservedAddr(free.local_addr().unwrap());
+            return free;
         }
     }
     panic!("no free port from {FIRST} to {}", FIRST + PORTS - 1);
