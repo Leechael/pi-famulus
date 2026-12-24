@@ -5063,10 +5063,12 @@ fn mesh_peer_address_that_moves_to_another_device_is_dialled_again() {
     beta.start();
     let (at_alpha, at_beta) = (wait_listening(&alpha), wait_listening(&beta));
     let host = Repointed::to(&at_alpha);
+    // Otherwise alpha can learn the leaf's listener through the proxy
+    // and win the race back with an inbound connection.
     configure_mesh(
         &leaf,
         &format!(
-            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n",
+            "[mesh]\nlisten = ''\n[[mesh.peers]]\naddress = '{}'\n",
             host.address
         ),
     );
@@ -8381,9 +8383,10 @@ fn connect_leaf_to_root(root: &mut Fixture, leaf: &mut Fixture) {
     configure_mesh(root, &format!("[mesh]\nlisten = '{addr}'\n"));
     root.start();
     wait_listening(root);
+    // A reverse dial by the restarted root would bypass the leaf's backoff.
     configure_mesh(
         leaf,
-        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+        &format!("[mesh]\nlisten = ''\n[[mesh.peers]]\naddress = '{addr}'\n"),
     );
     leaf.start();
     wait_peer_state(leaf, "connected");
@@ -8396,8 +8399,14 @@ fn redial_after_link_ends_follows_backoff() {
     let mut leaf = Fixture::new();
     connect_leaf_to_root(&mut root, &mut leaf);
 
+    // Teardown publishes "disconnected" before the dialer starts its wait.
+    // Keep the clock still until it arms, and while the real TCP dial runs.
+    let dial_timer = |ms| {
+        wait_peer_state_wall(&leaf, "disconnected");
+        wait_timer(&leaf, "intercom-mesh-dial", ms);
+    };
     root.stop();
-    wait_peer_state_wall(&leaf, "disconnected");
+    dial_timer(1_000);
     leaf.let_pass(250);
     assert_eq!(
         configured_peer_state(&leaf),
@@ -8406,20 +8415,17 @@ fn redial_after_link_ends_follows_backoff() {
         daemon_status(&leaf)
     );
 
-    leaf.let_pass(3_000);
-    let after_floor = configured_peer_state(&leaf);
-    assert!(
-        after_floor == "backoff" || after_floor == "connecting",
-        "dialer never retried after backoff floor: {after_floor} {}",
-        daemon_status(&leaf)
-    );
+    // Exactly one failed dial doubles the base to two seconds.
+    leaf.let_pass(750);
+    wait_peer_state_wall(&leaf, "backoff");
+    wait_dialer_asleep(&leaf);
 
     root.start();
     wait_peer_state(&leaf, "connected");
     wait_peer_state(&root, "connected");
     leaf.let_pass(5_000);
     root.stop();
-    wait_peer_state_wall(&leaf, "disconnected");
+    dial_timer(2_000);
     leaf.let_pass(1_250);
     assert_eq!(
         configured_peer_state(&leaf),
@@ -8433,14 +8439,9 @@ fn redial_after_link_ends_follows_backoff() {
     wait_peer_state(&root, "connected");
     leaf.let_pass(31_000);
     root.stop();
-    wait_peer_state_wall(&leaf, "disconnected");
-    leaf.let_pass(1_250);
-    let after_long = configured_peer_state(&leaf);
-    assert!(
-        after_long == "backoff" || after_long == "connecting",
-        "backoff base did not reset after a link that lived >30s: {after_long} {}",
-        daemon_status(&leaf)
-    );
+    dial_timer(1_000);
+    leaf.let_pass(1_000);
+    wait_peer_state_wall(&leaf, "backoff");
 }
 
 #[test]
