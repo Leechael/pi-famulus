@@ -364,6 +364,20 @@ impl State {
                 && (record.status == "subscribed" || record.admitting)
         })
     }
+
+    /// Whether a receipt waits for the device of the link `id` that the
+    /// connection the link uses may write.
+    pub(in crate::intercom) fn receipt_waits(&self, id: link::LinkId) -> bool {
+        self.links.try_get(id).is_some_and(|link| {
+            self.mesh.receipts.waits(id, &link.connection.mesh_root)
+        })
+    }
+
+    /// Takes the next of them for the connection `generation` of the link.
+    pub(in crate::intercom) fn take_receipt(&mut self, id: link::LinkId, generation: u64) -> Option<Value> {
+        let link = self.links.try_get(id).filter(|link| link.connection.generation == generation)?;
+        self.mesh.receipts.take(id, &link.connection.mesh_root)
+    }
 }
 pub struct Runtime {
     pub cfg: Config,

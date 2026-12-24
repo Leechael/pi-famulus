@@ -3233,6 +3233,387 @@ fn mesh_late_local_read_survives_inbound_peer_disconnect() {
     assert!(root.sessions().iter().any(|row| row["id"] == "pi/target"));
 }
 
+/// A sending daemon (`leaf`) and a receiving one (`root`) whose link the test
+/// takes down and brings back. The leaf has no listener: only the leaf can
+/// bring the link back, and the root keeps nothing of a link that has ended.
+struct CutLink {
+    at_root: String,
+    leaf_pid: u32,
+    as_leaf: std::sync::Arc<LocalIdentity>,
+}
+
+impl Drop for CutLink {
+    /// A test that fails between `cut` and `restore` leaves the leaf
+    /// stopped. Let it run again, so that its fixture can end it.
+    fn drop(&mut self) {
+        super::common::kill_pid(self.leaf_pid, libc::SIGCONT);
+    }
+}
+
+impl CutLink {
+    /// `root_config` goes ahead of the root's mesh section, and
+    /// `before_start` runs on the root before its daemon starts.
+    fn between(root_config: &str, before_start: impl FnOnce(&Fixture)) -> (Fixture, Fixture, Self) {
+        let mut root = Fixture::new();
+        let mut leaf = Fixture::new();
+        provision_root(&root, "rooty");
+        join_from(&root, &leaf, "leaf");
+        redeem_member(&root, &leaf);
+        before_start(&root);
+        // The root listens where it can be found again: it opens its links
+        // anew whenever its registry changes.
+        let at_root = reserve_addr().local_addr().unwrap().to_string();
+        configure_mesh(&root, &format!("{root_config}[mesh]\nlisten = '{at_root}'\n"));
+        root.start();
+        wait_listening(&root);
+        configure_mesh(
+            &leaf,
+            &format!("[mesh]\nlisten = ''\n[[mesh.peers]]\naddress = '{at_root}'\n"),
+        );
+        leaf.start();
+        wait_peer_state(&leaf, "connected");
+        wait_peer_state(&root, "connected");
+        let leaf_pid = daemon_status(&leaf)["pid"].as_u64().unwrap() as u32;
+        let as_leaf = local_identity(&leaf);
+        (root, leaf, Self { at_root, leaf_pid, as_leaf })
+    }
+
+    /// Take the link down. The root uses a connection the test opens as the
+    /// leaf in place of the leaf's own, and closes both when that one ends.
+    /// The leaf is stopped, so that it cannot dial again before `restore`.
+    fn cut(&self, root: &Fixture) {
+        let rt = mesh_rt();
+        let stand_in = dial_on(&rt, self.as_leaf.clone(), &self.at_root, 0).unwrap();
+        super::common::kill_pid(self.leaf_pid, libc::SIGSTOP);
+        drop(stand_in);
+        drop(rt);
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.is_down(root) {
+            assert!(
+                Instant::now() < deadline,
+                "the root never saw its link end: {}",
+                daemon_status(root)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn is_down(&self, root: &Fixture) -> bool {
+        daemon_status(root)["mesh"]["liveSockets"] == 0
+    }
+
+    /// Bring the link back: the leaf dials again when its backoff has run
+    /// out. Only the leaf's clock is stepped. The root answers a dial
+    /// without its own.
+    fn restore(&self, root: &Fixture, leaf: &Fixture) {
+        super::common::kill_pid(self.leaf_pid, libc::SIGCONT);
+        let deadline = leaf.deadline(Duration::from_secs(30));
+        while daemon_status(root)["mesh"]["meshLinks"] != 1 {
+            assert!(
+                deadline.alive(),
+                "the leaf never linked to the root again: {} log={}",
+                daemon_status(leaf),
+                leaf.log()
+            );
+            leaf.tick_within(&deadline);
+        }
+        wait_peer_state(leaf, "connected");
+    }
+}
+
+/// The sending session is shown `status` for its message: `message_status`
+/// reports it, and the receipt has been pushed to the session.
+fn sender_is_shown(leaf: &Fixture, sender: &mut Peer, mid: &Value, status: &str) {
+    let recorded = || leaf.connect().ok(json!({"op":"message_status","message_id":mid}))["status"].clone();
+    let deadline = leaf.deadline(TIMEOUT);
+    while recorded() != status {
+        assert!(
+            deadline.alive(),
+            "the sender is still shown {} for a message that is {status}",
+            recorded()
+        );
+        leaf.tick_within(&deadline);
+    }
+    let receipt = sender.event("receipt");
+    assert_eq!(receipt["message_id"], *mid, "{receipt}");
+    assert_eq!(receipt["status"], status, "{receipt}");
+}
+
+/// The sending session is shown `status` for every one of `messages`, in
+/// the order it sent them. It takes each receipt as it comes, as a session
+/// does.
+fn sender_is_shown_all(leaf: &Fixture, sender: &mut Peer, messages: &[Value], status: &str) {
+    for (shown, mid) in messages.iter().enumerate() {
+        let receipt = sender.event_stepping(leaf, "receipt", 5_000);
+        assert_eq!(receipt["status"], status, "{receipt}");
+        assert_eq!(
+            receipt["message_id"], *mid,
+            "the sender was shown {status} for {shown} of its {} messages, and then: {receipt}",
+            messages.len()
+        );
+    }
+    let last = messages.last().unwrap();
+    let recorded = || leaf.connect().ok(json!({"op":"message_status","message_id":last}))["status"].clone();
+    let deadline = leaf.deadline(TIMEOUT);
+    while recorded() != status {
+        assert!(deadline.alive(), "the sender's last message is recorded as {}", recorded());
+        leaf.tick_within(&deadline);
+    }
+}
+
+/// The leaf lists the root's `id`: its sessions can send to it.
+fn listed_on_the_leaf(root: &Fixture, leaf: &Fixture, id: &str) {
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(leaf, id, &[root]);
+}
+
+#[test]
+fn mesh_read_receipt_reaches_the_sender_after_the_link_was_replaced() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read after the link came back"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    link.restore(&root, &leaf);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_read_receipt_made_while_the_link_is_down_reaches_the_sender_after_reconnect() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    assert!(link.is_down(&root), "the link came back before the target had read the message");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_delivery_that_ends_after_the_link_was_replaced_is_reported_to_the_sender() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    // Larger than the socket's buffers: the root is still writing it to the
+    // target, which has read none of it, while the link goes and returns.
+    let body = "d".repeat(900 * 1024);
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":body}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    target.wait_incoming();
+
+    link.cut(&root);
+    link.restore(&root, &leaf);
+    let deliver = target.event("deliver");
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_webhook_result_while_the_link_is_down_reaches_the_sender_after_reconnect() {
+    // The endpoint answers a POST when the test lets it. The root handles
+    // the messages for one target in order, so the second POST arrives once
+    // the first message is settled, its receipt included.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (posted, posted_rx) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap();
+            posted.send(read).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let (root, leaf, link) =
+        CutLink::between(&format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\n"), |_| {});
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "webhook/hook");
+    let mut send = |body: &str| {
+        let sent = sender.ok(json!({"op":"send","to":"webhook/hook@rooty","body":body}));
+        assert_eq!(sent["status"], "accepted", "{sent}");
+        sent["message_id"].clone()
+    };
+    let (first, second) = (send("answered while the link is down"), send("answered after it"));
+    let posted = |why: &str| assert!(posted_rx.recv_timeout(Duration::from_secs(10)).expect(why) > 0);
+    posted("the root never posted the first message");
+
+    link.cut(&root);
+    release.send(()).unwrap();
+    posted("the root never posted the second message");
+    assert!(link.is_down(&root), "the link came back before the endpoint had answered");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &first, "delivered");
+    release.send(()).unwrap();
+    sender_is_shown(&leaf, &mut sender, &second, "delivered");
+}
+
+#[test]
+fn mesh_read_receipt_for_a_message_taken_without_the_ledger_reaches_the_sender_after_reconnect() {
+    // Another manager of the same state directory holds the ingress ledger.
+    // The root then takes direct messages without it, under their own ids,
+    // and returns their receipts on the link they came from.
+    let mut ledger_owner = None;
+    let (root, leaf, link) = CutLink::between("", |root| {
+        let lock = root.root.join("state/mesh/device-ingress.lock");
+        let file = fs::File::create(&lock).unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        file.lock().unwrap();
+        ledger_owner = Some(file);
+    });
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["message_id"], sent["message_id"], "the root used its ledger: {deliver}");
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    assert!(link.is_down(&root), "the link came back before the target had read the message");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+    drop(ledger_owner);
+}
+
+#[test]
+fn mesh_every_receipt_made_while_the_link_is_down_reaches_the_sender() {
+    // As many as wait for one device at most.
+    const MESSAGES: usize = 256;
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let (mut sent, mut delivered) = (Vec::new(), Vec::new());
+    for n in 0..MESSAGES {
+        let reply = sender.ok(json!({"op":"send","to":"pi/target","body":format!("message {n}")}));
+        sent.push(reply["message_id"].clone());
+        delivered.push(target.event_stepping(&root, "deliver", 5_000)["message_id"].clone());
+    }
+    sender_is_shown_all(&leaf, &mut sender, &sent, "delivered");
+
+    link.cut(&root);
+    for message in &delivered {
+        target.ok(json!({"op":"receipt","message_id":message,"status":"read"}));
+    }
+    assert!(link.is_down(&root), "the link came back before the target had read the messages");
+    link.restore(&root, &leaf);
+    sender_is_shown_all(&leaf, &mut sender, &sent, "read");
+}
+
+#[test]
+fn mesh_device_that_is_owed_a_receipt_is_not_a_machine_while_it_has_no_link() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    // Once a minute the root names the devices its registry lists.
+    root.let_pass(61_000);
+    let (ok, stdout, stderr) = run_cli(&root, &["agents", "--machine", "leaf"]);
+    assert!(!ok && stdout.is_empty(), "the root lists sessions of a machine it has no link to: {stdout:?}");
+    assert!(stderr.contains("no machine named 'leaf'"), "{stderr}");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_device_that_joins_again_is_reached_by_its_name_while_a_receipt_waits_for_its_former_key() {
+    let (root, mut leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    root.let_pass(61_000);
+    // The leaf leaves the mesh and joins it again: the same name, another
+    // key. The receipt is owed to the key it had.
+    drop((link, sender));
+    leaf.stop();
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // The root reads its registry again and opens its links anew. It does
+    // that here, before the leaf dials, and not at some point after.
+    advance_clock(&root, 250);
+    wait_timer(&root, "intercom-mesh-stamp", 250);
+    wait_listening(&root);
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let _again = leaf.plugin("again", "idle");
+    leaf.let_pass(500);
+    wait_listed_on(&root, "pi/again", &[&leaf]);
+    assert_eq!(agents_on(&root, "leaf"), ["pi/again"]);
+    let asked = target.call(json!({"op":"send","to":"pi/again@leaf","body":"to the leaf by its name"}));
+    assert_eq!(asked["status"], "accepted", "{asked}");
+}
+
+#[test]
+fn mesh_receipt_that_waited_ten_minutes_is_dropped() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    // The sender forgets a message ten minutes after its last status, so a
+    // receipt that old is of no use to it. This sender is six minutes on,
+    // which the handshake allows between two clocks, and would still take it.
+    advance_clock(&root, 10 * 60 * 1000);
+    root.let_pass(500);
+    super::common::kill_pid(link.leaf_pid, libc::SIGCONT);
+    advance_clock(&leaf, 6 * 60 * 1000);
+    link.restore(&root, &leaf);
+    wait_listed_on(&leaf, "pi/target", &[&root]);
+    // The next status the sender is shown is that of a message it sends
+    // now: the receipt for the first did not come with the link.
+    let again = sender.ok(json!({"op":"send","to":"pi/target","body":"after the link came back"}));
+    target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &again["message_id"], "delivered");
+    let first = leaf.connect().ok(json!({"op":"message_status","message_id":sent["message_id"]}));
+    assert_eq!(first["status"], "delivered", "{first}");
+    // The root says which receipt went, and for which device.
+    let dropped = format!("dropped receipt \"read\" for message {:?} of device", sent["message_id"].as_str().unwrap());
+    let logged = root.manager_log();
+    assert!(
+        logged.lines().any(|line| line.contains(&dropped) && line.contains("10 minutes")),
+        "the root logged no dropped receipt: {logged}"
+    );
+}
+
 #[test]
 fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     let mut root = Fixture::new();

@@ -1,4 +1,4 @@
-use super::Push;
+use super::{str_field, Push};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio::sync::{mpsc, oneshot};
@@ -8,6 +8,140 @@ pub(super) enum LinkId {
     Mesh([u8; 32]),
     #[cfg(test)]
     Synthetic,
+}
+
+impl std::fmt::Display for LinkId {
+    /// The fingerprint of the device the link leads to.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mesh(device) => f.write_str(&super::mesh::identity::hex_encode(device)),
+            #[cfg(test)]
+            Self::Synthetic => f.write_str("synthetic"),
+        }
+    }
+}
+
+/// How many receipts wait for one device at most. A connection takes as
+/// many in at once from its peer: see the receipt lane in `mesh::transport`.
+pub(super) const RECEIPTS_HELD: usize = 256;
+
+/// What became of the messages a device sent, kept until a connection of
+/// its link takes it. One receipt waits per message and reporting session:
+/// its latest status, or the first one that is final. They wait apart from
+/// the links: a device that is owed a receipt and has no link is not a
+/// machine anyone can name or send to.
+#[derive(Debug, Default)]
+pub(super) struct Receipts(HashMap<LinkId, VecDeque<Receipt>>);
+
+#[derive(Debug)]
+struct Receipt {
+    frame: Value,
+    /// The mesh the device was in when its message came, by the fingerprint
+    /// of its root. The receipt is written to no connection under another.
+    root: String,
+    made_ms: u64,
+}
+
+impl Receipt {
+    fn status(&self) -> &str {
+        str_field(&self.frame, "status")
+    }
+
+    fn rank(&self) -> u8 {
+        super::deliveries::rank(self.status())
+    }
+
+    /// Whether no other status follows this one.
+    fn is_final(&self) -> bool {
+        self.rank() == 4
+    }
+
+    /// Whether `other` is about the same message and from the same session.
+    /// The sender takes a receipt only from the target of its message, so
+    /// one from another session must not take the target's place.
+    fn of_same(&self, other: &Self) -> bool {
+        let same = |field| str_field(&self.frame, field) == str_field(&other.frame, field);
+        same("message_id") && same("from")
+    }
+}
+
+impl Receipts {
+    /// Holds a receipt for the device `id`. Returns the one that a full
+    /// store gave up for it, which is lost.
+    pub(super) fn hold(&mut self, id: LinkId, frame: Value, root: String, now: u64) -> Option<Value> {
+        let held = self.0.entry(id).or_default();
+        let made = Receipt { frame, root, made_ms: now };
+        if let Some(kept) = held.iter_mut().find(|kept| kept.of_same(&made)) {
+            // The sender takes no status that is behind the one it has, and
+            // keeps the first final status it is shown.
+            let another_final = kept.is_final() && kept.status() != made.status();
+            if made.rank() >= kept.rank() && !another_final {
+                *kept = made;
+            }
+            return None;
+        }
+        // A receipt that is not final is followed by another for its message.
+        let lost = (held.len() >= RECEIPTS_HELD)
+            .then(|| held.iter().position(|r| !r.is_final()).unwrap_or(0))
+            .and_then(|at| held.remove(at));
+        held.push_back(made);
+        lost.map(|receipt| receipt.frame)
+    }
+
+    /// Whether a receipt waits for the device that a connection under the
+    /// mesh `root` may write.
+    pub(super) fn waits(&self, id: LinkId, root: &str) -> bool {
+        self.0.get(&id).is_some_and(|held| held.iter().any(|r| r.root == root))
+    }
+
+    /// Takes the next of them.
+    pub(super) fn take(&mut self, id: LinkId, root: &str) -> Option<Value> {
+        let held = self.0.get_mut(&id)?;
+        let next = held.iter().position(|r| r.root == root).and_then(|at| held.remove(at));
+        if held.is_empty() {
+            self.0.remove(&id);
+        }
+        next.map(|receipt| receipt.frame)
+    }
+
+    /// Drops the receipts made 10 minutes ago or longer, and returns them.
+    /// The sender of a message forgets it 10 minutes after its last status.
+    pub(super) fn expire(&mut self, now: u64) -> Vec<(LinkId, Value)> {
+        let mut expired = Vec::new();
+        self.0.retain(|id, held| {
+            held.retain(|r| {
+                let kept = now.saturating_sub(r.made_ms) < super::deliveries::TTL_MS;
+                if !kept {
+                    expired.push((*id, r.frame.clone()));
+                }
+                kept
+            });
+            !held.is_empty()
+        });
+        expired
+    }
+
+    /// Drops the receipts of every mesh but `root`, all of them without
+    /// one, and returns how many.
+    pub(super) fn keep_mesh(&mut self, root: Option<&str>) -> usize {
+        let held = |receipts: &Self| receipts.0.values().map(VecDeque::len).sum::<usize>();
+        let before = held(self);
+        self.0.retain(|_, held| {
+            held.retain(|r| Some(r.root.as_str()) == root);
+            !held.is_empty()
+        });
+        before - held(self)
+    }
+}
+
+/// One line for a receipt that is lost, naming its message and the device
+/// it was owed to. Call it without the state lock.
+pub(super) fn log_lost_receipt(id: LinkId, receipt: &Value, why: &str) {
+    eprintln!(
+        "intercom: dropped receipt {:?} for message {:?} of device {id}: {why}",
+        str_field(receipt, "status"),
+        str_field(receipt, "message_id"),
+    );
 }
 
 #[derive(Default)]

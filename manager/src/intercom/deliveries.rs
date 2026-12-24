@@ -457,50 +457,21 @@ impl super::Runtime {
             .await;
         }
     }
-    /// Forwards a receipt frame to its originating link, logging instead of
-    /// silently dropping when the link disappeared and never waiting past shutdown.
+    /// Forwards a receipt frame to the device its message came from: on the
+    /// connection its link uses, or on its next one while the link is down.
     async fn forward_link_receipt_on(&self, link_id: LinkId, receipt: serde_json::Value) {
-        let mid = super::str_field(&receipt, "message_id").to_string();
-        let writer = self
-            .state
-            .lock()
-            .unwrap()
-            .links
-            .try_get(link_id)
-            .and_then(|link| link.connection.writer.clone());
-        let Some(writer) = writer else {
-            eprintln!("intercom: dropped receipt for {mid}: originating link is offline");
-            return;
-        };
-        let mut stop = self.stop.subscribe();
-        let mut closing = self.closing.subscribe();
-        // A fresh watch subscription treats the current value as already
-        // seen, so changed() alone misses a shutdown signaled before here.
-        if *stop.borrow() || *closing.borrow() {
+        if *self.stop.borrow() || *self.closing.borrow() {
+            let mid = super::str_field(&receipt, "message_id");
             eprintln!("intercom: dropped receipt for {mid}: intercom is shutting down");
             return;
         }
-        let outcome = tokio::select! {
-            biased;
-            _ = stop.changed() => None,
-            _ = closing.changed() => None,
-            result = writer.send(receipt.into()) => Some(result),
-        };
-        match outcome {
-            Some(Ok(())) => {}
-            Some(Err(_)) => {
-                eprintln!("intercom: dropped receipt for {mid}: link channel closed")
-            }
-            None => {
-                eprintln!("intercom: dropped receipt for {mid}: intercom is shutting down")
-            }
-        }
+        super::link_rpc::owe_receipt(self, link_id, None, receipt);
     }
 }
 
 const HISTORY_LIMIT: usize = 4096;
 const ROUTE_LIMIT: usize = 1024;
-const TTL_MS: u64 = 10 * 60 * 1000;
+pub(super) const TTL_MS: u64 = 10 * 60 * 1000;
 const APPROVAL_TTL_MS: u64 = 24 * 3600 * 1000;
 const RETRY_MIN_MS: u64 = 1000;
 const RETRY_MAX_MS: u64 = 30 * 1000;

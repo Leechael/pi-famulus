@@ -37,6 +37,10 @@ const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 const RECEIPT_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// The receipts a connection takes in ahead of the worker that passes them
+/// on. Its peer writes all it held for this device when the connection
+/// starts, `RECEIPTS_HELD` at most, and others as they are made.
+const RECEIPT_LANE: usize = 64 + crate::intercom::link::RECEIPTS_HELD;
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -90,6 +94,9 @@ pub(in crate::intercom) struct MeshLive {
     pub is_root: bool,
     pub identity_gate: Arc<std::sync::Mutex<()>>,
     bundle: HashMap<String, Vec<u8>>,
+    /// What became of the messages other devices sent, for the devices that
+    /// have not been told yet.
+    pub(in crate::intercom) receipts: crate::intercom::link::Receipts,
 }
 
 impl Default for MeshLive {
@@ -122,6 +129,7 @@ impl Default for MeshLive {
             is_root: false,
             identity_gate: Arc::new(std::sync::Mutex::new(())),
             bundle: HashMap::new(),
+            receipts: Default::default(),
         }
     }
 }
@@ -149,6 +157,13 @@ impl MeshLive {
     pub(in crate::intercom) fn local_label(&self) -> String {
         let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
         local.map_or_else(String::new, |local| device_label(local.name(), local.device_spki()))
+    }
+
+    /// The mesh this machine is in, by the fingerprint of its root; empty
+    /// outside a mesh.
+    pub(in crate::intercom) fn local_root(&self) -> String {
+        let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
+        local.map_or_else(String::new, |local| fingerprint(local.root_spki()))
     }
 
     fn allocate_generation(&mut self) -> u64 {
@@ -319,7 +334,17 @@ pub async fn supervise(rt: Shared) {
     }
 }
 
+/// Receipts are owed to devices of the mesh this machine is in, the one
+/// under `root`. Those held for devices of another are dropped.
+fn keep_receipts_of(rt: &Shared, root: Option<&str>) {
+    let dropped = rt.state.lock().unwrap().mesh.receipts.keep_mesh(root);
+    if dropped > 0 {
+        mesh_log(&format!("dropped {dropped} receipts held for devices of a mesh this machine has left"));
+    }
+}
+
 fn set_inactive(rt: &Shared, reason: &str) {
+    keep_receipts_of(rt, None);
     let mut state = rt.state.lock().unwrap();
     state.mesh.state = "inactive".into();
     state.mesh.reason = reason.into();
@@ -413,6 +438,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             .collect();
         state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
     }
+    keep_receipts_of(&rt, Some(&fingerprint(local.root_spki())));
     // The registry names the root's own device too. After a rename the
     // credential on disk still carries the former name: replace it before
     // any peer is shown it.
@@ -2656,7 +2682,7 @@ async fn drive_session(
     });
     // Receipts have no RPC id to reject when the remote-op pool is full.
     // Keep them ordered and independent of slow requests from any peer.
-    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(64);
+    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(RECEIPT_LANE);
     let mut receipt_overflow_logged = false;
     control_worker.spawn({
         let rt = rt.clone();
@@ -2771,6 +2797,13 @@ async fn drive_session(
         }
         if drain_until.is_some_and(|until| now >= until || !superseded()) {
             let _ = out_tx.try_send(Message::Close(None));
+            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+            return;
+        }
+        if drain_until.is_none() && write_receipts(&writer, id).await.is_err() {
+            if superseded() {
+                continue;
+            }
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
@@ -3189,6 +3222,20 @@ async fn queue_packet(
     // Sending through a reserved slot is synchronous. Keep it in the same
     // critical section as the written mark and generation check.
     permit.send(Message::Text(text.into()));
+    Ok(())
+}
+
+/// Writes the receipts that wait for the device of this connection: those
+/// made while it had none, and those its inbox had no room for. Each leaves
+/// its place only once the socket has room for it.
+async fn write_receipts(writer: &SocketWriter<'_>, id: LinkId) -> Result<(), ()> {
+    while writer.rt.state.lock().unwrap().receipt_waits(id) {
+        let room = writer.reserve().await?;
+        match writer.rt.state.lock().unwrap().take_receipt(id, writer.generation) {
+            Some(receipt) => room.send(Message::Text(receipt.to_string().into())),
+            None => break,
+        }
+    }
     Ok(())
 }
 
@@ -3942,6 +3989,10 @@ pub(in crate::intercom) async fn handle_mesh_send(
     if mid.is_empty() || to.is_empty() {
         return error("protocol", "send requires message_id and to");
     }
+    // The receipt carries the id back, and may be held for the sender.
+    if mid.len() > super::super::replay::MESSAGE_ID_MAX {
+        return error("protocol", "invalid device message");
+    }
     let label = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(id) else {
@@ -4063,6 +4114,12 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
+}
+
+/// The link of the device with this fingerprint, whether or not the device
+/// is linked now.
+pub(in crate::intercom) fn device_link(fingerprint: &str) -> Option<LinkId> {
+    Some(LinkId::Mesh(decode_hex(fingerprint).ok()?.try_into().ok()?))
 }
 
 /// A device's label as the other machines of its mesh show it.
@@ -5618,16 +5675,18 @@ mod tests {
             state.admit("mid", "pi/stalled", "pi/target", true, rt.clock.now_ms()).unwrap();
             state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
         }
-        let (inbound, rx) = tokio::sync::mpsc::channel(128);
+        // The burst is two more than the lane holds.
+        let burst = super::RECEIPT_LANE + 2;
+        let (inbound, rx) = tokio::sync::mpsc::channel(burst + 2);
         let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
         let receipt = text(json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"delivered"}));
         inbound.send(receipt.clone()).await.unwrap();
         let stalled = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
         assert_eq!(stalled.value["status"], "delivered");
-        // Hold the write ACK so the receipt worker cannot drain its 64 slots.
+        // Hold the write ACK so the receipt worker cannot drain its lane.
         let stalled_ack = stalled.written.unwrap();
-        for _ in 0..65 {
+        for _ in 0..burst {
             inbound.try_send(receipt.clone()).unwrap();
         }
         inbound.try_send(text(json!({"type":"status","id":"after-burst"}))).unwrap();
@@ -6590,6 +6649,193 @@ mod tests {
         assert!(new_rx.try_recv().is_err());
         let state = rt.state.lock().unwrap();
         assert_eq!(state.links.get(TEST_LINK).control_outbox, [second, parked]);
+    }
+
+    /// Report `status` for `message` to the test device.
+    async fn owe(rt: &Shared, message: &str, status: &str) {
+        super::engine::send_receipt(rt, TEST_LINK, message, "pi/target", status).await;
+    }
+
+    /// The receipts a connection of the test device writes, as (message,
+    /// status), up to the one for the message `last`.
+    async fn written_receipts(
+        out: &mut tokio::sync::mpsc::Receiver<super::Message>,
+        last: &str,
+    ) -> Vec<(String, String)> {
+        let mut written = Vec::new();
+        loop {
+            let receipt = socket_text_until(out, |frame| frame["type"] == "receipt").await;
+            let field = |name: &str| receipt[name].as_str().unwrap().to_string();
+            written.push((field("message_id"), field("status")));
+            if receipt["message_id"] == last {
+                return written;
+            }
+        }
+    }
+
+    /// The receipts a new connection of the test device has been written by
+    /// the time it answers a request made on it.
+    async fn receipts_written_at_start(rt: &Shared, local: Arc<super::LocalIdentity>) -> Vec<super::Value> {
+        use futures_util::StreamExt;
+        let request = text(super::json!({"type":"status","id":"asked"}));
+        let stream = futures_util::stream::iter([Ok(request)]).chain(futures_util::stream::pending());
+        let (task, mut out) = drive_test_socket(rt, local, new_work(rt), stream);
+        let mut receipts = Vec::new();
+        loop {
+            let frame = socket_text_until(&mut out, |_| true).await;
+            if frame["id"] == "asked" {
+                break;
+            }
+            if frame["type"] == "receipt" {
+                receipts.push(frame);
+            }
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        receipts
+    }
+
+    #[tokio::test]
+    async fn one_receipt_waits_per_message_and_a_full_store_gives_up_one_that_is_not_final() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        // The device has no connection. Its message "twice" is delivered and
+        // then read. A late repeat of the earlier status changes nothing,
+        // and neither does another final status: the first one stands.
+        for status in ["delivered", "read", "delivered", "dropped"] {
+            owe(&rt, "twice", status).await;
+        }
+        owe(&rt, "not-final", "delivered").await;
+        let finals: Vec<String> =
+            (2..crate::intercom::link::RECEIPTS_HELD).map(|n| format!("final-{n}")).collect();
+        for message in &finals {
+            owe(&rt, message, "read").await;
+        }
+        // As many wait as may. The next takes the place of the one whose
+        // message will be reported again.
+        owe(&rt, "last", "read").await;
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let written = written_receipts(&mut out, "last").await;
+        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        let expected: Vec<&str> =
+            ["twice"].into_iter().chain(finals.iter().map(String::as_str)).chain(["last"]).collect();
+        assert_eq!(messages, expected);
+        assert!(written.iter().all(|(_, status)| status == "read"), "{written:?}");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_from_another_session_waits_beside_the_one_from_the_target() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        owe(&rt, "reported-twice", "delivered").await;
+        // Another session reports on the same message. The sender takes a
+        // receipt only from the target, and still has to get that one.
+        super::engine::send_receipt(&rt, TEST_LINK, "reported-twice", "pi/other", "read").await;
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let mut written = Vec::new();
+        for _ in 0..2 {
+            let receipt = socket_text_until(&mut out, |frame| frame["type"] == "receipt").await;
+            written.push(format!("{} {}", receipt["from"].as_str().unwrap(), receipt["status"].as_str().unwrap()));
+        }
+        assert_eq!(written, ["pi/target delivered", "pi/other read"]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_and_an_idle_notice_outlast_a_connection_that_takes_no_more() {
+        let (rt, local, temp) = root_runtime();
+        let notice = staged_control(&rt);
+        // The connection in use takes one more frame and then no other:
+        // nothing reads its inbox.
+        let (stuck, mut unread) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(stuck);
+        for message in ["first", "second"] {
+            // Whoever reports a status stops waiting for the link in the end.
+            let _ = tokio::time::timeout(Duration::from_secs(6), owe(&rt, message, "read")).await;
+        }
+        // That connection ends, and the device connects again.
+        teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
+        up(&rt);
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let parked = socket_text_until(&mut out, |frame| frame["type"] == "idle_notice").await;
+        assert_eq!(parked, notice);
+        let written = written_receipts(&mut out, "second").await;
+        assert_eq!(written, [("second".to_string(), "read".to_string())]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_that_finds_the_inbox_full_is_written_by_the_connection_when_it_has_room() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let filler = || super::json!({"type":"error"});
+        let stream = fill_inbox_then_send(rt.clone(), filler());
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
+        let writer = wait_for(|| rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.clone()).await;
+        // The socket is not read: the connection stops with frames left in
+        // its inbox. Once that is full, a receipt has to wait.
+        let mut made = 0;
+        let waiting = loop {
+            while writer.try_send(filler().into()).is_ok() {}
+            made += 1;
+            let message = format!("made-{made}");
+            owe(&rt, &message, "read").await;
+            if rt.state.lock().unwrap().receipt_waits(TEST_LINK) {
+                break message;
+            }
+            tokio::task::yield_now().await;
+        };
+        let written = written_receipts(&mut out, &waiting).await;
+        assert_eq!(written.len(), made, "{written:?}");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_written_only_in_the_mesh_its_message_came_in() {
+        let linked_in = |rt: &Shared, root: &str| {
+            up(rt);
+            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.mesh_root = root.into();
+        };
+        // The device is in another mesh when it connects again.
+        let (rt, local, temp) = root_runtime();
+        linked_in(&rt, "first-mesh");
+        owe(&rt, "in-the-first", "read").await;
+        linked_in(&rt, "second-mesh");
+        let written = receipts_written_at_start(&rt, local).await;
+        assert!(written.is_empty(), "a receipt went to a device of another mesh: {written:?}");
+        std::fs::remove_dir_all(temp).unwrap();
+        // This machine left its mesh meanwhile, and is in it again.
+        let (rt, local, temp) = root_runtime();
+        linked_in(&rt, "first-mesh");
+        owe(&rt, "before-leaving", "read").await;
+        super::set_inactive(&rt, "no mesh identity");
+        linked_in(&rt, "first-mesh");
+        let written = receipts_written_at_start(&rt, local).await;
+        assert!(written.is_empty(), "a receipt outlasted the mesh it was held in: {written:?}");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_id_longer_than_a_receipt_may_carry_is_refused_for_a_webhook_too() {
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        up(&rt);
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        let send = super::json!({"type":"send","id":"long","message_id":"m".repeat(129),"to":"webhook/hook","body":"body"});
+        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries, &mut None).await;
+        assert_eq!(response["code"], "protocol", "{response}");
     }
 
     #[test]
