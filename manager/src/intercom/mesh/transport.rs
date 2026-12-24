@@ -3,11 +3,15 @@ use super::handshake::{
     accept, base64_decode, base64_encode, dial, keep, Direction, HandshakeError, Keep,
     LocalIdentity,
 };
-use super::identity::{self, fingerprint, install_own_member, load_issued, load_mesh, mesh_dir_stamp, mesh_id, own_membership_write, own_registry_write, renewal_due, renewal_due_at, root_key_present, store_issued, CredentialKind, MeshIdentity, MeshStamp, RootAuthority, SKEW_MS};
+use super::identity::{
+    self, fingerprint, install_own_member, load_issued, load_mesh, mesh_dir_stamp, mesh_id,
+    own_membership_write, own_registry_write, renewal_due, renewal_due_at, root_key_present,
+    store_issued, CredentialKind, MeshIdentity, MeshStamp, RootAuthority, SKEW_MS,
+};
 use crate::intercom::config::MeshPeer;
+use crate::intercom::engine::{self, BACKOFF_MIN};
 use crate::intercom::frame::MAX_FRAME;
 use crate::intercom::link::LinkId;
-use crate::intercom::engine::{self, BACKOFF_MIN};
 use crate::intercom::{str_field, Shared, State};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
@@ -167,19 +171,30 @@ impl MeshLive {
 
     /// This device's label as its mesh peers show it; empty outside a mesh.
     pub(in crate::intercom) fn local_label(&self) -> String {
-        let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
-        local.map_or_else(String::new, |local| device_label(local.name(), local.device_spki()))
+        let local = self
+            .live_identity
+            .as_ref()
+            .and_then(|slot| slot.read().ok());
+        local.map_or_else(String::new, |local| {
+            device_label(local.name(), local.device_spki())
+        })
     }
 
     /// The mesh this machine is in, by the fingerprint of its root; empty
     /// outside a mesh.
     pub(in crate::intercom) fn local_root(&self) -> String {
-        let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
+        let local = self
+            .live_identity
+            .as_ref()
+            .and_then(|slot| slot.read().ok());
         local.map_or_else(String::new, |local| fingerprint(local.root_spki()))
     }
 
     fn allocate_generation(&mut self) -> u64 {
-        self.next_generation = self.next_generation.checked_add(1).expect("mesh generation exhausted");
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .expect("mesh generation exhausted");
         self.next_generation
     }
 
@@ -351,7 +366,9 @@ pub async fn supervise(rt: Shared) {
 fn keep_receipts_of(rt: &Shared, root: Option<&str>) {
     let dropped = rt.state.lock().unwrap().mesh.receipts.keep_mesh(root);
     if dropped > 0 {
-        mesh_log(&format!("dropped {dropped} receipts held for devices of a mesh this machine has left"));
+        mesh_log(&format!(
+            "dropped {dropped} receipts held for devices of a mesh this machine has left"
+        ));
     }
 }
 
@@ -398,7 +415,10 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     let own_fp = fingerprint(local.device_spki());
     // An entry whose key is this machine's own is left out. Nothing else
     // tells the user why its address has no row, or one of another device.
-    for peer in static_peers.iter().filter(|peer| super::peers::device_fingerprint(&peer.key) == own_fp) {
+    for peer in static_peers
+        .iter()
+        .filter(|peer| super::peers::device_fingerprint(&peer.key) == own_fp)
+    {
         mesh_log(&format!(
             "{}: its key in mesh.peers is this machine's own, so the entry is left out; the address is dialled only for a device that the peer book records there",
             peer.address
@@ -422,9 +442,8 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         };
         if state.mesh.local_kind.as_deref() == Some("first") {
             if let Some(not_after) = state.mesh.local_not_after {
-                state.mesh.reason = format!(
-                    "first credential: connect to the root machine before {not_after}"
-                );
+                state.mesh.reason =
+                    format!("first credential: connect to the root machine before {not_after}");
             }
         }
         state.mesh.listener = if listen.is_empty() {
@@ -439,7 +458,10 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 pinned: !target.peer.key.is_empty(),
                 configured: target.configured,
                 fingerprint: target.fingerprint.clone(),
-                name: registered.get(&target.fingerprint).unwrap_or(&target.name).clone(),
+                name: registered
+                    .get(&target.fingerprint)
+                    .unwrap_or(&target.name)
+                    .clone(),
                 state: "connecting".into(),
                 ..PeerLive::default()
             })
@@ -455,7 +477,10 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     // The registry names the root's own device too. After a rename the
     // credential on disk still carries the former name: replace it before
     // any peer is shown it.
-    if local.registry_name().is_some_and(|name| name != local.name()) {
+    if local
+        .registry_name()
+        .is_some_and(|name| name != local.name())
+    {
         renew_self(&rt).await;
     }
     let inbound = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
@@ -555,7 +580,11 @@ async fn take_registry_change(rt: &Shared) -> bool {
         let _gate = gate.lock().unwrap();
         let (previous, local) = {
             let state = rt.state.lock().unwrap();
-            let local = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
+            let local = state
+                .mesh
+                .live_identity
+                .as_ref()
+                .and_then(|slot| slot.read().ok().map(|local| local.clone()));
             (state.mesh.stamp.clone(), local)
         };
         // The stamp is read first, and the registry, the links and the
@@ -573,7 +602,8 @@ async fn take_registry_change(rt: &Shared) -> bool {
         let (Some(local), MeshIdentity::Ready(loaded)) = (local, load_mesh(&dir)) else {
             return false;
         };
-        let same_keys = loaded.device.spki() == local.device_spki() && loaded.root_spki == local.root_spki();
+        let same_keys =
+            loaded.device.spki() == local.device_spki() && loaded.root_spki == local.root_spki();
         let Some(root) = loaded.root.as_ref().filter(|_| same_keys) else {
             return false;
         };
@@ -601,10 +631,25 @@ async fn take_registry_change(rt: &Shared) -> bool {
 /// is dealt with, and is left out: the daemon's own writes of the registry
 /// go on being taken as its own while that device's admission ends.
 fn linked_devices(state: &State) -> Vec<([u8; 32], Vec<u8>)> {
-    let spki = |row: &Arbitration| state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone());
-    let linked = state.mesh.arbitration.iter().filter_map(|(peer_id, row)| Some((*peer_id, spki(row)?)));
-    let arriving = state.mesh.arriving.values().filter(|device| !device.revoked);
-    linked.chain(arriving.map(|device| (device.peer_id, device.spki.clone()))).collect()
+    let spki = |row: &Arbitration| {
+        state
+            .links
+            .try_get(row.id)
+            .map(|link| link.mesh_peer_spki.clone())
+    };
+    let linked = state
+        .mesh
+        .arbitration
+        .iter()
+        .filter_map(|(peer_id, row)| Some((*peer_id, spki(row)?)));
+    let arriving = state
+        .mesh
+        .arriving
+        .values()
+        .filter(|device| !device.revoked);
+    linked
+        .chain(arriving.map(|device| (device.peer_id, device.spki.clone())))
+        .collect()
 }
 
 /// End the links of devices that the root's registry revokes, and log each
@@ -614,14 +659,22 @@ fn end_revoked(rt: &Shared, revoked: Vec<([u8; 32], Vec<u8>)>) {
     for (peer_id, spki) in revoked {
         let ended = {
             let mut state = rt.state.lock().unwrap();
-            for device in state.mesh.arriving.values_mut().filter(|device| device.peer_id == peer_id) {
+            for device in state
+                .mesh
+                .arriving
+                .values_mut()
+                .filter(|device| device.peer_id == peer_id)
+            {
                 device.revoked = true;
             }
             end_link(&mut state, peer_id)
         };
         if ended {
             let closed = fingerprint(&spki);
-            mesh_log(&format!("root closed the mesh link of {closed}: {}", identity::IdentityError::Revoked));
+            mesh_log(&format!(
+                "root closed the mesh link of {closed}: {}",
+                identity::IdentityError::Revoked
+            ));
         }
     }
 }
@@ -657,21 +710,39 @@ impl Arrival {
         let mut state = rt.state.lock().unwrap();
         let number = state.mesh.next_arrival;
         state.mesh.next_arrival += 1;
-        let device = Arriving { peer_id: mesh_id(spki), spki: spki.to_vec(), revoked: false };
+        let device = Arriving {
+            peer_id: mesh_id(spki),
+            spki: spki.to_vec(),
+            revoked: false,
+        };
         state.mesh.arriving.insert(number, device);
-        (Self { rt: rt.clone(), number }, state.mesh.is_root)
+        (
+            Self {
+                rt: rt.clone(),
+                number,
+            },
+            state.mesh.is_root,
+        )
     }
 
     /// The link of the device is about to show: whether the registry was
     /// found to revoke the device while it was on its way in.
     fn revoked(&self, state: &mut State) -> bool {
-        state.mesh.arriving.remove(&self.number).is_some_and(|device| device.revoked)
+        state
+            .mesh
+            .arriving
+            .remove(&self.number)
+            .is_some_and(|device| device.revoked)
     }
 }
 
 impl Drop for Arrival {
     fn drop(&mut self) {
-        let mut state = self.rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
+            .rt
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.mesh.arriving.remove(&self.number);
     }
 }
@@ -684,7 +755,11 @@ fn end_link(state: &mut State, peer_id: [u8; 32]) -> bool {
         return false;
     };
     state.mesh.admitted_members.remove(&peer_id);
-    let fp = state.links.try_get(row.id).map(|link| link.mesh_fingerprint.clone()).unwrap_or_default();
+    let fp = state
+        .links
+        .try_get(row.id)
+        .map(|link| link.mesh_fingerprint.clone())
+        .unwrap_or_default();
     settle_superseded(state, row.id);
     if !state.retains_mesh_link(row.id) {
         state.links.remove(row.id);
@@ -722,7 +797,10 @@ fn sync_dynamic_dialers(
     });
     {
         let mut state = rt.state.lock().unwrap();
-        state.mesh.address_owner.retain(|addr, _| wanted.contains_key(addr));
+        state
+            .mesh
+            .address_owner
+            .retain(|addr, _| wanted.contains_key(addr));
         for (addr, target) in &wanted {
             // The root goes by its registry. Elsewhere a device that has a
             // row goes by the name on it, which is that of its link while it
@@ -736,7 +814,10 @@ fn sync_dynamic_dialers(
             if !target.configured && !target.fingerprint.is_empty() {
                 // The peer book names the device at this address. A row that
                 // held the bare address becomes one of that device's rows.
-                state.mesh.address_owner.insert(addr.clone(), target.fingerprint.clone());
+                state
+                    .mesh
+                    .address_owner
+                    .insert(addr.clone(), target.fingerprint.clone());
                 if let Some(row) = state
                     .mesh
                     .peers
@@ -749,11 +830,9 @@ fn sync_dynamic_dialers(
             }
             if !target.configured
                 && !target.fingerprint.is_empty()
-                && state
-                    .mesh
-                    .peers
-                    .iter()
-                    .any(|p| p.fingerprint == target.fingerprint && p.state.starts_with("connected"))
+                && state.mesh.peers.iter().any(|p| {
+                    p.fingerprint == target.fingerprint && p.state.starts_with("connected")
+                })
             {
                 continue;
             }
@@ -770,7 +849,10 @@ fn sync_dynamic_dialers(
                 });
             }
         }
-        state.mesh.peers.retain(|p| wanted.contains_key(&p.address) || p.state.starts_with("connected"));
+        state
+            .mesh
+            .peers
+            .retain(|p| wanted.contains_key(&p.address) || p.state.starts_with("connected"));
     }
     for (addr, target) in wanted {
         if let std::collections::hash_map::Entry::Vacant(e) = dialers.entry(addr) {
@@ -798,8 +880,14 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
     };
     let mesh_hex = fingerprint(local.root_spki());
     let dev_hex = fingerprint(local.device_spki());
-    let mcast_dest = std::net::SocketAddr::from((super::net::LAN_DISCOVERY_GROUP, super::net::LAN_DISCOVERY_PORT));
-    let bcast_dest = std::net::SocketAddr::from((std::net::Ipv4Addr::BROADCAST, super::net::LAN_DISCOVERY_PORT));
+    let mcast_dest = std::net::SocketAddr::from((
+        super::net::LAN_DISCOVERY_GROUP,
+        super::net::LAN_DISCOVERY_PORT,
+    ));
+    let bcast_dest = std::net::SocketAddr::from((
+        std::net::Ipv4Addr::BROADCAST,
+        super::net::LAN_DISCOVERY_PORT,
+    ));
     let mut buf = [0u8; 512];
     loop {
         if *stop.borrow() {
@@ -811,7 +899,9 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
             // a listener that does not take connections at every IPv4
             // address is announced only from an address it takes them at.
             let port = super::net::beacon_port(bound, || super::net::source_toward(dest));
-            if let Some(beacon) = port.and_then(|port| super::net::encode_beacon(&mesh_hex, &dev_hex, port)) {
+            if let Some(beacon) =
+                port.and_then(|port| super::net::encode_beacon(&mesh_hex, &dev_hex, port))
+            {
                 let _ = sock.send_to(&beacon, dest).await;
             }
         }
@@ -863,7 +953,12 @@ fn reset_aborted_links(rt: &Shared) {
     state.mesh.mesh_links = state.links.mesh_count();
     links_ended(&mut state.mesh.peers, None);
     // Every dialer has been stopped: no dial is under way any more.
-    for row in state.mesh.peers.iter_mut().filter(|row| row.state == "connecting") {
+    for row in state
+        .mesh
+        .peers
+        .iter_mut()
+        .filter(|row| row.state == "connecting")
+    {
         row.state = "disconnected".into();
     }
     state.mesh.wake.notify_waiters();
@@ -989,7 +1084,11 @@ impl SourceReservation {
 
 impl Drop for SourceReservation {
     fn drop(&mut self) {
-        let mut state = self.rt.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self
+            .rt
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Some(held) = state.mesh.pending_by_ip.get_mut(&self.ip) {
             *held = held.saturating_sub(1);
             if *held == 0 {
@@ -1077,7 +1176,9 @@ fn write_registry_under_gate<T, E>(
         let peers = linked_devices(&rt.state.lock().unwrap());
         let registry = RootAuthority::load(dir);
         if registry.as_ref().is_ok_and(|root| {
-            peers.iter().all(|(_, spki)| matches!(root.is_revoked(spki), Ok(false)))
+            peers
+                .iter()
+                .all(|(_, spki)| matches!(root.is_revoked(spki), Ok(false)))
         }) {
             advance_own_stamp(rt, &previous, after);
             // The stamp now covers whatever the CLI wrote while this write
@@ -1112,7 +1213,12 @@ fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo
     for member in members {
         let fp = fingerprint(&member.spki);
         let name = shown_name(&fp, &member.name);
-        renamed |= relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
+        renamed |= relabel(
+            state,
+            LinkId::Mesh(mesh_id(&member.spki)),
+            &fp,
+            name.clone(),
+        );
         renamed |= name_rows(&mut state.mesh.peers, &fp, &name);
     }
     renamed
@@ -1127,9 +1233,21 @@ fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo
 /// stay different, and every round writes the registry. So a name counts
 /// once, and the round that comes once a minute tries it again.
 fn own_name_is_new(state: &mut State, members: &[identity::MemberInfo]) -> bool {
-    let own = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
-    let member = own.as_ref().and_then(|local| members.iter().find(|member| member.spki == local.device_spki()));
-    let named = own.as_ref().zip(member).filter(|(local, member)| local.name() != member.name).map(|(_, member)| member.name.clone());
+    let own = state
+        .mesh
+        .live_identity
+        .as_ref()
+        .and_then(|slot| slot.read().ok().map(|local| local.clone()));
+    let member = own.as_ref().and_then(|local| {
+        members
+            .iter()
+            .find(|member| member.spki == local.device_spki())
+    });
+    let named = own
+        .as_ref()
+        .zip(member)
+        .filter(|(local, member)| local.name() != member.name)
+        .map(|(_, member)| member.name.clone());
     let new = state.mesh.is_root && named.is_some() && named != state.mesh.renewed_as;
     state.mesh.renewed_as = named;
     new
@@ -1142,7 +1260,9 @@ fn registered_names(dir: &Path) -> HashMap<String, String> {
     if !root_key_present(dir) {
         return HashMap::new();
     }
-    let members = RootAuthority::load(dir).map(|root| root.list()).unwrap_or_default();
+    let members = RootAuthority::load(dir)
+        .map(|root| root.list())
+        .unwrap_or_default();
     let named = members.into_iter().map(|member| {
         let fp = fingerprint(&member.spki);
         let name = shown_name(&fp, &member.name);
@@ -1279,7 +1399,11 @@ fn push_credential_if_connected(rt: &Shared, spki: &[u8], presented: &[u8]) {
         "credential": base64_encode(presented)
     });
     let state = rt.state.lock().unwrap();
-    if let Some(writer) = state.links.try_get(id).and_then(|link| link.connection.writer.as_ref()) {
+    if let Some(writer) = state
+        .links
+        .try_get(id)
+        .and_then(|link| link.connection.writer.as_ref())
+    {
         let _ = writer.try_send(crate::intercom::Push {
             value: frame,
             written: None,
@@ -1292,7 +1416,8 @@ fn remember_issued(rt: &Shared, fingerprint: &str, presented: &[u8]) {
     let mut state = rt.state.lock().unwrap();
     let bundle = &mut state.mesh.bundle;
     if bundle.get(fingerprint).is_some_and(|old| {
-        identity::issued_member_expiry(old).zip(identity::issued_member_expiry(presented))
+        identity::issued_member_expiry(old)
+            .zip(identity::issued_member_expiry(presented))
             .is_some_and(|(old, new)| old >= new)
     }) {
         return;
@@ -1395,7 +1520,17 @@ async fn inbound_handshake(
                 receive_renewal_credential(&rt, established.stream).await;
                 return;
             }
-            admit(&rt, &local, established, None, Some(ip), local_ip, true, &work).await;
+            admit(
+                &rt,
+                &local,
+                established,
+                None,
+                Some(ip),
+                local_ip,
+                true,
+                &work,
+            )
+            .await;
         }
         Err(error) => {
             log_refusal(
@@ -1428,7 +1563,13 @@ fn active_peer_id(rt: &Shared, peer: &MeshPeer) -> Option<[u8; 32]> {
             .iter()
             .find(|p| p.address == peer.address && !p.fingerprint.is_empty())
             .map(|p| p.fingerprint.as_str())
-            .or_else(|| state.mesh.address_owner.get(&peer.address).map(String::as_str))
+            .or_else(|| {
+                state
+                    .mesh
+                    .address_owner
+                    .get(&peer.address)
+                    .map(String::as_str)
+            })
             .unwrap_or("")
     };
     if fp.is_empty() {
@@ -1477,7 +1618,10 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 // The peer answered and no link was kept. The row says why,
                 // and when the address is dialled again, unless it shows the
                 // link the device already has.
-                let retry_at = rt.clock.now_ms().saturating_add(delay.max(BACKOFF_MIN).as_millis() as u64);
+                let retry_at = rt
+                    .clock
+                    .now_ms()
+                    .saturating_add(delay.max(BACKOFF_MIN).as_millis() as u64);
                 set_peer(&rt, &peer.address, |row| {
                     if row.state == "connecting" {
                         row.state = "backoff".into();
@@ -1597,9 +1741,15 @@ fn local_expired(rt: &Shared) -> bool {
 }
 
 enum DialOutcome {
-    Up { lived_ms: u64, peer_id: [u8; 32] },
+    Up {
+        lived_ms: u64,
+        peer_id: [u8; 32],
+    },
     /// The peer answered and no link was kept, for `reason`.
-    Lost { peer_id: [u8; 32], reason: String },
+    Lost {
+        peer_id: [u8; 32],
+        reason: String,
+    },
     Renewed,
     SelfConnection,
     /// The key of the address gives no pin, and nothing was connected.
@@ -1607,7 +1757,12 @@ enum DialOutcome {
     Failed(String),
 }
 
-async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work: &MeshWork) -> DialOutcome {
+async fn dial_once(
+    rt: &Shared,
+    local: Arc<LocalIdentity>,
+    peer: &MeshPeer,
+    work: &MeshWork,
+) -> DialOutcome {
     // Before anything is connected: an address whose key gives no pin is
     // not dialled as one that has no key.
     let Ok(expected) = pin_bytes(&peer.key) else {
@@ -1643,11 +1798,28 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
                     return DialOutcome::Renewed;
                 }
                 let reason = "this device's credential has expired and the peer could not renew it; connect to the root machine";
-                return DialOutcome::Lost { peer_id, reason: reason.into() };
+                return DialOutcome::Lost {
+                    peer_id,
+                    reason: reason.into(),
+                };
             }
-            match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, local_ip, false, work).await {
+            match admit(
+                rt,
+                &local,
+                established,
+                Some(peer.address.clone()),
+                remote_ip,
+                local_ip,
+                false,
+                work,
+            )
+            .await
+            {
                 AdmitEnd::Kept { lived_ms } => DialOutcome::Up { lived_ms, peer_id },
-                AdmitEnd::Lost(reason) => DialOutcome::Lost { peer_id, reason: reason.into() },
+                AdmitEnd::Lost(reason) => DialOutcome::Lost {
+                    peer_id,
+                    reason: reason.into(),
+                },
             }
         }
         Err(HandshakeError::SelfConnection) => DialOutcome::SelfConnection,
@@ -1658,7 +1830,8 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
 /// Why an address is not dialled when its key gives no pin, in words for its
 /// row. The configuration refuses such a key, so it is the peer book that
 /// holds it, and a daemon that runs does not take up a correction made there.
-const KEY_GIVES_NO_PIN: &str = "its key in mesh-peers.json is neither a device fingerprint nor a public key, so \
+const KEY_GIVES_NO_PIN: &str =
+    "its key in mesh-peers.json is neither a device fingerprint nor a public key, so \
      it is not dialled; forget the address with `pi-famulus mesh peers rm <address>`";
 
 /// What a dial of an address with `key` is pinned to: the fingerprint or the
@@ -1693,7 +1866,9 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, ()> {
 }
 
 enum AdmitEnd {
-    Kept { lived_ms: u64 },
+    Kept {
+        lived_ms: u64,
+    },
     /// No link was kept; why, in words for the row of a dialled address.
     Lost(std::borrow::Cow<'static, str>),
 }
@@ -1729,16 +1904,24 @@ async fn admit(
             // renamed while it was away presents its former name, and the
             // renewal it is about to be sent carries the new one.
             let is_root = rt.state.lock().unwrap().mesh.is_root;
-            let registered = if is_root { registry_name(local, &admitted.peer_spki).await } else { None };
+            let registered = if is_root {
+                registry_name(local, &admitted.peer_spki).await
+            } else {
+                None
+            };
             let name = shown_name(&fp, registered.as_deref().unwrap_or(&admitted.peer_name));
             let mut state = rt.state.lock().unwrap();
-            let live = state.mesh.arbitration.get(&mesh_id(&admitted.peer_spki)).map(|row| {
-                if row.direction == Direction::Inbound {
-                    "connected-inbound"
-                } else {
-                    "connected-outbound"
-                }
-            });
+            let live = state
+                .mesh
+                .arbitration
+                .get(&mesh_id(&admitted.peer_spki))
+                .map(|row| {
+                    if row.direction == Direction::Inbound {
+                        "connected-inbound"
+                    } else {
+                        "connected-outbound"
+                    }
+                });
             let name = match registered {
                 Some(_) => name,
                 None => linked_name(&state.mesh, &fp).unwrap_or(name),
@@ -1746,8 +1929,13 @@ async fn admit(
             attach_status(&mut state.mesh, Some(address), fp, name, false, live, None);
         }
         let reason = match send_renewal_credential(rt, local, &admitted, &mut stream).await {
-            Ok(()) => "its credential had expired and was renewed over this dial; it has to connect again".into(),
-            Err(cause) => format!("its credential has expired and could not be renewed: {cause}").into(),
+            Ok(()) => {
+                "its credential had expired and was renewed over this dial; it has to connect again"
+                    .into()
+            }
+            Err(cause) => {
+                format!("its credential has expired and could not be renewed: {cause}").into()
+            }
         };
         return AdmitEnd::Lost(reason);
     }
@@ -1765,7 +1953,9 @@ async fn admit(
                 // invite has reported success by now: this line is where the
                 // reason can be found.
                 let refused = fingerprint(&admitted.peer_spki);
-                mesh_log(&format!("root refused mesh admission of {refused}: {error}"));
+                mesh_log(&format!(
+                    "root refused mesh admission of {refused}: {error}"
+                ));
                 close_replaced(&mut stream).await;
                 return AdmitEnd::Lost(format!("refused by this root: {error}").into());
             }
@@ -1779,21 +1969,32 @@ async fn admit(
     // credential. It reads the name here and not further down: once a device
     // that joins has been sent its credential, nothing is waited for until
     // its link is up.
-    let registered = if is_root { registry_name(local, &admitted.peer_spki).await } else { None };
+    let registered = if is_root {
+        registry_name(local, &admitted.peer_spki).await
+    } else {
+        None
+    };
     let own_first = rt.state.lock().unwrap().mesh.local_kind.as_deref() == Some("first");
     let mut not_after = admitted.credential_not_after;
     if let Some(credential) = &first_member {
         // Redemption retries may return the original credential, not a fresh
         // seven-day lease. Use its signed bounds, never the invite or now().
         let Ok(member) = identity::verify(
-            local.root_spki(), Some(credential.as_bytes()), &admitted.peer_spki, rt.clock.now_ms(),
+            local.root_spki(),
+            Some(credential.as_bytes()),
+            &admitted.peer_spki,
+            rt.clock.now_ms(),
         ) else {
             close_replaced(&mut stream).await;
-            return AdmitEnd::Lost("the member credential issued for it could not be verified".into());
+            return AdmitEnd::Lost(
+                "the member credential issued for it could not be verified".into(),
+            );
         };
         if member.kind != CredentialKind::Member {
             close_replaced(&mut stream).await;
-            return AdmitEnd::Lost("the member credential issued for it could not be verified".into());
+            return AdmitEnd::Lost(
+                "the member credential issued for it could not be verified".into(),
+            );
         }
         not_after = member.not_after;
         // Send the upgrade on the exact socket that redeemed the invite,
@@ -1803,15 +2004,23 @@ async fn admit(
             "v": 1,
             "credential": base64_encode(credential.as_bytes())
         });
-        if !matches!(tokio::time::timeout(WRITE_TIMEOUT,
-            stream.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) {
+        if !matches!(
+            tokio::time::timeout(
+                WRITE_TIMEOUT,
+                stream.send(Message::Text(frame.to_string().into()))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             return AdmitEnd::Lost("it did not take its member credential in time".into());
         }
     }
     let initial_frame = if !is_root && own_first && admitted.kind == CredentialKind::Member {
         match tokio::time::timeout(WRITE_TIMEOUT, stream.next()).await {
             Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
-                return AdmitEnd::Lost("it closed the link before this device had its member credential".into());
+                return AdmitEnd::Lost(
+                    "it closed the link before this device had its member credential".into(),
+                );
             }
             Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<Value>(&text) {
                 Ok(frame) if str_field(&frame, "type") == "credential" => {
@@ -1832,7 +2041,10 @@ async fn admit(
     let fp = fingerprint(&peer_spki);
     let direction = admitted.direction;
     let pinned = pinned_by_configuration(
-        rt.cfg.mesh.as_ref().map_or(&[], |mesh| mesh.peers.as_slice()),
+        rt.cfg
+            .mesh
+            .as_ref()
+            .map_or(&[], |mesh| mesh.peers.as_slice()),
         configured_address.as_deref(),
         &fingerprint(local.device_spki()),
         &peer_spki,
@@ -1972,7 +2184,14 @@ async fn admit(
         return AdmitEnd::Lost(format!("refused by this root: {error}").into());
     };
     // The session starts next, with nothing waited for in between.
-    let mut end = SessionEnd { rt: rt.clone(), id, peer_id, fp: fp.clone(), generation, ended: false };
+    let mut end = SessionEnd {
+        rt: rt.clone(),
+        id,
+        peer_id,
+        fp: fp.clone(),
+        generation,
+        ended: false,
+    };
     #[cfg(feature = "test-clock")]
     if std::env::var_os("PI_FAMULUS_MESH_HOLD_SESSION").is_some() {
         let _ = tokio::task::spawn_blocking(|| test_hold("PI_FAMULUS_MESH_HOLD_SESSION")).await;
@@ -2009,11 +2228,22 @@ async fn admit(
 /// that names the device. An entry whose key is this machine's own is left
 /// out when the addresses to dial are put together. It is not what its
 /// address was dialled for, and pins nothing.
-fn pinned_by_configuration(peers: &[MeshPeer], dialled: Option<&str>, own_fp: &str, peer_spki: &[u8]) -> bool {
+fn pinned_by_configuration(
+    peers: &[MeshPeer],
+    dialled: Option<&str>,
+    own_fp: &str,
+    peer_spki: &[u8],
+) -> bool {
     let own = |peer: &MeshPeer| super::peers::device_fingerprint(&peer.key) == own_fp;
-    match dialled.and_then(|address| peers.iter().find(|peer| peer.address == address && !own(peer))) {
+    match dialled.and_then(|address| {
+        peers
+            .iter()
+            .find(|peer| peer.address == address && !own(peer))
+    }) {
         Some(entry) => !entry.key.is_empty(),
-        None => peers.iter().any(|peer| matches!(pin_bytes(&peer.key), Ok(Some(key)) if pinned_equals(&key, peer_spki))),
+        None => peers.iter().any(
+            |peer| matches!(pin_bytes(&peer.key), Ok(Some(key)) if pinned_equals(&key, peer_spki)),
+        ),
     }
 }
 
@@ -2039,7 +2269,11 @@ impl Drop for SessionEnd {
         }
         // Another thread may have panicked with the state locked. This task
         // has not, and ends its session all the same.
-        let mut state = self.rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
+            .rt
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         end_session_in(&mut state, self.id, self.peer_id, &self.fp, self.generation);
         // The mesh loop left the row of the address in place while it
         // showed a link, and goes over its rows once more.
@@ -2056,12 +2290,19 @@ fn claim_configured_address(state: &mut State, id: LinkId, address: String) {
         #[cfg(not(test))]
         let LinkId::Mesh(peer_id) = old;
         #[cfg(test)]
-        let LinkId::Mesh(peer_id) = old else { unreachable!("only mesh links claim addresses") };
+        let LinkId::Mesh(peer_id) = old
+        else {
+            unreachable!("only mesh links claim addresses")
+        };
         if state.mesh.arbitration.remove(&peer_id).is_some() {
             state.mesh.admitted_members.remove(&peer_id);
             // The address leads to another device now. The link of the one
             // that had it ends here, and not when its session does.
-            let fp = state.links.try_get(old).map(|link| link.mesh_fingerprint.clone()).unwrap_or_default();
+            let fp = state
+                .links
+                .try_get(old)
+                .map(|link| link.mesh_fingerprint.clone())
+                .unwrap_or_default();
             if !fp.is_empty() {
                 links_ended(&mut state.mesh.peers, Some(&fp));
             }
@@ -2134,8 +2375,9 @@ fn attach_status(
     if let Some(address) = &configured_address {
         // A dial to this address authenticated the device: a row that held
         // the address bare is folded into the row of the device.
-        live.peers
-            .retain(|peer| peer.configured || !peer.fingerprint.is_empty() || &peer.address != address);
+        live.peers.retain(|peer| {
+            peer.configured || !peer.fingerprint.is_empty() || &peer.address != address
+        });
     }
     let addr_idx = configured_address.as_ref().and_then(|address| {
         live.peers
@@ -2208,7 +2450,10 @@ fn attach_status(
         // The device is linked: its other addresses are not dialled until
         // the link ends, so their rows stop saying that they are.
         for peer in &mut live.peers {
-            if peer.fingerprint == fp && !peer.state.starts_with("connected") && peer.state != "self" {
+            if peer.fingerprint == fp
+                && !peer.state.starts_with("connected")
+                && peer.state != "self"
+            {
                 peer.state = "standby".into();
                 peer.reason.clear();
                 peer.retry_at_ms = None;
@@ -2225,7 +2470,11 @@ fn attach_status(
 fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) -> bool {
     let label = sanitise_label(&name);
     let other = |raw: &str| !raw.is_empty() && raw != label;
-    let Some(link) = state.links.try_get_mut(id).filter(|link| other(&link.mesh_raw_name)) else {
+    let Some(link) = state
+        .links
+        .try_get_mut(id)
+        .filter(|link| other(&link.mesh_raw_name))
+    else {
         return false;
     };
     link.mesh_raw_name = label;
@@ -2239,7 +2488,8 @@ fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) -> bool {
 /// have. A row without a name stays without one. Returns whether a row went
 /// by another name.
 fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) -> bool {
-    let named = |row: &&mut PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
+    let named =
+        |row: &&mut PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
     let mut renamed = false;
     for row in rows.iter_mut().filter(named).filter(|row| row.name != name) {
         row.name = name.to_string();
@@ -2252,8 +2502,12 @@ fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) -> bool {
 /// link, or else on any of its rows.
 fn row_name(rows: &[PeerLive], fp: &str) -> Option<String> {
     let named = |row: &&PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
-    let linked = rows.iter().find(|row| named(row) && row.state.starts_with("connected"));
-    linked.or_else(|| rows.iter().find(named)).map(|row| row.name.clone())
+    let linked = rows
+        .iter()
+        .find(|row| named(row) && row.state.starts_with("connected"));
+    linked
+        .or_else(|| rows.iter().find(named))
+        .map(|row| row.name.clone())
 }
 
 /// The name a device is known by here: that of the newest credential this
@@ -2280,7 +2534,11 @@ fn newest_name(mesh: &MeshLive, fp: &str, presented: &str, presented_not_after: 
 /// `name` as this machine shows it for the device `fp`.
 fn shown_name(fp: &str, name: &str) -> String {
     let name = sanitise_peer_name(name);
-    if name.is_empty() { fp[..8].to_string() } else { name }
+    if name.is_empty() {
+        fp[..8].to_string()
+    } else {
+        name
+    }
 }
 
 /// What the root's registry calls a device, if it lists it. The root names
@@ -2288,7 +2546,8 @@ fn shown_name(fp: &str, name: &str) -> String {
 /// presents or another machine passes on afterwards.
 async fn registry_name(local: &LocalIdentity, spki: &[u8]) -> Option<String> {
     let (dir, spki) = (local.identity_dir().to_path_buf(), spki.to_vec());
-    let name = tokio::task::spawn_blocking(move || RootAuthority::load(&dir).ok()?.member_name(&spki));
+    let name =
+        tokio::task::spawn_blocking(move || RootAuthority::load(&dir).ok()?.member_name(&spki));
     name.await.ok().flatten()
 }
 
@@ -2371,11 +2630,21 @@ fn stand_by(rt: &Shared, address: &str, peer_id: [u8; 32]) {
 /// the row of its device while that was linked through another address.
 fn ensure_row(rt: &Shared, peer: &MeshPeer) {
     let mut state = rt.state.lock().unwrap();
-    if state.mesh.peers.iter().any(|row| row.address == peer.address) {
+    if state
+        .mesh
+        .peers
+        .iter()
+        .any(|row| row.address == peer.address)
+    {
         return;
     }
     let fingerprint = if peer.key.is_empty() {
-        state.mesh.address_owner.get(&peer.address).cloned().unwrap_or_default()
+        state
+            .mesh
+            .address_owner
+            .get(&peer.address)
+            .cloned()
+            .unwrap_or_default()
     } else {
         peer.key.clone()
     };
@@ -2386,8 +2655,11 @@ fn ensure_row(rt: &Shared, peer: &MeshPeer) {
         .find(|row| !fingerprint.is_empty() && row.fingerprint == fingerprint)
         .map(|row| row.name.clone())
         .unwrap_or_default();
-    let configured =
-        rt.cfg.mesh.as_ref().is_some_and(|mesh| mesh.peers.iter().any(|p| p.address == peer.address));
+    let configured = rt
+        .cfg
+        .mesh
+        .as_ref()
+        .is_some_and(|mesh| mesh.peers.iter().any(|p| p.address == peer.address));
     state.mesh.peers.push(PeerLive {
         address: peer.address.clone(),
         pinned: !peer.key.is_empty(),
@@ -2404,7 +2676,8 @@ async fn send_renewal_credential(
     local: &Arc<LocalIdentity>,
     admitted: &super::handshake::Admitted,
     stream: &mut (impl Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
-                  + Sink<Message> + Unpin),
+              + Sink<Message>
+              + Unpin),
 ) -> Result<(), String> {
     let now = rt.clock.now_ms();
     let issued = tokio::task::spawn_blocking({
@@ -2468,7 +2741,8 @@ async fn send_renewal_credential(
 async fn receive_renewal_credential(
     rt: &Shared,
     mut stream: impl Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Sink<Message> + Unpin,
+        + Sink<Message>
+        + Unpin,
 ) {
     let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
@@ -2521,7 +2795,10 @@ async fn authorize_at_root(
         if admitted.kind == CredentialKind::First {
             let credential = write_registry_under_gate(&rt, &dir, || {
                 load()?.admit_first(
-                    &admitted.presented, &admitted.peer_spki, now, DEFAULT_MEMBER_VALIDITY_MS,
+                    &admitted.presented,
+                    &admitted.peer_spki,
+                    now,
+                    DEFAULT_MEMBER_VALIDITY_MS,
                 )
             })?;
             if load()?.is_revoked(&admitted.peer_spki)? {
@@ -2564,7 +2841,8 @@ async fn issue_due_member(
         move || {
             let renamed = || {
                 RootAuthority::load(&dir).is_ok_and(|root| {
-                    root.member_name(&spki).is_some_and(|name| name != presented_name)
+                    root.member_name(&spki)
+                        .is_some_and(|name| name != presented_name)
                 })
             };
             if !due && !renamed() {
@@ -2703,10 +2981,17 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
     let now = rt.clock.now_ms();
     let (local, is_root, spki) = {
         let state = rt.state.lock().unwrap();
-        let Some(local) = state.mesh.live_identity.as_ref()
+        let Some(local) = state
+            .mesh
+            .live_identity
+            .as_ref()
             .and_then(|slot| slot.read().ok().map(|local| local.clone()))
-        else { return };
-        let Some(link) = state.links.try_get(id) else { return };
+        else {
+            return;
+        };
+        let Some(link) = state.links.try_get(id) else {
+            return;
+        };
         if !link.connection.serves(generation) {
             return;
         }
@@ -2723,7 +3008,8 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
             RootAuthority::load(local.identity_dir()).is_ok_and(|root| {
                 root.root_spki() == local.root_spki() && matches!(root.is_revoked(&spki), Ok(false))
             })
-        }).await;
+        })
+        .await;
         if !matches!(authorized, Ok(true)) {
             return;
         }
@@ -2733,11 +3019,17 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
     if let LinkId::Mesh(peer_id) = id {
         state.mesh.admitted_members.insert(peer_id);
     }
-    let Some(fp) = state.links.try_get(id).map(|link| fingerprint(&link.mesh_peer_spki)) else {
+    let Some(fp) = state
+        .links
+        .try_get(id)
+        .map(|link| fingerprint(&link.mesh_peer_spki))
+    else {
         return;
     };
     let name = newest_name(&state.mesh, &fp, &verified.name, verified.not_after);
-    let Some(link) = state.links.try_get_mut(id) else { return };
+    let Some(link) = state.links.try_get_mut(id) else {
+        return;
+    };
     let connection = &mut link.connection;
     if connection.serves(generation) && verified.not_after > connection.peer_not_after {
         connection.peer_not_after = verified.not_after;
@@ -2783,15 +3075,11 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
         let fp = fingerprint(&verified.spki);
         {
             let mut state = rt.state.lock().unwrap();
-            let newer = state
-                .mesh
-                .bundle
-                .get(&fp)
-                .is_none_or(|old| {
-                    identity::verify_member_anywhere(local.root_spki(), old, now)
-                        .map(|prev| verified.not_after > prev.not_after)
-                        .unwrap_or(true)
-                });
+            let newer = state.mesh.bundle.get(&fp).is_none_or(|old| {
+                identity::verify_member_anywhere(local.root_spki(), old, now)
+                    .map(|prev| verified.not_after > prev.not_after)
+                    .unwrap_or(true)
+            });
             if newer {
                 state.mesh.bundle.insert(fp.clone(), bytes.clone());
                 changed = true;
@@ -2799,9 +3087,10 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
                 // credential from now on, as one opened after this would.
                 // The root goes by its registry instead.
                 let id = LinkId::Mesh(mesh_id(&verified.spki));
-                let later = state.links.try_get(id).is_some_and(|link| {
-                    verified.not_after > link.connection.peer_not_after
-                });
+                let later = state
+                    .links
+                    .try_get(id)
+                    .is_some_and(|link| verified.not_after > link.connection.peer_not_after);
                 if later && !state.mesh.is_root {
                     relabel(&mut state, id, &fp, shown_name(&fp, &verified.name));
                 }
@@ -2841,7 +3130,10 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
 
 /// The channel a link is written through. What is pushed to the writer of
 /// the link waits in it until the session of the link writes it.
-type Pushes = (mpsc::Sender<crate::intercom::Push>, mpsc::Receiver<crate::intercom::Push>);
+type Pushes = (
+    mpsc::Sender<crate::intercom::Push>,
+    mpsc::Receiver<crate::intercom::Push>,
+);
 
 fn pushes() -> Pushes {
     mpsc::channel(128)
@@ -2851,9 +3143,11 @@ fn pushes() -> Pushes {
 async fn session(
     rt: Shared,
     id: LinkId,
-    mut stream: impl futures_util::Stream<
-        Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
-    > + Sink<Message> + Unpin + Send + 'static,
+    mut stream: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Sink<Message>
+        + Unpin
+        + Send
+        + 'static,
     peer_id: [u8; 32],
     fp: String,
     generation: u64,
@@ -2879,16 +3173,33 @@ async fn session(
         let mut sink = sink;
         while let Some(message) = out_rx.recv().await {
             let close = message.is_close();
-            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await, Ok(Ok(()))) || close {
+            if !matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await,
+                Ok(Ok(()))
+            ) || close
+            {
                 break;
             }
         }
     });
     drive_session(
-        rt, id, peer_id, fp, generation, local, admitted, redeemed_first,
-        configured_address, remote_ip, local_ip, work, &out_tx, pushes,
+        rt,
+        id,
+        peer_id,
+        fp,
+        generation,
+        local,
+        admitted,
+        redeemed_first,
+        configured_address,
+        remote_ip,
+        local_ip,
+        work,
+        &out_tx,
+        pushes,
         futures_util::stream::iter(initial_frame).chain(incoming),
-    ).await;
+    )
+    .await;
     drop(out_tx);
     // Best-effort close flush; never detach a writer or wait indefinitely on
     // a blocked peer. Dropping the JoinSet aborts any remaining socket write.
@@ -2911,11 +3222,18 @@ async fn drive_session(
     work: &MeshWork,
     out_tx: &mpsc::Sender<Message>,
     (tx, mut rx): Pushes,
-    mut incoming: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    mut incoming: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
 ) {
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
-    let writer = SocketWriter { rt: &rt, peer_id, generation, out: out_tx, wake: &wake };
+    let writer = SocketWriter {
+        rt: &rt,
+        peer_id,
+        generation,
+        out: out_tx,
+        wake: &wake,
+    };
     let superseded = || drains(&rt, id, generation);
     loop {
         {
@@ -2949,7 +3267,11 @@ async fn drive_session(
         // Don't remove parked controls until the writer has capacity. In
         // particular, an aborted reload must leave the rest of the deque intact.
         let mut state = rt.state.lock().unwrap();
-        if let Some(link) = state.links.try_get_mut(id).filter(|link| link.connection.generation == generation) {
+        if let Some(link) = state
+            .links
+            .try_get_mut(id)
+            .filter(|link| link.connection.generation == generation)
+        {
             if let Some(frame) = link.control_outbox.pop_front() {
                 permit.send(Message::Text(frame.to_string().into()));
             }
@@ -3085,12 +3407,9 @@ async fn drive_session(
     let mut pong_deadline: Option<u64> = None;
     let mut ping_seq: u64 = 0;
     let mut inflight_ping: Option<(u64, std::time::Instant, u64)> = None;
-    let mut rtt_probe_deadline: Option<u64> = (!rt.clock.is_manual())
-        .then(|| rt.clock.now_ms().saturating_add(500));
-    let mut snap_deadline = rt
-        .clock
-        .now_ms()
-        .saturating_add(SNAPSHOT_DEBOUNCE_MS);
+    let mut rtt_probe_deadline: Option<u64> =
+        (!rt.clock.is_manual()).then(|| rt.clock.now_ms().saturating_add(500));
+    let mut snap_deadline = rt.clock.now_ms().saturating_add(SNAPSHOT_DEBOUNCE_MS);
     // Set once a newer connection of this device has the link. This one is
     // then only read, until its peer closes it or the grace period ends.
     let mut drain_until: Option<u64> = None;
@@ -3125,7 +3444,11 @@ async fn drive_session(
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
-        if drain_until.is_none() && write_receipts(&writer, id, ping_seq.wrapping_add(1)).await.is_err() {
+        if drain_until.is_none()
+            && write_receipts(&writer, id, ping_seq.wrapping_add(1))
+                .await
+                .is_err()
+        {
             if superseded() {
                 continue;
             }
@@ -3153,8 +3476,9 @@ async fn drive_session(
         }
         let expiry = {
             let state = rt.state.lock().unwrap();
-            state.links.try_get(id)
-                .map_or(0, |link| link.connection.peer_not_after.saturating_add(SKEW_MS))
+            state.links.try_get(id).map_or(0, |link| {
+                link.connection.peer_not_after.saturating_add(SKEW_MS)
+            })
         };
         if now >= expiry {
             let _ = out_tx.try_send(Message::Close(None));
@@ -3165,8 +3489,11 @@ async fn drive_session(
         let until_rtt_probe =
             rtt_probe_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
-        let until_drained =
-            Duration::from_millis(drain_until.map_or(0, |until| until.saturating_sub(now)).max(1));
+        let until_drained = Duration::from_millis(
+            drain_until
+                .map_or(0, |until| until.saturating_sub(now))
+                .max(1),
+        );
         tokio::select! {
             Some(error) = dispatch_error.recv() => {
                 close_after_dispatch_error(out_tx, error).await;
@@ -3507,13 +3834,20 @@ impl SocketWriter<'_> {
                     permit = &mut reserve => return permit.map_err(|_| ()),
                 }
             }
-        }).await.map_err(|_| ())?
+        })
+        .await
+        .map_err(|_| ())?
     }
 
     async fn send(&self, message: Message) -> Result<(), ()> {
         let permit = self.reserve().await?;
         let state = self.rt.state.lock().unwrap();
-        if state.mesh.arbitration.get(&self.peer_id).is_none_or(|row| row.generation != self.generation) {
+        if state
+            .mesh
+            .arbitration
+            .get(&self.peer_id)
+            .is_none_or(|row| row.generation != self.generation)
+        {
             return Err(());
         }
         permit.send(message);
@@ -3532,16 +3866,24 @@ async fn queue_packet(
     let generation = writer.generation;
     let text = packet.value.to_string();
     let mut state = writer.rt.state.lock().unwrap();
-    if state.mesh.arbitration.get(&writer.peer_id).is_none_or(|row| row.generation != generation) {
+    if state
+        .mesh
+        .arbitration
+        .get(&writer.peer_id)
+        .is_none_or(|row| row.generation != generation)
+    {
         return Err(packet);
     }
-    let Some(link) = state.links.try_get_mut(id) else { return Err(packet) };
+    let Some(link) = state.links.try_get_mut(id) else {
+        return Err(packet);
+    };
     let connection = &mut link.connection;
     if connection.generation != generation || connection.writer.is_none() {
         return Err(packet);
     }
     let rpc_id = str_field(&packet.value, "id");
-    if !rpc_id.is_empty() && packet.value["rpc_reply"] != true && !engine::is_control(&packet.value) {
+    if !rpc_id.is_empty() && packet.value["rpc_reply"] != true && !engine::is_control(&packet.value)
+    {
         let key = (generation, rpc_id.to_string());
         // The caller may already have timed out/cancelled while this packet
         // waited in the session inbox. Don't write a settled request.
@@ -3564,7 +3906,13 @@ async fn queue_packet(
 async fn write_receipts(writer: &SocketWriter<'_>, id: LinkId, ping: u64) -> Result<(), ()> {
     while writer.rt.state.lock().unwrap().receipt_waits(id) {
         let room = writer.reserve().await?;
-        match writer.rt.state.lock().unwrap().take_receipt(id, writer.generation, Some(ping)) {
+        match writer
+            .rt
+            .state
+            .lock()
+            .unwrap()
+            .take_receipt(id, writer.generation, Some(ping))
+        {
             Some(receipt) => room.send(Message::Text(receipt.to_string().into())),
             None => break,
         }
@@ -3577,8 +3925,10 @@ pub(in crate::intercom) fn note_local_sessions_changed(rt: &Shared) {
 }
 
 async fn enqueue_write(out: &mpsc::Sender<Message>, message: Message) -> Result<(), ()> {
-    tokio::time::timeout(WRITE_TIMEOUT, out.send(message)).await
-        .map_err(|_| ())?.map_err(|_| ())
+    tokio::time::timeout(WRITE_TIMEOUT, out.send(message))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
 }
 
 async fn publish_snapshot(
@@ -3600,7 +3950,13 @@ async fn publish_snapshot(
     sessions.extend(rt.native.list().await);
     let rows = engine::snapshot_rows(sessions);
     let now = rt.clock.now_ms();
-    let local = rt.state.lock().unwrap().mesh.live_identity.as_ref()
+    let local = rt
+        .state
+        .lock()
+        .unwrap()
+        .mesh
+        .live_identity
+        .as_ref()
         .and_then(|slot| slot.read().ok().map(|id| id.clone()));
     let mut frame = json!({"type":"snapshot","machine_id":rt.machine,"sessions":rows});
     let endpoints = if let Some(local) = local {
@@ -3627,7 +3983,11 @@ async fn publish_snapshot(
     if encoded == *last && now.saturating_sub(*last_ms) < SNAPSHOT_REFRESH_MS {
         return true;
     }
-    if writer.send(Message::Text(encoded.clone().into())).await.is_err() {
+    if writer
+        .send(Message::Text(encoded.clone().into()))
+        .await
+        .is_err()
+    {
         return false;
     }
     *last = encoded;
@@ -3673,8 +4033,13 @@ async fn tell_endpoints(
 /// addresses each, without those that no other machine can use.
 fn gossip(book: super::peers::PeerBook) -> Vec<Value> {
     let told = |p: super::peers::RecordedPeer| {
-        let addrs: Vec<String> =
-            p.addresses.into_iter().map(|a| a.addr).filter(|addr| super::net::usable_by_peers(addr)).take(4).collect();
+        let addrs: Vec<String> = p
+            .addresses
+            .into_iter()
+            .map(|a| a.addr)
+            .filter(|addr| super::net::usable_by_peers(addr))
+            .take(4)
+            .collect();
         json!({"fp": p.fingerprint, "name": p.name, "addrs": addrs})
     };
     book.peers.into_iter().take(32).map(told).collect()
@@ -3764,7 +4129,9 @@ async fn handle_mesh_endpoints(
         }
         for (kfp, kname, kaddrs) in gossip_rows {
             for kaddr in kaddrs {
-                let _ = super::peers::upsert_runtime_peer_addr(&state_dir, &kfp, &kname, &kaddr, "gossip", now_ms);
+                let _ = super::peers::upsert_runtime_peer_addr(
+                    &state_dir, &kfp, &kname, &kaddr, "gossip", now_ms,
+                );
                 any = true;
             }
         }
@@ -3780,9 +4147,13 @@ fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
     if rpc_id.is_empty() {
         return;
     }
-    let pending = rt.state.lock().unwrap().links.try_get_mut(id).and_then(|link| {
-        link.connection.take_pending(generation, rpc_id)
-    });
+    let pending = rt
+        .state
+        .lock()
+        .unwrap()
+        .links
+        .try_get_mut(id)
+        .and_then(|link| link.connection.take_pending(generation, rpc_id));
     if let Some(tx) = pending {
         let _ = tx.send(reply);
     }
@@ -3791,7 +4162,11 @@ fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
 /// Take the identity on disk for the one this mesh runs under, with its
 /// links as they are. `asked_by` is the device that handed this machine the
 /// root key, when it became the root that way.
-fn reload_live_identity_from_disk(rt: &Shared, dir: &Path, asked_by: Option<[u8; 32]>) -> Result<(), String> {
+fn reload_live_identity_from_disk(
+    rt: &Shared,
+    dir: &Path,
+    asked_by: Option<[u8; 32]>,
+) -> Result<(), String> {
     let loaded = match load_mesh(dir) {
         MeshIdentity::Ready(loaded) => *loaded,
         MeshIdentity::Absent => return Err("mesh identity absent after update".into()),
@@ -3809,10 +4184,18 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path, asked_by: Option<[u8;
     let registry = is_root.then(|| RootAuthority::load(dir));
     #[cfg(feature = "test-clock")]
     let registry = registry.map(|read| {
-        if test_fault("PI_FAMULUS_MESH_FAIL_REGISTRY_READ") { Err(identity::IdentityError::Io) } else { read }
+        if test_fault("PI_FAMULUS_MESH_FAIL_REGISTRY_READ") {
+            Err(identity::IdentityError::Io)
+        } else {
+            read
+        }
     });
     let mut state = rt.state.lock().unwrap();
-    let linked = if is_root { linked_devices(&state) } else { Vec::new() };
+    let linked = if is_root {
+        linked_devices(&state)
+    } else {
+        Vec::new()
+    };
     if let Some(slot) = state.mesh.live_identity.as_ref() {
         if let Ok(mut guard) = slot.write() {
             *guard = new_local;
@@ -3844,7 +4227,11 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path, asked_by: Option<[u8;
     let mut revoked = Vec::new();
     let mut unasked = None;
     for (peer_id, spki) in linked {
-        let asked = registry.as_ref().map(|read| read.as_ref().map_err(|error| *error).and_then(|root| root.is_revoked(&spki)));
+        let asked = registry.as_ref().map(|read| {
+            read.as_ref()
+                .map_err(|error| *error)
+                .and_then(|root| root.is_revoked(&spki))
+        });
         match asked {
             Some(Ok(true)) if Some(peer_id) == asked_by => mesh_log(&format!(
                 "the registry revokes {}, which handed it over with the root key: its link stays until the registry next changes",
@@ -3876,7 +4263,11 @@ pub(in crate::intercom) async fn transfer_root(
             .mesh
             .live_identity
             .as_ref()
-            .and_then(|slot| slot.read().ok().map(|local| local.identity_dir().to_path_buf()))
+            .and_then(|slot| {
+                slot.read()
+                    .ok()
+                    .map(|local| local.identity_dir().to_path_buf())
+            })
             .unwrap_or_else(|| rt.cfg.state_dir.join("mesh"))
     };
     if !root_key_present(&dir) {
@@ -3889,7 +4280,11 @@ pub(in crate::intercom) async fn transfer_root(
             .mesh
             .live_identity
             .as_ref()
-            .and_then(|slot| slot.read().ok().map(|local| fingerprint(local.device_spki())))
+            .and_then(|slot| {
+                slot.read()
+                    .ok()
+                    .map(|local| fingerprint(local.device_spki()))
+            })
             .unwrap_or_default();
         if !own_fp.is_empty() && target.eq_ignore_ascii_case(&own_fp) {
             return Err("cannot transfer mesh root to this machine itself".into());
@@ -3901,7 +4296,8 @@ pub(in crate::intercom) async fn transfer_root(
             .iter()
             .filter_map(|(peer_id, row)| {
                 let link = state.links.try_get(row.id)?;
-                if link.connection.writer.is_none() || link.connection.generation != row.generation {
+                if link.connection.writer.is_none() || link.connection.generation != row.generation
+                {
                     return None;
                 }
                 let display = if !link.mesh_raw_name.is_empty() {
@@ -4014,8 +4410,7 @@ pub(in crate::intercom) async fn transfer_root(
     });
 
     let reply = crate::intercom::link_rpc::call_on_link(rt, link_id, req).await?;
-    if str_field(&reply, "type") != "root_transfer_ack" || reply["v"] != 1 || reply["ok"] != true
-    {
+    if str_field(&reply, "type") != "root_transfer_ack" || reply["v"] != 1 || reply["ok"] != true {
         let msg = reply["error"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -4030,8 +4425,13 @@ pub(in crate::intercom) async fn transfer_root(
         move || {
             let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
             let _gate = gate.lock().unwrap();
-            identity::demote_root_with_guard(&dir, &transfer_guard, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
-                .map_err(|e| e.to_string())?;
+            identity::demote_root_with_guard(
+                &dir,
+                &transfer_guard,
+                now_ms,
+                DEFAULT_MEMBER_VALIDITY_MS,
+            )
+            .map_err(|e| e.to_string())?;
             reload_live_identity_from_disk(&rt, &dir, None)
         }
     })
@@ -4064,7 +4464,13 @@ async fn send_root_transfer_ack(
 async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, from: [u8; 32], v: Value) {
     let rpc_id = v["id"].clone();
     if v["v"] != 1 {
-        send_root_transfer_ack(out, rpc_id, false, Some("unsupported root_transfer version")).await;
+        send_root_transfer_ack(
+            out,
+            rpc_id,
+            false,
+            Some("unsupported root_transfer version"),
+        )
+        .await;
         return;
     }
     let Some(pkcs8) = v["root_pkcs8"].as_str().and_then(identity::hex_decode) else {
@@ -4085,7 +4491,11 @@ async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, from: [u
             .mesh
             .live_identity
             .as_ref()
-            .and_then(|slot| slot.read().ok().map(|local| local.identity_dir().to_path_buf()))
+            .and_then(|slot| {
+                slot.read()
+                    .ok()
+                    .map(|local| local.identity_dir().to_path_buf())
+            })
             .unwrap_or_else(|| rt.cfg.state_dir.join("mesh"))
     };
     let now_ms = rt.clock.now_ms();
@@ -4110,8 +4520,13 @@ async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, from: [u
         Ok(Ok(())) => send_root_transfer_ack(out, rpc_id, true, None).await,
         Ok(Err(err)) => send_root_transfer_ack(out, rpc_id, false, Some(&err)).await,
         Err(err) => {
-            send_root_transfer_ack(out, rpc_id, false, Some(&format!("install task failed: {err}")))
-                .await
+            send_root_transfer_ack(
+                out,
+                rpc_id,
+                false,
+                Some(&format!("install task failed: {err}")),
+            )
+            .await
         }
     }
 }
@@ -4133,22 +4548,22 @@ async fn dispatch_frame(
             let mut ack_gate = None;
             let ack = handle_mesh_send(rt, id, generation, &v, deliveries, &mut ack_gate).await;
             let protocol_error = ack["code"] == "protocol";
-            enqueue_write(out, Message::Text(ack.to_string().into())).await.map_err(|_| DispatchError::Write)?;
+            enqueue_write(out, Message::Text(ack.to_string().into()))
+                .await
+                .map_err(|_| DispatchError::Write)?;
             if let Some(ack_ready) = ack_gate {
                 let _ = ack_ready.send(());
             }
-            if protocol_error { Err(DispatchError::Protocol) } else { Ok(()) }
+            if protocol_error {
+                Err(DispatchError::Protocol)
+            } else {
+                Ok(())
+            }
         }
-        "status"
-        | "workspace_list"
-        | "workspace_create"
-        | "workspace_close"
-        | "session_create"
-        | "session_close"
-        | "agent_prompt"
-        | "agent_keys"
-        | "agent_read"
-        | "agent_wait" => handle_mesh_remote_op(rt, out, id, v).await,
+        "status" | "workspace_list" | "workspace_create" | "workspace_close" | "session_create"
+        | "session_close" | "agent_prompt" | "agent_keys" | "agent_read" | "agent_wait" => {
+            handle_mesh_remote_op(rt, out, id, v).await
+        }
         "error" => Ok(()),
         _ => Err(DispatchError::Protocol),
     }
@@ -4273,7 +4688,9 @@ async fn handle_mesh_remote_op(
 
 fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
     let mut state = rt.state.lock().unwrap();
-    let Some(link) = state.links.try_get(id) else { return };
+    let Some(link) = state.links.try_get(id) else {
+        return;
+    };
     let in_use = link.connection.generation == generation && link.connection.writer.is_some();
     // The peer publishes on the connection it admits first. If that one was
     // replaced, its snapshot stands until the one in use has published.
@@ -4283,20 +4700,33 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
     let label = link.mesh_label.clone();
     let fingerprint = link.mesh_fingerprint.clone();
     let now = rt.clock.now_ms();
-    let root = state.mesh.live_identity.as_ref().and_then(|slot|
-        slot.read().ok().map(|local| local.root_spki().to_vec()));
+    let root = state
+        .mesh
+        .live_identity
+        .as_ref()
+        .and_then(|slot| slot.read().ok().map(|local| local.root_spki().to_vec()));
     let signed_endpoints = root.and_then(|root| {
         use crate::relay::manifest;
         let bytes = manifest::strict_base64(v["endpoints"]["manifest"].as_str()?).ok()?;
-        let doc = manifest::verify(&root, bytes,
-            manifest::strict_base64(v["endpoints"]["member"].as_str()?).ok()?, now).ok()?;
-        if doc.spki != link.mesh_peer_spki || doc.evidence.signer_credential.not_after_ms != link.connection.peer_not_after {
+        let doc = manifest::verify(
+            &root,
+            bytes,
+            manifest::strict_base64(v["endpoints"]["member"].as_str()?).ok()?,
+            now,
+        )
+        .ok()?;
+        if doc.spki != link.mesh_peer_spki
+            || doc.evidence.signer_credential.not_after_ms != link.connection.peer_not_after
+        {
             return None;
         }
         let seq = doc.evidence.sequence;
         let digest = manifest::digest(&doc.evidence.signed_bytes);
-        if link.connection.endpoint_snapshot.is_some_and(|(prior, hash)|
-            seq < prior || (seq == prior && digest != hash)) {
+        if link
+            .connection
+            .endpoint_snapshot
+            .is_some_and(|(prior, hash)| seq < prior || (seq == prior && digest != hash))
+        {
             return None;
         }
         Some((seq, digest, doc))
@@ -4313,8 +4743,11 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
             if sid.is_empty() || !crate::intercom::valid_intercom_id(sid) {
                 return None;
             }
-            if sid.starts_with("webhook/") || row["harness"] == "webhook" || row.get("plaintext").is_some()
-                || local.iter().any(|id| id == sid) {
+            if sid.starts_with("webhook/")
+                || row["harness"] == "webhook"
+                || row.get("plaintext").is_some()
+                || local.iter().any(|id| id == sid)
+            {
                 return None;
             }
             row["machine_id"] = json!(label);
@@ -4326,16 +4759,28 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
         if v.get("endpoints").is_none() && link.connection.endpoint_snapshot.is_some() {
             // Idle subscription can publish a session-only snapshot. It
             // cannot revoke or extend the last signed endpoint snapshot.
-            filtered.extend(link.connection.directory.iter().filter(|row|
-                row["plaintext"] == true && row["endpoint_expires_at_ms"].as_u64().is_some_and(|end| now < end)).cloned());
+            filtered.extend(
+                link.connection
+                    .directory
+                    .iter()
+                    .filter(|row| {
+                        row["plaintext"] == true
+                            && row["endpoint_expires_at_ms"]
+                                .as_u64()
+                                .is_some_and(|end| now < end)
+                    })
+                    .cloned(),
+            );
         }
         if let Some((seq, hash, doc)) = signed_endpoints {
             link.connection.endpoint_snapshot = Some((seq, hash));
             filtered.extend(doc.rows().iter().filter_map(|row| {
                 let endpoint = row.endpoint.as_ref()?;
-                Some(json!({"id":row.id,"name":row.name,"harness":"webhook","plaintext":true,
+                Some(
+                    json!({"id":row.id,"name":row.name,"harness":"webhook","plaintext":true,
                     "owner_device":fingerprint,"endpoint_generation":endpoint.address.generation,
-                    "endpoint_expires_at_ms":endpoint.expires_at_ms}))
+                    "endpoint_expires_at_ms":endpoint.expires_at_ms}),
+                )
             }));
         }
         link.connection.directory = filtered;
@@ -4353,7 +4798,9 @@ fn restamp_mesh_labels(state: &mut State) {
         } else {
             raw.clone()
         };
-        let Some(link) = state.links.try_get_mut(*id) else { continue };
+        let Some(link) = state.links.try_get_mut(*id) else {
+            continue;
+        };
         link.mesh_label = label.clone();
         for row in &mut link.connection.directory {
             row["machine_id"] = json!(label);
@@ -4383,10 +4830,16 @@ pub(in crate::intercom) async fn handle_mesh_send(
         })
     };
     if v.get("as").is_some() {
-        return error("refused", "mesh send cannot override sender identity with as");
+        return error(
+            "refused",
+            "mesh send cannot override sender identity with as",
+        );
     }
     if rt.cfg.remote_messages == "refuse" {
-        return error("refused", "cross-machine operation refused: remote_messages=refuse");
+        return error(
+            "refused",
+            "cross-machine operation refused: remote_messages=refuse",
+        );
     }
     if mid.is_empty() || to.is_empty() {
         return error("protocol", "send requires message_id and to");
@@ -4411,11 +4864,18 @@ pub(in crate::intercom) async fn handle_mesh_send(
     }
     if !reply_to.is_empty() {
         if !crate::intercom::valid_intercom_id(reply_to)
-            || !["pi/", "claude/", "codex/"].iter().any(|kind| reply_to.starts_with(kind))
+            || !["pi/", "claude/", "codex/"]
+                .iter()
+                .any(|kind| reply_to.starts_with(kind))
         {
             return error("protocol", "send has invalid reply_to");
         }
-        let native_collision = rt.native.list().await.iter().any(|row| str_field(row, "id") == reply_to);
+        let native_collision = rt
+            .native
+            .list()
+            .await
+            .iter()
+            .any(|row| str_field(row, "id") == reply_to);
         let owned = {
             let state = rt.state.lock().unwrap();
             let mut claimed = false;
@@ -4443,7 +4903,13 @@ pub(in crate::intercom) async fn handle_mesh_send(
     // Direct plaintext endpoint routing uses in-memory dedup that is lost on
     // restart; receivers can deduplicate the stable X-Request-ID.
     if crate::intercom::endpoints::local(&rt.cfg, to).is_some() {
-        if let Err(message) = rt.state.lock().unwrap().incoming.check_link_identity(mid, to, id) {
+        if let Err(message) = rt
+            .state
+            .lock()
+            .unwrap()
+            .incoming
+            .check_link_identity(mid, to, id)
+        {
             return error("refused", &message);
         }
         let (ack_ready, webhook_ack) = tokio::sync::oneshot::channel();
@@ -4486,12 +4952,16 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         // the status the delivery has, below `delivered`: it would tell the
         // session the same thing again.
         let below_delivered = super::super::deliveries::rank(status) < 3;
-        state.messages.get(mid)
+        state
+            .messages
+            .get(mid)
             .filter(|delivery| delivery.outbound_link == Some(id) && delivery.target == reporter)
-            .filter(|delivery| if delivery.origin.starts_with("claude/") {
-                delivery.status != status || !below_delivered
-            } else {
-                delivery.status != status && !delivery.ignores(status, true)
+            .filter(|delivery| {
+                if delivery.origin.starts_with("claude/") {
+                    delivery.status != status || !below_delivered
+                } else {
+                    delivery.status != status && !delivery.ignores(status, true)
+                }
             })
             .map(|delivery| (delivery.origin.clone(), delivery.token.clone()))
     };
@@ -4501,27 +4971,46 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     if origin.starts_with("claude/") {
         // The native receipt path owns its retry bookkeeping, including
         // clearing the in-flight flag if this deadline cancels the forward.
-        if tokio::time::timeout(RECEIPT_PUSH_TIMEOUT,
+        if tokio::time::timeout(
+            RECEIPT_PUSH_TIMEOUT,
             rt.receipt_with_reason(mid, reporter, status, str_field(v, "drop_reason")),
-        ).await.is_err() {
+        )
+        .await
+        .is_err()
+        {
             log_refusal(rt, &format!("{id:?}"), "native receipt forward timed out");
         }
         return;
     }
     if origin.starts_with("pi/") {
-        let written = tokio::time::timeout(RECEIPT_PUSH_TIMEOUT, rt.push(
-            &origin,
-            json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
-        )).await;
+        let written = tokio::time::timeout(
+            RECEIPT_PUSH_TIMEOUT,
+            rt.push(
+                &origin,
+                json!({"type":"receipt","from":reporter,"status":status,"message_id":mid}),
+            ),
+        )
+        .await;
         if !matches!(written, Ok(Ok(()))) {
-            log_refusal(rt, &format!("{id:?}"), "local receipt write failed; leaving status retryable");
+            log_refusal(
+                rt,
+                &format!("{id:?}"),
+                "local receipt write failed; leaving status retryable",
+            );
             return;
         }
     }
     // Pi requires a write ACK; CLI and Codex receipts are ledger-only.
     // Advance only on the same route if it was replaced meanwhile.
-    if let Some(delivery) = rt.state.lock().unwrap().messages.get_mut(mid)
-        .filter(|delivery| Arc::ptr_eq(&delivery.token, &token) && delivery.outbound_link == Some(id))
+    if let Some(delivery) = rt
+        .state
+        .lock()
+        .unwrap()
+        .messages
+        .get_mut(mid)
+        .filter(|delivery| {
+            Arc::ptr_eq(&delivery.token, &token) && delivery.outbound_link == Some(id)
+        })
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
@@ -4536,7 +5025,11 @@ pub(in crate::intercom) fn device_link(fingerprint: &str) -> Option<LinkId> {
 /// A device's label as the other machines of its mesh show it.
 pub(in crate::intercom) fn device_label(name: &str, device_spki: &[u8]) -> String {
     let name = sanitise_label(name);
-    if name.is_empty() { fingerprint(device_spki)[..8].to_string() } else { name }
+    if name.is_empty() {
+        fingerprint(device_spki)[..8].to_string()
+    } else {
+        name
+    }
 }
 
 pub(super) fn sanitise_label(name: &str) -> String {
@@ -4675,7 +5168,10 @@ fn end_session_in(state: &mut State, id: LinkId, peer_id: [u8; 32], fp: &str, ge
 /// the first: a row that took its name later can stand ahead of it. Its other
 /// addresses were on standby for this link, and are dialled again.
 fn links_ended(peers: &mut [PeerLive], fp: Option<&str>) {
-    for peer in peers.iter_mut().filter(|peer| fp.is_none_or(|fp| peer.fingerprint == fp)) {
+    for peer in peers
+        .iter_mut()
+        .filter(|peer| fp.is_none_or(|fp| peer.fingerprint == fp))
+    {
         if peer.state.starts_with("connected") || peer.state == "standby" {
             peer.state = "disconnected".into();
         }
@@ -4687,11 +5183,19 @@ async fn close_replaced(stream: &mut (impl Sink<Message> + Unpin)) {
     close_stream(stream, CloseCode::Normal, "replaced").await;
 }
 
-async fn close_stream(stream: &mut (impl Sink<Message> + Unpin), code: CloseCode, reason: &'static str) {
+async fn close_stream(
+    stream: &mut (impl Sink<Message> + Unpin),
+    code: CloseCode,
+    reason: &'static str,
+) {
     let _ = tokio::time::timeout(
         WRITE_TIMEOUT,
-        stream.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))),
-    ).await;
+        stream.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
 }
 
 pub(super) fn sanitise_peer_name(name: &str) -> String {
@@ -4725,7 +5229,10 @@ fn log_refusal(rt: &Shared, ip: &str, message: &str) {
             .mesh
             .last_refusal
             .retain(|_, at| now.saturating_sub(*at) < REFUSAL_LOG_MS * 2);
-        if state.mesh.last_refusal.get(ip)
+        if state
+            .mesh
+            .last_refusal
+            .get(ip)
             .is_some_and(|at| now.saturating_sub(*at) < REFUSAL_LOG_MS)
         {
             return;
@@ -4775,19 +5282,34 @@ mod tests {
 
     /// `name state address` of every row, in the order `mesh status --json` lists them.
     fn rows(live: &super::MeshLive) -> Vec<String> {
-        let name = |p: &super::PeerLive| if p.name.is_empty() { "-".to_string() } else { p.name.clone() };
-        live.peers.iter().map(|p| format!("{} {} {}", name(p), p.state, p.address)).collect()
+        let name = |p: &super::PeerLive| {
+            if p.name.is_empty() {
+                "-".to_string()
+            } else {
+                p.name.clone()
+            }
+        };
+        live.peers
+            .iter()
+            .map(|p| format!("{} {} {}", name(p), p.state, p.address))
+            .collect()
     }
 
     fn bare(address: &str) -> crate::intercom::config::MeshPeer {
-        crate::intercom::config::MeshPeer { address: address.into(), key: String::new() }
+        crate::intercom::config::MeshPeer {
+            address: address.into(),
+            key: String::new(),
+        }
     }
 
     #[test]
     fn a_dial_that_reaches_a_device_folds_the_bare_row_of_that_address() {
         // Two LAN beacons made bare rows; one of the addresses answers as minis.
         let mut live = super::MeshLive {
-            peers: vec![row("192.168.50.197:7447", "", "connecting"), row("192.168.50.9:7447", "", "connecting")],
+            peers: vec![
+                row("192.168.50.197:7447", "", "connecting"),
+                row("192.168.50.9:7447", "", "connecting"),
+            ],
             ..Default::default()
         };
         super::attach_status(
@@ -4801,7 +5323,10 @@ mod tests {
         );
         assert_eq!(
             rows(&live),
-            ["- connecting 192.168.50.9:7447", "minis connected-outbound 192.168.50.197:7447"],
+            [
+                "- connecting 192.168.50.9:7447",
+                "minis connected-outbound 192.168.50.197:7447"
+            ],
             "the address that answered is minis' row; the one that never answered keeps its own"
         );
     }
@@ -4814,21 +5339,50 @@ mod tests {
         {
             let mut state = rt.state.lock().unwrap();
             state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
-            state.mesh.peers = vec![row("192.168.50.197:7447", "", "connecting"), row("192.168.50.9:7447", "", "connecting")];
+            state.mesh.peers = vec![
+                row("192.168.50.197:7447", "", "connecting"),
+                row("192.168.50.9:7447", "", "connecting"),
+            ];
             // minis answers at its LAN address.
-            super::attach_status(&mut state.mesh, Some("192.168.50.197:7447".into()), fp.clone(), "minis".into(), false, Some("connected-outbound"), None);
+            super::attach_status(
+                &mut state.mesh,
+                Some("192.168.50.197:7447".into()),
+                fp.clone(),
+                "minis".into(),
+                false,
+                Some("connected-outbound"),
+                None,
+            );
         }
         assert_eq!(
             super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
             Some(TEST_PEER),
             "minis is linked through this address: it is not dialled a second time"
         );
-        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.9:7447")), None, "no device answered here: it is dialled");
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.9:7447")),
+            None,
+            "no device answered here: it is dialled"
+        );
         // Later the link of minis is one dialled at its Tailscale address.
         {
             let mut state = rt.state.lock().unwrap();
-            super::attach_status(&mut state.mesh, Some("100.108.191.102:7447".into()), fp.clone(), "minis".into(), false, Some("connected-outbound"), None);
-            assert_eq!(rows(&state.mesh), ["- connecting 192.168.50.9:7447", "minis connected-outbound 100.108.191.102:7447"]);
+            super::attach_status(
+                &mut state.mesh,
+                Some("100.108.191.102:7447".into()),
+                fp.clone(),
+                "minis".into(),
+                false,
+                Some("connected-outbound"),
+                None,
+            );
+            assert_eq!(
+                rows(&state.mesh),
+                [
+                    "- connecting 192.168.50.9:7447",
+                    "minis connected-outbound 100.108.191.102:7447"
+                ]
+            );
         }
         assert_eq!(
             super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
@@ -4847,11 +5401,21 @@ mod tests {
             state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
             state.mesh.peers = vec![row("100.108.191.102:7447", &fp, "connected-outbound")];
             // What the dial targets say: minis reported this address as its own.
-            state.mesh.address_owner.insert("192.168.50.197:7447".into(), fp.clone());
+            state
+                .mesh
+                .address_owner
+                .insert("192.168.50.197:7447".into(), fp.clone());
         }
-        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.197:7447")), Some(TEST_PEER));
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
+            Some(TEST_PEER)
+        );
         rt.state.lock().unwrap().mesh.arbitration.clear();
-        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.197:7447")), None, "minis is gone: its address is dialled again");
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
+            None,
+            "minis is gone: its address is dialled again"
+        );
     }
 
     #[test]
@@ -4864,8 +5428,14 @@ mod tests {
             state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
             // A row that took the name of minis later stands ahead of the one its link is on.
             state.mesh.peers = vec![
-                super::PeerLive { rtt_ms: Some(3), ..row("192.168.50.197:7447", &fp, "backoff") },
-                super::PeerLive { rtt_ms: Some(3), ..row("100.108.191.102:7447", &fp, "connected-inbound") },
+                super::PeerLive {
+                    rtt_ms: Some(3),
+                    ..row("192.168.50.197:7447", &fp, "backoff")
+                },
+                super::PeerLive {
+                    rtt_ms: Some(3),
+                    ..row("100.108.191.102:7447", &fp, "connected-inbound")
+                },
                 row("192.168.50.175:7447", &"e".repeat(64), "connected-outbound"),
             ];
         }
@@ -4880,7 +5450,13 @@ mod tests {
             ],
             "the row the link was on says so; another device's link is untouched"
         );
-        assert!(state.mesh.peers[..2].iter().all(|peer| peer.rtt_ms.is_none()), "{:?}", state.mesh.peers);
+        assert!(
+            state.mesh.peers[..2]
+                .iter()
+                .all(|peer| peer.rtt_ms.is_none()),
+            "{:?}",
+            state.mesh.peers
+        );
     }
 
     #[test]
@@ -4890,19 +5466,31 @@ mod tests {
         let replaced = || {
             let rt = runtime();
             let _open_request = replaced_link(&rt);
-            rt.state.lock().unwrap().mesh.peers =
-                vec![row("192.168.50.197:7447", "trusted", "standby"), row("100.108.191.102:7447", "trusted", "connected-inbound")];
+            rt.state.lock().unwrap().mesh.peers = vec![
+                row("192.168.50.197:7447", "trusted", "standby"),
+                row("100.108.191.102:7447", "trusted", "connected-inbound"),
+            ];
             rt
         };
         let shown = |rt: &Shared| rows(&rt.state.lock().unwrap().mesh);
-        let linked = ["- standby 192.168.50.197:7447", "- connected-inbound 100.108.191.102:7447"];
+        let linked = [
+            "- standby 192.168.50.197:7447",
+            "- connected-inbound 100.108.191.102:7447",
+        ];
         // No address is on standby for a link that has ended.
-        let gone = ["- disconnected 192.168.50.197:7447", "- disconnected 100.108.191.102:7447"];
+        let gone = [
+            "- disconnected 192.168.50.197:7447",
+            "- disconnected 100.108.191.102:7447",
+        ];
 
         // The replaced connection ends first: the device is still linked.
         let rt = replaced();
         super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
-        assert_eq!(shown(&rt), linked, "the end of a replaced connection is not the end of the link");
+        assert_eq!(
+            shown(&rt),
+            linked,
+            "the end of a replaced connection is not the end of the link"
+        );
         super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
         assert_eq!(shown(&rt), gone);
 
@@ -4925,25 +5513,55 @@ mod tests {
             // minis was reached at a configured name, and is linked from its side now.
             super::claim_configured_address(&mut state, TEST_LINK, "minis.example:7447".into());
             state.mesh.peers = vec![
-                super::PeerLive { configured: true, name: "minis".into(), ..row("minis.example:7447", &minis, "connected-inbound") },
+                super::PeerLive {
+                    configured: true,
+                    name: "minis".into(),
+                    ..row("minis.example:7447", &minis, "connected-inbound")
+                },
                 row("100.108.191.102:7447", &minis, "standby"),
             ];
             // A dial to the name is answered by cube: the link of minis ends with that.
-            super::claim_configured_address(&mut state, LinkId::Mesh([8; 32]), "minis.example:7447".into());
-            assert!(!state.mesh.arbitration.contains_key(&TEST_PEER), "the name leads to cube: minis is not linked");
+            super::claim_configured_address(
+                &mut state,
+                LinkId::Mesh([8; 32]),
+                "minis.example:7447".into(),
+            );
+            assert!(
+                !state.mesh.arbitration.contains_key(&TEST_PEER),
+                "the name leads to cube: minis is not linked"
+            );
             assert_eq!(
                 rows(&state.mesh),
-                ["minis disconnected minis.example:7447", "- disconnected 100.108.191.102:7447"],
+                [
+                    "minis disconnected minis.example:7447",
+                    "- disconnected 100.108.191.102:7447"
+                ],
                 "no row shows a link to minis or stands by for one"
             );
-            super::attach_status(&mut state.mesh, Some("minis.example:7447".into()), cube, "cube".into(), false, Some("connected-outbound"), None);
+            super::attach_status(
+                &mut state.mesh,
+                Some("minis.example:7447".into()),
+                cube,
+                "cube".into(),
+                false,
+                Some("connected-outbound"),
+                None,
+            );
         }
         // The other address of minis is dialled again, and nothing answers.
         super::dialling(&rt, "100.108.191.102:7447");
-        super::dial_failed(&rt, "100.108.191.102:7447", "connect timed out".into(), 30_000);
+        super::dial_failed(
+            &rt,
+            "100.108.191.102:7447",
+            "connect timed out".into(),
+            30_000,
+        );
         assert_eq!(
             rows(&rt.state.lock().unwrap().mesh),
-            ["cube connected-outbound minis.example:7447", "- backoff 100.108.191.102:7447"]
+            [
+                "cube connected-outbound minis.example:7447",
+                "- backoff 100.108.191.102:7447"
+            ]
         );
     }
 
@@ -4956,14 +5574,18 @@ mod tests {
         let rt = runtime();
         let mut state = rt.state.lock().unwrap();
         state.mesh.is_root = true;
-        let members = [b"old".to_vec(), b"new".to_vec()].map(|spki| super::identity::MemberInfo { spki, name: "leaf".into() });
+        let members = [b"old".to_vec(), b"new".to_vec()].map(|spki| super::identity::MemberInfo {
+            spki,
+            name: "leaf".into(),
+        });
         let [old, new] = [0, 1].map(|at| LinkId::Mesh(super::mesh_id(&members[at].spki)));
         for (id, member) in [old, new].into_iter().zip(&members) {
             super::claim_configured_address(&mut state, id, "leaf.example:7447".into());
             let link = state.links.insert(id);
             link.mesh_raw_name = "leaf".into();
             link.mesh_fingerprint = super::fingerprint(&member.spki);
-            link.control_outbox.push_back(super::json!({"type": "idle_cancel"}));
+            link.control_outbox
+                .push_back(super::json!({"type": "idle_cancel"}));
             super::restamp_mesh_labels(&mut state);
         }
         assert_eq!(state.links.mesh_for_label("leaf"), Ok(Some(new)));
@@ -4988,9 +5610,21 @@ mod tests {
             let shown = rows(&rt.state.lock().unwrap().mesh);
             shown
         };
-        let unlinked = ["- disconnected 192.168.50.197:7447", "- disconnected 100.108.191.102:7447", "- backoff 192.168.50.175:7447"];
-        assert_eq!(shown_after(&super::reset_aborted_links), unlinked, "the mesh loop has ended");
-        assert_eq!(shown_after(&|rt| super::set_inactive(rt, "no mesh identity")), unlinked, "the mesh is inactive");
+        let unlinked = [
+            "- disconnected 192.168.50.197:7447",
+            "- disconnected 100.108.191.102:7447",
+            "- backoff 192.168.50.175:7447",
+        ];
+        assert_eq!(
+            shown_after(&super::reset_aborted_links),
+            unlinked,
+            "the mesh loop has ended"
+        );
+        assert_eq!(
+            shown_after(&|rt| super::set_inactive(rt, "no mesh identity")),
+            unlinked,
+            "the mesh is inactive"
+        );
     }
 
     #[test]
@@ -5003,23 +5637,50 @@ mod tests {
             ..row(address, "trusted", "backoff")
         };
         // The dialers of three addresses of one device have looked: it is not linked.
-        rt.state.lock().unwrap().mesh.peers =
-            vec![failing("192.168.50.197:7447"), failing("100.108.191.102:7447"), failing("10.0.0.9:7447")];
+        rt.state.lock().unwrap().mesh.peers = vec![
+            failing("192.168.50.197:7447"),
+            failing("100.108.191.102:7447"),
+            failing("10.0.0.9:7447"),
+        ];
         // The device links from its side before two of them have written anything.
         super::dialling(&rt, "10.0.0.9:7447");
-        super::attach_status(&mut rt.state.lock().unwrap().mesh, None, "trusted".into(), "minis".into(), false, Some("connected-inbound"), None);
+        super::attach_status(
+            &mut rt.state.lock().unwrap().mesh,
+            None,
+            "trusted".into(),
+            "minis".into(),
+            false,
+            Some("connected-inbound"),
+            None,
+        );
         // All three dial, and nothing answers.
-        for address in ["192.168.50.197:7447", "100.108.191.102:7447", "10.0.0.9:7447"] {
+        for address in [
+            "192.168.50.197:7447",
+            "100.108.191.102:7447",
+            "10.0.0.9:7447",
+        ] {
             super::dialling(&rt, address);
             super::dial_failed(&rt, address, "Connection refused".into(), 1_188);
         }
         let state = rt.state.lock().unwrap();
         assert_eq!(
             rows(&state.mesh),
-            ["minis connected-inbound 192.168.50.197:7447", "- standby 100.108.191.102:7447", "- standby 10.0.0.9:7447"],
+            [
+                "minis connected-inbound 192.168.50.197:7447",
+                "- standby 100.108.191.102:7447",
+                "- standby 10.0.0.9:7447"
+            ],
             "the device is linked: none of its addresses has failed or is waiting for a retry"
         );
-        assert!(state.mesh.peers.iter().all(|peer| peer.reason.is_empty() && peer.retry_at_ms.is_none()), "{:?}", state.mesh.peers);
+        assert!(
+            state
+                .mesh
+                .peers
+                .iter()
+                .all(|peer| peer.reason.is_empty() && peer.retry_at_ms.is_none()),
+            "{:?}",
+            state.mesh.peers
+        );
     }
 
     #[test]
@@ -5044,7 +5705,14 @@ mod tests {
         rt.state.lock().unwrap().mesh.peers = vec![failing()];
         super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
         super::stand_by(&rt, "192.168.50.197:7447", TEST_PEER);
-        assert_eq!(shown(&rt), ("backoff".to_string(), "connect timed out".to_string(), Some(30_000)));
+        assert_eq!(
+            shown(&rt),
+            (
+                "backoff".to_string(),
+                "connect timed out".to_string(),
+                Some(30_000)
+            )
+        );
     }
 
     // A connection that is closed already: nothing can be written to it.
@@ -5052,23 +5720,38 @@ mod tests {
 
     impl futures_util::Stream for ClosedSocket {
         type Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>;
-        fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
             std::task::Poll::Ready(None)
         }
     }
 
     impl futures_util::Sink<super::Message> for ClosedSocket {
         type Error = tokio_tungstenite::tungstenite::Error;
-        fn poll_ready(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
             std::task::Poll::Ready(Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed))
         }
-        fn start_send(self: std::pin::Pin<&mut Self>, _: super::Message) -> Result<(), Self::Error> {
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _: super::Message,
+        ) -> Result<(), Self::Error> {
             Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)
         }
-        fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
             self.poll_ready(cx)
         }
-        fn poll_close(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
             self.poll_ready(cx)
         }
     }
@@ -5078,36 +5761,73 @@ mod tests {
         let (rt, local, temp) = root_runtime();
         let peer = first_member(&rt, &temp);
         let spki = peer.device.spki();
-        let credential = super::RootAuthority::load(local.identity_dir()).unwrap()
-            .admit_first(peer.presentation.as_bytes(), spki, rt.clock.now_ms(), 60_000).unwrap();
+        let credential = super::RootAuthority::load(local.identity_dir())
+            .unwrap()
+            .admit_first(
+                peer.presentation.as_bytes(),
+                spki,
+                rt.clock.now_ms(),
+                60_000,
+            )
+            .unwrap();
         let admitted = super::super::handshake::Admitted {
-            peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::Member,
-            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: true, presented: credential.as_bytes().to_vec(), tls_kx: String::new(),
+            peer_spki: spki.to_vec(),
+            peer_name: "peer".into(),
+            kind: super::CredentialKind::Member,
+            credential_not_after: u64::MAX,
+            direction: super::Direction::Inbound,
+            renewal_only: true,
+            presented: credential.as_bytes().to_vec(),
+            tls_kx: String::new(),
         };
         let credentials = |socket: &RenewalSocket| {
-            socket.sent.iter().filter(|frame| frame.to_text().is_ok_and(|text| text.contains("credential"))).count()
+            socket
+                .sent
+                .iter()
+                .filter(|frame| {
+                    frame
+                        .to_text()
+                        .is_ok_and(|text| text.contains("credential"))
+                })
+                .count()
         };
 
         let mut socket = RenewalSocket::default();
-        assert_eq!(super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await, Ok(()));
+        assert_eq!(
+            super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await,
+            Ok(())
+        );
         assert_eq!(credentials(&socket), 1);
 
         // The connection is gone before the credential can be written to it.
         let sent = super::send_renewal_credential(&rt, &local, &admitted, &mut ClosedSocket).await;
-        assert_eq!(sent, Err("the new credential could not be sent to it".to_string()));
+        assert_eq!(
+            sent,
+            Err("the new credential could not be sent to it".to_string())
+        );
 
         // A root transfer is in progress: the registry is read-only.
         let transfer = super::identity::begin_root_transfer(local.identity_dir()).unwrap();
         let mut socket = RenewalSocket::default();
         let refused = super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await;
-        assert_eq!(refused, Err(super::identity::IdentityError::TransferInProgress.to_string()));
-        assert_eq!(credentials(&socket), 0, "nothing was issued, so nothing is sent: {:?}", socket.sent);
+        assert_eq!(
+            refused,
+            Err(super::identity::IdentityError::TransferInProgress.to_string())
+        );
+        assert_eq!(
+            credentials(&socket),
+            0,
+            "nothing was issued, so nothing is sent: {:?}",
+            socket.sent
+        );
         drop(transfer);
 
         // Once the transfer is over the member is renewed again.
         let mut socket = RenewalSocket::default();
-        assert_eq!(super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await, Ok(()));
+        assert_eq!(
+            super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await,
+            Ok(())
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -5119,18 +5839,33 @@ mod tests {
         let before = |linked: &str| super::MeshLive {
             peers: vec![
                 row("192.168.50.197:7447", &minis, "backoff"),
-                super::PeerLive { tls_kx: "X25519".into(), ..row("100.108.191.102:7447", &minis, linked) },
+                super::PeerLive {
+                    tls_kx: "X25519".into(),
+                    ..row("100.108.191.102:7447", &minis, linked)
+                },
             ],
             ..Default::default()
         };
         let connected = |live: &super::MeshLive| -> Vec<String> {
             let shown = |p: &super::PeerLive| format!("{} {} kx={}", p.state, p.address, p.tls_kx);
-            live.peers.iter().filter(|p| p.state.starts_with("connected")).map(shown).collect()
+            live.peers
+                .iter()
+                .filter(|p| p.state.starts_with("connected"))
+                .map(shown)
+                .collect()
         };
 
         // minis connects from its side, and that connection replaces the link.
         let mut live = before("connected-outbound");
-        super::attach_status(&mut live, None, minis.clone(), "minis".into(), false, Some("connected-inbound"), Some("X25519MLKEM768"));
+        super::attach_status(
+            &mut live,
+            None,
+            minis.clone(),
+            "minis".into(),
+            false,
+            Some("connected-inbound"),
+            Some("X25519MLKEM768"),
+        );
         assert_eq!(
             connected(&live),
             ["connected-inbound 100.108.191.102:7447 kx=X25519MLKEM768"],
@@ -5141,8 +5876,21 @@ mod tests {
         // This machine dials minis and the tie-break refuses the dial: the
         // link in use stays, and what its row says of it.
         let mut live = before("connected-inbound");
-        super::attach_status(&mut live, Some("192.168.50.197:7447".into()), minis.clone(), "minis".into(), false, Some("connected-inbound"), None);
-        assert_eq!(connected(&live), ["connected-inbound 192.168.50.197:7447 kx=X25519"], "{:?}", rows(&live));
+        super::attach_status(
+            &mut live,
+            Some("192.168.50.197:7447".into()),
+            minis.clone(),
+            "minis".into(),
+            false,
+            Some("connected-inbound"),
+            None,
+        );
+        assert_eq!(
+            connected(&live),
+            ["connected-inbound 192.168.50.197:7447 kx=X25519"],
+            "{:?}",
+            rows(&live)
+        );
         assert_eq!(live.peers.len(), 1, "{:?}", rows(&live));
     }
 
@@ -5152,7 +5900,10 @@ mod tests {
         up(&rt);
         // The fixture link's device is "trusted"; a row named for it later
         // stands ahead of the one its link is on.
-        rt.state.lock().unwrap().mesh.peers = vec![row("192.168.50.197:7447", "trusted", "standby"), row("100.108.191.102:7447", "trusted", "connected-inbound")];
+        rt.state.lock().unwrap().mesh.peers = vec![
+            row("192.168.50.197:7447", "trusted", "standby"),
+            row("100.108.191.102:7447", "trusted", "connected-inbound"),
+        ];
         let work = new_work(&rt);
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
         let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
@@ -5161,7 +5912,9 @@ mod tests {
         let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
         let ping = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let super::Message::Ping(payload) = outgoing.recv().await.expect("socket closed before ping") {
+                if let super::Message::Ping(payload) =
+                    outgoing.recv().await.expect("socket closed before ping")
+                {
                     return payload;
                 }
             }
@@ -5171,7 +5924,15 @@ mod tests {
         in_tx.send(Ok(super::Message::Pong(ping))).await.unwrap();
         let measured = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let rtt: Vec<bool> = rt.state.lock().unwrap().mesh.peers.iter().map(|peer| peer.rtt_ms.is_some()).collect();
+                let rtt: Vec<bool> = rt
+                    .state
+                    .lock()
+                    .unwrap()
+                    .mesh
+                    .peers
+                    .iter()
+                    .map(|peer| peer.rtt_ms.is_some())
+                    .collect();
                 if rtt.contains(&true) {
                     return rtt;
                 }
@@ -5180,7 +5941,11 @@ mod tests {
         })
         .await
         .expect("no ping time was recorded");
-        assert_eq!(measured, [false, true], "the linked row has the ping time, the standby row has none");
+        assert_eq!(
+            measured,
+            [false, true],
+            "the linked row has the ping time, the standby row has none"
+        );
         driver.abort();
         let _ = driver.await;
         std::fs::remove_dir_all(temp).unwrap();
@@ -5194,7 +5959,18 @@ mod tests {
         let castle = "c".repeat(64);
         let named = |rt: &Shared| -> Vec<String> {
             let state = rt.state.lock().unwrap();
-            state.mesh.peers.iter().map(|p| format!("{} {}", if p.name.is_empty() { "-" } else { &p.name }, p.address)).collect()
+            state
+                .mesh
+                .peers
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} {}",
+                        if p.name.is_empty() { "-" } else { &p.name },
+                        p.address
+                    )
+                })
+                .collect()
         };
         // A LAN beacon: an address, and no word of whose it is.
         super::super::peers::upsert_peer_addr(&temp, "", "", "127.0.0.1:1", "lan", 1).unwrap();
@@ -5202,14 +5978,26 @@ mod tests {
         assert_eq!(named(&rt), ["- 127.0.0.1:1"]);
         // castle is then heard of at that address and at one more.
         for address in ["127.0.0.1:2", "127.0.0.1:1"] {
-            super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2).unwrap();
+            super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2)
+                .unwrap();
         }
         super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
         let mut listed = named(&rt);
         listed.sort();
-        assert_eq!(listed, ["castle 127.0.0.1:1", "castle 127.0.0.1:2"], "both addresses are castle's rows now");
         assert_eq!(
-            rt.state.lock().unwrap().mesh.peers.iter().filter(|p| p.fingerprint == castle).count(),
+            listed,
+            ["castle 127.0.0.1:1", "castle 127.0.0.1:2"],
+            "both addresses are castle's rows now"
+        );
+        assert_eq!(
+            rt.state
+                .lock()
+                .unwrap()
+                .mesh
+                .peers
+                .iter()
+                .filter(|p| p.fingerprint == castle)
+                .count(),
             2,
             "and carry its fingerprint"
         );
@@ -5238,7 +6026,15 @@ mod tests {
             ..Default::default()
         };
         // minis connects from its side.
-        super::attach_status(&mut live, None, minis, "minis".into(), false, Some("connected-inbound"), Some("X25519"));
+        super::attach_status(
+            &mut live,
+            None,
+            minis,
+            "minis".into(),
+            false,
+            Some("connected-inbound"),
+            Some("X25519"),
+        );
         assert_eq!(
             rows(&live),
             [
@@ -5248,16 +6044,33 @@ mod tests {
                 "- backoff 192.168.50.175:7447",
             ]
         );
-        assert!(live.peers[..2].iter().all(|p| p.reason.is_empty() && p.retry_at_ms.is_none()), "{:?}", live.peers);
+        assert!(
+            live.peers[..2]
+                .iter()
+                .all(|p| p.reason.is_empty() && p.retry_at_ms.is_none()),
+            "{:?}",
+            live.peers
+        );
     }
 
     #[test]
     fn gossip_leaves_out_addresses_no_other_machine_can_use() {
         // castle runs an older version and still advertises its proxy TUN.
-        let addresses = ["198.18.0.1:7447", "192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447", "10.0.0.9:7447"]
-            .iter()
-            .map(|addr| super::super::peers::PeerAddressRecord { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
-            .collect();
+        let addresses = [
+            "198.18.0.1:7447",
+            "192.168.50.5:7447",
+            "100.86.59.51:7447",
+            "192.168.50.248:7447",
+            "[fd7a::3b33]:7447",
+            "10.0.0.9:7447",
+        ]
+        .iter()
+        .map(|addr| super::super::peers::PeerAddressRecord {
+            addr: (*addr).into(),
+            source: "handshake".into(),
+            last_seen_ms: 1,
+        })
+        .collect();
         let castle = super::super::peers::RecordedPeer {
             fingerprint: "c".repeat(64),
             name: "castle".into(),
@@ -5265,10 +6078,18 @@ mod tests {
             last_connected_ms: None,
             last_ip: None,
         };
-        let told = super::gossip(super::super::peers::PeerBook { version: 1, peers: vec![castle] });
+        let told = super::gossip(super::super::peers::PeerBook {
+            version: 1,
+            peers: vec![castle],
+        });
         assert_eq!(
             told[0]["addrs"],
-            super::json!(["192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447"]),
+            super::json!([
+                "192.168.50.5:7447",
+                "100.86.59.51:7447",
+                "192.168.50.248:7447",
+                "[fd7a::3b33]:7447"
+            ]),
             "the next four addresses, without the one in 198.18.0.0/15"
         );
     }
@@ -5282,12 +6103,28 @@ mod tests {
         key: &str,
         settled: impl Fn(&super::PeerLive) -> bool,
     ) -> super::PeerLive {
-        let peer = crate::intercom::config::MeshPeer { address: address.into(), key: key.into() };
-        let dialer = tokio::spawn(super::dialer_loop(rt.clone(), local.clone(), peer, new_work(rt)));
+        let peer = crate::intercom::config::MeshPeer {
+            address: address.into(),
+            key: key.into(),
+        };
+        let dialer = tokio::spawn(super::dialer_loop(
+            rt.clone(),
+            local.clone(),
+            peer,
+            new_work(rt),
+        ));
         // Windows takes about two seconds to report a refused connection.
         let found = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                let row = rt.state.lock().unwrap().mesh.peers.iter().find(|p| p.address == address).cloned();
+                let row = rt
+                    .state
+                    .lock()
+                    .unwrap()
+                    .mesh
+                    .peers
+                    .iter()
+                    .find(|p| p.address == address)
+                    .cloned();
                 if row.as_ref().is_some_and(&settled) {
                     return row.unwrap();
                 }
@@ -5296,7 +6133,12 @@ mod tests {
         })
         .await;
         dialer.abort();
-        found.unwrap_or_else(|_| panic!("the row of {address} never settled: {:?}", rows(&rt.state.lock().unwrap().mesh)))
+        found.unwrap_or_else(|_| {
+            panic!(
+                "the row of {address} never settled: {:?}",
+                rows(&rt.state.lock().unwrap().mesh)
+            )
+        })
     }
 
     #[tokio::test]
@@ -5304,12 +6146,22 @@ mod tests {
         let (rt, local, temp) = root_runtime();
         let castle = "c".repeat(64);
         // Not from the configuration: one recorded for castle, one heard in a beacon.
-        rt.state.lock().unwrap().mesh.peers = vec![row("127.0.0.1:1", &castle, "connecting"), row("127.0.0.1:2", "", "connecting")];
+        rt.state.lock().unwrap().mesh.peers = vec![
+            row("127.0.0.1:1", &castle, "connecting"),
+            row("127.0.0.1:2", "", "connecting"),
+        ];
         for (address, key) in [("127.0.0.1:1", castle.as_str()), ("127.0.0.1:2", "")] {
-            let shown = dialled_row(&rt, &local, address, key, |row| row.state != "connecting").await;
+            let shown =
+                dialled_row(&rt, &local, address, key, |row| row.state != "connecting").await;
             assert_eq!(shown.state, "backoff", "{shown:?}");
-            assert!(shown.reason.contains("refused"), "the row says why the dial failed: {shown:?}");
-            assert!(shown.retry_at_ms.is_some(), "and when it is tried again: {shown:?}");
+            assert!(
+                shown.reason.contains("refused"),
+                "the row says why the dial failed: {shown:?}"
+            );
+            assert!(
+                shown.retry_at_ms.is_some(),
+                "and when it is tried again: {shown:?}"
+            );
         }
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -5322,17 +6174,37 @@ mod tests {
         let spki = |byte: &str| format!("302a300506032b6570032100{}", byte.repeat(32));
         let (own, castle) = (spki("6b"), spki("5a"));
         let fp = |spki: &str| super::fingerprint(&super::decode_hex(spki).unwrap());
-        let at = |key: &str| vec![crate::intercom::config::MeshPeer { address: "10.0.0.1:7447".into(), key: key.into() }];
-        let pinned = |key: &str, dialled: Option<&str>| {
-            super::pinned_by_configuration(&at(key), dialled, &fp(&own), &super::decode_hex(&castle).unwrap())
+        let at = |key: &str| {
+            vec![crate::intercom::config::MeshPeer {
+                address: "10.0.0.1:7447".into(),
+                key: key.into(),
+            }]
         };
-        for key in [fp(&own), fp(&own).to_uppercase(), own.clone(), own.to_uppercase()] {
+        let pinned = |key: &str, dialled: Option<&str>| {
+            super::pinned_by_configuration(
+                &at(key),
+                dialled,
+                &fp(&own),
+                &super::decode_hex(&castle).unwrap(),
+            )
+        };
+        for key in [
+            fp(&own),
+            fp(&own).to_uppercase(),
+            own.clone(),
+            own.to_uppercase(),
+        ] {
             assert!(!pinned(&key, Some("10.0.0.1:7447")), "{key}");
         }
         // The key of the device that answered pins the link, to the address
         // of its entry and to any other; an entry without a key pins none.
         for key in [fp(&castle), castle.to_uppercase()] {
-            assert!(pinned(&key, Some("10.0.0.1:7447")) && pinned(&key, Some("10.0.0.2:7447")) && pinned(&key, None), "{key}");
+            assert!(
+                pinned(&key, Some("10.0.0.1:7447"))
+                    && pinned(&key, Some("10.0.0.2:7447"))
+                    && pinned(&key, None),
+                "{key}"
+            );
         }
         assert!(!pinned("", Some("10.0.0.1:7447")) && !pinned("", None));
     }
@@ -5359,11 +6231,24 @@ mod tests {
         });
         for key in ["zz", "abcd", &"a".repeat(63)] {
             rt.state.lock().unwrap().mesh.peers.clear();
-            let shown = dialled_row(&rt, &local, &address, key, |row| row.state != "connecting").await;
-            assert_eq!(reached.load(Ordering::SeqCst), 0, "the address was connected to, with the key {key}: {shown:?}");
+            let shown =
+                dialled_row(&rt, &local, &address, key, |row| row.state != "connecting").await;
+            assert_eq!(
+                reached.load(Ordering::SeqCst),
+                0,
+                "the address was connected to, with the key {key}: {shown:?}"
+            );
             assert_eq!(shown.state, "backoff", "{key}: {shown:?}");
-            assert!(shown.pinned && shown.retry_at_ms.is_none(), "it is not tried again, with the key {key}: {shown:?}");
-            assert!(shown.reason.contains("neither a device fingerprint nor a public key"), "the row says what is wrong with the key {key}: {shown:?}");
+            assert!(
+                shown.pinned && shown.retry_at_ms.is_none(),
+                "it is not tried again, with the key {key}: {shown:?}"
+            );
+            assert!(
+                shown
+                    .reason
+                    .contains("neither a device fingerprint nor a public key"),
+                "the row says what is wrong with the key {key}: {shown:?}"
+            );
         }
         answering.abort();
         std::fs::remove_dir_all(temp).unwrap();
@@ -5374,10 +6259,12 @@ mod tests {
     /// without a new start, while the mesh is inactive, where a row that
     /// said `connecting` says `disconnected`, and once it is active again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_row_of_an_address_whose_key_gives_no_pin_outlasts_a_registry_change_and_an_inactive_mesh() {
+    async fn the_row_of_an_address_whose_key_gives_no_pin_outlasts_a_registry_change_and_an_inactive_mesh(
+    ) {
         let (mut rt, _, temp) = root_runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
-            listen: Some(String::new()), ..Default::default()
+            listen: Some(String::new()),
+            ..Default::default()
         });
         let dir = rt.cfg.state_dir.join("mesh");
         let book = super::json!({"version":1,"peers":[{
@@ -5387,10 +6274,20 @@ mod tests {
         std::fs::write(dir.join("mesh-peers.json"), book.to_string()).unwrap();
         let shown = || -> Vec<(String, String, Option<u64>)> {
             let state = rt.state.lock().unwrap();
-            state.mesh.peers.iter().map(|row| (row.state.clone(), row.reason.clone(), row.retry_at_ms)).collect()
+            state
+                .mesh
+                .peers
+                .iter()
+                .map(|row| (row.state.clone(), row.reason.clone(), row.retry_at_ms))
+                .collect()
         };
-        let refused = [("backoff".to_string(), super::KEY_GIVES_NO_PIN.to_string(), None)];
-        let mesh_is = |wanted: &'static str| (rt.state.lock().unwrap().mesh.state == wanted).then_some(());
+        let refused = [(
+            "backoff".to_string(),
+            super::KEY_GIVES_NO_PIN.to_string(),
+            None,
+        )];
+        let mesh_is =
+            |wanted: &'static str| (rt.state.lock().unwrap().mesh.state == wanted).then_some(());
         let mesh = tokio::spawn(super::supervise(rt.clone()));
         wait_for(|| (shown() == refused).then_some(())).await;
 
@@ -5408,7 +6305,10 @@ mod tests {
         wait_for(|| (shown() == refused).then_some(())).await;
 
         rt.stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), mesh).await.expect("the mesh loop did not stop").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), mesh)
+            .await
+            .expect("the mesh loop did not stop")
+            .unwrap();
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -5418,10 +6318,23 @@ mod tests {
         let castle = "c".repeat(64);
         // castle was linked through its first address, so the row of its
         // second one was folded away; now the link is gone.
-        rt.state.lock().unwrap().mesh.peers = vec![super::PeerLive { name: "castle".into(), ..row("127.0.0.1:1", &castle, "disconnected") }];
-        let shown = dialled_row(&rt, &local, "127.0.0.1:2", &castle, |row| row.state == "backoff").await;
-        assert_eq!((shown.name.as_str(), shown.fingerprint.as_str()), ("castle", castle.as_str()), "{shown:?}");
-        assert!(shown.reason.contains("refused") && shown.pinned && !shown.configured, "{shown:?}");
+        rt.state.lock().unwrap().mesh.peers = vec![super::PeerLive {
+            name: "castle".into(),
+            ..row("127.0.0.1:1", &castle, "disconnected")
+        }];
+        let shown = dialled_row(&rt, &local, "127.0.0.1:2", &castle, |row| {
+            row.state == "backoff"
+        })
+        .await;
+        assert_eq!(
+            (shown.name.as_str(), shown.fingerprint.as_str()),
+            ("castle", castle.as_str()),
+            "{shown:?}"
+        );
+        assert!(
+            shown.reason.contains("refused") && shown.pinned && !shown.configured,
+            "{shown:?}"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -5435,18 +6348,42 @@ mod tests {
             state.links.insert(TEST_LINK).mesh_fingerprint = minis.clone();
             state.mesh.peers = vec![
                 row("100.108.191.102:7447", &minis, "connected-inbound"),
-                super::PeerLive { reason: "connect timed out".into(), retry_at_ms: Some(1), ..row("192.168.50.197:7447", &minis, "backoff") },
+                super::PeerLive {
+                    reason: "connect timed out".into(),
+                    retry_at_ms: Some(1),
+                    ..row("192.168.50.197:7447", &minis, "backoff")
+                },
             ];
         }
-        let shown = dialled_row(&rt, &local, "192.168.50.197:7447", &minis, |row| row.state != "backoff").await;
-        assert_eq!(shown.state, "standby", "minis is linked through another address: this one is not dialled");
-        assert!(shown.reason.is_empty() && shown.retry_at_ms.is_none(), "{shown:?}");
+        let shown = dialled_row(&rt, &local, "192.168.50.197:7447", &minis, |row| {
+            row.state != "backoff"
+        })
+        .await;
+        assert_eq!(
+            shown.state, "standby",
+            "minis is linked through another address: this one is not dialled"
+        );
+        assert!(
+            shown.reason.is_empty() && shown.retry_at_ms.is_none(),
+            "{shown:?}"
+        );
         // The row that carries the link is left as it is.
-        let peer = crate::intercom::config::MeshPeer { address: "100.108.191.102:7447".into(), key: minis };
-        let dialer = tokio::spawn(super::dialer_loop(rt.clone(), local.clone(), peer, new_work(&rt)));
+        let peer = crate::intercom::config::MeshPeer {
+            address: "100.108.191.102:7447".into(),
+            key: minis,
+        };
+        let dialer = tokio::spawn(super::dialer_loop(
+            rt.clone(),
+            local.clone(),
+            peer,
+            new_work(&rt),
+        ));
         tokio::time::sleep(Duration::from_millis(50)).await;
         dialer.abort();
-        assert_eq!(rows(&rt.state.lock().unwrap().mesh)[0], "- connected-inbound 100.108.191.102:7447");
+        assert_eq!(
+            rows(&rt.state.lock().unwrap().mesh)[0],
+            "- connected-inbound 100.108.191.102:7447"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -5458,20 +6395,57 @@ mod tests {
         // A beacon was heard from the address minis has now; cube had that
         // address before. The beacon's record and cube's come first.
         upsert_peer_addr(&temp, "", "", "192.168.50.20:7447", "lan", 1).unwrap();
-        for (fp, name, own, ip) in [(&cube, "cube", "10.0.0.2:7447", "10.0.0.2"), (&minis, "minis", "192.168.50.197:7447", "192.168.50.197")] {
+        for (fp, name, own, ip) in [
+            (&cube, "cube", "10.0.0.2:7447", "10.0.0.2"),
+            (&minis, "minis", "192.168.50.197:7447", "192.168.50.197"),
+        ] {
             upsert_peer_addr(&temp, fp, name, own, "gossip", 1).unwrap();
-            record_connected(&temp, fp, name, Some(ip), &["192.168.50.20:7447".into()], "handshake", 2).unwrap();
+            record_connected(
+                &temp,
+                fp,
+                name,
+                Some(ip),
+                &["192.168.50.20:7447".into()],
+                "handshake",
+                2,
+            )
+            .unwrap();
         }
         rt.state.lock().unwrap().mesh.peers = vec![
-            super::PeerLive { name: "minis".into(), ..row("192.168.50.20:7447", &minis, "connected-inbound") },
-            super::PeerLive { name: "cube".into(), ..row("10.0.0.2:7447", &cube, "connected-outbound") },
+            super::PeerLive {
+                name: "minis".into(),
+                ..row("192.168.50.20:7447", &minis, "connected-inbound")
+            },
+            super::PeerLive {
+                name: "cube".into(),
+                ..row("10.0.0.2:7447", &cube, "connected-outbound")
+            },
         ];
         let net = rt.network_status().await;
-        let shown: Vec<(&str, &str)> = net.peers.iter().map(|p| (p.name.as_str(), p.remote_ip.as_str())).collect();
-        assert_eq!(shown, [("minis", "192.168.50.197"), ("cube", "10.0.0.2")], "each link has the IP of its own device");
-        assert!(net.peers[0].all_addrs.iter().any(|a| a.addr == "192.168.50.197:7447"), "and that device's addresses: {:?}", net.peers[0]);
+        let shown: Vec<(&str, &str)> = net
+            .peers
+            .iter()
+            .map(|p| (p.name.as_str(), p.remote_ip.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("minis", "192.168.50.197"), ("cube", "10.0.0.2")],
+            "each link has the IP of its own device"
+        );
+        assert!(
+            net.peers[0]
+                .all_addrs
+                .iter()
+                .any(|a| a.addr == "192.168.50.197:7447"),
+            "and that device's addresses: {:?}",
+            net.peers[0]
+        );
         let devices = crate::intercom::mesh::devices::devices(&net.peers);
-        assert_eq!(devices[0].address_cell(), "192.168.50.197:7447", "`mesh status` shows where the inbound link comes from");
+        assert_eq!(
+            devices[0].address_cell(),
+            "192.168.50.197:7447",
+            "`mesh status` shows where the inbound link comes from"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -5541,24 +6515,43 @@ mod tests {
         // keeps the frame's addresses from being written until the link has
         // ended, however the threads of this test are scheduled.
         let book_lock = super::identity::sibling_lock_path(&temp.join("mesh"), "peers").unwrap();
-        let book_lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(book_lock).unwrap();
+        let book_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(book_lock)
+            .unwrap();
         book_lock.lock().unwrap();
         {
             let from = Some(std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
             let handling = super::handle_mesh_endpoints(&rt, &castle, "castle", from, frame);
             tokio::pin!(handling);
-            assert!(futures_util::poll!(handling.as_mut()).is_pending(), "the frame is handled up to the write");
+            assert!(
+                futures_util::poll!(handling.as_mut()).is_pending(),
+                "the frame is handled up to the write"
+            );
             // The link ends here: nothing waits for the write any more.
         }
         book_lock.unlock().unwrap();
-        let recorded = || super::super::peers::load_peers(&temp).peers.iter().any(|peer| peer.fingerprint == castle);
+        let recorded = || {
+            super::super::peers::load_peers(&temp)
+                .peers
+                .iter()
+                .any(|peer| peer.fingerprint == castle)
+        };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !recorded() {
-            assert!(std::time::Instant::now() < deadline, "the address was never written to the peer book");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the address was never written to the peer book"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
-            tokio::time::timeout(Duration::from_secs(10), told).await.is_ok(),
+            tokio::time::timeout(Duration::from_secs(10), told)
+                .await
+                .is_ok(),
             "the address is in the peer book, and the mesh loop was never told"
         );
         // Told, the loop starts a dialer for every address in the book.
@@ -5582,7 +6575,8 @@ mod tests {
         clock.resume_at(1_000_000);
         Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
         Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
-            listen: Some("127.0.0.1:0".into()), ..Default::default()
+            listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
         });
         rt.state.lock().unwrap().mesh.stamp = super::mesh_dir_stamp(local.identity_dir());
         let work = new_work(&rt);
@@ -5591,8 +6585,22 @@ mod tests {
             async move { super::run(rt, local, &work).await }
         });
         let manual = clock.manual().unwrap();
-        let waiting = || manual.status().pending.iter().any(|timer| timer.label == "intercom-mesh-stamp");
-        let dialled = |address: &str| rt.state.lock().unwrap().mesh.peers.iter().any(|peer| peer.address == address);
+        let waiting = || {
+            manual
+                .status()
+                .pending
+                .iter()
+                .any(|timer| timer.label == "intercom-mesh-stamp")
+        };
+        let dialled = |address: &str| {
+            rt.state
+                .lock()
+                .unwrap()
+                .mesh
+                .peers
+                .iter()
+                .any(|peer| peer.address == address)
+        };
         let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
         let castle = "c".repeat(64);
         // Once told by a link that reports an address, once by a request to reconnect.
@@ -5621,10 +6629,16 @@ mod tests {
                 let frame = super::json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": [address], "known": []});
                 super::handle_mesh_endpoints(&rt, &castle, "castle", from, frame).await;
             } else {
-                super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2).unwrap();
+                super::super::peers::upsert_peer_addr(
+                    &temp, &castle, "castle", address, "gossip", 2,
+                )
+                .unwrap();
                 rt.mesh_reconnect_now();
             }
-            assert!(!dialled(address), "the loop is busy: it cannot have started a dialer yet");
+            assert!(
+                !dialled(address),
+                "the loop is busy: it cannot have started a dialer yet"
+            );
 
             let_go.send(()).unwrap();
             holder.join().unwrap();
@@ -5633,7 +6647,10 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             });
-            assert!(started.await.is_ok(), "{address} is in the peer book, and the mesh loop never started a dialer for it");
+            assert!(
+                started.await.is_ok(),
+                "{address} is in the peer book, and the mesh loop never started a dialer for it"
+            );
         }
         rt.stop.send(true).unwrap();
         runner.await.unwrap();
@@ -5643,10 +6660,17 @@ mod tests {
     #[test]
     fn unchanged_endpoint_manifest_is_cached_without_burning_sequence() {
         let (mut rt, local, temp) = root_runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         let now = rt.clock.now_ms();
         let first = local.endpoint_manifest(&rt, now).unwrap().unwrap();
         let sequence_path = local.identity_dir().join("relay-manifest.sequence");
@@ -5662,22 +6686,34 @@ mod tests {
     #[test]
     fn endpoint_manifest_cache_refreshes_before_skew_window_closes() {
         let (mut rt, local, temp) = root_runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         let now = rt.clock.now_ms();
         let first = local.endpoint_manifest(&rt, now).unwrap().unwrap();
-        let refreshed = local.endpoint_manifest(
-            &rt, now + crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
-        ).unwrap().unwrap();
+        let refreshed = local
+            .endpoint_manifest(
+                &rt,
+                now + crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
+            )
+            .unwrap()
+            .unwrap();
         assert_ne!(refreshed, first);
         assert!(crate::relay::manifest::verify(
             local.root_spki(),
             crate::relay::manifest::strict_base64(&refreshed.1).unwrap(),
             crate::relay::manifest::strict_base64(&refreshed.0).unwrap(),
             now + 2 * crate::relay::manifest::ENDPOINT_MANIFEST_REFRESH_MARGIN_MS,
-        ).is_ok());
+        )
+        .is_ok());
         drop(local);
         drop(rt);
         std::fs::remove_dir_all(temp).unwrap();
@@ -5686,10 +6722,17 @@ mod tests {
     #[test]
     fn endpoint_manifest_cache_does_not_burn_sequence_in_final_credential_margin() {
         let (mut rt, local, temp) = root_runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         let super::identity::MeshIdentity::Ready(mesh) =
             super::identity::load_mesh(local.identity_dir())
         else {
@@ -5708,7 +6751,10 @@ mod tests {
         let first = local.endpoint_manifest(&rt, final_margin).unwrap().unwrap();
         let sequence_path = local.identity_dir().join("relay-manifest.sequence");
         let first_sequence = std::fs::read(&sequence_path).unwrap();
-        let second = local.endpoint_manifest(&rt, final_margin + 1).unwrap().unwrap();
+        let second = local
+            .endpoint_manifest(&rt, final_margin + 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(second, first);
         assert_eq!(
             std::fs::read(sequence_path).unwrap(),
@@ -5724,21 +6770,39 @@ mod tests {
     async fn endpoint_manifest_persistence_does_not_block_async_snapshot_worker() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (mut rt, local, temp) = root_runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         up(&rt);
-        rt.state.lock().unwrap().mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
-        let lock_path = super::identity::sibling_lock_path(local.identity_dir(), "relay-manifest").unwrap();
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path).unwrap();
+        rt.state.lock().unwrap().mesh.live_identity =
+            Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        let lock_path =
+            super::identity::sibling_lock_path(local.identity_dir(), "relay-manifest").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
         lock.lock().unwrap();
         let progressed = Arc::new(AtomicBool::new(false));
         let observed = Arc::new(AtomicBool::new(false));
         let (signal, ready) = tokio::sync::oneshot::channel();
         let progress_task = {
             let progressed = progressed.clone();
-            tokio::spawn(async move { let _ = ready.await; progressed.store(true, Ordering::SeqCst); })
+            tokio::spawn(async move {
+                let _ = ready.await;
+                progressed.store(true, Ordering::SeqCst);
+            })
         };
         let releaser = {
             let progressed = progressed.clone();
@@ -5753,11 +6817,22 @@ mod tests {
         };
         let (out, _rx) = tokio::sync::mpsc::channel(2);
         let wake = tokio::sync::Notify::new();
-        let writer = super::SocketWriter { rt: &rt, peer_id: TEST_PEER, generation: 1, out: &out, wake: &wake };
-        assert!(super::publish_snapshot(&rt, &writer, &mut String::new(), &mut 0, &mut false).await);
+        let writer = super::SocketWriter {
+            rt: &rt,
+            peer_id: TEST_PEER,
+            generation: 1,
+            out: &out,
+            wake: &wake,
+        };
+        assert!(
+            super::publish_snapshot(&rt, &writer, &mut String::new(), &mut 0, &mut false).await
+        );
         progress_task.await.unwrap();
         releaser.join().unwrap();
-        assert!(observed.load(Ordering::SeqCst), "blocking manifest I/O stalled Tokio");
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "blocking manifest I/O stalled Tokio"
+        );
         drop(out);
         drop(_rx);
         drop(local);
@@ -5780,21 +6855,52 @@ mod tests {
             connection.peer_not_after = u64::MAX;
         }
         let admitted = super::super::handshake::Admitted {
-            peer_spki: vec![], peer_name: "peer".into(), kind: CredentialKind::First,
-            credential_not_after: u64::MAX, direction: Direction::Inbound,
-            renewal_only: false, presented: vec![], tls_kx: String::new(),
+            peer_spki: vec![],
+            peer_name: "peer".into(),
+            kind: CredentialKind::First,
+            credential_not_after: u64::MAX,
+            direction: Direction::Inbound,
+            renewal_only: false,
+            presented: vec![],
+            tls_kx: String::new(),
         };
-        let work = MeshWork { deliveries: Arc::new(engine::delivery_lanes(&rt)), ops: Mutex::default() };
+        let work = MeshWork {
+            deliveries: Arc::new(engine::delivery_lanes(&rt)),
+            ops: Mutex::default(),
+        };
         // The initial snapshot fills the writer channel. Keep it full while a
         // slow send produces an RPC reply, and leave the incoming socket open.
         let (out, mut blocked_writer) = mpsc::channel(1);
-        let send = Message::Text(json!({"type":"send", "id":"send-ack", "message_id":"mid", "to":"pi/missing"}).to_string().into());
+        let send = Message::Text(
+            json!({"type":"send", "id":"send-ack", "message_id":"mid", "to":"pi/missing"})
+                .to_string()
+                .into(),
+        );
         use futures_util::StreamExt;
-        let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
+        let incoming =
+            futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
         let driver = async {
-            tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
-                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, None, &work, &out, super::pushes(), incoming,
-            )).await
+            tokio::time::timeout(
+                super::WRITE_TIMEOUT + Duration::from_secs(1),
+                drive_session(
+                    rt.clone(),
+                    id,
+                    peer_id,
+                    "peer".into(),
+                    1,
+                    local,
+                    admitted,
+                    false,
+                    None,
+                    None,
+                    None,
+                    &work,
+                    &out,
+                    super::pushes(),
+                    incoming,
+                ),
+            )
+            .await
         };
         let observe = async {
             // Keep the queue full until the slow ACK has timed out, then
@@ -5803,11 +6909,15 @@ mod tests {
             let snapshot = blocked_writer.try_recv().unwrap();
             assert!(snapshot.to_text().unwrap().contains("snapshot"));
             tokio::time::timeout(Duration::from_millis(500), blocked_writer.recv())
-                .await.ok().flatten()
+                .await
+                .ok()
+                .flatten()
         };
         let (ended, close) = tokio::join!(driver, observe);
-        assert!(matches!(&close, Some(Message::Close(Some(frame))) if u16::from(frame.code) == 1011),
-            "write timeout must close with 1011 (internal error), got {close:?}");
+        assert!(
+            matches!(&close, Some(Message::Close(Some(frame))) if u16::from(frame.code) == 1011),
+            "write timeout must close with 1011 (internal error), got {close:?}"
+        );
         std::fs::remove_dir_all(temp).unwrap();
         assert!(ended.is_ok(), "the failed slow ACK left the link up");
         assert!(!rt.state.lock().unwrap().mesh.peer_up(&peer_id));
@@ -5815,10 +6925,18 @@ mod tests {
 
     fn add_session(rt: &Shared, sid: &str) -> tokio::sync::mpsc::Receiver<crate::intercom::Push> {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        rt.state.lock().unwrap().sessions.insert(sid.into(), crate::intercom::Session {
-            value: super::json!({"id":sid,"harness":"pi"}), owner: 1, epoch: 1, tx,
-            disconnect: None, caps: Default::default(), idle_since: None,
-        });
+        rt.state.lock().unwrap().sessions.insert(
+            sid.into(),
+            crate::intercom::Session {
+                value: super::json!({"id":sid,"harness":"pi"}),
+                owner: 1,
+                epoch: 1,
+                tx,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
+            },
+        );
         rx
     }
 
@@ -5836,15 +6954,25 @@ mod tests {
     }
 
     fn new_work(rt: &Shared) -> Arc<super::MeshWork> {
-        Arc::new(super::MeshWork { deliveries: Arc::new(super::engine::delivery_lanes(rt)), ops: Mutex::default() })
+        Arc::new(super::MeshWork {
+            deliveries: Arc::new(super::engine::delivery_lanes(rt)),
+            ops: Mutex::default(),
+        })
     }
 
     fn drive_test_socket(
         rt: &Shared,
         local: Arc<super::LocalIdentity>,
         work: Arc<super::MeshWork>,
-        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
-    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
         drive_test_generation(rt, local, work, 1, incoming)
     }
 
@@ -5854,8 +6982,15 @@ mod tests {
         local: Arc<super::LocalIdentity>,
         work: Arc<super::MeshWork>,
         generation: u64,
-        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
-    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
         drive_test_pushes(rt, local, work, generation, super::pushes(), incoming)
     }
 
@@ -5866,17 +7001,46 @@ mod tests {
         work: Arc<super::MeshWork>,
         generation: u64,
         pushes: super::Pushes,
-        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
-    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
         let (out, outgoing) = tokio::sync::mpsc::channel(64);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
             let admitted = super::super::handshake::Admitted {
-                peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
-                credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-                renewal_only: false, presented: vec![], tls_kx: String::new(),
+                peer_spki: vec![],
+                peer_name: "trusted".into(),
+                kind: super::CredentialKind::First,
+                credential_not_after: u64::MAX,
+                direction: super::Direction::Inbound,
+                renewal_only: false,
+                presented: vec![],
+                tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, pushes, incoming).await;
+            super::drive_session(
+                rt,
+                TEST_LINK,
+                TEST_PEER,
+                "trusted".into(),
+                generation,
+                local,
+                admitted,
+                false,
+                None,
+                None,
+                None,
+                &work,
+                &out,
+                pushes,
+                incoming,
+            )
+            .await;
         });
         (task, outgoing)
     }
@@ -5891,7 +7055,10 @@ mod tests {
     ) -> super::Value {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                let frame = outgoing.recv().await.expect("socket closed before expected frame");
+                let frame = outgoing
+                    .recv()
+                    .await
+                    .expect("socket closed before expected frame");
                 if let super::Message::Text(payload) = frame {
                     let frame: super::Value = serde_json::from_str(&payload).unwrap();
                     if predicate(&frame) {
@@ -5899,20 +7066,40 @@ mod tests {
                     }
                 }
             }
-        }).await.expect("socket never wrote expected frame")
+        })
+        .await
+        .expect("socket never wrote expected frame")
     }
 
-    fn fill_inbox_then_send(rt: Shared, frame: super::Value) -> impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin {
+    fn fill_inbox_then_send(
+        rt: Shared,
+        frame: super::Value,
+    ) -> impl futures_util::Stream<
+        Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+    > + Unpin {
         let mut frame = Some(frame);
         futures_util::stream::poll_fn(move |_| {
-            let Some(frame) = frame.take() else { return std::task::Poll::Pending };
+            let Some(frame) = frame.take() else {
+                return std::task::Poll::Pending;
+            };
             // Fill the link's real inbox from the first poll of the incoming
             // stream: the driver cannot have drained any of these yet.
-            let writer = rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.clone().unwrap();
+            let writer = rt
+                .state
+                .lock()
+                .unwrap()
+                .links
+                .get(TEST_LINK)
+                .connection
+                .writer
+                .clone()
+                .unwrap();
             let capacity = writer.max_capacity();
             assert_eq!(capacity, 128);
             for n in 0..capacity {
-                assert!(writer.try_send(super::json!({"type":"error","test_sequence":n}).into()).is_ok());
+                assert!(writer
+                    .try_send(super::json!({"type":"error","test_sequence":n}).into())
+                    .is_ok());
             }
             assert_eq!(writer.capacity(), 0);
             std::task::Poll::Ready(Some(Ok(text(frame))))
@@ -5930,8 +7117,12 @@ mod tests {
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
         let error = socket_text_until(&mut out, |v| v["id"] == "bad").await;
         assert_eq!(error["code"], "protocol", "{error}");
-        let close = tokio::time::timeout(Duration::from_secs(1), out.recv()).await.expect("protocol error left link up");
-        assert!(matches!(close, Some(super::Message::Close(Some(frame))) if frame.code == super::CloseCode::Protocol));
+        let close = tokio::time::timeout(Duration::from_secs(1), out.recv())
+            .await
+            .expect("protocol error left link up");
+        assert!(
+            matches!(close, Some(super::Message::Close(Some(frame))) if frame.code == super::CloseCode::Protocol)
+        );
         task.await.unwrap();
         std::fs::remove_dir_all(temp).unwrap();
         assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
@@ -5944,16 +7135,32 @@ mod tests {
         up(&rt);
         let sub = uuid::Uuid::new_v4().to_string();
         let now = rt.clock.now_ms();
-        rt.state.lock().unwrap().subscriptions.insert(sub.clone(), crate::intercom::Idle {
-            watcher: "pi/watcher".into(), target: "pi/target".into(), mode: "relay".into(),
-            status: "subscribed".into(), updated_at: now, created: now, epoch: None,
-            backend: "remote".into(), remote_origin: "origin".into(), remote_machine: "trusted".into(),
-            remote_link: Some(TEST_LINK), native: false, source_identity: String::new(), admitting: false,
-            superseded: false,
-        });
+        rt.state.lock().unwrap().subscriptions.insert(
+            sub.clone(),
+            crate::intercom::Idle {
+                watcher: "pi/watcher".into(),
+                target: "pi/target".into(),
+                mode: "relay".into(),
+                status: "subscribed".into(),
+                updated_at: now,
+                created: now,
+                epoch: None,
+                backend: "remote".into(),
+                remote_origin: "origin".into(),
+                remote_machine: "trusted".into(),
+                remote_link: Some(TEST_LINK),
+                native: false,
+                source_identity: String::new(),
+                admitting: false,
+                superseded: false,
+            },
+        );
         // Completion of this chained watch emits a follow-up to the same
         // link. The bounded inbox cannot accept it until the reader drains.
-        let stream = fill_inbox_then_send(rt.clone(), json!({"type":"idle_notice","subscription_id":sub,"watcher":"pi/watcher","from":"pi/target","status":"idle"}));
+        let stream = fill_inbox_then_send(
+            rt.clone(),
+            json!({"type":"idle_notice","subscription_id":sub,"watcher":"pi/watcher","from":"pi/target","status":"idle"}),
+        );
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
         let followup = socket_text_until(&mut out, |v| v["type"] == "idle_notice").await;
         assert_eq!(followup["subscription_id"], sub);
@@ -5970,16 +7177,30 @@ mod tests {
         up(&rt);
         {
             let mut state = rt.state.lock().unwrap();
-            state.admit("mid", "claude/watcher", "pi/target", true, rt.clock.now_ms()).unwrap();
+            state
+                .admit(
+                    "mid",
+                    "claude/watcher",
+                    "pi/target",
+                    true,
+                    rt.clock.now_ms(),
+                )
+                .unwrap();
             let delivery = state.messages.get_mut("mid").unwrap();
             delivery.outbound_link = Some(TEST_LINK);
             delivery.reply_link = Some(TEST_LINK);
         }
         let work = new_work(&rt);
         for _ in 0..super::engine::REMOTE_OP_TASKS {
-            assert!(super::engine::spawn_remote_op(&mut work.ops.lock().unwrap(), std::future::pending()));
+            assert!(super::engine::spawn_remote_op(
+                &mut work.ops.lock().unwrap(),
+                std::future::pending()
+            ));
         }
-        let stream = fill_inbox_then_send(rt.clone(), json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"read"}));
+        let stream = fill_inbox_then_send(
+            rt.clone(),
+            json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"read"}),
+        );
         let (task, mut out) = drive_test_socket(&rt, local, work, stream);
         let receipt = socket_text_until(&mut out, |v| v["type"] == "receipt").await;
         assert_eq!(receipt["message_id"], "mid");
@@ -5999,7 +7220,10 @@ mod tests {
         {
             let mut ops = work.ops.lock().unwrap();
             for _ in 0..64 {
-                assert!(super::engine::spawn_remote_op(&mut ops, std::future::pending()));
+                assert!(super::engine::spawn_remote_op(
+                    &mut ops,
+                    std::future::pending()
+                ));
             }
             assert_eq!(ops.len(), 64);
         }
@@ -6011,17 +7235,31 @@ mod tests {
         socket_text_until(&mut out, |frame| frame["type"] == "snapshot").await;
         let pending = ["status", "idle_subscribe"].map(|kind| {
             let (tx, rx) = oneshot::channel();
-            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.pending
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get_mut(TEST_LINK)
+                .connection
+                .pending
                 .insert((1, kind.into()), tx);
             rx
         });
-        inbound.send(text(json!({"type":"status","id":"overflow"}))).await.unwrap();
+        inbound
+            .send(text(json!({"type":"status","id":"overflow"})))
+            .await
+            .unwrap();
         for kind in ["status", "idle_subscribe"] {
-            inbound.send(text(json!({"type":kind,"id":kind,"rpc_reply":true}))).await.unwrap();
+            inbound
+                .send(text(json!({"type":kind,"id":kind,"rpc_reply":true})))
+                .await
+                .unwrap();
         }
         for (kind, rx) in ["status", "idle_subscribe"].into_iter().zip(pending) {
-            let reply = tokio::time::timeout(Duration::from_secs(1), rx).await
-                .expect("saturated work pool blocked an RPC reply").unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(1), rx)
+                .await
+                .expect("saturated work pool blocked an RPC reply")
+                .unwrap();
             assert_eq!(reply["id"], kind);
         }
         let capacity = socket_text_until(&mut out, |frame| frame["id"] == "overflow").await;
@@ -6041,9 +7279,14 @@ mod tests {
         let mut plugin = add_session(&rt, "pi/target");
         // Backpressure the plugin before accepting the send. There cannot be
         // an injected frame until we release this placeholder after teardown.
-        rt.state.lock().unwrap().sessions["pi/target"].tx.try_send(json!({"type":"blocked"}).into()).unwrap_or_else(|_| panic!("fill plugin inbox"));
+        rt.state.lock().unwrap().sessions["pi/target"]
+            .tx
+            .try_send(json!({"type":"blocked"}).into())
+            .unwrap_or_else(|_| panic!("fill plugin inbox"));
         let (inbound, rx) = tokio::sync::mpsc::channel(2);
-        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
+        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|msg| (Ok(msg), rx))
+        }));
         let (task, mut out) = drive_test_socket(&rt, local, work.clone(), stream);
         {
             let mut state = rt.state.lock().unwrap();
@@ -6057,10 +7300,16 @@ mod tests {
         let ack = socket_text_until(&mut out, |v| v["id"] == "rpc").await;
         assert_eq!(ack["status"], "accepted", "{ack}");
         inbound.send(Message::Close(None)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
         assert_eq!(plugin.recv().await.unwrap().value["type"], "blocked");
-        let delivery = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
+        let delivery = tokio::time::timeout(Duration::from_secs(1), plugin.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(delivery.value["type"], "deliver");
         assert!(super::str_field(&delivery.value, "message_id").starts_with("remote-"));
         assert_eq!(delivery.value["body"], "accepted while blocked");
@@ -6093,23 +7342,33 @@ mod tests {
         let mut plugin = add_session(&rt, "pi/watcher");
         {
             let mut state = rt.state.lock().unwrap();
-            state.admit("mid", "pi/watcher", "pi/peer", true, rt.clock.now_ms()).unwrap();
+            state
+                .admit("mid", "pi/watcher", "pi/peer", true, rt.clock.now_ms())
+                .unwrap();
             state.messages.get_mut("mid").unwrap().outbound_link = Some(id);
         }
-        let ((), observed) = tokio::join!(async {
-            for status in ["delivered", "read", "delivered", "read", "invented"] {
-                super::handle_mesh_receipt(&rt, id, &super::json!({"message_id":"mid","from":"pi/peer","status":status})).await;
+        let ((), observed) = tokio::join!(
+            async {
+                for status in ["delivered", "read", "delivered", "read", "invented"] {
+                    super::handle_mesh_receipt(
+                        &rt,
+                        id,
+                        &super::json!({"message_id":"mid","from":"pi/peer","status":status}),
+                    )
+                    .await;
+                }
+                // Close the test plugin only after the final receipt is processed.
+                rt.state.lock().unwrap().sessions.remove("pi/watcher");
+            },
+            async {
+                let mut observed = Vec::new();
+                while let Some(frame) = plugin.recv().await {
+                    observed.push(frame.value["status"].as_str().unwrap().to_string());
+                    frame.written.unwrap().send(Ok(())).unwrap();
+                }
+                observed
             }
-            // Close the test plugin only after the final receipt is processed.
-            rt.state.lock().unwrap().sessions.remove("pi/watcher");
-        }, async {
-            let mut observed = Vec::new();
-            while let Some(frame) = plugin.recv().await {
-                observed.push(frame.value["status"].as_str().unwrap().to_string());
-                frame.written.unwrap().send(Ok(())).unwrap();
-            }
-            observed
-        });
+        );
         assert_eq!(observed, ["delivered", "read"]);
         assert_eq!(rt.state.lock().unwrap().messages["mid"].status, "read");
     }
@@ -6121,15 +7380,22 @@ mod tests {
             let rt = runtime();
             {
                 let mut state = rt.state.lock().unwrap();
-                state.admit("mid", origin, "pi/peer", true, rt.clock.now_ms()).unwrap();
+                state
+                    .admit("mid", origin, "pi/peer", true, rt.clock.now_ms())
+                    .unwrap();
                 let delivery = state.messages.get_mut("mid").unwrap();
                 assert_eq!(delivery.status, "accepted");
                 delivery.outbound_link = Some(TEST_LINK);
             }
             for status in ["delivered", "read"] {
-                super::handle_mesh_receipt(&rt, TEST_LINK, &json!({
-                    "message_id":"mid","from":"pi/peer","status":status
-                })).await;
+                super::handle_mesh_receipt(
+                    &rt,
+                    TEST_LINK,
+                    &json!({
+                        "message_id":"mid","from":"pi/peer","status":status
+                    }),
+                )
+                .await;
                 let state = rt.state.lock().unwrap();
                 assert_eq!(state.messages["mid"].status, status, "origin={origin:?}");
             }
@@ -6143,7 +7409,9 @@ mod tests {
         let mut plugin = add_session(&rt, "pi/sender");
         {
             let mut state = rt.state.lock().unwrap();
-            state.admit("mid", "pi/sender", "pi/target", true, rt.clock.now_ms()).unwrap();
+            state
+                .admit("mid", "pi/sender", "pi/target", true, rt.clock.now_ms())
+                .unwrap();
             state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
         }
         let receipt = json!({"message_id":"mid","from":"pi/target","status":"read"});
@@ -6151,7 +7419,10 @@ mod tests {
             tokio::join!(
                 super::handle_mesh_receipt(&rt, TEST_LINK, &receipt),
                 async {
-                    let pushed = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
+                    let pushed = tokio::time::timeout(Duration::from_secs(1), plugin.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
                     assert_eq!(pushed.value["status"], "read");
                     pushed.written.unwrap().send(result).unwrap();
                 }
@@ -6168,24 +7439,35 @@ mod tests {
         let mut plugin = add_session(&rt, "pi/stalled");
         {
             let mut state = rt.state.lock().unwrap();
-            state.admit("mid", "pi/stalled", "pi/target", true, rt.clock.now_ms()).unwrap();
+            state
+                .admit("mid", "pi/stalled", "pi/target", true, rt.clock.now_ms())
+                .unwrap();
             state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
         }
         // The burst is two more than the lane holds.
         let burst = super::RECEIPT_LANE + 2;
         let (inbound, rx) = tokio::sync::mpsc::channel(burst + 2);
-        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
+        let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|msg| (Ok(msg), rx))
+        }));
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
-        let receipt = text(json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"delivered"}));
+        let receipt = text(
+            json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"delivered"}),
+        );
         inbound.send(receipt.clone()).await.unwrap();
-        let stalled = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
+        let stalled = tokio::time::timeout(Duration::from_secs(1), plugin.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stalled.value["status"], "delivered");
         // Hold the write ACK so the receipt worker cannot drain its lane.
         let stalled_ack = stalled.written.unwrap();
         for _ in 0..burst {
             inbound.try_send(receipt.clone()).unwrap();
         }
-        inbound.try_send(text(json!({"type":"status","id":"after-burst"}))).unwrap();
+        inbound
+            .try_send(text(json!({"type":"status","id":"after-burst"})))
+            .unwrap();
         let response = socket_text_until(&mut out, |v| v["id"] == "after-burst").await;
         assert_eq!(response["type"], "status", "{response}");
         assert!(rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
@@ -6199,10 +7481,17 @@ mod tests {
     async fn webhook_conflict_with_outcome_unknown_in_id_is_refused() {
         use super::json;
         let mut rt = runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         up(&rt);
         let poisoned_id = "peer-controlled outcome unknown";
         {
@@ -6211,18 +7500,36 @@ mod tests {
             state.remember_injection(poisoned_id, "webhook/other", None);
         }
         let send = json!({"type":"send","id":"conflict","message_id":poisoned_id,"to":"webhook/hook","body":"body"});
-        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries, &mut None).await;
+        let response = super::handle_mesh_send(
+            &rt,
+            TEST_LINK,
+            1,
+            &send,
+            &new_work(&rt).deliveries,
+            &mut None,
+        )
+        .await;
         assert_eq!(response["code"], "refused", "{response}");
-        assert!(response["message"].as_str().unwrap().starts_with("injection identity conflict:"));
+        assert!(response["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("injection identity conflict:"));
     }
 
     #[tokio::test]
     async fn mesh_webhook_retry_reports_a_carried_unknown_outcome() {
         let mut rt = runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         let id = LinkId::Mesh([1; 32]);
         let (writer, mut receipts) = tokio::sync::mpsc::channel(1);
         {
@@ -6230,7 +7537,11 @@ mod tests {
             let connection = &mut state.links.insert(id).connection;
             connection.generation = 1;
             connection.writer = Some(writer);
-            state.remember_injection("mid", "webhook/hook", Some("injection outcome unknown: cancelled".into()));
+            state.remember_injection(
+                "mid",
+                "webhook/hook",
+                Some("injection outcome unknown: cancelled".into()),
+            );
         }
         let work = new_work(&rt);
         let (out, mut outgoing) = tokio::sync::mpsc::channel(1);
@@ -6240,7 +7551,11 @@ mod tests {
         let ack = socket_text_until(&mut outgoing, |frame| frame["id"] == "retry").await;
         assert_eq!(ack["status"], "accepted", "{ack}");
         assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
-        let receipt = tokio::time::timeout(Duration::from_secs(1), receipts.recv()).await.unwrap().unwrap().value;
+        let receipt = tokio::time::timeout(Duration::from_secs(1), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
         assert_eq!(receipt["status"], "unknown", "{receipt}");
     }
 
@@ -6256,17 +7571,25 @@ mod tests {
             &super::json!({"type":"send","as":null,"to":"pi/no-target","message_id":"mid"}),
             &super::engine::delivery_lanes(&rt),
             &mut None,
-        ).await;
+        )
+        .await;
         assert_eq!(response["code"], "refused", "{response}");
     }
 
     fn first_member(rt: &Shared, temp: &std::path::Path) -> super::identity::LoadedMesh {
-        let member_cfg = Config { state_dir: temp.join("peer"), ..Config::default() };
+        let member_cfg = Config {
+            state_dir: temp.join("peer"),
+            ..Config::default()
+        };
         std::fs::create_dir(&member_cfg.state_dir).unwrap();
         let now = rt.clock.now_ms();
-        let invite = super::super::commands::invite(&rt.cfg, Some("1h"), false, now).unwrap().stdout;
+        let invite = super::super::commands::invite(&rt.cfg, Some("1h"), false, now)
+            .unwrap()
+            .stdout;
         super::super::commands::join(&member_cfg, &invite, Some("peer"), now).unwrap();
-        let super::MeshIdentity::Ready(loaded) = super::load_mesh(&member_cfg.state_dir.join("mesh")) else {
+        let super::MeshIdentity::Ready(loaded) =
+            super::load_mesh(&member_cfg.state_dir.join("mesh"))
+        else {
             panic!("peer credential missing");
         };
         *loaded
@@ -6285,7 +7608,10 @@ mod tests {
 
     impl futures_util::Stream for RenewalSocket {
         type Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>;
-        fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
             match self.incoming.pop_front() {
                 Some(message) => std::task::Poll::Ready(Some(Ok(message))),
                 None if self.pending_read => std::task::Poll::Pending,
@@ -6297,16 +7623,25 @@ mod tests {
     impl futures_util::Sink<super::Message> for RenewalSocket {
         type Error = tokio_tungstenite::tungstenite::Error;
 
-        fn poll_ready(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
             std::task::Poll::Ready(Ok(()))
         }
 
-        fn start_send(mut self: std::pin::Pin<&mut Self>, frame: super::Message) -> Result<(), Self::Error> {
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            frame: super::Message,
+        ) -> Result<(), Self::Error> {
             self.sent.push(frame);
             Ok(())
         }
 
-        fn poll_flush(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
             if self.stall_close && self.sent.last().is_some_and(super::Message::is_close) {
                 if let Some(started) = self.close_started.take() {
                     let _ = started.send(());
@@ -6317,7 +7652,10 @@ mod tests {
             }
         }
 
-        fn poll_close(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
             self.poll_flush(cx)
         }
     }
@@ -6329,27 +7667,61 @@ mod tests {
         let work = new_work(&rt);
         let (close_started, close_seen) = tokio::sync::oneshot::channel();
         let socket = RenewalSocket {
-            stall_close: true, pending_read: true, close_started: Some(close_started),
+            stall_close: true,
+            pending_read: true,
+            close_started: Some(close_started),
             ..Default::default()
         };
         let admitted = super::super::handshake::Admitted {
-            peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
-            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: false, presented: vec![], tls_kx: String::new(),
+            peer_spki: vec![],
+            peer_name: "trusted".into(),
+            kind: super::CredentialKind::First,
+            credential_not_after: u64::MAX,
+            direction: super::Direction::Inbound,
+            renewal_only: false,
+            presented: vec![],
+            tls_kx: String::new(),
         };
         let session = super::session(
-            rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
-            admitted, false, None, None, None, &work, super::pushes(), None,
+            rt.clone(),
+            TEST_LINK,
+            socket,
+            TEST_PEER,
+            "trusted".into(),
+            1,
+            local,
+            admitted,
+            false,
+            None,
+            None,
+            None,
+            &work,
+            super::pushes(),
+            None,
         );
         tokio::pin!(session);
         assert!(futures_util::poll!(&mut session).is_pending());
-        assert!(rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.is_some());
+        assert!(rt
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .get(TEST_LINK)
+            .connection
+            .writer
+            .is_some());
         rt.stop.send_replace(true);
         let (done, close) = tokio::join!(
-            tokio::time::timeout(super::CLOSE_FLUSH_TIMEOUT + Duration::from_millis(20), &mut session),
+            tokio::time::timeout(
+                super::CLOSE_FLUSH_TIMEOUT + Duration::from_millis(20),
+                &mut session
+            ),
             tokio::time::timeout(super::CLOSE_FLUSH_TIMEOUT, close_seen),
         );
-        assert!(matches!(close, Ok(Ok(()))), "stop did not attempt to flush a Close");
+        assert!(
+            matches!(close, Ok(Ok(()))),
+            "stop did not attempt to flush a Close"
+        );
         assert!(done.is_ok(), "stop waited beyond the bounded Close grace");
         assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
         std::fs::remove_dir_all(temp).unwrap();
@@ -6360,23 +7732,48 @@ mod tests {
         let (rt, local, temp) = root_runtime();
         let peer = first_member(&rt, &temp);
         let spki = peer.device.spki();
-        let credential = super::RootAuthority::load(local.identity_dir()).unwrap()
-            .admit_first(peer.presentation.as_bytes(), spki, rt.clock.now_ms(), 60_000).unwrap();
+        let credential = super::RootAuthority::load(local.identity_dir())
+            .unwrap()
+            .admit_first(
+                peer.presentation.as_bytes(),
+                spki,
+                rt.clock.now_ms(),
+                60_000,
+            )
+            .unwrap();
         let admitted = super::super::handshake::Admitted {
-            peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::Member,
-            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: true, presented: credential.as_bytes().to_vec(), tls_kx: String::new(),
+            peer_spki: spki.to_vec(),
+            peer_name: "peer".into(),
+            kind: super::CredentialKind::Member,
+            credential_not_after: u64::MAX,
+            direction: super::Direction::Inbound,
+            renewal_only: true,
+            presented: credential.as_bytes().to_vec(),
+            tls_kx: String::new(),
         };
-        for bad_frame in [super::Message::Binary(vec![1].into()), text(super::json!({"type":"send"}))] {
-            let mut socket = RenewalSocket { incoming: [bad_frame].into(), stall_close: true, ..Default::default() };
+        for bad_frame in [
+            super::Message::Binary(vec![1].into()),
+            text(super::json!({"type":"send"})),
+        ] {
+            let mut socket = RenewalSocket {
+                incoming: [bad_frame].into(),
+                stall_close: true,
+                ..Default::default()
+            };
             let finished = tokio::time::timeout(
                 super::WRITE_TIMEOUT + Duration::from_secs(1),
                 super::send_renewal_credential(&rt, &local, &admitted, &mut socket),
-            ).await;
+            )
+            .await;
             assert_eq!(socket.sent.len(), 2, "expected only credential and Close");
             assert!(socket.sent[0].to_text().unwrap().contains("credential"));
-            assert!(matches!(&socket.sent[1], super::Message::Close(Some(frame)) if frame.code == super::CloseCode::Protocol));
-            assert!(finished.is_ok(), "protocol Close blocked past WRITE_TIMEOUT");
+            assert!(
+                matches!(&socket.sent[1], super::Message::Close(Some(frame)) if frame.code == super::CloseCode::Protocol)
+            );
+            assert!(
+                finished.is_ok(),
+                "protocol Close blocked past WRITE_TIMEOUT"
+            );
         }
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -6386,13 +7783,20 @@ mod tests {
         let (root_rt, root, temp) = root_runtime();
         let peer = first_member(&root_rt, &temp);
         let first_not_after = peer.not_after;
-        let credential = super::RootAuthority::load(root.identity_dir()).unwrap()
-            .admit_first(peer.presentation.as_bytes(), peer.device.spki(), root_rt.clock.now_ms(),
-                super::DEFAULT_MEMBER_VALIDITY_MS).unwrap();
+        let credential = super::RootAuthority::load(root.identity_dir())
+            .unwrap()
+            .admit_first(
+                peer.presentation.as_bytes(),
+                peer.device.spki(),
+                root_rt.clock.now_ms(),
+                super::DEFAULT_MEMBER_VALIDITY_MS,
+            )
+            .unwrap();
         let member = super::LocalIdentity::from_loaded(peer);
         let dir = member.identity_dir().to_path_buf();
         let rt = runtime();
-        rt.state.lock().unwrap().mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(member)));
+        rt.state.lock().unwrap().mesh.live_identity =
+            Some(Arc::new(std::sync::RwLock::new(member)));
         let mut socket = RenewalSocket {
             incoming: [
                 text(super::json!({"type":"snapshot","sessions":[{"id":"pi/ignored"}]})),
@@ -6404,10 +7808,16 @@ mod tests {
         let super::MeshIdentity::Ready(stored) = super::load_mesh(&dir) else {
             panic!("peer identity disappeared");
         };
-        assert_eq!(stored.kind, super::CredentialKind::Member, "snapshot prevented renewal");
+        assert_eq!(
+            stored.kind,
+            super::CredentialKind::Member,
+            "snapshot prevented renewal"
+        );
         assert!(stored.not_after > first_not_after);
         assert_eq!(stored.presentation.as_bytes(), credential.as_bytes());
-        assert!(matches!(&socket.sent[..], [super::Message::Close(Some(frame))] if frame.code == super::CloseCode::Normal));
+        assert!(
+            matches!(&socket.sent[..], [super::Message::Close(Some(frame))] if frame.code == super::CloseCode::Normal)
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -6419,21 +7829,48 @@ mod tests {
         let spki = peer.device.spki();
         let fp = super::fingerprint(spki);
         let admitted = super::super::handshake::Admitted {
-            peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::First,
-            credential_not_after: peer.not_after, direction: super::Direction::Inbound,
-            renewal_only: false, presented, tls_kx: String::new(),
+            peer_spki: spki.to_vec(),
+            peer_name: "peer".into(),
+            kind: super::CredentialKind::First,
+            credential_not_after: peer.not_after,
+            direction: super::Direction::Inbound,
+            renewal_only: false,
+            presented,
+            tls_kx: String::new(),
         };
-        let original = super::authorize_at_root(&rt, &local, &admitted).await.unwrap().unwrap();
+        let original = super::authorize_at_root(&rt, &local, &admitted)
+            .await
+            .unwrap()
+            .unwrap();
         let dir = local.identity_dir();
-        let renewed = super::RootAuthority::load(dir).unwrap()
-            .issue_for(spki, rt.clock.now_ms() + 1, super::DEFAULT_MEMBER_VALIDITY_MS * 2).unwrap();
+        let renewed = super::RootAuthority::load(dir)
+            .unwrap()
+            .issue_for(
+                spki,
+                rt.clock.now_ms() + 1,
+                super::DEFAULT_MEMBER_VALIDITY_MS * 2,
+            )
+            .unwrap();
         super::store_issued(dir, &fp, renewed.as_bytes()).unwrap();
         super::remember_issued(&rt, &fp, renewed.as_bytes());
-        let retry = super::authorize_at_root(&rt, &local, &admitted).await.unwrap().unwrap();
+        let retry = super::authorize_at_root(&rt, &local, &admitted)
+            .await
+            .unwrap()
+            .unwrap();
         assert_ne!(original.as_bytes(), renewed.as_bytes());
-        assert_eq!(retry.as_bytes(), original.as_bytes(), "First retry must stay idempotent");
-        assert!(super::load_issued(dir)[&fp] == renewed.as_bytes(), "First retry replaced the issued cache");
-        assert!(rt.state.lock().unwrap().mesh.bundle[&fp] == renewed.as_bytes(), "First retry replaced the credential bundle");
+        assert_eq!(
+            retry.as_bytes(),
+            original.as_bytes(),
+            "First retry must stay idempotent"
+        );
+        assert!(
+            super::load_issued(dir)[&fp] == renewed.as_bytes(),
+            "First retry replaced the issued cache"
+        );
+        assert!(
+            rt.state.lock().unwrap().mesh.bundle[&fp] == renewed.as_bytes(),
+            "First retry replaced the credential bundle"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -6445,7 +7882,13 @@ mod tests {
         let now = rt.clock.now_ms();
         let dir = local.identity_dir();
         let mut root = RootAuthority::load(dir).unwrap();
-        root.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
+        root.admit_first(
+            peer.presentation.as_bytes(),
+            peer.device.spki(),
+            now,
+            60_000,
+        )
+        .unwrap();
         up(&rt);
         let previous = mesh_dir_stamp(dir);
         {
@@ -6458,8 +7901,12 @@ mod tests {
             let mut external = RootAuthority::load(dir).unwrap();
             external.revoke(peer.device.spki()).unwrap();
             root.issue_for(local.device_spki(), now + 10, 120_000)
-        }).unwrap();
-        assert!(RootAuthority::load(dir).unwrap().is_revoked(peer.device.spki()).unwrap());
+        })
+        .unwrap();
+        assert!(RootAuthority::load(dir)
+            .unwrap()
+            .is_revoked(peer.device.spki())
+            .unwrap());
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
         assert_ne!(mesh_dir_stamp(dir), previous);
         std::fs::remove_dir_all(temp).unwrap();
@@ -6470,7 +7917,10 @@ mod tests {
     #[test]
     fn an_inactive_mesh_has_no_bound_listener() {
         let rt = runtime();
-        let bound = crate::intercom::mesh::net::Bound { addr: "127.0.0.1:7447".parse().unwrap(), takes_v4: false };
+        let bound = crate::intercom::mesh::net::Bound {
+            addr: "127.0.0.1:7447".parse().unwrap(),
+            takes_v4: false,
+        };
         rt.state.lock().unwrap().mesh.bound = Some(bound);
         super::set_inactive(&rt, "absent");
         assert!(rt.state.lock().unwrap().mesh.bound.is_none());
@@ -6483,9 +7933,15 @@ mod tests {
         let rt = runtime();
         up(&rt);
         let mut state = rt.state.lock().unwrap();
-        assert!(!super::end_link(&mut state, [9; 32]), "a device without a link had one ended");
+        assert!(
+            !super::end_link(&mut state, [9; 32]),
+            "a device without a link had one ended"
+        );
         assert!(super::end_link(&mut state, TEST_PEER) && !state.mesh.peer_up(&TEST_PEER));
-        assert!(!super::end_link(&mut state, TEST_PEER), "a link was ended twice");
+        assert!(
+            !super::end_link(&mut state, TEST_PEER),
+            "a link was ended twice"
+        );
     }
 
     /// The root takes a registry that another process wrote, and keeps its
@@ -6505,23 +7961,55 @@ mod tests {
         let before = super::mesh_dir_stamp(dir);
         super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
         assert_ne!(super::mesh_dir_stamp(dir), before);
-        assert!(super::take_registry_change(&rt).await, "an invite was not taken as a change of the registry");
-        assert_eq!(rt.state.lock().unwrap().mesh.stamp, super::mesh_dir_stamp(dir));
+        assert!(
+            super::take_registry_change(&rt).await,
+            "an invite was not taken as a change of the registry"
+        );
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.stamp,
+            super::mesh_dir_stamp(dir)
+        );
 
         // Another root of the same name: its files are as long as these.
-        let other = Config { state_dir: temp.join("other"), ..Config::default() };
+        let other = Config {
+            state_dir: temp.join("other"),
+            ..Config::default()
+        };
         std::fs::create_dir(&other.state_dir).unwrap();
         super::super::commands::create(&other, Some("root"), rt.clock.now_ms()).unwrap();
         let taken = rt.state.lock().unwrap().mesh.stamp.clone();
-        for name in ["mesh-device.pk8", "mesh-membership.bin", "mesh-root.pk8", "mesh-registry.json"] {
-            let modified = std::fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+        for name in [
+            "mesh-device.pk8",
+            "mesh-membership.bin",
+            "mesh-root.pk8",
+            "mesh-registry.json",
+        ] {
+            let modified = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .modified()
+                .unwrap();
             std::fs::copy(other.state_dir.join("mesh").join(name), dir.join(name)).unwrap();
-            let kept = if name == "mesh-registry.json" { modified + Duration::from_millis(5) } else { modified };
-            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(kept).unwrap();
+            let kept = if name == "mesh-registry.json" {
+                modified + Duration::from_millis(5)
+            } else {
+                modified
+            };
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+                .set_modified(kept)
+                .unwrap();
         }
         let replaced = super::mesh_dir_stamp(dir);
-        assert!(replaced != taken && super::own_registry_write(&taken, &replaced), "the stamp tells the two identities apart");
-        assert!(!super::take_registry_change(&rt).await, "another identity was taken for a change of the registry");
+        assert!(
+            replaced != taken && super::own_registry_write(&taken, &replaced),
+            "the stamp tells the two identities apart"
+        );
+        assert!(
+            !super::take_registry_change(&rt).await,
+            "another identity was taken for a change of the registry"
+        );
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, taken);
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -6533,8 +8021,14 @@ mod tests {
         let authority = super::RootAuthority::load(root.identity_dir()).unwrap();
         let backup = authority.export_root("backup passphrase").unwrap();
         super::identity::restore_root(
-            &peer.dir, &backup, "backup passphrase", "ignored", root_rt.clock.now_ms(), 60_000,
-        ).unwrap();
+            &peer.dir,
+            &backup,
+            "backup passphrase",
+            "ignored",
+            root_rt.clock.now_ms(),
+            60_000,
+        )
+        .unwrap();
         let mut peer_rt = runtime();
         Arc::get_mut(&mut peer_rt).unwrap().cfg.state_dir = temp.join("peer");
         let key = peer.dir.join("mesh-root.pk8");
@@ -6549,7 +8043,8 @@ mod tests {
         tokio::pin!(reload);
         assert!(futures_util::poll!(&mut reload).is_pending());
         std::fs::rename(&staged, &key).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), &mut reload).await
+        tokio::time::timeout(Duration::from_secs(1), &mut reload)
+            .await
             .expect("root-key publication never triggered reload");
         let after = super::load_snapshot(&peer_rt.cfg);
         assert!(after.is_root);
@@ -6565,9 +8060,14 @@ mod tests {
             let peer = first_member(&root_rt, &temp);
             let now = root_rt.clock.now_ms();
             let mut authority = super::RootAuthority::load(root.identity_dir()).unwrap();
-            let member = authority.admit_first(
-                peer.presentation.as_bytes(), peer.device.spki(), now, validity,
-            ).unwrap();
+            let member = authority
+                .admit_first(
+                    peer.presentation.as_bytes(),
+                    peer.device.spki(),
+                    now,
+                    validity,
+                )
+                .unwrap();
             let mut rt = runtime();
             Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.join("peer");
             let first = super::load_snapshot(&rt.cfg);
@@ -6575,12 +8075,17 @@ mod tests {
                 let mut state = rt.state.lock().unwrap();
                 state.mesh.local_kind = Some("first".into());
                 state.mesh.local_not_after = first.not_after;
-                state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(first.local.unwrap())));
+                state.mesh.live_identity =
+                    Some(Arc::new(std::sync::RwLock::new(first.local.unwrap())));
             }
             let frame = super::json!({"v":1,"credential":super::base64_encode(member.as_bytes())});
             super::handle_own_credential(&rt, &frame).await;
             let snapshot = super::load_snapshot(&rt.cfg);
-            assert_eq!(snapshot.kind, Some(super::CredentialKind::Member), "validity {validity}");
+            assert_eq!(
+                snapshot.kind,
+                Some(super::CredentialKind::Member),
+                "validity {validity}"
+            );
             assert_eq!(snapshot.not_after, Some(now + validity));
             std::fs::remove_dir_all(temp).unwrap();
         }
@@ -6593,8 +8098,17 @@ mod tests {
         let peer = first_member(&rt, &temp);
         let now = rt.clock.now_ms();
         let mut root = RootAuthority::load(local.identity_dir()).unwrap();
-        let member = root.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
-        let later = root.issue_for(peer.device.spki(), now + 1, 120_000).unwrap();
+        let member = root
+            .admit_first(
+                peer.presentation.as_bytes(),
+                peer.device.spki(),
+                now,
+                60_000,
+            )
+            .unwrap();
+        let later = root
+            .issue_for(peer.device.spki(), now + 1, 120_000)
+            .unwrap();
         up(&rt);
         {
             let mut state = rt.state.lock().unwrap();
@@ -6605,28 +8119,60 @@ mod tests {
             link.connection.peer_not_after = now;
             link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
         }
-        let frame = |bytes: &[u8]| json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)});
-        let expiry = || rt.state.lock().unwrap().links.get(TEST_LINK).connection.peer_not_after;
+        let frame =
+            |bytes: &[u8]| json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)});
+        let expiry = || {
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get(TEST_LINK)
+                .connection
+                .peer_not_after
+        };
         super::handle_presentation(&rt, TEST_LINK, 1, &frame(member.as_bytes())).await;
-        assert_eq!(expiry(), now + 60_000, "valid Member did not extend the link");
+        assert_eq!(
+            expiry(),
+            now + 60_000,
+            "valid Member did not extend the link"
+        );
         super::handle_presentation(&rt, TEST_LINK, 1, &frame(peer.presentation.as_bytes())).await;
         let after_first = expiry();
         // Reset between disallowed presentations so a wrongly accepted First
         // cannot mask a revoked Member's attempted extension.
-        rt.state.lock().unwrap().links.insert(TEST_LINK).connection.peer_not_after = now + 60_000;
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .insert(TEST_LINK)
+            .connection
+            .peer_not_after = now + 60_000;
         root.revoke(peer.device.spki()).unwrap();
         super::handle_presentation(&rt, TEST_LINK, 1, &frame(later.as_bytes())).await;
-        assert_eq!((after_first, expiry()), (now + 60_000, now + 60_000), "First or revoked Member extended the link");
+        assert_eq!(
+            (after_first, expiry()),
+            (now + 60_000, now + 60_000),
+            "First or revoked Member extended the link"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
     /// Frames handed to a test session one at a time.
     fn frame_feed() -> (
         tokio::sync::mpsc::UnboundedSender<super::Message>,
-        impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+        impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
     ) {
         let (feed, mut frames) = tokio::sync::mpsc::unbounded_channel();
-        (feed, futures_util::stream::poll_fn(move |cx| frames.poll_recv(cx).map(|frame| frame.map(Ok))))
+        (
+            feed,
+            futures_util::stream::poll_fn(move |cx| {
+                frames.poll_recv(cx).map(|frame| frame.map(Ok))
+            }),
+        )
     }
 
     /// Wait until the session has handled every credential and idle frame fed
@@ -6639,7 +8185,8 @@ mod tests {
         feed.send(text(super::json!({
             "type":"idle_subscribe", "id":step, "session_id":"pi/none", "watcher":"pi/nobody",
             "subscription_id":"not-a-subscription"
-        }))).unwrap();
+        })))
+        .unwrap();
         socket_text_until(outgoing, |frame| frame["id"] == step).await;
     }
 
@@ -6651,7 +8198,9 @@ mod tests {
         let spki = peer.device.spki().to_vec();
         let now = rt.clock.now_ms();
         let mut root = RootAuthority::load(local.identity_dir()).unwrap();
-        let member = root.admit_first(peer.presentation.as_bytes(), &spki, now, 60_000).unwrap();
+        let member = root
+            .admit_first(peer.presentation.as_bytes(), &spki, now, 60_000)
+            .unwrap();
         let longer = root.issue_for(&spki, now, 120_000).unwrap();
         let longest = root.issue_for(&spki, now, 180_000).unwrap();
         up(&rt);
@@ -6668,26 +8217,52 @@ mod tests {
         }
         let (feed, incoming) = frame_feed();
         let (session, mut outgoing) = drive_test_generation(&rt, local, new_work(&rt), 2, incoming);
-        let present = |bytes: &[u8]| text(json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)}));
-        let expiry = || rt.state.lock().unwrap().links.get(TEST_LINK).connection.peer_not_after;
+        let present = |bytes: &[u8]| {
+            text(json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)}))
+        };
+        let expiry = || {
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get(TEST_LINK)
+                .connection
+                .peer_not_after
+        };
 
         feed.send(present(longer.as_bytes())).unwrap();
         handled(&feed, &mut outgoing, "longer").await;
-        assert_eq!(expiry(), now + 120_000, "a renewed credential did not extend the link in use");
+        assert_eq!(
+            expiry(),
+            now + 120_000,
+            "a renewed credential did not extend the link in use"
+        );
 
         feed.send(present(member.as_bytes())).unwrap();
         handled(&feed, &mut outgoing, "shorter").await;
-        assert_eq!(expiry(), now + 120_000, "an older credential shortened the link in use");
+        assert_eq!(
+            expiry(),
+            now + 120_000,
+            "an older credential shortened the link in use"
+        );
 
         feed.send(present(peer.presentation.as_bytes())).unwrap();
         feed.send(present(b"not a credential")).unwrap();
         handled(&feed, &mut outgoing, "unverified").await;
-        assert_eq!(expiry(), now + 120_000, "a First or unverifiable presentation changed the link in use");
+        assert_eq!(
+            expiry(),
+            now + 120_000,
+            "a First or unverifiable presentation changed the link in use"
+        );
 
         root.revoke(&spki).unwrap();
         feed.send(present(longest.as_bytes())).unwrap();
         handled(&feed, &mut outgoing, "revoked").await;
-        assert_eq!(expiry(), now + 120_000, "a revoked member extended the link in use");
+        assert_eq!(
+            expiry(),
+            now + 120_000,
+            "a revoked member extended the link in use"
+        );
 
         session.abort();
         std::fs::remove_dir_all(temp).unwrap();
@@ -6701,8 +8276,17 @@ mod tests {
         let dir = peer.dir.clone();
         let now = root_rt.clock.now_ms();
         let mut authority = RootAuthority::load(root.identity_dir()).unwrap();
-        let member = authority.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
-        let newer = authority.issue_for(peer.device.spki(), now, 120_000).unwrap();
+        let member = authority
+            .admit_first(
+                peer.presentation.as_bytes(),
+                peer.device.spki(),
+                now,
+                60_000,
+            )
+            .unwrap();
+        let newer = authority
+            .issue_for(peer.device.spki(), now, 120_000)
+            .unwrap();
         // This daemon is the member. Connection 1 to the root is in use;
         // connection 2 was replaced and is still read.
         let mut rt = runtime();
@@ -6722,7 +8306,9 @@ mod tests {
         }
         let (feed, incoming) = frame_feed();
         let (session, mut outgoing) = drive_test_generation(&rt, local, new_work(&rt), 2, incoming);
-        let credential = |bytes: &[u8]| text(json!({"type":"credential","v":1,"credential":base64_encode(bytes)}));
+        let credential = |bytes: &[u8]| {
+            text(json!({"type":"credential","v":1,"credential":base64_encode(bytes)}))
+        };
         let installed = || {
             let super::MeshIdentity::Ready(stored) = super::load_mesh(&dir) else {
                 panic!("member identity disappeared");
@@ -6732,13 +8318,22 @@ mod tests {
 
         feed.send(credential(newer.as_bytes())).unwrap();
         handled(&feed, &mut outgoing, "newer").await;
-        assert!(installed() == newer.as_bytes(), "a renewed credential was not installed");
-        assert_eq!(rt.state.lock().unwrap().mesh.local_kind.as_deref(), Some("member"));
+        assert!(
+            installed() == newer.as_bytes(),
+            "a renewed credential was not installed"
+        );
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.local_kind.as_deref(),
+            Some("member")
+        );
 
         feed.send(credential(member.as_bytes())).unwrap();
         feed.send(credential(b"not a credential")).unwrap();
         handled(&feed, &mut outgoing, "older").await;
-        assert!(installed() == newer.as_bytes(), "an older or unverifiable credential replaced a newer one");
+        assert!(
+            installed() == newer.as_bytes(),
+            "an older or unverifiable credential replaced a newer one"
+        );
 
         session.abort();
         std::fs::remove_dir_all(temp).unwrap();
@@ -6766,9 +8361,15 @@ mod tests {
         let link = state.links.insert(TEST_LINK);
         link.connection.generation = 2;
         link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
-        state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
-            generation: 2, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
-        });
+        state.mesh.arbitration.insert(
+            TEST_PEER,
+            super::Arbitration {
+                generation: 2,
+                direction: super::Direction::Inbound,
+                started_ms: 0,
+                id: TEST_LINK,
+            },
+        );
         state.mesh.live_sockets += 1;
         state.mesh.mesh_links = state.links.mesh_count();
         waiter
@@ -6782,7 +8383,11 @@ mod tests {
         (
             served,
             !state.links.directory_rows().is_empty(),
-            (state.mesh.live_sockets, state.mesh.mesh_links, state.mesh.peer_up(&TEST_PEER)),
+            (
+                state.mesh.live_sockets,
+                state.mesh.mesh_links,
+                state.mesh.peer_up(&TEST_PEER),
+            ),
         )
     }
 
@@ -6792,10 +8397,16 @@ mod tests {
         let mut waiter = replaced_link(&rt);
         assert_eq!(link_standing(&rt), ([true, true], true, (1, 1, true)));
         super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
-        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)),
-            "the replaced connection is still read after its link ended");
+        assert_eq!(
+            link_standing(&rt),
+            ([false, false], false, (0, 0, false)),
+            "the replaced connection is still read after its link ended"
+        );
         assert!(
-            matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+            matches!(
+                waiter.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
             "a request on the replaced connection was left open"
         );
         // The replaced connection's own session ends next and changes nothing.
@@ -6808,8 +8419,11 @@ mod tests {
         let rt = runtime();
         let mut waiter = replaced_link(&rt);
         super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
-        assert_eq!(link_standing(&rt), ([false, true], true, (1, 1, true)),
-            "the end of the replaced connection disturbed the link in use");
+        assert_eq!(
+            link_standing(&rt),
+            ([false, true], true, (1, 1, true)),
+            "the end of the replaced connection disturbed the link in use"
+        );
         assert_eq!(waiter.try_recv().unwrap()["code"], "unknown");
         super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
         assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)));
@@ -6823,11 +8437,22 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("mesh condition did not converge")
+        })
+        .await
+        .expect("mesh condition did not converge")
     }
 
     async fn bound_address(rt: &Shared) -> String {
-        wait_for(|| rt.state.lock().unwrap().mesh.listener.strip_prefix("listening ").map(str::to_owned)).await
+        wait_for(|| {
+            rt.state
+                .lock()
+                .unwrap()
+                .mesh
+                .listener
+                .strip_prefix("listening ")
+                .map(str::to_owned)
+        })
+        .await
     }
 
     #[test]
@@ -6844,7 +8469,10 @@ mod tests {
         let ip = "127.0.0.1".parse().unwrap();
         let reservation = super::SourceReservation::acquire_with_limit(&rt, ip, 1).unwrap();
         assert!(super::SourceReservation::acquire_with_limit(&rt, ip, 1).is_none());
-        assert_eq!(rt.state.lock().unwrap().mesh.pending_by_ip.insert(ip, 0), Some(1));
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.pending_by_ip.insert(ip, 0),
+            Some(1)
+        );
         drop(reservation);
         assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty());
         assert!(super::SourceReservation::acquire_with_limit(&rt, ip, 1).is_some());
@@ -6854,19 +8482,43 @@ mod tests {
     async fn listener_reaps_finished_inbound_tasks() {
         let (rt, local, temp) = root_runtime();
         let inbound = Arc::new(tokio::sync::Mutex::new(super::JoinSet::new()));
-        let task = tokio::spawn(super::listener_loop(rt.clone(), local, "127.0.0.1:0".into(), inbound.clone(), new_work(&rt)));
+        let task = tokio::spawn(super::listener_loop(
+            rt.clone(),
+            local,
+            "127.0.0.1:0".into(),
+            inbound.clone(),
+            new_work(&rt),
+        ));
         let addr = bound_address(&rt).await;
         let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         for _ in 0..8 {
             let tcp = super::TcpStream::connect(&addr).await.unwrap();
-            wait_for(|| (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())).await;
+            wait_for(|| {
+                (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())
+            })
+            .await;
             drop(tcp);
-            wait_for(|| (!rt.state.lock().unwrap().mesh.pending_by_ip.contains_key(&ip)).then_some(())).await;
+            wait_for(|| {
+                (!rt.state
+                    .lock()
+                    .unwrap()
+                    .mesh
+                    .pending_by_ip
+                    .contains_key(&ip))
+                .then_some(())
+            })
+            .await;
         }
         rt.stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
         let retained = inbound.lock().await.len();
-        assert!(retained <= 1, "listener kept {retained} finished JoinSet tasks");
+        assert!(
+            retained <= 1,
+            "listener kept {retained} finished JoinSet tasks"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -6874,7 +8526,8 @@ mod tests {
     async fn identity_reload_releases_pending_source_slots() {
         let (mut rt, local, temp) = root_runtime();
         Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
-            listen: Some("127.0.0.1:0".into()), ..Default::default()
+            listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
         });
         let peer = first_member(&rt, &temp);
         let peer_local = super::LocalIdentity::from_loaded(peer);
@@ -6888,7 +8541,9 @@ mod tests {
                 state.mesh.listener.clear();
             }
             let runner = tokio::spawn({
-                let rt = rt.clone(); let work = work.clone(); let local = local.clone();
+                let rt = rt.clone();
+                let work = work.clone();
+                let local = local.clone();
                 async move { super::run(rt, local, &work).await }
             });
             let addr = bound_address(&rt).await;
@@ -6903,13 +8558,22 @@ mod tests {
                 break;
             }
             let tcp = super::TcpStream::connect(&addr).await.unwrap();
-            wait_for(|| (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())).await;
+            wait_for(|| {
+                (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())
+            })
+            .await;
             // The credential file is written anew, which is more than a
             // change of the registry: the mesh starts anew for it.
             let credential = dir.join("mesh-membership.bin");
             std::fs::write(&credential, std::fs::read(&credential).unwrap()).unwrap();
-            tokio::time::timeout(Duration::from_secs(2), runner).await.unwrap().unwrap();
-            assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty(), "reload kept a pending source reservation");
+            tokio::time::timeout(Duration::from_secs(2), runner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                rt.state.lock().unwrap().mesh.pending_by_ip.is_empty(),
+                "reload kept a pending source reservation"
+            );
             drop(tcp);
         }
         std::fs::remove_dir_all(temp).unwrap();
@@ -6926,7 +8590,11 @@ mod tests {
             let mut state = rt.state.lock().unwrap();
             let link = state.links.insert(TEST_LINK);
             link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
-            link.connection.directory = vec![json!({"id":"pi/unique"}), json!({"id":"pi/local"}), json!({"id":"pi/shared"})];
+            link.connection.directory = vec![
+                json!({"id":"pi/unique"}),
+                json!({"id":"pi/local"}),
+                json!({"id":"pi/shared"}),
+            ];
             let other = state.links.insert(other_id);
             other.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
             other.connection.directory = vec![json!({"id":"pi/shared"}), json!({"id":"pi/other"})];
@@ -6935,14 +8603,26 @@ mod tests {
         let _local = add_session(&rt, "pi/local");
         let work = new_work(&rt);
         let send = async |from| {
-            super::handle_mesh_send(&rt, TEST_LINK, 1, &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}), &work.deliveries, &mut None).await
+            super::handle_mesh_send(
+                &rt,
+                TEST_LINK,
+                1,
+                &json!({"type":"send","message_id":"mid","to":"pi/target","reply_to":from}),
+                &work.deliveries,
+                &mut None,
+            )
+            .await
         };
         assert_eq!(send("pi/unique").await["code"], "protocol");
         let mut refused = Vec::new();
         for forbidden in ["pi/other", "pi/shared", "pi/local"] {
             refused.push(send(forbidden).await["code"].clone());
         }
-        assert_eq!(refused, ["refused", "refused", "refused"], "other owner, shared ID and local collision must all be refused");
+        assert_eq!(
+            refused,
+            ["refused", "refused", "refused"],
+            "other owner, shared ID and local collision must all be refused"
+        );
     }
 
     #[test]
@@ -6950,10 +8630,21 @@ mod tests {
         use super::json;
         let rt = runtime();
         up(&rt);
-        rt.state.lock().unwrap().links.insert(TEST_LINK).connection.writer = Some(tokio::sync::mpsc::channel(1).0);
-        super::apply_snapshot(&rt, TEST_LINK, 1, json!({
-            "machine_id":"forged", "sessions":[{"id":"pi/remote", "machine_id":"other", "machine_name":"impersonated"}]
-        }));
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .insert(TEST_LINK)
+            .connection
+            .writer = Some(tokio::sync::mpsc::channel(1).0);
+        super::apply_snapshot(
+            &rt,
+            TEST_LINK,
+            1,
+            json!({
+                "machine_id":"forged", "sessions":[{"id":"pi/remote", "machine_id":"other", "machine_name":"impersonated"}]
+            }),
+        );
         let state = rt.state.lock().unwrap();
         let row = &state.links.get(TEST_LINK).connection.directory[0];
         assert_eq!(row["id"], "pi/remote");
@@ -6975,14 +8666,28 @@ mod tests {
         }
         let listed = || {
             let state = rt.state.lock().unwrap();
-            state.links.get(TEST_LINK).connection.directory.iter()
-                .map(|row| row["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            state
+                .links
+                .get(TEST_LINK)
+                .connection
+                .directory
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
         };
         super::apply_snapshot(&rt, TEST_LINK, 2, json!({"sessions":[{"id":"pi/first"}]}));
-        assert_eq!(listed(), ["pi/first"], "the peer's sessions were not listed");
+        assert_eq!(
+            listed(),
+            ["pi/first"],
+            "the peer's sessions were not listed"
+        );
         super::apply_snapshot(&rt, TEST_LINK, 1, json!({"sessions":[{"id":"pi/current"}]}));
         super::apply_snapshot(&rt, TEST_LINK, 2, json!({"sessions":[{"id":"pi/stale"}]}));
-        assert_eq!(listed(), ["pi/current"], "a replaced connection overwrote the one in use");
+        assert_eq!(
+            listed(),
+            ["pi/current"],
+            "a replaced connection overwrote the one in use"
+        );
     }
 
     #[tokio::test]
@@ -6997,9 +8702,19 @@ mod tests {
             link.connection.generation = 2;
             link.connection.writer = Some(tx);
         }
-        let error = crate::intercom::link_rpc::call_on(&rt, TEST_LINK, json!({"type":"status"}), 1, None).await.unwrap_err();
-        assert_eq!(crate::intercom::link_rpc::status_from_call_error(&error), "unavailable", "{error}");
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        let error =
+            crate::intercom::link_rpc::call_on(&rt, TEST_LINK, json!({"type":"status"}), 1, None)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            crate::intercom::link_rpc::status_from_call_error(&error),
+            "unavailable",
+            "{error}"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -7008,19 +8723,49 @@ mod tests {
         let rt = runtime();
         up(&rt);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        rt.state.lock().unwrap().links.insert(TEST_LINK).connection.writer = Some(tx);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .insert(TEST_LINK)
+            .connection
+            .writer = Some(tx);
         for code in ["unknown_session", "ambiguous"] {
-            rt.state.lock().unwrap().admit(code, "pi/sender", "pi/remote", true, rt.clock.now_ms()).unwrap();
-            let (reply, ()) = tokio::join!(crate::intercom::link_rpc::send_on(&rt, TEST_LINK, "pi/sender", "pi/remote", "body", "", code, None), async {
-                let request = rx.recv().await.unwrap().value;
-                assert_eq!(request["type"], "send");
-                assert_eq!(request["message_id"], code);
-                super::handle_rpc_reply(&rt, TEST_LINK, 1, json!({"type":"error", "id":request["id"], "rpc_reply":true, "code":code, "message":"peer routing error"}));
-            });
+            rt.state
+                .lock()
+                .unwrap()
+                .admit(code, "pi/sender", "pi/remote", true, rt.clock.now_ms())
+                .unwrap();
+            let (reply, ()) = tokio::join!(
+                crate::intercom::link_rpc::send_on(
+                    &rt,
+                    TEST_LINK,
+                    "pi/sender",
+                    "pi/remote",
+                    "body",
+                    "",
+                    code,
+                    None
+                ),
+                async {
+                    let request = rx.recv().await.unwrap().value;
+                    assert_eq!(request["type"], "send");
+                    assert_eq!(request["message_id"], code);
+                    super::handle_rpc_reply(
+                        &rt,
+                        TEST_LINK,
+                        1,
+                        json!({"type":"error", "id":request["id"], "rpc_reply":true, "code":code, "message":"peer routing error"}),
+                    );
+                }
+            );
             assert_eq!(reply.unwrap()["status"], code);
             let state = rt.state.lock().unwrap();
             assert_eq!(state.messages[code].status, code, "ledger did not advance");
-            assert!(state.messages[code].route_terminal(), "route did not settle: {code}");
+            assert!(
+                state.messages[code].route_terminal(),
+                "route did not settle: {code}"
+            );
         }
     }
 
@@ -7038,9 +8783,14 @@ mod tests {
             }
             super::restamp_mesh_labels(&mut state);
         }
-        let error = crate::intercom::link_rpc::call_machine(&rt, "same", json!({"type":"status"})).await.unwrap_err();
+        let error = crate::intercom::link_rpc::call_machine(&rt, "same", json!({"type":"status"}))
+            .await
+            .unwrap_err();
         assert!(error.starts_with("ambiguous machine"), "{error}");
-        assert!(error.contains("same#aaaaaaaa") && error.contains("same#bbbbbbbb"), "{error}");
+        assert!(
+            error.contains("same#aaaaaaaa") && error.contains("same#bbbbbbbb"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -7060,10 +8810,18 @@ mod tests {
             winner
         };
         assert!(winner > old);
-        super::apply_snapshot(&rt, id, winner, super::json!({"sessions":[{"id":"pi/current"}]}));
+        super::apply_snapshot(
+            &rt,
+            id,
+            winner,
+            super::json!({"sessions":[{"id":"pi/current"}]}),
+        );
         super::apply_snapshot(&rt, id, old, super::json!({"sessions":[]}));
         let state = rt.state.lock().unwrap();
-        assert_eq!(state.links.get(id).connection.directory[0]["id"], "pi/current");
+        assert_eq!(
+            state.links.get(id).connection.directory[0]["id"],
+            "pi/current"
+        );
     }
 
     #[tokio::test]
@@ -7087,13 +8845,23 @@ mod tests {
         };
         let packet = |id: &str| super::json!({"type":"send","id":id}).into();
         let wake = rt.state.lock().unwrap().mesh.wake.clone();
-        let writer = super::SocketWriter { rt: &rt, peer_id, generation: 1, out: &out, wake: &wake };
-        assert!(super::queue_packet(&writer, id, packet("sent")).await.is_ok());
+        let writer = super::SocketWriter {
+            rt: &rt,
+            peer_id,
+            generation: 1,
+            out: &out,
+            wake: &wake,
+        };
+        assert!(super::queue_packet(&writer, id, packet("sent"))
+            .await
+            .is_ok());
         super::end_session(&rt, id, peer_id, "peer", 1);
         assert_eq!(sent.await.unwrap()["code"], "unknown");
         assert_eq!(unsent.await.unwrap()["code"], "unavailable");
         assert!(rx.try_recv().is_ok());
-        assert!(super::queue_packet(&writer, id, packet("unsent")).await.is_err());
+        assert!(super::queue_packet(&writer, id, packet("unsent"))
+            .await
+            .is_err());
         assert!(rx.try_recv().is_err());
     }
 
@@ -7119,17 +8887,39 @@ mod tests {
         });
         let frame = super::json!({"type":"idle_cancel","subscription_id":"first"});
         let wake = rt.state.lock().unwrap().mesh.wake.clone();
-        let writer = super::SocketWriter { rt: &rt, peer_id, generation: 1, out: &out, wake: &wake };
-        assert!(super::queue_packet(&writer, id, frame.clone().into()).await.is_ok());
-        let sent = tokio::time::timeout(Duration::from_secs(1), drain).await.unwrap().unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<super::Value>(sent.to_text().unwrap()).unwrap(), frame);
+        let writer = super::SocketWriter {
+            rt: &rt,
+            peer_id,
+            generation: 1,
+            out: &out,
+            wake: &wake,
+        };
+        assert!(super::queue_packet(&writer, id, frame.clone().into())
+            .await
+            .is_ok());
+        let sent = tokio::time::timeout(Duration::from_secs(1), drain)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<super::Value>(sent.to_text().unwrap()).unwrap(),
+            frame
+        );
         assert!(rt.state.lock().unwrap().mesh.peer_up(&peer_id));
     }
 
     fn staged_control(rt: &Shared) -> super::Value {
         up(rt);
         let control = super::json!({"type":"idle_notice","id":"parked"});
-        rt.state.lock().unwrap().links.try_get_mut(TEST_LINK).unwrap().control_outbox.push_back(control.clone());
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .try_get_mut(TEST_LINK)
+            .unwrap()
+            .control_outbox
+            .push_back(control.clone());
         control
     }
 
@@ -7137,56 +8927,99 @@ mod tests {
     fn superseded_teardown_preserves_controls_when_winner_ends() {
         let rt = runtime();
         let control = staged_control(&rt);
-        super::AFTER_CONTROL_HANDOFF.with(|hook| hook.replace(Some(Box::new({
-            let rt = rt.clone();
-            move || super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1)
-        }))));
+        super::AFTER_CONTROL_HANDOFF.with(|hook| {
+            hook.replace(Some(Box::new({
+                let rt = rt.clone();
+                move || super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1)
+            })))
+        });
         let (_, mut old_rx) = tokio::sync::mpsc::channel(1);
         teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 0, &mut old_rx);
         let state = rt.state.lock().unwrap();
-        let link = state.links.try_get(TEST_LINK).expect("winner discarded a link with a parked control");
+        let link = state
+            .links
+            .try_get(TEST_LINK)
+            .expect("winner discarded a link with a parked control");
         assert_eq!(link.control_outbox.front(), Some(&control));
         assert!(!state.mesh.peer_up(&TEST_PEER));
     }
 
     #[tokio::test]
     async fn superseded_teardown_preserves_controls_during_winner_startup() {
-        use std::{future::Future, task::{Context, Waker}};
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
         let (rt, local, temp) = root_runtime();
         let control = staged_control(&rt);
         let work = new_work(&rt);
         let (out, mut out_rx) = tokio::sync::mpsc::channel(1);
         out.try_send(super::Message::Ping(vec![].into())).unwrap();
         let admitted = super::super::handshake::Admitted {
-            peer_spki: vec![], peer_name: "trusted".into(), kind: super::CredentialKind::First,
-            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
-            renewal_only: false, presented: vec![], tls_kx: String::new(),
+            peer_spki: vec![],
+            peer_name: "trusted".into(),
+            kind: super::CredentialKind::First,
+            credential_not_after: u64::MAX,
+            direction: super::Direction::Inbound,
+            renewal_only: false,
+            presented: vec![],
+            tls_kx: String::new(),
         };
         let (driver_tx, driver_rx) = tokio::sync::oneshot::channel();
-        super::AFTER_CONTROL_HANDOFF.with(|hook| hook.replace(Some(Box::new({
-            let rt = rt.clone();
-            move || {
-                let mut driver = Box::pin({
-                    let rt = rt.clone();
-                    async move {
-                        super::drive_session(
-                            rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false,
-                            None, None, None, &work, &out, super::pushes(), futures_util::stream::pending(),
-                        ).await;
-                    }
-                });
-                // A full wire queue pauses the winner in the startup drain.
-                assert!(driver.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-                assert!(rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.is_none(),
-                    "winner left its startup drain before seeing the parked control");
-                assert!(driver_tx.send(tokio::spawn(driver)).is_ok());
-            }
-        }))));
+        super::AFTER_CONTROL_HANDOFF.with(|hook| {
+            hook.replace(Some(Box::new({
+                let rt = rt.clone();
+                move || {
+                    let mut driver = Box::pin({
+                        let rt = rt.clone();
+                        async move {
+                            super::drive_session(
+                                rt,
+                                TEST_LINK,
+                                TEST_PEER,
+                                "trusted".into(),
+                                1,
+                                local,
+                                admitted,
+                                false,
+                                None,
+                                None,
+                                None,
+                                &work,
+                                &out,
+                                super::pushes(),
+                                futures_util::stream::pending(),
+                            )
+                            .await;
+                        }
+                    });
+                    // A full wire queue pauses the winner in the startup drain.
+                    assert!(driver
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending());
+                    assert!(
+                        rt.state
+                            .lock()
+                            .unwrap()
+                            .links
+                            .get(TEST_LINK)
+                            .connection
+                            .writer
+                            .is_none(),
+                        "winner left its startup drain before seeing the parked control"
+                    );
+                    assert!(driver_tx.send(tokio::spawn(driver)).is_ok());
+                }
+            })))
+        });
         let (_, mut old_rx) = tokio::sync::mpsc::channel(1);
         teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 0, &mut old_rx);
         let driver = driver_rx.await.unwrap();
         assert!(out_rx.try_recv().unwrap().is_ping());
-        let frame = tokio::time::timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap();
         assert_eq!(frame.unwrap(), text(control));
         driver.abort();
         assert!(driver.await.unwrap_err().is_cancelled());
@@ -7199,12 +9032,27 @@ mod tests {
         let rt = runtime();
         let parked = staged_control(&rt);
         let (new_tx, mut new_rx) = tokio::sync::mpsc::channel(1);
-        rt.state.lock().unwrap().links.try_get_mut(TEST_LINK).unwrap().connection.writer = Some(new_tx);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .try_get_mut(TEST_LINK)
+            .unwrap()
+            .connection
+            .writer = Some(new_tx);
         let (old_tx, mut old_rx) = tokio::sync::mpsc::channel(1);
         let first = json!({"type":"idle_cancel","id":"first"});
         let second = json!({"type":"idle_cancel","id":"second"});
         assert!(old_tx.try_send(second.clone().into()).is_ok());
-        super::teardown_with_packet(&rt, TEST_LINK, TEST_PEER, "trusted", 0, &mut old_rx, Some(first.clone().into()));
+        super::teardown_with_packet(
+            &rt,
+            TEST_LINK,
+            TEST_PEER,
+            "trusted",
+            0,
+            &mut old_rx,
+            Some(first.clone().into()),
+        );
         assert_eq!(new_rx.try_recv().unwrap().value, first);
         assert!(new_rx.try_recv().is_err());
         let state = rt.state.lock().unwrap();
@@ -7235,10 +9083,14 @@ mod tests {
 
     /// The receipts a new connection of the test device has been written by
     /// the time it answers a request made on it.
-    async fn receipts_written_at_start(rt: &Shared, local: Arc<super::LocalIdentity>) -> Vec<super::Value> {
+    async fn receipts_written_at_start(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+    ) -> Vec<super::Value> {
         use futures_util::StreamExt;
         let request = text(super::json!({"type":"status","id":"asked"}));
-        let stream = futures_util::stream::iter([Ok(request)]).chain(futures_util::stream::pending());
+        let stream =
+            futures_util::stream::iter([Ok(request)]).chain(futures_util::stream::pending());
         let (task, mut out) = drive_test_socket(rt, local, new_work(rt), stream);
         let mut receipts = Vec::new();
         loop {
@@ -7266,21 +9118,32 @@ mod tests {
             owe(&rt, "twice", status).await;
         }
         owe(&rt, "not-final", "delivered").await;
-        let finals: Vec<String> =
-            (2..crate::intercom::link::RECEIPTS_HELD).map(|n| format!("final-{n}")).collect();
+        let finals: Vec<String> = (2..crate::intercom::link::RECEIPTS_HELD)
+            .map(|n| format!("final-{n}"))
+            .collect();
         for message in &finals {
             owe(&rt, message, "read").await;
         }
         // As many wait as may. The next takes the place of the one whose
         // message will be reported again.
         owe(&rt, "last", "read").await;
-        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let (task, mut out) =
+            drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
         let written = written_receipts(&mut out, "last").await;
-        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
-        let expected: Vec<&str> =
-            ["twice"].into_iter().chain(finals.iter().map(String::as_str)).chain(["last"]).collect();
+        let messages: Vec<&str> = written
+            .iter()
+            .map(|(message, _)| message.as_str())
+            .collect();
+        let expected: Vec<&str> = ["twice"]
+            .into_iter()
+            .chain(finals.iter().map(String::as_str))
+            .chain(["last"])
+            .collect();
         assert_eq!(messages, expected);
-        assert!(written.iter().all(|(_, status)| status == "read"), "{written:?}");
+        assert!(
+            written.iter().all(|(_, status)| status == "read"),
+            "{written:?}"
+        );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         std::fs::remove_dir_all(temp).unwrap();
@@ -7294,11 +9157,16 @@ mod tests {
         // Another session reports on the same message. The sender takes a
         // receipt only from the target, and still has to get that one.
         super::engine::send_receipt(&rt, TEST_LINK, "reported-twice", "pi/other", "read").await;
-        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let (task, mut out) =
+            drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
         let mut written = Vec::new();
         for _ in 0..2 {
             let receipt = socket_text_until(&mut out, |frame| frame["type"] == "receipt").await;
-            written.push(format!("{} {}", receipt["from"].as_str().unwrap(), receipt["status"].as_str().unwrap()));
+            written.push(format!(
+                "{} {}",
+                receipt["from"].as_str().unwrap(),
+                receipt["status"].as_str().unwrap()
+            ));
         }
         assert_eq!(written, ["pi/target delivered", "pi/other read"]);
         task.abort();
@@ -7313,7 +9181,13 @@ mod tests {
         // The connection in use takes one more frame and then no other:
         // nothing reads its inbox.
         let (stuck, mut unread) = tokio::sync::mpsc::channel(1);
-        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(stuck);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get_mut(TEST_LINK)
+            .connection
+            .writer = Some(stuck);
         for message in ["first", "second"] {
             // Whoever reports a status stops waiting for the link in the end.
             let _ = tokio::time::timeout(Duration::from_secs(6), owe(&rt, message, "read")).await;
@@ -7322,7 +9196,13 @@ mod tests {
         // the first connection took and never wrote is written as well.
         teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
         up_as(&rt, 2);
-        let (task, mut out) = drive_test_generation(&rt, local, new_work(&rt), 2, futures_util::stream::pending());
+        let (task, mut out) = drive_test_generation(
+            &rt,
+            local,
+            new_work(&rt),
+            2,
+            futures_util::stream::pending(),
+        );
         let parked = socket_text_until(&mut out, |frame| frame["type"] == "idle_notice").await;
         assert_eq!(parked, notice);
         let written = written_receipts(&mut out, "second").await;
@@ -7338,9 +9218,15 @@ mod tests {
         up(rt);
         let mut state = rt.state.lock().unwrap();
         state.links.get_mut(TEST_LINK).connection.generation = generation;
-        state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
-            generation, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
-        });
+        state.mesh.arbitration.insert(
+            TEST_PEER,
+            super::Arbitration {
+                generation,
+                direction: super::Direction::Inbound,
+                started_ms: 0,
+                id: TEST_LINK,
+            },
+        );
     }
 
     /// A link takes a receipt from the step that shows it, before its
@@ -7348,31 +9234,58 @@ mod tests {
     /// never starts, the receipt is still owed, and the device's next
     /// connection writes it.
     #[tokio::test]
-    async fn a_receipt_taken_before_the_session_starts_is_written_once_also_when_that_session_never_starts() {
+    async fn a_receipt_taken_before_the_session_starts_is_written_once_also_when_that_session_never_starts(
+    ) {
         let (rt, local, temp) = root_runtime();
         // A link as `admit` shows it: the writer is in place, and what is
         // pushed to it waits for the session.
         let shown = |generation: u64| {
             up_as(&rt, generation);
             let pushes = super::pushes();
-            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(pushes.0.clone());
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get_mut(TEST_LINK)
+                .connection
+                .writer = Some(pushes.0.clone());
             pushes
         };
         let unread = shown(1);
         owe(&rt, "never-started", "read").await;
-        assert!(!rt.state.lock().unwrap().receipt_waits(TEST_LINK), "the link that shows did not take the receipt");
+        assert!(
+            !rt.state.lock().unwrap().receipt_waits(TEST_LINK),
+            "the link that shows did not take the receipt"
+        );
         // The dialer is stopped here: the connection goes with its session.
-        let end = super::SessionEnd { rt: rt.clone(), id: TEST_LINK, peer_id: TEST_PEER, fp: "trusted".into(), generation: 1, ended: false };
+        let end = super::SessionEnd {
+            rt: rt.clone(),
+            id: TEST_LINK,
+            peer_id: TEST_PEER,
+            fp: "trusted".into(),
+            generation: 1,
+            ended: false,
+        };
         drop(unread);
         drop(end);
 
         let pushes = shown(2);
         owe(&rt, "before-the-session", "read").await;
-        let (task, mut out) = drive_test_pushes(&rt, local, new_work(&rt), 2, pushes, futures_util::stream::pending());
+        let (task, mut out) = drive_test_pushes(
+            &rt,
+            local,
+            new_work(&rt),
+            2,
+            pushes,
+            futures_util::stream::pending(),
+        );
         let mut written = written_receipts(&mut out, "before-the-session").await;
         owe(&rt, "last", "read").await;
         written.extend(written_receipts(&mut out, "last").await);
-        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        let messages: Vec<&str> = written
+            .iter()
+            .map(|(message, _)| message.as_str())
+            .collect();
         assert_eq!(messages, ["never-started", "before-the-session", "last"]);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
@@ -7383,7 +9296,9 @@ mod tests {
     /// it plays, on a clock that only the test moves.
     struct Played {
         clock: crate::clock::Clock,
-        peer: tokio::sync::mpsc::Sender<Result<super::Message, tokio_tungstenite::tungstenite::Error>>,
+        peer: tokio::sync::mpsc::Sender<
+            Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+        >,
         out: tokio::sync::mpsc::Receiver<super::Message>,
         driver: tokio::task::JoinHandle<()>,
     }
@@ -7396,20 +9311,37 @@ mod tests {
             Arc::get_mut(rt).unwrap().clock = clock.clone();
             up(rt);
             let (peer, from_peer) = tokio::sync::mpsc::channel(8);
-            let incoming = Box::pin(futures_util::stream::unfold(from_peer, |mut rx| async move {
-                rx.recv().await.map(|item| (item, rx))
-            }));
+            let incoming = Box::pin(futures_util::stream::unfold(
+                from_peer,
+                |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+            ));
             let (driver, out) = drive_test_socket(rt, local, new_work(rt), incoming);
             let ping = super::PING_INTERVAL.as_millis() as u64;
-            armed(&clock, &[("intercom-mesh-ping", ping), ("intercom-mesh-snapshot", 250)]).await;
-            Self { clock, peer, out, driver }
+            armed(
+                &clock,
+                &[
+                    ("intercom-mesh-ping", ping),
+                    ("intercom-mesh-snapshot", 250),
+                ],
+            )
+            .await;
+            Self {
+                clock,
+                peer,
+                out,
+                driver,
+            }
         }
 
         /// The connection sends its first ping, and the test has read it.
         async fn pinged(&mut self) -> Vec<u8> {
             let ping = super::PING_INTERVAL.as_millis() as u64;
             self.clock.manual().unwrap().advance(ping - 250);
-            armed(&self.clock, &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)]).await;
+            armed(
+                &self.clock,
+                &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)],
+            )
+            .await;
             self.clock.manual().unwrap().advance(250);
             let sent = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
@@ -7425,21 +9357,35 @@ mod tests {
         /// the time it answers a ping of the peer's that follows.
         async fn answered(&mut self, ping: Vec<u8>) {
             use super::Message;
-            self.peer.send(Ok(Message::Pong(ping.into()))).await.unwrap();
-            self.peer.send(Ok(Message::Ping(b"then".to_vec().into()))).await.unwrap();
+            self.peer
+                .send(Ok(Message::Pong(ping.into())))
+                .await
+                .unwrap();
+            self.peer
+                .send(Ok(Message::Ping(b"then".to_vec().into())))
+                .await
+                .unwrap();
             let taken = tokio::time::timeout(Duration::from_secs(2), async {
-                while !matches!(self.out.recv().await, Some(Message::Pong(payload)) if payload.as_ref() == b"then") {}
+                while !matches!(self.out.recv().await, Some(Message::Pong(payload)) if payload.as_ref() == b"then")
+                {
+                }
             });
             taken.await.expect("the connection answered no ping");
         }
 
         /// The connection ends and the device connects again. Returns the
         /// receipts its next connection writes, up to the one for `last`.
-        async fn reconnected(self, rt: &Shared, local: Arc<super::LocalIdentity>, last: &str) -> Vec<(String, String)> {
+        async fn reconnected(
+            self,
+            rt: &Shared,
+            local: Arc<super::LocalIdentity>,
+            last: &str,
+        ) -> Vec<(String, String)> {
             drop(self.peer);
             self.driver.await.unwrap();
             up_as(rt, 2);
-            let (task, mut out) = drive_test_generation(rt, local, new_work(rt), 2, futures_util::stream::pending());
+            let (task, mut out) =
+                drive_test_generation(rt, local, new_work(rt), 2, futures_util::stream::pending());
             let written = written_receipts(&mut out, last).await;
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -7458,7 +9404,10 @@ mod tests {
         let ping = first.pinged().await;
         first.answered(ping).await;
         owe(&rt, "not-answered", "read").await;
-        assert_eq!(written_receipts(&mut first.out, "not-answered").await.len(), 1);
+        assert_eq!(
+            written_receipts(&mut first.out, "not-answered").await.len(),
+            1
+        );
         let written = first.reconnected(&rt, local, "not-answered").await;
         assert_eq!(written, [("not-answered".to_string(), "read".to_string())]);
         std::fs::remove_dir_all(temp).unwrap();
@@ -7472,10 +9421,18 @@ mod tests {
         // The answer to the ping says nothing about the receipt.
         let ping = first.pinged().await;
         owe(&rt, "behind-the-ping", "read").await;
-        assert_eq!(written_receipts(&mut first.out, "behind-the-ping").await.len(), 1);
+        assert_eq!(
+            written_receipts(&mut first.out, "behind-the-ping")
+                .await
+                .len(),
+            1
+        );
         first.answered(ping).await;
         let written = first.reconnected(&rt, local, "behind-the-ping").await;
-        assert_eq!(written, [("behind-the-ping".to_string(), "read".to_string())]);
+        assert_eq!(
+            written,
+            [("behind-the-ping".to_string(), "read".to_string())]
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -7486,11 +9443,18 @@ mod tests {
         // The connection in use takes one frame into its inbox and writes
         // nothing: nothing reads the inbox.
         let (stuck, mut unread) = tokio::sync::mpsc::channel(1);
-        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(stuck);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get_mut(TEST_LINK)
+            .connection
+            .writer = Some(stuck);
         owe(&rt, "taken", "read").await;
         owe(&rt, "not-final", "delivered").await;
-        let finals: Vec<String> =
-            (2..crate::intercom::link::RECEIPTS_HELD).map(|n| format!("final-{n}")).collect();
+        let finals: Vec<String> = (2..crate::intercom::link::RECEIPTS_HELD)
+            .map(|n| format!("final-{n}"))
+            .collect();
         for message in &finals {
             owe(&rt, message, "read").await;
         }
@@ -7500,11 +9464,23 @@ mod tests {
         teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
         owe(&rt, "last", "read").await;
         up_as(&rt, 2);
-        let (task, mut out) = drive_test_generation(&rt, local, new_work(&rt), 2, futures_util::stream::pending());
+        let (task, mut out) = drive_test_generation(
+            &rt,
+            local,
+            new_work(&rt),
+            2,
+            futures_util::stream::pending(),
+        );
         let written = written_receipts(&mut out, "last").await;
-        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
-        let expected: Vec<&str> =
-            ["taken"].into_iter().chain(finals.iter().map(String::as_str)).chain(["last"]).collect();
+        let messages: Vec<&str> = written
+            .iter()
+            .map(|(message, _)| message.as_str())
+            .collect();
+        let expected: Vec<&str> = ["taken"]
+            .into_iter()
+            .chain(finals.iter().map(String::as_str))
+            .chain(["last"])
+            .collect();
         assert_eq!(messages, expected);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
@@ -7518,7 +9494,11 @@ mod tests {
         let mut hold = |message: &str, status: &str| {
             let receipt = super::json!({"message_id":message,"from":"pi/target","status":status});
             let lost = receipts.hold(TEST_LINK, receipt, "root".into(), 0, None)?;
-            Some(format!("{} {}", lost["message_id"].as_str().unwrap(), lost["status"].as_str().unwrap()))
+            Some(format!(
+                "{} {}",
+                lost["message_id"].as_str().unwrap(),
+                lost["status"].as_str().unwrap()
+            ))
         };
         for n in 0..RECEIPTS_HELD {
             assert_eq!(hold(&format!("final-{n}"), "read"), None);
@@ -7530,8 +9510,10 @@ mod tests {
         let written: Vec<String> = std::iter::from_fn(|| receipts.take(TEST_LINK, "root", 1, None))
             .map(|receipt| receipt["message_id"].as_str().unwrap().to_string())
             .collect();
-        let expected: Vec<String> =
-            (1..RECEIPTS_HELD).map(|n| format!("final-{n}")).chain(["late".to_string()]).collect();
+        let expected: Vec<String> = (1..RECEIPTS_HELD)
+            .map(|n| format!("final-{n}"))
+            .chain(["late".to_string()])
+            .collect();
         assert_eq!(written, expected);
     }
 
@@ -7544,7 +9526,9 @@ mod tests {
         let (told, mut heard) = tokio::sync::mpsc::channel(8);
         {
             let mut state = rt.state.lock().unwrap();
-            state.admit("mid", "claude/origin", "pi/target", true, rt.clock.now_ms()).unwrap();
+            state
+                .admit("mid", "claude/origin", "pi/target", true, rt.clock.now_ms())
+                .unwrap();
             let delivery = state.messages.get_mut("mid").unwrap();
             delivery.outbound_link = Some(TEST_LINK);
             delivery.reply_link = Some(TEST_LINK);
@@ -7569,7 +9553,17 @@ mod tests {
         let filler = || super::json!({"type":"error"});
         let stream = fill_inbox_then_send(rt.clone(), filler());
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
-        let writer = wait_for(|| rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.clone()).await;
+        let writer = wait_for(|| {
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get(TEST_LINK)
+                .connection
+                .writer
+                .clone()
+        })
+        .await;
         // The socket is not read: the connection stops with frames left in
         // its inbox. Once that is full, a receipt has to wait.
         let mut made = 0;
@@ -7594,7 +9588,13 @@ mod tests {
     async fn a_receipt_is_written_only_in_the_mesh_its_message_came_in() {
         let linked_in = |rt: &Shared, root: &str| {
             up(rt);
-            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.mesh_root = root.into();
+            rt.state
+                .lock()
+                .unwrap()
+                .links
+                .get_mut(TEST_LINK)
+                .connection
+                .mesh_root = root.into();
         };
         // The device is in another mesh when it connects again.
         let (rt, local, temp) = root_runtime();
@@ -7602,7 +9602,10 @@ mod tests {
         owe(&rt, "in-the-first", "read").await;
         linked_in(&rt, "second-mesh");
         let written = receipts_written_at_start(&rt, local).await;
-        assert!(written.is_empty(), "a receipt went to a device of another mesh: {written:?}");
+        assert!(
+            written.is_empty(),
+            "a receipt went to a device of another mesh: {written:?}"
+        );
         std::fs::remove_dir_all(temp).unwrap();
         // This machine left its mesh meanwhile, and is in it again.
         let (rt, local, temp) = root_runtime();
@@ -7611,21 +9614,45 @@ mod tests {
         super::set_inactive(&rt, "no mesh identity");
         linked_in(&rt, "first-mesh");
         let written = receipts_written_at_start(&rt, local).await;
-        assert!(written.is_empty(), "a receipt outlasted the mesh it was held in: {written:?}");
+        assert!(
+            written.is_empty(),
+            "a receipt outlasted the mesh it was held in: {written:?}"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test]
     async fn a_message_id_longer_than_a_receipt_may_carry_is_refused_for_a_webhook_too() {
         let mut rt = runtime();
-        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
-            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
-            relay_plaintext: false,
-        });
+        Arc::get_mut(&mut rt)
+            .unwrap()
+            .cfg
+            .endpoints
+            .push(crate::intercom::config::Endpoint {
+                name: "hook".into(),
+                url: "http://127.0.0.1:1".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
+            });
         up(&rt);
-        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get_mut(TEST_LINK)
+            .connection
+            .writer = Some(tokio::sync::mpsc::channel(1).0);
         let send = super::json!({"type":"send","id":"long","message_id":"m".repeat(129),"to":"webhook/hook","body":"body"});
-        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries, &mut None).await;
+        let response = super::handle_mesh_send(
+            &rt,
+            TEST_LINK,
+            1,
+            &send,
+            &new_work(&rt).deliveries,
+            &mut None,
+        )
+        .await;
         assert_eq!(response["code"], "protocol", "{response}");
     }
 
@@ -7679,7 +9706,10 @@ mod tests {
         let hold_start = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let min_rtt_ms = hold_start.elapsed().as_millis() as u64;
-        in_tx.send(Ok(super::Message::Pong(ping_payload))).await.unwrap();
+        in_tx
+            .send(Ok(super::Message::Pong(ping_payload)))
+            .await
+            .unwrap();
         // Poll (bounded) until drive_session processes the Pong and records PeerLive.rtt_ms.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let rtt = loop {
@@ -7757,7 +9787,11 @@ mod tests {
         manual.advance(1);
         let ping_payload = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                match outgoing.recv().await.expect("socket closed before heartbeat ping") {
+                match outgoing
+                    .recv()
+                    .await
+                    .expect("socket closed before heartbeat ping")
+                {
                     super::Message::Ping(payload) => return payload,
                     _ => continue,
                 }
@@ -7779,7 +9813,11 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                match outgoing.recv().await.expect("socket closed before sync pong") {
+                match outgoing
+                    .recv()
+                    .await
+                    .expect("socket closed before sync pong")
+                {
                     super::Message::Pong(p) if p.as_ref() == b"sync" => return,
                     _ => continue,
                 }
@@ -7799,7 +9837,10 @@ mod tests {
 
         // Advance manual clock by 37ms and reply with matching Pong (seq=1).
         manual.advance(37);
-        in_tx.send(Ok(super::Message::Pong(ping_payload))).await.unwrap();
+        in_tx
+            .send(Ok(super::Message::Pong(ping_payload)))
+            .await
+            .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             if rt.state.lock().unwrap().mesh.peers[0].rtt_ms == Some(37)
@@ -7875,23 +9916,50 @@ mod tests {
             }));
             let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
             let manual = clock.manual().unwrap();
-            armed(&clock, &[("intercom-mesh-ping", ping), ("intercom-mesh-snapshot", 250)]).await;
+            armed(
+                &clock,
+                &[
+                    ("intercom-mesh-ping", ping),
+                    ("intercom-mesh-snapshot", 250),
+                ],
+            )
+            .await;
             manual.advance(ping - 250);
-            armed(&clock, &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)]).await;
+            armed(
+                &clock,
+                &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)],
+            )
+            .await;
             manual.advance(250);
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !matches!(outgoing.recv().await, Some(super::Message::Ping(_))) {}
             })
             .await
             .unwrap_or_else(|_| panic!("round {round}: no ping in the step it was due"));
-            armed(&clock, &[("intercom-mesh-pong", pong), ("intercom-mesh-snapshot", 250)]).await;
+            armed(
+                &clock,
+                &[
+                    ("intercom-mesh-pong", pong),
+                    ("intercom-mesh-snapshot", 250),
+                ],
+            )
+            .await;
             manual.advance(pong - 250);
-            armed(&clock, &[("intercom-mesh-pong", 250), ("intercom-mesh-snapshot", 250)]).await;
-            assert!(!driver.is_finished(), "round {round}: closed before the pong was overdue");
+            armed(
+                &clock,
+                &[("intercom-mesh-pong", 250), ("intercom-mesh-snapshot", 250)],
+            )
+            .await;
+            assert!(
+                !driver.is_finished(),
+                "round {round}: closed before the pong was overdue"
+            );
             manual.advance(250);
             tokio::time::timeout(Duration::from_secs(2), driver)
                 .await
-                .unwrap_or_else(|_| panic!("round {round}: link open after the step its pong was due"))
+                .unwrap_or_else(|_| {
+                    panic!("round {round}: link open after the step its pong was due")
+                })
                 .unwrap();
             std::fs::remove_dir_all(temp).unwrap();
         }
@@ -8037,16 +10105,22 @@ mod tests {
 
         wait_for(|| {
             let state = rt_a.state.lock().unwrap();
-            let b_ok = state.links.try_get(super::LinkId::Mesh(peer_id_b)).is_some_and(|l| {
-                state.mesh.peer_up(&peer_id_b)
-                    && state.mesh.admitted_members.contains(&peer_id_b)
-                    && l.connection.writer.is_some()
-            });
-            let c_ok = state.links.try_get(super::LinkId::Mesh(peer_id_c)).is_some_and(|l| {
-                state.mesh.peer_up(&peer_id_c)
-                    && state.mesh.admitted_members.contains(&peer_id_c)
-                    && l.connection.writer.is_some()
-            });
+            let b_ok = state
+                .links
+                .try_get(super::LinkId::Mesh(peer_id_b))
+                .is_some_and(|l| {
+                    state.mesh.peer_up(&peer_id_b)
+                        && state.mesh.admitted_members.contains(&peer_id_b)
+                        && l.connection.writer.is_some()
+                });
+            let c_ok = state
+                .links
+                .try_get(super::LinkId::Mesh(peer_id_c))
+                .is_some_and(|l| {
+                    state.mesh.peer_up(&peer_id_c)
+                        && state.mesh.admitted_members.contains(&peer_id_c)
+                        && l.connection.writer.is_some()
+                });
             (b_ok && c_ok).then_some(())
         })
         .await;
@@ -8055,14 +10129,20 @@ mod tests {
             super::transfer_root(&rt_a, &fp_b),
             super::transfer_root(&rt_a, &fp_c)
         );
-        assert!(res_b.is_ok() ^ res_c.is_ok(), "res_b={res_b:?} res_c={res_c:?}");
+        assert!(
+            res_b.is_ok() ^ res_c.is_ok(),
+            "res_b={res_b:?} res_c={res_c:?}"
+        );
 
         let root_flags: Vec<bool> = [&dir_a, &dir_b, &dir_c]
             .into_iter()
             .map(|d| matches!(super::load_mesh(d), super::MeshIdentity::Ready(m) if m.root.is_some()))
             .collect();
         let root_count = root_flags.iter().filter(|&&r| r).count();
-        assert_eq!(root_count, 1, "expected exactly 1 root on disk, got {root_flags:?}");
+        assert_eq!(
+            root_count, 1,
+            "expected exactly 1 root on disk, got {root_flags:?}"
+        );
 
         rt_a.stop.send(true).unwrap();
         rt_b.stop.send(true).unwrap();
@@ -8131,7 +10211,10 @@ mod tests {
                 );
 
                 // Case 2: peer replies with `root_transfer_ack`, wrong `v: 2`, `ok: true` -> must reject and keep root.
-                let push2 = rx.recv().await.expect("expected second root_transfer frame");
+                let push2 = rx
+                    .recv()
+                    .await
+                    .expect("expected second root_transfer frame");
                 let id2 = push2.value["id"].clone();
                 super::handle_rpc_reply(
                     &rt_a,
@@ -8238,7 +10321,10 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
-            matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)),
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
             "root_transfer frame must not be sent to a revoked target"
         );
         assert!(super::root_key_present(&dir_a));
@@ -8266,8 +10352,18 @@ mod tests {
             }
         });
         assert!(panicking.join().is_err() && rt.state.is_poisoned());
-        drop(super::SessionEnd { rt: rt.clone(), id: TEST_LINK, peer_id: TEST_PEER, fp: "trusted".into(), generation: 1, ended: false });
-        let state = rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(super::SessionEnd {
+            rt: rt.clone(),
+            id: TEST_LINK,
+            peer_id: TEST_PEER,
+            fp: "trusted".into(),
+            generation: 1,
+            ended: false,
+        });
+        let state = rt
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(!state.mesh.peer_up(&TEST_PEER), "the link is still listed");
     }
 
@@ -8277,22 +10373,35 @@ mod tests {
     /// mesh. The member dials `peers`, where `ROOT` stands for the root, and
     /// the address it dials the root at is returned: the root's port under
     /// a name, which is not what the root reports of itself.
-    async fn supervised_pair(peers: &[&str]) -> (Shared, Shared, String, std::path::PathBuf, [tokio::task::JoinHandle<()>; 2]) {
+    async fn supervised_pair(
+        peers: &[&str],
+    ) -> (
+        Shared,
+        Shared,
+        String,
+        std::path::PathBuf,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
         let (mut root_rt, _, temp) = root_runtime();
         Arc::get_mut(&mut root_rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
-            listen: Some("127.0.0.1:0".into()), ..Default::default()
+            listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
         });
         first_member(&root_rt, &temp);
         let mut peer_rt = runtime();
         let peer_cfg = &mut Arc::get_mut(&mut peer_rt).unwrap().cfg;
         peer_cfg.state_dir = temp.join("peer");
-        peer_cfg.mesh = Some(crate::intercom::config::MeshConfig { listen: Some(String::new()), ..Default::default() });
+        peer_cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some(String::new()),
+            ..Default::default()
+        });
         let root_task = tokio::spawn(super::supervise(root_rt.clone()));
         let bound: std::net::SocketAddr = bound_address(&root_rt).await.parse().unwrap();
         let addr = format!("localhost:{}", bound.port());
         for peer in peers {
             let at = if *peer == "ROOT" { addr.as_str() } else { peer };
-            super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", at, "lan", 1).unwrap();
+            super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", at, "lan", 1)
+                .unwrap();
         }
         let peer_task = tokio::spawn(super::supervise(peer_rt.clone()));
         (root_rt, peer_rt, addr, temp, [root_task, peer_task])
@@ -8312,32 +10421,58 @@ mod tests {
         let on_record = || {
             let book = super::super::peers::load_peers(&peer_rt.cfg.state_dir);
             let from_link = |addr: &str| {
-                book.peers.iter().flat_map(|peer| &peer.addresses).any(|at| at.addr == addr && at.source == "handshake")
+                book.peers
+                    .iter()
+                    .flat_map(|peer| &peer.addresses)
+                    .any(|at| at.addr == addr && at.source == "handshake")
             };
             (from_link(dialled) && from_link(&reported)).then_some(())
         };
         wait_for(on_record).await;
     }
 
-    async fn stop_pair(rts: [&Shared; 2], tasks: [tokio::task::JoinHandle<()>; 2], temp: std::path::PathBuf) {
+    async fn stop_pair(
+        rts: [&Shared; 2],
+        tasks: [tokio::task::JoinHandle<()>; 2],
+        temp: std::path::PathBuf,
+    ) {
         for rt in rts {
             rt.stop.send(true).unwrap();
         }
         for task in tasks {
-            tokio::time::timeout(Duration::from_secs(5), task).await.expect("the mesh loop did not stop").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the mesh loop did not stop")
+                .unwrap();
         }
         std::fs::remove_dir_all(temp).unwrap();
     }
 
     /// The one link of `rt`, and a request written to its connection in use
     /// that waits for its reply.
-    fn written_request(rt: &Shared) -> ([u8; 32], super::Arbitration, tokio::sync::oneshot::Receiver<super::Value>) {
+    fn written_request(
+        rt: &Shared,
+    ) -> (
+        [u8; 32],
+        super::Arbitration,
+        tokio::sync::oneshot::Receiver<super::Value>,
+    ) {
         let mut state = rt.state.lock().unwrap();
-        let (peer_id, row) = state.mesh.arbitration.iter().next().map(|(peer_id, row)| (*peer_id, row.clone())).unwrap();
+        let (peer_id, row) = state
+            .mesh
+            .arbitration
+            .iter()
+            .next()
+            .map(|(peer_id, row)| (*peer_id, row.clone()))
+            .unwrap();
         let (reply, waiter) = tokio::sync::oneshot::channel();
         let connection = &mut state.links.get_mut(row.id).connection;
-        connection.pending.insert((row.generation, "written".into()), reply);
-        connection.written.insert((row.generation, "written".into()));
+        connection
+            .pending
+            .insert((row.generation, "written".into()), reply);
+        connection
+            .written
+            .insert((row.generation, "written".into()));
         (peer_id, row, waiter)
     }
 
@@ -8362,18 +10497,33 @@ mod tests {
         let ended = || {
             let state = peer_rt.state.lock().unwrap();
             let mesh = &state.mesh;
-            (mesh.arbitration.is_empty() && mesh.live_sockets == 0 && mesh.mesh_links == 0 && mesh.peers.is_empty())
-                .then_some(())
+            (mesh.arbitration.is_empty()
+                && mesh.live_sockets == 0
+                && mesh.mesh_links == 0
+                && mesh.peers.is_empty())
+            .then_some(())
         };
-        if tokio::time::timeout(Duration::from_secs(2), wait_for(ended)).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(2), wait_for(ended))
+            .await
+            .is_err()
+        {
             let state = peer_rt.state.lock().unwrap();
-            let rows: Vec<_> = state.mesh.peers.iter().map(|row| format!("{} {}", row.address, row.state)).collect();
+            let rows: Vec<_> = state
+                .mesh
+                .peers
+                .iter()
+                .map(|row| format!("{} {}", row.address, row.state))
+                .collect();
             panic!(
                 "the link outlived its dialer: {} links, {} sockets, rows {rows:?}",
-                state.mesh.arbitration.len(), state.mesh.live_sockets
+                state.mesh.arbitration.len(),
+                state.mesh.live_sockets
             );
         }
-        assert_eq!(waiter.try_recv().expect("the request was left waiting")["code"], "unknown");
+        assert_eq!(
+            waiter.try_recv().expect("the request was left waiting")["code"],
+            "unknown"
+        );
         stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 
@@ -8393,7 +10543,14 @@ mod tests {
             super::supersede(&mut state, dialled.id);
             let generation = state.mesh.allocate_generation();
             let direction = super::Direction::Inbound;
-            state.mesh.arbitration.insert(peer_id, super::Arbitration { generation, direction, ..dialled.clone() });
+            state.mesh.arbitration.insert(
+                peer_id,
+                super::Arbitration {
+                    generation,
+                    direction,
+                    ..dialled.clone()
+                },
+            );
             let connection = &mut state.links.get_mut(dialled.id).connection;
             connection.generation = generation;
             connection.writer = Some(in_use);
@@ -8403,18 +10560,31 @@ mod tests {
         let standing = || {
             let state = peer_rt.state.lock().unwrap();
             let connection = &state.links.get(dialled.id).connection;
-            (connection.draining, state.mesh.arbitration[&peer_id].generation, state.mesh.live_sockets)
+            (
+                connection.draining,
+                state.mesh.arbitration[&peer_id].generation,
+                state.mesh.live_sockets,
+            )
         };
         assert_eq!(standing(), (Some(dialled.generation), newer, 1));
 
         forget_address(&peer_rt, &addr);
         let unread = || standing().0.is_none().then_some(());
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), wait_for(unread)).await.is_ok(),
+            tokio::time::timeout(Duration::from_secs(2), wait_for(unread))
+                .await
+                .is_ok(),
             "the replaced connection is still listed as read, with its dialer stopped"
         );
-        assert_eq!(standing(), (None, newer, 1), "the connection in use was touched");
-        assert_eq!(waiter.try_recv().expect("the request was left waiting")["code"], "unknown");
+        assert_eq!(
+            standing(),
+            (None, newer, 1),
+            "the connection in use was touched"
+        );
+        assert_eq!(
+            waiter.try_recv().expect("the request was left waiting")["code"],
+            "unknown"
+        );
         stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 
@@ -8427,7 +10597,12 @@ mod tests {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at_silent = silent.local_addr().unwrap().to_string();
         let (taken, dials) = std::sync::mpsc::channel();
-        std::thread::spawn(move || silent.incoming().flatten().try_for_each(|dial| taken.send(dial)));
+        std::thread::spawn(move || {
+            silent
+                .incoming()
+                .flatten()
+                .try_for_each(|dial| taken.send(dial))
+        });
         let closed = |mut dial: std::net::TcpStream| {
             dial.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut hello = Vec::new();
@@ -8435,24 +10610,41 @@ mod tests {
         };
         let (root_rt, peer_rt, _, temp, tasks) = supervised_pair(&[&at_silent]).await;
         let rows = || -> Vec<String> {
-            peer_rt.state.lock().unwrap().mesh.peers.iter().map(|row| format!("{} {}", row.address, row.state)).collect()
+            peer_rt
+                .state
+                .lock()
+                .unwrap()
+                .mesh
+                .peers
+                .iter()
+                .map(|row| format!("{} {}", row.address, row.state))
+                .collect()
         };
         let connecting = [format!("{at_silent} connecting")];
 
-        let dial = dials.recv_timeout(Duration::from_secs(5)).expect("the address was never dialled");
+        let dial = dials
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the address was never dialled");
         assert_eq!(rows(), connecting);
         forget_address(&peer_rt, &at_silent);
         wait_for(|| rows().is_empty().then_some(())).await;
         assert!(closed(dial), "the dial was left open");
 
-        super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", &at_silent, "lan", 2).unwrap();
+        super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", &at_silent, "lan", 2)
+            .unwrap();
         peer_rt.state.lock().unwrap().mesh.peers_wake.notify_one();
-        let dial = dials.recv_timeout(Duration::from_secs(5)).expect("the address was never dialled again");
+        let dial = dials
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the address was never dialled again");
         assert_eq!(rows(), connecting);
         std::fs::remove_dir_all(peer_rt.cfg.state_dir.join("mesh")).unwrap();
         wait_for(|| (peer_rt.state.lock().unwrap().mesh.state == "inactive").then_some(())).await;
         assert!(closed(dial), "the dial was left open");
-        assert_eq!(rows(), [format!("{at_silent} disconnected")], "nothing is dialled while the mesh is inactive");
+        assert_eq!(
+            rows(),
+            [format!("{at_silent} disconnected")],
+            "nothing is dialled while the mesh is inactive"
+        );
         stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 }

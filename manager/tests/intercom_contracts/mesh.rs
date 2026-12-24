@@ -1,12 +1,16 @@
 use super::*;
-use serde_json::json;
 use pi_famulus::intercom::config::Config;
-use pi_famulus::intercom::mesh::commands::{create, invite, invite_with_options, join, leave, revoke};
+use pi_famulus::intercom::mesh::commands::{
+    create, invite, invite_with_options, join, leave, revoke,
+};
 use pi_famulus::intercom::mesh::handshake::{accept, dial, LocalIdentity};
-use pi_famulus::intercom::mesh::identity::{fingerprint, load_issued, load_mesh, CredentialKind, MeshIdentity};
+use pi_famulus::intercom::mesh::identity::{
+    fingerprint, load_issued, load_mesh, CredentialKind, MeshIdentity,
+};
 use pi_famulus::intercom::mesh::{
     DRAIN_GRACE_MS, FIRST_BYTE_MS, PING_INTERVAL_MS, PONG_WAIT_MS, PRE_ADMISSION_LIMIT,
 };
+use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -39,11 +43,22 @@ fn redeem_member(root: &Fixture, member: &Fixture) {
     let first = ready_mesh(member);
     let credential = RootAuthority::load(&root.root.join("state/mesh"))
         .unwrap()
-        .admit_first(first.presentation.as_bytes(), first.device.spki(), 0, 7 * 86_400_000)
+        .admit_first(
+            first.presentation.as_bytes(),
+            first.device.spki(),
+            0,
+            7 * 86_400_000,
+        )
         .unwrap();
     install_own_member(
-        &first.dir, &first.root_spki, first.device.spki(), credential.as_bytes(), 0, 0,
-    ).unwrap();
+        &first.dir,
+        &first.root_spki,
+        first.device.spki(),
+        credential.as_bytes(),
+        0,
+        0,
+    )
+    .unwrap();
 }
 
 pub(crate) fn join_from(root: &Fixture, member: &Fixture, name: &str) {
@@ -87,9 +102,11 @@ pub(crate) fn wait_peer_state(fixture: &Fixture, needle: &str) {
             .unwrap_or_default();
         if (needle == "disconnected"
             && status["mesh"]["liveSockets"] == 0
-            && peers
-                .iter()
-                .all(|peer| !peer["state"].as_str().is_some_and(|s| s.starts_with("connected"))))
+            && peers.iter().all(|peer| {
+                !peer["state"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("connected"))
+            }))
             || peers.iter().any(|peer| {
                 peer["state"]
                     .as_str()
@@ -283,7 +300,11 @@ fn mesh_new_session_is_published_during_steady_send_traffic() {
         }));
         leaf.let_pass(250);
         root.let_pass(250);
-        if leaf.sessions().iter().any(|row| row["id"] == "pi/late-session") {
+        if leaf
+            .sessions()
+            .iter()
+            .any(|row| row["id"] == "pi/late-session")
+        {
             return;
         }
     }
@@ -340,8 +361,17 @@ fn mesh_first_contact_with_root_becomes_member_without_dropping_the_link() {
     assert_eq!(status["messaging"]["name"], "leaf", "{status}");
     assert_eq!(status["messaging"]["connected_peers"], 1, "{status}");
     let bridge = daemon_status(&leaf);
-    for removed in ["relay", "relay_error", "relay_retry_at", "relay_conflicts", "server"] {
-        assert!(bridge.get(removed).is_none(), "legacy status field {removed}: {bridge}");
+    for removed in [
+        "relay",
+        "relay_error",
+        "relay_retry_at",
+        "relay_conflicts",
+        "server",
+    ] {
+        assert!(
+            bridge.get(removed).is_none(),
+            "legacy status field {removed}: {bridge}"
+        );
     }
     assert!(bridge["mesh"].get("legacyRelay").is_none(), "{bridge}");
     assert!(
@@ -375,7 +405,11 @@ fn mesh_empty_authenticated_name_falls_back_to_fingerprint() {
     let mut connection = dial_on(&rt, peer_identity, &addr, 0).unwrap();
     rt.block_on(advertise_pi(&mut connection, "pi/fallback"));
     wait_listed(&root, "pi/fallback");
-    let row = root.sessions().into_iter().find(|row| row["id"] == "pi/fallback").unwrap();
+    let row = root
+        .sessions()
+        .into_iter()
+        .find(|row| row["id"] == "pi/fallback")
+        .unwrap();
     assert_eq!(row["machine_name"], &fp[..8], "{row}");
     assert_eq!(row["machine_id"], &fp[..8], "{row}");
 }
@@ -394,8 +428,14 @@ fn mesh_upgraded_first_socket_outlives_the_invite() {
     let rt = mesh_rt();
     let mut peer = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
     rt.block_on(async {
-        let upgrade = tokio::time::timeout(TIMEOUT, peer.read_text()).await.unwrap().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&upgrade).unwrap()["type"], "credential");
+        let upgrade = tokio::time::timeout(TIMEOUT, peer.read_text())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&upgrade).unwrap()["type"],
+            "credential"
+        );
     });
     wait_peer_state(&root, "connected");
     super::common::clock_request(
@@ -406,9 +446,14 @@ fn mesh_upgraded_first_socket_outlives_the_invite() {
     // remember the expiry of what it issued, on this very socket.
     rt.block_on(async {
         let status = async {
-            peer.send_text(&json!({"type":"status","id":"after-invite"}).to_string()).await.unwrap();
+            peer.send_text(&json!({"type":"status","id":"after-invite"}).to_string())
+                .await
+                .unwrap();
             loop {
-                let text = peer.read_text().await.expect("upgraded socket closed at the old invite deadline");
+                let text = peer
+                    .read_text()
+                    .await
+                    .expect("upgraded socket closed at the old invite deadline");
                 let value: Value = serde_json::from_str(&text).unwrap();
                 if value["id"] == "after-invite" {
                     assert_eq!(value["type"], "status", "{value}");
@@ -427,7 +472,9 @@ fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
     let original = Fixture::new();
     let other = Fixture::new();
     provision_root(&root, "rooty");
-    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0)
+        .unwrap()
+        .stdout;
     for (fixture, name) in [(&original, "original"), (&other, "other")] {
         fs::create_dir_all(fixture.root.join("state")).unwrap();
         join(&mesh_home(fixture), &token, Some(name), 0).unwrap();
@@ -438,9 +485,13 @@ fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
     let rt = mesh_rt();
     let local = local_identity(&original);
     let credential_on = |now| {
-        let mut conn = dial_on(&rt, local.clone(), &addr, now).expect("original First could not reconnect");
+        let mut conn =
+            dial_on(&rt, local.clone(), &addr, now).expect("original First could not reconnect");
         rt.block_on(async {
-            let text = tokio::time::timeout(TIMEOUT, conn.read_text()).await.unwrap().unwrap();
+            let text = tokio::time::timeout(TIMEOUT, conn.read_text())
+                .await
+                .unwrap()
+                .unwrap();
             let frame: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(frame["type"], "credential", "{frame}");
             frame["credential"].as_str().unwrap().to_owned()
@@ -452,7 +503,10 @@ fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
     assert_eq!(ready_mesh(&original).kind, CredentialKind::First);
     root.let_pass(1_000);
     let retry_credential = credential_on(1_000);
-    assert_eq!(retry_credential, original_credential, "retry changed the signed Member or its expiry");
+    assert_eq!(
+        retry_credential, original_credential,
+        "retry changed the signed Member or its expiry"
+    );
     assert!(dial_on(&rt, local_identity(&other), &addr, 1_000).is_err());
 
     let fp = fingerprint(local.device_spki());
@@ -461,7 +515,10 @@ fn mesh_lost_first_upgrade_retries_only_for_the_original_device() {
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
     root.start();
     assert_eq!(wait_listening(&root), addr);
-    assert!(dial_on(&rt, local, &addr, 0).is_err(), "revoked original device retried its invite");
+    assert!(
+        dial_on(&rt, local, &addr, 0).is_err(),
+        "revoked original device retried its invite"
+    );
     wait_root_handshake_log(&root, "inbound handshake: Revoked");
     assert!(no_connected_link(&root));
 }
@@ -493,12 +550,22 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     let before = ready_mesh(&leaf);
     assert_eq!(before.kind, CredentialKind::Member);
     let clock_status = |fixture: &Fixture| {
-        super::common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}))
-            ["now_ms"].as_u64().unwrap()
+        super::common::clock_request(
+            &fixture.root.join("manager"),
+            json!({"type":"clock_status"}),
+        )["now_ms"]
+            .as_u64()
+            .unwrap()
     };
-    assert!(clock_status(&leaf) < before.not_after, "member must still be valid when root stops");
+    assert!(
+        clock_status(&leaf) < before.not_after,
+        "member must still be valid when root stops"
+    );
     root.stop();
-    assert!(TcpStream::connect(&addr_root).is_err(), "root listener is still up");
+    assert!(
+        TcpStream::connect(&addr_root).is_err(),
+        "root listener is still up"
+    );
     wait_peer_state(&leaf, "backoff");
 
     let restart_ms = before.not_after + 5 * 60_000 + 2_000;
@@ -508,10 +575,16 @@ fn mesh_expired_members_recover_when_the_root_returns() {
         json!({"type":"clock_advance","ms":jump}),
     );
     assert_eq!(clock_status(&leaf), restart_ms);
-    assert_eq!(ready_mesh(&leaf).presentation.as_bytes(), before.presentation.as_bytes(),
-        "leaf unexpectedly renewed while the root was stopped");
+    assert_eq!(
+        ready_mesh(&leaf).presentation.as_bytes(),
+        before.presentation.as_bytes(),
+        "leaf unexpectedly renewed while the root was stopped"
+    );
     assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
-    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())],
+    );
     let mut root_peer = root.plugin("root-session", "idle");
     let deadline = leaf.deadline(Duration::from_secs(10));
     loop {
@@ -589,12 +662,11 @@ fn mesh_root_does_not_redial_a_member_it_has_just_renewed() {
     root.stop();
     wait_peer_state(&leaf, "backoff");
     let restart_ms = before.not_after + 5 * 60_000 + 2_000;
-    let leaf_now = super::common::clock_request(
-        &leaf.root.join("manager"),
-        json!({"type":"clock_status"}),
-    )["now_ms"]
-        .as_u64()
-        .unwrap();
+    let leaf_now =
+        super::common::clock_request(&leaf.root.join("manager"), json!({"type":"clock_status"}))
+            ["now_ms"]
+            .as_u64()
+            .unwrap();
     super::common::clock_request(
         &leaf.root.join("manager"),
         json!({"type":"clock_advance","ms":restart_ms.checked_sub(leaf_now).unwrap()}),
@@ -605,16 +677,24 @@ fn mesh_root_does_not_redial_a_member_it_has_just_renewed() {
     loop {
         let status = daemon_status(&leaf);
         if status["mesh"]["peers"].as_array().is_some_and(|peers| {
-            peers.iter().any(|peer| peer["retryAt"].as_u64().is_some_and(|at| at > restart_ms))
+            peers
+                .iter()
+                .any(|peer| peer["retryAt"].as_u64().is_some_and(|at| at > restart_ms))
         }) {
             break;
         }
-        assert!(Instant::now() < parked, "member never went back to waiting: {status}");
+        assert!(
+            Instant::now() < parked,
+            "member never went back to waiting: {status}"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
     let leaf_handshakes = daemon_status(&leaf)["mesh"]["handshakes"].as_u64().unwrap();
-    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_TEST_CLOCK_START_MS", &restart_ms.to_string())],
+    );
     wait_peer_state_wall(&root, "connected");
     wait_peer_state_wall(&leaf, "connected");
     wait_arbitration_settled(&leaf, &root);
@@ -731,7 +811,6 @@ fn mesh_leave_after_install_tears_the_mesh_down() {
     loop {
         let status = daemon_status(&leaf);
         if status["mesh"]["state"] != "active" && status["mesh"]["liveSockets"] == 0 {
-
             break;
         }
         assert!(deadline.alive(), "leave did not stop mesh: {status}");
@@ -765,18 +844,24 @@ fn mesh_first_member_install_does_not_restart_messaging() {
                 break;
             }
         }
-        assert!(deadline.alive(), "never became member: {}", daemon_status(&leaf));
+        assert!(
+            deadline.alive(),
+            "never became member: {}",
+            daemon_status(&leaf)
+        );
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
     leaf.let_pass(1_000);
     root.let_pass(1_000);
     let after = daemon_status(&leaf);
-    assert_eq!(after["mesh"]["handshakes"], handshakes, "{before} -> {after}");
+    assert_eq!(
+        after["mesh"]["handshakes"], handshakes,
+        "{before} -> {after}"
+    );
     assert_eq!(after["mesh"]["liveSockets"], sockets, "{before} -> {after}");
     assert_eq!(
-        after["mesh"]["liveGenerations"],
-        generations,
+        after["mesh"]["liveGenerations"], generations,
         "{before} -> {after}"
     );
     assert_eq!(after["mesh"]["liveSockets"], 1, "{after}");
@@ -809,7 +894,10 @@ fn mesh_leave_during_self_install_still_tears_the_mesh_down() {
         if status["mesh"]["state"] != "active" && status["mesh"]["liveSockets"] == 0 {
             break;
         }
-        assert!(deadline.alive(), "leave during install did not stop mesh: {status}");
+        assert!(
+            deadline.alive(),
+            "leave during install did not stop mesh: {status}"
+        );
         leaf.tick_within(&deadline);
     }
 }
@@ -1017,7 +1105,10 @@ fn established_peers_do_not_consume_pending_source_slots() {
     for peer in &peers {
         let mut link = dial_on(&rt, local_identity(peer), &addr, 0).unwrap();
         rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), link.read_text()).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(3), link.read_text())
+                .await
+                .unwrap()
+                .unwrap();
         });
         links.push(link);
     }
@@ -1029,7 +1120,9 @@ fn mesh_revoked_invite_never_opens_a_routable_root_session() {
     let mut root = Fixture::new();
     let member = Fixture::new();
     provision_root(&root, "rooty");
-    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0)
+        .unwrap()
+        .stdout;
     fs::create_dir_all(member.root.join("state")).unwrap();
     join(&mesh_home(&member), &token, Some("member"), 0).unwrap();
     let first = ready_mesh(&member);
@@ -1040,8 +1133,12 @@ fn mesh_revoked_invite_never_opens_a_routable_root_session() {
         0,
     )
     .unwrap();
-    let invite_id: String = verified.invite_id.unwrap().iter()
-        .map(|byte| format!("{byte:02x}")).collect();
+    let invite_id: String = verified
+        .invite_id
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     revoke(&mesh_home(&root), None, Some(&invite_id)).unwrap();
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
@@ -1051,7 +1148,10 @@ fn mesh_revoked_invite_never_opens_a_routable_root_session() {
         let first_frame = rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(2), established.read_text()).await
         });
-        assert!(matches!(first_frame, Ok(Err(_))), "revoked invite became live: {first_frame:?}");
+        assert!(
+            matches!(first_frame, Ok(Err(_))),
+            "revoked invite became live: {first_frame:?}"
+        );
     }
     assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 0);
 }
@@ -1062,7 +1162,9 @@ fn redeemed_invite_does_not_open_live_access_for_another_device() {
     let peer = Fixture::new();
     let other = Fixture::new();
     provision_root(&root, "rooty");
-    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0)
+        .unwrap()
+        .stdout;
     for (fixture, name) in [(&peer, "peer"), (&other, "other")] {
         fs::create_dir_all(fixture.root.join("state")).unwrap();
         join(&mesh_home(fixture), &token, Some(name), 0).unwrap();
@@ -1120,7 +1222,10 @@ fn wait_root_handshake_log(root: &Fixture, expected: &str) {
         if logs.contains(expected) {
             return;
         }
-        assert!(deadline.alive(), "missing {expected:?} in root handshake logs:\n{logs}");
+        assert!(
+            deadline.alive(),
+            "missing {expected:?} in root handshake logs:\n{logs}"
+        );
         root.tick_within(&deadline);
     }
 }
@@ -1135,7 +1240,10 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
     let bind = reserve_addr();
     let addr = bind.local_addr().unwrap();
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
-    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    configure_mesh(
+        &root,
+        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
     leaf.start();
     assert_eq!(wait_listening(&leaf), addr.to_string());
     root.start();
@@ -1156,7 +1264,10 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
     wait_peer_state(&root, "connected");
 
     let reply = caller.call(json!({"op":"status","machine":"leaf"}));
-    assert!(reply["ok"] == true, "replacement must uniquely route by name: {reply}");
+    assert!(
+        reply["ok"] == true,
+        "replacement must uniquely route by name: {reply}"
+    );
     assert!(caller.ok(json!({"op":"status","machine":new}))["report"].is_object());
     let retired = caller.call(json!({"op":"status","machine":old}));
     assert!(retired.to_string().contains("unknown machine"), "{retired}");
@@ -1177,7 +1288,10 @@ fn mesh_revoking_an_active_device_closes_its_socket() {
     let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
-    configure_mesh(&leaf, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
     root.start();
     assert_eq!(wait_listening(&root), addr);
     leaf.start();
@@ -1190,7 +1304,9 @@ fn mesh_revoking_an_active_device_closes_its_socket() {
     let deadline = root.deadline(Duration::from_secs(15));
     loop {
         let status = daemon_status(&root);
-        if status["mesh"]["liveSockets"] == 0 && status["mesh"]["listener"] == format!("listening {addr}") {
+        if status["mesh"]["liveSockets"] == 0
+            && status["mesh"]["listener"] == format!("listening {addr}")
+        {
             break;
         }
         assert!(
@@ -1255,7 +1371,10 @@ fn mesh_revoked_device_is_omitted_from_later_bundles() {
             }
         }
     });
-    assert!(saw_non_revoked_member, "no bundle advertising the newly issued member");
+    assert!(
+        saw_non_revoked_member,
+        "no bundle advertising the newly issued member"
+    );
 }
 
 #[test]
@@ -1274,9 +1393,24 @@ fn mesh_presentation_for_another_member_does_not_extend_this_link() {
     let member_ttl = 1_000;
     // A redeemed First now gets the Member's signed expiry. Give A a genuinely
     // short Member lease so this test still isolates the foreign presentation.
-    let member = RootAuthority::load(&root.root.join("state/mesh")).unwrap()
-        .admit_first(first.presentation.as_bytes(), first.device.spki(), 0, member_ttl).unwrap();
-    install_own_member(&first.dir, &first.root_spki, first.device.spki(), member.as_bytes(), 0, 0).unwrap();
+    let member = RootAuthority::load(&root.root.join("state/mesh"))
+        .unwrap()
+        .admit_first(
+            first.presentation.as_bytes(),
+            first.device.spki(),
+            0,
+            member_ttl,
+        )
+        .unwrap();
+    install_own_member(
+        &first.dir,
+        &first.root_spki,
+        first.device.spki(),
+        member.as_bytes(),
+        0,
+        0,
+    )
+    .unwrap();
     assert_eq!(ready_mesh(&a).not_after, member_ttl);
     join_from(&root, &b, "b");
     redeem_member(&root, &b);
@@ -1300,7 +1434,11 @@ fn mesh_presentation_for_another_member_does_not_extend_this_link() {
         if daemon_status(&root)["mesh"]["liveSockets"] == 2 {
             break;
         }
-        assert!(deadline.alive(), "A never admitted: {}", daemon_status(&root));
+        assert!(
+            deadline.alive(),
+            "A never admitted: {}",
+            daemon_status(&root)
+        );
         root.tick_within(&deadline);
     }
     rt.block_on(async {
@@ -1325,9 +1463,12 @@ fn mesh_presentation_for_another_member_does_not_extend_this_link() {
         });
         advanced += step;
     }
-    let sockets = daemon_status(&root)["mesh"]["liveSockets"].as_u64().unwrap_or(0);
+    let sockets = daemon_status(&root)["mesh"]["liveSockets"]
+        .as_u64()
+        .unwrap_or(0);
     assert_eq!(
-        sockets, 1,
+        sockets,
+        1,
         "foreign Member presentation extended A past its own not_after+skew: {}",
         daemon_status(&root)
     );
@@ -1366,7 +1507,10 @@ fn mesh_expired_member_still_dials() {
     let deadline = leaf.deadline(Duration::from_secs(15));
     loop {
         let status = daemon_status(&leaf);
-        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
+        let peers = status["mesh"]["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let dialing = peers.iter().any(|peer| {
             let state = peer["state"].as_str().unwrap_or("");
             state.contains("connect") || state.contains("backoff") || state.contains("renew")
@@ -1374,10 +1518,7 @@ fn mesh_expired_member_still_dials() {
         if status["mesh"]["state"] == "active" && dialing {
             return;
         }
-        assert!(
-            deadline.alive(),
-            "expired member stopped dialing: {status}"
-        );
+        assert!(deadline.alive(), "expired member stopped dialing: {status}");
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
@@ -1512,7 +1653,8 @@ fn mesh_idle_watch_survives_link_drop_and_notices_keep_subscription_id() {
     root.let_pass(500);
     leaf.let_pass(500);
     assert_eq!(
-        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect()
+            .ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed",
         "replacing the mesh generation must not terminate an acked watch"
     );
@@ -1633,7 +1775,9 @@ fn mesh_idle_notice_before_ack_keeps_terminal_state_and_exact_subscription() {
             .await
             .unwrap();
     });
-    let subscribed = rx.recv_timeout(Duration::from_secs(8)).expect("subscribe hung");
+    let subscribed = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("subscribe hung");
     send_thread.join().unwrap();
     assert_eq!(subscribed["status"], "idle", "{subscribed}");
     assert_eq!(subscribed["subscription_id"], sub_id, "{subscribed}");
@@ -1675,7 +1819,8 @@ fn mesh_idle_mismatched_origin_target_watcher_or_uuid_never_consumes_the_watch()
     leaf.let_pass(500);
     watcher.no_event();
     assert_eq!(
-        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect()
+            .ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed"
     );
 }
@@ -1754,7 +1899,9 @@ fn mesh_webhook_row_with_unsigned_plaintext_marker_is_dropped() {
     });
     root.let_pass(500);
     assert!(
-        root.sessions().iter().all(|row| row["id"] != "webhook/hook"),
+        root.sessions()
+            .iter()
+            .all(|row| row["id"] != "webhook/hook"),
         "unsigned webhook row listed: {:?}",
         root.sessions()
     );
@@ -1840,7 +1987,9 @@ fn mesh_send_to_peer_webhook_posts_on_the_host_and_marks_last_hop() {
     }));
     assert_eq!(sent["status"], "accepted", "{sent}");
     assert_eq!(sent["last_hop"], "unencrypted", "{sent}");
-    let posted = rx.recv_timeout(Duration::from_secs(5)).expect("host never POSTed");
+    let posted = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("host never POSTed");
     assert!(posted.contains("from-leaf"), "{posted}");
     assert!(!posted.contains("attacker"), "{posted}");
     assert!(!posted.contains("127.0.0.1:1/evil"), "{posted}");
@@ -1859,7 +2008,9 @@ fn mesh_bare_webhook_name_stays_local_and_label_reaches_the_peer() {
     join_from(&root, &leaf, "leaf");
     configure_mesh(
         &root,
-        &format!("[[endpoint]]\nname = 'hook'\nurl = '{root_url}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+        &format!(
+            "[[endpoint]]\nname = 'hook'\nurl = '{root_url}'\n[mesh]\nlisten = '127.0.0.1:0'\n"
+        ),
     );
     root.start();
     let addr = wait_listening(&root);
@@ -1876,12 +2027,16 @@ fn mesh_bare_webhook_name_stays_local_and_label_reaches_the_peer() {
     let mut sender = leaf.plugin("sender", "idle");
     let local = sender.ok(json!({"op":"send","to":"webhook/hook","body":"local-hop"}));
     assert_eq!(local["status"], "delivered", "{local}");
-    let local_post = leaf_rx.recv_timeout(Duration::from_secs(5)).expect("local POST");
+    let local_post = leaf_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("local POST");
     assert!(local_post.contains("local-hop"), "{local_post}");
     let remote = sender.ok(json!({"op":"send","to":"webhook/hook@rooty","body":"peer-hop"}));
     assert_eq!(remote["status"], "accepted", "{remote}");
     assert_eq!(remote["last_hop"], "unencrypted", "{remote}");
-    let remote_post = root_rx.recv_timeout(Duration::from_secs(5)).expect("peer POST");
+    let remote_post = root_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("peer POST");
     assert!(remote_post.contains("peer-hop"), "{remote_post}");
 }
 
@@ -1895,14 +2050,18 @@ fn mesh_remote_status_redacts_token_and_key_material() {
     let report = &reply["report"];
     assert!(report.is_object(), "{reply}");
     assert!(
-        report.get("mcp_token_file").is_none_or(|v| v.as_str() == Some("")),
+        report
+            .get("mcp_token_file")
+            .is_none_or(|v| v.as_str() == Some("")),
         "mcp token path leaked: {report}"
     );
     if let Some(fields) = report.as_object() {
         for (key, value) in fields {
             let lower = key.to_ascii_lowercase();
             assert!(
-                !(lower.contains("presentation") || lower.contains("pk8") || lower.contains("credential")),
+                !(lower.contains("presentation")
+                    || lower.contains("pk8")
+                    || lower.contains("credential")),
                 "key material leaked as {key}: {value}"
             );
         }
@@ -1996,14 +2155,16 @@ fn mesh_idle_notice_while_link_is_down_is_delivered_after_reconnect() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        daemon_status(&root)["mesh"]["liveSockets"], 0,
+        daemon_status(&root)["mesh"]["liveSockets"],
+        0,
         "target still had a writer: {}",
         daemon_status(&root)
     );
     target.register("root-session", "idle", &["read_receipts", "idle_state_v1"]);
     root.let_pass(IDLE_SETTLED_MS);
     assert_eq!(
-        daemon_status(&root)["mesh"]["liveSockets"], 0,
+        daemon_status(&root)["mesh"]["liveSockets"],
+        0,
         "watcher resumed before complete_idle: {}",
         daemon_status(&root)
     );
@@ -2064,7 +2225,8 @@ fn mesh_idle_notice_mismatch(from: &str, watcher_id: &str, sub: Option<&str>) {
     leaf.let_pass(500);
     watcher.no_event();
     assert_eq!(
-        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect()
+            .ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed"
     );
 }
@@ -2112,9 +2274,15 @@ fn mesh_idle_notice_that_matches_no_watch_is_logged_once_per_burst_with_an_escap
         rt.block_on(async {
             established.send_text(&notice(first, None)).await.unwrap();
             for n in 0..30 {
-                established.send_text(&notice(&format!("flood-{n}"), None)).await.unwrap();
+                established
+                    .send_text(&notice(&format!("flood-{n}"), None))
+                    .await
+                    .unwrap();
             }
-            established.send_text(&notice("the-last-one", Some(last))).await.unwrap();
+            established
+                .send_text(&notice("the-last-one", Some(last)))
+                .await
+                .unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2146,7 +2314,10 @@ fn mesh_idle_notice_that_matches_no_watch_is_logged_once_per_burst_with_an_escap
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(
         lines[1],
-        format!(r#"intercom mesh: "leaf": idle notice "{}" matches no watch"#, "x".repeat(64))
+        format!(
+            r#"intercom mesh: "leaf": idle notice "{}" matches no watch"#,
+            "x".repeat(64)
+        )
     );
     let log = root.manager_log();
     assert!(!log.contains("TEXT-THAT-MUST-NOT-BE-LOGGED"), "{log}");
@@ -2191,7 +2362,8 @@ fn mesh_third_member_idle_frame(kind: &str) {
     leaf.let_pass(500);
     watcher.no_event();
     assert_eq!(
-        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect()
+            .ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed",
         "{kind} from a third member completed the A-B watch"
     );
@@ -2273,7 +2445,8 @@ fn mesh_idle_notice_on_watch_link(from: &str, watcher_id: &str) {
     assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
     watcher.no_event();
     assert_eq!(
-        root.connect().ok(json!({"op":"idle_status","subscription_id":sub_id}))["status"],
+        root.connect()
+            .ok(json!({"op":"idle_status","subscription_id":sub_id}))["status"],
         "subscribed"
     );
 }
@@ -2330,7 +2503,9 @@ fn mesh_claimed_origin_machine_cannot_close_another_peers_workspace() {
     join_from(&root, &b, "b");
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     let path = root.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
     let addr = wait_listening(&root);
@@ -2384,7 +2559,9 @@ fn mesh_herdr_remote_messages_refuse_reaches_no_host_bytes() {
     join_from(&root, &leaf, "leaf");
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     let path = root.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
     let addr = wait_listening(&root);
@@ -2423,7 +2600,9 @@ fn mesh_host_remote_messages_refuse_rejects_every_remote_operation() {
         "remote_messages = 'refuse'\n[mesh]\nlisten = '127.0.0.1:0'\n",
     );
     let path = root.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
     let addr = wait_listening(&root);
@@ -2461,7 +2640,10 @@ fn mesh_host_remote_messages_refuse_rejects_every_remote_operation() {
     root.let_pass(500);
     target.no_event();
     let deadline = Instant::now() + Duration::from_millis(400);
-    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    while let Ok(request) = herdr
+        .requests
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
         let method = request["method"].as_str().unwrap_or("");
         assert!(
             ![
@@ -2491,7 +2673,9 @@ fn mesh_host_refuses_non_agent_sessions_as_not_a_local_agent() {
         "[[endpoint]]\nname = 'hook'\nurl = 'http://127.0.0.1:9'\n[mesh]\nlisten = '127.0.0.1:0'\n",
     );
     let path = root.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", &herdr_path)]);
     let addr = wait_listening(&root);
@@ -2519,7 +2703,10 @@ fn mesh_host_refuses_non_agent_sessions_as_not_a_local_agent() {
         );
     });
     let deadline = Instant::now() + Duration::from_millis(400);
-    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    while let Ok(request) = herdr
+        .requests
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
         assert_ne!(
             request["method"], "agent.send_keys",
             "non-agent op reached Herdr: {request}"
@@ -2552,7 +2739,9 @@ fn mesh_webhook_frame_url_and_secret_are_ignored() {
             .unwrap();
         let _ = established.read_text().await;
     });
-    let posted = rx.recv_timeout(Duration::from_secs(5)).expect("host never POSTed");
+    let posted = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("host never POSTed");
     assert!(posted.contains("from-frame"), "{posted}");
     assert!(!posted.contains("attacker"), "{posted}");
     assert!(!posted.contains("127.0.0.1:1/evil"), "{posted}");
@@ -2561,7 +2750,10 @@ fn mesh_webhook_frame_url_and_secret_are_ignored() {
 #[test]
 fn mesh_webhook_replayed_message_id_does_not_post_twice() {
     webhook_replay_case(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "delivered");
-    webhook_replay_case(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", "dropped");
+    webhook_replay_case(
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+        "dropped",
+    );
 }
 
 fn webhook_replay_case(response: &'static [u8], expected: &str) {
@@ -2623,7 +2815,10 @@ fn webhook_replay_case(response: &'static [u8], expected: &str) {
     });
     let first = rx.recv_timeout(Duration::from_secs(5)).expect("first POST");
     assert!(first.contains("once"), "{first}");
-    assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "replay POSTed again");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "replay POSTed again"
+    );
 }
 
 #[test]
@@ -2653,27 +2848,37 @@ fn mesh_webhook_in_flight_survives_link_drop() {
     redeem_member(&root, &leaf);
     configure_mesh(
         &root,
-        &format!("[[endpoint]]\nname = 'hook'\nurl = 'http://{addr}'\n[mesh]\nlisten = '127.0.0.1:0'\n"),
+        &format!(
+            "[[endpoint]]\nname = 'hook'\nurl = 'http://{addr}'\n[mesh]\nlisten = '127.0.0.1:0'\n"
+        ),
     );
     root.start();
     let listen = wait_listening(&root);
     let rt = mesh_rt();
     let mut first = dial_on(&rt, local_identity(&leaf), &listen, 0).unwrap();
-    let request = |id| json!({
-        "type":"send","id":id,"message_id":"in-flight","to":"webhook/hook","body":"one POST",
-    }).to_string();
+    let request = |id| {
+        json!({
+            "type":"send","id":id,"message_id":"in-flight","to":"webhook/hook","body":"one POST",
+        })
+        .to_string()
+    };
     let started = Instant::now();
     rt.block_on(async {
         first.send_text(&request("first")).await.unwrap();
         let ack = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let frame: Value = serde_json::from_str(&first.read_text().await.unwrap()).unwrap();
-                assert_ne!(frame["type"], "receipt", "receipt preceded the ACK: {frame}");
+                assert_ne!(
+                    frame["type"], "receipt",
+                    "receipt preceded the ACK: {frame}"
+                );
                 if frame["id"] == "first" {
                     break frame;
                 }
             }
-        }).await.expect("accepted ACK must arrive while the HTTP response is held");
+        })
+        .await
+        .expect("accepted ACK must arrive while the HTTP response is held");
         assert_eq!(ack["status"], "accepted", "{ack}");
         assert_eq!(ack["last_hop"], "unencrypted", "{ack}");
     });
@@ -2688,26 +2893,36 @@ fn mesh_webhook_in_flight_survives_link_drop() {
     // The replacement snapshot proves its writer is published before the
     // original POST completes. No replay is needed to receive the result.
     rt.block_on(async {
-        let snapshot: Value = serde_json::from_str(&tokio::time::timeout(
-            Duration::from_secs(3), second.read_text(),
-        ).await.unwrap().unwrap()).unwrap();
+        let snapshot: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(3), second.read_text())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
     });
     release.send(()).unwrap();
     rt.block_on(async {
         let receipt = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                let frame: Value = serde_json::from_str(&second.read_text().await.unwrap()).unwrap();
+                let frame: Value =
+                    serde_json::from_str(&second.read_text().await.unwrap()).unwrap();
                 if frame["type"] == "receipt" {
                     break frame;
                 }
             }
-        }).await.expect("accepted work lost its final receipt after reconnect");
+        })
+        .await
+        .expect("accepted work lost its final receipt after reconnect");
         assert_eq!(receipt["message_id"], "in-flight", "{receipt}");
         assert_eq!(receipt["from"], "webhook/hook", "{receipt}");
         assert_eq!(receipt["status"], "delivered", "{receipt}");
     });
-    assert!(posted_rx.recv_timeout(Duration::from_millis(400)).is_err(), "accepted webhook posted again");
+    assert!(
+        posted_rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "accepted webhook posted again"
+    );
 }
 
 #[test]
@@ -2732,10 +2947,16 @@ fn mesh_remote_status_omits_mcp_token_file_while_mcp_is_running() {
     let local = daemon_status(&root);
     assert_eq!(local["mcp_status"], "running", "{local}");
     let token_file = local["mcp_token_file"].as_str().unwrap_or_default();
-    assert!(!token_file.is_empty(), "mcp token file missing locally: {local}");
+    assert!(
+        !token_file.is_empty(),
+        "mcp token file missing locally: {local}"
+    );
     let reply = leaf.connect().ok(json!({"op":"status","machine":"rooty"}));
     let report = &reply["report"];
-    assert!(report.get("mcp_token_file").is_none(), "mcp token path leaked: {report}");
+    assert!(
+        report.get("mcp_token_file").is_none(),
+        "mcp token path leaked: {report}"
+    );
 }
 
 #[test]
@@ -2749,8 +2970,8 @@ fn mesh_unknown_machine_name_is_an_error() {
 }
 
 fn manager_conn(fixture: &Fixture) -> super::common::Conn {
-    let stream = super::common::Transport::connect(&fixture.root.join("manager"))
-        .expect("manager socket");
+    let stream =
+        super::common::Transport::connect(&fixture.root.join("manager")).expect("manager socket");
     let mut conn = super::common::Conn::new(stream);
     conn.hello_cli();
     conn
@@ -2794,10 +3015,8 @@ fn leaf_with_a_peer_in_backoff(more: &str) -> (Fixture, Fixture, TcpListener) {
     // messaging_reconnect cannot lose the wakeup or step the frozen clock.
     let armed_by = Instant::now() + TIMEOUT;
     loop {
-        let status = common::clock_request(
-            &leaf.root.join("manager"),
-            json!({"type":"clock_status"}),
-        );
+        let status =
+            common::clock_request(&leaf.root.join("manager"), json!({"type":"clock_status"}));
         if status["pending"].as_array().is_some_and(|pending| {
             pending
                 .iter()
@@ -2821,7 +3040,10 @@ fn mesh_reconnect_skips_dial_backoff() {
     // Reconnect resets the jitter range, so both retryAt values can be identical.
     let mut conn = manager_conn(&leaf);
     conn.request_ok(json!({"type":"messaging_reconnect"}));
-    expect_dial(&listener, "reconnect did not skip backoff without a clock advance");
+    expect_dial(
+        &listener,
+        "reconnect did not skip backoff without a clock advance",
+    );
 }
 
 /// What `pi-famulus mesh reconnect` printed and how it ended.
@@ -2845,9 +3067,16 @@ fn mesh_reconnect_command_redials_a_peer_in_backoff_and_says_so() {
 
     assert_eq!(
         reconnect_command(&leaf),
-        (Some(0), "reconnect requested for 1 mesh peer (0 connected)\n".into(), String::new())
+        (
+            Some(0),
+            "reconnect requested for 1 mesh peer (0 connected)\n".into(),
+            String::new()
+        )
     );
-    expect_dial(&listener, "the command did not redial the peer in backoff without a clock advance");
+    expect_dial(
+        &listener,
+        "the command did not redial the peer in backoff without a clock advance",
+    );
 }
 
 /// Peers, and a relay section the daemon cannot read (here a pin that is no
@@ -2855,8 +3084,9 @@ fn mesh_reconnect_command_redials_a_peer_in_backoff_and_says_so() {
 /// line says that the relay is not part of it and why.
 #[test]
 fn mesh_reconnect_command_redials_peers_and_reports_a_misconfigured_relay() {
-    let (leaf, _root, listener) =
-        leaf_with_a_peer_in_backoff("[relay]\nurl = 'wss://127.0.0.1:1/relay/v1'\nkey = 'bad-pin'\n");
+    let (leaf, _root, listener) = leaf_with_a_peer_in_backoff(
+        "[relay]\nurl = 'wss://127.0.0.1:1/relay/v1'\nkey = 'bad-pin'\n",
+    );
     assert_eq!(
         reconnect_command(&leaf),
         (
@@ -2867,7 +3097,10 @@ fn mesh_reconnect_command_redials_peers_and_reports_a_misconfigured_relay() {
             String::new()
         )
     );
-    expect_dial(&listener, "the command did not redial the peer beside a misconfigured relay");
+    expect_dial(
+        &listener,
+        "the command did not redial the peer beside a misconfigured relay",
+    );
 }
 
 /// A configured relay is part of what the command reconnects and reports,
@@ -2906,7 +3139,8 @@ fn mesh_reconnect_command_with_no_peer_and_no_relay_says_there_is_nothing_to_rec
         (
             Some(1),
             String::new(),
-            "pi-famulus: nothing to reconnect: no mesh peer to dial and no relay is configured\n".into()
+            "pi-famulus: nothing to reconnect: no mesh peer to dial and no relay is configured\n"
+                .into()
         )
     );
 }
@@ -2920,7 +3154,10 @@ fn mesh_reconnect_refused_when_local_only_or_inactive() {
     let mut conn = manager_conn(&local);
     let reply = conn.request(json!({"type":"messaging_reconnect"}));
     assert_eq!(reply["ok"], false, "{reply}");
-    assert!(!reply["error"]["message"].as_str().unwrap_or("").is_empty(), "{reply}");
+    assert!(
+        !reply["error"]["message"].as_str().unwrap_or("").is_empty(),
+        "{reply}"
+    );
 
     let mut inactive = Fixture::new();
     configure_mesh(&inactive, "[mesh]\nlisten = '127.0.0.1:0'\n");
@@ -3063,7 +3300,9 @@ fn mesh_isolate_peer_machines_blocks_remote_idle_before_subscribe_bytes() {
                     let frame: Value = serde_json::from_str(&text).unwrap();
                     assert_ne!(frame["type"], "idle_subscribe", "{frame}");
                 }
-                Ok(Err(error)) => panic!("raw peer closed while checking for idle_subscribe: {error}"),
+                Ok(Err(error)) => {
+                    panic!("raw peer closed while checking for idle_subscribe: {error}")
+                }
                 Err(_) => break,
             }
         }
@@ -3213,15 +3452,21 @@ fn mesh_late_local_read_survives_inbound_peer_disconnect() {
     let mid = uuid::Uuid::new_v4().to_string();
     rt.block_on(async {
         advertise_pi(&mut inbound, "pi/leaf").await;
-        inbound.send_text(
-            &json!({"type":"send","id":"send-one","message_id":mid,
+        inbound
+            .send_text(
+                &json!({"type":"send","id":"send-one","message_id":mid,
                 "to":"pi/target","body":"read after disconnect","reply_to":"pi/leaf",
                 "created_at_ms":0,"expires_at_ms":100_000})
-            .to_string(),
-        ).await.unwrap();
+                .to_string(),
+            )
+            .await
+            .unwrap();
     });
     let delivered = target.event_stepping(&root, "deliver", 5_000);
-    assert!(delivered["message_id"].as_str().unwrap().starts_with("remote-"));
+    assert!(delivered["message_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("remote-"));
 
     drop(inbound);
     let deadline = root.deadline(TIMEOUT);
@@ -3271,7 +3516,10 @@ impl CutLink {
         before_start(&root);
         // The leaf dials the root at the address it is configured with.
         let at_root = reserve_addr().local_addr().unwrap().to_string();
-        configure_mesh(&root, &format!("{root_config}[mesh]\nlisten = '{at_root}'\n"));
+        configure_mesh(
+            &root,
+            &format!("{root_config}[mesh]\nlisten = '{at_root}'\n"),
+        );
         start(&mut root);
         wait_listening(&root);
         configure_mesh(
@@ -3283,7 +3531,15 @@ impl CutLink {
         wait_peer_state(&root, "connected");
         let leaf_pid = daemon_status(&leaf)["pid"].as_u64().unwrap() as u32;
         let as_leaf = local_identity(&leaf);
-        (root, leaf, Self { at_root, leaf_pid, as_leaf })
+        (
+            root,
+            leaf,
+            Self {
+                at_root,
+                leaf_pid,
+                as_leaf,
+            },
+        )
     }
 
     /// Leave the root with a connection to the leaf that nobody reads, as a
@@ -3295,7 +3551,9 @@ impl CutLink {
         let mut stand_in = dial_on(&rt, self.as_leaf.clone(), &self.at_root, 0).unwrap();
         super::common::kill_pid(self.leaf_pid, libc::SIGSTOP);
         // The root writes its sessions to the connection it now uses.
-        rt.block_on(read_frame(&mut stand_in, |frame| frame["type"] == "snapshot"));
+        rt.block_on(read_frame(&mut stand_in, |frame| {
+            frame["type"] == "snapshot"
+        }));
         (stand_in, rt)
     }
 
@@ -3340,7 +3598,11 @@ impl CutLink {
 /// The sending session is shown `status` for its message: `message_status`
 /// reports it, and the receipt has been pushed to the session.
 fn sender_is_shown(leaf: &Fixture, sender: &mut Peer, mid: &Value, status: &str) {
-    let recorded = || leaf.connect().ok(json!({"op":"message_status","message_id":mid}))["status"].clone();
+    let recorded = || {
+        leaf.connect()
+            .ok(json!({"op":"message_status","message_id":mid}))["status"]
+            .clone()
+    };
     let deadline = leaf.deadline(TIMEOUT);
     while recorded() != status {
         assert!(
@@ -3363,16 +3625,25 @@ fn sender_is_shown_all(leaf: &Fixture, sender: &mut Peer, messages: &[Value], st
         let receipt = sender.event_stepping(leaf, "receipt", 5_000);
         assert_eq!(receipt["status"], status, "{receipt}");
         assert_eq!(
-            receipt["message_id"], *mid,
+            receipt["message_id"],
+            *mid,
             "the sender was shown {status} for {shown} of its {} messages, and then: {receipt}",
             messages.len()
         );
     }
     let last = messages.last().unwrap();
-    let recorded = || leaf.connect().ok(json!({"op":"message_status","message_id":last}))["status"].clone();
+    let recorded = || {
+        leaf.connect()
+            .ok(json!({"op":"message_status","message_id":last}))["status"]
+            .clone()
+    };
     let deadline = leaf.deadline(TIMEOUT);
     while recorded() != status {
-        assert!(deadline.alive(), "the sender's last message is recorded as {}", recorded());
+        assert!(
+            deadline.alive(),
+            "the sender's last message is recorded as {}",
+            recorded()
+        );
         leaf.tick_within(&deadline);
     }
 }
@@ -3390,7 +3661,8 @@ fn mesh_read_receipt_reaches_the_sender_after_the_link_was_replaced() {
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read after the link came back"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read after the link came back"}));
     assert_eq!(sent["status"], "accepted", "{sent}");
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
@@ -3407,14 +3679,18 @@ fn mesh_read_receipt_made_while_the_link_is_down_reaches_the_sender_after_reconn
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
     assert_eq!(sent["status"], "accepted", "{sent}");
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
 
     link.cut(&root);
     target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
-    assert!(link.is_down(&root), "the link came back before the target had read the message");
+    assert!(
+        link.is_down(&root),
+        "the link came back before the target had read the message"
+    );
     link.restore(&root, &leaf);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
 }
@@ -3423,25 +3699,39 @@ fn mesh_read_receipt_made_while_the_link_is_down_reaches_the_sender_after_reconn
 /// the message. The receipt waits for the session, which writes it.
 #[test]
 fn mesh_read_receipt_made_before_the_session_of_the_new_link_starts_reaches_the_sender() {
-    let (root, leaf, link) = CutLink::between_with("", |_| {}, |root| {
-        let hold = root.root.join("hold-session");
-        root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())]);
-    });
+    let (root, leaf, link) = CutLink::between_with(
+        "",
+        |_| {},
+        |root| {
+            let hold = root.root.join("hold-session");
+            root.start_with(
+                &[],
+                &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())],
+            );
+        },
+    );
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read before the session starts"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read before the session starts"}));
     assert_eq!(sent["status"], "accepted", "{sent}");
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
 
     link.cut(&root);
-    let (hold, held) = (root.root.join("hold-session"), root.root.join("hold-session.held"));
+    let (hold, held) = (
+        root.root.join("hold-session"),
+        root.root.join("hold-session.held"),
+    );
     fs::write(&hold, b"").unwrap();
     link.restore(&root, &leaf);
     let deadline = Instant::now() + TIMEOUT;
     while !held.exists() {
-        assert!(Instant::now() < deadline, "the root never stopped before the session of the link");
+        assert!(
+            Instant::now() < deadline,
+            "the root never stopped before the session of the link"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
@@ -3486,11 +3776,14 @@ fn mesh_webhook_result_while_the_link_is_down_reaches_the_sender_after_reconnect
             let read = stream.read(&mut request).unwrap();
             posted.send(read).unwrap();
             let _ = held.recv_timeout(Duration::from_secs(30));
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     });
-    let (root, leaf, link) =
-        CutLink::between(&format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\n"), |_| {});
+    let (root, leaf, link) = CutLink::between(
+        &format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\n"),
+        |_| {},
+    );
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "webhook/hook");
     let mut send = |body: &str| {
@@ -3498,14 +3791,21 @@ fn mesh_webhook_result_while_the_link_is_down_reaches_the_sender_after_reconnect
         assert_eq!(sent["status"], "accepted", "{sent}");
         sent["message_id"].clone()
     };
-    let (first, second) = (send("answered while the link is down"), send("answered after it"));
-    let posted = |why: &str| assert!(posted_rx.recv_timeout(Duration::from_secs(10)).expect(why) > 0);
+    let (first, second) = (
+        send("answered while the link is down"),
+        send("answered after it"),
+    );
+    let posted =
+        |why: &str| assert!(posted_rx.recv_timeout(Duration::from_secs(10)).expect(why) > 0);
     posted("the root never posted the first message");
 
     link.cut(&root);
     release.send(()).unwrap();
     posted("the root never posted the second message");
-    assert!(link.is_down(&root), "the link came back before the endpoint had answered");
+    assert!(
+        link.is_down(&root),
+        "the link came back before the endpoint had answered"
+    );
     link.restore(&root, &leaf);
     sender_is_shown(&leaf, &mut sender, &first, "delivered");
     release.send(()).unwrap();
@@ -3528,15 +3828,22 @@ fn mesh_read_receipt_for_a_message_taken_without_the_ledger_reaches_the_sender_a
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
     assert_eq!(sent["status"], "accepted", "{sent}");
     let deliver = target.event_stepping(&root, "deliver", 5_000);
-    assert_eq!(deliver["message_id"], sent["message_id"], "the root used its ledger: {deliver}");
+    assert_eq!(
+        deliver["message_id"], sent["message_id"],
+        "the root used its ledger: {deliver}"
+    );
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
 
     link.cut(&root);
     target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
-    assert!(link.is_down(&root), "the link came back before the target had read the message");
+    assert!(
+        link.is_down(&root),
+        "the link came back before the target had read the message"
+    );
     link.restore(&root, &leaf);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
     drop(ledger_owner);
@@ -3562,7 +3869,10 @@ fn mesh_every_receipt_made_while_the_link_is_down_reaches_the_sender() {
     for message in &delivered {
         target.ok(json!({"op":"receipt","message_id":message,"status":"read"}));
     }
-    assert!(link.is_down(&root), "the link came back before the target had read the messages");
+    assert!(
+        link.is_down(&root),
+        "the link came back before the target had read the messages"
+    );
     link.restore(&root, &leaf);
     sender_is_shown_all(&leaf, &mut sender, &sent, "read");
 }
@@ -3573,7 +3883,8 @@ fn mesh_device_that_is_owed_a_receipt_is_not_a_machine_while_it_has_no_link() {
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
 
@@ -3582,7 +3893,10 @@ fn mesh_device_that_is_owed_a_receipt_is_not_a_machine_while_it_has_no_link() {
     // Once a minute the root names the devices its registry lists.
     root.let_pass(61_000);
     let (ok, stdout, stderr) = run_cli(&root, &["agents", "--machine", "leaf"]);
-    assert!(!ok && stdout.is_empty(), "the root lists sessions of a machine it has no link to: {stdout:?}");
+    assert!(
+        !ok && stdout.is_empty(),
+        "the root lists sessions of a machine it has no link to: {stdout:?}"
+    );
     assert!(stderr.contains("no machine named 'leaf'"), "{stderr}");
     link.restore(&root, &leaf);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
@@ -3594,7 +3908,8 @@ fn mesh_device_that_joins_again_is_reached_by_its_name_while_a_receipt_waits_for
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
 
@@ -3620,7 +3935,8 @@ fn mesh_device_that_joins_again_is_reached_by_its_name_while_a_receipt_waits_for
     leaf.let_pass(500);
     wait_listed_on(&root, "pi/again", &[&leaf]);
     assert_eq!(agents_on(&root, "leaf"), ["pi/again"]);
-    let asked = target.call(json!({"op":"send","to":"pi/again@leaf","body":"to the leaf by its name"}));
+    let asked =
+        target.call(json!({"op":"send","to":"pi/again@leaf","body":"to the leaf by its name"}));
     assert_eq!(asked["status"], "accepted", "{asked}");
 }
 
@@ -3630,7 +3946,8 @@ fn mesh_receipt_that_waited_ten_minutes_is_dropped() {
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
     // The sender is shown the status of a second message, and the link ends
@@ -3655,19 +3972,29 @@ fn mesh_receipt_that_waited_ten_minutes_is_dropped() {
     let again = sender.ok(json!({"op":"send","to":"pi/target","body":"after the link came back"}));
     target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &again["message_id"], "delivered");
-    let first = leaf.connect().ok(json!({"op":"message_status","message_id":sent["message_id"]}));
+    let first = leaf
+        .connect()
+        .ok(json!({"op":"message_status","message_id":sent["message_id"]}));
     assert_eq!(first["status"], "delivered", "{first}");
     // The root says which receipt went, and for which device.
-    let dropped = format!("dropped receipt \"read\" for message {:?} of device", sent["message_id"].as_str().unwrap());
+    let dropped = format!(
+        "dropped receipt \"read\" for message {:?} of device",
+        sent["message_id"].as_str().unwrap()
+    );
     let logged = root.manager_log();
     assert!(
-        logged.lines().any(|line| line.contains(&dropped) && line.contains("10 minutes")),
+        logged
+            .lines()
+            .any(|line| line.contains(&dropped) && line.contains("10 minutes")),
         "the root logged no dropped receipt: {logged}"
     );
     // The receipt the sender was shown went too. It was only kept in case
     // the leaf had not read it, and nothing is said of it.
     let shown = format!("{:?}", shown["message_id"].as_str().unwrap());
-    assert!(!logged.contains(&shown), "the root reports a receipt as dropped that the sender was shown: {logged}");
+    assert!(
+        !logged.contains(&shown),
+        "the root reports a receipt as dropped that the sender was shown: {logged}"
+    );
 }
 
 #[test]
@@ -3676,7 +4003,8 @@ fn mesh_read_receipt_written_to_a_link_that_had_failed_reaches_the_sender_after_
     let mut target = root.plugin("target", "idle");
     let mut sender = leaf.plugin("sender", "idle");
     listed_on_the_leaf(&root, &leaf, "pi/target");
-    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read on a link that had failed"}));
+    let sent =
+        sender.ok(json!({"op":"send","to":"pi/target","body":"read on a link that had failed"}));
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
 
@@ -3799,7 +4127,9 @@ fn mesh_early_receipt_before_ack_keeps_exact_message_id() {
     }
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let status = root.connect().ok(json!({"op":"message_status","message_id":mid}));
+        let status = root
+            .connect()
+            .ok(json!({"op":"message_status","message_id":mid}));
         if status["status"] == "held" {
             break;
         }
@@ -3889,7 +4219,10 @@ fn mesh_offline_configured_peer_is_unavailable_and_not_delivered_after_reconnect
     let live = leaf_peer.ok(json!({"op":"send","to":"pi/root-session","body":"new-send"}));
     assert_eq!(live["status"], "accepted", "{live}");
     let first = target.event_stepping(&root, "deliver", 5_000);
-    assert!(first["message_id"].as_str().unwrap().starts_with("remote-"), "offline send was replayed: {first}");
+    assert!(
+        first["message_id"].as_str().unwrap().starts_with("remote-"),
+        "offline send was replayed: {first}"
+    );
     assert_eq!(first["body"], "new-send");
     target.no_event();
 }
@@ -3927,14 +4260,14 @@ fn mesh_duplicate_device_names_get_fingerprint_suffix_and_bare_name_is_refused()
     let labels: Vec<String> = root
         .sessions()
         .into_iter()
-        .filter(|row| {
-            row["id"] == "pi/a-session" || row["id"] == "pi/b-session"
-        })
+        .filter(|row| row["id"] == "pi/a-session" || row["id"] == "pi/b-session")
         .map(|row| row["machine_id"].as_str().unwrap_or_default().to_string())
         .collect();
     assert_eq!(labels.len(), 2, "{labels:?}");
     assert!(
-        labels.iter().all(|label| label.starts_with("castle#") && label.len() == 15),
+        labels
+            .iter()
+            .all(|label| label.starts_with("castle#") && label.len() == 15),
         "expected castle#xxxxxxxx, got {labels:?}"
     );
     assert_ne!(labels[0], labels[1], "{labels:?}");
@@ -3954,9 +4287,16 @@ fn mesh_duplicate_device_names_get_fingerprint_suffix_and_bare_name_is_refused()
     ];
     for args in commands {
         let (ok, stdout, stderr) = run_cli(&root, args);
-        assert!(!ok && stdout.is_empty(), "{args:?}: stdout {stdout:?} stderr {stderr}");
+        assert!(
+            !ok && stdout.is_empty(),
+            "{args:?}: stdout {stdout:?} stderr {stderr}"
+        );
         assert!(stderr.contains("ambiguous"), "{args:?}: {stderr}");
-        assert_eq!(listed_machines(&stderr, "candidates: "), candidates, "{args:?}: {stderr}");
+        assert_eq!(
+            listed_machines(&stderr, "candidates: "),
+            candidates,
+            "{args:?}: {stderr}"
+        );
     }
     assert_eq!(agents_on(&root, &labels[0]), ["pi/a-session"]);
 }
@@ -4043,9 +4383,11 @@ fn mesh_remote_messages_refuse_sends_zero_bytes_keeps_local_delivery() {
     join_from(&root, &leaf, "leaf");
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     let path = root.root.join("client.toml");
-    let text = fs::read_to_string(&path)
-        .unwrap()
-        .replacen("[mesh]", "remote_messages = 'refuse'\n[mesh]", 1);
+    let text = fs::read_to_string(&path).unwrap().replacen(
+        "[mesh]",
+        "remote_messages = 'refuse'\n[mesh]",
+        1,
+    );
     fs::write(&path, text).unwrap();
     root.start();
     let addr = wait_listening(&root);
@@ -4209,7 +4551,10 @@ fn mesh_duplicate_delivery_is_injected_once() {
     });
     let first = target.event_stepping(&root, "deliver", 5_000);
     assert_eq!(first["body"], "once", "{first}");
-    assert!(first["message_id"].as_str().unwrap().starts_with("remote-"), "{first}");
+    assert!(
+        first["message_id"].as_str().unwrap().starts_with("remote-"),
+        "{first}"
+    );
     root.let_pass(1_000);
     target.no_event();
 }
@@ -4277,7 +4622,8 @@ async fn assert_no_mesh_send(peer: &mut pi_famulus::intercom::mesh::handshake::E
             let frame: Value = serde_json::from_str(&text).unwrap();
             assert_ne!(frame["type"], "send", "unexpected resend: {frame}");
         }
-    }).await;
+    })
+    .await;
 }
 
 fn dropped_after_write_case(advance_ms: u64, reconnect: bool) -> Value {
@@ -4429,7 +4775,9 @@ fn mesh_status_and_list_show_remote_sessions_with_machine_label() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|peer| peer["fingerprint"].as_str().is_some_and(|fp| fp.len() == 64)),
+            .any(|peer| peer["fingerprint"]
+                .as_str()
+                .is_some_and(|fp| fp.len() == 64)),
         "{status}"
     );
 }
@@ -4443,12 +4791,12 @@ fn mesh_status_report_does_not_reveal_the_mcp_token_location() {
     wait_listening(&root);
     let status = daemon_status(&root);
     let token_file = status["mcp_token_file"].as_str().unwrap_or_default();
+    assert!(token_file.is_empty(), "mcp token path leaked: {status}");
     assert!(
-        token_file.is_empty(),
-        "mcp token path leaked: {status}"
-    );
-    assert!(
-        status.get("mesh").and_then(|m| m.get("mcp_token_file")).is_none(),
+        status
+            .get("mesh")
+            .and_then(|m| m.get("mcp_token_file"))
+            .is_none(),
         "{status}"
     );
 }
@@ -4456,35 +4804,60 @@ fn mesh_status_report_does_not_reveal_the_mcp_token_location() {
 /// What `pi-famulus mesh status` prints for this machine.
 fn mesh_status_text(fixture: &Fixture) -> String {
     let out = fixture.run(&["mesh", "status"]);
-    assert!(out.status.success(), "mesh status failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mesh status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
 /// What `pi-famulus mesh status --json` prints for this machine.
 fn mesh_status_json(fixture: &Fixture) -> Value {
     let out = fixture.run(&["mesh", "status", "--json"]);
-    assert!(out.status.success(), "mesh status --json failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mesh status --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
 /// The per-address rows of `pi-famulus mesh status --json`.
 fn mesh_status_rows(fixture: &Fixture) -> Vec<Value> {
     let status = mesh_status_json(fixture);
-    status["peers"].as_array().cloned().unwrap_or_else(|| panic!("no peers array: {status}"))
+    status["peers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("no peers array: {status}"))
 }
 
 /// Record `addr` as a LAN beacon does: an address, and no word of whose it is.
 fn seen_on_lan(fixture: &Fixture, addr: &str) {
-    pi_famulus::intercom::mesh::peers::upsert_peer_addr(&fixture.root.join("state"), "", "", addr, "lan", 1).unwrap();
+    pi_famulus::intercom::mesh::peers::upsert_peer_addr(
+        &fixture.root.join("state"),
+        "",
+        "",
+        addr,
+        "lan",
+        1,
+    )
+    .unwrap();
 }
 
 /// The rows `mesh status` lists without a device name.
 fn unnamed_rows(text: &str) -> Vec<&str> {
-    text.lines().filter(|line| line.starts_with("  ") && line.trim_start().starts_with("- ")).collect()
+    text.lines()
+        .filter(|line| line.starts_with("  ") && line.trim_start().starts_with("- "))
+        .collect()
 }
 
 /// Poll `mesh status --json` on the wall clock until `settled` accepts its rows.
-fn wait_status_rows(fixture: &Fixture, why: &str, settled: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+fn wait_status_rows(
+    fixture: &Fixture,
+    why: &str,
+    settled: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let rows = mesh_status_rows(fixture);
@@ -4498,18 +4871,34 @@ fn wait_status_rows(fixture: &Fixture, why: &str, settled: impl Fn(&[Value]) -> 
 
 /// Record `addr` for the device `fp` as an earlier link to it did.
 fn recorded_for(fixture: &Fixture, fp: &str, name: &str, addr: &str) {
-    pi_famulus::intercom::mesh::peers::upsert_peer_addr(&fixture.root.join("state"), fp, name, addr, "handshake", 1).unwrap();
+    pi_famulus::intercom::mesh::peers::upsert_peer_addr(
+        &fixture.root.join("state"),
+        fp,
+        name,
+        addr,
+        "handshake",
+        1,
+    )
+    .unwrap();
 }
 
 /// The peer rows the daemon holds, as `mesh status --json` lists them.
 fn live_rows(fixture: &Fixture) -> Vec<Value> {
-    daemon_status(fixture)["mesh"]["peers"].as_array().cloned().unwrap_or_default()
+    daemon_status(fixture)["mesh"]["peers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Step the daemon clock until `reached` accepts the peer rows, for at most
 /// `budget_ms` of daemon time. A dial takes real time, not daemon time: the
 /// clock is held while one is under way, so the budget is not spent on it.
-fn step_until(fixture: &Fixture, budget_ms: u64, why: &str, reached: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+fn step_until(
+    fixture: &Fixture,
+    budget_ms: u64,
+    why: &str,
+    reached: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
     let hold = Instant::now() + TIMEOUT;
     let mut steps = budget_ms / 250;
     loop {
@@ -4553,24 +4942,45 @@ fn mesh_status_shows_a_peer_as_not_connected_after_its_link_ends() {
     // device does for every address it advertises.
     recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
     manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
-    let rows = wait_status_rows(&leaf, "the beacon's row never took the root's name", |rows| {
-        rows.iter().any(|row| row["address"] == "127.0.0.1:1" && row["name"] == "rooty")
-            && rows.iter().any(|row| row["state"] == "connected-inbound")
-    });
-    let named = rows.iter().position(|row| row["address"] == "127.0.0.1:1").unwrap();
-    let linked = rows.iter().position(|row| row["state"] == "connected-inbound").unwrap();
-    assert!(named < linked, "the row named later stands ahead of the linked one: {rows:?}");
+    let rows = wait_status_rows(
+        &leaf,
+        "the beacon's row never took the root's name",
+        |rows| {
+            rows.iter()
+                .any(|row| row["address"] == "127.0.0.1:1" && row["name"] == "rooty")
+                && rows.iter().any(|row| row["state"] == "connected-inbound")
+        },
+    );
+    let named = rows
+        .iter()
+        .position(|row| row["address"] == "127.0.0.1:1")
+        .unwrap();
+    let linked = rows
+        .iter()
+        .position(|row| row["state"] == "connected-inbound")
+        .unwrap();
+    assert!(
+        named < linked,
+        "the row named later stands ahead of the linked one: {rows:?}"
+    );
 
     root.stop();
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let (text, rows) = (mesh_status_text(&leaf), mesh_status_rows(&leaf));
         let listed_as_connected = text.contains("connected-")
-            || rows.iter().any(|row| row["state"].as_str().is_some_and(|state| state.starts_with("connected")));
+            || rows.iter().any(|row| {
+                row["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+            });
         if !listed_as_connected {
             break;
         }
-        assert!(Instant::now() < deadline, "rooty is gone and `mesh status` still lists it as connected:\n{text}");
+        assert!(
+            Instant::now() < deadline,
+            "rooty is gone and `mesh status` still lists it as connected:\n{text}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -4593,15 +5003,29 @@ impl Repointed {
     /// A name that leads nowhere until it is pointed at an address.
     fn nowhere() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let host = Self { address: listener.local_addr().unwrap().to_string(), target: Default::default(), passing: Default::default() };
+        let host = Self {
+            address: listener.local_addr().unwrap().to_string(),
+            target: Default::default(),
+            passing: Default::default(),
+        };
         let (target, passing) = (host.target.clone(), host.passing.clone());
         thread::spawn(move || {
             for inbound in listener.incoming().flatten() {
                 // Pointing nowhere: the connection is dropped at once.
-                let Some(to) = target.lock().unwrap().clone() else { continue };
-                let Ok(outbound) = TcpStream::connect(&to) else { continue };
-                passing.lock().unwrap().extend([inbound.try_clone().unwrap(), outbound.try_clone().unwrap()]);
-                for (mut from, mut into) in [(inbound.try_clone().unwrap(), outbound.try_clone().unwrap()), (outbound, inbound)] {
+                let Some(to) = target.lock().unwrap().clone() else {
+                    continue;
+                };
+                let Ok(outbound) = TcpStream::connect(&to) else {
+                    continue;
+                };
+                passing
+                    .lock()
+                    .unwrap()
+                    .extend([inbound.try_clone().unwrap(), outbound.try_clone().unwrap()]);
+                for (mut from, mut into) in [
+                    (inbound.try_clone().unwrap(), outbound.try_clone().unwrap()),
+                    (outbound, inbound),
+                ] {
                     thread::spawn(move || {
                         let _ = std::io::copy(&mut from, &mut into);
                         let _ = into.shutdown(std::net::Shutdown::Both);
@@ -4641,26 +5065,43 @@ fn mesh_peer_address_that_moves_to_another_device_is_dialled_again() {
     let host = Repointed::to(&at_alpha);
     configure_mesh(
         &leaf,
-        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n", host.address),
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n",
+            host.address
+        ),
     );
     leaf.start();
     wait_peer_state(&leaf, "connected");
     // alpha tells the leaf its own address, which the leaf records for it.
     wait_status_rows(&leaf, "alpha's own address was never recorded", |rows| {
         rows.iter().any(|row| {
-            row["all_addrs"].as_array().is_some_and(|addrs| addrs.iter().any(|a| a["addr"] == at_alpha.as_str()))
+            row["all_addrs"]
+                .as_array()
+                .is_some_and(|addrs| addrs.iter().any(|a| a["addr"] == at_alpha.as_str()))
         })
     });
     let linked = |rows: &[Value], name: &str| {
-        rows.iter().any(|row| row["name"] == name && row["state"].as_str().is_some_and(|state| state.starts_with("connected")))
+        rows.iter().any(|row| {
+            row["name"] == name
+                && row["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+        })
     };
 
     // The name stops answering and the link that went through it ends. The
     // leaf reaches alpha at alpha's own address instead.
     host.point_at(None);
-    step_until(&leaf, 60_000, "the leaf never linked to alpha at its own address", |rows| {
-        rows.iter().any(|row| row["address"] == at_alpha.as_str() && row["state"] == "connected-outbound")
-    });
+    step_until(
+        &leaf,
+        60_000,
+        "the leaf never linked to alpha at its own address",
+        |rows| {
+            rows.iter().any(|row| {
+                row["address"] == at_alpha.as_str() && row["state"] == "connected-outbound"
+            })
+        },
+    );
 
     // The name now leads to beta. Only a dial to it can find that out.
     host.point_at(Some(&at_beta));
@@ -4690,19 +5131,46 @@ fn mesh_status_folds_a_lan_address_into_the_device_that_answers_there() {
     wait_peer_state(&leaf, "connected");
 
     let rows = mesh_status_rows(&leaf);
-    let at_root: Vec<&Value> = rows.iter().filter(|row| row["address"] == addr.as_str()).collect();
-    assert_eq!(at_root.len(), 1, "the address that answered as rooty has one row, rooty's: {rows:?}");
+    let at_root: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["address"] == addr.as_str())
+        .collect();
+    assert_eq!(
+        at_root.len(),
+        1,
+        "the address that answered as rooty has one row, rooty's: {rows:?}"
+    );
     assert_eq!(at_root[0]["name"], "rooty", "{rows:?}");
-    assert!(at_root[0]["state"].as_str().unwrap().starts_with("connected"), "{rows:?}");
-    let unanswered: Vec<&Value> = rows.iter().filter(|row| row["address"] == "127.0.0.1:1").collect();
+    assert!(
+        at_root[0]["state"]
+            .as_str()
+            .unwrap()
+            .starts_with("connected"),
+        "{rows:?}"
+    );
+    let unanswered: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["address"] == "127.0.0.1:1")
+        .collect();
     assert_eq!(unanswered.len(), 1, "{rows:?}");
-    assert_eq!(unanswered[0]["fingerprint"], "", "an address that never answered stays unidentified: {rows:?}");
+    assert_eq!(
+        unanswered[0]["fingerprint"], "",
+        "an address that never answered stays unidentified: {rows:?}"
+    );
 
     let text = mesh_status_text(&leaf);
     let unnamed = unnamed_rows(&text);
-    assert_eq!(unnamed.len(), 1, "only the address that never answered is listed without a name:\n{text}");
+    assert_eq!(
+        unnamed.len(),
+        1,
+        "only the address that never answered is listed without a name:\n{text}"
+    );
     assert!(unnamed[0].contains("127.0.0.1:1"), "{text}");
-    assert!(text.lines().any(|line| line.contains("rooty") && line.contains(&addr)), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("rooty") && line.contains(&addr)),
+        "{text}"
+    );
 }
 
 #[test]
@@ -4715,13 +5183,24 @@ fn mesh_status_shows_the_retry_state_and_reason_of_every_failing_peer_address() 
     // heard in a beacon, one comes from the configuration.
     recorded_for(&leaf, &"c".repeat(64), "castle", "127.0.0.1:1");
     seen_on_lan(&leaf, "127.0.0.1:2");
-    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n");
+    configure_mesh(
+        &leaf,
+        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n",
+    );
     leaf.start();
-    let rows = wait_status_rows(&leaf, "an address whose dial fails does not show backoff", |rows| {
-        rows.len() == 3 && rows.iter().all(|row| row["state"] == "backoff")
-    });
+    let rows = wait_status_rows(
+        &leaf,
+        "an address whose dial fails does not show backoff",
+        |rows| rows.len() == 3 && rows.iter().all(|row| row["state"] == "backoff"),
+    );
     for row in &rows {
-        assert!(row["reason"].as_str().unwrap_or_default().contains("refused"), "{row}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("refused"),
+            "{row}"
+        );
         assert!(row["retry_at_ms"].is_u64(), "{row}");
     }
     let text = mesh_status_text(&leaf);
@@ -4730,16 +5209,27 @@ fn mesh_status_shows_the_retry_state_and_reason_of_every_failing_peer_address() 
             .lines()
             .find(|line| line.split_whitespace().any(|word| word == address))
             .unwrap_or_else(|| panic!("{address} is not listed:\n{text}"));
-        assert!(line.contains("backoff") && line.contains("err=") && line.contains("refused"), "{address}:\n{text}");
+        assert!(
+            line.contains("backoff") && line.contains("err=") && line.contains("refused"),
+            "{address}:\n{text}"
+        );
     }
 }
 
 /// The `peers:` line of `mesh status` and the rows under it.
 fn peers_section(text: &str) -> Vec<&str> {
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.iter().position(|line| line.starts_with("peers:")).unwrap_or_else(|| panic!("no peers line:\n{text}"));
-    let rows = lines[start + 1..].iter().take_while(|line| line.starts_with("  "));
-    std::iter::once(&lines[start]).chain(rows).copied().collect()
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("peers:"))
+        .unwrap_or_else(|| panic!("no peers line:\n{text}"));
+    let rows = lines[start + 1..]
+        .iter()
+        .take_while(|line| line.starts_with("  "));
+    std::iter::once(&lines[start])
+        .chain(rows)
+        .copied()
+        .collect()
 }
 
 /// `mesh status --json` keeps the fields scripts read, with their types.
@@ -4747,21 +5237,38 @@ fn assert_status_json_shape(status: &Value) {
     for key in ["state", "name", "machine"] {
         assert!(status[key].is_string(), "{key}: {status}");
     }
-    assert!(status["enabled"].is_boolean() && status["local_only"].is_boolean(), "{status}");
+    assert!(
+        status["enabled"].is_boolean() && status["local_only"].is_boolean(),
+        "{status}"
+    );
     assert!(status["remote_sessions"].is_array(), "{status}");
     let mesh = &status["mesh"];
     for key in ["state", "mesh_id", "device_fp", "listen", "lan_discovery"] {
         assert!(mesh[key].is_string(), "mesh.{key}: {status}");
     }
-    assert!(mesh["is_root"].is_boolean() && mesh["advertised_addrs"].is_array(), "{status}");
+    assert!(
+        mesh["is_root"].is_boolean() && mesh["advertised_addrs"].is_array(),
+        "{status}"
+    );
     for row in status["peers"].as_array().unwrap() {
         for key in ["name", "fingerprint", "address", "source", "state"] {
             assert!(row[key].is_string(), "{key}: {row}");
         }
-        assert!(row["pinned"].is_boolean() && row["configured"].is_boolean(), "{row}");
+        assert!(
+            row["pinned"].is_boolean() && row["configured"].is_boolean(),
+            "{row}"
+        );
         assert!(row["remote_sessions"].is_u64(), "{row}");
-        for addr in row["all_addrs"].as_array().unwrap_or_else(|| panic!("all_addrs: {row}")) {
-            assert!(addr["addr"].is_string() && addr["source"].is_string() && addr["last_seen_ms"].is_u64(), "{row}");
+        for addr in row["all_addrs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("all_addrs: {row}"))
+        {
+            assert!(
+                addr["addr"].is_string()
+                    && addr["source"].is_string()
+                    && addr["last_seen_ms"].is_u64(),
+                "{row}"
+            );
         }
         for key in ["reason", "tls_kx"] {
             assert!(row.get(key).is_none_or(Value::is_string), "{key}: {row}");
@@ -4804,8 +5311,13 @@ fn mesh_status_counts_peer_devices_and_lists_each_once() {
     // Wait on the wall clock: the dials to castle are refused at once and
     // then wait for the daemon clock, which nothing advances here.
     let settled = |text: &str| {
-        text.lines().filter(|line| line.contains("connected-")).count() == 2
-            && !text.lines().any(|line| line.contains("castle") && line.contains("connecting"))
+        text.lines()
+            .filter(|line| line.contains("connected-"))
+            .count()
+            == 2
+            && !text
+                .lines()
+                .any(|line| line.contains("castle") && line.contains("connecting"))
     };
     let deadline = Instant::now() + TIMEOUT;
     let text = loop {
@@ -4820,24 +5332,47 @@ fn mesh_status_counts_peer_devices_and_lists_each_once() {
     let section = peers_section(&text);
     assert_eq!(section[0], "peers:    3 devices, 2 connected", "{text}");
     assert_eq!(section.len(), 4, "one row for each device:\n{text}");
-    assert!(unnamed_rows(&text).is_empty(), "the address minis answered at is minis' row:\n{text}");
+    assert!(
+        unnamed_rows(&text).is_empty(),
+        "the address minis answered at is minis' row:\n{text}"
+    );
     let row_of = |name: &str| -> &str {
-        let rows: Vec<&str> = section[1..].iter().filter(|line| line.split_whitespace().next() == Some(name)).copied().collect();
+        let rows: Vec<&str> = section[1..]
+            .iter()
+            .filter(|line| line.split_whitespace().next() == Some(name))
+            .copied()
+            .collect();
         assert_eq!(rows.len(), 1, "{name} is listed once:\n{text}");
         rows[0]
     };
-    assert!(row_of("cube").contains("connected-outbound") && row_of("cube").contains(&at_cube), "{text}");
-    assert!(row_of("minis").contains("connected-outbound") && row_of("minis").contains(&at_minis), "{text}");
+    assert!(
+        row_of("cube").contains("connected-outbound") && row_of("cube").contains(&at_cube),
+        "{text}"
+    );
+    assert!(
+        row_of("minis").contains("connected-outbound") && row_of("minis").contains(&at_minis),
+        "{text}"
+    );
     let down = row_of("castle");
-    assert!(down.contains("backoff") && down.contains("err=") && down.contains("refused"), "castle shows its retry state and why:\n{text}");
-    assert!(down.contains("127.0.0.1:") && down.contains("(+2 more)"), "and the address tried, with the count of the others:\n{text}");
+    assert!(
+        down.contains("backoff") && down.contains("err=") && down.contains("refused"),
+        "castle shows its retry state and why:\n{text}"
+    );
+    assert!(
+        down.contains("127.0.0.1:") && down.contains("(+2 more)"),
+        "and the address tried, with the count of the others:\n{text}"
+    );
 
     // The JSON form still has one row for each address, with the fields it had.
     let status = mesh_status_json(&leaf);
     assert_status_json_shape(&status);
     let rows = status["peers"].as_array().unwrap();
     let of = |name: &str| rows.iter().filter(|row| row["name"] == name).count();
-    assert_eq!((rows.len(), of("cube"), of("minis"), of("castle")), (5, 1, 1, 3), "{status}");
+    assert_eq!(
+        (rows.len(), of("cube"), of("minis"), of("castle")),
+        (5, 1, 1, 3),
+        "{status}"
+    );
 
     // An address heard in a beacon where no device answers is counted apart.
     seen_on_lan(&leaf, "127.0.0.1:4");
@@ -4845,18 +5380,35 @@ fn mesh_status_counts_peer_devices_and_lists_each_once() {
     let deadline = Instant::now() + TIMEOUT;
     let text = loop {
         let text = mesh_status_text(&leaf);
-        if settled(&text) && unnamed_rows(&text).iter().any(|line| line.contains("backoff")) {
+        if settled(&text)
+            && unnamed_rows(&text)
+                .iter()
+                .any(|line| line.contains("backoff"))
+        {
             break text;
         }
-        assert!(Instant::now() < deadline, "the beacon address never showed its retry state:\n{text}");
+        assert!(
+            Instant::now() < deadline,
+            "the beacon address never showed its retry state:\n{text}"
+        );
         thread::sleep(Duration::from_millis(20));
     };
     let section = peers_section(&text);
-    assert_eq!(section[0], "peers:    3 devices, 2 connected, 1 unidentified address", "{text}");
+    assert_eq!(
+        section[0], "peers:    3 devices, 2 connected, 1 unidentified address",
+        "{text}"
+    );
     let unnamed = unnamed_rows(&text);
     assert_eq!(unnamed.len(), 1, "{text}");
-    assert!(unnamed[0].contains("127.0.0.1:4") && unnamed[0].contains("err="), "{text}");
-    assert_eq!(*section.last().unwrap(), unnamed[0], "unidentified addresses follow the devices:\n{text}");
+    assert!(
+        unnamed[0].contains("127.0.0.1:4") && unnamed[0].contains("err="),
+        "{text}"
+    );
+    assert_eq!(
+        *section.last().unwrap(),
+        unnamed[0],
+        "unidentified addresses follow the devices:\n{text}"
+    );
 }
 
 #[test]
@@ -4879,14 +5431,33 @@ fn mesh_status_puts_the_unused_addresses_of_a_linked_peer_on_standby() {
     );
     root.start();
     wait_peer_state(&leaf, "connected");
-    let rows = wait_status_rows(&leaf, "an address of a linked device that is not dialled does not show standby", |rows| {
-        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
-        states.iter().filter(|state| state.starts_with("connected")).count() == 1
-            && states.iter().all(|state| state.starts_with("connected") || *state == "standby")
-    });
-    assert!(rows.len() >= 2 && rows.iter().all(|row| row["name"] == "rooty"), "{rows:?}");
+    let rows = wait_status_rows(
+        &leaf,
+        "an address of a linked device that is not dialled does not show standby",
+        |rows| {
+            let states: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| row["state"].as_str())
+                .collect();
+            states
+                .iter()
+                .filter(|state| state.starts_with("connected"))
+                .count()
+                == 1
+                && states
+                    .iter()
+                    .all(|state| state.starts_with("connected") || *state == "standby")
+        },
+    );
+    assert!(
+        rows.len() >= 2 && rows.iter().all(|row| row["name"] == "rooty"),
+        "{rows:?}"
+    );
     for spare in rows.iter().filter(|row| row["state"] == "standby") {
-        assert!(spare.get("reason").is_none() && spare.get("retry_at_ms").is_none(), "{spare}");
+        assert!(
+            spare.get("reason").is_none() && spare.get("retry_at_ms").is_none(),
+            "{spare}"
+        );
     }
 }
 
@@ -4895,7 +5466,10 @@ const UNANSWERED: &str = "127.0.0.1:1";
 
 /// How often `fixture` has logged a dial of `address` that failed.
 fn failed_dials(fixture: &Fixture, address: &str) -> usize {
-    fixture.manager_log().matches(&format!("intercom mesh: {address}: ")).count()
+    fixture
+        .manager_log()
+        .matches(&format!("intercom mesh: {address}: "))
+        .count()
 }
 
 /// Wait on the wall clock until a mesh dialer of `fixture` sleeps between
@@ -4904,12 +5478,21 @@ fn failed_dials(fixture: &Fixture, address: &str) -> usize {
 fn wait_dialer_asleep(fixture: &Fixture) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let status = super::common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+        let status = super::common::clock_request(
+            &fixture.root.join("manager"),
+            json!({"type":"clock_status"}),
+        );
         let asleep = |timer: &Value| timer["label"] == "intercom-mesh-dial";
-        if status["pending"].as_array().is_some_and(|pending| pending.iter().any(asleep)) {
+        if status["pending"]
+            .as_array()
+            .is_some_and(|pending| pending.iter().any(asleep))
+        {
             return;
         }
-        assert!(Instant::now() < deadline, "no mesh dialer went to sleep: {status}");
+        assert!(
+            Instant::now() < deadline,
+            "no mesh dialer went to sleep: {status}"
+        );
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -4921,7 +5504,10 @@ fn wait_dialer_asleep(fixture: &Fixture) {
 /// the address that answers; the other was dialled when the leaf started,
 /// and its dialer has gone to sleep. Returns the root, the leaf and the
 /// address that answers.
-fn leaf_with_two_pinned_addresses_of_the_root(written: fn(&[u8]) -> String, unanswered_first: bool) -> (Fixture, Fixture, String) {
+fn leaf_with_two_pinned_addresses_of_the_root(
+    written: fn(&[u8]) -> String,
+    unanswered_first: bool,
+) -> (Fixture, Fixture, String) {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     provision_root(&root, "atlas");
@@ -4936,12 +5522,20 @@ fn leaf_with_two_pinned_addresses_of_the_root(written: fn(&[u8]) -> String, unan
     root.start();
     let answered = wait_listening(&root);
     let key = written(&spki);
-    let listed = if unanswered_first { [UNANSWERED, answered.as_str()] } else { [answered.as_str(), UNANSWERED] };
-    let peers: String = listed.iter().map(|address| format!("[[mesh.peers]]\naddress = '{address}'\nkey = '{key}'\n")).collect();
+    let listed = if unanswered_first {
+        [UNANSWERED, answered.as_str()]
+    } else {
+        [answered.as_str(), UNANSWERED]
+    };
+    let peers: String = listed
+        .iter()
+        .map(|address| format!("[[mesh.peers]]\naddress = '{address}'\nkey = '{key}'\n"))
+        .collect();
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '127.0.0.1:0'\n{peers}"));
     leaf.start();
     wait_status_rows(&leaf, "the leaf never linked to the root", |rows| {
-        rows.iter().any(|row| row["address"] == answered.as_str() && row["state"] == "connected-outbound")
+        rows.iter()
+            .any(|row| row["address"] == answered.as_str() && row["state"] == "connected-outbound")
     });
     wait_dialer_asleep(&leaf);
     (root, leaf, answered)
@@ -4955,12 +5549,18 @@ fn a_pinned_address_stands_by_while_its_device_is_linked(written: fn(&[u8]) -> S
     let (root, leaf, answered) = leaf_with_two_pinned_addresses_of_the_root(written, false);
     let state_of = |rows: &[Value], address: &str| {
         let row = rows.iter().find(|row| row["address"] == address);
-        row.and_then(|row| row["state"].as_str()).unwrap_or("-").to_string()
+        row.and_then(|row| row["state"].as_str())
+            .unwrap_or("-")
+            .to_string()
     };
     // The dial that failed when the leaf started is in the log. One that
     // fails is tried again after about a second, then two, then four.
     let dialled = failed_dials(&leaf, UNANSWERED);
-    assert!(dialled > 0, "the log does not show the dial that failed before the link was up:\n{}", leaf.manager_log());
+    assert!(
+        dialled > 0,
+        "the log does not show the dial that failed before the link was up:\n{}",
+        leaf.manager_log()
+    );
     leaf.let_pass(10_000);
     let rows = mesh_status_rows(&leaf);
     let again = failed_dials(&leaf, UNANSWERED) - dialled;
@@ -4968,12 +5568,19 @@ fn a_pinned_address_stands_by_while_its_device_is_linked(written: fn(&[u8]) -> S
         state_of(&rows, UNANSWERED) == "standby" && again == 0,
         "the root is linked, and its other address was dialled {again} more times: {rows:?}"
     );
-    assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()),
+        "{rows:?}"
+    );
     let one_device = |name: &str| {
         let text = mesh_status_text(&leaf);
         let section = peers_section(&text);
         assert_eq!(section[0], "peers:    1 device, 1 connected", "{text}");
-        assert!(section.len() == 2 && section[1].split_whitespace().next() == Some(name), "{text}");
+        assert!(
+            section.len() == 2 && section[1].split_whitespace().next() == Some(name),
+            "{text}"
+        );
     };
     one_device("atlas");
 
@@ -4984,13 +5591,23 @@ fn a_pinned_address_stands_by_while_its_device_is_linked(written: fn(&[u8]) -> S
     // The two link again after the rename, and either may be the one that
     // dials: the link is on the row of the first address all the same.
     let standing_by = |rows: &[Value]| {
-        rows.len() == 2 && state_of(rows, &answered).starts_with("connected") && state_of(rows, UNANSWERED) == "standby"
+        rows.len() == 2
+            && state_of(rows, &answered).starts_with("connected")
+            && state_of(rows, UNANSWERED) == "standby"
     };
-    settle(&[&root, &leaf], "the leaf kept the former name of the root", || {
-        known_machines(&leaf) == sorted(&["leaf", "omega"]) && standing_by(&mesh_status_rows(&leaf))
-    });
+    settle(
+        &[&root, &leaf],
+        "the leaf kept the former name of the root",
+        || {
+            known_machines(&leaf) == sorted(&["leaf", "omega"])
+                && standing_by(&mesh_status_rows(&leaf))
+        },
+    );
     let rows = mesh_status_rows(&leaf);
-    assert!(rows.iter().all(|row| row["name"] == "omega"), "a row kept the former name: {rows:?}");
+    assert!(
+        rows.iter().all(|row| row["name"] == "omega"),
+        "a row kept the former name: {rows:?}"
+    );
     one_device("omega");
 }
 
@@ -5016,18 +5633,31 @@ fn a_pinned_address_stands_by_for_a_key_written_as_the_public_key() {
 /// this test when the address keeps its row.
 #[test]
 fn today_a_pinned_address_listed_before_the_one_in_use_is_not_dialled_and_has_no_row() {
-    let (_root, leaf, answered) = leaf_with_two_pinned_addresses_of_the_root(|spki| fingerprint(spki).to_uppercase(), true);
+    let (_root, leaf, answered) =
+        leaf_with_two_pinned_addresses_of_the_root(|spki| fingerprint(spki).to_uppercase(), true);
     let dialled = failed_dials(&leaf, UNANSWERED);
-    assert!(dialled > 0, "the log does not show the dial that failed before the link was up:\n{}", leaf.manager_log());
+    assert!(
+        dialled > 0,
+        "the log does not show the dial that failed before the link was up:\n{}",
+        leaf.manager_log()
+    );
     leaf.let_pass(10_000);
     let rows = mesh_status_rows(&leaf);
     let again = failed_dials(&leaf, UNANSWERED) - dialled;
-    assert_eq!(again, 0, "the root is linked, and its other address was dialled again: {rows:?}");
+    assert_eq!(
+        again, 0,
+        "the root is linked, and its other address was dialled again: {rows:?}"
+    );
     assert!(
-        rows.len() == 1 && rows[0]["address"] == answered.as_str() && rows[0]["state"] == "connected-outbound",
+        rows.len() == 1
+            && rows[0]["address"] == answered.as_str()
+            && rows[0]["state"] == "connected-outbound",
         "{rows:?}"
     );
-    assert_eq!(peers_section(&mesh_status_text(&leaf))[0], "peers:    1 device, 1 connected");
+    assert_eq!(
+        peers_section(&mesh_status_text(&leaf))[0],
+        "peers:    1 device, 1 connected"
+    );
 }
 
 /// Every version has written a fingerprint to the peer book in small
@@ -5045,16 +5675,24 @@ fn a_fingerprint_in_capitals_in_a_peer_book_edited_by_hand_names_the_same_device
     recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
     recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:2");
     let book = leaf.root.join("state/mesh/mesh-peers.json");
-    let edited = fs::read_to_string(&book).unwrap().replace(&root_fp, &root_fp.to_uppercase());
+    let edited = fs::read_to_string(&book)
+        .unwrap()
+        .replace(&root_fp, &root_fp.to_uppercase());
     assert!(edited.contains(&root_fp.to_uppercase()), "{edited}");
     fs::write(&book, &edited).unwrap();
     configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
     leaf.start();
     let addr = wait_listening(&leaf);
-    wait_status_rows(&leaf, "the addresses in the peer book were not dialled", |rows| {
-        rows.len() == 2 && rows.iter().all(|row| row["state"] == "backoff")
-    });
-    assert_eq!(fs::read_to_string(&book).unwrap(), edited, "the peer book was written when it was read");
+    wait_status_rows(
+        &leaf,
+        "the addresses in the peer book were not dialled",
+        |rows| rows.len() == 2 && rows.iter().all(|row| row["state"] == "backoff"),
+    );
+    assert_eq!(
+        fs::read_to_string(&book).unwrap(),
+        edited,
+        "the peer book was written when it was read"
+    );
     // The root dials the leaf, so the link is not one the leaf made.
     configure_mesh(
         &root,
@@ -5062,15 +5700,42 @@ fn a_fingerprint_in_capitals_in_a_peer_book_edited_by_hand_names_the_same_device
     );
     root.start();
     wait_peer_state(&leaf, "connected");
-    let rows = wait_status_rows(&leaf, "an address the peer book lists for the linked device is still dialled", |rows| {
-        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
-        states.iter().filter(|state| state.starts_with("connected")).count() == 1
-            && states.iter().all(|state| state.starts_with("connected") || *state == "standby")
-    });
-    assert!(rows.len() >= 2 && rows.iter().all(|row| row["fingerprint"] == root_fp.as_str()), "{rows:?}");
-    assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+    let rows = wait_status_rows(
+        &leaf,
+        "an address the peer book lists for the linked device is still dialled",
+        |rows| {
+            let states: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| row["state"].as_str())
+                .collect();
+            states
+                .iter()
+                .filter(|state| state.starts_with("connected"))
+                .count()
+                == 1
+                && states
+                    .iter()
+                    .all(|state| state.starts_with("connected") || *state == "standby")
+        },
+    );
+    assert!(
+        rows.len() >= 2
+            && rows
+                .iter()
+                .all(|row| row["fingerprint"] == root_fp.as_str()),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()),
+        "{rows:?}"
+    );
     let text = mesh_status_text(&leaf);
-    assert_eq!(peers_section(&text)[0], "peers:    1 device, 1 connected", "{text}");
+    assert_eq!(
+        peers_section(&text)[0],
+        "peers:    1 device, 1 connected",
+        "{text}"
+    );
 }
 
 /// An entry of `mesh.peers` whose key is this machine's own is left out,
@@ -5086,17 +5751,25 @@ fn an_address_with_this_machines_own_key_is_not_dialled_without_a_pin() {
     redeem_member(&root, &leaf);
     // Both listen on reserved ports: nothing outside this test dials them,
     // and each handshake they count is one of the two machines' own.
-    let [at_root, at_leaf] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    let [at_root, at_leaf] =
+        std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
     root.start();
     let addr = wait_listening(&root);
     seen_on_lan(&leaf, &addr);
     let spki = ready_mesh(&leaf).device.spki().to_vec();
     let fp = fingerprint(&spki);
-    for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
+    for key in [
+        fp.clone(),
+        fp.to_uppercase(),
+        hex(&spki),
+        hex(&spki).to_uppercase(),
+    ] {
         configure_mesh(
             &leaf,
-            &format!("[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
+            &format!(
+                "[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"
+            ),
         );
         leaf.start();
         wait_listening(&leaf);
@@ -5106,12 +5779,20 @@ fn an_address_with_this_machines_own_key_is_not_dialled_without_a_pin() {
         assert!(rows.is_empty(), "{key}: {rows:?}");
         for fixture in [&root, &leaf] {
             let mesh = &daemon_status(fixture)["mesh"];
-            assert!(mesh["meshLinks"] == 0 && mesh["handshakes"] == 0, "{key}: {mesh}");
+            assert!(
+                mesh["meshLinks"] == 0 && mesh["handshakes"] == 0,
+                "{key}: {mesh}"
+            );
         }
         leaf.stop();
     }
     let said = format!("intercom mesh: {addr}: its key in mesh.peers is this machine's own");
-    assert_eq!(leaf.manager_log().matches(&said).count(), 4, "once for each start:\n{}", leaf.manager_log());
+    assert_eq!(
+        leaf.manager_log().matches(&said).count(),
+        4,
+        "once for each start:\n{}",
+        leaf.manager_log()
+    );
 }
 
 /// The same entry where the peer book records a device at the address, as
@@ -5134,7 +5815,9 @@ fn an_address_with_this_machines_own_key_is_dialled_for_the_device_recorded_ther
     let own = hex(ready_mesh(&leaf).device.spki());
     configure_mesh(
         &leaf,
-        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{own}'\n"),
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{own}'\n"
+        ),
     );
     let book = leaf.root.join("state/mesh/mesh-peers.json");
     let said = format!("intercom mesh: {addr}: its key in mesh.peers is this machine's own");
@@ -5143,24 +5826,52 @@ fn an_address_with_this_machines_own_key_is_dialled_for_the_device_recorded_ther
     // there, and the dial is refused.
     recorded_for(&leaf, &device_fp(&other), "other", &addr);
     leaf.start();
-    let rows = wait_status_rows(&leaf, "the address was not dialled for the device recorded there", |rows| {
-        rows.len() == 1 && rows[0]["state"] == "backoff"
-    });
-    assert_eq!(rows[0]["reason"], format!("{:?}", HandshakeError::UnexpectedPeer).as_str(), "{}", rows[0]);
-    assert_eq!(rows[0]["fingerprint"], device_fp(&other).as_str(), "{}", rows[0]);
+    let rows = wait_status_rows(
+        &leaf,
+        "the address was not dialled for the device recorded there",
+        |rows| rows.len() == 1 && rows[0]["state"] == "backoff",
+    );
+    assert_eq!(
+        rows[0]["reason"],
+        format!("{:?}", HandshakeError::UnexpectedPeer).as_str(),
+        "{}",
+        rows[0]
+    );
+    assert_eq!(
+        rows[0]["fingerprint"],
+        device_fp(&other).as_str(),
+        "{}",
+        rows[0]
+    );
     assert!(no_connected_link(&root) && no_connected_link(&leaf));
-    assert_eq!(leaf.manager_log().matches(&said).count(), 1, "{}", leaf.manager_log());
+    assert_eq!(
+        leaf.manager_log().matches(&said).count(),
+        1,
+        "{}",
+        leaf.manager_log()
+    );
     leaf.stop();
 
     // The peer book has the root at the address: the leaf links to it.
     fs::remove_file(&book).unwrap();
     recorded_for(&leaf, &device_fp(&root), "atlas", &addr);
     leaf.start();
-    let rows = wait_status_rows(&leaf, "the leaf never linked to the device recorded at the address", |rows| {
-        rows.len() == 1 && rows[0]["state"] == "connected-outbound"
-    });
-    assert!(rows[0]["fingerprint"] == device_fp(&root).as_str() && rows[0]["name"] == "atlas", "{}", rows[0]);
-    assert_eq!(leaf.manager_log().matches(&said).count(), 2, "{}", leaf.manager_log());
+    let rows = wait_status_rows(
+        &leaf,
+        "the leaf never linked to the device recorded at the address",
+        |rows| rows.len() == 1 && rows[0]["state"] == "connected-outbound",
+    );
+    assert!(
+        rows[0]["fingerprint"] == device_fp(&root).as_str() && rows[0]["name"] == "atlas",
+        "{}",
+        rows[0]
+    );
+    assert_eq!(
+        leaf.manager_log().matches(&said).count(),
+        2,
+        "{}",
+        leaf.manager_log()
+    );
 }
 
 /// A peer book that was edited by hand holds the public key of a device
@@ -5196,28 +5907,52 @@ fn a_device_recorded_by_its_public_key_has_one_record_after_it_links() {
     root.start();
     let at_root = wait_listening(&root);
     let linked = |row: &&Value| row["state"] == "connected-inbound";
-    let rows = wait_status_rows(&leaf, "the link does not show the address it comes from", |rows| {
-        rows.iter().find(linked).is_some_and(|row| row["remote_ip"] == "127.0.0.1")
-            && rows.iter().any(|row| row["all_addrs"].as_array().is_some_and(|all| all.iter().any(|a| a["addr"] == at_root.as_str())))
-    });
+    let rows = wait_status_rows(
+        &leaf,
+        "the link does not show the address it comes from",
+        |rows| {
+            rows.iter()
+                .find(linked)
+                .is_some_and(|row| row["remote_ip"] == "127.0.0.1")
+                && rows.iter().any(|row| {
+                    row["all_addrs"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|a| a["addr"] == at_root.as_str()))
+                })
+        },
+    );
     let book: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let records = book["peers"].as_array().unwrap();
     assert_eq!(records.len(), 1, "{book}");
-    assert_eq!(records[0]["fingerprint"], fingerprint(&spki).as_str(), "{book}");
+    assert_eq!(
+        records[0]["fingerprint"],
+        fingerprint(&spki).as_str(),
+        "{book}"
+    );
     assert_eq!(records[0]["lastIp"], "127.0.0.1", "{book}");
     let text = mesh_status_text(&leaf);
     let section = peers_section(&text);
     assert_eq!(section[0], "peers:    1 device, 1 connected", "{text}");
-    assert!(section[1].contains("connected-inbound") && section[1].split_whitespace().any(|word| word == at_root), "{text}\n{rows:?}");
+    assert!(
+        section[1].contains("connected-inbound")
+            && section[1].split_whitespace().any(|word| word == at_root),
+        "{text}\n{rows:?}"
+    );
 }
 
 /// What the root's `mesh status` shows for the one address it dials, once
 /// that row has stopped saying `connecting`: the JSON row and the text line.
 fn settled_row(root: &Fixture, addr: &str) -> (Value, String) {
-    let rows = wait_status_rows(root, "a dial that was answered and left no link still says connecting", |rows| {
-        rows.len() == 1 && rows[0]["state"] == "backoff"
-    });
-    assert!(rows[0]["retry_at_ms"].is_u64(), "the row says when the address is dialled again: {}", rows[0]);
+    let rows = wait_status_rows(
+        root,
+        "a dial that was answered and left no link still says connecting",
+        |rows| rows.len() == 1 && rows[0]["state"] == "backoff",
+    );
+    assert!(
+        rows[0]["retry_at_ms"].is_u64(),
+        "the row says when the address is dialled again: {}",
+        rows[0]
+    );
     let text = mesh_status_text(root);
     let line = text
         .lines()
@@ -5246,7 +5981,14 @@ fn mesh_status_says_why_the_root_keeps_no_link_to_a_revoked_peer() {
     );
     root.start();
     let (row, line) = settled_row(&root, &addr);
-    assert!(row["reason"].as_str().unwrap_or_default().to_lowercase().contains("revoked"), "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("revoked"),
+        "{row}"
+    );
     assert!(line.to_lowercase().contains("revoked"), "{line}");
 }
 
@@ -5274,7 +6016,10 @@ fn mesh_status_says_why_an_answered_dial_left_no_link_to_the_peer() {
     let (row, line) = settled_row(&root, &addr);
     assert_eq!(row["name"], "leaf", "the dial did reach the member: {row}");
     assert!(
-        row["reason"].as_str().unwrap_or_default().contains("was renewed over this dial"),
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("was renewed over this dial"),
         "the row says why no link was kept: {row}"
     );
     assert!(line.contains("was renewed over this dial"), "{line}");
@@ -5295,16 +6040,28 @@ fn mesh_status_says_when_the_root_could_not_renew_an_expired_peer() {
     let late_ms = 7 * 86_400_000u64 + 5 * 60_000 + 2_000;
     let started_at = |ms: u64| ms.to_string();
     configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
-    leaf.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms))]);
+    leaf.start_with(
+        &[],
+        &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms))],
+    );
     let addr = wait_listening(&leaf);
     // The root renews its own credential a minute after it started. It has
     // no peer to dial yet.
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
-    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms))]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms))],
+    );
     root.let_pass(61_000);
     let renewed = Instant::now() + TIMEOUT;
-    while !daemon_status(&root)["mesh"]["credentialNotAfter"].as_u64().is_some_and(|until| until > late_ms) {
-        assert!(Instant::now() < renewed, "the root never renewed its own credential");
+    while !daemon_status(&root)["mesh"]["credentialNotAfter"]
+        .as_u64()
+        .is_some_and(|until| until > late_ms)
+    {
+        assert!(
+            Instant::now() < renewed,
+            "the root never renewed its own credential"
+        );
         thread::sleep(Duration::from_millis(20));
     }
     root.stop();
@@ -5322,18 +6079,38 @@ fn mesh_status_says_when_the_root_could_not_renew_an_expired_peer() {
         &root,
         &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
     );
-    root.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", &started_at(late_ms + 62_000))]);
+    root.start_with(
+        &[],
+        &[(
+            "PI_FAMULUS_TEST_CLOCK_START_MS",
+            &started_at(late_ms + 62_000),
+        )],
+    );
     let (row, line) = settled_row(&root, &addr);
     assert_eq!(row["name"], "leaf", "the dial did reach the member: {row}");
     let reason = row["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("could not be renewed") && reason.contains("root transfer"), "the row says what failed and why: {row}");
-    assert!(line.contains("could not be renewed") && !line.contains("was renewed"), "nothing was renewed: {line}");
+    assert!(
+        reason.contains("could not be renewed") && reason.contains("root transfer"),
+        "the row says what failed and why: {row}"
+    );
+    assert!(
+        line.contains("could not be renewed") && !line.contains("was renewed"),
+        "nothing was renewed: {line}"
+    );
     // The transfer is over: the next dial renews the member, and the one
     // after that finds it with its new credential.
     drop(transfer);
-    step_until(&root, 30_000, "the member was not linked after the transfer ended", |rows| {
-        rows.len() == 1 && rows[0]["state"].as_str().is_some_and(|state| state.starts_with("connected"))
-    });
+    step_until(
+        &root,
+        30_000,
+        "the member was not linked after the transfer ended",
+        |rows| {
+            rows.len() == 1
+                && rows[0]["state"]
+                    .as_str()
+                    .is_some_and(|state| state.starts_with("connected"))
+        },
+    );
 }
 
 /// A dial to one address of a device is still under way when the device
@@ -5349,7 +6126,8 @@ fn mesh_status_drops_standby_when_the_link_of_the_peer_ends() {
     // it stays under way until the test lets go of the connection.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let at_silent = silent.local_addr().unwrap().to_string();
-    let held: std::sync::Arc<std::sync::Mutex<Option<Vec<TcpStream>>>> = std::sync::Arc::new(Some(Vec::new()).into());
+    let held: std::sync::Arc<std::sync::Mutex<Option<Vec<TcpStream>>>> =
+        std::sync::Arc::new(Some(Vec::new()).into());
     let holding = held.clone();
     thread::spawn(move || {
         for stream in silent.incoming().flatten() {
@@ -5375,25 +6153,51 @@ fn mesh_status_drops_standby_when_the_link_of_the_peer_ends() {
     wait_peer_state(&leaf, "connected");
     let state_of = |rows: &[Value], address: &str| {
         let row = rows.iter().find(|row| row["address"] == address);
-        row.and_then(|row| row["state"].as_str()).unwrap_or("-").to_string()
+        row.and_then(|row| row["state"].as_str())
+            .unwrap_or("-")
+            .to_string()
     };
-    let linked = |rows: &[Value]| rows.iter().any(|row| row["state"].as_str().is_some_and(|state| state.starts_with("connected")));
-    wait_status_rows(&leaf, "the address still being dialled is not on standby while the root is linked", |rows| {
-        linked(rows) && state_of(rows, &at_silent) == "standby"
-    });
+    let linked = |rows: &[Value]| {
+        rows.iter().any(|row| {
+            row["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with("connected"))
+        })
+    };
+    wait_status_rows(
+        &leaf,
+        "the address still being dialled is not on standby while the root is linked",
+        |rows| linked(rows) && state_of(rows, &at_silent) == "standby",
+    );
 
     // The root goes away while that dial is still under way.
     root.stop();
-    let rows = wait_status_rows(&leaf, "the root is gone and still listed as connected", |rows| !linked(rows));
-    assert_ne!(state_of(&rows, &at_silent), "standby", "nothing is linked, so no address is on standby: {rows:?}");
+    let rows = wait_status_rows(
+        &leaf,
+        "the root is gone and still listed as connected",
+        |rows| !linked(rows),
+    );
+    assert_ne!(
+        state_of(&rows, &at_silent),
+        "standby",
+        "nothing is linked, so no address is on standby: {rows:?}"
+    );
 
     // The dial ends: its row says that it failed and when it is tried again.
     held.lock().unwrap().take();
-    let rows = wait_status_rows(&leaf, "the dial that failed after the link ended left no trace in its row", |rows| {
-        state_of(rows, &at_silent) == "backoff"
-    });
-    let failed = rows.iter().find(|row| row["address"] == at_silent.as_str()).unwrap();
-    assert!(failed.get("reason").is_some() && failed["retry_at_ms"].is_u64(), "{failed}");
+    let rows = wait_status_rows(
+        &leaf,
+        "the dial that failed after the link ended left no trace in its row",
+        |rows| state_of(rows, &at_silent) == "backoff",
+    );
+    let failed = rows
+        .iter()
+        .find(|row| row["address"] == at_silent.as_str())
+        .unwrap();
+    assert!(
+        failed.get("reason").is_some() && failed["retry_at_ms"].is_u64(),
+        "{failed}"
+    );
     let text = mesh_status_text(&leaf);
     assert!(!text.contains("standby") && text.contains("err="), "{text}");
 }
@@ -5418,34 +6222,85 @@ fn mesh_status_shows_the_link_in_use_where_the_tie_break_refused_a_dial() {
     // linked: no port is picked for a machine and let go of before the
     // machine takes it, for another process to take meanwhile.
     let name = Repointed::nowhere();
-    configure_mesh(&refused, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n", name.address));
+    configure_mesh(
+        &refused,
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{}'\n",
+            name.address
+        ),
+    );
     refused.start();
     let at_refused = wait_listening(&refused);
-    configure_mesh(&kept, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_refused}'\n"));
+    configure_mesh(
+        &kept,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_refused}'\n"),
+    );
     kept.start();
-    let linked = |rows: &[Value]| rows.iter().any(|row| row["state"].as_str().is_some_and(|state| state.starts_with("connected")));
-    wait_status_rows(&kept, "the first machine never linked to the second", linked);
-    wait_status_rows(&refused, "the second machine never saw the link of the first", linked);
+    let linked = |rows: &[Value]| {
+        rows.iter().any(|row| {
+            row["state"]
+                .as_str()
+                .is_some_and(|state| state.starts_with("connected"))
+        })
+    };
+    wait_status_rows(
+        &kept,
+        "the first machine never linked to the second",
+        linked,
+    );
+    wait_status_rows(
+        &refused,
+        "the second machine never saw the link of the first",
+        linked,
+    );
     // The second machine dials the name again when its backoff is over, and
     // now reaches the first, which it is linked to.
     name.point_at(Some(&wait_listening(&kept)));
-    let handshakes = |fixture: &Fixture| daemon_status(fixture)["mesh"]["handshakes"].as_u64().unwrap_or(0);
-    step_until(&refused, 30_000, "the second machine never dialled the first through the name", |_| handshakes(&kept) >= 2);
+    let handshakes = |fixture: &Fixture| {
+        daemon_status(fixture)["mesh"]["handshakes"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    step_until(
+        &refused,
+        30_000,
+        "the second machine never dialled the first through the name",
+        |_| handshakes(&kept) >= 2,
+    );
     // The refused connection is read for a while and then closed.
     wait_arbitration_settled(&kept, &refused);
     kept.let_pass(1_000);
     refused.let_pass(1_000);
     for fixture in [&kept, &refused] {
         let rows = mesh_status_rows(fixture);
-        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
-        assert_eq!(states.iter().filter(|state| state.starts_with("connected")).count(), 1, "{rows:?}");
+        let states: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["state"].as_str())
+            .collect();
+        assert_eq!(
+            states
+                .iter()
+                .filter(|state| state.starts_with("connected"))
+                .count(),
+            1,
+            "{rows:?}"
+        );
         assert!(
-            states.iter().all(|state| state.starts_with("connected") || *state == "standby"),
+            states
+                .iter()
+                .all(|state| state.starts_with("connected") || *state == "standby"),
             "the peer is linked, so no address of it is dialled or has failed: {rows:?}"
         );
-        assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()),
+            "{rows:?}"
+        );
         let text = mesh_status_text(fixture);
-        assert!(!text.contains("err=") && !text.contains("backoff"), "{text}");
+        assert!(
+            !text.contains("err=") && !text.contains("backoff"),
+            "{text}"
+        );
     }
 }
 
@@ -5779,9 +6634,11 @@ fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
             .unwrap_or_default();
         if (needle == "disconnected"
             && status["mesh"]["liveSockets"] == 0
-            && peers
-                .iter()
-                .all(|peer| !peer["state"].as_str().is_some_and(|s| s.starts_with("connected"))))
+            && peers.iter().all(|peer| {
+                !peer["state"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("connected"))
+            }))
             || peers.iter().any(|peer| {
                 peer["state"]
                     .as_str()
@@ -5806,15 +6663,15 @@ fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
 pub(crate) fn wait_timer(fixture: &Fixture, label: &str, due_in_ms: u64) {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let state =
-            common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
-        let armed = state["pending"]
-            .as_array()
-            .is_some_and(|pending| {
-                pending
-                    .iter()
-                    .any(|timer| timer["label"] == label && timer["due_in_ms"] == due_in_ms)
-            });
+        let state = common::clock_request(
+            &fixture.root.join("manager"),
+            json!({"type":"clock_status"}),
+        );
+        let armed = state["pending"].as_array().is_some_and(|pending| {
+            pending
+                .iter()
+                .any(|timer| timer["label"] == label && timer["due_in_ms"] == due_in_ms)
+        });
         if armed {
             return;
         }
@@ -5843,8 +6700,16 @@ fn test_b64(data: &[u8]) -> String {
     let mut i = 0;
     while i < data.len() {
         let a = data[i] as u32;
-        let b = if i + 1 < data.len() { data[i + 1] as u32 } else { 0 };
-        let c = if i + 2 < data.len() { data[i + 2] as u32 } else { 0 };
+        let b = if i + 1 < data.len() {
+            data[i + 1] as u32
+        } else {
+            0
+        };
+        let c = if i + 2 < data.len() {
+            data[i + 2] as u32
+        } else {
+            0
+        };
         let n = (a << 16) | (b << 8) | c;
         out.push(T[(n >> 18) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
@@ -5890,9 +6755,11 @@ fn wait_peer_state_for(fixture: &Fixture, needle: &str, budget: Duration) {
             .unwrap_or_default();
         if (needle == "disconnected"
             && status["mesh"]["liveSockets"] == 0
-            && peers
-                .iter()
-                .all(|peer| !peer["state"].as_str().is_some_and(|s| s.starts_with("connected"))))
+            && peers.iter().all(|peer| {
+                !peer["state"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("connected"))
+            }))
             || peers.iter().any(|peer| {
                 peer["state"]
                     .as_str()
@@ -5914,9 +6781,15 @@ async fn advertise_pi(
     established: &mut pi_famulus::intercom::mesh::handshake::Established,
     id: &str,
 ) {
-    established.send_text(&json!({
-        "type":"snapshot","sessions":[{"id":id,"name":id,"harness":"pi"}],
-    }).to_string()).await.unwrap();
+    established
+        .send_text(
+            &json!({
+                "type":"snapshot","sessions":[{"id":id,"name":id,"harness":"pi"}],
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
 }
 
 pub(crate) fn mesh_rt() -> tokio::runtime::Runtime {
@@ -6176,7 +7049,10 @@ fn redial(rt: &tokio::runtime::Runtime, leaf: &Fixture, addr: &str) -> RawPeer {
 async fn read_frame(peer: &mut RawPeer, wanted: impl Fn(&Value) -> bool) -> Value {
     let read = async {
         loop {
-            let text = peer.read_text().await.expect("the daemon closed the connection");
+            let text = peer
+                .read_text()
+                .await
+                .expect("the daemon closed the connection");
             let frame: Value = serde_json::from_str(&text).unwrap();
             if wanted(&frame) {
                 return frame;
@@ -6189,7 +7065,10 @@ async fn read_frame(peer: &mut RawPeer, wanted: impl Fn(&Value) -> bool) -> Valu
 }
 
 async fn read_reply(peer: &mut RawPeer, id: &str) -> Value {
-    read_frame(peer, |frame| frame["rpc_reply"] == true && frame["id"] == id).await
+    read_frame(peer, |frame| {
+        frame["rpc_reply"] == true && frame["id"] == id
+    })
+    .await
 }
 
 /// Send `frame` on a link and return once the daemon has dealt with it: it
@@ -6255,7 +7134,10 @@ fn replaced_connection_delivers_a_send_written_to_it_exactly_once() {
     let mid = uuid::Uuid::new_v4().to_string();
     // The device wrote this before it learned that its redial had won.
     let ack = rt.block_on(async {
-        first.send_text(&device_send("on-first", &mid)).await.unwrap();
+        first
+            .send_text(&device_send("on-first", &mid))
+            .await
+            .unwrap();
         read_reply(&mut first, "on-first").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
@@ -6263,7 +7145,10 @@ fn replaced_connection_delivers_a_send_written_to_it_exactly_once() {
     assert_eq!(deliver["body"], "once", "{deliver}");
     // The same message sent again on the connection in use is not a second delivery.
     let ack = rt.block_on(async {
-        second.send_text(&device_send("on-second", &mid)).await.unwrap();
+        second
+            .send_text(&device_send("on-second", &mid))
+            .await
+            .unwrap();
         read_reply(&mut second, "on-second").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
@@ -6280,22 +7165,28 @@ fn replaced_connection_delivers_an_idle_notice_written_to_it() {
         let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
         (reply, watcher)
     });
-    let subscribe = rt.block_on(read_frame(&mut first, |frame| frame["type"] == "idle_subscribe"));
+    let subscribe = rt.block_on(read_frame(&mut first, |frame| {
+        frame["type"] == "idle_subscribe"
+    }));
     let sub_id = subscribe["subscription_id"].as_str().unwrap().to_string();
-    rt.block_on(first.send_text(
-        &json!({"type":"idle_subscribe","id":subscribe["id"],"rpc_reply":true,
+    rt.block_on(
+        first.send_text(
+            &json!({"type":"idle_subscribe","id":subscribe["id"],"rpc_reply":true,
             "subscription_id":sub_id,"status":"subscribed"})
-        .to_string(),
-    ))
+            .to_string(),
+        ),
+    )
     .unwrap();
     let (subscribed, mut watcher) = subscribing.join().unwrap();
     assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
     let _second = redial(&rt, &leaf, &addr);
-    rt.block_on(first.send_text(
-        &json!({"type":"idle_notice","subscription_id":sub_id,"watcher":"pi/watcher",
+    rt.block_on(
+        first.send_text(
+            &json!({"type":"idle_notice","subscription_id":sub_id,"watcher":"pi/watcher",
             "from":"pi/dest","status":"idle"})
-        .to_string(),
-    ))
+            .to_string(),
+        ),
+    )
     .unwrap();
     let notice = watcher.event_stepping(&root, "idle_notice", 2_000);
     assert_eq!(notice["subscription_id"], sub_id, "{notice}");
@@ -6306,16 +7197,17 @@ fn replaced_connection_delivers_an_idle_notice_written_to_it() {
 fn send_written_to_a_replaced_connection_is_acknowledged_and_not_repeated() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut sender = root.plugin("root-session", "idle");
-    let sending = std::thread::spawn(move || {
-        sender.call(json!({"op":"send","to":"pi/dest","body":"once"}))
-    });
+    let sending =
+        std::thread::spawn(move || sender.call(json!({"op":"send","to":"pi/dest","body":"once"})));
     let request = rt.block_on(read_frame(&mut first, |frame| frame["type"] == "send"));
     let mut second = redial(&rt, &leaf, &addr);
-    rt.block_on(first.send_text(
-        &json!({"type":"send","id":request["id"],"rpc_reply":true,
+    rt.block_on(
+        first.send_text(
+            &json!({"type":"send","id":request["id"],"rpc_reply":true,
             "message_id":request["message_id"],"status":"accepted"})
-        .to_string(),
-    ))
+            .to_string(),
+        ),
+    )
     .unwrap();
     let sent = sending.join().unwrap();
     assert_eq!(sent["status"], "accepted", "{sent}");
@@ -6339,11 +7231,13 @@ fn send_after_the_link_is_replaced_finds_the_session_and_uses_the_new_connection
     });
     let request = rt.block_on(read_frame(&mut second, |frame| frame["type"] == "send"));
     assert_eq!(request["body"], "during", "{request}");
-    rt.block_on(second.send_text(
-        &json!({"type":"send","id":request["id"],"rpc_reply":true,
+    rt.block_on(
+        second.send_text(
+            &json!({"type":"send","id":request["id"],"rpc_reply":true,
             "message_id":request["message_id"],"status":"accepted"})
-        .to_string(),
-    ))
+            .to_string(),
+        ),
+    )
     .unwrap();
     let sent = sending.join().unwrap();
     assert_eq!(sent["status"], "accepted", "{sent}");
@@ -6360,7 +7254,10 @@ fn replaced_connection_is_closed_when_its_grace_period_ends() {
     );
     wait_established_tcp(&root, 2);
     root.let_pass(1_000);
-    assert!(closed(&rt, &mut first), "a silent replaced connection outlived its grace period");
+    assert!(
+        closed(&rt, &mut first),
+        "a silent replaced connection outlived its grace period"
+    );
     wait_established_tcp(&root, 1);
     let mesh = daemon_status(&root)["mesh"].clone();
     assert_eq!(mesh["liveSockets"], 1, "{mesh}");
@@ -6373,8 +7270,14 @@ fn only_the_latest_replaced_connection_is_kept_open() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut second = redial(&rt, &leaf, &addr);
     let _third = redial(&rt, &leaf, &addr);
-    assert!(closed(&rt, &mut first), "two replaced connections of one device stayed open");
-    assert!(open_and_quiet(&rt, &mut second), "the latest replaced connection was not kept");
+    assert!(
+        closed(&rt, &mut first),
+        "two replaced connections of one device stayed open"
+    );
+    assert!(
+        open_and_quiet(&rt, &mut second),
+        "the latest replaced connection was not kept"
+    );
     wait_established_tcp(&root, 2);
 }
 
@@ -6385,7 +7288,10 @@ fn receipts_for_a_send_read_on_a_replaced_connection_use_the_connection_in_use()
     let mut second = redial(&rt, &leaf, &addr);
     let mid = uuid::Uuid::new_v4().to_string();
     let ack = rt.block_on(async {
-        first.send_text(&device_send("on-first", &mid)).await.unwrap();
+        first
+            .send_text(&device_send("on-first", &mid))
+            .await
+            .unwrap();
         read_reply(&mut first, "on-first").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
@@ -6415,12 +7321,24 @@ fn assert_no_link(root: &Fixture) {
 
 #[test]
 fn link_ending_while_a_replaced_connection_is_read_ends_both() {
-    let ReplacedDial { root, leaf: _leaf, rt, listener, mut first, second, addr: _addr, request, sending } =
-        replaced_member_dial();
+    let ReplacedDial {
+        root,
+        leaf: _leaf,
+        rt,
+        listener,
+        mut first,
+        second,
+        addr: _addr,
+        request,
+        sending,
+    } = replaced_member_dial();
     // The link in use ends, and the root's next dial finds nobody.
     drop(listener);
     drop(second);
-    assert!(closed(&rt, &mut first), "the replaced connection outlived the link");
+    assert!(
+        closed(&rt, &mut first),
+        "the replaced connection outlived the link"
+    );
     let sent = sending.join().unwrap();
     assert_eq!(sent["status"], "unknown", "{sent}");
     assert_eq!(sent["message_id"], request["message_id"], "{sent}");
@@ -6432,9 +7350,8 @@ fn replaced_connection_ending_first_leaves_the_link_in_use() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut target = root.plugin("target", "idle");
     let mut sender = root.plugin("root-session", "idle");
-    let sending = std::thread::spawn(move || {
-        sender.call(json!({"op":"send","to":"pi/dest","body":"open"}))
-    });
+    let sending =
+        std::thread::spawn(move || sender.call(json!({"op":"send","to":"pi/dest","body":"open"})));
     rt.block_on(read_frame(&mut first, |frame| frame["type"] == "send"));
     let mut second = redial(&rt, &leaf, &addr);
     drop(first);
@@ -6442,17 +7359,27 @@ fn replaced_connection_ending_first_leaves_the_link_in_use() {
     assert_eq!(sent["status"], "unknown", "{sent}");
     assert_eq!(sent["error"], "unknown: link closed", "{sent}");
     wait_established_tcp(&root, 1);
-    assert!(root.sessions().iter().any(|row| row["id"] == "pi/dest"), "{:?}", root.sessions());
+    assert!(
+        root.sessions().iter().any(|row| row["id"] == "pi/dest"),
+        "{:?}",
+        root.sessions()
+    );
     let mesh = daemon_status(&root)["mesh"].clone();
     assert_eq!(mesh["liveSockets"], 1, "{mesh}");
     assert_eq!(mesh["liveGenerations"], 1, "{mesh}");
     assert_eq!(mesh["meshLinks"], 1, "{mesh}");
     let ack = rt.block_on(async {
-        second.send_text(&device_send("in-use", &uuid::Uuid::new_v4().to_string())).await.unwrap();
+        second
+            .send_text(&device_send("in-use", &uuid::Uuid::new_v4().to_string()))
+            .await
+            .unwrap();
         read_reply(&mut second, "in-use").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
-    assert_eq!(target.event_stepping(&root, "deliver", 5_000)["body"], "once");
+    assert_eq!(
+        target.event_stepping(&root, "deliver", 5_000)["body"],
+        "once"
+    );
     drop(second);
     assert_no_link(&root);
 }
@@ -6461,12 +7388,21 @@ fn replaced_connection_ending_first_leaves_the_link_in_use() {
 fn shutdown_closes_a_replaced_connection_that_is_still_read() {
     let (mut root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut second = redial(&rt, &leaf, &addr);
-    assert!(open_and_quiet(&rt, &mut first), "the replaced connection was not kept");
+    assert!(
+        open_and_quiet(&rt, &mut first),
+        "the replaced connection was not kept"
+    );
     let pid = root.daemon_pid();
     root.stop();
-    assert!(closed(&rt, &mut first), "shutdown left the replaced connection open");
+    assert!(
+        closed(&rt, &mut first),
+        "shutdown left the replaced connection open"
+    );
     assert!(closed(&rt, &mut second), "shutdown left the link open");
-    assert!(unsafe { libc::kill(pid as i32, 0) } != 0, "the daemon is still running");
+    assert!(
+        unsafe { libc::kill(pid as i32, 0) } != 0,
+        "the daemon is still running"
+    );
     assert!(
         root.manager_log().contains("shutdown complete"),
         "the daemon did not finish its own shutdown: {}",
@@ -6478,16 +7414,31 @@ fn shutdown_closes_a_replaced_connection_that_is_still_read() {
 fn revoking_a_device_closes_its_replaced_connection_without_waiting() {
     let (root, leaf, rt, mut first, addr) = linked_raw_member();
     let mut second = redial(&rt, &leaf, &addr);
-    assert!(open_and_quiet(&rt, &mut first), "the replaced connection was not kept");
+    assert!(
+        open_and_quiet(&rt, &mut first),
+        "the replaced connection was not kept"
+    );
     let leaf_id = local_identity(&leaf);
-    revoke(&mesh_home(&root), Some(&fingerprint(leaf_id.device_spki())), None).unwrap();
+    revoke(
+        &mesh_home(&root),
+        Some(&fingerprint(leaf_id.device_spki())),
+        None,
+    )
+    .unwrap();
     // The root notices at its next identity check, well inside the grace period.
     root.let_pass(DRAIN_GRACE_MS / 5);
-    assert!(closed(&rt, &mut first), "a revoked device kept its replaced connection");
+    assert!(
+        closed(&rt, &mut first),
+        "a revoked device kept its replaced connection"
+    );
     assert!(closed(&rt, &mut second), "a revoked device kept its link");
     wait_established_tcp(&root, 0);
     // The root keeps its listener, and refuses the device there.
-    assert_eq!(wait_listening(&root), addr, "the root bound its listener again for the revocation");
+    assert_eq!(
+        wait_listening(&root),
+        addr,
+        "the root bound its listener again for the revocation"
+    );
     assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
 }
 
@@ -6502,11 +7453,17 @@ fn unauthenticated_dial_does_not_replace_the_link_or_stay_open() {
     assert_eq!(mesh["liveSockets"], 1, "{mesh}");
     // The link in use is still the first connection.
     let ack = rt.block_on(async {
-        first.send_text(&device_send("in-use", &uuid::Uuid::new_v4().to_string())).await.unwrap();
+        first
+            .send_text(&device_send("in-use", &uuid::Uuid::new_v4().to_string()))
+            .await
+            .unwrap();
         read_reply(&mut first, "in-use").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
-    assert_eq!(target.event_stepping(&root, "deliver", 5_000)["body"], "once");
+    assert_eq!(
+        target.event_stepping(&root, "deliver", 5_000)["body"],
+        "once"
+    );
 }
 
 /// A member whose device key sorts after the root's (`root_first`) or before
@@ -6519,7 +7476,10 @@ fn unauthenticated_dial_does_not_replace_the_link_or_stay_open() {
 /// With both keys new, a draw is a coin flip.
 fn member_ordered(root: &Fixture, root_first: bool) -> Fixture {
     const DRAWS: usize = 64;
-    assert!(root.child.is_none(), "the root's daemon has loaded its identity");
+    assert!(
+        root.child.is_none(),
+        "the root's daemon has loaded its identity"
+    );
     let name = ready_mesh(root).name;
     for _ in 0..DRAWS {
         let leaf = Fixture::new();
@@ -6531,7 +7491,10 @@ fn member_ordered(root: &Fixture, root_first: bool) -> Fixture {
         fs::remove_dir_all(root.root.join("state")).unwrap();
         provision_root(root, &name);
     }
-    panic!("{DRAWS} pairs of new device keys all sorted the same way (root first: {})", !root_first);
+    panic!(
+        "{DRAWS} pairs of new device keys all sorted the same way (root first: {})",
+        !root_first
+    );
 }
 
 /// The root and a member dial each other. Whichever connection the tie-break
@@ -6542,7 +7505,9 @@ fn crossing_dial_delivers_what_the_dropped_connection_carried(root_keeps_its_dia
     provision_root(&root, "rooty");
     let leaf = member_ordered(&root, root_keeps_its_dial);
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let leaf_addr = listener.local_addr().unwrap();
     configure_mesh(
         &root,
@@ -6554,7 +7519,9 @@ fn crossing_dial_delivers_what_the_dropped_connection_carried(root_keeps_its_dia
     let mut sender = root.plugin("root-session", "idle");
     // The root's dial is admitted first.
     let mut accepted = accept_dial(&rt, &listener, &leaf);
-    rt.block_on(read_frame(&mut accepted, |frame| frame["type"] == "snapshot"));
+    rt.block_on(read_frame(&mut accepted, |frame| {
+        frame["type"] == "snapshot"
+    }));
     if !root_keeps_its_dial {
         rt.block_on(advertise_pi(&mut accepted, "pi/leaf-session"));
         wait_listed(&root, "pi/leaf-session");
@@ -6568,12 +7535,17 @@ fn crossing_dial_delivers_what_the_dropped_connection_carried(root_keeps_its_dia
         (&mut dialled, &mut accepted, "connected-outbound")
     } else {
         // The root moves to the member's dial and leaves its own.
-        rt.block_on(read_frame(&mut dialled, |frame| frame["type"] == "snapshot"));
+        rt.block_on(read_frame(&mut dialled, |frame| {
+            frame["type"] == "snapshot"
+        }));
         (&mut accepted, &mut dialled, "connected-inbound")
     };
     let mid = uuid::Uuid::new_v4().to_string();
     let ack = rt.block_on(async {
-        dropped.send_text(&device_send("crossed", &mid)).await.unwrap();
+        dropped
+            .send_text(&device_send("crossed", &mid))
+            .await
+            .unwrap();
         read_reply(dropped, "crossed").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
@@ -6592,11 +7564,13 @@ fn crossing_dial_delivers_what_the_dropped_connection_carried(root_keeps_its_dia
     });
     let request = rt.block_on(read_frame(kept, |frame| frame["type"] == "send"));
     assert_eq!(request["body"], "kept", "{request}");
-    rt.block_on(kept.send_text(
-        &json!({"type":"send","id":request["id"],"rpc_reply":true,
+    rt.block_on(
+        kept.send_text(
+            &json!({"type":"send","id":request["id"],"rpc_reply":true,
             "message_id":request["message_id"],"status":"accepted"})
-        .to_string(),
-    ))
+            .to_string(),
+        ),
+    )
     .unwrap();
     let sent = sending.join().unwrap();
     assert_eq!(sent["status"], "accepted", "{sent}");
@@ -6630,7 +7604,9 @@ fn replaced_member_dial() -> ReplacedDial {
     provision_root(&root, "rooty");
     let leaf = member_ordered(&root, true);
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let leaf_addr = listener.local_addr().unwrap();
     configure_mesh(
         &root,
@@ -6644,15 +7620,27 @@ fn replaced_member_dial() -> ReplacedDial {
     let mut first = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
     rt.block_on(first.send_text(RAW_MEMBER_SESSIONS)).unwrap();
     wait_listed(&root, "pi/dest");
-    let sending = std::thread::spawn(move || {
-        sender.call(json!({"op":"send","to":"pi/dest","body":"open"}))
-    });
+    let sending =
+        std::thread::spawn(move || sender.call(json!({"op":"send","to":"pi/dest","body":"open"})));
     let request = rt.block_on(read_frame(&mut first, |frame| frame["type"] == "send"));
     // The member answers the root's dial, which replaces the member's.
     let mut second = accept_dial(&rt, &listener, &leaf);
     rt.block_on(read_frame(&mut second, |frame| frame["type"] == "snapshot"));
-    assert!(open_and_quiet(&rt, &mut first), "the replaced connection was not kept");
-    ReplacedDial { root, leaf, rt, listener, first, second, addr, request, sending }
+    assert!(
+        open_and_quiet(&rt, &mut first),
+        "the replaced connection was not kept"
+    );
+    ReplacedDial {
+        root,
+        leaf,
+        rt,
+        listener,
+        first,
+        second,
+        addr,
+        request,
+        sending,
+    }
 }
 
 /// A replaced connection is still read and a request on it awaits its reply
@@ -6661,23 +7649,51 @@ fn replaced_member_dial() -> ReplacedDial {
 /// place of the replaced one, whose open request is reported as unknown.
 #[test]
 fn refused_dial_is_read_in_place_of_a_replaced_connection_with_an_open_request() {
-    let ReplacedDial { root, leaf, rt, listener: _listener, mut first, mut second, addr, request, sending } =
-        replaced_member_dial();
+    let ReplacedDial {
+        root,
+        leaf,
+        rt,
+        listener: _listener,
+        mut first,
+        mut second,
+        addr,
+        request,
+        sending,
+    } = replaced_member_dial();
     let mut target = root.plugin("target", "idle");
     let mut refused = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
     let ack = rt.block_on(async {
-        refused.send_text(&device_send("refused", &uuid::Uuid::new_v4().to_string())).await.unwrap();
+        refused
+            .send_text(&device_send("refused", &uuid::Uuid::new_v4().to_string()))
+            .await
+            .unwrap();
         read_reply(&mut refused, "refused").await
     });
     assert_eq!(ack["status"], "accepted", "{ack}");
-    assert_eq!(target.event_stepping(&root, "deliver", 5_000)["body"], "once");
+    assert_eq!(
+        target.event_stepping(&root, "deliver", 5_000)["body"],
+        "once"
+    );
     let sent = sending.join().unwrap();
     assert_eq!(sent["status"], "unknown", "{sent}");
     assert_eq!(sent["message_id"], request["message_id"], "{sent}");
-    assert!(closed(&rt, &mut first), "two connections were read besides the one in use");
-    assert!(open_and_quiet(&rt, &mut refused), "the refused dial was not kept");
-    assert!(open_and_quiet(&rt, &mut second), "the link in use was closed");
-    assert_eq!(configured_peer_state(&root), "connected-outbound", "the refused dial replaced the link");
+    assert!(
+        closed(&rt, &mut first),
+        "two connections were read besides the one in use"
+    );
+    assert!(
+        open_and_quiet(&rt, &mut refused),
+        "the refused dial was not kept"
+    );
+    assert!(
+        open_and_quiet(&rt, &mut second),
+        "the link in use was closed"
+    );
+    assert_eq!(
+        configured_peer_state(&root),
+        "connected-outbound",
+        "the refused dial replaced the link"
+    );
     wait_established_tcp(&root, 2);
 }
 
@@ -6714,7 +7730,10 @@ fn ping_timeout_closes_the_link() {
     root.let_pass(PONG_WAIT_MS - 250);
     wait_timer(&root, "intercom-mesh-pong", 250);
     let status = daemon_status(&root);
-    assert_eq!(status["mesh"]["liveSockets"], 1, "closed before the pong was overdue: {status}");
+    assert_eq!(
+        status["mesh"]["liveSockets"], 1,
+        "closed before the pong was overdue: {status}"
+    );
     // The peer never answered: the link closes as the wait ends.
     root.let_pass(250);
     wait_peer_state_wall(&root, "disconnected");
@@ -6768,7 +7787,8 @@ fn disabling_messaging_closes_listener_and_links() {
     // while the manager is up.
     let config_path = root.root.join("client.toml");
     root.stop();
-    let config = fs::read_to_string(&config_path).unwrap()
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
         .replace("listen = '127.0.0.1:0'", &format!("listen = '{addr}'"));
     fs::write(&config_path, config).unwrap();
     root.spawn_serve(&[], &[("PI_FAMULUS_NO_INTERCOM", "1")]);
@@ -6777,8 +7797,14 @@ fn disabling_messaging_closes_listener_and_links() {
     assert_eq!(status["messaging"]["state"], "inactive", "{status}");
     assert_eq!(status["messaging"]["connected_peers"], 0, "{status}");
     let response = manager.request(json!({"type":"intercom","op":{"op":"list"}}));
-    assert_eq!(response["error"]["code"], "E_INTERCOM_DISABLED", "{response}");
-    assert!(TcpStream::connect(&addr).is_err(), "disabled bridge reopened its listener");
+    assert_eq!(
+        response["error"]["code"], "E_INTERCOM_DISABLED",
+        "{response}"
+    );
+    assert!(
+        TcpStream::connect(&addr).is_err(),
+        "disabled bridge reopened its listener"
+    );
     wait_peer_state_for(&leaf, "backoff", Duration::from_secs(15));
     assert_eq!(daemon_status(&leaf)["mesh"]["liveSockets"], 0);
 }
@@ -6944,26 +7970,49 @@ fn a_pinned_address_where_another_device_answers_is_refused() {
     // The address is the root's; the key is that of another member.
     let spki = ready_mesh(&other).device.spki().to_vec();
     let fp = fingerprint(&spki);
-    for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
+    for key in [
+        fp.clone(),
+        fp.to_uppercase(),
+        hex(&spki),
+        hex(&spki).to_uppercase(),
+    ] {
         configure_mesh(
             &leaf,
             &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
         );
         leaf.start();
-        let rows = wait_status_rows(&leaf, "a dial that another device answered was not refused", |rows| {
-            rows.len() == 1 && rows[0]["state"] == "backoff"
-        });
+        let rows = wait_status_rows(
+            &leaf,
+            "a dial that another device answered was not refused",
+            |rows| rows.len() == 1 && rows[0]["state"] == "backoff",
+        );
         let row = &rows[0];
-        assert_eq!(row["reason"], format!("{:?}", HandshakeError::UnexpectedPeer).as_str(), "{key}: {row}");
-        assert!(row["pinned"] == true && row["fingerprint"] == fp.as_str(), "{key}: {row}");
+        assert_eq!(
+            row["reason"],
+            format!("{:?}", HandshakeError::UnexpectedPeer).as_str(),
+            "{key}: {row}"
+        );
+        assert!(
+            row["pinned"] == true && row["fingerprint"] == fp.as_str(),
+            "{key}: {row}"
+        );
         // The address is dialled again, and refused again.
         let refused = |fixture: &Fixture| failed_dials(fixture, &addr);
         let before = refused(&leaf);
-        assert!(before > 0, "{key}: the log does not show the refused dial:\n{}", leaf.manager_log());
-        step_until(&leaf, 10_000, "the address was not dialled again", |_| refused(&leaf) > before);
+        assert!(
+            before > 0,
+            "{key}: the log does not show the refused dial:\n{}",
+            leaf.manager_log()
+        );
+        step_until(&leaf, 10_000, "the address was not dialled again", |_| {
+            refused(&leaf) > before
+        });
         for fixture in [&root, &leaf] {
             let mesh = &daemon_status(fixture)["mesh"];
-            assert!(no_connected_link(fixture) && mesh["meshLinks"] == 0, "{key}: {mesh}");
+            assert!(
+                no_connected_link(fixture) && mesh["meshLinks"] == 0,
+                "{key}: {mesh}"
+            );
         }
         leaf.stop();
     }
@@ -6983,7 +8032,8 @@ fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
     redeem_member(&root, &leaf);
     // Both listen on reserved ports: nothing outside this test dials them,
     // and each handshake they count is one of the two machines' own.
-    let [at_root, at_leaf] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    let [at_root, at_leaf] =
+        std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
     root.start();
     let addr = wait_listening(&root);
@@ -6992,36 +8042,75 @@ fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
         "name":"someone",
         "addresses":[{"addr":addr,"source":"handshake","lastSeenMs":1}],
     }]});
-    fs::write(leaf.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    fs::write(
+        leaf.root.join("state/mesh/mesh-peers.json"),
+        serde_json::to_vec(&book).unwrap(),
+    )
+    .unwrap();
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '{at_leaf}'\n"));
     leaf.start();
     let refused = |rows: &[Value]| {
         rows.len() == 1 && rows[0]["state"] == "backoff" && rows[0].get("retry_at_ms").is_none()
     };
-    let rows = wait_status_rows(&leaf, "the address was dialled without a pin, or is tried again", refused);
+    let rows = wait_status_rows(
+        &leaf,
+        "the address was dialled without a pin, or is tried again",
+        refused,
+    );
     let reason = rows[0]["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("neither a device fingerprint nor a public key"), "{}", rows[0]);
-    assert_eq!(failed_dials(&leaf, &addr), 1, "the refusal is logged once:\n{}", leaf.manager_log());
+    assert!(
+        reason.contains("neither a device fingerprint nor a public key"),
+        "{}",
+        rows[0]
+    );
+    assert_eq!(
+        failed_dials(&leaf, &addr),
+        1,
+        "the refusal is logged once:\n{}",
+        leaf.manager_log()
+    );
     // The dialer keeps the key it started with, so the address is not tried
     // again: not after the longest wait between two dials, and not when a
     // reconnect is asked for.
     leaf.let_pass(40_000);
     manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
     let (ok, stdout, stderr) = run_cli(&leaf, &["mesh", "reconnect"]);
-    assert!(!ok && stderr.contains("nothing to reconnect: no mesh peer to dial"), "{stdout}{stderr}");
+    assert!(
+        !ok && stderr.contains("nothing to reconnect: no mesh peer to dial"),
+        "{stdout}{stderr}"
+    );
     leaf.let_pass(5_000);
-    assert_eq!(failed_dials(&leaf, &addr), 1, "the address was tried again:\n{}", leaf.manager_log());
-    assert!(refused(&mesh_status_rows(&leaf)), "{:?}", mesh_status_rows(&leaf));
+    assert_eq!(
+        failed_dials(&leaf, &addr),
+        1,
+        "the address was tried again:\n{}",
+        leaf.manager_log()
+    );
+    assert!(
+        refused(&mesh_status_rows(&leaf)),
+        "{:?}",
+        mesh_status_rows(&leaf)
+    );
     for fixture in [&root, &leaf] {
         let mesh = &daemon_status(fixture)["mesh"];
-        assert!(no_connected_link(fixture) && mesh["meshLinks"] == 0 && mesh["handshakes"] == 0, "{mesh}");
+        assert!(
+            no_connected_link(fixture) && mesh["meshLinks"] == 0 && mesh["handshakes"] == 0,
+            "{mesh}"
+        );
     }
     let text = mesh_status_text(&leaf);
-    assert!(text.contains(&format!("err={reason}")) && reason.contains("mesh peers rm"), "{text}");
+    assert!(
+        text.contains(&format!("err={reason}")) && reason.contains("mesh peers rm"),
+        "{text}"
+    );
     // What the row says to do: the address is forgotten, and no longer listed.
     let (ok, _, stderr) = run_cli(&leaf, &["mesh", "peers", "rm", &addr]);
     assert!(ok, "{stderr}");
-    wait_status_rows(&leaf, "the address is still listed after `mesh peers rm`", |rows| rows.is_empty());
+    wait_status_rows(
+        &leaf,
+        "the address is still listed after `mesh peers rm`",
+        |rows| rows.is_empty(),
+    );
 }
 
 #[test]
@@ -7080,10 +8169,8 @@ fn idle_tcp_is_dropped_at_the_first_byte_deadline() {
     // advance first and make a correct deadline appear late.
     let armed_by = Instant::now() + RESPONSE_TIMEOUT;
     loop {
-        let status = common::clock_request(
-            &root.root.join("manager"),
-            json!({"type":"clock_status"}),
-        );
+        let status =
+            common::clock_request(&root.root.join("manager"), json!({"type":"clock_status"}));
         if status["pending"].as_array().is_some_and(|pending| {
             pending
                 .iter()
@@ -7091,7 +8178,10 @@ fn idle_tcp_is_dropped_at_the_first_byte_deadline() {
         }) {
             break;
         }
-        assert!(Instant::now() < armed_by, "first-byte deadline never armed: {status}");
+        assert!(
+            Instant::now() < armed_by,
+            "first-byte deadline never armed: {status}"
+        );
         thread::sleep(Duration::from_millis(5));
     }
     root.let_pass(FIRST_BYTE_MS + 250);
@@ -7169,11 +8259,26 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     let mut manager = manager_status_connection(&fixture);
     let manager_status = manager.request_ok(json!({"type":"status"}));
     // Not an error: without a relay, a machine with no identity is local-only.
-    assert_eq!(manager_status["messaging"]["state"], "localOnly", "{manager_status}");
-    assert_eq!(manager_status["messaging"]["mesh_state"], "inactive", "{manager_status}");
-    assert_eq!(manager_status["messaging"]["name"], "fixture-host", "{manager_status}");
-    assert_eq!(manager_status["messaging"]["connected_peers"], 0, "{manager_status}");
-    assert!(manager_status["messaging"].get("error").is_none(), "{manager_status}");
+    assert_eq!(
+        manager_status["messaging"]["state"], "localOnly",
+        "{manager_status}"
+    );
+    assert_eq!(
+        manager_status["messaging"]["mesh_state"], "inactive",
+        "{manager_status}"
+    );
+    assert_eq!(
+        manager_status["messaging"]["name"], "fixture-host",
+        "{manager_status}"
+    );
+    assert_eq!(
+        manager_status["messaging"]["connected_peers"], 0,
+        "{manager_status}"
+    );
+    assert!(
+        manager_status["messaging"].get("error").is_none(),
+        "{manager_status}"
+    );
     assert!(
         std::net::TcpListener::bind(&addr).is_ok(),
         "inactive mesh bound listen"
@@ -7338,8 +8443,6 @@ fn redial_after_link_ends_follows_backoff() {
     );
 }
 
-
-
 #[test]
 fn leftover_relay_settings_are_ignored_and_do_not_dial() {
     let mut fixture = Fixture::new();
@@ -7387,12 +8490,8 @@ fn leftover_relay_settings_are_ignored_and_do_not_dial() {
     .map(|path| fs::read_to_string(path).unwrap_or_default())
     .collect::<Vec<_>>()
     .join("\n");
-    assert!(
-        logs.contains("leftover relay settings ignored"),
-        "{logs}"
-    );
+    assert!(logs.contains("leftover relay settings ignored"), "{logs}");
 }
-
 
 /// A root device and two members joined to it, named as given. Both members
 /// are admitted and their links are up on the root before this returns:
@@ -7429,7 +8528,9 @@ fn wait_connected_peer(fixture: &Fixture, name: &str) {
         let connected = status["mesh"]["peers"].as_array().is_some_and(|peers| {
             peers.iter().any(|peer| {
                 peer["name"] == name
-                    && peer["state"].as_str().is_some_and(|state| state.starts_with("connected"))
+                    && peer["state"]
+                        .as_str()
+                        .is_some_and(|state| state.starts_with("connected"))
             })
         });
         if connected {
@@ -7514,7 +8615,11 @@ fn agents_shows_the_machine_of_local_and_remote_sessions() {
     let (ok, stdout, stderr) = run_cli(&root, &["agents", "--json"]);
     assert!(ok, "{stderr}");
     let rows: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(rows, json!(directory), "agents --json is no longer the directory rows");
+    assert_eq!(
+        rows,
+        json!(directory),
+        "agents --json is no longer the directory rows"
+    );
 }
 
 #[test]
@@ -7523,15 +8628,41 @@ fn agents_machine_ignores_case_and_a_trailing_dot_local() {
     let _atlas = root.plugin("atlas-session", "idle");
     let _minis = publish(&minis, &root, "minis-session");
     let _leaf = publish(&leaf, &root, "leaf-session");
-    for name in ["minis", "Minis", "MINIS", "minis.local", "Minis.local", "MINIS.LOCAL"] {
-        assert_eq!(agents_on(&root, name), ["pi/minis-session"], "--machine {name}");
+    for name in [
+        "minis",
+        "Minis",
+        "MINIS",
+        "minis.local",
+        "Minis.local",
+        "MINIS.LOCAL",
+    ] {
+        assert_eq!(
+            agents_on(&root, name),
+            ["pi/minis-session"],
+            "--machine {name}"
+        );
     }
-    for name in ["Leaf.local", "leaf.local", "LEAF.LOCAL", "leaf", "Leaf", "LEAF"] {
-        assert_eq!(agents_on(&root, name), ["pi/leaf-session"], "--machine {name}");
+    for name in [
+        "Leaf.local",
+        "leaf.local",
+        "LEAF.LOCAL",
+        "leaf",
+        "Leaf",
+        "LEAF",
+    ] {
+        assert_eq!(
+            agents_on(&root, name),
+            ["pi/leaf-session"],
+            "--machine {name}"
+        );
     }
     // This machine answers to its own label the same way.
     for name in ["atlas", "Atlas", "atlas.local"] {
-        assert_eq!(agents_on(&root, name), ["pi/atlas-session"], "--machine {name}");
+        assert_eq!(
+            agents_on(&root, name),
+            ["pi/atlas-session"],
+            "--machine {name}"
+        );
     }
     let (ok, stdout, stderr) = run_cli(&root, &["agents", "--json", "--machine", "Minis.local"]);
     assert!(ok, "{stderr}");
@@ -7542,7 +8673,11 @@ fn agents_machine_ignores_case_and_a_trailing_dot_local() {
         .filter(|row| row["machine_id"] == "minis")
         .collect();
     assert_eq!(expected.len(), 1, "{expected:?}");
-    assert_eq!(rows, json!(expected), "--machine changed the rows of agents --json");
+    assert_eq!(
+        rows,
+        json!(expected),
+        "--machine changed the rows of agents --json"
+    );
 }
 
 #[test]
@@ -7552,16 +8687,42 @@ fn an_unknown_machine_is_an_error_that_lists_the_known_ones() {
         &["agents", "--machine", "typo"],
         &["status", "--machine", "typo"],
         &["session", "list", "--machine", "typo"],
-        &["session", "add", "--name", "x", "--cwd", "/tmp", "--agent", "pi", "--machine", "typo"],
+        &[
+            "session",
+            "add",
+            "--name",
+            "x",
+            "--cwd",
+            "/tmp",
+            "--agent",
+            "pi",
+            "--machine",
+            "typo",
+        ],
         &["workspace", "list", "--machine", "typo"],
-        &["workspace", "add", "--name", "x", "--cwd", "/tmp", "--machine", "typo"],
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "x",
+            "--cwd",
+            "/tmp",
+            "--machine",
+            "typo",
+        ],
         &["workspace", "rm", "ws-x", "--machine", "typo"],
     ];
     for args in commands {
         let (ok, stdout, stderr) = run_cli(&root, args);
-        assert!(!ok, "{args:?} exited 0 for an unknown machine (stdout {stdout:?})");
+        assert!(
+            !ok,
+            "{args:?} exited 0 for an unknown machine (stdout {stdout:?})"
+        );
         assert!(stdout.is_empty(), "{args:?} printed {stdout:?}");
-        assert!(stderr.contains("no machine named 'typo'"), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("no machine named 'typo'"),
+            "{args:?}: {stderr}"
+        );
         assert_eq!(
             listed_machines(&stderr, "known machines: "),
             ["Leaf.local", "atlas", "minis"],
@@ -7602,13 +8763,16 @@ fn status_machine_resolves_names_like_agents() {
         serde_json::from_str::<Value>(&stdout).unwrap()["socket"].clone()
     };
     for name in ["minis", "Minis", "minis.local", "MINIS.LOCAL"] {
-        assert_eq!(socket_of(name), json!(minis.sock), "status --machine {name}");
+        assert_eq!(
+            socket_of(name),
+            json!(minis.sock),
+            "status --machine {name}"
+        );
     }
     for name in ["atlas", "Atlas.local"] {
         assert_eq!(socket_of(name), json!(root.sock), "status --machine {name}");
     }
 }
-
 
 /// A stand-in for the daemon's socket that answers every request with
 /// `reply`, a `list` reply as the daemon sends it. It shows the CLI rows that
@@ -7636,12 +8800,16 @@ impl CannedDaemon {
                 };
                 // BSD-derived systems inherit O_NONBLOCK from the listener.
                 stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
                 let mut line = String::new();
                 if BufReader::new(&stream).read_line(&mut line).is_err() {
                     continue;
                 }
-                let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
                 let mut reply = reply.clone();
                 reply["id"] = request["id"].clone();
                 reply["ok"] = json!(true);
@@ -7649,7 +8817,10 @@ impl CannedDaemon {
                 let _ = writeln!(out, "{reply}");
             }
         });
-        Self { stop, worker: Some(worker) }
+        Self {
+            stop,
+            worker: Some(worker),
+        }
     }
 }
 
@@ -7693,13 +8864,24 @@ fn agents_names_a_relayed_session_by_its_peer_label_or_a_short_fingerprint() {
          pi/stranger\tstranger\t\tcdcdcdcdcdcd\t/work\n"
     );
     for name in ["minis", "Minis.local", peer.as_str()] {
-        assert_eq!(agents_on(&fixture, name), ["pi/direct", "pi/relayed"], "--machine {name}");
+        assert_eq!(
+            agents_on(&fixture, name),
+            ["pi/direct", "pi/relayed"],
+            "--machine {name}"
+        );
     }
     for name in ["cdcdcdcdcdcd", stranger.as_str()] {
-        assert_eq!(agents_on(&fixture, name), ["pi/stranger"], "--machine {name}");
+        assert_eq!(
+            agents_on(&fixture, name),
+            ["pi/stranger"],
+            "--machine {name}"
+        );
     }
     let (ok, stdout, stderr) = run_cli(&fixture, &["agents", "--machine", "typo"]);
-    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(
+        !ok && stdout.is_empty(),
+        "stdout {stdout:?} stderr {stderr}"
+    );
     assert_eq!(
         stderr,
         "pi-famulus: no machine named 'typo'; known machines: atlas, cdcdcdcdcdcd, minis\n"
@@ -7751,7 +8933,10 @@ fn status_names(fixture: &Fixture) -> [Value; 2] {
     let (ok, stdout, stderr) = run_cli(fixture, &["status", "--json"]);
     assert!(ok, "{stderr}");
     let status: Value = serde_json::from_str(&stdout).unwrap();
-    [status["messaging"]["name"].clone(), status["network"]["name"].clone()]
+    [
+        status["messaging"]["name"].clone(),
+        status["network"]["name"].clone(),
+    ]
 }
 
 #[test]
@@ -7822,7 +9007,10 @@ fn mesh_status_names_this_machine_by_its_device_name() {
     let offline: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(offline["name"], "fixture-host", "{offline}");
     apart.start();
-    assert_eq!(status_names(&apart), [json!("fixture-host"), json!("fixture-host")]);
+    assert_eq!(
+        status_names(&apart),
+        [json!("fixture-host"), json!("fixture-host")]
+    );
 }
 
 /// Leave `messaging.name` unset: the fixture is then named after its host.
@@ -7847,7 +9035,10 @@ fn offline_device_name(fixture: &Fixture) -> String {
 fn unusable_names() -> [(String, &'static str); 4] {
     let breaks = "device name must not contain control characters or line breaks";
     [
-        ("n".repeat(256), "device name must be at most 255 bytes long"),
+        (
+            "n".repeat(256),
+            "device name must be at most 255 bytes long",
+        ),
         ("two\nlines".into(), breaks),
         ("clear\u{1b}[2K".into(), breaks),
         ("next\u{2028}line".into(), breaks),
@@ -7860,9 +9051,15 @@ fn mesh_init_and_join_refuse_a_name_no_device_may_have() {
     fs::create_dir_all(root.root.join("state")).unwrap();
     for (name, refusal) in unusable_names() {
         let (ok, stdout, stderr) = run_cli(&root, &["mesh", "init", "--name", &name]);
-        assert!(!ok && stdout.is_empty(), "{name:?}: stdout {stdout:?} stderr {stderr}");
+        assert!(
+            !ok && stdout.is_empty(),
+            "{name:?}: stdout {stdout:?} stderr {stderr}"
+        );
         assert!(stderr.contains(refusal), "{name:?}: {stderr}");
-        assert!(!root.root.join("state/mesh").exists(), "{name:?} left a mesh identity behind");
+        assert!(
+            !root.root.join("state/mesh").exists(),
+            "{name:?} left a mesh identity behind"
+        );
     }
     // The longest name is taken as it is written.
     let longest = "n".repeat(255);
@@ -7877,9 +9074,15 @@ fn mesh_init_and_join_refuse_a_name_no_device_may_have() {
     for (name, refusal) in unusable_names() {
         let (ok, stdout, stderr) =
             run_cli(&member, &["mesh", "join", token.trim(), "--name", &name]);
-        assert!(!ok && stdout.is_empty(), "{name:?}: stdout {stdout:?} stderr {stderr}");
+        assert!(
+            !ok && stdout.is_empty(),
+            "{name:?}: stdout {stdout:?} stderr {stderr}"
+        );
         assert!(stderr.contains(refusal), "{name:?}: {stderr}");
-        assert!(!member.root.join("state/mesh").exists(), "{name:?} left a mesh identity behind");
+        assert!(
+            !member.root.join("state/mesh").exists(),
+            "{name:?} left a mesh identity behind"
+        );
     }
     let (ok, _, stderr) = run_cli(&member, &["mesh", "join", token.trim(), "--name", &longest]);
     assert!(ok, "{stderr}");
@@ -7889,11 +9092,24 @@ fn mesh_init_and_join_refuse_a_name_no_device_may_have() {
     let configured = Fixture::new();
     let path = configured.root.join("client.toml");
     let text = fs::read_to_string(&path).unwrap();
-    fs::write(path, text.replace("name = 'fixture-host'", &format!("name = '{}'", "c".repeat(256)))).unwrap();
+    fs::write(
+        path,
+        text.replace(
+            "name = 'fixture-host'",
+            &format!("name = '{}'", "c".repeat(256)),
+        ),
+    )
+    .unwrap();
     fs::create_dir_all(configured.root.join("state")).unwrap();
     let (ok, stdout, stderr) = run_cli(&configured, &["mesh", "init"]);
-    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
-    assert!(stderr.contains("device name must be at most 255 bytes long"), "{stderr}");
+    assert!(
+        !ok && stdout.is_empty(),
+        "stdout {stdout:?} stderr {stderr}"
+    );
+    assert!(
+        stderr.contains("device name must be at most 255 bytes long"),
+        "{stderr}"
+    );
     assert!(!configured.root.join("state/mesh").exists());
 }
 
@@ -7902,7 +9118,11 @@ fn a_device_named_after_its_host_drops_a_trailing_dot_local() {
     let host = |name: &'static str| [("PI_FAMULUS_TEST_HOSTNAME", name)];
     let created = |fixture: &Fixture, args: &[&str], hostname: &'static str| {
         let output = fixture.run_env(args, &host(hostname));
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         offline_device_name(fixture)
     };
     let root = Fixture::new();
@@ -7913,7 +9133,10 @@ fn a_device_named_after_its_host_drops_a_trailing_dot_local() {
     assert!(ok, "{stderr}");
     let member = Fixture::new();
     without_configured_name(&member);
-    assert_eq!(created(&member, &["mesh", "join", token.trim()], "leaf.local"), "leaf");
+    assert_eq!(
+        created(&member, &["mesh", "join", token.trim()], "leaf.local"),
+        "leaf"
+    );
 
     // One suffix goes, in any case, and a host that is nothing else keeps it.
     for (hostname, name) in [
@@ -7924,23 +9147,38 @@ fn a_device_named_after_its_host_drops_a_trailing_dot_local() {
     ] {
         let fixture = Fixture::new();
         without_configured_name(&fixture);
-        assert_eq!(created(&fixture, &["mesh", "init"], hostname), name, "host {hostname}");
+        assert_eq!(
+            created(&fixture, &["mesh", "init"], hostname),
+            name,
+            "host {hostname}"
+        );
     }
 
     // A name that was chosen is used as written.
     let explicit = Fixture::new();
     without_configured_name(&explicit);
     assert_eq!(
-        created(&explicit, &["mesh", "init", "--name", "Box.local"], "Cube.local"),
+        created(
+            &explicit,
+            &["mesh", "init", "--name", "Box.local"],
+            "Cube.local"
+        ),
         "Box.local"
     );
     let configured = Fixture::new();
     configure_mesh(&configured, "");
     let path = configured.root.join("client.toml");
     let text = fs::read_to_string(&path).unwrap();
-    fs::write(path, text.replace("name = 'fixture-host'", "name = 'Desk.local'")).unwrap();
+    fs::write(
+        path,
+        text.replace("name = 'fixture-host'", "name = 'Desk.local'"),
+    )
+    .unwrap();
     fs::create_dir_all(configured.root.join("state")).unwrap();
-    assert_eq!(created(&configured, &["mesh", "init"], "Cube.local"), "Desk.local");
+    assert_eq!(
+        created(&configured, &["mesh", "init"], "Cube.local"),
+        "Desk.local"
+    );
 }
 
 fn device_fp(fixture: &Fixture) -> String {
@@ -7953,7 +9191,10 @@ fn store_registry_name(root: &Fixture, known: &str, name: &str) {
     let path = root.root.join("state/mesh/mesh-registry.json");
     let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let members = registry["members"].as_array_mut().unwrap();
-    let member = members.iter_mut().find(|member| member["name"] == known).unwrap();
+    let member = members
+        .iter_mut()
+        .find(|member| member["name"] == known)
+        .unwrap();
     member["name"] = json!(name);
     fs::write(path, serde_json::to_vec(&registry).unwrap()).unwrap();
 }
@@ -7982,13 +9223,22 @@ fn a_listed_device_name_cannot_forge_or_hide_a_line() {
     store_registry_name(&root, &forger.0, FORGING_NAME);
 
     let (ok, stdout, stderr) = run_cli(&root, &["mesh", "revoke", &other[..1]]);
-    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(
+        !ok && stdout.is_empty(),
+        "stdout {stdout:?} stderr {stderr}"
+    );
     assert!(stderr.contains("ambiguous device"), "{stderr}");
-    assert!(!stderr.contains('\u{1b}'), "an escape sequence reached the terminal: {stderr:?}");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "an escape sequence reached the terminal: {stderr:?}"
+    );
     assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr:?}");
     let listed = format!("ghost[1A[2Kpi-famulus: nothing fits ({})", &forger.1[..12]);
     assert!(stderr.contains(&listed), "{stderr:?}");
-    assert!(stderr.contains(&format!("({})", &other[..12])), "{stderr:?}");
+    assert!(
+        stderr.contains(&format!("({})", &other[..12])),
+        "{stderr:?}"
+    );
 }
 
 /// A device the root turns away after its `mesh join` has reported success
@@ -8001,7 +9251,10 @@ fn the_root_logs_which_device_it_did_not_admit_and_why() {
     join_from(&root, &leaf, "leaf");
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     let gate = root.root.join("admit.gate");
-    root.start_with(&[], &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate.to_string_lossy())]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate.to_string_lossy())],
+    );
     let addr = wait_listening(&root);
     // The invite is good for an hour, and for the five minutes by which two
     // clocks may differ. It runs out after the handshake and before the root
@@ -8012,7 +9265,10 @@ fn the_root_logs_which_device_it_did_not_admit_and_why() {
     super::common::clock_request(&root.root.join("manager"), later);
     fs::write(&gate, b"go").unwrap();
     assert!(closed(&rt, &mut link), "the root kept the connection");
-    let line = format!("root refused mesh admission of {}: invite has expired", device_fp(&leaf));
+    let line = format!(
+        "root refused mesh admission of {}: invite has expired",
+        device_fp(&leaf)
+    );
     assert!(root.manager_log().contains(&line), "{}", root.manager_log());
 }
 
@@ -8025,7 +9281,9 @@ fn a_device_not_yet_admitted_joins_again_with_the_same_invite() {
     let mut leaf = Fixture::new();
     provision_root(&root, "atlas");
     fs::create_dir_all(leaf.root.join("state")).unwrap();
-    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0)
+        .unwrap()
+        .stdout;
     join(&mesh_home(&leaf), &token, Some("leaf"), 0).unwrap();
     leave(&mesh_home(&leaf), true, false, false).unwrap();
     join(&mesh_home(&leaf), &token, Some("twig"), 0).unwrap();
@@ -8038,7 +9296,9 @@ fn a_device_not_yet_admitted_joins_again_with_the_same_invite() {
     );
     leaf.start();
     wait_member(&leaf);
-    let members = RootAuthority::load(&root.root.join("state/mesh")).unwrap().list();
+    let members = RootAuthority::load(&root.root.join("state/mesh"))
+        .unwrap()
+        .list();
     let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
     assert_eq!(names, ["atlas", "twig"]);
 }
@@ -8058,7 +9318,10 @@ fn a_recorded_peer_cannot_forge_or_hide_a_line() {
     fs::write(path, serde_json::to_vec(&book).unwrap()).unwrap();
     let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "ls"]);
     assert!(ok, "{stderr}");
-    assert!(!stdout.contains('\u{1b}'), "an escape sequence reached the terminal: {stdout:?}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "an escape sequence reached the terminal: {stdout:?}"
+    );
     assert_eq!(
         stdout.trim_end(),
         "recorded    ghost[1A[2Kpi-famulus: nothing fits  fp=abababababab  addrs=192.0.2.7:7447[2K (invite)"
@@ -8083,14 +9346,27 @@ fn peers_rm_forgets_the_record_of_that_address_and_no_other() {
     seen_on_lan(&fixture, "127.0.0.1:2");
     recorded_for(&fixture, &fp("b"), "", "127.0.0.1:3");
     // castle has linked: its record has the IP that link came from.
-    record_connected(&state, &fp("c"), "castle", Some("127.0.0.9"), &["127.0.0.1:4".to_string()], "handshake", 1).unwrap();
+    record_connected(
+        &state,
+        &fp("c"),
+        "castle",
+        Some("127.0.0.9"),
+        &["127.0.0.1:4".to_string()],
+        "handshake",
+        1,
+    )
+    .unwrap();
     // Two devices that go by the address of the third record and by the IP
     // of the fourth.
     recorded_for(&fixture, &fp("d"), "127.0.0.1:3", "127.0.0.1:5");
     recorded_for(&fixture, &fp("e"), "127.0.0.9", "127.0.0.1:6");
     // The name and the first address of every record.
     let recorded = || -> Vec<(String, String)> {
-        load_peers(&state).peers.iter().map(|peer| (peer.name.clone(), peer.addresses[0].addr.clone())).collect()
+        load_peers(&state)
+            .peers
+            .iter()
+            .map(|peer| (peer.name.clone(), peer.addresses[0].addr.clone()))
+            .collect()
     };
     let named = |name: &str, address: &str| (name.to_string(), address.to_string());
     let mut left = vec![
@@ -8106,7 +9382,10 @@ fn peers_rm_forgets_the_record_of_that_address_and_no_other() {
     for given in ["castle", "CASTLE", fp("c").as_str(), fp("C").as_str()] {
         let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", given]);
         assert!(!ok && stdout.is_empty(), "{given}: {stdout}");
-        assert_eq!(stderr.trim(), format!("pi-famulus: peer {given:?} not found in config or peer book"));
+        assert_eq!(
+            stderr.trim(),
+            format!("pi-famulus: peer {given:?} not found in config or peer book")
+        );
         assert_eq!(recorded(), left, "{given}");
     }
     // An address heard on the LAN, an address of a device, and the IP the
@@ -8116,7 +9395,11 @@ fn peers_rm_forgets_the_record_of_that_address_and_no_other() {
         assert!(ok, "{given}: {stderr}");
         assert_eq!(stdout.trim(), format!("removed peer {given}"));
         left.remove(forgotten);
-        assert_eq!(recorded(), left, "more or less than the record of {given} was forgotten");
+        assert_eq!(
+            recorded(),
+            left,
+            "more or less than the record of {given} was forgotten"
+        );
     }
 }
 
@@ -8138,9 +9421,19 @@ fn peers_rm_says_why_the_peer_book_was_not_changed() {
     let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", "127.0.0.1:3"]);
     fs::set_permissions(&mesh, writable).unwrap();
     assert!(!ok && stdout.is_empty(), "{stdout}");
-    assert!(stderr.contains("127.0.0.1:3") && !stderr.contains("not found"), "{stderr}");
-    assert!(stderr.to_lowercase().contains("permission denied"), "{stderr}");
-    assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
+    assert!(
+        stderr.contains("127.0.0.1:3") && !stderr.contains("not found"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("permission denied"),
+        "{stderr}"
+    );
+    assert_eq!(
+        load_peers(&fixture.root.join("state")).peers.len(),
+        1,
+        "the record is still there"
+    );
 }
 
 /// An address that is in the configuration and in the peer book, which
@@ -8154,7 +9447,10 @@ fn peers_rm_says_that_only_the_configuration_was_changed() {
     }
     let fixture = Fixture::new();
     provision_root(&fixture, "atlas");
-    configure_mesh(&fixture, "[mesh]\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n");
+    configure_mesh(
+        &fixture,
+        "[mesh]\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n",
+    );
     recorded_for(&fixture, &"b".repeat(64), "minis", "127.0.0.1:3");
     let mesh = fixture.root.join("state/mesh");
     let writable = fs::metadata(&mesh).unwrap().permissions();
@@ -8163,12 +9459,32 @@ fn peers_rm_says_that_only_the_configuration_was_changed() {
     fs::set_permissions(&mesh, writable).unwrap();
     let config = fs::read_to_string(fixture.root.join("manager/config.json")).unwrap();
     let config: Value = serde_json::from_str(&config).unwrap();
-    assert_eq!(config["messaging"]["mesh"]["peers"], json!([]), "the configuration still has the address");
-    assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
-    assert!(!ok && stdout.is_empty(), "ok={ok} stdout={stdout:?} stderr={stderr:?}");
-    assert!(stderr.contains("127.0.0.1:3 was removed from the configuration"), "{stderr}");
-    assert!(stderr.contains("the peer book could not be changed"), "{stderr}");
-    assert!(stderr.to_lowercase().contains("permission denied"), "{stderr}");
+    assert_eq!(
+        config["messaging"]["mesh"]["peers"],
+        json!([]),
+        "the configuration still has the address"
+    );
+    assert_eq!(
+        load_peers(&fixture.root.join("state")).peers.len(),
+        1,
+        "the record is still there"
+    );
+    assert!(
+        !ok && stdout.is_empty(),
+        "ok={ok} stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains("127.0.0.1:3 was removed from the configuration"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the peer book could not be changed"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("permission denied"),
+        "{stderr}"
+    );
 }
 
 /// `mesh peers ls` shows the start of a device's fingerprint after `fp=`,
@@ -8185,7 +9501,10 @@ fn peers_ls_shows_the_fingerprint_of_a_peer_given_by_its_public_key() {
         join_from(&root, member, name);
         redeem_member(&root, member);
     }
-    let keys = [hex(ready_mesh(&first).device.spki()), hex(ready_mesh(&second).device.spki()).to_uppercase()];
+    let keys = [
+        hex(ready_mesh(&first).device.spki()),
+        hex(ready_mesh(&second).device.spki()).to_uppercase(),
+    ];
     configure_mesh(
         &root,
         &format!(
@@ -8198,7 +9517,11 @@ fn peers_ls_shows_the_fingerprint_of_a_peer_given_by_its_public_key() {
         "name":"box",
         "addresses":[{"addr":"127.0.0.1:3","source":"handshake","lastSeenMs":1}],
     }]});
-    fs::write(root.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    fs::write(
+        root.root.join("state/mesh/mesh-peers.json"),
+        serde_json::to_vec(&book).unwrap(),
+    )
+    .unwrap();
     let (ok, stdout, stderr) = run_cli(&root, &["mesh", "peers", "ls"]);
     assert!(ok, "{stderr}");
     // Two configured lines and a recorded one.
@@ -8207,14 +9530,23 @@ fn peers_ls_shows_the_fingerprint_of_a_peer_given_by_its_public_key() {
     }
     let shown: Vec<&str> = stdout.lines().filter_map(after_fp).collect();
     let (first, second) = (device_fp(&first), device_fp(&second));
-    assert_eq!(shown, [&first[..12], &second[..12], &first[..12]], "{stdout}");
+    assert_eq!(
+        shown,
+        [&first[..12], &second[..12], &first[..12]],
+        "{stdout}"
+    );
     let (renamed, _) = mesh_rename(&root, &[shown[1], "chest"]);
     assert_eq!(renamed, format!("renamed {} from crate to chest", shown[1]));
     // `--json` gives the configuration as it is written.
     let (ok, stdout, stderr) = run_cli(&root, &["mesh", "peers", "ls", "--json"]);
     assert!(ok, "{stderr}");
     let listed: Value = serde_json::from_str(&stdout).unwrap();
-    let written: Vec<&str> = listed["configured"].as_array().unwrap().iter().filter_map(|peer| peer["key"].as_str()).collect();
+    let written: Vec<&str> = listed["configured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|peer| peer["key"].as_str())
+        .collect();
     assert_eq!(written, keys, "{stdout}");
 }
 
@@ -8230,14 +9562,21 @@ fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     }
     // A device name is matched without regard to case.
     let (ok, stdout, stderr) = run_cli(&root, &["mesh", "revoke", "twin"]);
-    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(
+        !ok && stdout.is_empty(),
+        "stdout {stdout:?} stderr {stderr}"
+    );
     assert!(stderr.contains("ambiguous device \"twin\""), "{stderr}");
     let mut candidates = [
         format!("twin ({})", &device_fp(&lower)[..12]),
         format!("Twin ({})", &device_fp(&upper)[..12]),
     ];
     candidates.sort();
-    assert_eq!(listed_machines(&stderr, "candidates: "), candidates, "{stderr}");
+    assert_eq!(
+        listed_machines(&stderr, "candidates: "),
+        candidates,
+        "{stderr}"
+    );
     // A fingerprint as it is listed names one of the two.
     let (ok, stdout, stderr) = run_cli(&root, &["mesh", "revoke", &device_fp(&upper)[..12]]);
     assert!(ok, "{stderr}");
@@ -8258,7 +9597,9 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
     let addr_root = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let addr_third = listener.local_addr().unwrap();
     configure_mesh(
         &leaf,
@@ -8271,7 +9612,10 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
     let hold = leaf.root.join("hold-present");
     root.start();
     wait_listening(&root);
-    leaf.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_PRESENT", hold.to_str().unwrap())]);
+    leaf.start_with(
+        &[],
+        &[("PI_FAMULUS_MESH_HOLD_PRESENT", hold.to_str().unwrap())],
+    );
     wait_member(&leaf);
     // The third machine, played by the test, is linked to the leaf.
     let mut link = accept_dial(&rt, &listener, &third);
@@ -8288,8 +9632,16 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
         );
     }
     let deadline = leaf.deadline(TIMEOUT);
-    while daemon_status(&leaf)["mesh"]["credentialNotAfter"].as_u64().unwrap_or(0) <= before {
-        assert!(deadline.alive(), "the renewal never reached the leaf: {}", daemon_status(&leaf));
+    while daemon_status(&leaf)["mesh"]["credentialNotAfter"]
+        .as_u64()
+        .unwrap_or(0)
+        <= before
+    {
+        assert!(
+            deadline.alive(),
+            "the renewal never reached the leaf: {}",
+            daemon_status(&leaf)
+        );
         leaf.tick_within(&deadline);
         root.tick_within(&deadline);
     }
@@ -8300,7 +9652,11 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
     root.stop();
     let deadline = leaf.deadline(TIMEOUT);
     while daemon_status(&leaf)["mesh"]["liveSockets"] != 1 {
-        assert!(deadline.alive(), "the link to the root stayed up: {}", daemon_status(&leaf));
+        assert!(
+            deadline.alive(),
+            "the link to the root stayed up: {}",
+            daemon_status(&leaf)
+        );
         leaf.tick_within(&deadline);
     }
     fs::remove_file(&hold).unwrap();
@@ -8325,7 +9681,9 @@ fn a_link_being_opened_when_a_credential_arrives_is_presented_it() {
     let addr_root = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let addr_third = listener.local_addr().unwrap();
     configure_mesh(
         &leaf,
@@ -8349,9 +9707,19 @@ fn a_link_being_opened_when_a_credential_arrives_is_presented_it() {
     let member = ready_mesh(&leaf);
 
     let mut link = rt.block_on(accept(tcp, local_identity(&third), 0)).unwrap();
-    assert_eq!(link.admitted.kind, CredentialKind::First, "the dial was not under way before the admission");
-    let frame = rt.block_on(read_frame(&mut link, |frame| frame["type"] == "presentation"));
-    assert_eq!(frame["presentation"], test_b64(member.presentation.as_bytes()), "{frame}");
+    assert_eq!(
+        link.admitted.kind,
+        CredentialKind::First,
+        "the dial was not under way before the admission"
+    );
+    let frame = rt.block_on(read_frame(&mut link, |frame| {
+        frame["type"] == "presentation"
+    }));
+    assert_eq!(
+        frame["presentation"],
+        test_b64(member.presentation.as_bytes()),
+        "{frame}"
+    );
 }
 
 // Renaming a device. The root's registry holds a device's name, the device
@@ -8499,9 +9867,15 @@ fn linked_trio(names: [&str; 3]) -> [Fixture; 3] {
         wait_member(member);
     }
     let all = sorted(&names);
-    settle(&[&root, &second, &third], "the three machines never linked up", || {
-        [&root, &second, &third].iter().all(|fixture| known_machines(fixture) == all)
-    });
+    settle(
+        &[&root, &second, &third],
+        "the three machines never linked up",
+        || {
+            [&root, &second, &third]
+                .iter()
+                .all(|fixture| known_machines(fixture) == all)
+        },
+    );
     // A credential only replaces an earlier one: let the root's clock move
     // past the moment it admitted the members.
     root.let_pass(1_000);
@@ -8512,7 +9886,9 @@ fn linked_trio(names: [&str; 3]) -> [Fixture; 3] {
 /// three machines.
 fn beta_is_delta(root: &Fixture, beta: &Fixture, gamma: &Fixture) -> bool {
     let machines = sorted(&["atlas", "delta", "gamma"]);
-    [root, beta, gamma].iter().all(|fixture| known_machines(fixture) == machines)
+    [root, beta, gamma]
+        .iter()
+        .all(|fixture| known_machines(fixture) == machines)
         && peer_names(root) == sorted(&["delta", "gamma"])
         && peer_names(gamma) == sorted(&["atlas", "delta"])
         && identity_line(beta).starts_with("delta (member, fp=")
@@ -8531,18 +9907,25 @@ fn renaming_a_member_changes_its_name_on_every_machine_linked_to_it() {
     assert!(stderr.is_empty(), "{stderr}");
 
     let mesh = [&root, &beta, &gamma];
-    settle(&mesh, "a machine kept the former name of the device", || {
-        beta_is_delta(&root, &beta, &gamma)
-    });
+    settle(
+        &mesh,
+        "a machine kept the former name of the device",
+        || beta_is_delta(&root, &beta, &gamma),
+    );
     assert_eq!(registry_names(&root), ["atlas", "delta", "gamma"]);
     assert_eq!(machine_of(&beta, "pi/beta-session"), "delta");
     for viewer in [&root, &gamma] {
-        settle(&mesh, "delta never showed the session of the renamed machine", || {
-            sessions_on(viewer, "delta") == Ok(vec!["pi/beta-session".to_string()])
-        });
+        settle(
+            &mesh,
+            "delta never showed the session of the renamed machine",
+            || sessions_on(viewer, "delta") == Ok(vec!["pi/beta-session".to_string()]),
+        );
         assert_eq!(machine_of(viewer, "pi/beta-session"), "delta");
         let (ok, stdout, stderr) = run_cli(viewer, &["agents", "--machine", "beta"]);
-        assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+        assert!(
+            !ok && stdout.is_empty(),
+            "stdout {stdout:?} stderr {stderr}"
+        );
         assert!(stderr.contains("no machine named 'beta'"), "{stderr}");
     }
 }
@@ -8569,7 +9952,8 @@ fn trio_with_beta_out_of_reach_of_gamma(
     for addr in beacons {
         seen_on_lan(&gamma, addr);
     }
-    let addrs: [String; 3] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    let addrs: [String; 3] =
+        std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     let [addr_root, addr_beta, addr_gamma] = &addrs;
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
@@ -8578,11 +9962,15 @@ fn trio_with_beta_out_of_reach_of_gamma(
             "[mesh]\nlisten = '{addr_beta}'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_gamma}'\n"
         ),
     );
-    let dialled: String =
-        configured.iter().map(|addr| format!("[[mesh.peers]]\naddress = '{addr}'\n")).collect();
+    let dialled: String = configured
+        .iter()
+        .map(|addr| format!("[[mesh.peers]]\naddress = '{addr}'\n"))
+        .collect();
     configure_mesh(
         &gamma,
-        &format!("[mesh]\nlisten = '{addr_gamma}'\n[[mesh.peers]]\naddress = '{addr_root}'\n{dialled}"),
+        &format!(
+            "[mesh]\nlisten = '{addr_gamma}'\n[[mesh.peers]]\naddress = '{addr_root}'\n{dialled}"
+        ),
     );
     root.start();
     wait_listening(&root);
@@ -8591,9 +9979,15 @@ fn trio_with_beta_out_of_reach_of_gamma(
         wait_member(member);
     }
     let all = sorted(&["atlas", "beta", "gamma"]);
-    settle(&[&root, &beta, &gamma], "the three machines never linked up", || {
-        [&root, &beta, &gamma].iter().all(|fixture| known_machines(fixture) == all)
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the three machines never linked up",
+        || {
+            [&root, &beta, &gamma]
+                .iter()
+                .all(|fixture| known_machines(fixture) == all)
+        },
+    );
     // A credential only replaces an earlier one: let the root's clock move
     // past the moment it admitted the members.
     root.let_pass(1_000);
@@ -8625,22 +10019,34 @@ fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
     };
     // beta is linked on one of its rows, another stands by for that link,
     // and the configured address is retried.
-    let three = |rows: &[Value]| of_beta(rows, "state") == ["backoff", "connected-inbound", "standby"];
-    let rows = wait_status_rows(&gamma, "gamma never had three rows for the linked beta", three);
+    let three =
+        |rows: &[Value]| of_beta(rows, "state") == ["backoff", "connected-inbound", "standby"];
+    let rows = wait_status_rows(
+        &gamma,
+        "gamma never had three rows for the linked beta",
+        three,
+    );
     assert_eq!(of_beta(&rows, "name"), ["beta"; 3], "{rows:?}");
 
     mesh_rename(&root, &["beta", "delta"]);
     let renamed = sorted(&["atlas", "delta", "gamma"]);
-    settle(&[&root, &beta, &gamma], "gamma kept the former name of the device", || {
-        known_machines(&gamma) == renamed && three(&mesh_status_rows(&gamma))
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "gamma kept the former name of the device",
+        || known_machines(&gamma) == renamed && three(&mesh_status_rows(&gamma)),
+    );
     let rows = mesh_status_rows(&gamma);
     assert_eq!(of_beta(&rows, "name"), ["delta"; 3], "{rows:?}");
     let text = mesh_status_text(&gamma);
     let section = peers_section(&text);
     assert_eq!(section[0], "peers:    2 devices, 2 connected", "{text}");
     let shown = |line: &&str| line.split_whitespace().next() == Some("delta");
-    assert!(section[1..].iter().any(|line| shown(line) && line.contains("connected-inbound")), "{text}");
+    assert!(
+        section[1..]
+            .iter()
+            .any(|line| shown(line) && line.contains("connected-inbound")),
+        "{text}"
+    );
     assert!(!text.contains("beta"), "{text}");
 
     // gamma's daemon starts anew. Its peer book has the device as it was
@@ -8653,7 +10059,9 @@ fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
         recorded_for(&gamma, &fp, "beta", addr);
     }
     gamma.start();
-    settle(&[&beta, &gamma], "beta never linked to gamma again", || three(&mesh_status_rows(&gamma)));
+    settle(&[&beta, &gamma], "beta never linked to gamma again", || {
+        three(&mesh_status_rows(&gamma))
+    });
     let rows = mesh_status_rows(&gamma);
     assert_eq!(of_beta(&rows, "name"), ["delta"; 3], "{rows:?}");
     assert!(!mesh_status_text(&gamma).contains("beta"));
@@ -8665,16 +10073,27 @@ fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
     assert!(ok, "{stderr}");
     configure_mesh(&beta, &format!("[mesh]\nlisten = '{spare}'\n"));
     beta.start();
-    let at_spare = |row: &Value| row["address"] == spare.as_str() && row["state"] == "connected-outbound";
-    settle(&[&beta, &gamma], "gamma never dialled the address beta moved to", || {
-        mesh_status_rows(&gamma).iter().any(at_spare)
-    });
+    let at_spare =
+        |row: &Value| row["address"] == spare.as_str() && row["state"] == "connected-outbound";
+    settle(
+        &[&beta, &gamma],
+        "gamma never dialled the address beta moved to",
+        || mesh_status_rows(&gamma).iter().any(at_spare),
+    );
     let rows = mesh_status_rows(&gamma);
     let names = of_beta(&rows, "name");
-    assert!(names.len() >= 2 && names.iter().all(|name| name == "delta"), "{rows:?}");
+    assert!(
+        names.len() >= 2 && names.iter().all(|name| name == "delta"),
+        "{rows:?}"
+    );
     let text = mesh_status_text(&gamma);
     let section = peers_section(&text);
-    assert!(section[1..].iter().any(|line| shown(line) && line.contains(&spare)), "{text}");
+    assert!(
+        section[1..]
+            .iter()
+            .any(|line| shown(line) && line.contains(&spare)),
+        "{text}"
+    );
     assert!(!text.contains("beta"), "{text}");
 }
 
@@ -8693,37 +10112,57 @@ fn an_address_recorded_for_a_renamed_device_is_listed_under_its_new_name() {
 
     mesh_rename(&root, &["beta", "delta"]);
     let renamed = sorted(&["atlas", "delta", "gamma"]);
-    settle(&[&root, &beta, &gamma], "gamma kept the former name of the device", || {
-        known_machines(&gamma) == renamed
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "gamma kept the former name of the device",
+        || known_machines(&gamma) == renamed,
+    );
     // A machine that still has the device under its former name passes the
     // address on as one of that device's.
     recorded_for(&gamma, &fp, "beta", &heard);
     manager_conn(&gamma).request_ok(json!({"type":"messaging_reconnect"}));
-    let rows = wait_status_rows(&gamma, "the address never became a row of the device", |rows| {
-        rows.iter().any(|row| row["address"] == heard.as_str() && row["fingerprint"] == fp.as_str())
-    });
-    let named: Vec<&Value> = rows.iter().filter(|row| row["fingerprint"] == fp.as_str()).collect();
-    assert!(named.len() >= 2 && named.iter().all(|row| row["name"] == "delta"), "{rows:?}");
+    let rows = wait_status_rows(
+        &gamma,
+        "the address never became a row of the device",
+        |rows| {
+            rows.iter()
+                .any(|row| row["address"] == heard.as_str() && row["fingerprint"] == fp.as_str())
+        },
+    );
+    let named: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["fingerprint"] == fp.as_str())
+        .collect();
+    assert!(
+        named.len() >= 2 && named.iter().all(|row| row["name"] == "delta"),
+        "{rows:?}"
+    );
     let text = mesh_status_text(&gamma);
-    assert!(unnamed_rows(&text).is_empty() && !text.contains("beta"), "{text}");
+    assert!(
+        unnamed_rows(&text).is_empty() && !text.contains("beta"),
+        "{text}"
+    );
 }
 
 #[test]
 fn a_rename_survives_daemon_restarts_and_a_renewal() {
     let [mut root, mut beta, gamma] = linked_trio(["atlas", "beta", "gamma"]);
     mesh_rename(&root, &["beta", "delta"]);
-    settle(&[&root, &beta, &gamma], "the rename never took effect", || {
-        beta_is_delta(&root, &beta, &gamma)
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the rename never took effect",
+        || beta_is_delta(&root, &beta, &gamma),
+    );
 
     beta.stop();
     root.stop();
     root.start();
     beta.start();
-    settle(&[&root, &beta, &gamma], "the new name did not survive the restarts", || {
-        beta_is_delta(&root, &beta, &gamma)
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the new name did not survive the restarts",
+        || beta_is_delta(&root, &beta, &gamma),
+    );
 
     // Past the half-life of every credential: the root renews them. Its
     // clock moves last, so that no credential reaches a machine too early.
@@ -8731,13 +10170,17 @@ fn a_rename_survives_daemon_restarts_and_a_renewal() {
     for fixture in [&beta, &gamma, &root] {
         advance_clock(fixture, 4 * 86_400_000);
     }
-    settle(&[&root, &beta, &gamma], "the renewal never reached the renamed device", || {
-        ready_mesh(&beta).not_after > before
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the renewal never reached the renamed device",
+        || ready_mesh(&beta).not_after > before,
+    );
     assert_eq!(ready_mesh(&beta).name, "delta");
-    settle(&[&root, &beta, &gamma], "the new name did not survive the renewal", || {
-        beta_is_delta(&root, &beta, &gamma)
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the new name did not survive the renewal",
+        || beta_is_delta(&root, &beta, &gamma),
+    );
 }
 
 #[test]
@@ -8747,14 +10190,20 @@ fn a_member_renamed_while_offline_takes_the_new_name_when_it_returns() {
     mesh_rename(&root, &["beta", "delta"]);
     // The third machine has the address of the device and goes on calling
     // it by the name it knows while it is away.
-    settle(&[&root, &gamma], "the root and the third machine never linked up again", || {
-        known_machines(&root) == sorted(&["atlas", "gamma"])
-            && known_machines(&gamma) == sorted(&["atlas", "beta", "gamma"])
-    });
+    settle(
+        &[&root, &gamma],
+        "the root and the third machine never linked up again",
+        || {
+            known_machines(&root) == sorted(&["atlas", "gamma"])
+                && known_machines(&gamma) == sorted(&["atlas", "beta", "gamma"])
+        },
+    );
     beta.start();
-    settle(&[&root, &beta, &gamma], "the returning device never took its new name", || {
-        beta_is_delta(&root, &beta, &gamma)
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the returning device never took its new name",
+        || beta_is_delta(&root, &beta, &gamma),
+    );
 }
 
 /// A root `atlas` and members `hub` and `leaf`. The hub is linked to both
@@ -8793,11 +10242,15 @@ fn root_hub_and_leaf() -> [Fixture; 3] {
     let (ok, _, stderr) = run_cli(&leaf, &["mesh", "peers", "rm", &addr_root]);
     assert!(ok, "{stderr}");
     leaf.start();
-    settle(&[&root, &hub, &leaf], "the leaf never linked to the hub alone", || {
-        known_machines(&root) == sorted(&["atlas", "hub"])
-            && known_machines(&hub) == sorted(&["atlas", "hub", "leaf"])
-            && known_machines(&leaf) == sorted(&["hub", "leaf"])
-    });
+    settle(
+        &[&root, &hub, &leaf],
+        "the leaf never linked to the hub alone",
+        || {
+            known_machines(&root) == sorted(&["atlas", "hub"])
+                && known_machines(&hub) == sorted(&["atlas", "hub", "leaf"])
+                && known_machines(&leaf) == sorted(&["hub", "leaf"])
+        },
+    );
     root.let_pass(1_000);
     [root, hub, leaf]
 }
@@ -8814,14 +10267,23 @@ fn a_member_with_no_link_to_the_root_is_renamed_through_another_member() {
     // not in the renewal round that comes once a minute. It has no link to
     // the leaf: it sends the credential to the hub, which passes it on, and
     // the leaf shows it to the hub.
-    within(&mesh, 5_000, "the new name never reached the leaf through the hub", || {
-        known_machines(&root) == sorted(&["atlas", "hub"])
-            && known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
-            && known_machines(&leaf) == sorted(&["hub", "twig"])
-            && identity_line(&leaf).starts_with("twig (member, fp=")
-            && peer_names(&hub) == sorted(&["atlas", "twig"])
-    });
-    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
+    within(
+        &mesh,
+        5_000,
+        "the new name never reached the leaf through the hub",
+        || {
+            known_machines(&root) == sorted(&["atlas", "hub"])
+                && known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
+                && known_machines(&leaf) == sorted(&["hub", "twig"])
+                && identity_line(&leaf).starts_with("twig (member, fp=")
+                && peer_names(&hub) == sorted(&["atlas", "twig"])
+        },
+    );
+    assert_eq!(
+        handshakes(&mesh),
+        before,
+        "a link was opened again for the rename"
+    );
 }
 
 #[test]
@@ -8835,17 +10297,28 @@ fn the_root_renames_itself() {
 
     let renamed = |root: &Fixture| {
         let machines = sorted(&["beta", "gamma", "omega"]);
-        [root, &beta, &gamma].iter().all(|fixture| known_machines(fixture) == machines)
+        [root, &beta, &gamma]
+            .iter()
+            .all(|fixture| known_machines(fixture) == machines)
             && peer_names(&beta) == sorted(&["gamma", "omega"])
             && peer_names(&gamma) == sorted(&["beta", "omega"])
             && identity_line(root).starts_with("omega (root, fp=")
     };
-    settle(&[&root, &beta, &gamma], "the root never went by omega", || renamed(&root));
-    settle(&[&root, &beta, &gamma], "omega never showed the session of the root", || {
-        sessions_on(&beta, "omega") == Ok(vec!["pi/atlas-session".to_string()])
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the root never went by omega",
+        || renamed(&root),
+    );
+    settle(
+        &[&root, &beta, &gamma],
+        "omega never showed the session of the root",
+        || sessions_on(&beta, "omega") == Ok(vec!["pi/atlas-session".to_string()]),
+    );
     let (ok, stdout, stderr) = run_cli(&beta, &["agents", "--machine", "atlas"]);
-    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(
+        !ok && stdout.is_empty(),
+        "stdout {stdout:?} stderr {stderr}"
+    );
     assert!(stderr.contains("no machine named 'atlas'"), "{stderr}");
     assert_eq!(agents_on(&root, "omega"), ["pi/atlas-session"]);
     assert_eq!(machine_of(&root, "pi/atlas-session"), "omega");
@@ -8853,7 +10326,11 @@ fn the_root_renames_itself() {
 
     root.stop();
     root.start();
-    settle(&[&root, &beta, &gamma], "the root lost its new name in a restart", || renamed(&root));
+    settle(
+        &[&root, &beta, &gamma],
+        "the root lost its new name in a restart",
+        || renamed(&root),
+    );
 }
 
 #[test]
@@ -8878,47 +10355,80 @@ fn renaming_one_of_two_devices_that_share_a_name_changes_both_labels() {
     let _first = publish(&first, &root, "first-session");
     let _second = publish(&second, &root, "second-session");
     let (fp_first, fp_second) = (device_fp(&first), device_fp(&second));
-    let shared = [format!("box#{}", &fp_first[..8]), format!("box#{}", &fp_second[..8])];
+    let shared = [
+        format!("box#{}", &fp_first[..8]),
+        format!("box#{}", &fp_second[..8]),
+    ];
     let mesh = [&root, &first, &second];
     let labels = |root: &Fixture| {
-        [machine_of(root, "pi/first-session"), machine_of(root, "pi/second-session")]
+        [
+            machine_of(root, "pi/first-session"),
+            machine_of(root, "pi/second-session"),
+        ]
     };
-    settle(&mesh, "the two devices never got their fingerprint labels", || labels(&root) == shared);
+    settle(
+        &mesh,
+        "the two devices never got their fingerprint labels",
+        || labels(&root) == shared,
+    );
     root.let_pass(1_000);
 
     // The name the two share does not say which device is meant.
     let stderr = mesh_rename_refused(&root, &["box", "crate"]);
     assert!(stderr.contains("ambiguous device \"box\""), "{stderr}");
-    let mut candidates =
-        [format!("box ({})", &fp_first[..12]), format!("box ({})", &fp_second[..12])];
+    let mut candidates = [
+        format!("box ({})", &fp_first[..12]),
+        format!("box ({})", &fp_second[..12]),
+    ];
     candidates.sort();
-    assert_eq!(listed_machines(&stderr, "candidates: "), candidates, "{stderr}");
+    assert_eq!(
+        listed_machines(&stderr, "candidates: "),
+        candidates,
+        "{stderr}"
+    );
     assert_eq!(registry_names(&root), ["atlas", "box", "box"]);
 
     let (stdout, stderr) = mesh_rename(&root, &[&fp_first[..12], "crate"]);
-    assert_eq!(stdout, format!("renamed {} from box to crate", &fp_first[..12]));
+    assert_eq!(
+        stdout,
+        format!("renamed {} from box to crate", &fp_first[..12])
+    );
     assert!(stderr.is_empty(), "{stderr}");
-    settle(&mesh, "the two devices kept their fingerprint labels", || {
-        labels(&root) == ["crate".to_string(), "box".to_string()]
-    });
+    settle(
+        &mesh,
+        "the two devices kept their fingerprint labels",
+        || labels(&root) == ["crate".to_string(), "box".to_string()],
+    );
 
     // A name another device has is accepted, as it is when a device joins.
     root.let_pass(1_000);
     let (_, stderr) = mesh_rename(&root, &["crate", "box"]);
-    assert!(stderr.contains("another device is also named box"), "{stderr}");
-    settle(&mesh, "the two devices never got their fingerprint labels back", || {
-        labels(&root) == shared
-    });
+    assert!(
+        stderr.contains("another device is also named box"),
+        "{stderr}"
+    );
+    settle(
+        &mesh,
+        "the two devices never got their fingerprint labels back",
+        || labels(&root) == shared,
+    );
 
     // Named like the root, the device carries no suffix there: the root is
     // linked to one device of that name, and the name selects it.
     root.let_pass(1_000);
     let (_, stderr) = mesh_rename(&root, &[&fp_first[..12], "atlas"]);
-    assert!(stderr.contains("another device is also named atlas"), "{stderr}");
-    settle(&mesh, "the device never went by the name of the root", || {
-        machine_of(&root, "pi/first-session") == "atlas"
-            && sessions_on(&root, "atlas") == Ok(vec!["pi/first-session".to_string()])
-    });
+    assert!(
+        stderr.contains("another device is also named atlas"),
+        "{stderr}"
+    );
+    settle(
+        &mesh,
+        "the device never went by the name of the root",
+        || {
+            machine_of(&root, "pi/first-session") == "atlas"
+                && sessions_on(&root, "atlas") == Ok(vec!["pi/first-session".to_string()])
+        },
+    );
 }
 
 /// A device whose dial the tie-break refuses keeps the link it has. The
@@ -8931,7 +10441,9 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     // The root's key sorts first: it keeps its own dial and refuses the leaf's.
     let leaf = member_ordered(&root, true);
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let addr_leaf = listener.local_addr().unwrap();
     let addr = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(
@@ -8942,7 +10454,9 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     wait_listening(&root);
     let former = local_identity(&leaf);
     let mut link = accept_dial(&rt, &listener, &leaf);
-    settle(&[&root], "the root never linked to the leaf", || peer_names(&root) == ["leaf"]);
+    settle(&[&root], "the root never linked to the leaf", || {
+        peer_names(&root) == ["leaf"]
+    });
     root.let_pass(1_000);
 
     // The root reads its registry again and issues the leaf, played by the
@@ -8952,15 +10466,26 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     mesh_rename(&root, &[&device_fp(&leaf)[..12], "twig"]);
     root.let_pass(500);
     rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
-    let renamed = || {
-        peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"])
-    };
-    settle(&[&root], "the root kept the former name of the leaf", renamed);
+    let renamed =
+        || peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"]);
+    settle(
+        &[&root],
+        "the root kept the former name of the leaf",
+        renamed,
+    );
 
     let mut refused = dial_on(&rt, former, &addr, 0).unwrap();
-    assert!(open_and_quiet(&rt, &mut refused), "the refused dial was not kept");
+    assert!(
+        open_and_quiet(&rt, &mut refused),
+        "the refused dial was not kept"
+    );
     root.let_pass(500);
-    assert!(renamed(), "{:?} {:?}", peer_names(&root), known_machines(&root));
+    assert!(
+        renamed(),
+        "{:?} {:?}",
+        peer_names(&root),
+        known_machines(&root)
+    );
     assert!(open_and_quiet(&rt, &mut link), "the link in use was closed");
 }
 
@@ -8977,20 +10502,28 @@ fn the_longest_name_survives_a_rename_and_a_reconnect() {
     mesh_rename(&root, &["beta", longest.as_str()]);
     let renamed = |beta: &Fixture| {
         let machines = sorted(&["atlas", "gamma", shown.as_str()]);
-        [&root, beta, &gamma].iter().all(|fixture| known_machines(fixture) == machines)
+        [&root, beta, &gamma]
+            .iter()
+            .all(|fixture| known_machines(fixture) == machines)
             && peer_names(&root) == sorted(&["gamma", shown.as_str()])
             && peer_names(&gamma) == sorted(&["atlas", shown.as_str()])
             && ready_mesh(beta).name == longest
     };
-    settle(&[&root, &beta, &gamma], "the longest name never took effect", || renamed(&beta));
+    settle(
+        &[&root, &beta, &gamma],
+        "the longest name never took effect",
+        || renamed(&beta),
+    );
     assert_eq!(registry_names(&root), ["atlas", longest.as_str(), "gamma"]);
 
     // Every link of the device is opened anew, under the name.
     beta.stop();
     beta.start();
-    settle(&[&root, &beta, &gamma], "the device did not come back under the longest name", || {
-        renamed(&beta)
-    });
+    settle(
+        &[&root, &beta, &gamma],
+        "the device did not come back under the longest name",
+        || renamed(&beta),
+    );
 }
 
 /// A renamed device still holds the credential it had before, and that one
@@ -9036,20 +10569,28 @@ fn an_earlier_credential_does_not_bring_back_a_former_name() {
 
     mesh_rename(&root, &["leaf", "twig"]);
     root.let_pass(500);
-    settle(&mesh, "the root and the third machine never linked up again", || {
-        known_machines(&root).contains(&"gamma".to_string())
-            && known_machines(&gamma).contains(&"atlas".to_string())
-    });
+    settle(
+        &mesh,
+        "the root and the third machine never linked up again",
+        || {
+            known_machines(&root).contains(&"gamma".to_string())
+                && known_machines(&gamma).contains(&"atlas".to_string())
+        },
+    );
     for fixture in mesh {
         fixture.let_pass(DRAIN_GRACE_MS + 1_000);
     }
     // The leaf reaches the root under the credential it holds and is issued
     // one under its new name, which the root passes on to the third machine.
     let mut to_root = dial_on(&rt, former.clone(), &addr_root, 0).unwrap();
-    let issued = rt.block_on(read_frame(&mut to_root, |frame| frame["type"] == "credential"));
+    let issued = rt.block_on(read_frame(&mut to_root, |frame| {
+        frame["type"] == "credential"
+    }));
     rt.block_on(read_frame(&mut first, |frame| {
         frame["type"] == "credential_bundle"
-            && frame["credentials"].as_array().is_some_and(|held| held.contains(&issued["credential"]))
+            && frame["credentials"]
+                .as_array()
+                .is_some_and(|held| held.contains(&issued["credential"]))
     }));
     let renamed = || {
         peer_names(&gamma) == sorted(&["atlas", "twig"])
@@ -9058,21 +10599,36 @@ fn an_earlier_credential_does_not_bring_back_a_former_name() {
     // The third machine was linked to the leaf, under the credential the
     // leaf holds, before the later one reached it. It had taken that one in
     // by the time it passed it on, and has gone by it since.
-    assert!(renamed(), "{:?} {:?}", peer_names(&gamma), known_machines(&gamma));
+    assert!(
+        renamed(),
+        "{:?} {:?}",
+        peer_names(&gamma),
+        known_machines(&gamma)
+    );
 
     // The leaf keeps to the credential it held, and opens a new link under
     // it. The third machine has named the link by the time it starts its
     // session on it.
     let mut again = dial_on(&rt, former, &addr_gamma, 0).unwrap();
     rt.block_on(read_frame(&mut again, |frame| frame["type"] == "snapshot"));
-    assert!(renamed(), "{:?} {:?}", peer_names(&gamma), known_machines(&gamma));
+    assert!(
+        renamed(),
+        "{:?} {:?}",
+        peer_names(&gamma),
+        known_machines(&gamma)
+    );
 
     // Nor does a credential that is later than that one and earlier than the
     // rename.
     let presentation =
         json!({"type":"presentation","v":1,"presentation":test_b64(renewal.as_bytes())});
     send_and_wait(&rt, &mut again, &presentation);
-    assert!(renamed(), "{:?} {:?}", peer_names(&gamma), known_machines(&gamma));
+    assert!(
+        renamed(),
+        "{:?} {:?}",
+        peer_names(&gamma),
+        known_machines(&gamma)
+    );
     assert!(open_and_quiet(&rt, &mut again), "the link was closed");
 }
 
@@ -9094,10 +10650,19 @@ fn the_root_names_a_device_as_its_registry_does() {
     let mut authority = RootAuthority::load(&root.root.join("state/mesh")).unwrap();
     let lasting = authority.issue_for(spki, 1, 30 * 86_400_000).unwrap();
     let longer = authority.issue_for(spki, 1, 31 * 86_400_000).unwrap();
-    install_own_member(&held.dir, &held.root_spki, spki, lasting.as_bytes(), 1, held.not_after)
-        .unwrap();
+    install_own_member(
+        &held.dir,
+        &held.root_spki,
+        spki,
+        lasting.as_bytes(),
+        1,
+        held.not_after,
+    )
+    .unwrap();
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let addr_leaf = listener.local_addr().unwrap();
     configure_mesh(
         &root,
@@ -9106,35 +10671,50 @@ fn the_root_names_a_device_as_its_registry_does() {
     root.start();
     let listening = wait_listening(&root);
     let mut first = accept_dial(&rt, &listener, &leaf);
-    settle(&[&root], "the root never linked to the leaf", || peer_names(&root) == ["leaf"]);
+    settle(&[&root], "the root never linked to the leaf", || {
+        peer_names(&root) == ["leaf"]
+    });
     root.let_pass(1_000);
 
     mesh_rename(&root, &["leaf", "twig"]);
     root.let_pass(500);
-    let renamed = || {
-        peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"])
-    };
+    let renamed =
+        || peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"]);
     // The root keeps the link it has and issues the leaf a credential on
     // it. The leaf, played by the test, keeps to the one it holds and
     // closes the link, once the root's clock has moved on: a credential the
     // root issues later is then a later one. The root dials anew, and the
     // leaf presents the credential it holds. The root starts its session
     // under the new name.
-    rt.block_on(read_frame(&mut first, |frame| frame["type"] == "credential"));
+    rt.block_on(read_frame(&mut first, |frame| {
+        frame["type"] == "credential"
+    }));
     root.let_pass(250);
     drop(first);
     let mut link = accept_next_dial(&rt, &listener, &leaf, &root);
     assert_eq!(link.admitted.peer_name, "atlas");
     rt.block_on(read_frame(&mut link, |frame| frame["type"] == "snapshot"));
-    assert!(renamed(), "{:?} {:?}", peer_names(&root), known_machines(&root));
+    assert!(
+        renamed(),
+        "{:?} {:?}",
+        peer_names(&root),
+        known_machines(&root)
+    );
     // It issues the leaf a credential under that name, which expires before
     // the one the leaf holds, and passes it on.
     let issued = rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
     rt.block_on(read_frame(&mut link, |frame| {
         frame["type"] == "credential_bundle"
-            && frame["credentials"].as_array().is_some_and(|held| held.contains(&issued["credential"]))
+            && frame["credentials"]
+                .as_array()
+                .is_some_and(|held| held.contains(&issued["credential"]))
     }));
-    assert!(renamed(), "{:?} {:?}", peer_names(&root), known_machines(&root));
+    assert!(
+        renamed(),
+        "{:?} {:?}",
+        peer_names(&root),
+        known_machines(&root)
+    );
     // Nor does it take a name from a credential that a machine passes on to
     // it, or that the device presents on the link.
     let longer = test_b64(longer.as_bytes());
@@ -9144,11 +10724,20 @@ fn the_root_names_a_device_as_its_registry_does() {
     ] {
         send_and_wait(&rt, &mut link, &frame);
         let sent = &frame["type"];
-        assert!(renamed(), "{sent} {:?} {:?}", peer_names(&root), known_machines(&root));
+        assert!(
+            renamed(),
+            "{sent} {:?} {:?}",
+            peer_names(&root),
+            known_machines(&root)
+        );
     }
     // The root dialled anew because its link was closed, and for nothing
     // else: its mesh, and so its listener, are the ones it started with.
-    assert_eq!(wait_listening(&root), listening, "the root started its mesh anew");
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root started its mesh anew"
+    );
 }
 
 #[test]
@@ -9182,7 +10771,10 @@ fn a_rename_onto_a_name_in_use_says_how_the_two_are_told_apart() {
     }
     // The root is a device like the others.
     let (_, stderr) = mesh_rename(&root, &[&fp[..12], "Atlas.local"]);
-    assert!(stderr.starts_with("note: another device is named atlas; "), "{stderr}");
+    assert!(
+        stderr.starts_with("note: another device is named atlas; "),
+        "{stderr}"
+    );
     let (_, stderr) = mesh_rename(&root, &[&fp[..12], "crate"]);
     assert!(stderr.is_empty(), "{stderr}");
 }
@@ -9208,7 +10800,10 @@ fn rename_prints_stored_names_without_their_control_characters() {
     redeem_member(&root, &member);
     let fp = device_fp(&member);
     let one_clean_line = |text: &str| {
-        assert!(!text.contains('\u{1b}'), "an escape sequence reached the terminal: {text:?}");
+        assert!(
+            !text.contains('\u{1b}'),
+            "an escape sequence reached the terminal: {text:?}"
+        );
         assert_eq!(text.trim_end().lines().count(), 1, "{text:?}");
     };
     let shown = "ghost[1A[2Kpi-famulus: nothing fits";
@@ -9216,7 +10811,10 @@ fn rename_prints_stored_names_without_their_control_characters() {
     store_registry_name(&root, "beta", FORGING_NAME);
     let (stdout, stderr) = mesh_rename(&root, &[&fp[..12], "tidy"]);
     one_clean_line(&stdout);
-    assert_eq!(stdout, format!("renamed {} from {shown} to tidy", &fp[..12]));
+    assert_eq!(
+        stdout,
+        format!("renamed {} from {shown} to tidy", &fp[..12])
+    );
     assert!(stderr.is_empty(), "{stderr}");
 
     store_registry_name(&root, "tidy", FORGING_NAME);
@@ -9234,7 +10832,10 @@ fn rename_prints_stored_names_without_their_control_characters() {
     fs::write(&book, serde_json::to_vec(&recorded).unwrap()).unwrap();
     let stderr = mesh_rename_refused(&member, &["delta"]);
     one_clean_line(&stderr);
-    assert!(stderr.contains(&format!("({shown}, which invited this machine)")), "{stderr:?}");
+    assert!(
+        stderr.contains(&format!("({shown}, which invited this machine)")),
+        "{stderr:?}"
+    );
 }
 
 /// The words a POSIX shell makes of `arguments`.
@@ -9245,7 +10846,11 @@ fn shell_words(arguments: &str) -> Vec<String> {
         .output()
         .unwrap();
     assert!(output.status.success(), "sh did not take {arguments:?}");
-    String::from_utf8(output.stdout).unwrap().lines().map(str::to_string).collect()
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 #[test]
@@ -9295,9 +10900,16 @@ fn a_member_is_told_to_rename_on_the_root() {
     let printed_for = |args: &[&str]| {
         let stderr = mesh_rename_refused(&member, args);
         let printed = stderr.trim_end().split_once("pi-famulus mesh rename ");
-        shell_words(printed.unwrap_or_else(|| panic!("no command in {stderr}")).1)
+        shell_words(
+            printed
+                .unwrap_or_else(|| panic!("no command in {stderr}"))
+                .1,
+        )
     };
-    assert_eq!(printed_for(&["old laptop", "it's new"]), ["old laptop", "it's new"]);
+    assert_eq!(
+        printed_for(&["old laptop", "it's new"]),
+        ["old laptop", "it's new"]
+    );
     assert_eq!(printed_for(&["it's new"]), [&fp[..12], "it's new"]);
     assert_eq!(printed_for(&["beta", &long]), ["beta", long.as_str()]);
     assert_eq!(printed_for(&["--", "-x"]), ["--", &fp[..12], "-x"]);
@@ -9335,9 +10947,18 @@ fn rename_refusals_leave_the_registry_as_it_was() {
     let absent = "0".repeat(64);
     let cases: [(&[&str], String); 6] = [
         (&["nosuch", "delta"], "unknown device \"nosuch\"".into()),
-        (&[absent.as_str(), "delta"], format!("unknown device \"{absent}\"")),
-        (&["beta", "beta"], format!("device {} is already named beta", &fp[..12])),
-        (&["atlas"], format!("device {} is already named atlas", &device_fp(&root)[..12])),
+        (
+            &[absent.as_str(), "delta"],
+            format!("unknown device \"{absent}\""),
+        ),
+        (
+            &["beta", "beta"],
+            format!("device {} is already named beta", &fp[..12]),
+        ),
+        (
+            &["atlas"],
+            format!("device {} is already named atlas", &device_fp(&root)[..12]),
+        ),
         (&["beta", ""], "device name must not be empty".into()),
         (&[""], "device name must not be empty".into()),
     ];
@@ -9362,7 +10983,11 @@ fn rename_refusals_leave_the_registry_as_it_was() {
         format!("Twin ({})", &device_fp(&upper)[..12]),
     ];
     candidates.sort();
-    assert_eq!(listed_machines(&stderr, "candidates: "), candidates, "{stderr}");
+    assert_eq!(
+        listed_machines(&stderr, "candidates: "),
+        candidates,
+        "{stderr}"
+    );
     assert_eq!(registry_names(&root), names);
 
     let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "beta"]);
@@ -9396,7 +11021,13 @@ fn the_root_names_a_member_it_renews_over_a_dial_as_its_registry_does() {
     );
     root.start_with(&[], &late);
     let (row, line) = settled_row(&root, &addr);
-    assert!(row["reason"].as_str().unwrap_or_default().contains("was renewed over this dial"), "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("was renewed over this dial"),
+        "{row}"
+    );
     assert_eq!(row["name"], "twig", "{row}");
     assert_eq!(line.split_whitespace().next(), Some("twig"), "{line}");
 }
@@ -9416,7 +11047,13 @@ fn a_rename_made_during_a_registry_write_of_the_daemon_shows_on_the_root() {
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     let hold = root.root.join("hold-registry-write");
     let held = root.root.join("hold-registry-write.held");
-    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &hold.to_string_lossy())]);
+    root.start_with(
+        &[],
+        &[(
+            "PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE",
+            &hold.to_string_lossy(),
+        )],
+    );
     let addr = wait_listening(&root);
     let rt = mesh_rt();
     // The leaf, played by the test, is linked to the root.
@@ -9430,12 +11067,17 @@ fn a_rename_made_during_a_registry_write_of_the_daemon_shows_on_the_root() {
     let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     while !held.exists() {
-        assert!(Instant::now() < deadline, "the daemon never began its registry write");
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never began its registry write"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     mesh_rename(&root, &["leaf", "twig"]);
     fs::remove_file(&hold).unwrap();
-    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+    rt.block_on(read_frame(&mut joining, |frame| {
+        frame["type"] == "credential"
+    }));
 
     // The daemon takes what the registry holds now for its own write, and
     // does not open its links again.
@@ -9447,12 +11089,22 @@ fn a_rename_made_during_a_registry_write_of_the_daemon_shows_on_the_root() {
     // comes once a minute is not due yet.
     let issued = rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
     let on_record = load_issued(&root.root.join("state/mesh"));
-    let on_record = on_record.get(&device_fp(&leaf)).expect("the root has no credential on record for the leaf");
+    let on_record = on_record
+        .get(&device_fp(&leaf))
+        .expect("the root has no credential on record for the leaf");
     assert_eq!(issued["credential"], test_b64(on_record), "{issued}");
-    let names = pi_famulus::intercom::mesh::identity::verify_member_anywhere(&ready_mesh(&root).root_spki, on_record, 0);
+    let names = pi_famulus::intercom::mesh::identity::verify_member_anywhere(
+        &ready_mesh(&root).root_spki,
+        on_record,
+        0,
+    );
     assert_eq!(names.unwrap().name, "twig");
     // The leaf is still on the connection it had.
-    send_and_wait(&rt, &mut link, &json!({"type":"credential_bundle","v":1,"credentials":[]}));
+    send_and_wait(
+        &rt,
+        &mut link,
+        &json!({"type":"credential_bundle","v":1,"credentials":[]}),
+    );
 }
 
 /// The same for a rename of the root itself: it has no link and no row to
@@ -9466,7 +11118,13 @@ fn a_rename_of_the_root_during_a_registry_write_takes_effect_at_once() {
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     let hold = root.root.join("hold-registry-write");
     let held = root.root.join("hold-registry-write.held");
-    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &hold.to_string_lossy())]);
+    root.start_with(
+        &[],
+        &[(
+            "PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE",
+            &hold.to_string_lossy(),
+        )],
+    );
     let addr = wait_listening(&root);
     // A credential only replaces an earlier one: let the root's clock move
     // past the moment its own was made.
@@ -9479,12 +11137,17 @@ fn a_rename_of_the_root_during_a_registry_write_takes_effect_at_once() {
     let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     while !held.exists() {
-        assert!(Instant::now() < deadline, "the daemon never began its registry write");
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never began its registry write"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     mesh_rename(&root, &["omega"]);
     fs::remove_file(&hold).unwrap();
-    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+    rt.block_on(read_frame(&mut joining, |frame| {
+        frame["type"] == "credential"
+    }));
 
     // The daemon takes the rename with its own write and issues itself a
     // credential under the new name in a renewal round it starts for that:
@@ -9507,9 +11170,12 @@ fn a_rename_of_a_root_whose_clock_was_set_back_starts_one_renewal_round() {
     root.start();
     root.let_pass(BEHIND_MS);
     mesh_rename(&root, &["zeta"]);
-    within(&[&root], 5_000, "the root never took its first new name", || {
-        identity_line(&root).starts_with("zeta (root, fp=")
-    });
+    within(
+        &[&root],
+        5_000,
+        "the root never took its first new name",
+        || identity_line(&root).starts_with("zeta (root, fp="),
+    );
     // The clock of a fixture starts again from 0 with its daemon.
     root.stop();
     rename_a_root_behind_its_credential(root, "zeta");
@@ -9544,10 +11210,13 @@ fn rename_a_root_behind_its_credential(mut root: Fixture, name: &str) {
     // it in one bundle.
     mesh_rename(&root, &["omega"]);
     root.let_pass(500);
-    rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential_bundle"));
+    rt.block_on(read_frame(&mut link, |frame| {
+        frame["type"] == "credential_bundle"
+    }));
     let mut rounds = 1;
     let quiet = Duration::from_millis(500);
-    while let Ok(text) = rt.block_on(async { tokio::time::timeout(quiet, link.read_text()).await }) {
+    while let Ok(text) = rt.block_on(async { tokio::time::timeout(quiet, link.read_text()).await })
+    {
         let frame: Value = serde_json::from_str(&text.expect("the root closed the link")).unwrap();
         rounds += usize::from(frame["type"] == "credential_bundle");
         assert!(rounds < 10, "each renewal round started the next");
@@ -9557,9 +11226,12 @@ fn rename_a_root_behind_its_credential(mut root: Fixture, name: &str) {
     assert!(shown.starts_with(&format!("{name} (root, fp=")), "{shown}");
     drop(link);
 
-    within(&[&root], BEHIND_MS + 65_000, "the root never took its new name", || {
-        identity_line(&root).starts_with("omega (root, fp=")
-    });
+    within(
+        &[&root],
+        BEHIND_MS + 65_000,
+        "the root never took its new name",
+        || identity_line(&root).starts_with("omega (root, fp="),
+    );
 }
 
 /// A machine that becomes the root while its links are up calls the devices
@@ -9586,10 +11258,15 @@ fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
 
     let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
     assert!(ok, "{stderr}");
-    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
-    settle(&mesh, "the new root kept the former name of the device", || {
-        known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
-    });
+    assert!(
+        ready_mesh(&hub).root.is_some(),
+        "the hub did not become the root"
+    );
+    settle(
+        &mesh,
+        "the new root kept the former name of the device",
+        || known_machines(&hub) == sorted(&["atlas", "hub", "twig"]),
+    );
     assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
 }
 
@@ -9608,9 +11285,14 @@ fn a_device_that_lost_its_address_is_named_again_only_when_it_links_again() {
         redeem_member(&root, leaf);
     }
     let rt = mesh_rt();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let at_leaf = listener.local_addr().unwrap();
-    configure_mesh(&root, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_leaf}'\n"));
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_leaf}'\n"),
+    );
     root.start();
     let mut first = accept_dial(&rt, &listener, &old);
     rt.block_on(first.send_text(RAW_MEMBER_SESSIONS)).unwrap();
@@ -9640,24 +11322,40 @@ fn a_device_that_lost_its_address_is_named_again_only_when_it_links_again() {
     assert_eq!(known_machines(&root), sorted(&["atlas", "leaf"]));
 
     mesh_rename(&root, &["omega"]);
-    within(&[&root], 5_000, "the root never took the change of its registry", || {
-        identity_line(&root).starts_with("omega (root, fp=")
-    });
-    assert_eq!(known_machines(&root), sorted(&["leaf", "omega"]), "the entry of the first device has its name back");
+    within(
+        &[&root],
+        5_000,
+        "the root never took the change of its registry",
+        || identity_line(&root).starts_with("omega (root, fp="),
+    );
+    assert_eq!(
+        known_machines(&root),
+        sorted(&["leaf", "omega"]),
+        "the entry of the first device has its name back"
+    );
 
     let addr = wait_listening(&root);
     let _again = dial_on(&rt, local_identity(&old), &addr, 0).unwrap();
     let labels = [&old, &new].map(|leaf| format!("leaf#{}", &device_fp(leaf)[..8]));
     let both = sorted(&[&labels[0], &labels[1], "omega"]);
-    within(&[&root], 5_000, "the first device is not named on its new link", || known_machines(&root) == both);
+    within(
+        &[&root],
+        5_000,
+        "the first device is not named on its new link",
+        || known_machines(&root) == both,
+    );
 }
 
 /// The devices whose rows are in `state`, by fingerprint.
 fn peer_fps(fixture: &Fixture, state: &str) -> Vec<String> {
     let rows = live_rows(fixture).into_iter();
-    rows.filter(|row| row["state"].as_str().is_some_and(|at| at.starts_with(state)))
-        .map(|row| row["fingerprint"].as_str().unwrap_or_default().to_string())
-        .collect()
+    rows.filter(|row| {
+        row["state"]
+            .as_str()
+            .is_some_and(|at| at.starts_with(state))
+    })
+    .map(|row| row["fingerprint"].as_str().unwrap_or_default().to_string())
+    .collect()
 }
 
 /// A machine that becomes the root while its links are up closes the link
@@ -9680,12 +11378,21 @@ fn a_machine_that_becomes_the_root_closes_its_link_to_a_device_the_registry_revo
 
     let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
     assert!(ok, "{stderr}");
-    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    assert!(
+        ready_mesh(&hub).root.is_some(),
+        "the hub did not become the root"
+    );
     let left = sorted(&["atlas", "hub"]);
-    within(&mesh, 2_000, "the new root kept its link to a device that its registry revokes", || {
-        known_machines(&hub) == left
-    });
-    let closed = format!("root closed the mesh link of {}: member is revoked", device_fp(&leaf));
+    within(
+        &mesh,
+        2_000,
+        "the new root kept its link to a device that its registry revokes",
+        || known_machines(&hub) == left,
+    );
+    let closed = format!(
+        "root closed the mesh link of {}: member is revoked",
+        device_fp(&leaf)
+    );
     wait_root_handshake_log(&hub, &closed);
     // The leaf dials the hub again, and the hub, which is the root now,
     // refuses it.
@@ -9695,10 +11402,17 @@ fn a_machine_that_becomes_the_root_closes_its_link_to_a_device_the_registry_revo
     wait_root_handshake_log(&hub, "inbound handshake: Revoked");
     assert_eq!(known_machines(&hub), left);
     let status = daemon_status(&leaf);
-    assert!(no_connected_link(&leaf) && status["mesh"]["liveSockets"] == 0, "{status}");
+    assert!(
+        no_connected_link(&leaf) && status["mesh"]["liveSockets"] == 0,
+        "{status}"
+    );
     // The hub did not start its mesh anew: its link to the machine that
     // was the root is the one it had.
-    assert_eq!(handshakes(&[&root]), before, "the link between the two was opened again");
+    assert_eq!(
+        handshakes(&[&root]),
+        before,
+        "the link between the two was opened again"
+    );
 }
 
 /// A machine that becomes the root may be unable to read the registry it
@@ -9712,7 +11426,13 @@ fn a_new_root_that_cannot_read_its_registry_keeps_its_links() {
     // While this file exists, the hub fails to read a registry it is handed.
     let fault = hub.root.join("fail-registry-read");
     hub.stop();
-    hub.start_with(&[], &[("PI_FAMULUS_MESH_FAIL_REGISTRY_READ", &fault.to_string_lossy())]);
+    hub.start_with(
+        &[],
+        &[(
+            "PI_FAMULUS_MESH_FAIL_REGISTRY_READ",
+            &fault.to_string_lossy(),
+        )],
+    );
     let mesh = [&root, &hub, &leaf];
     let linked = sorted(&["atlas", "hub", "leaf"]);
     settle(&mesh, "the hub never linked to the other two again", || {
@@ -9731,7 +11451,10 @@ fn a_new_root_that_cannot_read_its_registry_keeps_its_links() {
         fixture.let_pass(1_000);
     }
     assert_eq!(known_machines(&hub), linked, "the new root closed a link");
-    wait_root_handshake_log(&hub, "could not ask its registry about the devices it is linked to");
+    wait_root_handshake_log(
+        &hub,
+        "could not ask its registry about the devices it is linked to",
+    );
     let logs = ["serve.log", "manager/manager.log", "manager/daemon.stderr"]
         .map(|path| fs::read_to_string(hub.root.join(path)).unwrap_or_default())
         .join("\n");
@@ -9748,7 +11471,10 @@ fn a_new_root_answers_the_root_that_its_registry_revokes() {
     let [root, hub, leaf] = root_hub_and_leaf();
     let path = root.root.join("state/mesh/mesh-registry.json");
     let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    registry["revoked"].as_array_mut().unwrap().push(json!(device_fp(&root)));
+    registry["revoked"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(device_fp(&root)));
     fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
     root.let_pass(500);
 
@@ -9759,14 +11485,25 @@ fn a_new_root_answers_the_root_that_its_registry_revokes() {
         "the root key is not held by the hub alone"
     );
     let former = device_fp(&root);
-    wait_root_handshake_log(&hub, &format!("the registry revokes {former}, which handed it over with the root key"));
+    wait_root_handshake_log(
+        &hub,
+        &format!("the registry revokes {former}, which handed it over with the root key"),
+    );
     assert_eq!(known_machines(&hub), sorted(&["atlas", "hub", "leaf"]));
 
     let (ok, _, stderr) = run_cli(&hub, &["mesh", "invite"]);
     assert!(ok, "{stderr}");
-    wait_root_handshake_log(&hub, &format!("root closed the mesh link of {former}: member is revoked"));
+    wait_root_handshake_log(
+        &hub,
+        &format!("root closed the mesh link of {former}: member is revoked"),
+    );
     let mesh = [&root, &hub, &leaf];
-    within(&mesh, 2_000, "the new root kept its link to the device its registry revokes", || no_connected_link(&root));
+    within(
+        &mesh,
+        2_000,
+        "the new root kept its link to the device its registry revokes",
+        || no_connected_link(&root),
+    );
     // The two dial each other again, and the hub admits no revoked device.
     for fixture in mesh {
         fixture.let_pass(3_000);
@@ -9787,11 +11524,16 @@ fn a_device_on_its_way_in_while_a_machine_becomes_the_root_is_held_to_the_regist
     let held = hub.root.join("hold-admission.held");
     leaf.stop();
     hub.stop();
-    hub.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    hub.start_with(
+        &[],
+        &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())],
+    );
     let linked = sorted(&["atlas", "hub"]);
-    settle(&[&root, &hub], "the hub never linked to the root again", || {
-        known_machines(&hub) == linked && known_machines(&root) == linked
-    });
+    settle(
+        &[&root, &hub],
+        "the hub never linked to the root again",
+        || known_machines(&hub) == linked && known_machines(&root) == linked,
+    );
     let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "leaf"]);
     assert!(ok, "{stderr}");
     root.let_pass(500);
@@ -9806,10 +11548,16 @@ fn a_device_on_its_way_in_while_a_machine_becomes_the_root_is_held_to_the_regist
     }
     let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
     assert!(ok, "{stderr}");
-    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    assert!(
+        ready_mesh(&hub).root.is_some(),
+        "the hub did not become the root"
+    );
     fs::remove_file(&hold).unwrap();
 
-    let refused = format!("root refused mesh admission of {}: member is revoked", device_fp(&leaf));
+    let refused = format!(
+        "root refused mesh admission of {}: member is revoked",
+        device_fp(&leaf)
+    );
     wait_root_handshake_log(&hub, &refused);
     assert_eq!(known_machines(&hub), linked);
 }
@@ -9828,12 +11576,20 @@ fn the_root_lists_a_renamed_member_it_has_no_link_to_under_its_new_name() {
     configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
     root.start();
     let tried = |rows: &[Value]| rows.len() == 1 && rows[0]["state"] == "backoff";
-    let rows = wait_status_rows(&root, "the root never dialled the address of the leaf", tried);
+    let rows = wait_status_rows(
+        &root,
+        "the root never dialled the address of the leaf",
+        tried,
+    );
     assert_eq!(rows[0]["name"], "leaf", "{rows:?}");
 
     mesh_rename(&root, &["leaf", "twig"]);
     root.let_pass(500);
-    let rows = wait_status_rows(&root, "the root never dialled the address of the leaf again", tried);
+    let rows = wait_status_rows(
+        &root,
+        "the root never dialled the address of the leaf again",
+        tried,
+    );
     assert_eq!(rows[0]["name"], "twig", "{rows:?}");
     let text = mesh_status_text(&root);
     let section = peers_section(&text);
@@ -9856,7 +11612,10 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
         "peer:[2001:db8::7]:7447".to_string(),
         "peer:fd7a::7:7447".to_string(),
         "peer:fe80::7%en0:7447".to_string(),
-        format!("peer:192.0.2.10:7447#{}@ghost\u{202e}\u{1b}[2K name", "cd".repeat(32)),
+        format!(
+            "peer:192.0.2.10:7447#{}@ghost\u{202e}\u{1b}[2K name",
+            "cd".repeat(32)
+        ),
         // A space, text that reads like the columns of a status row, and a
         // character that reverses what follows it.
         "peer:192.0.2.7:7447 connected-outbound".to_string(),
@@ -9870,13 +11629,20 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
     fs::create_dir_all(member.root.join("state")).unwrap();
     let joined = join(&mesh_home(&member), token.expose_secret(), Some("beta"), 0).unwrap();
     assert!(joined.stderr.contains("3 addresses"), "{joined:?}");
-    assert!(!joined.stderr.contains('\u{202e}') && !joined.stderr.contains("backoff"), "{joined:?}");
+    assert!(
+        !joined.stderr.contains('\u{202e}') && !joined.stderr.contains("backoff"),
+        "{joined:?}"
+    );
 
     let book = pi_famulus::intercom::mesh::peers::load_peers(&member.root.join("state"));
     let mut recorded: Vec<(&str, &str)> = book
         .peers
         .iter()
-        .flat_map(|peer| peer.addresses.iter().map(move |at| (at.addr.as_str(), peer.name.as_str())))
+        .flat_map(|peer| {
+            peer.addresses
+                .iter()
+                .map(move |at| (at.addr.as_str(), peer.name.as_str()))
+        })
         .collect();
     recorded.sort_unstable();
     assert_eq!(
@@ -9890,7 +11656,10 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
         ]
     );
     // `mesh peers add` takes the same addresses and no others.
-    let (ok, _, stderr) = run_cli(&member, &["mesh", "peers", "add", "minis  backoff  192.0.2.9:7447"]);
+    let (ok, _, stderr) = run_cli(
+        &member,
+        &["mesh", "peers", "add", "minis  backoff  192.0.2.9:7447"],
+    );
     assert!(!ok && stderr.contains("invalid peer address"), "{stderr}");
     for addr in ["minis.example:7447", "fd7a::9:7447", "fe80::9%en0:7447"] {
         let (ok, _, stderr) = run_cli(&member, &["mesh", "peers", "add", addr]);
@@ -9899,9 +11668,19 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
     // A root does not make an invite for an address that the machines which
     // join would leave out.
     let home = mesh_home(&root);
-    let refused = invite_with_options(&home, Some("1h"), Some("minis  backoff  192.0.2.9:7447"), true, false, 0);
+    let refused = invite_with_options(
+        &home,
+        Some("1h"),
+        Some("minis  backoff  192.0.2.9:7447"),
+        true,
+        false,
+        0,
+    );
     let refused = refused.expect_err("an invite was made for text that is no address");
-    assert!(refused.contains("invalid invite address") && refused.contains("host:port"), "{refused}");
+    assert!(
+        refused.contains("invalid invite address") && refused.contains("host:port"),
+        "{refused}"
+    );
     invite_with_options(&home, Some("1h"), Some("fd7a::1:7447"), true, false, 0).unwrap();
 }
 
@@ -9937,7 +11716,8 @@ fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], 
     provision_root_at(&root, names[0], now);
     join_from_at(&root, &second, names[1], now);
     join_from_at(&root, &third, names[2], now);
-    let [at_second, at_third] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    let [at_second, at_third] =
+        std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     configure_mesh(&root, &format!("[mesh]\nlisten = '{root_listen}'\n"));
     root.start_with(&[], &clock);
     let addr_root = wait_listening(&root);
@@ -9957,9 +11737,15 @@ fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], 
     third.start_with(&[], &clock);
     wait_member(&third);
     let all = sorted(&names);
-    settle(&[&root, &second, &third], "the three machines never linked up", || {
-        [&root, &second, &third].iter().all(|fixture| known_machines(fixture) == all)
-    });
+    settle(
+        &[&root, &second, &third],
+        "the three machines never linked up",
+        || {
+            [&root, &second, &third]
+                .iter()
+                .all(|fixture| known_machines(fixture) == all)
+        },
+    );
     // A credential only replaces an earlier one: let the root's clock move
     // past the moment it admitted the members.
     root.let_pass(1_000);
@@ -9972,7 +11758,11 @@ fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], 
 /// system chose can get: compare the counts of daemons on reserved ports.
 fn handshakes(mesh: &[&Fixture]) -> Vec<u64> {
     mesh.iter()
-        .map(|fixture| daemon_status(fixture)["mesh"]["handshakes"].as_u64().unwrap())
+        .map(|fixture| {
+            daemon_status(fixture)["mesh"]["handshakes"]
+                .as_u64()
+                .unwrap()
+        })
         .collect()
 }
 
@@ -9991,7 +11781,10 @@ fn at_rest(mesh: &[&Fixture], counted: &[&Fixture]) -> Vec<u64> {
         if now == seen {
             return now;
         }
-        assert!(Instant::now() < deadline, "the mesh never came to rest: {seen:?}, then {now:?}");
+        assert!(
+            Instant::now() < deadline,
+            "the mesh never came to rest: {seen:?}, then {now:?}"
+        );
         seen = now;
     }
 }
@@ -10010,7 +11803,10 @@ fn within(mesh: &[&Fixture], budget_ms: u64, waiting_for: &str, mut done: impl F
     }
     let deadline = Instant::now() + TIMEOUT;
     while !done() {
-        assert!(Instant::now() < deadline, "{waiting_for} within {budget_ms} ms of daemon time");
+        assert!(
+            Instant::now() < deadline,
+            "{waiting_for} within {budget_ms} ms of daemon time"
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -10029,8 +11825,16 @@ fn an_invite_made_on_a_running_root_opens_no_link_again() {
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again after `mesh invite`");
-    assert_eq!(wait_listening(&root), listening, "the root bound its listener again after `mesh invite`");
+    assert_eq!(
+        handshakes(&[&beta, &gamma]),
+        before,
+        "a link was opened again after `mesh invite`"
+    );
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root bound its listener again after `mesh invite`"
+    );
 
     let mut delta = Fixture::new();
     configure_mesh(
@@ -10046,11 +11850,19 @@ fn an_invite_made_on_a_running_root_opens_no_link_again() {
     let (ok, _, stderr) = run_cli(&delta, &["mesh", "join", token.trim(), "--name", "delta"]);
     assert!(ok, "mesh join failed: {stderr}");
     wait_member(&delta);
-    settle(&[&root, &beta, &gamma, &delta], "the machine that joined never linked to the root", || {
-        known_machines(&root).contains(&"delta".to_string())
-            && known_machines(&delta).contains(&"atlas".to_string())
-    });
-    assert_eq!(wait_listening(&root), listening, "the root bound its listener again");
+    settle(
+        &[&root, &beta, &gamma, &delta],
+        "the machine that joined never linked to the root",
+        || {
+            known_machines(&root).contains(&"delta".to_string())
+                && known_machines(&delta).contains(&"atlas".to_string())
+        },
+    );
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root bound its listener again"
+    );
 }
 
 /// `mesh rename` of a linked member: every machine shows the new name within
@@ -10062,16 +11874,30 @@ fn renaming_a_linked_member_opens_no_link_again() {
     let before = at_rest(&mesh, &[&beta, &gamma]);
 
     mesh_rename(&root, &["beta", "delta"]);
-    within(&mesh, 5_000, "a machine kept the former name of the device", || {
-        beta_is_delta(&root, &beta, &gamma)
-    });
+    within(
+        &mesh,
+        5_000,
+        "a machine kept the former name of the device",
+        || beta_is_delta(&root, &beta, &gamma),
+    );
     assert_eq!(ready_mesh(&beta).name, "delta");
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the rename");
-    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
-    assert!(beta_is_delta(&root, &beta, &gamma), "the new name did not last");
+    assert_eq!(
+        handshakes(&[&beta, &gamma]),
+        before,
+        "a link was opened again for the rename"
+    );
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root bound its listener again for the rename"
+    );
+    assert!(
+        beta_is_delta(&root, &beta, &gamma),
+        "the new name did not last"
+    );
 }
 
 /// `mesh rename` of the root itself, with its links up.
@@ -10084,17 +11910,31 @@ fn renaming_the_root_opens_no_link_again() {
     mesh_rename(&root, &["omega"]);
     let machines = sorted(&["beta", "gamma", "omega"]);
     let renamed = || {
-        mesh.iter().all(|fixture| known_machines(fixture) == machines)
+        mesh.iter()
+            .all(|fixture| known_machines(fixture) == machines)
             && peer_names(&beta) == sorted(&["gamma", "omega"])
             && peer_names(&gamma) == sorted(&["beta", "omega"])
             && identity_line(&root).starts_with("omega (root, fp=")
     };
-    within(&mesh, 5_000, "a machine kept the former name of the root", renamed);
+    within(
+        &mesh,
+        5_000,
+        "a machine kept the former name of the root",
+        renamed,
+    );
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the rename");
-    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
+    assert_eq!(
+        handshakes(&[&beta, &gamma]),
+        before,
+        "a link was opened again for the rename"
+    );
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root bound its listener again for the rename"
+    );
     assert!(renamed(), "the new name did not last");
 }
 
@@ -10109,22 +11949,40 @@ fn revoking_a_linked_member_closes_its_link_and_no_other() {
     let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "beta"]);
     assert!(ok, "mesh revoke failed: {stderr}");
     let left = sorted(&["atlas", "gamma"]);
-    within(&[&root], 1_000, "the root kept its link to the device it revoked", || {
-        known_machines(&root) == left && daemon_status(&root)["mesh"]["liveSockets"] == 1
-    });
+    within(
+        &[&root],
+        1_000,
+        "the root kept its link to the device it revoked",
+        || known_machines(&root) == left && daemon_status(&root)["mesh"]["liveSockets"] == 1,
+    );
     // The root's log says which link it closed, and why.
-    let closed = format!("root closed the mesh link of {}: member is revoked", device_fp(&beta));
+    let closed = format!(
+        "root closed the mesh link of {}: member is revoked",
+        device_fp(&beta)
+    );
     wait_root_handshake_log(&root, &closed);
     // The root and the revoked device dial each other again, and the root
     // refuses each time.
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(known_machines(&root), left, "the root linked to the device it revoked");
+    assert_eq!(
+        known_machines(&root),
+        left,
+        "the root linked to the device it revoked"
+    );
     assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
     // The third machine dialled the root when it started, and not since.
-    assert_eq!(handshakes(&[&gamma]), before, "the link of another member was opened again");
-    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
+    assert_eq!(
+        handshakes(&[&gamma]),
+        before,
+        "the link of another member was opened again"
+    );
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root bound its listener again for the revocation"
+    );
 }
 
 /// `mesh revoke` of a device the root has no link to closes none.
@@ -10142,8 +12000,16 @@ fn revoking_a_device_that_is_not_linked_opens_no_link_again() {
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the revocation");
-    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
+    assert_eq!(
+        handshakes(&[&beta, &gamma]),
+        before,
+        "a link was opened again for the revocation"
+    );
+    assert_eq!(
+        wait_listening(&root),
+        listening,
+        "the root bound its listener again for the revocation"
+    );
     assert!(
         dial_on(&mesh_rt(), local_identity(&outsider), &listening, now).is_err(),
         "the root admitted a device it had revoked"
@@ -10166,31 +12032,51 @@ fn a_device_revoked_while_the_root_admits_it_gets_no_link() {
     // device and showing its link.
     let hold = root.root.join("hold-admission");
     let held = root.root.join("hold-admission.held");
-    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())],
+    );
     let addr = wait_listening(&root);
     let rt = mesh_rt();
     fs::write(&hold, b"").unwrap();
     let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     while !held.exists() {
-        assert!(Instant::now() < deadline, "the root never authorized the device");
+        assert!(
+            Instant::now() < deadline,
+            "the root never authorized the device"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 
     revoke(&mesh_home(&root), Some(&device_fp(&leaf)), None).unwrap();
     // The root takes the registry as it is now. The device has no link yet.
     root.let_pass(500);
-    assert_eq!(wait_listening(&root), addr, "the root bound its listener again for the revocation");
+    assert_eq!(
+        wait_listening(&root),
+        addr,
+        "the root bound its listener again for the revocation"
+    );
     fs::remove_file(&hold).unwrap();
 
-    assert!(closed(&rt, &mut link), "a device revoked during its admission kept its connection");
+    assert!(
+        closed(&rt, &mut link),
+        "a device revoked during its admission kept its connection"
+    );
     root.let_pass(500);
     let status = daemon_status(&root);
-    assert!(no_connected_link(&root) && status["mesh"]["liveSockets"] == 0, "{status}");
+    assert!(
+        no_connected_link(&root) && status["mesh"]["liveSockets"] == 0,
+        "{status}"
+    );
     // The renewal round that the root starts for the change writes the
     // registry and the root's own credential. The root takes both as its
     // own, with the revoked device still on its way in.
-    assert_eq!(wait_listening(&root), addr, "the root started its mesh anew after the revocation");
+    assert_eq!(
+        wait_listening(&root),
+        addr,
+        "the root started its mesh anew after the revocation"
+    );
 }
 
 /// A revocation can reach the registry while the root's daemon is about to
@@ -10216,8 +12102,14 @@ fn a_device_on_its_way_in_revoked_during_a_registry_write_gets_no_link() {
     root.start_with(
         &[],
         &[
-            ("PI_FAMULUS_MESH_HOLD_ADMISSION", &admission.to_string_lossy()),
-            ("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &write.to_string_lossy()),
+            (
+                "PI_FAMULUS_MESH_HOLD_ADMISSION",
+                &admission.to_string_lossy(),
+            ),
+            (
+                "PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE",
+                &write.to_string_lossy(),
+            ),
         ],
     );
     let addr = wait_listening(&root);
@@ -10233,12 +12125,16 @@ fn a_device_on_its_way_in_revoked_during_a_registry_write_gets_no_link() {
     // The leaf is authorized, and its link does not show yet.
     fs::write(&admission, b"").unwrap();
     let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
-    reached("the root never authorized the leaf", &|| root.root.join("hold-admission.held").exists());
+    reached("the root never authorized the leaf", &|| {
+        root.root.join("hold-admission.held").exists()
+    });
     // Another device redeems its invite, and the daemon is about to write
     // the registry for it.
     fs::write(&write, b"").unwrap();
     let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
-    reached("the daemon never began its registry write", &|| root.root.join("hold-registry-write.held").exists());
+    reached("the daemon never began its registry write", &|| {
+        root.root.join("hold-registry-write.held").exists()
+    });
     revoke(&mesh_home(&root), Some(&device_fp(&leaf)), None).unwrap();
     fs::remove_file(&write).unwrap();
     let registry = root.root.join("state/mesh");
@@ -10253,14 +12149,26 @@ fn a_device_on_its_way_in_revoked_during_a_registry_write_gets_no_link() {
 
     // The root refuses the device. If the device came in before the root
     // had looked, the root shows its link and closes it when it has.
-    assert!(closed(&rt, &mut link), "a device revoked during its admission kept its connection");
+    assert!(
+        closed(&rt, &mut link),
+        "a device revoked during its admission kept its connection"
+    );
     // The device that joined is sent its credential, and its link shows
     // after that: it is linked, and it alone.
-    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
-    within(&[&root], 2_000, "the device that joined is not the one device linked", || {
-        daemon_status(&root)["mesh"]["liveSockets"] == 1
-    });
-    assert_eq!(wait_listening(&root), addr, "the root started its mesh anew for the revocation");
+    rt.block_on(read_frame(&mut joining, |frame| {
+        frame["type"] == "credential"
+    }));
+    within(
+        &[&root],
+        2_000,
+        "the device that joined is not the one device linked",
+        || daemon_status(&root)["mesh"]["liveSockets"] == 1,
+    );
+    assert_eq!(
+        wait_listening(&root),
+        addr,
+        "the root started its mesh anew for the revocation"
+    );
 }
 
 /// Holds the lock on the root's registry, as a command that writes the
@@ -10274,7 +12182,11 @@ fn lock_registry(root: &Fixture) -> fs::File {
         .write(true)
         .open(root.root.join("state/.mesh-registry.lock"))
         .expect("the registry of the root has no lock file where its commands take the lock");
-    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0, "the lock on the registry was not taken");
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) },
+        0,
+        "the lock on the registry was not taken"
+    );
     file
 }
 
@@ -10293,7 +12205,10 @@ fn a_link_the_root_shows_answers_while_the_registry_is_locked() {
     let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
-    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    configure_mesh(
+        &root,
+        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
     leaf.start();
     assert_eq!(wait_listening(&leaf), addr);
     // While the hold file exists, the root stops between authorizing a
@@ -10301,7 +12216,10 @@ fn a_link_the_root_shows_answers_while_the_registry_is_locked() {
     let hold = root.root.join("hold-admission");
     let held = root.root.join("hold-admission.held");
     fs::write(&hold, b"").unwrap();
-    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())],
+    );
     let deadline = root.deadline(TIMEOUT);
     while !held.exists() {
         assert!(deadline.alive(), "the root never authorized the device");
@@ -10313,7 +12231,10 @@ fn a_link_the_root_shows_answers_while_the_registry_is_locked() {
     fs::remove_file(&hold).unwrap();
     wait_peer_state(&root, "connected-outbound");
     let reply = root.connect().call(json!({"op":"status","machine":"leaf"}));
-    assert!(reply["ok"] == true, "the link shows as connected and does not answer: {reply}");
+    assert!(
+        reply["ok"] == true,
+        "the link shows as connected and does not answer: {reply}"
+    );
     drop(lock);
 }
 
@@ -10332,7 +12253,10 @@ fn a_link_takes_a_request_before_its_session_has_started() {
     let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
-    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    configure_mesh(
+        &root,
+        &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
     leaf.start();
     assert_eq!(wait_listening(&leaf), addr);
     // While the hold file exists, the root stops between showing a link and
@@ -10340,11 +12264,17 @@ fn a_link_takes_a_request_before_its_session_has_started() {
     let hold = root.root.join("hold-session");
     let held = root.root.join("hold-session.held");
     fs::write(&hold, b"").unwrap();
-    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())]);
+    root.start_with(
+        &[],
+        &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())],
+    );
     wait_peer_state(&root, "connected-outbound");
     let deadline = Instant::now() + TIMEOUT;
     while !held.exists() {
-        assert!(Instant::now() < deadline, "the root never stopped before the session of the link");
+        assert!(
+            Instant::now() < deadline,
+            "the root never stopped before the session of the link"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 
@@ -10358,8 +12288,13 @@ fn a_link_takes_a_request_before_its_session_has_started() {
         panic!("the link shows as connected and its session has not started: {reply}");
     }
     fs::remove_file(&hold).unwrap();
-    let reply = answered.recv_timeout(TIMEOUT).expect("no answer once the session had started");
-    assert!(reply["ok"] == true, "the request that waited for the session was not answered: {reply}");
+    let reply = answered
+        .recv_timeout(TIMEOUT)
+        .expect("no answer once the session had started");
+    assert!(
+        reply["ok"] == true,
+        "the request that waited for the session was not answered: {reply}"
+    );
     asking.join().unwrap();
 }
 
@@ -10375,18 +12310,25 @@ fn a_root_that_joins_another_mesh_behind_its_daemon_keeps_no_link() {
         trio_with_the_root_at(["atlas", "beta", "gamma"], &reserved);
     let other = Fixture::new();
     provision_root_at(&other, "elsewhere", now);
-    let token = invite(&mesh_home(&other), Some("1h"), false, now).unwrap().stdout;
+    let token = invite(&mesh_home(&other), Some("1h"), false, now)
+        .unwrap()
+        .stdout;
     let own_mesh = mesh_status_json(&root)["mesh"]["mesh_id"].clone();
 
     leave(&mesh_home(&root), true, true, false).unwrap();
     join(&mesh_home(&root), &token, Some("atlas"), now).unwrap();
-    within(&[&root, &beta, &gamma], 2_000, "the root kept the mesh it had left", || {
-        let status = mesh_status_json(&root);
-        status["mesh"]["is_root"] == false
-            && status["mesh"]["mesh_id"] != own_mesh
-            && daemon_status(&root)["mesh"]["liveSockets"] == 0
-            && no_connected_link(&root)
-    });
+    within(
+        &[&root, &beta, &gamma],
+        2_000,
+        "the root kept the mesh it had left",
+        || {
+            let status = mesh_status_json(&root);
+            status["mesh"]["is_root"] == false
+                && status["mesh"]["mesh_id"] != own_mesh
+                && daemon_status(&root)["mesh"]["liveSockets"] == 0
+                && no_connected_link(&root)
+        },
+    );
     // It listens where it did, for the mesh it is in now: the members of
     // the one it left dial it there and are not admitted.
     assert_eq!(wait_listening(&root), listening);
@@ -10419,12 +12361,19 @@ fn a_listener_at_a_name_that_leads_to_loopback_is_told_as_the_name_alone() {
     );
     root.start();
     let bound: std::net::SocketAddr = wait_listening(&root).parse().unwrap();
-    assert!(bound.ip().is_loopback() && bound.port() == port, "the root listens on {bound}");
+    assert!(
+        bound.ip().is_loopback() && bound.port() == port,
+        "the root listens on {bound}"
+    );
     leaf.start();
     wait_member(&leaf);
 
     let status = mesh_status_json(&root);
-    assert_eq!(status["mesh"]["advertised_addrs"], json!([listen]), "{status}");
+    assert_eq!(
+        status["mesh"]["advertised_addrs"],
+        json!([listen]),
+        "{status}"
+    );
 
     // What the leaf has on record for the root. The root tells it the port
     // it listens on and the addresses it advertises in one frame, and the
@@ -10439,9 +12388,15 @@ fn a_listener_at_a_name_that_leads_to_loopback_is_told_as_the_name_alone() {
             .collect()
     };
     let socket = |addr: &str| addr.parse::<std::net::SocketAddr>().ok();
-    let rows = wait_status_rows(&leaf, "the leaf never recorded where the root listens", |rows| {
-        recorded(rows).iter().any(|addr| socket(addr).is_some_and(|at| at.port() == port))
-    });
+    let rows = wait_status_rows(
+        &leaf,
+        "the leaf never recorded where the root listens",
+        |rows| {
+            recorded(rows)
+                .iter()
+                .any(|addr| socket(addr).is_some_and(|at| at.port() == port))
+        },
+    );
     for addr in recorded(&rows) {
         assert!(
             addr == listen || socket(&addr).is_some_and(|at| at.ip().is_loopback()),
@@ -10492,9 +12447,11 @@ fn a_link_that_leaves_from_an_address_the_listener_does_not_take_tells_no_port()
         addrs.dedup();
         addrs
     };
-    let rows = wait_status_rows(&root, "the root never recorded where the leaf listens", |rows| {
-        recorded(rows).contains(&at_leaf)
-    });
+    let rows = wait_status_rows(
+        &root,
+        "the root never recorded where the leaf listens",
+        |rows| recorded(rows).contains(&at_leaf),
+    );
     assert_eq!(recorded(&rows), [at_leaf], "{rows:?}");
 }
 
@@ -10523,7 +12480,13 @@ fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
     let mesh = [&root, &leaf];
     let before = at_rest(&mesh, &mesh);
     let listener = daemon_status(&leaf)["mesh"]["listener"].clone();
-    assert!(listener.as_str().unwrap_or_default().contains("bind failed"), "the leaf's port was not held: {listener}");
+    assert!(
+        listener
+            .as_str()
+            .unwrap_or_default()
+            .contains("bind failed"),
+        "the leaf's port was not held: {listener}"
+    );
 
     let fp = device_fp(&leaf);
     let recorded = |rows: &[Value]| -> Vec<String> {
@@ -10534,14 +12497,24 @@ fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
             .collect()
     };
     let rows = mesh_status_rows(&root);
-    assert!(!recorded(&rows).contains(&at_leaf), "the root was told of a port nothing listens on: {rows:?}");
+    assert!(
+        !recorded(&rows).contains(&at_leaf),
+        "the root was told of a port nothing listens on: {rows:?}"
+    );
 
     // The leaf waits longer after each bind that fails, up to 37.5 seconds.
     drop(held);
-    within(&[&leaf], 38_000, "the leaf never bound its listener", || {
-        daemon_status(&leaf)["mesh"]["listener"] == format!("listening {at_leaf}").as_str()
-    });
-    wait_status_rows(&root, "the root was never told where the leaf listens", |rows| recorded(rows).contains(&at_leaf));
+    within(
+        &[&leaf],
+        38_000,
+        "the leaf never bound its listener",
+        || daemon_status(&leaf)["mesh"]["listener"] == format!("listening {at_leaf}").as_str(),
+    );
+    wait_status_rows(
+        &root,
+        "the root was never told where the leaf listens",
+        |rows| recorded(rows).contains(&at_leaf),
+    );
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
