@@ -2606,13 +2606,15 @@ fn c9_inspection_works_past_one_frame_of_records() {
     let mut c = home.connect();
     hello_v2(&mut c, sid, "/tmp");
     let pad = "x".repeat(100_000);
-    let ids: Vec<String> = (0..50)
-        .map(|i| start(&mut c, &format!(": {i} {pad}"), json!({})).0)
-        .collect();
-    for id in &ids {
+    // Pagination needs 50 records, not 50 concurrent shell launches. A burst
+    // can stall even unrelated daemon starts on the same host.
+    let mut ids = Vec::new();
+    for i in 0..50 {
+        let (id, _) = start(&mut c, &format!(": {i} {pad}"), json!({}));
         // Per task: a `list` here would hit the very limit under test.
         let w = c.request_ok(json!({"type":"wait","task_id":id,"budget_ms":15000}));
         assert_eq!(w["done"], json!(true), "{id}: {w}");
+        ids.push(id);
     }
     let out = cli_ok(&home, &["sessions"]);
     assert!(
@@ -2627,6 +2629,12 @@ fn c9_inspection_works_past_one_frame_of_records() {
         Some(50),
         "ls lists every task"
     );
+    for id in &ids {
+        assert!(
+            rows.as_array().unwrap().iter().any(|row| row["id"] == *id),
+            "ls omitted {id} across pages"
+        );
+    }
     let last = ids.last().unwrap();
     let out = cli_ok(&home, &["show", last]);
     assert!(out.stdout.contains(last.as_str()), "{}", out.stdout);
