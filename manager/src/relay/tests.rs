@@ -849,6 +849,199 @@ async fn relay_delayed_pre_ready_request_preserves_incumbent() {
 }
 
 #[tokio::test]
+async fn relay_early_input_releases_store_before_its_close_write() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let root = fixture.root();
+        let (stalling, stalling_member) = delivery_wire::add_member(&mut fixture, "stalling");
+        let (bystander, bystander_member) = delivery_wire::add_member(&mut fixture, "bystander");
+
+        // The first connect keeps the Store's one worker until its grant, so
+        // the other two wait for it in the order they arrive.
+        let (granted, grant) = fixture.connect_grant_gate.arm();
+        let mut first = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        first
+            .send(text(hello(&root, fixture.mesh.credential.as_bytes())))
+            .await
+            .unwrap();
+        granted.await.unwrap();
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+        let mut early = fixture.dial(&stalling.device, fixture.pin).await.unwrap();
+        early
+            .send(text(hello(&root, stalling_member.as_bytes())))
+            .await
+            .unwrap();
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+        let mut other = fixture.dial(&bystander.device, fixture.pin).await.unwrap();
+        other
+            .send(text(hello(&root, bystander_member.as_bytes())))
+            .await
+            .unwrap();
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+
+        // The peer speaks before its grant and then does not take the close.
+        let (closing, close) = fixture.write_gate.arm();
+        early
+            .send(text(json!({"type":"list","v":1,"id":"before-grant"})))
+            .await
+            .unwrap();
+        closing.await.unwrap();
+
+        // Nothing here waits on a socket, and Store work holds paused time
+        // still: the second passes only once the relay has nothing left to do.
+        tokio::time::pause();
+        grant.send(true).unwrap();
+        timeout(Duration::from_secs(1), async {
+            for _ in 0..2 {
+                while fixture.events.recv().await != Some(Phase::ConnectCommitted) {}
+            }
+        })
+        .await
+        .expect("a peer that does not take its close frame kept the Store from another device");
+        tokio::time::resume();
+
+        assert_eq!(reply(&mut first).await["type"], "relay_ready");
+        assert_eq!(reply(&mut other).await["type"], "relay_ready");
+        close.send(true).unwrap();
+        generic_close(&mut early, 1002, "protocol error").await;
+        assert_eq!(fixture.lease_rows(), 2, "the refused peer left a lease");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_early_input_releases_a_running_store_connect_before_its_close_write() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let root = fixture.root();
+        let (bystander, bystander_member) = delivery_wire::add_member(&mut fixture, "bystander");
+
+        // A foreign write lock keeps the early peer's Store job retrying, so
+        // that job is running, not queued, when the peer speaks. It retries
+        // for 127 ms and the peer has to be at its held close before that:
+        // without Nagle its frame needs under a millisecond, not 40 ms.
+        let mut database = rusqlite::Connection::open(&fixture.db).unwrap();
+        let locked = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (closing, close) = fixture.write_gate.arm();
+        let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let mut early = dial_relay_socket(
+            tcp,
+            &fixture.mesh.device,
+            fixture.pin,
+            Instant::now() + TEST_LIMIT,
+        )
+        .await
+        .unwrap();
+        early
+            .send(text(hello(&root, fixture.mesh.credential.as_bytes())))
+            .await
+            .unwrap();
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+        early
+            .send(text(json!({"type":"list","v":1,"id":"before-grant"})))
+            .await
+            .unwrap();
+        closing.await.unwrap();
+        locked.rollback().unwrap();
+
+        // The job finds its grant gone. It must not go on holding the
+        // database for a peer whose close frame is still unwritten.
+        let mut other = fixture.dial(&bystander.device, fixture.pin).await.unwrap();
+        other
+            .send(text(hello(&root, bystander_member.as_bytes())))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(3), reply(&mut other))
+            .await
+            .expect("the Store job of a peer that does not take its close frame kept the database");
+        assert_eq!(ready["type"], "relay_ready");
+        close.send(true).unwrap();
+        generic_close(&mut early, 1002, "protocol error").await;
+        assert_eq!(fixture.lease_rows(), 1, "the refused peer left a lease");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_early_input_returns_its_place_before_its_close_write() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let trusted = mesh.authority.root_spki().to_vec();
+        let mut tenants = super::policy::EnrolledTenants::default();
+        tenants
+            .enroll(&trusted, identity::fingerprint(&trusted))
+            .unwrap();
+        let mut fixture = Fixture::start_with_options(
+            temp,
+            mesh,
+            vec![trusted],
+            super::policy::RelayPolicy::new(
+                super::policy::MemberAuthenticator,
+                super::policy::InNetwork,
+                tenants,
+            ),
+            serve::Options {
+                limits: serve::Limits {
+                    admitted: 1,
+                    ..Default::default()
+                },
+                plaintext_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let root = fixture.root();
+        let (bystander, bystander_member) = delivery_wire::add_member(&mut fixture, "bystander");
+
+        // The early peer takes the relay's one place for a device. It speaks
+        // while its Store connect is held and then does not take the close.
+        let (connecting, _connect) = fixture.faults.connect.arm();
+        let mut early = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        early
+            .send(text(hello(&root, fixture.mesh.credential.as_bytes())))
+            .await
+            .unwrap();
+        connecting.await.unwrap();
+        let (closing, close) = fixture.write_gate.arm();
+        early
+            .send(text(json!({"type":"list","v":1,"id":"before-grant"})))
+            .await
+            .unwrap();
+        closing.await.unwrap();
+
+        // It will not be admitted any more, so another device gets the place.
+        let mut other = fixture.dial(&bystander.device, fixture.pin).await.unwrap();
+        other
+            .send(text(hello(&root, bystander_member.as_bytes())))
+            .await
+            .unwrap();
+        let admitted = other.next().await;
+        assert!(
+            matches!(&admitted, Some(Ok(Message::Text(ready))) if ready.contains("relay_ready")),
+            "a peer that does not take its close frame kept the relay's one place: {admitted:?}"
+        );
+        close.send(true).unwrap();
+        generic_close(&mut early, 1002, "protocol error").await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_disconnect_fences_store_lease_when_replacement_holds_principal_slot() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;

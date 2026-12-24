@@ -1080,13 +1080,12 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
         }
         let id = ConnectionId(uuid::Uuid::new_v4().to_string());
         let (prepared, mut grant) = oneshot::channel();
-        let connect = self.store.connect(
+        let mut connect = Box::pin(self.store.connect(
             verified.into_device(tenant.clone()),
             id.clone(),
             prepared,
             deadline,
-        );
-        tokio::pin!(connect);
+        ));
         self.observer.emit(Phase::ConnectWaiting);
         let commit = tokio::select! {
             biased;
@@ -1094,10 +1093,22 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
             _ = tokio::time::sleep_until(deadline) => return,
             _ = socket.early_input() => {
                 // Drop prepared Store and principal-slot ownership before a
-                // peer can stall the close write.
+                // peer can stall the close write. That includes the connect
+                // itself: alive, it keeps its turn at the Store's one worker,
+                // and a job already running waits for its acknowledgement.
+                // The place among the admitted goes too: it will not be used.
                 drop(grant);
+                drop(connect);
                 drop(actor);
-                let _ = timeout_at(deadline, socket.send(wire::protocol_close())).await;
+                drop(new_capacity);
+                let _ = timeout_at(deadline, async {
+                    #[cfg(test)]
+                    if !self.observer.write_gate.pass().await {
+                        return Err(crate::intercom::mesh::handshake::HandshakeError::Io);
+                    }
+                    socket.send(wire::protocol_close()).await
+                })
+                .await;
                 return;
             }
             grant = &mut grant => match grant {
