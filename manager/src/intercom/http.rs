@@ -802,7 +802,12 @@ fn find_row<'a>(rows: &'a [Value], to: &str) -> Result<&'a Value, String> {
 /// What this daemon can tell about a listed row's process, and the
 /// `(pid, recorded start)` it vouches for.
 async fn row_liveness(rt: &Shared, row: &Value) -> (Liveness, Option<(u32, String)>) {
-    let registered = rt.state.lock().unwrap().sessions.contains_key(str_field(row, "id"));
+    let registered = rt
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .contains_key(str_field(row, "id"));
     let process = liveness::vouched_process(row, &rt.machine, registered);
     let state = match process.clone() {
         Some((pid, start)) => probe(pid, start).await,
@@ -1640,7 +1645,13 @@ mod tests {
             std::fs::create_dir_all(state_dir.join("mesh")).unwrap();
             let clock = Clock::manual_for_test();
             clock.resume_at(NOW);
-            engine::transport_runtime_on(Config { state_dir, ..Config::default() }, clock)
+            engine::transport_runtime_on(
+                Config {
+                    state_dir,
+                    ..Config::default()
+                },
+                clock,
+            )
         };
         let local = manager("mcp-viewer-state");
         let remote = manager("relay-advertiser-state");
@@ -1649,24 +1660,43 @@ mod tests {
             "pi/relay-only".into(),
             Session {
                 value: json!({"id":"pi/relay-only","name":"relay-only","harness":"pi"}),
-                owner: 1, epoch: 1, tx, disconnect: None,
-                caps: Default::default(), idle_since: None,
+                owner: 1,
+                epoch: 1,
+                tx,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
             },
         );
-        let peer = |device, credential| Arc::new(relay_link::Peer {
-            addr: fixture.addr, pin: fixture.pin, root: root.clone(),
-            device: Arc::new(device), credential, fixture_key: [41; 32], ohttp: None,
-        });
+        let peer = |device, credential| {
+            Arc::new(relay_link::Peer {
+                addr: fixture.addr,
+                pin: fixture.pin,
+                root: root.clone(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: [41; 32],
+                ohttp: None,
+            })
+        };
         let advertised = relay_link::attach(
             &remote,
             peer(advertiser.device, advertiser_member.as_bytes().to_vec()),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let viewer = relay_link::attach(
             &local,
             peer(viewer.device, viewer_member.as_bytes().to_vec()),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         viewer.refresh().await.unwrap();
-        assert!(local.directory().await.iter().any(|row| row["id"] == "pi/relay-only"));
+        assert!(local
+            .directory()
+            .await
+            .iter()
+            .any(|row| row["id"] == "pi/relay-only"));
 
         let error = resolve_to(&local, "relay-only").await.unwrap_err();
         assert!(error.contains("unknown session"), "{error}");
