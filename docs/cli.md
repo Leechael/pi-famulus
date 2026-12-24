@@ -183,7 +183,7 @@ remote:   54 session(s)                                                         
 | `connected-outbound` | Linked; this machine dialled the address shown. |
 | `connected-inbound` | Linked; the peer dialled this machine. The address is the one recorded for the peer at the IP the link comes from. |
 | `connecting` | A dial to the address is in progress or about to start. |
-| `backoff` | The last dial failed, or the peer answered and no link was kept; `err=` says why. It is retried after a wait that starts at one second and grows to about 30 seconds while the address cannot be reached. |
+| `backoff` | The last dial failed, or the peer answered and no link was kept; `err=` says why. It is retried after a wait that starts at one second and grows to about 30 seconds while the address cannot be reached. An address whose key gives no pin is not connected to and not retried; `err=` says how to forget it. |
 | `standby` | Not dialled, because the device is linked through another of its addresses. |
 | `disconnected` | The link ended; the address is dialled again shortly. |
 | `self` | The address leads back to this machine. It is not retried until the mesh restarts. |
@@ -191,7 +191,7 @@ remote:   54 session(s)                                                         
 
 `kx=` is the TLS key exchange of the link (`X25519MLKEM768` or `X25519`) and `rtt=` the round trip of the last ping (`<1ms` or `Nms`).
 
-`mesh status --json` prints one row for each address instead of one for each device, with the same states: `peers[].state`, `reason`, `retry_at_ms`, `all_addrs`, and `remote_ip` for a connected device. Addresses that peers recorded from an older version stay in `mesh-peers.json`. They are still dialled while their device is not connected, and each one shows why it fails. `pi-famulus mesh peers rm <addr>` forgets the device recorded with that address, with all its addresses; it is recorded again when it next connects, and peers that still hold the old addresses may pass them on again.
+`mesh status --json` prints one row for each address instead of one for each device, with the same states: `peers[].state`, `reason`, `retry_at_ms`, `all_addrs`, and `remote_ip` for a connected device. A row in `backoff` without `retry_at_ms` is not retried: its key is neither a device fingerprint nor a public key, which only a `mesh-peers.json` that was edited by hand can hold, and no dial can be pinned to it. Addresses that peers recorded from an older version stay in `mesh-peers.json`. They are still dialled while their device is not connected, and each one shows why it fails. `pi-famulus mesh peers rm <addr>` forgets the device recorded with that address, with all its addresses; it is recorded again when it next connects, and peers that still hold the old addresses may pass them on again.
 
 ## Messaging status
 

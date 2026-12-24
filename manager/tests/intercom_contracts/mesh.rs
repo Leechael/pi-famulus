@@ -6436,6 +6436,100 @@ fn fingerprint_and_spki_pins_both_connect() {
     wait_peer_state(&by_spki, "connected");
 }
 
+/// A key in `mesh.peers` pins its address to one device. Where another
+/// device of the mesh answers, the dial is refused and no link is made,
+/// however the key is written.
+#[test]
+fn a_pinned_address_where_another_device_answers_is_refused() {
+    use pi_famulus::intercom::mesh::handshake::HandshakeError;
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &other, "other");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    // The address is the root's; the key is that of another member.
+    let spki = ready_mesh(&other).device.spki().to_vec();
+    let fp = fingerprint(&spki);
+    for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
+        configure_mesh(
+            &leaf,
+            &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
+        );
+        leaf.start();
+        let rows = wait_status_rows(&leaf, "a dial that another device answered was not refused", |rows| {
+            rows.len() == 1 && rows[0]["state"] == "backoff"
+        });
+        let row = &rows[0];
+        assert_eq!(row["reason"], format!("{:?}", HandshakeError::UnexpectedPeer).as_str(), "{key}: {row}");
+        assert!(row["pinned"] == true && row["fingerprint"] == fp.as_str(), "{key}: {row}");
+        // The address is dialled again, and refused again.
+        let refused = |fixture: &Fixture| failed_dials(fixture, &addr);
+        let before = refused(&leaf);
+        assert!(before > 0, "{key}: the log does not show the refused dial:\n{}", leaf.manager_log());
+        step_until(&leaf, 10_000, "the address was not dialled again", |_| refused(&leaf) > before);
+        for fixture in [&root, &leaf] {
+            let mesh = &daemon_status(fixture)["mesh"];
+            assert!(no_connected_link(fixture) && mesh["meshLinks"] == 0, "{key}: {mesh}");
+        }
+        leaf.stop();
+    }
+}
+
+/// The configuration refuses a key that is neither a fingerprint nor a
+/// public key. A peer book that was edited by hand can give an address
+/// one. The address is not dialled without a pin, as one that has no key
+/// is: no link is made, and its row says what is wrong with the key and
+/// what to do. It is not tried again, and what the row says to do works.
+#[test]
+fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":"zz",
+        "name":"someone",
+        "addresses":[{"addr":addr,"source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(leaf.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let refused = |rows: &[Value]| {
+        rows.len() == 1 && rows[0]["state"] == "backoff" && rows[0].get("retry_at_ms").is_none()
+    };
+    let rows = wait_status_rows(&leaf, "the address was dialled without a pin, or is tried again", refused);
+    let reason = rows[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("neither a device fingerprint nor a public key"), "{}", rows[0]);
+    assert_eq!(failed_dials(&leaf, &addr), 1, "the refusal is logged once:\n{}", leaf.manager_log());
+    // The dialer keeps the key it started with, so the address is not tried
+    // again: not after the longest wait between two dials, and not when a
+    // reconnect is asked for.
+    leaf.let_pass(40_000);
+    manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
+    leaf.let_pass(5_000);
+    assert_eq!(failed_dials(&leaf, &addr), 1, "the address was tried again:\n{}", leaf.manager_log());
+    assert!(refused(&mesh_status_rows(&leaf)), "{:?}", mesh_status_rows(&leaf));
+    for fixture in [&root, &leaf] {
+        let mesh = &daemon_status(fixture)["mesh"];
+        assert!(no_connected_link(fixture) && mesh["meshLinks"] == 0 && mesh["handshakes"] == 0, "{mesh}");
+    }
+    let text = mesh_status_text(&leaf);
+    assert!(text.contains(&format!("err={reason}")) && reason.contains("mesh peers rm"), "{text}");
+    // What the row says to do: the address is forgotten, and no longer listed.
+    let (ok, _, stderr) = run_cli(&leaf, &["mesh", "peers", "rm", &addr]);
+    assert!(ok, "{stderr}");
+    wait_status_rows(&leaf, "the address is still listed after `mesh peers rm`", |rows| rows.is_empty());
+}
+
 #[test]
 fn pre_admission_cap_one_does_not_block_a_second_member() {
     let mut root = Fixture::new();

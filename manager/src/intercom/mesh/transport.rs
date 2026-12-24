@@ -1256,6 +1256,20 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 let _ = stop.changed().await;
                 return;
             }
+            DialOutcome::NoPin => {
+                // The dialer keeps the key it was started with, so no later
+                // dial does better. It stops here, as it does after reaching
+                // this machine itself, and the row goes on saying why.
+                mesh_log(&format!("{}: {KEY_GIVES_NO_PIN}", peer.address));
+                set_peer(&rt, &peer.address, |row| {
+                    row.state = "backoff".into();
+                    row.reason = KEY_GIVES_NO_PIN.into();
+                    row.retry_at_ms = None;
+                    row.rtt_ms = None;
+                });
+                let _ = stop.changed().await;
+                return;
+            }
             DialOutcome::Failed(reason) => {
                 mesh_log(&format!("{}: {reason}", peer.address));
                 let (wait, next) = engine::next_backoff(delay);
@@ -1341,10 +1355,17 @@ enum DialOutcome {
     Lost { peer_id: [u8; 32], reason: String },
     Renewed,
     SelfConnection,
+    /// The key of the address gives no pin, and nothing was connected.
+    NoPin,
     Failed(String),
 }
 
 async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work: &MeshWork) -> DialOutcome {
+    // Before anything is connected: an address whose key gives no pin is
+    // not dialled as one that has no key.
+    let Ok(expected) = pin_bytes(&peer.key) else {
+        return DialOutcome::NoPin;
+    };
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&peer.address)).await;
     let tcp = match connect {
         Ok(Ok(tcp)) => {
@@ -1362,7 +1383,6 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
         renew_self(rt).await;
     }
     let local = current_local(rt, &local);
-    let expected = pin_bytes(&peer.key);
     let now = rt.clock.now_ms();
     let remote_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
     let connect_result = dial(tcp, local.clone(), expected, now).await;
@@ -1387,15 +1407,26 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
     }
 }
 
-fn pin_bytes(key: &str) -> Option<Vec<u8>> {
+/// Why an address is not dialled when its key gives no pin, in words for its
+/// row. The configuration refuses such a key, so it is the peer book that
+/// holds it, and a daemon that runs does not take up a correction made there.
+const KEY_GIVES_NO_PIN: &str = "its key in mesh-peers.json is neither a device fingerprint nor a public key, so \
+     it is not dialled; forget the address with `pi-famulus mesh peers rm <address>`";
+
+/// What a dial of an address with `key` is pinned to: the fingerprint or the
+/// public key of a device, and nothing for an address without a key. A key
+/// that is neither is an error, and not an address without a key: a dial
+/// without a pin takes whichever device of the mesh answers. The
+/// configuration refuses such a key, and a dial does not rely on that.
+fn pin_bytes(key: &str) -> Result<Option<Vec<u8>>, ()> {
     if key.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let bytes = decode_hex(key).ok()?;
+    let bytes = decode_hex(key)?;
     if identity::raw_from_spki(&bytes).is_some() || bytes.len() == 32 {
-        Some(bytes)
+        Ok(Some(bytes))
     } else {
-        None
+        Err(())
     }
 }
 
@@ -1696,7 +1727,7 @@ fn pinned_by_configuration(peers: &[MeshPeer], dialled: Option<&str>, own_fp: &s
     let own = |peer: &MeshPeer| super::peers::device_fingerprint(&peer.key) == own_fp;
     match dialled.and_then(|address| peers.iter().find(|peer| peer.address == address && !own(peer))) {
         Some(entry) => !entry.key.is_empty(),
-        None => peers.iter().any(|peer| pin_bytes(&peer.key).is_some_and(|key| pinned_equals(&key, peer_spki))),
+        None => peers.iter().any(|peer| matches!(pin_bytes(&peer.key), Ok(Some(key)) if pinned_equals(&key, peer_spki))),
     }
 }
 
@@ -4806,6 +4837,38 @@ mod tests {
             assert!(pinned(&key, Some("10.0.0.1:7447")) && pinned(&key, Some("10.0.0.2:7447")) && pinned(&key, None), "{key}");
         }
         assert!(!pinned("", Some("10.0.0.1:7447")) && !pinned("", None));
+    }
+
+    /// A key that is neither a fingerprint nor a public key gives no pin.
+    /// The configuration refuses one, and a peer book that was edited by
+    /// hand can hold one. Its address is not dialled as one without a key.
+    #[tokio::test]
+    async fn an_address_whose_key_gives_no_pin_is_not_connected_to() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (rt, local, temp) = root_runtime();
+        // Something answers at the address: a dial without a pin reaches it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let answering = tokio::spawn({
+            let reached = reached.clone();
+            async move {
+                while let Ok(connection) = listener.accept().await {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    drop(connection);
+                }
+            }
+        });
+        for key in ["zz", "abcd", &"a".repeat(63)] {
+            rt.state.lock().unwrap().mesh.peers.clear();
+            let shown = dialled_row(&rt, &local, &address, key, |row| row.state != "connecting").await;
+            assert_eq!(reached.load(Ordering::SeqCst), 0, "the address was connected to, with the key {key}: {shown:?}");
+            assert_eq!(shown.state, "backoff", "{key}: {shown:?}");
+            assert!(shown.pinned && shown.retry_at_ms.is_none(), "it is not tried again, with the key {key}: {shown:?}");
+            assert!(shown.reason.contains("neither a device fingerprint nor a public key"), "the row says what is wrong with the key {key}: {shown:?}");
+        }
+        answering.abort();
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[tokio::test]

@@ -221,7 +221,8 @@ States of a peer row:
                         recorded for it at the IP the link comes from
     connecting          a dial to the address is in progress or about to start
     backoff             the last dial failed or left no link, err= says why;
-                        it is retried after 1 to about 30 seconds
+                        it is retried after 1 to about 30 seconds. An address
+                        whose key gives no pin is not dialled, and not retried
     standby             not dialled, because the device is linked through
                         another of its addresses
     disconnected        the link ended; the address is dialled again shortly
