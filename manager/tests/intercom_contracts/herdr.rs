@@ -504,10 +504,61 @@ fn herdr_session_create_keeps_an_explicit_agent_name_and_refuses_flag_like_names
             "an explicit agent --name was overridden or duplicated"
         );
     }
-    cli.reject(
-        json!({"op":"session_create","name":"--dangerously-skip-permissions","cwd":"/fixture/new","agent":"claude","workspace":"ws-one"}),
-        "must not start with '-'",
+    herdr.drain();
+    for agent in ["pi", "claude", "agy"] {
+        cli.reject(
+            json!({"op":"session_create","name":"--dangerously-skip-permissions","cwd":"/fixture/new","agent":agent,"workspace":"ws-one"}),
+            "must not start with '-'",
+        );
+    }
+    assert_no_herdr_method(&herdr, &["workspace.create", "tab.create", "agent.start"]);
+}
+
+/// agy never registers, so a local add answers with the pane id. The
+/// `session` commands take that id; `send` has no way to deliver to it.
+#[test]
+fn herdr_create_admits_agy_locally_and_answers_with_its_pane() {
+    let mut fixture = Fixture::new();
+    let herdr = Herdr::new(&fixture);
+    herdr.set_panes(vec![
+        json!({"pane_id":"pane-new","workspace_id":"ws-one","cwd":"/fixture/new","label":"agy-label","agent":"agy","agent_status":"blocked"}),
+    ]);
+    let path = herdr.path.to_str().unwrap().to_string();
+    fixture.start_with(&[], &[("HERDR_SOCKET_PATH", &path)]);
+    let mut cli = fixture.connect();
+    for op in ["session_create", "workspace_create"] {
+        let created =
+            cli.ok(json!({"op":op,"name":"agy-label","cwd":"/fixture/new","agent":"agy"}));
+        assert_eq!(created["pane_id"], "pane-new", "{op}: {created}");
+        assert_eq!(created["session_id"], "pane-new", "{op}: {created}");
+        let started = herdr.request("agent.start");
+        assert_eq!(started["params"]["kind"], "agy", "{op}");
+        assert_eq!(started["params"]["name"], "agy-label", "{op}");
+    }
+    cli.ok(json!({"op":"agent_read","to":"pane-new"}));
+    assert_eq!(herdr.request("agent.read")["params"]["target"], "pane-new");
+    cli.ok(json!({"op":"agent_keys","to":"pane-new","keys":["Enter"]}));
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-new"
     );
+    cli.reject(
+        json!({"op":"send","to":"pane-new","body":"hello"}),
+        "unsupported session harness",
+    );
+}
+
+#[test]
+fn herdr_session_create_passes_agy_args_through_without_a_name_flag() {
+    let mut fixture = Fixture::new();
+    let herdr = Herdr::new(&fixture);
+    let path = herdr.path.to_str().unwrap().to_string();
+    fixture.start_with(&[], &[("HERDR_SOCKET_PATH", &path)]);
+    let mut cli = fixture.connect();
+    let args = json!(["--model", "gemini-3.5-flash", "--mode", "plan"]);
+    cli.ok(json!({"op":"session_create","name":"agy-label","cwd":"/fixture/new","agent":"agy","workspace":"ws-one","args":args}));
+    let started = herdr.request("agent.start");
+    assert_eq!(started["params"]["args"], args, "agy has no --name flag");
 }
 
 /// `session add` whose agent fails to start leaves no pane behind, and says
@@ -880,7 +931,10 @@ fn mesh_answers_ping_while_idle_subscribe_waits_for_local_ipc() {
         tokio::time::timeout(Duration::from_millis(750), established.send_ping()).await
     });
     drop(release);
-    assert!(matches!(result, Ok(Ok(()))), "idle backend blocked ping: {result:?}");
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "idle backend blocked ping: {result:?}"
+    );
 }
 
 fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str) {
@@ -888,7 +942,10 @@ fn start_mesh_root_leaf(root: &mut Fixture, leaf: &mut Fixture, herdr_path: &str
 }
 
 fn start_mesh_root_leaf_with_other(
-    root: &mut Fixture, leaf: &mut Fixture, other: Option<&Fixture>, herdr_path: &str,
+    root: &mut Fixture,
+    leaf: &mut Fixture,
+    other: Option<&Fixture>,
+    herdr_path: &str,
 ) {
     mesh::provision_root(root, "rooty");
     mesh::join_from(root, leaf, "leaf");
@@ -899,7 +956,9 @@ fn start_mesh_root_leaf_with_other(
     }
     root.config("[mesh]\nlisten = '127.0.0.1:0'\n");
     let path = root.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     root.start_with(&[], &[("HERDR_SOCKET_PATH", herdr_path)]);
     let mut addr = String::new();
@@ -907,24 +966,37 @@ fn start_mesh_root_leaf_with_other(
     while addr.is_empty() {
         let output = root.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-        if let Some(rest) = status["mesh"]["listener"].as_str().and_then(|s| s.strip_prefix("listening ")) {
+        if let Some(rest) = status["mesh"]["listener"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("listening "))
+        {
             addr = rest.to_string();
             break;
         }
         assert!(deadline.alive(), "mesh listener never bound");
         root.tick_within(&deadline);
     }
-    leaf.config(&format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.config(&format!(
+        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"
+    ));
     let path = leaf.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     leaf.start();
     let deadline = leaf.deadline(TIMEOUT);
     loop {
         let output = leaf.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
-        if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
+        let peers = status["mesh"]["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if peers
+            .iter()
+            .any(|p| p["state"].as_str().unwrap_or("").starts_with("connected"))
+        {
             return;
         }
         assert!(deadline.alive(), "leaf never connected: {status}");
@@ -957,37 +1029,72 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
         root.tick_within(&deadline);
     }
     let mut cli = leaf.connect();
-    let shell = cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"],"machine":"rooty"}));
-    assert_eq!(shell["error"], "unavailable: unknown session \"ws-one:p9\"", "typed into a shell pane: {shell}");
+    let shell =
+        cli.call(json!({"op":"agent_keys","to":"ws-one:p9","keys":["c"],"machine":"rooty"}));
+    assert_eq!(
+        shell["error"], "unavailable: unknown session \"ws-one:p9\"",
+        "typed into a shell pane: {shell}"
+    );
     herdr.drain();
-    let keys = cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
+    let keys =
+        cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
     assert!(keys.get("error").is_none(), "{keys}");
-    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-one"
+    );
 
     cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["Enter"]}));
-    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-one"
+    );
     let mut local = root.connect();
     local.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"]}));
-    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-one"
+    );
     // This alias deliberately resembles a session ID, but the directory
     // resolves it to pi/pi-pane. Only that canonical ID may cross the mesh.
     local.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
-    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-one"
+    );
     cli.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
-    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-one"
+    );
 
     for (to, machine, expected) in [
-        ("pi/pi-pane@root", "rooty", "unknown session \"pi/pi-pane@root\""),
-        ("pi/pi-pane@rooty", "leaf", "target \"pi/pi-pane@rooty\" is not on machine \"leaf\""),
+        (
+            "pi/pi-pane@root",
+            "rooty",
+            "unknown session \"pi/pi-pane@root\"",
+        ),
+        (
+            "pi/pi-pane@rooty",
+            "leaf",
+            "target \"pi/pi-pane@rooty\" is not on machine \"leaf\"",
+        ),
         ("pi/pi-pan@rooty", "", "unknown session \"pi/pi-pan@rooty\""),
-        ("pi/absent", "rooty", "unavailable: unknown session \"pi/absent\""),
+        (
+            "pi/absent",
+            "rooty",
+            "unavailable: unknown session \"pi/absent\"",
+        ),
         ("missing@rooty", "", "unknown session \"missing@rooty\""),
     ] {
         let refused = cli.call(json!({"op":"agent_keys","to":to,"machine":machine,"keys":["c"]}));
         assert_eq!(refused["error"], expected, "wrong refusal: {refused}");
     }
     let refused = local.call(json!({"op":"agent_keys","to":"pi/absent","keys":["c"]}));
-    assert_eq!(refused["error"], "unknown session \"pi/absent\"", "{refused}");
+    assert_eq!(
+        refused["error"], "unknown session \"pi/absent\"",
+        "{refused}"
+    );
     assert_no_herdr_method(&herdr, &["agent.send_keys"]);
 }
 
@@ -1010,16 +1117,27 @@ fn mesh_wire_targets_never_fall_back_to_herdr_or_idle_names() {
     let rt = mesh::mesh_rt();
     let mut established = mesh::dial_on(&rt, mesh::local_identity(&leaf), &addr, 0).unwrap();
     let mut wire_call = |op: &str, id: &str, target: &str| {
-        rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), async {
-            established.send_text(&json!({"type":op,"id":id,"session_id":target,"keys":["c"],
-                "watcher":"pi/watcher","subscription_id":uuid::Uuid::new_v4().to_string()}).to_string()).await.unwrap();
-            loop {
-                let reply: Value = serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
-                if reply["id"] == id && reply["rpc_reply"] == true {
-                    break reply;
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                established
+                    .send_text(
+                        &json!({"type":op,"id":id,"session_id":target,"keys":["c"],
+                "watcher":"pi/watcher","subscription_id":uuid::Uuid::new_v4().to_string()})
+                        .to_string(),
+                    )
+                    .await
+                    .unwrap();
+                loop {
+                    let reply: Value =
+                        serde_json::from_str(&established.read_text().await.unwrap()).unwrap();
+                    if reply["id"] == id && reply["rpc_reply"] == true {
+                        break reply;
+                    }
                 }
-            }
-        }).await.unwrap() })
+            })
+            .await
+            .unwrap()
+        })
     };
     let herdr_substring = wire_call("agent_keys", "substring", "e");
     let herdr_name = wire_call("agent_keys", "name", "pi/missing");
@@ -1029,10 +1147,22 @@ fn mesh_wire_targets_never_fall_back_to_herdr_or_idle_names() {
     let _exact_name = register_in_pane(&root, "exact-id", "e", "");
     root.wait_session("pi/exact-id");
     let idle_name = wire_call("idle_subscribe", "idle-name", "e");
-    assert_eq!(herdr_substring["message"], "unknown session \"e\"", "{herdr_substring}");
-    assert_eq!(herdr_name["message"], "unknown session \"pi/missing\"", "{herdr_name}");
-    assert_eq!(idle_substring["message"], "unknown idle target \"e\"", "{idle_substring}");
-    assert_eq!(idle_name["message"], "unknown idle target \"e\"", "{idle_name}");
+    assert_eq!(
+        herdr_substring["message"], "unknown session \"e\"",
+        "{herdr_substring}"
+    );
+    assert_eq!(
+        herdr_name["message"], "unknown session \"pi/missing\"",
+        "{herdr_name}"
+    );
+    assert_eq!(
+        idle_substring["message"], "unknown idle target \"e\"",
+        "{idle_substring}"
+    );
+    assert_eq!(
+        idle_name["message"], "unknown idle target \"e\"",
+        "{idle_name}"
+    );
     assert_no_herdr_method(&herdr, &["agent.send_keys"]);
 }
 
@@ -1048,21 +1178,33 @@ fn mesh_herdr_explicit_machine_only_resolves_its_own_rows() {
     start_mesh_root_leaf(&mut root, &mut leaf, herdr.path.to_str().unwrap());
     let _remote = register_in_pane(&root, "shared", "prod", "pane-one");
     let deadline = leaf.deadline(TIMEOUT);
-    while !leaf.sessions().iter().any(|row| row["id"] == "pi/shared" && row["name"] == "prod" && row["machine_id"] == "rooty") {
+    while !leaf.sessions().iter().any(|row| {
+        row["id"] == "pi/shared" && row["name"] == "prod" && row["machine_id"] == "rooty"
+    }) {
         assert!(deadline.alive(), "root session never listed on leaf");
         root.tick_within(&deadline);
         leaf.tick_within(&deadline);
     }
     let _staging = register_in_pane(&leaf, "shared", "staging", "local-pane");
     leaf.wait_session("pi/shared");
-    assert!(leaf.sessions().iter().any(|row| row["id"] == "pi/shared" && row["name"] == "staging"));
+    assert!(leaf
+        .sessions()
+        .iter()
+        .any(|row| row["id"] == "pi/shared" && row["name"] == "staging"));
 
     let mut cli = leaf.connect();
-    let wrong_name = cli.call(json!({"op":"agent_keys","to":"staging","machine":"rooty","keys":["c"]}));
-    assert_eq!(wrong_name["error"], "unavailable: unknown session \"staging\"", "{wrong_name}");
+    let wrong_name =
+        cli.call(json!({"op":"agent_keys","to":"staging","machine":"rooty","keys":["c"]}));
+    assert_eq!(
+        wrong_name["error"], "unavailable: unknown session \"staging\"",
+        "{wrong_name}"
+    );
     assert_no_herdr_method(&herdr, &["agent.send_keys"]);
     cli.ok(json!({"op":"agent_keys","to":"prod","machine":"rooty","keys":["Enter"]}));
-    assert_eq!(herdr.request("agent.send_keys")["params"], json!({"target":"pane-one","keys":["Enter"]}));
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"],
+        json!({"target":"pane-one","keys":["Enter"]})
+    );
 }
 
 #[test]
@@ -1084,13 +1226,20 @@ fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
         if leaf.sessions().iter().any(|row| row["id"] == "pi/pi-pane") {
             break;
         }
-        assert!(Instant::now() < deadline, "pi/pi-pane never listed on leaf: {:?}", leaf.sessions());
+        assert!(
+            Instant::now() < deadline,
+            "pi/pi-pane never listed on leaf: {:?}",
+            leaf.sessions()
+        );
         leaf.let_pass(250);
         root.let_pass(250);
     }
     let mut cli = leaf.connect();
     cli.ok(json!({"op":"agent_keys","to":"pi/pi-pane","keys":["Enter"],"machine":"rooty"}));
-    assert_eq!(herdr.request("agent.send_keys")["params"]["target"], "pane-one");
+    assert_eq!(
+        herdr.request("agent.send_keys")["params"]["target"],
+        "pane-one"
+    );
     for reassigned in [
         json!({"pane_id":"pane-one","workspace_id":"ws-one","cwd":"/fixture/shell"}),
         json!({
@@ -1104,7 +1253,9 @@ fn mesh_herdr_pane_ops_revalidate_ownership_after_reassignment() {
         leaf.let_pass(250);
         let refused = cli.call(json!({"op":"agent_keys","to":"pi/pi-pane@rooty","keys":["c"]}));
         assert!(
-            refused["error"].as_str().is_some_and(|error| error.starts_with("unavailable:")),
+            refused["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("unavailable:")),
             "expected the host to refuse a reassigned pane: {refused}"
         );
         assert_no_herdr_method(&herdr, &["agent.send_keys"]);
@@ -1131,9 +1282,39 @@ fn mesh_herdr_started_agents_have_no_permission_bypass() {
         assert_ne!(reply["ok"], true, "bypass args accepted: {args} {reply}");
     }
     let deadline = Instant::now() + Duration::from_millis(400);
-    while let Ok(request) = herdr.requests.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        assert_ne!(request["method"], "agent.start", "bypass create reached Herdr: {request}");
+    while let Ok(request) = herdr
+        .requests
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert_ne!(
+            request["method"], "agent.start",
+            "bypass create reached Herdr: {request}"
+        );
     }
+}
+
+#[test]
+fn mesh_herdr_refuses_agy_from_another_machine() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let herdr = Herdr::new(&root);
+    let herdr_path = herdr.path.to_str().unwrap().to_string();
+    start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
+    let cwd = root.root.to_str().unwrap().to_string();
+    let mut cli = leaf.connect();
+    // A regression that reaches Herdr must fail promptly instead of waiting
+    // for registration, and must not look like an allowlist refusal.
+    herdr.fail(&["agent.start"]);
+    herdr.drain();
+    for op in ["session_create", "workspace_create"] {
+        let reply = cli
+            .call(json!({"op":op,"name":"created-agy","cwd":cwd,"agent":"agy","machine":"rooty"}));
+        assert_eq!(
+            reply["error"], "unavailable: --agent must be pi or claude",
+            "{op}: {reply}"
+        );
+    }
+    assert_no_herdr_method(&herdr, &["workspace.create", "tab.create", "agent.start"]);
 }
 
 #[test]
@@ -1146,18 +1327,32 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     start_mesh_root_leaf_with_other(&mut root, &mut leaf, Some(&other), &herdr_path);
     let output = root.run(&["status", "--tools", "--json"]);
     let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let addr = status["mesh"]["listener"].as_str().unwrap().strip_prefix("listening ").unwrap();
-    other.config(&format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    let addr = status["mesh"]["listener"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("listening ")
+        .unwrap();
+    other.config(&format!(
+        "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"
+    ));
     let path = other.root.join("client.toml");
-    let text = fs::read_to_string(&path).unwrap().replace("local_only = true", "local_only = false");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace("local_only = true", "local_only = false");
     fs::write(&path, text).unwrap();
     other.start();
     let deadline = other.deadline(TIMEOUT);
     loop {
         let output = other.run(&["status", "--tools", "--json"]);
         let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let peers = status["mesh"]["peers"].as_array().cloned().unwrap_or_default();
-        if peers.iter().any(|p| p["state"].as_str().unwrap_or("").starts_with("connected")) {
+        let peers = status["mesh"]["peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if peers
+            .iter()
+            .any(|p| p["state"].as_str().unwrap_or("").starts_with("connected"))
+        {
             break;
         }
         assert!(deadline.alive(), "other never connected: {status}");
@@ -1168,9 +1363,13 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     let cwd = root.root.to_str().unwrap().to_string();
     let mut leaf_cli = leaf.connect();
     herdr.drain();
-    let created = leaf_cli.ok(json!({"op":"workspace_create","name":"Project","cwd":cwd,"machine":"rooty"}));
+    let created =
+        leaf_cli.ok(json!({"op":"workspace_create","name":"Project","cwd":cwd,"machine":"rooty"}));
     assert!(created.get("error").is_none(), "{created}");
-    assert_eq!(herdr.request("workspace.create")["params"]["cwd"], json!(cwd));
+    assert_eq!(
+        herdr.request("workspace.create")["params"]["cwd"],
+        json!(cwd)
+    );
     herdr.set_panes(vec![json!({
         "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
         "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
@@ -1180,18 +1379,30 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
     let mut other_cli = other.connect();
     let extend = json!({"op":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","workspace":"ws-new","machine":"rooty"});
     let foreign_extend = other_cli.call(extend.clone());
-    assert_ne!(foreign_extend["ok"], true, "foreign peer extended the workspace: {foreign_extend}");
+    assert_ne!(
+        foreign_extend["ok"], true,
+        "foreign peer extended the workspace: {foreign_extend}"
+    );
     assert_no_herdr_method(&herdr, &["tab.create", "agent.start"]);
     let extended = leaf_cli.ok(extend);
     assert_eq!(extended["pane_id"], "pane-new", "{extended}");
     assert_eq!(extended["session_id"], "pi/pi-created", "{extended}");
-    assert_eq!(herdr.request("tab.create")["params"]["workspace_id"], "ws-new");
+    assert_eq!(
+        herdr.request("tab.create")["params"]["workspace_id"],
+        "ws-new"
+    );
     assert_eq!(herdr.request("agent.start")["params"]["kind"], "pi");
     let foreign = other_cli.call(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
-    assert_ne!(foreign["ok"], true, "other closed leaf workspace: {foreign}");
+    assert_ne!(
+        foreign["ok"], true,
+        "other closed leaf workspace: {foreign}"
+    );
     let own = leaf_cli.ok(json!({"op":"workspace_close","to":"ws-new","machine":"rooty"}));
     assert!(own.get("error").is_none(), "{own}");
-    assert_eq!(herdr.request("workspace.close")["params"]["workspace_id"], "ws-new");
+    assert_eq!(
+        herdr.request("workspace.close")["params"]["workspace_id"],
+        "ws-new"
+    );
 }
 
 #[test]
@@ -1204,12 +1415,19 @@ fn mesh_herdr_workspace_ops_return_to_the_initiator() {
     let cwd = root.root.to_str().unwrap().to_string();
     let mut cli = leaf.connect();
     herdr.drain();
-    let created = cli.ok(json!({"op":"workspace_create","name":"Remote project","cwd":cwd,"machine":"rooty"}));
+    let created = cli
+        .ok(json!({"op":"workspace_create","name":"Remote project","cwd":cwd,"machine":"rooty"}));
     assert_eq!(created["pane_id"], "pane-new", "{created}");
-    assert!(created["workspaces"].as_array().unwrap().iter().any(|w| w["id"] == "ws-new"));
-    assert_eq!(herdr.request("workspace.create")["params"]["cwd"], json!(cwd));
+    assert!(created["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["id"] == "ws-new"));
+    assert_eq!(
+        herdr.request("workspace.create")["params"]["cwd"],
+        json!(cwd)
+    );
 }
-
 
 #[test]
 fn workspace_list_machine_ignores_case_and_a_trailing_dot_local() {
@@ -1221,10 +1439,17 @@ fn workspace_list_machine_ignores_case_and_a_trailing_dot_local() {
     let exact = leaf.run(&["workspace", "list", "--machine", "rooty"]);
     assert_cli_ok(&exact);
     let listed = String::from_utf8_lossy(&exact.stdout).into_owned();
-    assert!(listed.contains("ws-one"), "the root's workspace is not listed: {listed:?}");
+    assert!(
+        listed.contains("ws-one"),
+        "the root's workspace is not listed: {listed:?}"
+    );
     for name in ["Rooty", "rooty.local", "ROOTY.LOCAL"] {
         let output = leaf.run(&["workspace", "list", "--machine", name]);
         assert_cli_ok(&output);
-        assert_eq!(String::from_utf8_lossy(&output.stdout), listed, "--machine {name}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            listed,
+            "--machine {name}"
+        );
     }
 }

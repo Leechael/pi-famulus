@@ -89,6 +89,7 @@ pub enum SessionCommand {
         name: String,
         #[usage(long)]
         cwd: String,
+        /// Herdr agent: pi, claude, or agy (agy is local only).
         #[usage(long)]
         agent: String,
         #[usage(long)]
@@ -143,6 +144,7 @@ pub enum WorkspaceCommand {
         name: String,
         #[usage(long)]
         cwd: String,
+        /// Herdr agent: pi, claude, or agy (agy is local only).
         #[usage(long)]
         agent: Option<String>,
         #[usage(long)]
@@ -635,10 +637,17 @@ fn format_network_status(net: &crate::proto::NetworkStatusOk) -> String {
     if devices.is_empty() {
         lines.push("peers:    (none)".to_string());
     } else {
-        lines.push(format!("peers:    {}", super::mesh::devices::headline(&devices)));
+        lines.push(format!(
+            "peers:    {}",
+            super::mesh::devices::headline(&devices)
+        ));
         for device in &devices {
             let p = device.row;
-            let name = if device.name.is_empty() { "-" } else { device.name };
+            let name = if device.name.is_empty() {
+                "-"
+            } else {
+                device.name
+            };
             let kx = if p.tls_kx.is_empty() {
                 String::new()
             } else {
@@ -1086,7 +1095,9 @@ fn machine_arg(action: &mut Command) -> Option<&mut Option<String>> {
 /// exactly so: without regard to case or to one trailing `.local`.
 pub(in crate::intercom) fn fold_machine_name(name: &str) -> String {
     let name = name.to_lowercase();
-    name.strip_suffix(".local").map(str::to_string).unwrap_or(name)
+    name.strip_suffix(".local")
+        .map(str::to_string)
+        .unwrap_or(name)
 }
 
 /// The machine `arg` names among `known` labels: the label spelled exactly
@@ -1102,15 +1113,33 @@ fn resolve_machine(arg: &str, known: &[String]) -> Result<String, String> {
     labels.sort_by_key(|label| (label.to_lowercase(), *label));
     labels.dedup();
     let wanted = fold(arg);
-    let mut hits: Vec<&str> = labels.iter().copied().filter(|label| fold(label) == wanted).collect();
+    let mut hits: Vec<&str> = labels
+        .iter()
+        .copied()
+        .filter(|label| fold(label) == wanted)
+        .collect();
     if hits.is_empty() {
-        let shares = |label: &str| label.split_once('#').is_some_and(|(name, _)| fold(name) == wanted);
-        hits = labels.iter().copied().filter(|label| shares(label)).collect();
+        let shares = |label: &str| {
+            label
+                .split_once('#')
+                .is_some_and(|(name, _)| fold(name) == wanted)
+        };
+        hits = labels
+            .iter()
+            .copied()
+            .filter(|label| shares(label))
+            .collect();
     }
     match hits.as_slice() {
         [label] => Ok((*label).into()),
-        [] => Err(format!("no machine named '{arg}'; known machines: {}", labels.join(", "))),
-        _ => Err(format!("machine '{arg}' is ambiguous; candidates: {}", hits.join(", "))),
+        [] => Err(format!(
+            "no machine named '{arg}'; known machines: {}",
+            labels.join(", ")
+        )),
+        _ => Err(format!(
+            "machine '{arg}' is ambiguous; candidates: {}",
+            hits.join(", ")
+        )),
     }
 }
 
@@ -1140,15 +1169,27 @@ impl Machines {
         let Some(info) = reply.get("machines") else {
             return Self::default();
         };
-        let (local, label) = (text(info, "local").to_string(), text(info, "label").to_string());
-        let mut known = Self { listed: true, local, label, ..Self::default() };
-        known.aliases.push((known.local.clone(), known.local.clone()));
+        let (local, label) = (
+            text(info, "local").to_string(),
+            text(info, "label").to_string(),
+        );
+        let mut known = Self {
+            listed: true,
+            local,
+            label,
+            ..Self::default()
+        };
+        known
+            .aliases
+            .push((known.local.clone(), known.local.clone()));
         if let Some((name, _)) = known.local.split_once('@') {
             known.aliases.push((name.into(), known.local.clone()));
         }
         for peer in info["peers"].as_array().into_iter().flatten() {
             known.remote.push(text(peer, "label").into());
-            known.peers.push((text(peer, "fingerprint").into(), text(peer, "label").into()));
+            known
+                .peers
+                .push((text(peer, "fingerprint").into(), text(peer, "label").into()));
         }
         for row in reply["sessions"].as_array().into_iter().flatten() {
             let owner = text(row, "machine_id");
@@ -1171,24 +1212,41 @@ impl Machines {
             return Ok(arg.into());
         }
         let labelled = |name: &str| self.remote.iter().any(|label| label == name);
-        let hit = match self.peers.iter().chain(&self.aliases).find(|(alias, _)| alias == arg) {
+        let hit = match self
+            .peers
+            .iter()
+            .chain(&self.aliases)
+            .find(|(alias, _)| alias == arg)
+        {
             Some((_, machine)) if !labelled(arg) => machine.clone(),
             _ => {
-                let own = if self.label.is_empty() { &self.local } else { &self.label };
+                let own = if self.label.is_empty() {
+                    &self.local
+                } else {
+                    &self.label
+                };
                 let mut known = self.remote.clone();
                 known.push(own.clone());
                 resolve_machine(arg, &known)?
             }
         };
         // This machine's label means this machine, unless a peer has it too.
-        Ok(if hit == self.label && !labelled(&hit) { self.local.clone() } else { hit })
+        Ok(if hit == self.label && !labelled(&hit) {
+            self.local.clone()
+        } else {
+            hit
+        })
     }
 
     /// How the owner of a remote session is shown when its row has no
     /// machine name. A relayed session is owned by a device fingerprint: a
     /// mesh peer's shows that peer's label, any other its first 12 digits.
     fn owner_label<'a>(&'a self, owner: &'a str) -> &'a str {
-        match self.peers.iter().find(|(fingerprint, _)| fingerprint == owner) {
+        match self
+            .peers
+            .iter()
+            .find(|(fingerprint, _)| fingerprint == owner)
+        {
             Some((_, label)) => label,
             None if crate::relay::manifest::fingerprint(owner) => &owner[..12],
             None => owner,
@@ -1215,7 +1273,10 @@ impl Machines {
         } else {
             [text(row, "machine_name"), self.owner_label(owner)]
         };
-        names.into_iter().find(|name| !name.is_empty()).unwrap_or("-")
+        names
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or("-")
     }
 }
 
@@ -1322,7 +1383,12 @@ mod tests {
     use std::ffi::OsStr;
 
     /// One per-address row as the daemon reports it.
-    fn peer_row(name: &str, fp: &str, address: &str, state: &str) -> crate::proto::PeerDetailStatus {
+    fn peer_row(
+        name: &str,
+        fp: &str,
+        address: &str,
+        state: &str,
+    ) -> crate::proto::PeerDetailStatus {
         crate::proto::PeerDetailStatus {
             name: name.into(),
             fingerprint: fp.into(),
@@ -1337,19 +1403,31 @@ mod tests {
     /// leaf's view of a four-machine mesh: cube and minis are linked, castle
     /// is down and has four addresses on record.
     fn four_machine_mesh() -> crate::proto::NetworkStatusOk {
-        let linked = |name: &str, fp: &str, address: &str, rtt_ms: u64| crate::proto::PeerDetailStatus {
-            tls_kx: "X25519MLKEM768".into(),
-            rtt_ms: Some(rtt_ms),
-            ..peer_row(name, fp, address, "connected-outbound")
-        };
-        let castle = |address: &str, state: &str, reason: &str, retry_at_ms: Option<u64>| crate::proto::PeerDetailStatus {
-            reason: reason.into(),
-            retry_at_ms,
-            all_addrs: ["192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447"]
+        let linked =
+            |name: &str, fp: &str, address: &str, rtt_ms: u64| crate::proto::PeerDetailStatus {
+                tls_kx: "X25519MLKEM768".into(),
+                rtt_ms: Some(rtt_ms),
+                ..peer_row(name, fp, address, "connected-outbound")
+            };
+        let castle = |address: &str, state: &str, reason: &str, retry_at_ms: Option<u64>| {
+            crate::proto::PeerDetailStatus {
+                reason: reason.into(),
+                retry_at_ms,
+                all_addrs: [
+                    "192.168.50.5:7447",
+                    "100.86.59.51:7447",
+                    "192.168.50.248:7447",
+                    "[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447",
+                ]
                 .iter()
-                .map(|addr| crate::proto::PeerAddrInfo { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
+                .map(|addr| crate::proto::PeerAddrInfo {
+                    addr: (*addr).into(),
+                    source: "handshake".into(),
+                    last_seen_ms: 1,
+                })
                 .collect(),
-            ..peer_row("castle", "cc", address, state)
+                ..peer_row("castle", "cc", address, state)
+            }
         };
         crate::proto::NetworkStatusOk {
             enabled: true,
@@ -1359,10 +1437,30 @@ mod tests {
             peers: vec![
                 linked("cube", "aa", "192.168.50.175:7447", 13),
                 linked("minis", "bb", "192.168.50.197:7447", 49),
-                castle("192.168.50.5:7447", "backoff", "connect timed out", Some(9_000)),
-                castle("100.86.59.51:7447", "backoff", "connect timed out", Some(4_000)),
-                castle("192.168.50.248:7447", "backoff", "No route to host (os error 113)", Some(2_000)),
-                castle("[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447", "backoff", "connect timed out", Some(7_000)),
+                castle(
+                    "192.168.50.5:7447",
+                    "backoff",
+                    "connect timed out",
+                    Some(9_000),
+                ),
+                castle(
+                    "100.86.59.51:7447",
+                    "backoff",
+                    "connect timed out",
+                    Some(4_000),
+                ),
+                castle(
+                    "192.168.50.248:7447",
+                    "backoff",
+                    "No route to host (os error 113)",
+                    Some(2_000),
+                ),
+                castle(
+                    "[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447",
+                    "backoff",
+                    "connect timed out",
+                    Some(7_000),
+                ),
             ],
             ..Default::default()
         }
@@ -1372,9 +1470,17 @@ mod tests {
     fn peers_section(net: &crate::proto::NetworkStatusOk) -> Vec<String> {
         let text = format_network_status(net);
         let lines: Vec<&str> = text.lines().collect();
-        let start = lines.iter().position(|line| line.starts_with("peers:")).unwrap_or_else(|| panic!("no peers line:\n{text}"));
-        let rows = lines[start + 1..].iter().take_while(|line| line.starts_with("  "));
-        std::iter::once(&lines[start]).chain(rows).map(|line| line.to_string()).collect()
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("peers:"))
+            .unwrap_or_else(|| panic!("no peers line:\n{text}"));
+        let rows = lines[start + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("  "));
+        std::iter::once(&lines[start])
+            .chain(rows)
+            .map(|line| line.to_string())
+            .collect()
     }
 
     #[test]
@@ -1395,27 +1501,40 @@ mod tests {
     fn mesh_status_shows_the_address_being_dialled_for_a_device_that_is_down() {
         let mut net = four_machine_mesh();
         let dialling = &mut net.peers[3];
-        (dialling.state, dialling.reason, dialling.retry_at_ms) = ("connecting".into(), String::new(), None);
-        assert_eq!(peers_section(&net)[3], "  castle            connecting          100.86.59.51:7447 (+3 more)");
+        (dialling.state, dialling.reason, dialling.retry_at_ms) =
+            ("connecting".into(), String::new(), None);
+        assert_eq!(
+            peers_section(&net)[3],
+            "  castle            connecting          100.86.59.51:7447 (+3 more)"
+        );
     }
 
     #[test]
     fn mesh_status_lists_an_address_no_device_answered_at_as_unidentified() {
         let mut net = four_machine_mesh();
-        net.peers.insert(1, crate::proto::PeerDetailStatus {
-            reason: "Connection refused (os error 111)".into(),
-            source: "lan".into(),
-            ..peer_row("", "", "192.168.50.9:7447", "backoff")
-        });
+        net.peers.insert(
+            1,
+            crate::proto::PeerDetailStatus {
+                reason: "Connection refused (os error 111)".into(),
+                source: "lan".into(),
+                ..peer_row("", "", "192.168.50.9:7447", "backoff")
+            },
+        );
         let section = peers_section(&net);
-        assert_eq!(section[0], "peers:    3 devices, 2 connected, 1 unidentified address");
+        assert_eq!(
+            section[0],
+            "peers:    3 devices, 2 connected, 1 unidentified address"
+        );
         assert_eq!(
             section[4],
             "  -                 backoff             192.168.50.9:7447  err=Connection refused (os error 111)",
             "after the devices: {section:?}"
         );
         net.peers.truncate(2);
-        assert_eq!(peers_section(&net)[0], "peers:    1 device, 1 connected, 1 unidentified address");
+        assert_eq!(
+            peers_section(&net)[0],
+            "peers:    1 device, 1 connected, 1 unidentified address"
+        );
     }
 
     /// Every state the daemon gives a peer row, the mesh or the relay entry
@@ -1431,7 +1550,9 @@ mod tests {
                 for (at, _) in source.match_indices(marker) {
                     let start = at + marker.find('"').unwrap() + 1;
                     let literal = &source[start..start + source[start..].find('"').unwrap()];
-                    if !literal.is_empty() && literal.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                    if !literal.is_empty()
+                        && literal.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    {
                         found.insert(literal.to_string());
                     }
                 }
@@ -1443,29 +1564,66 @@ mod tests {
     #[test]
     fn mesh_status_help_and_the_manual_explain_every_line_and_every_state() {
         let states = states_the_code_writes();
-        for known in ["connecting", "backoff", "standby", "self", "disconnected", "connected-inbound", "connected-outbound", "offline"] {
-            assert!(states.contains(known), "the scan of the code missed {known:?}: {states:?}");
+        for known in [
+            "connecting",
+            "backoff",
+            "standby",
+            "self",
+            "disconnected",
+            "connected-inbound",
+            "connected-outbound",
+            "offline",
+        ] {
+            assert!(
+                states.contains(known),
+                "the scan of the code missed {known:?}: {states:?}"
+            );
         }
         let args = ["mesh", "status", "--help"].map(OsStr::new);
         let help = match crate::cli::Cli::parse_from(&args) {
-            Err(usage::Error::Help { cmd, long }) => crate::cli::Cli::render_help(cmd, long).expect("mesh status has a help page"),
+            Err(usage::Error::Help { cmd, long }) => {
+                crate::cli::Cli::render_help(cmd, long).expect("mesh status has a help page")
+            }
             _ => panic!("`mesh status --help` did not print help"),
         };
         let manual = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/cli.md"));
-        let manual = &manual[manual.find("### Reading `mesh status`").expect("the manual has a section on reading mesh status")..];
+        let manual = &manual[manual
+            .find("### Reading `mesh status`")
+            .expect("the manual has a section on reading mesh status")..];
         let manual = &manual[..manual[4..].find("\n## ").unwrap_or(manual.len() - 4) + 4];
-        for (name, text) in [("`mesh status --help`", help.as_str()), ("docs/cli.md", manual)] {
-            for line in ["identity", "mesh", "addrs", "relay", "peers", "remote", "kx=", "rtt=", "--json", "unidentified"] {
-                assert!(text.contains(line), "{name} does not explain {line:?}:\n{text}");
+        for (name, text) in [
+            ("`mesh status --help`", help.as_str()),
+            ("docs/cli.md", manual),
+        ] {
+            for line in [
+                "identity",
+                "mesh",
+                "addrs",
+                "relay",
+                "peers",
+                "remote",
+                "kx=",
+                "rtt=",
+                "--json",
+                "unidentified",
+            ] {
+                assert!(
+                    text.contains(line),
+                    "{name} does not explain {line:?}:\n{text}"
+                );
             }
             assert!(
                 text.contains("listens only on that address"),
                 "{name} does not say what naming an address in mesh.listen costs:\n{text}"
             );
-            let words: std::collections::BTreeSet<&str> =
-                text.split(|c: char| !(c.is_ascii_lowercase() || c == '-')).collect();
+            let words: std::collections::BTreeSet<&str> = text
+                .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                .collect();
             for state in &states {
-                assert!(words.contains(state.as_str()), "{name} does not explain the state {state:?}:\n{text}");
+                assert!(
+                    words.contains(state.as_str()),
+                    "{name} does not explain the state {state:?}:\n{text}"
+                );
             }
         }
     }
@@ -1482,7 +1640,14 @@ mod tests {
             None
         ));
         let none = &Machines::default();
-        assert!(session_matches(&row, None, None, Some("alpha@host"), none, None));
+        assert!(session_matches(
+            &row,
+            None,
+            None,
+            Some("alpha@host"),
+            none,
+            None
+        ));
         assert!(!session_matches(&row, None, None, Some("pha"), none, None));
         assert!(!session_matches(&row, Some("busy"), None, None, none, None));
         let args = ["session", "ls", "--agent", "CODEX", "--json"].map(OsStr::new);
@@ -1577,7 +1742,13 @@ mod tests {
         assert_eq!(resolve_machine("Box.local", &known).unwrap(), "Box.local");
         // 2. Otherwise one match ignoring case and one trailing `.local`,
         // whichever side has it.
-        for arg in ["Minis", "MINIS", "minis.local", "Minis.local", "minis.LOCAL"] {
+        for arg in [
+            "Minis",
+            "MINIS",
+            "minis.local",
+            "Minis.local",
+            "minis.LOCAL",
+        ] {
             assert_eq!(resolve_machine(arg, &known).unwrap(), "minis", "{arg}");
         }
         for arg in ["leaf", "LEAF", "Leaf.local"] {
@@ -1607,8 +1778,14 @@ mod tests {
 
     #[test]
     fn devices_sharing_a_name_are_named_by_their_full_labels() {
-        let known = ["box#aaaaaaaa", "box#bbbbbbbb", "Leaf.local#cccccccc", "minis", "minis#dddddddd"]
-            .map(String::from);
+        let known = [
+            "box#aaaaaaaa",
+            "box#bbbbbbbb",
+            "Leaf.local#cccccccc",
+            "minis",
+            "minis#dddddddd",
+        ]
+        .map(String::from);
         // The bare name of several devices is ambiguous and lists them.
         for arg in ["box", "BOX", "box.local"] {
             assert_eq!(
@@ -1617,17 +1794,29 @@ mod tests {
             );
         }
         // A full label names one device, whatever its case.
-        assert_eq!(resolve_machine("box#aaaaaaaa", &known).unwrap(), "box#aaaaaaaa");
-        assert_eq!(resolve_machine("BOX#BBBBBBBB", &known).unwrap(), "box#bbbbbbbb");
+        assert_eq!(
+            resolve_machine("box#aaaaaaaa", &known).unwrap(),
+            "box#aaaaaaaa"
+        );
+        assert_eq!(
+            resolve_machine("BOX#BBBBBBBB", &known).unwrap(),
+            "box#bbbbbbbb"
+        );
         // The bare name of the only such device names it.
         for arg in ["leaf", "Leaf.local", "LEAF.LOCAL"] {
-            assert_eq!(resolve_machine(arg, &known).unwrap(), "Leaf.local#cccccccc", "{arg}");
+            assert_eq!(
+                resolve_machine(arg, &known).unwrap(),
+                "Leaf.local#cccccccc",
+                "{arg}"
+            );
         }
         // A label that is the whole name comes before the name half of another.
         assert_eq!(resolve_machine("minis", &known).unwrap(), "minis");
         assert_eq!(resolve_machine("Minis.local", &known).unwrap(), "minis");
         // Part of a name is still no match.
-        assert!(resolve_machine("bo", &known).unwrap_err().starts_with("no machine named 'bo'"));
+        assert!(resolve_machine("bo", &known)
+            .unwrap_err()
+            .starts_with("no machine named 'bo'"));
     }
 
     #[test]
@@ -1659,7 +1848,16 @@ mod tests {
         // named by those or by the whole fingerprint.
         let rows = listing["sessions"].as_array().unwrap();
         let shown: Vec<&str> = rows.iter().map(|row| machines.label_of(row)).collect();
-        assert_eq!(shown, ["Castle.local", "Castle.local", "minis", "minis", "cdcdcdcdcdcd"]);
+        assert_eq!(
+            shown,
+            [
+                "Castle.local",
+                "Castle.local",
+                "minis",
+                "minis",
+                "cdcdcdcdcdcd"
+            ]
+        );
         assert_eq!(machines.resolve("cdcdcdcdcdcd").unwrap(), "cdcdcdcdcdcd");
         assert_eq!(machines.resolve(&stranger).unwrap(), stranger);
         assert_eq!(

@@ -252,13 +252,17 @@ Constraints:
 
 - If Herdr is not running, Herdr-backed commands fail with `herdr not available on <machine>`. The daemon does not start Herdr.
 - `session prompt`, `keys`, `read`, `wait` and `rm` fail with `session <id> is not in a herdr pane` when the listed session has no pane.
-- `session add` only starts `pi` or `claude`, and only through Herdr. There is no fallback that spawns those processes itself.
+- `session add` and `workspace add` start `pi`, `claude` or `agy` (Google Antigravity CLI), and only through Herdr. There is no fallback that spawns those processes itself. With `--machine` naming another machine, only `pi` and `claude` are accepted.
+- `agy` does not register as a messaging session. The add command waits about 10 seconds for a registration, then returns the Herdr pane ID. The `session` commands accept that ID; `send` to it fails with `unsupported session harness`.
+- In a folder `agy` has not seen before, it can stop at its question whether to trust the folder. `session add` still succeeds: answer in the Herdr pane, or use `session read` to see the question and `session keys` to send keys to it, both with the returned pane ID.
+- When `session add` or `workspace add` starts an agent, `--name` is also the agent's name in Herdr, for `pi`, `claude` and `agy` alike. Herdr accepts a lowercase letter followed by up to 31 lowercase letters, digits, `-` or `_`, and the name must be unique among its live agents. `pi` and `claude` also get it as their own `--name`, unless the arguments after `--` already set one; `agy` has no such flag.
 - `send` goes through the messaging bridge, not through Herdr, and is not a fallback for `session prompt`.
 
 ```bash
 pi-famulus session list
 pi-famulus session prompt --until idle --timeout 2m pi/my-session "hello"
 pi-famulus workspace add --name demo --cwd /tmp/proj --agent pi
+pi-famulus session add --name demo-agy --cwd /tmp/proj --agent agy -- --mode plan
 ```
 
 ## Idle subscriptions
