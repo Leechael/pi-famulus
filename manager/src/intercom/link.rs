@@ -103,12 +103,16 @@ impl Receipts {
             made_ms: now,
             sent: None,
         };
-        if let Some(kept) = held.iter_mut().find(|kept| kept.of_same(&made)) {
+        if let Some(index) = held.iter().position(|kept| kept.of_same(&made)) {
+            let kept = &held[index];
             // The sender takes no status that is behind the one it has, and
             // keeps the first final status it is shown.
             let another_final = kept.is_final() && kept.status() != made.status();
             if made.rank() >= kept.rank() && !another_final {
-                *kept = made;
+                // Replay in the order statuses were made, even if a ping
+                // already confirmed some of the earlier deliveries.
+                held.remove(index);
+                held.push_back(made);
             }
             return None;
         }

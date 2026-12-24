@@ -9393,6 +9393,42 @@ mod tests {
         }
     }
 
+    // Regression: a ping confirmed only the first delivery. Replacing the
+    // second delivery in place used to put its read ahead of the first.
+    #[tokio::test]
+    async fn read_receipts_replay_in_order_across_a_ping_between_deliveries() {
+        let (mut rt, local, temp) = root_runtime();
+        let mut link = Played::start(&mut rt, local.clone()).await;
+        owe(&rt, "one", "delivered").await;
+        assert_eq!(written_receipts(&mut link.out, "one").await.len(), 1);
+        let ping = link.pinged().await;
+        link.answered(ping).await;
+        owe(&rt, "two", "delivered").await;
+        assert_eq!(written_receipts(&mut link.out, "two").await.len(), 1);
+        drop(link.peer);
+        link.driver.await.unwrap();
+
+        for message in ["one", "two", "last"] {
+            owe(&rt, message, "read").await;
+        }
+        up_as(&rt, 2);
+        let (task, mut out) = drive_test_generation(
+            &rt,
+            local,
+            new_work(&rt),
+            2,
+            futures_util::stream::pending(),
+        );
+        let written = written_receipts(&mut out, "last").await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+        assert_eq!(
+            written,
+            ["one", "two", "last"].map(|id| (id.to_string(), "read".to_string()))
+        );
+    }
+
     #[tokio::test]
     async fn a_receipt_is_written_again_unless_its_connection_answered_a_ping_after_it() {
         let (mut rt, local, temp) = root_runtime();
