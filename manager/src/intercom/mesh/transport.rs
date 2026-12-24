@@ -8374,45 +8374,124 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
-    // The waits for the sender's session are on tokio's clock: paused, it
+    // The wait for the sender's session is on tokio's clock: paused, it
     // moves on only when nothing else is left to do.
     #[tokio::test(start_paused = true)]
-    async fn receipts_that_the_senders_session_does_not_take_in_time_are_counted() {
+    async fn a_receipt_that_a_pi_senders_session_does_not_confirm_in_time_is_counted() {
         use super::json;
         let rt = runtime();
-        // A Pi session that takes the receipt and never says it wrote it,
-        // and a Claude session behind a link that takes no more.
+        // A Pi session that takes the receipt and never says it wrote it.
         let _stalled = add_session(&rt, "pi/sender");
-        let (told, _unread) = tokio::sync::mpsc::channel(1);
-        told.try_send(json!({"type":"earlier"}).into())
-            .unwrap_or_else(|_| panic!("fill the link"));
         {
             let mut state = rt.state.lock().unwrap();
-            let now = rt.clock.now_ms();
-            for (message, origin) in [("to-pi", "pi/sender"), ("to-claude", "claude/sender")] {
-                state
-                    .admit(message, origin, "pi/target", true, now)
-                    .unwrap();
-                let delivery = state.messages.get_mut(message).unwrap();
-                delivery.outbound_link = Some(TEST_LINK);
-            }
-            state.messages.get_mut("to-claude").unwrap().reply_link = Some(TEST_LINK);
-            state.links.insert(TEST_LINK).connection.writer = Some(told);
+            state
+                .admit("to-pi", "pi/sender", "pi/target", true, rt.clock.now_ms())
+                .unwrap();
+            state.messages.get_mut("to-pi").unwrap().outbound_link = Some(TEST_LINK);
         }
-        for (message, dropped) in [
-            ("to-pi", dropped_receipts(&[("localWriteFailed", 1)])),
-            (
-                "to-claude",
-                dropped_receipts(&[("localWriteFailed", 1), ("nativeTimeout", 1)]),
-            ),
-        ] {
-            let receipt = json!({"message_id":message,"from":"pi/target","status":"read"});
-            super::handle_mesh_receipt(&rt, TEST_LINK, &receipt).await;
-            assert_eq!(
-                rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
-                dropped
+        let receipt = json!({"message_id":"to-pi","from":"pi/target","status":"read"});
+        super::handle_mesh_receipt(&rt, TEST_LINK, &receipt).await;
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+            dropped_receipts(&[("localWriteFailed", 1)])
+        );
+    }
+
+    /// What is kept of the message `to-claude` for passing its status on:
+    /// the status, whether the session of its sender is still owed it,
+    /// whether it is being passed on now, and when it is next due.
+    fn owed_to_claude(rt: &Shared) -> (String, bool, bool, u64) {
+        let state = rt.state.lock().unwrap();
+        let delivery = &state.messages["to-claude"];
+        (
+            delivery.status.clone(),
+            state.active("to-claude"),
+            delivery.forwarding,
+            delivery.retry_at,
+        )
+    }
+
+    // A receipt for a Claude sender goes the way it does outside tests. The
+    // message is recorded as a send of the session's own to another device
+    // is: no link to answer on, and no reply address, which a send through
+    // the MCP tool or the CLI does not bring. `delivered` is a status the
+    // adapter writes to the session. For that it needs the reply alias of
+    // the target, and it waits up to 2 s for the aliases to come up: here
+    // they never do, and the wait outlasts the second a receipt is given.
+    // The write to the session's socket is not reached. A stall of that
+    // write is not staged: the adapter opens a connection for each frame,
+    // and a local socket takes a frame this small whether it is read or
+    // not.
+    //
+    // The waits of the adapter are on tokio's clock: paused, it moves on
+    // only when nothing else is left to do. The retry is due on the clock
+    // of the runtime, which only the test moves.
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_that_the_adapter_of_a_claude_sender_does_not_write_in_time_is_counted_and_passed_on_again(
+    ) {
+        use super::json;
+        // What the paused clock of tokio does with a wait: it ends once all
+        // that can run has run.
+        async fn all_else_has_run() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut rt = runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock;
+        let sent_at = rt.clock.now_ms();
+        {
+            let mut state = rt.state.lock().unwrap();
+            state
+                .admit("to-claude", "claude/sender", "pi/target", true, sent_at)
+                .unwrap();
+            let delivery = state.messages.get_mut("to-claude").unwrap();
+            delivery.outbound_link = Some(TEST_LINK);
+            delivery.origin_endpoint = Some(json!({"id":"claude/sender","harness":"claude"}));
+            assert!(
+                delivery.remote_native && delivery.reply_link.is_none(),
+                "not what a send of a Claude session to another device is recorded as"
             );
         }
+        let receipt = json!({"message_id":"to-claude","from":"pi/target","status":"delivered"});
+        super::handle_mesh_receipt(&rt, TEST_LINK, &receipt).await;
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+            dropped_receipts(&[("nativeTimeout", 1)])
+        );
+        // The session is still owed the status, and it is due again in a
+        // second.
+        assert_eq!(
+            owed_to_claude(&rt),
+            ("delivered".to_string(), true, false, sent_at + 1_000)
+        );
+        let maintenance = tokio::spawn({
+            let rt = rt.clone();
+            async move { rt.maintenance().await }
+        });
+        all_else_has_run().await;
+        assert!(
+            !owed_to_claude(&rt).2,
+            "the status was passed on again before it was due"
+        );
+        // That second passes. Maintenance hands the status to the adapter
+        // again, which waits for the reply alias as before.
+        rt.clock.manual().unwrap().advance(1_000);
+        all_else_has_run().await;
+        assert_eq!(
+            owed_to_claude(&rt),
+            ("delivered".to_string(), true, true, sent_at + 1_000),
+            "maintenance did not pass on again a status the adapter was late with"
+        );
+        // The adapter gives up its wait, and the status is due once more,
+        // later than the first time.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            owed_to_claude(&rt),
+            ("delivered".to_string(), true, false, sent_at + 3_000)
+        );
+        rt.closing.send_replace(true);
+        maintenance.await.unwrap();
     }
 
     #[tokio::test]
