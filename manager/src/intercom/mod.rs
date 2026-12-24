@@ -706,13 +706,26 @@ impl Runtime {
             let last_seen_ms = recorded.and_then(|r| {
                 r.last_connected_ms.or_else(|| r.addresses.first().map(|a| a.last_seen_ms))
             });
-            let remote_count = if p.name.is_empty() {
+            // An address that has not answered carries the name the peer
+            // book has for the device it lists the address for. The device
+            // may have been renamed since: its own rows say what it is
+            // called now.
+            let renamed = recorded
+                .filter(|r| p.fingerprint.is_empty() && !p.name.is_empty() && !r.fingerprint.is_empty())
+                .and_then(|r| {
+                    let of_device = |row: &&mesh::transport::PeerLive| {
+                        !row.name.is_empty() && row.fingerprint.eq_ignore_ascii_case(&r.fingerprint)
+                    };
+                    peers_live.iter().find(of_device)
+                });
+            let name = renamed.map_or(&p.name, |row| &row.name);
+            let remote_count = if name.is_empty() {
                 0
             } else {
-                remote_counts.get(&p.name).copied().unwrap_or(0)
+                remote_counts.get(name).copied().unwrap_or(0)
             };
             peers.push(crate::proto::PeerDetailStatus {
-                name: p.name.clone(),
+                name: name.clone(),
                 fingerprint: p.fingerprint.clone(),
                 address: p.address.clone(),
                 all_addrs,

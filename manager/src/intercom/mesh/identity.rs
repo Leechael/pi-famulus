@@ -558,6 +558,8 @@ pub struct LoadedMesh {
     pub kind: CredentialKind,
     pub dir: PathBuf,
     pub root: Option<RootAuthority>,
+    /// The peer hints of the invite this device joined with; none on a root.
+    pub invite_peers: Vec<String>,
 }
 
 impl std::fmt::Debug for LoadedMesh {
@@ -698,7 +700,6 @@ struct StoredTrust {
     version: u8,
     root_spki: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[allow(dead_code)]
     peers: Vec<String>,
 }
 
@@ -1056,6 +1057,43 @@ impl RootAuthority {
         }
     }
 
+    /// Give a registered device another name. `query` is a member name or a
+    /// fingerprint. Returns the device's fingerprint and its former name.
+    /// Every credential issued to the device from now on carries the new
+    /// name; the one it holds keeps the former name until it is replaced.
+    pub fn rename_member(&mut self, query: &str, name: &str) -> Result<(String, String), String> {
+        if let Some(fault) = device_name_fault(name) {
+            return Err(fault.into());
+        }
+        let wanted = self.resolve_member_fingerprint(query)?;
+        let _lock = RegistryLock::acquire(&self.dir).map_err(|e| e.to_string())?;
+        ensure_no_transfer_in_progress(&self.dir).map_err(|e| e.to_string())?;
+        self.reload_registry().map_err(|e| e.to_string())?;
+        let members = &self.registry.members;
+        let index = members
+            .iter()
+            .position(|member| {
+                hex_decode(&member.spki).is_some_and(|spki| fingerprint(&spki) == wanted)
+            })
+            .ok_or_else(|| {
+                format!("unknown device {query:?}; pass a member name or 64-hex fingerprint")
+            })?;
+        let short = &wanted[..12];
+        let former = members[index].name.clone();
+        // An earlier version stored any name a device joined under: it is
+        // printed without anything that could redraw a terminal.
+        let shown = super::transport::sanitise_peer_name(&former);
+        if hex_decode(&members[index].spki).is_some_and(|spki| self.registry.device_revoked(&spki)) {
+            return Err(format!("device {short} ({shown}) is revoked"));
+        }
+        if former == name {
+            return Err(format!("device {short} is already named {shown}"));
+        }
+        self.registry.members[index].name = name.to_string();
+        self.persist_registry().map_err(|e| e.to_string())?;
+        Ok((wanted, former))
+    }
+
     pub fn revoke(&mut self, device_spki: &[u8]) -> Result<(), IdentityError> {
         raw_from_spki(device_spki).ok_or(IdentityError::Malformed)?;
         self.revoke_fingerprint(&fingerprint(device_spki))
@@ -1122,6 +1160,14 @@ impl RootAuthority {
         .map_err(|_| IdentityError::Malformed)?;
         validate_registry(&registry, &self.spki)?;
         Ok(registry.device_revoked(device_spki))
+    }
+
+    /// The name the registry holds for a device, unless it is revoked.
+    pub fn member_name(&self, device_spki: &[u8]) -> Option<String> {
+        self.list()
+            .into_iter()
+            .find(|member| member.spki == device_spki)
+            .map(|member| member.name)
     }
 
     pub fn list(&self) -> Vec<MemberInfo> {
@@ -1433,8 +1479,8 @@ pub fn load_mesh(dir: &Path) -> MeshIdentity {
         } else {
             None
         };
-        let root_spki = if let Some(root) = &root {
-            root.root_spki().to_vec()
+        let (root_spki, invite_peers) = if let Some(root) = &root {
+            (root.root_spki().to_vec(), Vec::new())
         } else {
             let trust: StoredTrust = serde_json::from_slice(
                 &std::fs::read(dir.join(TRUST_FILE)).map_err(|_| IdentityError::Io)?,
@@ -1443,7 +1489,10 @@ pub fn load_mesh(dir: &Path) -> MeshIdentity {
             if trust.version != 1 {
                 return Err(IdentityError::Malformed);
             }
-            hex_decode(&trust.root_spki).ok_or(IdentityError::Malformed)?
+            (
+                hex_decode(&trust.root_spki).ok_or(IdentityError::Malformed)?,
+                trust.peers,
+            )
         };
         Ok(LoadedMesh {
             device,
@@ -1454,6 +1503,7 @@ pub fn load_mesh(dir: &Path) -> MeshIdentity {
             kind,
             dir: dir.to_path_buf(),
             root,
+            invite_peers,
         })
     })();
     match load {
@@ -1562,6 +1612,12 @@ pub(super) fn store_latest_issued(
 pub(super) fn issued_member_expiry(presented: &[u8]) -> Option<u64> {
     let (_, statement) = parse_member_bundle(presented).ok()?;
     Some(parse_member(&statement.payload).ok()?.not_after)
+}
+
+/// The device name a Member credential carries.
+pub(super) fn issued_member_name(presented: &[u8]) -> Option<String> {
+    let (_, statement) = parse_member_bundle(presented).ok()?;
+    Some(parse_member(&statement.payload).ok()?.device_name)
 }
 
 fn remove_issued_under_lock(
@@ -3839,6 +3895,45 @@ mod tests {
         std::fs::remove_dir_all(first_dir).unwrap();
         std::fs::remove_dir_all(second_dir).unwrap();
         std::fs::remove_dir_all(expiring_dir).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_device_is_issued_credentials_under_its_new_name() {
+        let now = 30_000_000;
+        let dir = temp_dir("rename-root");
+        let mut mesh = RootAuthority::init(&dir, "founder", now, 100_000).unwrap();
+        let spki = mesh.device.spki().to_vec();
+        let fp = fingerprint(&spki);
+        let held = mesh.credential.as_bytes();
+        assert_eq!(issued_member_name(held).as_deref(), Some("founder"));
+
+        // A name is matched without regard to case.
+        assert_eq!(
+            mesh.authority.rename_member("FOUNDER", "elder"),
+            Ok((fp.clone(), "founder".to_string()))
+        );
+        assert_eq!(mesh.authority.member_name(&spki).as_deref(), Some("elder"));
+        let reloaded = RootAuthority::load(&dir).unwrap();
+        assert_eq!(reloaded.member_name(&spki).as_deref(), Some("elder"));
+        // The credential the device holds is as it was; the next ones are
+        // issued under the new name.
+        assert_eq!(issued_member_name(held).as_deref(), Some("founder"));
+        let renewed = mesh.authority.renew(held, &spki, now + 1, 100_000).unwrap();
+        assert_eq!(issued_member_name(renewed.as_bytes()).as_deref(), Some("elder"));
+        let issued = mesh.authority.issue_for(&spki, now + 2, 100_000).unwrap();
+        let verified = verify(mesh.authority.root_spki(), Some(issued.as_bytes()), &spki, now + 2);
+        assert_eq!(verified.unwrap().name, "elder");
+
+        for (name, refusal) in [("elder", "is already named elder"), ("", "must not be empty")] {
+            let error = mesh.authority.rename_member(&fp, name).unwrap_err();
+            assert!(error.contains(refusal), "{error}");
+        }
+        mesh.authority.revoke_fingerprint(&fp).unwrap();
+        let error = mesh.authority.rename_member(&fp, "ghost").unwrap_err();
+        assert!(error.contains("(elder) is revoked"), "{error}");
+        assert_eq!(mesh.authority.member_name(&spki), None);
+        assert!(RootAuthority::load(&dir).unwrap().list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

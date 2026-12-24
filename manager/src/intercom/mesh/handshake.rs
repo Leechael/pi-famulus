@@ -225,8 +225,18 @@ impl LocalIdentity {
         &self.root_spki
     }
 
+    /// On the root, the name its registry held for this device when this
+    /// identity was loaded.
+    pub(super) fn registry_name(&self) -> Option<String> {
+        self.root_authority.as_ref()?.member_name(self.device.spki())
+    }
+
     pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
         let mut next = self.clone();
+        // The root renames a device by issuing it a credential under the new name.
+        if let Some(name) = identity::issued_member_name(&presentation) {
+            next.name = name;
+        }
         next.presentation = presentation;
         next.endpoint_manifest = Arc::new(Mutex::new(None));
         Arc::new(next)
