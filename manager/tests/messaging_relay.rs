@@ -1122,16 +1122,21 @@ fn mesh_reconnect_in_a_home_without_the_bridge_says_another_home_runs_it() {
 // ---------------------------------------------------------------------------
 
 /// One row of a daemon's network status: the address `address` of the device
-/// `fingerprint`, which the peer book calls `name` and has at `recorded`.
+/// `fingerprint`, which the peer book calls `name` and has at `recorded`. A
+/// row in `backoff` says when the address is tried again.
 fn peer_row(name: &str, fingerprint: &str, address: &str, state: &str, recorded: &[&str]) -> Value {
     let recorded: Vec<Value> = recorded
         .iter()
         .map(|addr| json!({"addr": addr, "source": "handshake", "last_seen_ms": 1}))
         .collect();
-    json!({
+    let mut row = json!({
         "name": name, "fingerprint": fingerprint, "address": address, "all_addrs": recorded,
         "source": "config", "state": state, "pinned": !fingerprint.is_empty(), "configured": true,
-    })
+    });
+    if state == "backoff" {
+        row["retry_at_ms"] = json!(30_000);
+    }
+    row
 }
 
 /// What `mesh status` says of its peers and what `mesh reconnect` prints for

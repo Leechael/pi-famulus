@@ -6937,6 +6937,8 @@ fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
     // reconnect is asked for.
     leaf.let_pass(40_000);
     manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
+    let (ok, stdout, stderr) = run_cli(&leaf, &["mesh", "reconnect"]);
+    assert!(!ok && stderr.contains("nothing to reconnect: no mesh peer to dial"), "{stdout}{stderr}");
     leaf.let_pass(5_000);
     assert_eq!(failed_dials(&leaf, &addr), 1, "the address was tried again:\n{}", leaf.manager_log());
     assert!(refused(&mesh_status_rows(&leaf)), "{:?}", mesh_status_rows(&leaf));

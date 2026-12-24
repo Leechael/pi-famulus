@@ -336,10 +336,14 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
 /// one device as `mesh status` and `top` list them (`devices`), however many
 /// rows it has. Those that nothing dials are left out: a device has to have
 /// a row with a link or an address, other than this machine's own address
-/// (`self`). One with neither can only come back by itself.
+/// (`self`) and one that is not tried again, because its key gives no pin
+/// (`backoff` without a time to retry at). Asking for a reconnect does
+/// nothing for a device without such a row.
 fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
-    let dialled = |row: &&PeerDetailStatus| {
-        row.state != "self" && (row.state.starts_with("connected") || !row.address.is_empty())
+    let dialled = |row: &&PeerDetailStatus| match row.state.as_str() {
+        "self" => false,
+        "backoff" if row.retry_at_ms.is_none() => false,
+        state => state.starts_with("connected") || !row.address.is_empty(),
     };
     let peers: Vec<_> = crate::intercom::mesh::devices::devices(rows)
         .into_iter()
@@ -1381,18 +1385,21 @@ mod reconnect_tests {
         })
     }
 
+    /// The row of an address. One in `backoff` says when it is tried again.
+    fn row(fingerprint: &str, address: &str, state: &str) -> PeerDetailStatus {
+        PeerDetailStatus {
+            fingerprint: fingerprint.into(),
+            address: address.into(),
+            state: state.into(),
+            retry_at_ms: (state == "backoff").then_some(30_000),
+            ..Default::default()
+        }
+    }
+
     /// What a reconnect reports for a daemon that lists one row per
     /// `(fingerprint, address, state)` and has `relay` for its relay.
     fn line(rows: &[(&str, &str, &str)], relay: Option<RelayDetailStatus>) -> Result<String, String> {
-        let peers = rows
-            .iter()
-            .map(|(fingerprint, address, state)| PeerDetailStatus {
-                fingerprint: fingerprint.to_string(),
-                address: address.to_string(),
-                state: state.to_string(),
-                ..Default::default()
-            })
-            .collect();
+        let peers = rows.iter().map(|(fingerprint, address, state)| row(fingerprint, address, state)).collect();
         reconnect_summary(Some(&NetworkStatusOk { peers, relay, ..Default::default() }))
     }
 
@@ -1434,14 +1441,11 @@ mod reconnect_tests {
     #[test]
     fn a_configured_address_counts_with_the_device_recorded_at_it() {
         let row = |fingerprint: &str, address: &str, state: &str| PeerDetailStatus {
-            fingerprint: fingerprint.into(),
-            address: address.into(),
-            state: state.into(),
             all_addrs: ["10.0.0.2:7447", "192.168.1.2:7447"]
                 .iter()
                 .map(|addr| PeerAddrInfo { addr: addr.to_string(), source: "handshake".into(), last_seen_ms: 1 })
                 .collect(),
-            ..Default::default()
+            ..row(fingerprint, address, state)
         };
         let peers = vec![row("", "10.0.0.2:7447", "backoff"), row("aa", "192.168.1.2:7447", "connected-outbound")];
         assert_eq!(
@@ -1475,14 +1479,11 @@ mod reconnect_tests {
         let recorded = ["10.0.0.1:7447", "10.0.0.2:7447"];
         let row = |name: &str, fingerprint: &str, address: &str, state: &str| PeerDetailStatus {
             name: name.into(),
-            fingerprint: fingerprint.into(),
-            address: address.into(),
-            state: state.into(),
             all_addrs: recorded
                 .iter()
                 .map(|addr| PeerAddrInfo { addr: addr.to_string(), source: "handshake".into(), last_seen_ms: 1 })
                 .collect(),
-            ..Default::default()
+            ..row(fingerprint, address, state)
         };
         // What `mesh status` says of the rows, and what a reconnect says.
         let both = |peers: Vec<PeerDetailStatus>| {
@@ -1534,6 +1535,24 @@ mod reconnect_tests {
         assert_eq!(line(&[gone], None).unwrap_err(), NOTHING);
         assert_eq!(
             line(&[own, gone, ("bb", "10.0.0.3:7447", "backoff")], None).unwrap(),
+            "reconnect requested for 1 mesh peer (0 connected)"
+        );
+        // An address whose key gives no pin: its dialer has stopped, and the
+        // row does not say when it is tried again.
+        let no_pin = |fingerprint: &str| PeerDetailStatus {
+            pinned: true,
+            retry_at_ms: None,
+            ..row(fingerprint, "10.0.0.4:7447", "backoff")
+        };
+        let asked = |peers| reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() }));
+        assert_eq!(asked(vec![no_pin("zz")]).unwrap_err(), NOTHING);
+        assert_eq!(
+            asked(vec![no_pin("zz"), row("bb", "10.0.0.3:7447", "backoff")]).unwrap(),
+            "reconnect requested for 1 mesh peer (0 connected)"
+        );
+        // A device that is dialled at another of its addresses still counts.
+        assert_eq!(
+            asked(vec![no_pin("bb"), row("bb", "10.0.0.3:7447", "connecting")]).unwrap(),
             "reconnect requested for 1 mesh peer (0 connected)"
         );
     }
