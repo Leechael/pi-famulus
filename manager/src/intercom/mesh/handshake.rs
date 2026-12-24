@@ -216,12 +216,27 @@ impl LocalIdentity {
         &self.name
     }
 
+    /// The credential this identity presents.
+    pub(super) fn presentation(&self) -> &[u8] {
+        &self.presentation
+    }
+
     pub fn root_spki(&self) -> &[u8] {
         &self.root_spki
     }
 
+    /// On the root, the name its registry held for this device when this
+    /// identity was loaded.
+    pub(super) fn registry_name(&self) -> Option<String> {
+        self.root_authority.as_ref()?.member_name(self.device.spki())
+    }
+
     pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
         let mut next = self.clone();
+        // The root renames a device by issuing it a credential under the new name.
+        if let Some(name) = identity::issued_member_name(&presentation) {
+            next.name = name;
+        }
         next.presentation = presentation;
         next.endpoint_manifest = Arc::new(Mutex::new(None));
         Arc::new(next)
@@ -4022,6 +4037,25 @@ mod tests {
             name: &identity.name,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_hello_under_the_longest_device_name_is_a_tenth_of_what_a_hello_may_be() {
+        // Every byte of the name is one that JSON writes as two.
+        let name = "\"".repeat(identity::MAX_DEVICE_NAME_BYTES);
+        let root_dir = TempDir::new("longest-name-root");
+        let member_dir = TempDir::new("longest-name-member");
+        let mut mesh = RootAuthority::init(&root_dir.0, &name, 1_000, 100_000).unwrap();
+        let token = mesh.authority.create_invite(1_000, 50_000, Vec::new()).unwrap();
+        // The credential of an invite is the longest a device presents.
+        join_local(&member_dir.0, token.expose_secret(), &name, 1_000).unwrap();
+        for dir in [&root_dir.0, &member_dir.0] {
+            let identity::MeshIdentity::Ready(loaded) = identity::load_mesh(dir) else {
+                panic!("no identity in {}", dir.display());
+            };
+            let hello = hello_json(&LocalIdentity::from_loaded(*loaded));
+            assert!(hello.len() <= HELLO_MAX_BYTES / 10, "{} bytes", hello.len());
+        }
     }
 
     fn ready_json() -> String {

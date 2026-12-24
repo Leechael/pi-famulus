@@ -302,6 +302,13 @@ pub enum MeshCommand {
         #[usage(long = "yes")]
         yes: bool,
     },
+    /// Rename a device, or this machine when only a name is given (root only).
+    Rename {
+        /// The device, by name or fingerprint. Alone, the new name of this machine.
+        device: String,
+        /// The new name of the device.
+        name: Option<String>,
+    },
     /// Revoke a device (name or fingerprint) or an invite id (root only).
     /// Other members may accept that device until its credential expires (7 days by default).
     Revoke {
@@ -505,6 +512,14 @@ async fn run_mesh(home: &std::path::Path, cfg: &Config, action: MeshCommand) -> 
         MeshCommand::DemoteRoot { yes } => {
             should_reload = true;
             super::mesh::commands::demote_root(cfg, yes, now_ms)?
+        }
+        MeshCommand::Rename { device, name } => {
+            // A single argument is the new name of this machine.
+            let (device, name) = match name {
+                Some(name) => (Some(device), name),
+                None => (None, device),
+            };
+            super::mesh::commands::rename(cfg, device.as_deref(), &name)?
         }
         MeshCommand::Revoke { device, invite } => {
             super::mesh::commands::revoke(cfg, device.as_deref(), invite.as_deref())?
@@ -1064,6 +1079,13 @@ fn machine_arg(action: &mut Command) -> Option<&mut Option<String>> {
     }
 }
 
+/// A machine name as `--machine` compares it when no label is spelled
+/// exactly so: without regard to case or to one trailing `.local`.
+pub(in crate::intercom) fn fold_machine_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    name.strip_suffix(".local").map(str::to_string).unwrap_or(name)
+}
+
 /// The machine `arg` names among `known` labels: the label spelled exactly
 /// so, else the only one that matches once case and one trailing `.local`
 /// are ignored on both sides. Devices that share a name are labelled
@@ -1072,10 +1094,7 @@ fn resolve_machine(arg: &str, known: &[String]) -> Result<String, String> {
     if known.iter().any(|label| label == arg) {
         return Ok(arg.into());
     }
-    let fold = |name: &str| {
-        let name = name.to_lowercase();
-        name.strip_suffix(".local").map(str::to_string).unwrap_or(name)
-    };
+    let fold = fold_machine_name;
     let mut labels: Vec<&str> = known.iter().map(String::as_str).collect();
     labels.sort_by_key(|label| (label.to_lowercase(), *label));
     labels.dedup();

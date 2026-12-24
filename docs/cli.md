@@ -93,12 +93,44 @@ pi-famulus mesh export-root <path|'-'> [--passphrase-file FILE] [--demote]
 pi-famulus mesh import-root <path|'-'> [--passphrase-file FILE]
 pi-famulus mesh transfer-root <peer>            # live 2-phase root transfer over mTLS
 pi-famulus mesh demote-root --yes               # demote local root to member (preserves trust)
+pi-famulus mesh rename [<name|fingerprint>] <new-name>   # root only; with one argument, this machine
 pi-famulus mesh revoke <name|fingerprint>
 pi-famulus mesh revoke --invite <id>
 pi-famulus mesh leave --yes [--forget-root] [--force]
 ```
 
+An address, for `mesh peers add` and in the invite that `mesh join` reads, is a host and a port: an IPv4 address (`192.168.1.5:7447`), an IPv6 address in brackets or without them (`[fd7a::1]:7447`, `fd7a::1:7447`, and `fe80::1%en0:7447` for a link-local address with its interface; in brackets the interface has to be given as a number), or a host name of ASCII letters, digits, hyphens and underscores (`castle.local:7447`). `mesh peers add` refuses anything else. `mesh join` leaves such an entry of an invite out and says how many it left out.
+
 Passphrases are read from the TTY without echo, from stdin, or from `--passphrase-file`. Export refuses passphrases shorter than 12 characters and never writes into the identity directory. Passing `--demote` to `export-root` (or running `demote-root --yes` separately) demotes the local root to a regular mesh member while preserving its device key and `mesh-trust.json`; for live clusters, `transfer-root <peer>` performs a two-phase transfer over mTLS (promoting the peer before demoting the local root) and requires the daemon to be running. If `transfer-root` times out or fails after sending, run `pi-famulus mesh status --json` on both nodes first to check `mesh.is_root` and `mesh.mesh_id`; if the target already holds root, run `pi-famulus mesh demote-root --yes` on the old root instead of retrying against a different peer. `mesh status` displays the negotiated TLS key-exchange group (`kx`, e.g. `X25519MLKEM768` or `X25519`) and measured Ping/Pong latency (`rtt`, `<1ms` or `Nms`) for the relay and each live peer (`tls_kx` and `rtt_ms` in `--json`). Revocation is immediate at the root; other members do not receive revocation notices and may accept the device until its current credential expires (7 days by default), while later renewal bundles omit it.
+
+### Device names
+
+A device has one name in its mesh. `mesh status` shows it for this machine (`identity:`) and for each peer, `agents` and `pi-famulus top` show it as the machine of a session, and `--machine` takes it. The device gets the name when its machine runs `mesh init` or `mesh join`: `--name`, else `messaging.name`, else the hostname without one trailing `.local` (`Cube.local` gives `Cube`). The name is part of the credential the root signs for the device, so only the root can change it. A name is 1 to 255 bytes long and holds no control characters or line breaks: `mesh init`, `mesh join` and `mesh rename` refuse any other, and a root does not admit a device that asks to join under one. A machine shows the first 64 characters of a name.
+
+`pi-famulus mesh rename <device> <new-name>`, run on the root, renames a device. `<device>` is its current name (case is ignored) or its fingerprint, either in full or as many leading characters as tell it apart, such as the 12 that `mesh status` and `mesh peers ls` show. With one argument, `pi-famulus mesh rename <new-name>` renames the root itself. On any other machine the command changes nothing and prints the command to run on the root, with its arguments quoted for a POSIX shell.
+
+```bash
+pi-famulus mesh rename leaf.local leaf     # on the root
+```
+
+The root writes the new name to its registry and prints `renamed <fingerprint> from <old> to <new>`. The rest is done by the root's daemon:
+
+- It reads the registry again within a moment, which re-opens its links as `mesh invite` and `mesh revoke` do. On the new link it issues the device a credential under the new name, as it does for a renewal. The device stores it and shows it to every machine it is linked to, and each of them calls the device by the new name from then on, without reconnecting. This takes a few seconds.
+- A renamed root issues its own credential before it re-opens its links, so its peers see the new name as they reconnect.
+- A device that is offline, or has no link to the root, is issued the credential in the root's next renewal round, which comes within a minute. The root sends it to the machines it is linked to, and they pass it on to theirs. A machine that holds it shows the device under the new name: at once on a link to the device that is open, and otherwise as soon as the device links to it. The device itself takes the name when the credential reaches it: on its next link to the root, or from a machine it is linked to while the credential is being passed on. One that reaches the root only through a relay gets it with its next renewal, within three and a half days.
+- A rename made while the root's daemon is stopped takes effect when the daemon starts.
+
+The device's sessions follow it: `agents` lists them under the new name and `--machine <new-name>` selects them, while the old name is no longer a known machine. (`--machine leaf.local` still finds a device renamed to `leaf`, by rule 2 of the `--machine` rules.) `mesh peers ls` goes on showing the name a device had when it last opened a link to this machine.
+
+A name that another device has is accepted, as it is by `mesh join`, and the command prints a note. A machine that is linked to both devices labels each `name#` plus the first 8 characters of its fingerprint. Each of the two shows the other under the plain name, and `--machine <name>` typed on either selects the other; its own sessions then answer to its `name@host` identity. The note also comes when the new name differs from another device's only in case or in one trailing `.local`: `--machine` ignores both, so only the exact spelling tells such names apart.
+
+The command fails and changes nothing when no device fits `<device>`, when more than one does (it lists them with their fingerprints; pass one of those), when the device already has the name, when it is revoked, and when the new name is empty, longer than 255 bytes or holds a control character or line break.
+
+A renamed device still holds the credential it had before, and that one stays valid until it expires, at most seven days after it was issued. A machine names a device after the newest credential it holds for it. The root goes by its registry, also for a member it has no link to. Any other machine holds the credentials the root has issued since that machine's daemon started, as far as they have reached it, and shows the new name whichever credential the device presents. A machine that does not hold the later credential shows the name in the one the device presents. A machine other than the root lists a device it has no link to under the name it has on record for it, until that device links to it. A device that presents its earlier credential, which takes a state directory restored from a backup or modified software, is therefore shown there under its former name, until that credential expires or the later one arrives. A name in `mesh status` is not proof of which device it is when another device had that name within the last seven days: compare the fingerprint, which `mesh status --json` and `mesh peers ls` show.
+
+A machine that runs an older version goes on showing a renamed peer under its old name until its link to that peer is next opened. A renamed device that runs an older version takes the new credential all the same, but shows `messaging.name` on the `identity:` line of its own `mesh status`.
+
+A device that runs an older version does not check the name it joins under. If that name breaks the rule above, its `mesh join` still reports success, but the root does not admit it: `mesh status` on the device never shows a connected peer, and nothing there says why. The root's log (`pi-famulus log` on the root) has a line `intercom mesh: root refused mesh admission of <fingerprint>: <reason>`, with the device's fingerprint and the part of the rule the name breaks. The invite is not used up. On the device, run `pi-famulus mesh leave --yes` and then `pi-famulus mesh join --name <name>` with the same invite, before it expires.
 
 ### Two-step LAN walkthrough
 

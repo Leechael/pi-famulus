@@ -148,10 +148,7 @@ impl MeshLive {
     /// This device's label as its mesh peers show it; empty outside a mesh.
     pub(in crate::intercom) fn local_label(&self) -> String {
         let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
-        local.map_or_else(String::new, |local| {
-            let name = sanitise_label(local.name());
-            if name.is_empty() { fingerprint(local.device_spki())[..8].to_string() } else { name }
-        })
+        local.map_or_else(String::new, |local| device_label(local.name(), local.device_spki()))
     }
 
     fn allocate_generation(&mut self) -> u64 {
@@ -328,6 +325,8 @@ fn set_inactive(rt: &Shared, reason: &str) {
     state.mesh.reason = reason.into();
     state.mesh.listener = "unbound".into();
     state.mesh.live_sockets = 0;
+    // The machine takes no part in a mesh now, and is no longer named by one.
+    state.mesh.live_identity = None;
     links_ended(&mut state.mesh.peers, None);
 }
 
@@ -361,6 +360,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     let own_fp = fingerprint(local.device_spki());
     let book = super::peers::load_peers(&rt.cfg.state_dir);
     let initial_targets = super::peers::merged_dial_targets(&static_peers, &book, &own_fp);
+    let registered = registered_names(local.identity_dir());
     {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
@@ -393,7 +393,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 pinned: !target.peer.key.is_empty(),
                 configured: target.configured,
                 fingerprint: target.fingerprint.clone(),
-                name: target.name.clone(),
+                name: registered.get(&target.fingerprint).unwrap_or(&target.name).clone(),
                 state: "connecting".into(),
                 ..PeerLive::default()
             })
@@ -404,6 +404,12 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             .map(|target| (target.peer.address.clone(), target.fingerprint.clone()))
             .collect();
         state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+    }
+    // The registry names the root's own device too. After a rename the
+    // credential on disk still carries the former name: replace it before
+    // any peer is shown it.
+    if local.registry_name().is_some_and(|name| name != local.name()) {
+        renew_self(&rt).await;
     }
     let inbound = Arc::new(tokio::sync::Mutex::new(JoinSet::new()));
     let mut stop = rt.stop.subscribe();
@@ -492,6 +498,7 @@ fn sync_dynamic_dialers(
 ) {
     let book = super::peers::load_peers(&rt.cfg.state_dir);
     let targets = super::peers::merged_dial_targets(static_peers, &book, own_fp);
+    let registered = registered_names(&rt.cfg.state_dir.join("mesh"));
     let wanted: HashMap<String, super::peers::DialTarget> = targets
         .into_iter()
         .map(|t| (t.peer.address.clone(), t))
@@ -508,6 +515,15 @@ fn sync_dynamic_dialers(
         let mut state = rt.state.lock().unwrap();
         state.mesh.address_owner.retain(|addr, _| wanted.contains_key(addr));
         for (addr, target) in &wanted {
+            // The root goes by its registry. Elsewhere a device that has a
+            // row goes by the name on it, which is that of its link while it
+            // has one. The peer book has the name of an earlier link, or one
+            // that another machine passed on.
+            let name = registered
+                .get(&target.fingerprint)
+                .cloned()
+                .or_else(|| row_name(&state.mesh.peers, &target.fingerprint))
+                .unwrap_or_else(|| target.name.clone());
             if !target.configured && !target.fingerprint.is_empty() {
                 // The peer book names the device at this address. A row that
                 // held the bare address becomes one of that device's rows.
@@ -519,7 +535,7 @@ fn sync_dynamic_dialers(
                     .find(|p| p.address == *addr && p.fingerprint.is_empty() && !p.configured)
                 {
                     row.fingerprint = target.fingerprint.clone();
-                    row.name = target.name.clone();
+                    row.name = name.clone();
                 }
             }
             if !target.configured
@@ -539,7 +555,7 @@ fn sync_dynamic_dialers(
                     pinned: !target.peer.key.is_empty(),
                     configured: target.configured,
                     fingerprint: target.fingerprint.clone(),
-                    name: target.name.clone(),
+                    name,
                     state: "connecting".into(),
                     ..PeerLive::default()
                 });
@@ -831,6 +847,8 @@ fn write_registry_under_gate<T, E>(
     let _gate = gate.lock().unwrap();
     let previous = rt.state.lock().unwrap().mesh.stamp.clone();
     let before = mesh_dir_stamp(dir);
+    #[cfg(feature = "test-clock")]
+    test_hold("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE");
     let value = write()?;
     let after = mesh_dir_stamp(dir);
     if before == previous && own_registry_write(&before, &after) {
@@ -842,13 +860,54 @@ fn write_registry_under_gate<T, E>(
                 state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone())
             }).collect()
         };
-        if RootAuthority::load(dir).is_ok_and(|root| {
+        let registry = RootAuthority::load(dir);
+        if registry.as_ref().is_ok_and(|root| {
             peers.iter().all(|spki| matches!(root.is_revoked(spki), Ok(false)))
         }) {
             advance_own_stamp(rt, &previous, after);
+            // The stamp now covers whatever the CLI wrote while this write
+            // waited for the registry lock, so the links are not opened
+            // again for it. A revocation was ruled out above. A rename is
+            // taken from the registry here.
+            if let Ok(root) = registry {
+                name_devices_from_registry(&mut rt.state.lock().unwrap(), &root.list());
+            }
         }
     }
     Ok(value)
+}
+
+/// On the root, call every device what the registry calls it, on its link
+/// and on its rows. The root names a device when it opens a link to it or
+/// lists its addresses. A name that the registry gets afterwards is taken
+/// from here, in each place where the root reads its registry and does not
+/// open its links again.
+fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) {
+    if !state.mesh.is_root {
+        return;
+    }
+    for member in members {
+        let fp = fingerprint(&member.spki);
+        let name = shown_name(&fp, &member.name);
+        relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
+        name_rows(&mut state.mesh.peers, &fp, &name);
+    }
+}
+
+/// On the root, the name its registry has for each member, by fingerprint.
+/// Empty on any other machine. The root lists the addresses of a member it
+/// has no link to under this name, not under the one in its peer book.
+fn registered_names(dir: &Path) -> HashMap<String, String> {
+    if !root_key_present(dir) {
+        return HashMap::new();
+    }
+    let members = RootAuthority::load(dir).map(|root| root.list()).unwrap_or_default();
+    let named = members.into_iter().map(|member| {
+        let fp = fingerprint(&member.spki);
+        let name = shown_name(&fp, &member.name);
+        (fp, name)
+    });
+    named.collect()
 }
 
 fn write_membership_under_gate<T, E>(
@@ -905,11 +964,17 @@ async fn tick_renewal(rt: &Shared) {
         return;
     };
     let issued = load_issued(&dir);
+    name_devices_from_registry(&mut rt.state.lock().unwrap(), &members);
     let mut changed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
         let due = match issued.get(&fp) {
-            Some(bytes) => renewal_due(bytes, now).unwrap_or(true),
+            // A renamed device is due at once: its credential still names it
+            // as before.
+            Some(bytes) => {
+                renewal_due(bytes, now).unwrap_or(true)
+                    || identity::issued_member_name(bytes).as_deref() != Some(member.name.as_str())
+            }
             None => true,
         };
         if !due {
@@ -1372,8 +1437,12 @@ async fn admit(
             // has just served dials the address again. That duplicate goes to
             // the tie-break, which may replace the link already in use.
             let fp = fingerprint(&admitted.peer_spki);
-            let name = sanitise_peer_name(&admitted.peer_name);
-            let name = if name.is_empty() { fp[..8].to_string() } else { name };
+            // The root goes by its registry here as well. A device that was
+            // renamed while it was away presents its former name, and the
+            // renewal it is about to be sent carries the new one.
+            let is_root = rt.state.lock().unwrap().mesh.is_root;
+            let registered = if is_root { registry_name(local, &admitted.peer_spki).await } else { None };
+            let name = shown_name(&fp, registered.as_deref().unwrap_or(&admitted.peer_name));
             let mut state = rt.state.lock().unwrap();
             let live = state.mesh.arbitration.get(&mesh_id(&admitted.peer_spki)).map(|row| {
                 if row.direction == Direction::Inbound {
@@ -1382,6 +1451,10 @@ async fn admit(
                     "connected-outbound"
                 }
             });
+            let name = match registered {
+                Some(_) => name,
+                None => linked_name(&state.mesh, &fp).unwrap_or(name),
+            };
             attach_status(&mut state.mesh, Some(address), fp, name, false, live, None);
         }
         let reason = match send_renewal_credential(rt, local, &admitted, &mut stream).await {
@@ -1398,7 +1471,11 @@ async fn admit(
         match authorize_at_root(rt, local, &admitted).await {
             Ok(first_member) => first_member,
             Err(error) => {
-                mesh_log(&format!("root refused mesh admission: {error}"));
+                // The device is told nothing, and one that joined with an
+                // invite has reported success by now: this line is where the
+                // reason can be found.
+                let refused = fingerprint(&admitted.peer_spki);
+                mesh_log(&format!("root refused mesh admission of {refused}: {error}"));
                 close_replaced(&mut stream).await;
                 return AdmitEnd::Lost(format!("refused by this root: {error}").into());
             }
@@ -1406,6 +1483,11 @@ async fn admit(
     } else {
         None
     };
+    // The root is the authority on names: it goes by its registry, not by a
+    // credential. It reads the name here and not further down: once a device
+    // that joins has been sent its credential, nothing is waited for until
+    // its link is up.
+    let registered = if is_root { registry_name(local, &admitted.peer_spki).await } else { None };
     let own_first = rt.state.lock().unwrap().mesh.local_kind.as_deref() == Some("first");
     let mut not_after = admitted.credential_not_after;
     if let Some(credential) = &first_member {
@@ -1456,8 +1538,6 @@ async fn admit(
     let peer_id = mesh_id(&peer_spki);
     let id = LinkId::Mesh(peer_id);
     let fp = fingerprint(&peer_spki);
-    let name = sanitise_peer_name(&admitted.peer_name);
-    let name = if name.is_empty() { fp[..8].to_string() } else { name };
     let direction = admitted.direction;
     let pinned = configured_address
         .as_ref()
@@ -1479,6 +1559,13 @@ async fn admit(
     let mut reject = false;
     let generation = {
         let mut state = rt.state.lock().unwrap();
+        // The device is named under the lock that makes its link visible. A
+        // credential that a bundle brought before this is found here, and
+        // one that a bundle brings afterwards relabels the link.
+        let name = match &registered {
+            Some(name) => shown_name(&fp, name),
+            None => newest_name(&state.mesh, &fp, &admitted.peer_name, not_after),
+        };
         let now = rt.clock.now_ms();
         if let Some(existing) = state.mesh.arbitration.get(&peer_id).cloned() {
             if existing.direction != direction {
@@ -1511,11 +1598,12 @@ async fn admit(
                     "connected-outbound"
                 }
             });
+            let shown = linked_name(&state.mesh, &fp).unwrap_or_else(|| name.clone());
             attach_status(
                 &mut state.mesh,
                 configured_address.clone(),
                 fp.clone(),
-                name.clone(),
+                shown,
                 pinned,
                 live,
                 None,
@@ -1721,7 +1809,7 @@ fn attach_status(
             row.configured = true;
         }
         row.fingerprint = fp.clone();
-        row.name = name;
+        row.name = name.clone();
         if let Some(state) = connected {
             row.state = state.into();
             row.reason.clear();
@@ -1743,11 +1831,14 @@ fn attach_status(
             pinned,
             state: connected.unwrap_or("connecting").into(),
             fingerprint: fp.clone(),
-            name,
+            name: name.clone(),
             tls_kx: tls_kx.unwrap_or_default().to_string(),
             ..PeerLive::default()
         });
     }
+    // The device has a row for each of its addresses. Those that carry a
+    // name carry the one of its link.
+    name_rows(&mut live.peers, &fp, &name);
     if live
         .peers
         .iter()
@@ -1767,6 +1858,82 @@ fn attach_status(
             }
         }
     }
+}
+
+/// Call the device of a link by `name` from now on, in its label and on its
+/// rows.
+fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) {
+    let label = sanitise_label(&name);
+    let Some(link) = state.links.try_get_mut(id).filter(|link| link.mesh_raw_name != label) else {
+        return;
+    };
+    link.mesh_raw_name = label;
+    restamp_mesh_labels(state);
+    name_rows(&mut state.mesh.peers, fp, &name);
+}
+
+/// Give the rows of the device `fp` that carry a name the one it goes by
+/// now. `mesh status` lists a device once, under the first name its rows
+/// have. A row without a name stays without one.
+fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) {
+    let named = |row: &&mut PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
+    for row in rows.iter_mut().filter(named) {
+        row.name = name.to_string();
+    }
+}
+
+/// The name the rows of the device `fp` go by: the one on the row of its
+/// link, or else on any of its rows.
+fn row_name(rows: &[PeerLive], fp: &str) -> Option<String> {
+    let named = |row: &&PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
+    let linked = rows.iter().find(|row| named(row) && row.state.starts_with("connected"));
+    linked.or_else(|| rows.iter().find(named)).map(|row| row.name.clone())
+}
+
+/// The name a device is known by here: that of the newest credential this
+/// machine holds for it. That is the one the device presents, unless the
+/// root has since issued it another that reached this machine in a
+/// credential bundle: a device does not get a former name back by presenting
+/// an earlier credential that has not expired yet.
+///
+/// The newer of two credentials is the one that expires later, which relies
+/// on the root's clock. A root whose clock was set back, or one transferred
+/// to a machine whose clock runs behind, issues a credential that expires
+/// before the one it replaces. The other machines then keep to the earlier
+/// one, and to its name, until the root issues one that expires later or
+/// the earlier one has expired. The root itself does not name devices this
+/// way: see `registry_name`.
+fn newest_name(mesh: &MeshLive, fp: &str, presented: &str, presented_not_after: u64) -> String {
+    let later = mesh.bundle.get(fp).filter(|held| {
+        identity::issued_member_expiry(held).is_some_and(|expiry| expiry > presented_not_after)
+    });
+    let name = later.and_then(|held| identity::issued_member_name(held));
+    shown_name(fp, name.as_deref().unwrap_or(presented))
+}
+
+/// `name` as this machine shows it for the device `fp`.
+fn shown_name(fp: &str, name: &str) -> String {
+    let name = sanitise_peer_name(name);
+    if name.is_empty() { fp[..8].to_string() } else { name }
+}
+
+/// What the root's registry calls a device, if it lists it. The root names
+/// a device by this when it opens a link to it, and by nothing the device
+/// presents or another machine passes on afterwards.
+async fn registry_name(local: &LocalIdentity, spki: &[u8]) -> Option<String> {
+    let (dir, spki) = (local.identity_dir().to_path_buf(), spki.to_vec());
+    let name = tokio::task::spawn_blocking(move || RootAuthority::load(&dir).ok()?.member_name(&spki));
+    name.await.ok().flatten()
+}
+
+/// The name a device goes by while a link to it is up: the one in the newest
+/// credential it has shown on that link. A dial of the device that does not
+/// become the link may carry an older credential, and does not rename it.
+fn linked_name(live: &MeshLive, fp: &str) -> Option<String> {
+    live.peers
+        .iter()
+        .find(|row| row.fingerprint == fp && row.state.starts_with("connected"))
+        .map(|row| row.name.clone())
 }
 
 /// Update the row of the dialer for `address`, whatever the address came
@@ -2012,6 +2179,9 @@ async fn authorize_at_root(
     .map_err(|_| IdentityError::Io)?
 }
 
+/// Issue a member a credential on the link it has just opened, when the one
+/// it presented is past its renewal half-life or names the device otherwise
+/// than the registry does.
 async fn issue_due_member(
     rt: &Shared,
     local: &Arc<LocalIdentity>,
@@ -2019,19 +2189,30 @@ async fn issue_due_member(
     out: &mpsc::Sender<Message>,
 ) {
     let now = rt.clock.now_ms();
+    let due = renewal_due(&admitted.presented, now).unwrap_or(true);
     let issued = tokio::task::spawn_blocking({
         let rt = rt.clone();
         let dir = local.identity_dir().to_path_buf();
         let spki = admitted.peer_spki.clone();
+        let presented_name = admitted.peer_name.clone();
         move || {
+            let renamed = || {
+                RootAuthority::load(&dir).is_ok_and(|root| {
+                    root.member_name(&spki).is_some_and(|name| name != presented_name)
+                })
+            };
+            if !due && !renamed() {
+                return Ok(None);
+            }
             write_registry_under_gate(&rt, &dir, || {
                 let mut root = RootAuthority::load(&dir)?;
                 root.issue_for(&spki, now, DEFAULT_MEMBER_VALIDITY_MS)
             })
+            .map(Some)
         }
     })
     .await;
-    let Ok(Ok(credential)) = issued else {
+    let Ok(Ok(Some(credential))) = issued else {
         return;
     };
     let frame = json!({
@@ -2057,6 +2238,23 @@ async fn wait_install_gate() {
     }
 }
 
+/// Black-box tests stop the daemon at a point of its work for as long as
+/// the file that the environment variable `var` names exists. While it
+/// waits there, a file of that name with `.held` added exists too.
+/// PI_FAMULUS_MESH_HOLD_PRESENT stops a device between storing a credential
+/// and presenting it, PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE the root between
+/// reading the state of its mesh directory and writing its registry.
+#[cfg(feature = "test-clock")]
+fn test_hold(var: &str) {
+    let Ok(path) = std::env::var(var) else {
+        return;
+    };
+    while Path::new(&path).exists() {
+        let _ = std::fs::write(format!("{path}.held"), b"");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 async fn handle_own_credential(rt: &Shared, v: &Value) {
     if v["v"] != 1 {
         return;
@@ -2074,7 +2272,7 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
     };
     let local = live.read().unwrap().clone();
     let now = rt.clock.now_ms();
-    let installed = tokio::task::spawn_blocking({
+    let _ = tokio::task::spawn_blocking({
         let rt = rt.clone();
         let live = live.clone();
         let dir = local.identity_dir().to_path_buf();
@@ -2105,14 +2303,16 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
                 }
                 state.mesh.wake.notify_waiters();
             }
-            Ok::<_, identity::IdentityError>(presentation)
+            #[cfg(feature = "test-clock")]
+            test_hold("PI_FAMULUS_MESH_HOLD_PRESENT");
+            // Presented here and not after the await: the link that brought
+            // the credential may close meanwhile, which drops the caller, and
+            // the other peers are still owed what was installed.
+            broadcast_presentation(&rt, &presentation);
+            Ok::<_, identity::IdentityError>(())
         }
     })
     .await;
-    let Ok(Ok(presentation)) = installed else {
-        return;
-    };
-    broadcast_presentation(rt, &presentation);
 }
 
 async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value) {
@@ -2155,10 +2355,20 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
     if let LinkId::Mesh(peer_id) = id {
         state.mesh.admitted_members.insert(peer_id);
     }
+    let Some(fp) = state.links.try_get(id).map(|link| fingerprint(&link.mesh_peer_spki)) else {
+        return;
+    };
+    let name = newest_name(&state.mesh, &fp, &verified.name, verified.not_after);
     let Some(link) = state.links.try_get_mut(id) else { return };
     let connection = &mut link.connection;
     if connection.serves(generation) && verified.not_after > connection.peer_not_after {
         connection.peer_not_after = verified.not_after;
+        // The root renames a device by issuing it a credential under the new
+        // name. Relabel the link the device presents it on. The root itself
+        // named the link after its registry when it opened, and keeps to it.
+        if !is_root {
+            relabel(&mut state, id, &fp, name);
+        }
         state.mesh.wake.notify_waiters();
     }
 }
@@ -2205,8 +2415,18 @@ async fn handle_bundle(rt: &Shared, v: &Value) {
                         .unwrap_or(true)
                 });
             if newer {
-                state.mesh.bundle.insert(fp, bytes.clone());
+                state.mesh.bundle.insert(fp.clone(), bytes.clone());
                 changed = true;
+                // A link to the device that is already up goes by the later
+                // credential from now on, as one opened after this would.
+                // The root goes by its registry instead.
+                let id = LinkId::Mesh(mesh_id(&verified.spki));
+                let later = state.links.try_get(id).is_some_and(|link| {
+                    verified.not_after > link.connection.peer_not_after
+                });
+                if later && !state.mesh.is_root {
+                    relabel(&mut state, id, &fp, shown_name(&fp, &verified.name));
+                }
             }
         }
         if verified.spki == local.device_spki() {
@@ -2352,6 +2572,17 @@ async fn drive_session(
     if redeemed_first && live {
         broadcast_bundle(&rt);
     }
+    // A credential this device installed while the connection was being set
+    // up was presented on the links it had then. Present it on this one too.
+    let current = current_local(&rt, &local);
+    if live && !Arc::ptr_eq(&current, &local) {
+        let frame = json!({
+            "type": "presentation",
+            "v": 1,
+            "presentation": base64_encode(current.presentation())
+        });
+        let _ = enqueue_write(out_tx, Message::Text(frame.to_string().into())).await;
+    }
     let (control_tx, mut control_rx) = mpsc::channel::<Value>(64);
     let mut control_worker = JoinSet::new();
     control_worker.spawn({
@@ -2457,11 +2688,7 @@ async fn drive_session(
             }
         });
     }
-    if live
-        && admitted.kind == CredentialKind::Member
-        && root_key_present(local.identity_dir())
-        && renewal_due(&admitted.presented, rt.clock.now_ms()).unwrap_or(true)
-    {
+    if live && admitted.kind == CredentialKind::Member && root_key_present(local.identity_dir()) {
         let rt = rt.clone();
         let local = local.clone();
         let admitted = admitted.clone();
@@ -3121,6 +3348,7 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     let renewal = renewal_due_at(loaded.presentation.as_bytes()).ok();
     let new_local = LocalIdentity::from_loaded(loaded);
     let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
+    let registry = is_root.then(|| RootAuthority::load(dir).ok()).flatten();
     let mut state = rt.state.lock().unwrap();
     if let Some(slot) = state.mesh.live_identity.as_ref() {
         if let Ok(mut guard) = slot.write() {
@@ -3135,6 +3363,12 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     state.mesh.renewal_due_at = renewal;
     state.mesh.stamp = stamp;
     state.mesh.wake.notify_waiters();
+    // The links stay as they are. A machine that has just become the root
+    // has named them after the newest credentials it holds, and goes by
+    // the registry it was handed from here on.
+    if let Some(root) = registry {
+        name_devices_from_registry(&mut state, &root.list());
+    }
     Ok(())
 }
 
@@ -3790,7 +4024,13 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     }
 }
 
-fn sanitise_label(name: &str) -> String {
+/// A device's label as the other machines of its mesh show it.
+pub(in crate::intercom) fn device_label(name: &str, device_spki: &[u8]) -> String {
+    let name = sanitise_label(name);
+    if name.is_empty() { fingerprint(device_spki)[..8].to_string() } else { name }
+}
+
+pub(super) fn sanitise_label(name: &str) -> String {
     sanitise_peer_name(name)
         .chars()
         .map(|ch| match ch {
@@ -3942,7 +4182,7 @@ async fn close_stream(stream: &mut (impl Sink<Message> + Unpin), code: CloseCode
     ).await;
 }
 
-fn sanitise_peer_name(name: &str) -> String {
+pub(super) fn sanitise_peer_name(name: &str) -> String {
     name.chars()
         .filter(|ch| !ch.is_control() && !is_format_char(*ch))
         .take(64)

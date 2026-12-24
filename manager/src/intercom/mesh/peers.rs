@@ -170,6 +170,43 @@ pub fn upsert_runtime_peer_addr(
     upsert_peer_addr(state_dir, fp, name, addr, source, now_ms)
 }
 
+/// Whether `addr` is one the dialer can use. The dialer takes a socket
+/// address (`192.168.1.5:7447`, `[fd7a::1]:7447`, `[fe80::1%3]:7447`).
+/// Any other text it splits at the last colon into a host and a port and
+/// hands the host to the resolver of the system, which takes a host name
+/// (`castle.local:7447`) or an IPv6 address without brackets, with the
+/// interface of a link-local one after a `%` (`fd7a::1:7447`,
+/// `fe80::1%en0:7447`). In brackets it takes a zone only as a number.
+///
+/// An address reaches the peer book from an invite or from another machine
+/// and is printed by `mesh status` and `top`, so nothing else is recorded:
+/// no text with spaces, with characters that are not shown or that reverse
+/// a line, or with the columns of a status row.
+pub fn dialable(addr: &str) -> bool {
+    if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+        return socket.port() != 0;
+    }
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) || !port.parse::<u16>().is_ok_and(|port| port != 0) {
+        return false;
+    }
+    let plain = |text: &str, others: &[u8]| text.bytes().all(|b| b.is_ascii_alphanumeric() || others.contains(&b));
+    let (ip, zone) = host.split_once('%').map_or((host, None), |(ip, zone)| (ip, Some(zone)));
+    if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        return zone.is_none_or(|zone| (1..=32).contains(&zone.len()) && plain(zone, b"._-"));
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let label = |label: &str| {
+        (1..=63).contains(&label.len()) && plain(label, b"-_") && !label.starts_with('-') && !label.ends_with('-')
+    };
+    host.len() <= 253 && host.split('.').all(label)
+}
+
+/// Record `addr` for the device `fp`, or for no device. An address that the
+/// dialer cannot use is refused and nothing is recorded; the name is
+/// recorded as a machine shows it.
 pub fn upsert_peer_addr(
     state_dir: &Path,
     fp: &str,
@@ -178,6 +215,10 @@ pub fn upsert_peer_addr(
     source: &str,
     now_ms: u64,
 ) -> Result<(), String> {
+    if !dialable(addr) {
+        return Err(format!("{addr:?} is not an address a machine can dial"));
+    }
+    let name = &super::transport::sanitise_peer_name(name);
     let fp_norm = if is_fingerprint(fp) {
         fp.to_ascii_lowercase()
     } else {
@@ -220,6 +261,7 @@ pub fn record_connected(
         return Ok(());
     }
     let fp_norm = fp.to_ascii_lowercase();
+    let name = &super::transport::sanitise_peer_name(name);
     with_locked_book(state_dir, |book| {
         let idx = if let Some(idx) = book
             .peers
@@ -501,5 +543,55 @@ mod tests {
         assert_eq!(dialled(&book(1_000, 2_000), "")[0].2, "minis");
         assert_eq!(dialled(&book(2_000, 1_000), "")[0].2, "castle");
         assert_eq!(dialled(&book(1_000, 1_000), "")[0].2, "castle", "seen at the same time: the first record, as before");
+    }
+
+    #[test]
+    fn only_what_the_dialer_can_use_is_an_address() {
+        for addr in [
+            // A socket address.
+            "192.168.1.5:7447",
+            "[fd7a:115c:a1e0::7f11:b936]:7447",
+            "[fe80::1%3]:7447",
+            // An IPv6 address without brackets, which the resolver is given
+            // once the port has been split off at the last colon.
+            "fd7a::1:7447",
+            "::1:7447",
+            "fe80::1%en0:7447",
+            "fe80::1%3:7447",
+            // A host name.
+            "castle.local:7447",
+            "castle.example.:7447",
+            "build_host-2:7447",
+            "localhost:1",
+        ] {
+            assert!(dialable(addr), "{addr}");
+        }
+        for addr in [
+            "",
+            "castle.local",
+            "castle.local:",
+            ":7447",
+            "fd7a::1",
+            "192.168.1.5:0",
+            "fd7a::1:0",
+            "castle.local:70000",
+            "192.168.1.5:7447 ",
+            "minis  backoff  192.0.2.9:7447",
+            "192.0.2.8:7447\u{202e}",
+            "castle\u{200b}.local:7447",
+            "-castle.local:7447",
+            "castle..local:7447",
+            // In brackets the dialer takes a zone only as a number.
+            "[fe80::1%en0]:7447",
+            "fe80::1%:7447",
+            "fe80::1%en 0:7447",
+            "fe80::1%en0\u{202e}:7447",
+            "castle.local%en0:7447",
+            "http://castle.local:7447",
+            "castle.local:7447/x",
+            "c\u{e4}stle.local:7447",
+        ] {
+            assert!(!dialable(addr), "{addr:?}");
+        }
     }
 }

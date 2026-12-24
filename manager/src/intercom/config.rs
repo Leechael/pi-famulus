@@ -445,8 +445,35 @@ impl Config {
             self.name.clone()
         }
     }
+
+    /// The name a device gets in a mesh when none is passed to `mesh init`,
+    /// `mesh join` or `mesh import-root`: `messaging.name` as written, else
+    /// the hostname without one trailing `.local`.
+    pub fn default_device_name(&self) -> String {
+        if self.name.is_empty() {
+            without_dot_local(&hostname()).to_string()
+        } else {
+            self.name.clone()
+        }
+    }
 }
+
+/// `host` without one trailing `.local`, in whatever case it is written,
+/// unless that is all there is.
+fn without_dot_local(host: &str) -> &str {
+    let split = host.len().saturating_sub(".local".len());
+    match host.get(split..) {
+        Some(suffix) if split > 0 && suffix.eq_ignore_ascii_case(".local") => &host[..split],
+        _ => host,
+    }
+}
+
 pub fn hostname() -> String {
+    // Black-box tests name the host themselves, as they set the clock.
+    #[cfg(feature = "test-clock")]
+    if let Ok(name) = std::env::var("PI_FAMULUS_TEST_HOSTNAME") {
+        return name;
+    }
     #[cfg(unix)]
     {
         let mut bytes = [0u8; 256];
@@ -704,6 +731,25 @@ mod tests {
         assert!(!config.display_name().is_empty());
         config.name = "workstation".into();
         assert_eq!(config.display_name(), "workstation");
+    }
+
+    #[test]
+    fn a_default_device_name_is_the_hostname_without_one_trailing_dot_local() {
+        for (host, name) in [
+            ("Cube.local", "Cube"),
+            ("leaf.LOCAL", "leaf"),
+            ("nas.local.local", "nas.local"),
+            ("minis", "minis"),
+            ("local", "local"),
+            (".local", ".local"),
+            ("", ""),
+        ] {
+            assert_eq!(without_dot_local(host), name, "host {host:?}");
+        }
+        let mut config = Config::default();
+        assert_eq!(config.default_device_name(), without_dot_local(&hostname()));
+        config.name = "Desk.local".into();
+        assert_eq!(config.default_device_name(), "Desk.local");
     }
 
     #[test]

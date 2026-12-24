@@ -103,6 +103,14 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
     let machine = format!("{name}@{}", config::hostname());
     let mesh_dir = cfg.state_dir.join("mesh");
     let loaded = mesh::identity::load_mesh(&mesh_dir);
+    // In a mesh this machine goes by its device name there, unless it keeps
+    // out of the mesh, as its daemon then does too.
+    let name = match &loaded {
+        mesh::identity::MeshIdentity::Ready(l) if !cfg.local_only => {
+            mesh::transport::device_label(&l.name, l.device.spki())
+        }
+        _ => name,
+    };
     let (mesh_id, device_fp, is_root, cred_kind, not_after, reason) = match loaded {
         mesh::identity::MeshIdentity::Ready(l) => (
             mesh::identity::fingerprint(&l.root_spki),
@@ -518,9 +526,20 @@ impl Running {
     }
 }
 impl Runtime {
+    /// What this machine is called: its device name in the mesh it is part
+    /// of, else `messaging.name` or the hostname.
+    fn device_name(&self) -> String {
+        let label = self.state.lock().unwrap().mesh.local_label();
+        if label.is_empty() {
+            self.cfg.display_name()
+        } else {
+            label
+        }
+    }
+
     /// User-facing mesh & relay state, connected peers, and any startup/listener error.
     pub fn messaging_status(&self) -> crate::proto::MessagingStatus {
-        let name = self.cfg.display_name();
+        let name = self.device_name();
         let (relay_url, relay_invalid) = match &self.cfg.relay {
             Some(config::RelaySection::Valid(r)) => (r.url().to_string(), false),
             Some(config::RelaySection::Invalid(_)) => (String::new(), true),
@@ -687,13 +706,26 @@ impl Runtime {
             let last_seen_ms = recorded.and_then(|r| {
                 r.last_connected_ms.or_else(|| r.addresses.first().map(|a| a.last_seen_ms))
             });
-            let remote_count = if p.name.is_empty() {
+            // An address that has not answered carries the name the peer
+            // book has for the device it lists the address for. The device
+            // may have been renamed since: its own rows say what it is
+            // called now.
+            let renamed = recorded
+                .filter(|r| p.fingerprint.is_empty() && !p.name.is_empty() && !r.fingerprint.is_empty())
+                .and_then(|r| {
+                    let of_device = |row: &&mesh::transport::PeerLive| {
+                        !row.name.is_empty() && row.fingerprint.eq_ignore_ascii_case(&r.fingerprint)
+                    };
+                    peers_live.iter().find(of_device)
+                });
+            let name = renamed.map_or(&p.name, |row| &row.name);
+            let remote_count = if name.is_empty() {
                 0
             } else {
-                remote_counts.get(&p.name).copied().unwrap_or(0)
+                remote_counts.get(name).copied().unwrap_or(0)
             };
             peers.push(crate::proto::PeerDetailStatus {
-                name: p.name.clone(),
+                name: name.clone(),
                 fingerprint: p.fingerprint.clone(),
                 address: p.address.clone(),
                 all_addrs,
@@ -1548,7 +1580,8 @@ impl Runtime {
             let state = self.state.lock().unwrap();
             (state.mcp_status.clone(), state.native_status.clone())
         };
-        report.as_object_mut().unwrap().extend(json!({"machine":self.machine,"name":self.cfg.display_name(),"daemon":"running","pid":std::process::id(),"daemon_version":crate::VERSION,"cwd":std::env::current_dir().map(|path|path.to_string_lossy().into_owned()).unwrap_or_default(),"socket":self.cfg.sock,"mcp_listen":self.cfg.mcp_listen,"mcp_status":mcp,"mcp_url":if mcp=="running"{self.mcp_url.lock().unwrap().clone()}else{String::new()},"mcp_token_file":if mcp=="running"{self.generated_mcp_token_file()}else{String::new()},"native_status":native,"supervised":self.state.lock().unwrap().supervised}).as_object().unwrap().clone());
+        let name = self.device_name();
+        report.as_object_mut().unwrap().extend(json!({"machine":self.machine,"name":name,"daemon":"running","pid":std::process::id(),"daemon_version":crate::VERSION,"cwd":std::env::current_dir().map(|path|path.to_string_lossy().into_owned()).unwrap_or_default(),"socket":self.cfg.sock,"mcp_listen":self.cfg.mcp_listen,"mcp_status":mcp,"mcp_url":if mcp=="running"{self.mcp_url.lock().unwrap().clone()}else{String::new()},"mcp_token_file":if mcp=="running"{self.generated_mcp_token_file()}else{String::new()},"native_status":native,"supervised":self.state.lock().unwrap().supervised}).as_object().unwrap().clone());
         for (key, count) in [
             ("claude_n", claude),
             ("pi_n", pi),

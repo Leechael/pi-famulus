@@ -308,7 +308,7 @@ pub fn create(config: &Config, name: Option<&str>, now_ms: u64) -> Result<Comman
     let name = name
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.display_name());
+        .unwrap_or_else(|| config.default_device_name());
     let initialized = RootAuthority::init(
         &identity_dir(config),
         &name,
@@ -355,6 +355,10 @@ pub fn invite_with_options(
     let device_fp = fingerprint(loaded.device.spki());
     let mut peer_hints = Vec::new();
     if let Some(explicit) = addr.map(str::trim).filter(|s| !s.is_empty()) {
+        // A machine that joins records only what it can dial.
+        if !super::peers::dialable(explicit) {
+            return Err(format!("invalid invite address {explicit:?}; expected host:port"));
+        }
         peer_hints.push(encode_invite_peer(explicit, &device_fp, &loaded.name));
     } else {
         let listen = config.effective_mesh_listen();
@@ -479,10 +483,13 @@ pub fn join_with_home(
     let name = name
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| config.display_name());
+        .unwrap_or_else(|| config.default_device_name());
     let joined = join_local(&identity_dir(config), &token, &name, now_ms)
         .map_err(|error| error.to_string())?;
     let hints = parse_invite_hints(&joined.peers);
+    // An invite is text from the machine that made it. What it lists is
+    // recorded only where it is an address this machine can dial.
+    let undialable = hints.peers.iter().filter(|peer| !super::peers::dialable(&peer.address)).count();
     for peer in &hints.peers {
         let _ = super::peers::upsert_peer_addr(
             &config.state_dir,
@@ -532,16 +539,23 @@ pub fn join_with_home(
         fingerprint(&joined.root_spki),
         fingerprint(joined.device.spki())
     );
-    if !hints.peers.is_empty() {
+    if hints.peers.len() > undialable {
         summary.push_str(&format!(
             "\nrecorded {} peer address(es) from invite",
-            hints.peers.len()
+            hints.peers.len() - undialable
         ));
     }
     if relay_saved {
         summary.push_str("\nconfigured relay from invite");
     }
-    Ok(CommandOutput::line(summary))
+    let mut output = CommandOutput::line(summary);
+    if undialable > 0 {
+        let (what, were) = if undialable == 1 { ("address", "it was") } else { ("addresses", "they were") };
+        output.stderr = format!(
+            "note: the invite lists {undialable} {what} that this machine cannot dial; {were} not recorded"
+        );
+    }
+    Ok(output)
 }
 
 pub fn status(config: &Config, json: bool) -> Result<CommandOutput, String> {
@@ -711,7 +725,7 @@ pub fn import_root(
         std::fs::read_to_string(path).map_err(|error| error.to_string())?
     };
     let backup = RootBackup::parse(body.trim());
-    let name = config.display_name();
+    let name = config.default_device_name();
     let imported = restore_root(
         &identity_dir(config),
         &backup,
@@ -932,6 +946,107 @@ pub fn revoke(
     Ok(CommandOutput::line(format!("revoked {wanted}")))
 }
 
+/// Give a device another name in the root's registry. `device` is a member
+/// name or a fingerprint; `None` is this machine. Only the root can do it:
+/// the name is part of the credential the root signs, and its daemon issues
+/// the device one under the new name.
+pub fn rename(config: &Config, device: Option<&str>, name: &str) -> Result<CommandOutput, String> {
+    use super::transport::{sanitise_label, sanitise_peer_name};
+    let loaded = ready(config)?;
+    if let Some(fault) = super::identity::device_name_fault(name) {
+        return Err(fault.into());
+    }
+    let label = sanitise_label(name);
+    if label.is_empty() {
+        return Err("device name must not be empty".into());
+    }
+    let own = fingerprint(loaded.device.spki());
+    if loaded.root.is_none() {
+        // The command is printed to be run as it stands: each argument as
+        // one word of a POSIX shell, without control characters, which the
+        // name has none of, and after `--` when one of them would otherwise
+        // be read as an option.
+        let device: String = device.map_or_else(
+            || own[..12].to_string(),
+            |device| device.chars().filter(|ch| !ch.is_control()).collect(),
+        );
+        let dashes = if device.starts_with('-') || name.starts_with('-') { "-- " } else { "" };
+        return Err(format!(
+            "this machine is not the mesh root; run this on the root machine{}: pi-famulus mesh rename {dashes}{} {}",
+            inviter(config, &loaded),
+            shell_word(&device),
+            shell_word(name),
+        ));
+    }
+    let mut authority =
+        RootAuthority::load(&identity_dir(config)).map_err(|error| error.to_string())?;
+    let (renamed, former) = authority.rename_member(device.unwrap_or(&own), name)?;
+    // The former name may be one an earlier version stored as it came: it
+    // is printed without anything that could redraw the terminal.
+    let mut output = CommandOutput::line(format!(
+        "renamed {} from {} to {name}",
+        &renamed[..12],
+        sanitise_peer_name(&former),
+    ));
+    // A name another device has is accepted, as it is when a device joins.
+    // The note says how the two are told apart, and compares names the way
+    // `--machine` does.
+    let fold = crate::intercom::cli::fold_machine_name;
+    let alike: Vec<String> = authority
+        .list()
+        .iter()
+        .filter(|member| fingerprint(&member.spki) != renamed)
+        .map(|member| sanitise_label(&member.name))
+        .filter(|other| fold(other) == fold(&label))
+        .collect();
+    if alike.contains(&label) {
+        output.stderr = format!(
+            "note: another device is also named {label}; a machine linked to both shows each as {label}#<first 8 characters of its fingerprint>, and on either of the two `--machine {label}` selects the other"
+        );
+    } else if let Some(other) = alike.first() {
+        output.stderr = format!(
+            "note: another device is named {other}; `--machine` ignores case and one trailing .local, so only the exact spelling tells the two apart"
+        );
+    }
+    Ok(output)
+}
+
+/// `arg` as one word of a POSIX shell command line.
+fn shell_word(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// ` (<name>, which invited this machine)`: the device whose invite this
+/// machine joined with, which was the root then. Empty when the invite named
+/// no device.
+fn inviter(config: &Config, loaded: &LoadedMesh) -> String {
+    let hints = parse_invite_hints(&loaded.invite_peers);
+    let Some(peer) = hints.peers.iter().find(|peer| !peer.key.is_empty()) else {
+        return String::new();
+    };
+    // The record of a peer follows its renames; the invite does not.
+    let book = super::peers::load_peers(&config.state_dir);
+    let name = book
+        .peers
+        .iter()
+        .find(|recorded| recorded.fingerprint == peer.key)
+        .map(|recorded| recorded.name.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&peer.name);
+    let name = super::transport::sanitise_peer_name(name);
+    if name.is_empty() {
+        String::new()
+    } else {
+        format!(" ({name}, which invited this machine)")
+    }
+}
+
 pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String> {
     let book = super::peers::load_peers(&config.state_dir);
     let configured = config
@@ -962,14 +1077,19 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
         }
         for peer in &book.peers {
             let fp: String = peer.fingerprint.chars().take(12).collect();
+            // A recorded name and address are what an invite or another
+            // machine supplied: they are printed without anything that could
+            // redraw the terminal.
+            let printable = |text: &str| text.chars().filter(|ch| !ch.is_control()).collect::<String>();
+            let name = super::transport::sanitise_peer_name(&peer.name);
             let addrs: Vec<String> = peer
                 .addresses
                 .iter()
-                .map(|a| format!("{} ({})", a.addr, a.source))
+                .map(|a| format!("{} ({})", printable(&a.addr), a.source))
                 .collect();
             lines.push(format!(
                 "recorded    {:<16}  fp={}  addrs={}",
-                if peer.name.is_empty() { "-" } else { &peer.name },
+                if name.is_empty() { "-" } else { &name },
                 fp,
                 if addrs.is_empty() {
                     "-".into()
@@ -984,7 +1104,7 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
 
 pub fn peers_add(home: &Path, addr: &str) -> Result<CommandOutput, String> {
     let addr = addr.trim();
-    if addr.is_empty() || addr.parse::<std::net::SocketAddr>().is_err() && !addr.contains(':') {
+    if !super::peers::dialable(addr) {
         return Err(format!("invalid peer address {addr:?}; expected host:port"));
     }
     let mut added = false;
