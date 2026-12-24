@@ -1122,16 +1122,21 @@ fn mesh_reconnect_in_a_home_without_the_bridge_says_another_home_runs_it() {
 // ---------------------------------------------------------------------------
 
 /// One row of a daemon's network status: the address `address` of the device
-/// `fingerprint`, which the peer book calls `name` and has at `recorded`.
+/// `fingerprint`, which the peer book calls `name` and has at `recorded`. A
+/// row in `backoff` says when the address is tried again.
 fn peer_row(name: &str, fingerprint: &str, address: &str, state: &str, recorded: &[&str]) -> Value {
     let recorded: Vec<Value> = recorded
         .iter()
         .map(|addr| json!({"addr": addr, "source": "handshake", "last_seen_ms": 1}))
         .collect();
-    json!({
+    let mut row = json!({
         "name": name, "fingerprint": fingerprint, "address": address, "all_addrs": recorded,
         "source": "config", "state": state, "pinned": !fingerprint.is_empty(), "configured": true,
-    })
+    });
+    if state == "backoff" {
+        row["retry_at_ms"] = json!(30_000);
+    }
+    row
 }
 
 /// What `mesh status` says of its peers and what `mesh reconnect` prints for
@@ -1253,9 +1258,7 @@ fn mesh_reconnect_counts_the_devices_that_mesh_status_lists() {
 /// that with the leftover key beside it too.
 #[test]
 fn a_leftover_enabled_false_does_not_keep_a_machine_with_a_mesh_identity_off_the_network() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = free.local_addr().unwrap().to_string();
-    drop(free);
+    let listen = reserve_addr().local_addr().unwrap().to_string();
     let mesh = json!({"listen": listen, "lanDiscovery": false});
     let home = bridge_home("onmesh", json!({"enabled": false, "mesh": mesh}));
     let out = run_cli(&home.path, &["mesh", "init", "--name", "on-the-mesh"], Duration::from_secs(15));

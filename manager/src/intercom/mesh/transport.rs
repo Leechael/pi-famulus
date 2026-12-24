@@ -37,6 +37,10 @@ const PONG_WAIT: Duration = Duration::from_millis(PONG_WAIT_MS);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 const RECEIPT_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// The receipts a connection takes in ahead of the worker that passes them
+/// on. Its peer writes all it held for this device when the connection
+/// starts, `RECEIPTS_HELD` at most, and others as they are made.
+const RECEIPT_LANE: usize = 64 + crate::intercom::link::RECEIPTS_HELD;
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -71,6 +75,9 @@ pub(in crate::intercom) struct MeshLive {
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
     admitted_members: std::collections::HashSet<[u8; 32]>,
+    /// The devices on their way in, each under the number of its admission.
+    arriving: HashMap<u64, Arriving>,
+    next_arrival: u64,
     /// Dial addresses the peer book lists for a device, address to
     /// fingerprint. A dialer started for the bare address waits while that
     /// device is linked. An address that only answered as a device is known
@@ -79,8 +86,13 @@ pub(in crate::intercom) struct MeshLive {
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
     pub(in crate::intercom) peers_wake: Arc<Notify>,
+    /// Starts the root's renewal round before its minute is over.
+    renew_wake: Arc<Notify>,
+    /// The name the registry has for the root itself that a renewal round
+    /// was last started for, while the root does not run under it yet.
+    renewed_as: Option<String>,
     pub(in crate::intercom) reconnect_epoch: u64,
-    pub bound_port: Option<u16>,
+    pub bound: Option<super::net::Bound>,
     pub lan_discovery: String,
     pub local_not_after: Option<u64>,
     pub local_kind: Option<String>,
@@ -90,6 +102,9 @@ pub(in crate::intercom) struct MeshLive {
     pub is_root: bool,
     pub identity_gate: Arc<std::sync::Mutex<()>>,
     bundle: HashMap<String, Vec<u8>>,
+    /// What became of the messages other devices sent, for the devices that
+    /// have not been told yet.
+    pub(in crate::intercom) receipts: crate::intercom::link::Receipts,
 }
 
 impl Default for MeshLive {
@@ -107,12 +122,16 @@ impl Default for MeshLive {
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
             admitted_members: std::collections::HashSet::new(),
+            arriving: HashMap::new(),
+            next_arrival: 0,
             address_owner: HashMap::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
             peers_wake: Arc::new(Notify::new()),
+            renew_wake: Arc::new(Notify::new()),
+            renewed_as: None,
             reconnect_epoch: 0,
-            bound_port: None,
+            bound: None,
             lan_discovery: String::new(),
             local_not_after: None,
             local_kind: None,
@@ -122,6 +141,7 @@ impl Default for MeshLive {
             is_root: false,
             identity_gate: Arc::new(std::sync::Mutex::new(())),
             bundle: HashMap::new(),
+            receipts: Default::default(),
         }
     }
 }
@@ -149,6 +169,13 @@ impl MeshLive {
     pub(in crate::intercom) fn local_label(&self) -> String {
         let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
         local.map_or_else(String::new, |local| device_label(local.name(), local.device_spki()))
+    }
+
+    /// The mesh this machine is in, by the fingerprint of its root; empty
+    /// outside a mesh.
+    pub(in crate::intercom) fn local_root(&self) -> String {
+        let local = self.live_identity.as_ref().and_then(|slot| slot.read().ok());
+        local.map_or_else(String::new, |local| fingerprint(local.root_spki()))
     }
 
     fn allocate_generation(&mut self) -> u64 {
@@ -319,11 +346,22 @@ pub async fn supervise(rt: Shared) {
     }
 }
 
+/// Receipts are owed to devices of the mesh this machine is in, the one
+/// under `root`. Those held for devices of another are dropped.
+fn keep_receipts_of(rt: &Shared, root: Option<&str>) {
+    let dropped = rt.state.lock().unwrap().mesh.receipts.keep_mesh(root);
+    if dropped > 0 {
+        mesh_log(&format!("dropped {dropped} receipts held for devices of a mesh this machine has left"));
+    }
+}
+
 fn set_inactive(rt: &Shared, reason: &str) {
+    keep_receipts_of(rt, None);
     let mut state = rt.state.lock().unwrap();
     state.mesh.state = "inactive".into();
     state.mesh.reason = reason.into();
     state.mesh.listener = "unbound".into();
+    state.mesh.bound = None;
     state.mesh.live_sockets = 0;
     // The machine takes no part in a mesh now, and is no longer named by one.
     state.mesh.live_identity = None;
@@ -358,6 +396,14 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         .map(|mesh| mesh.peers.clone())
         .unwrap_or_default();
     let own_fp = fingerprint(local.device_spki());
+    // An entry whose key is this machine's own is left out. Nothing else
+    // tells the user why its address has no row, or one of another device.
+    for peer in static_peers.iter().filter(|peer| super::peers::device_fingerprint(&peer.key) == own_fp) {
+        mesh_log(&format!(
+            "{}: its key in mesh.peers is this machine's own, so the entry is left out; the address is dialled only for a device that the peer book records there",
+            peer.address
+        ));
+    }
     let book = super::peers::load_peers(&rt.cfg.state_dir);
     let initial_targets = super::peers::merged_dial_targets(&static_peers, &book, &own_fp);
     let registered = registered_names(local.identity_dir());
@@ -365,7 +411,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
         state.mesh.reason.clear();
-        state.mesh.bound_port = None;
+        state.mesh.bound = None;
         state.mesh.lan_discovery = if rt.cfg.lan_discovery_enabled()
             && !super::net::lan_discovery_disabled_by_env()
             && !rt.clock.is_manual()
@@ -405,6 +451,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
             .collect();
         state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
     }
+    keep_receipts_of(&rt, Some(&fingerprint(local.root_spki())));
     // The registry names the root's own device too. After a rename the
     // credential on disk still carries the former name: replace it before
     // any peer is shown it.
@@ -458,13 +505,17 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         if *stop.borrow() {
             break;
         }
-        {
+        let changed = {
             let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
             let _gate = gate.lock().unwrap();
             let state = rt.state.lock().unwrap();
-            if identity::mesh_stamp(&rt.cfg.state_dir) != state.mesh.stamp {
-                break;
-            }
+            identity::mesh_stamp(&rt.cfg.state_dir) != state.mesh.stamp
+        };
+        // A registry that another process wrote is taken as it is now, and
+        // the links and the listener stay. Any other change of the identity
+        // files starts the mesh anew.
+        if changed && !take_registry_change(&rt).await {
+            break;
         }
         tokio::select! {
             _ = stop.changed() => break,
@@ -486,6 +537,164 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     inbound.abort_all();
     while inbound.join_next().await.is_some() {}
     reset_aborted_links(&rt);
+}
+
+/// Take a change of the mesh directory that is one of the root's registry
+/// alone, as `mesh invite`, `mesh rename` and `mesh revoke` make it: this
+/// machine is the root it was, under the device key and the root key it
+/// runs with. The links and the listener stay. A device that is revoked now
+/// loses its link, every device goes by the name the registry has for it
+/// now, and the renewal round starts at once, which issues a renamed device
+/// its credential. False when anything else changed or the registry cannot
+/// be read: the mesh then starts anew, which reads everything again.
+async fn take_registry_change(rt: &Shared) -> bool {
+    let rt = rt.clone();
+    let taken = tokio::task::spawn_blocking(move || {
+        let dir = rt.cfg.state_dir.join("mesh");
+        let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+        let _gate = gate.lock().unwrap();
+        let (previous, local) = {
+            let state = rt.state.lock().unwrap();
+            let local = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
+            (state.mesh.stamp.clone(), local)
+        };
+        // The stamp is read first, and the registry, the links and the
+        // devices on their way in after it. What is written later than that
+        // is seen by the next check, and a device whose admission begins
+        // later asks the registry itself, as it is by then.
+        let current = mesh_dir_stamp(&dir);
+        if current == previous {
+            return true;
+        }
+        if !own_registry_write(&previous, &current) {
+            return false;
+        }
+        // A stamp holds times and lengths: the keys themselves are compared.
+        let (Some(local), MeshIdentity::Ready(loaded)) = (local, load_mesh(&dir)) else {
+            return false;
+        };
+        let same_keys = loaded.device.spki() == local.device_spki() && loaded.root_spki == local.root_spki();
+        let Some(root) = loaded.root.as_ref().filter(|_| same_keys) else {
+            return false;
+        };
+        let linked = linked_devices(&rt.state.lock().unwrap());
+        let mut revoked = Vec::new();
+        for (peer_id, spki) in linked {
+            match root.is_revoked(&spki) {
+                Ok(false) => {}
+                Ok(true) => revoked.push((peer_id, spki)),
+                Err(_) => return false,
+            }
+        }
+        end_revoked(&rt, revoked);
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.stamp = current;
+        name_devices_from_registry(&mut state, &root.list());
+        state.mesh.renew_wake.notify_one();
+        true
+    });
+    taken.await.unwrap_or(false)
+}
+
+/// The devices this machine is linked to and those on their way in, each
+/// with its key. One on its way in that the registry was found to revoke
+/// is dealt with, and is left out: the daemon's own writes of the registry
+/// go on being taken as its own while that device's admission ends.
+fn linked_devices(state: &State) -> Vec<([u8; 32], Vec<u8>)> {
+    let spki = |row: &Arbitration| state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone());
+    let linked = state.mesh.arbitration.iter().filter_map(|(peer_id, row)| Some((*peer_id, spki(row)?)));
+    let arriving = state.mesh.arriving.values().filter(|device| !device.revoked);
+    linked.chain(arriving.map(|device| (device.peer_id, device.spki.clone()))).collect()
+}
+
+/// End the links of devices that the root's registry revokes, and log each
+/// link that was still there to end. A device on its way in is marked, and
+/// its admission shows no link.
+fn end_revoked(rt: &Shared, revoked: Vec<([u8; 32], Vec<u8>)>) {
+    for (peer_id, spki) in revoked {
+        let ended = {
+            let mut state = rt.state.lock().unwrap();
+            for device in state.mesh.arriving.values_mut().filter(|device| device.peer_id == peer_id) {
+                device.revoked = true;
+            }
+            end_link(&mut state, peer_id)
+        };
+        if ended {
+            let closed = fingerprint(&spki);
+            mesh_log(&format!("root closed the mesh link of {closed}: {}", identity::IdentityError::Revoked));
+        }
+    }
+}
+
+/// A device on its way in: authenticated, with its admission under way and
+/// no link yet. The root asks its registry about a device once, before its
+/// link shows. A revocation that the root takes after that finds no link to
+/// close, and a machine that becomes the root meanwhile has not asked a
+/// registry at all. Both ask about the devices on their way in as they ask
+/// about the linked ones (`linked_devices`), and mark those the registry
+/// revokes (`end_revoked`): the link of a marked device does not show.
+/// Nothing is read between showing a link and starting its session, so a
+/// link that shows answers.
+#[derive(Debug)]
+struct Arriving {
+    peer_id: [u8; 32],
+    spki: Vec<u8>,
+    revoked: bool,
+}
+
+/// Lists a device as one on its way in, until its link shows or its
+/// admission ends without one.
+struct Arrival {
+    rt: Shared,
+    number: u64,
+}
+
+impl Arrival {
+    /// Returns whether this machine is the root as well, read under the lock
+    /// that lists the device: a root asks its registry about the device
+    /// next, and a machine that becomes the root later finds it listed.
+    fn begin(rt: &Shared, spki: &[u8]) -> (Self, bool) {
+        let mut state = rt.state.lock().unwrap();
+        let number = state.mesh.next_arrival;
+        state.mesh.next_arrival += 1;
+        let device = Arriving { peer_id: mesh_id(spki), spki: spki.to_vec(), revoked: false };
+        state.mesh.arriving.insert(number, device);
+        (Self { rt: rt.clone(), number }, state.mesh.is_root)
+    }
+
+    /// The link of the device is about to show: whether the registry was
+    /// found to revoke the device while it was on its way in.
+    fn revoked(&self, state: &mut State) -> bool {
+        state.mesh.arriving.remove(&self.number).is_some_and(|device| device.revoked)
+    }
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        let mut state = self.rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.mesh.arriving.remove(&self.number);
+    }
+}
+
+/// End the link of a device whose socket is healthy: the root has revoked
+/// it. The session of the link finds its connection gone and closes it.
+/// Returns whether the device had a link.
+fn end_link(state: &mut State, peer_id: [u8; 32]) -> bool {
+    let Some(row) = state.mesh.arbitration.remove(&peer_id) else {
+        return false;
+    };
+    state.mesh.admitted_members.remove(&peer_id);
+    let fp = state.links.try_get(row.id).map(|link| link.mesh_fingerprint.clone()).unwrap_or_default();
+    settle_superseded(state, row.id);
+    if !state.retains_mesh_link(row.id) {
+        state.links.remove(row.id);
+    }
+    restamp_mesh_labels(state);
+    state.mesh.mesh_links = state.links.mesh_count();
+    if !fp.is_empty() {
+        links_ended(&mut state.mesh.peers, Some(&fp));
+    }
+    true
 }
 
 fn sync_dynamic_dialers(
@@ -596,11 +805,14 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
         if *stop.borrow() {
             return;
         }
-        let port = rt.state.lock().unwrap().mesh.bound_port;
-        if let Some(port) = port {
-            if let Some(beacon) = super::net::encode_beacon(&mesh_hex, &dev_hex, port) {
-                let _ = sock.send_to(&beacon, mcast_dest).await;
-                let _ = sock.send_to(&beacon, bcast_dest).await;
+        let bound = rt.state.lock().unwrap().mesh.bound;
+        for dest in [mcast_dest, bcast_dest] {
+            // A machine that hears a beacon dials the address it came from:
+            // a listener that does not take connections at every IPv4
+            // address is announced only from an address it takes them at.
+            let port = super::net::beacon_port(bound, || super::net::source_toward(dest));
+            if let Some(beacon) = port.and_then(|port| super::net::encode_beacon(&mesh_hex, &dev_hex, port)) {
+                let _ = sock.send_to(&beacon, dest).await;
             }
         }
         let sleep = rt.clock.sleep("intercom-mesh-lan", Duration::from_secs(5));
@@ -650,6 +862,10 @@ fn reset_aborted_links(rt: &Shared) {
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
     links_ended(&mut state.mesh.peers, None);
+    // Every dialer has been stopped: no dial is under way any more.
+    for row in state.mesh.peers.iter_mut().filter(|row| row.state == "connecting") {
+        row.state = "disconnected".into();
+    }
     state.mesh.wake.notify_waiters();
 }
 
@@ -677,8 +893,11 @@ async fn listener_loop(
                 {
                     let mut state = rt.state.lock().unwrap();
                     state.mesh.listener = format!("listening {bound}");
-                    state.mesh.bound_port = local_addr.map(|addr| addr.port());
+                    state.mesh.bound = super::net::bound(&listener);
                     state.mesh.listener_retry_at_ms = None;
+                    // The links that were up before the listener was tell
+                    // their peers of it now.
+                    state.mesh.wake.notify_waiters();
                 }
                 loop {
                     if *stop.borrow() {
@@ -852,25 +1071,27 @@ fn write_registry_under_gate<T, E>(
     let value = write()?;
     let after = mesh_dir_stamp(dir);
     if before == previous && own_registry_write(&before, &after) {
-        // The CLI uses a separate registry lock. If it revoked an active peer
-        // while we waited for that lock, don't mask the change with our stamp.
-        let peers: Vec<_> = {
-            let state = rt.state.lock().unwrap();
-            state.mesh.arbitration.values().filter_map(|row| {
-                state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone())
-            }).collect()
-        };
+        // The CLI uses a separate registry lock. If it revoked an active peer,
+        // or a device on its way in, while we waited for that lock, don't
+        // mask the change with our stamp.
+        let peers = linked_devices(&rt.state.lock().unwrap());
         let registry = RootAuthority::load(dir);
         if registry.as_ref().is_ok_and(|root| {
-            peers.iter().all(|spki| matches!(root.is_revoked(spki), Ok(false)))
+            peers.iter().all(|(_, spki)| matches!(root.is_revoked(spki), Ok(false)))
         }) {
             advance_own_stamp(rt, &previous, after);
             // The stamp now covers whatever the CLI wrote while this write
             // waited for the registry lock, so the links are not opened
             // again for it. A revocation was ruled out above. A rename is
-            // taken from the registry here.
+            // taken from the registry here, and the renewal round, which
+            // issues the renamed device its credential, starts at once.
             if let Ok(root) = registry {
-                name_devices_from_registry(&mut rt.state.lock().unwrap(), &root.list());
+                let mut state = rt.state.lock().unwrap();
+                let members = root.list();
+                let renamed = name_devices_from_registry(&mut state, &members);
+                if own_name_is_new(&mut state, &members) || renamed {
+                    state.mesh.renew_wake.notify_one();
+                }
             }
         }
     }
@@ -881,17 +1102,37 @@ fn write_registry_under_gate<T, E>(
 /// and on its rows. The root names a device when it opens a link to it or
 /// lists its addresses. A name that the registry gets afterwards is taken
 /// from here, in each place where the root reads its registry and does not
-/// open its links again.
-fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) {
+/// open its links again. Returns whether a device that the root is linked to
+/// or lists an address of went by another name.
+fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) -> bool {
     if !state.mesh.is_root {
-        return;
+        return false;
     }
+    let mut renamed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
         let name = shown_name(&fp, &member.name);
-        relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
-        name_rows(&mut state.mesh.peers, &fp, &name);
+        renamed |= relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
+        renamed |= name_rows(&mut state.mesh.peers, &fp, &name);
     }
+    renamed
+}
+
+/// Whether the registry has a name for the root itself that it does not run
+/// under, and for which no renewal round has been started. The root has no
+/// link and no row to itself: it runs under the name in its credential, and
+/// under a new one once it has installed the credential the round issues it.
+/// It does not install one that expires no later than the one it has, as
+/// when its clock is behind the moment that one was made. The names then
+/// stay different, and every round writes the registry. So a name counts
+/// once, and the round that comes once a minute tries it again.
+fn own_name_is_new(state: &mut State, members: &[identity::MemberInfo]) -> bool {
+    let own = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
+    let member = own.as_ref().and_then(|local| members.iter().find(|member| member.spki == local.device_spki()));
+    let named = own.as_ref().zip(member).filter(|(local, member)| local.name() != member.name).map(|(_, member)| member.name.clone());
+    let new = state.mesh.is_root && named.is_some() && named != state.mesh.renewed_as;
+    state.mesh.renewed_as = named;
+    new
 }
 
 /// On the root, the name its registry has for each member, by fingerprint.
@@ -934,18 +1175,21 @@ fn advance_own_stamp(rt: &Shared, previous: &MeshStamp, after: MeshStamp) {
     }
 }
 
+/// The root's renewal round: once a minute, and at once when the root has
+/// taken a registry that another process wrote.
 async fn renew_loop(rt: Shared) {
     let mut stop = rt.stop.subscribe();
+    let wake = rt.state.lock().unwrap().mesh.renew_wake.clone();
     loop {
         if *stop.borrow() {
             return;
         }
         tokio::select! {
             _ = stop.changed() => return,
-            _ = rt.clock.sleep("intercom-mesh-renew", Duration::from_secs(60)) => {
-                tick_renewal(&rt).await;
-            }
+            _ = wake.notified() => {}
+            _ = rt.clock.sleep("intercom-mesh-renew", Duration::from_secs(60)) => {}
         }
+        tick_renewal(&rt).await;
     }
 }
 
@@ -964,7 +1208,14 @@ async fn tick_renewal(rt: &Shared) {
         return;
     };
     let issued = load_issued(&dir);
-    name_devices_from_registry(&mut rt.state.lock().unwrap(), &members);
+    let renamed_self = {
+        let mut state = rt.state.lock().unwrap();
+        name_devices_from_registry(&mut state, &members);
+        // This is the round for the name the root has there now.
+        own_name_is_new(&mut state, &members);
+        state.mesh.renewed_as.is_some()
+    };
+    let own_spki = local_device_spki(rt);
     let mut changed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
@@ -977,6 +1228,9 @@ async fn tick_renewal(rt: &Shared) {
             }
             None => true,
         };
+        // The one on record for the root itself may name it as the registry
+        // does and be one it could not install.
+        let due = due || (renamed_self && own_spki.as_ref() == Some(&member.spki));
         if !due {
             continue;
         }
@@ -1117,6 +1371,7 @@ async fn inbound_handshake(
     work: Arc<MeshWork>,
 ) {
     let ip = source.ip;
+    let local_ip = tcp.local_addr().ok().map(|addr| addr.ip());
     if local_expired(&rt) {
         renew_self(&rt).await;
     }
@@ -1140,7 +1395,7 @@ async fn inbound_handshake(
                 receive_renewal_credential(&rt, established.stream).await;
                 return;
             }
-            admit(&rt, &local, established, None, Some(ip), true, &work).await;
+            admit(&rt, &local, established, None, Some(ip), local_ip, true, &work).await;
         }
         Err(error) => {
             log_refusal(
@@ -1248,6 +1503,20 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 let _ = stop.changed().await;
                 return;
             }
+            DialOutcome::NoPin => {
+                // The dialer keeps the key it was started with, so no later
+                // dial does better. It stops here, as it does after reaching
+                // this machine itself, and the row goes on saying why.
+                mesh_log(&format!("{}: {KEY_GIVES_NO_PIN}", peer.address));
+                set_peer(&rt, &peer.address, |row| {
+                    row.state = "backoff".into();
+                    row.reason = KEY_GIVES_NO_PIN.into();
+                    row.retry_at_ms = None;
+                    row.rtt_ms = None;
+                });
+                let _ = stop.changed().await;
+                return;
+            }
             DialOutcome::Failed(reason) => {
                 mesh_log(&format!("{}: {reason}", peer.address));
                 let (wait, next) = engine::next_backoff(delay);
@@ -1333,10 +1602,17 @@ enum DialOutcome {
     Lost { peer_id: [u8; 32], reason: String },
     Renewed,
     SelfConnection,
+    /// The key of the address gives no pin, and nothing was connected.
+    NoPin,
     Failed(String),
 }
 
 async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work: &MeshWork) -> DialOutcome {
+    // Before anything is connected: an address whose key gives no pin is
+    // not dialled as one that has no key.
+    let Ok(expected) = pin_bytes(&peer.key) else {
+        return DialOutcome::NoPin;
+    };
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&peer.address)).await;
     let tcp = match connect {
         Ok(Ok(tcp)) => {
@@ -1354,9 +1630,9 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
         renew_self(rt).await;
     }
     let local = current_local(rt, &local);
-    let expected = pin_bytes(&peer.key);
     let now = rt.clock.now_ms();
     let remote_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
+    let local_ip = tcp.local_addr().ok().map(|addr| addr.ip());
     let connect_result = dial(tcp, local.clone(), expected, now).await;
     match connect_result {
         Ok(established) => {
@@ -1369,7 +1645,7 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
                 let reason = "this device's credential has expired and the peer could not renew it; connect to the root machine";
                 return DialOutcome::Lost { peer_id, reason: reason.into() };
             }
-            match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, false, work).await {
+            match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, local_ip, false, work).await {
                 AdmitEnd::Kept { lived_ms } => DialOutcome::Up { lived_ms, peer_id },
                 AdmitEnd::Lost(reason) => DialOutcome::Lost { peer_id, reason: reason.into() },
             }
@@ -1379,15 +1655,26 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
     }
 }
 
-fn pin_bytes(key: &str) -> Option<Vec<u8>> {
+/// Why an address is not dialled when its key gives no pin, in words for its
+/// row. The configuration refuses such a key, so it is the peer book that
+/// holds it, and a daemon that runs does not take up a correction made there.
+const KEY_GIVES_NO_PIN: &str = "its key in mesh-peers.json is neither a device fingerprint nor a public key, so \
+     it is not dialled; forget the address with `pi-famulus mesh peers rm <address>`";
+
+/// What a dial of an address with `key` is pinned to: the fingerprint or the
+/// public key of a device, and nothing for an address without a key. A key
+/// that is neither is an error, and not an address without a key: a dial
+/// without a pin takes whichever device of the mesh answers. The
+/// configuration refuses such a key, and a dial does not rely on that.
+fn pin_bytes(key: &str) -> Result<Option<Vec<u8>>, ()> {
     if key.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let bytes = decode_hex(key).ok()?;
+    let bytes = decode_hex(key)?;
     if identity::raw_from_spki(&bytes).is_some() || bytes.len() == 32 {
-        Some(bytes)
+        Ok(Some(bytes))
     } else {
-        None
+        Err(())
     }
 }
 
@@ -1418,6 +1705,7 @@ async fn admit(
     established: super::handshake::Established,
     configured_address: Option<String>,
     remote_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
     inbound: bool,
     work: &MeshWork,
 ) -> AdmitEnd {
@@ -1463,7 +1751,9 @@ async fn admit(
         };
         return AdmitEnd::Lost(reason);
     }
-    let is_root = rt.state.lock().unwrap().mesh.is_root;
+    // The device is on its way in from here on, before the registry is asked
+    // about it: a revocation the root takes from now on reaches it.
+    let (arrival, is_root) = Arrival::begin(rt, &admitted.peer_spki);
     // The handshake authenticates the credential, but the registry is the
     // authority on revocation and invitation redemption. No link or writer may
     // become visible until the root has authorized this specific presentation.
@@ -1483,6 +1773,8 @@ async fn admit(
     } else {
         None
     };
+    #[cfg(feature = "test-clock")]
+    let _ = tokio::task::spawn_blocking(|| test_hold("PI_FAMULUS_MESH_HOLD_ADMISSION")).await;
     // The root is the authority on names: it goes by its registry, not by a
     // credential. It reads the name here and not further down: once a device
     // that joins has been sent its credential, nothing is waited for until
@@ -1539,26 +1831,23 @@ async fn admit(
     let id = LinkId::Mesh(peer_id);
     let fp = fingerprint(&peer_spki);
     let direction = admitted.direction;
-    let pinned = configured_address
-        .as_ref()
-        .and_then(|address| {
-            rt.cfg.mesh.as_ref().and_then(|mesh| {
-                mesh.peers
-                    .iter()
-                    .find(|peer| &peer.address == address)
-                    .map(|peer| !peer.key.is_empty())
-            })
-        })
-        .unwrap_or_else(|| {
-            rt.cfg.mesh.as_ref().is_some_and(|mesh| {
-                mesh.peers.iter().any(|peer| {
-                    pin_bytes(&peer.key).is_some_and(|key| pinned_equals(&key, &peer_spki))
-                })
-            })
-        });
+    let pinned = pinned_by_configuration(
+        rt.cfg.mesh.as_ref().map_or(&[], |mesh| mesh.peers.as_slice()),
+        configured_address.as_deref(),
+        &fingerprint(local.device_spki()),
+        &peer_spki,
+    );
     let mut reject = false;
-    let generation = {
+    let pushes = pushes();
+    let listed = 'listed: {
         let mut state = rt.state.lock().unwrap();
+        // The registry has revoked the device since it was asked about it,
+        // or this machine has become the root and its registry revokes it.
+        // Its link does not show. From here on the device is a linked one,
+        // and a revocation ends its link.
+        if arrival.revoked(&mut state) {
+            break 'listed None;
+        }
         // The device is named under the lock that makes its link visible. A
         // credential that a bundle brought before this is found here, and
         // one that a bundle brings afterwards relabels the link.
@@ -1590,7 +1879,7 @@ async fn admit(
         if let Some(address) = &configured_address {
             claim_configured_address(&mut state, id, address.clone());
         }
-        if reject {
+        Some(if reject {
             let live = state.mesh.arbitration.get(&peer_id).map(|row| {
                 if row.direction == Direction::Inbound {
                     "connected-inbound"
@@ -1631,6 +1920,15 @@ async fn admit(
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
                 link.mesh_peer_spki = peer_spki.clone();
+                // The link takes what is pushed to it from the step that
+                // shows it. Its session starts right after this step, and
+                // another thread can ask for the machine before it has: that
+                // request waits in the channel for the session. A link with
+                // controls left from an earlier connection takes pushes once
+                // its session has written those.
+                if link.control_outbox.is_empty() {
+                    link.connection.writer = Some(pushes.0.clone());
+                }
             }
             restamp_mesh_labels(&mut state);
             state.mesh.arbitration.insert(
@@ -1664,8 +1962,21 @@ async fn admit(
                 Some(&admitted.tls_kx),
             );
             generation
-        }
+        })
     };
+    drop(arrival);
+    let Some(generation) = listed else {
+        let error = identity::IdentityError::Revoked;
+        mesh_log(&format!("root refused mesh admission of {fp}: {error}"));
+        close_replaced(&mut stream).await;
+        return AdmitEnd::Lost(format!("refused by this root: {error}").into());
+    };
+    // The session starts next, with nothing waited for in between.
+    let mut end = SessionEnd { rt: rt.clone(), id, peer_id, fp: fp.clone(), generation, ended: false };
+    #[cfg(feature = "test-clock")]
+    if std::env::var_os("PI_FAMULUS_MESH_HOLD_SESSION").is_some() {
+        let _ = tokio::task::spawn_blocking(|| test_hold("PI_FAMULUS_MESH_HOLD_SESSION")).await;
+    }
     let started = rt.clock.now_ms();
     session(
         rt.clone(),
@@ -1679,15 +1990,61 @@ async fn admit(
         first_member.is_some(),
         configured_address,
         remote_ip,
+        local_ip,
         work,
+        pushes,
         initial_frame,
     )
     .await;
+    end.ended = true;
     if reject {
         return AdmitEnd::Lost("the device is already linked".into());
     }
     let lived_ms = rt.clock.now_ms().saturating_sub(started);
     AdmitEnd::Kept { lived_ms }
+}
+
+/// Whether the configuration pins the device of a link: by the key of the
+/// entry for the address that was dialled, or else by the key of any entry
+/// that names the device. An entry whose key is this machine's own is left
+/// out when the addresses to dial are put together. It is not what its
+/// address was dialled for, and pins nothing.
+fn pinned_by_configuration(peers: &[MeshPeer], dialled: Option<&str>, own_fp: &str, peer_spki: &[u8]) -> bool {
+    let own = |peer: &MeshPeer| super::peers::device_fingerprint(&peer.key) == own_fp;
+    match dialled.and_then(|address| peers.iter().find(|peer| peer.address == address && !own(peer))) {
+        Some(entry) => !entry.key.is_empty(),
+        None => peers.iter().any(|peer| matches!(pin_bytes(&peer.key), Ok(Some(key)) if pinned_equals(&key, peer_spki))),
+    }
+}
+
+/// Ends the session of a connection whose task is dropped before the
+/// session has ended by itself. The mesh loop stops the dialer of an
+/// address that is no longer one to dial, and the connection that dialer
+/// made is closed with it. The link would otherwise stay listed as up with
+/// nothing reading or writing it, and a request written to it would have
+/// its 15 seconds to wait.
+struct SessionEnd {
+    rt: Shared,
+    id: LinkId,
+    peer_id: [u8; 32],
+    fp: String,
+    generation: u64,
+    ended: bool,
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        if self.ended || std::thread::panicking() {
+            return;
+        }
+        // Another thread may have panicked with the state locked. This task
+        // has not, and ends its session all the same.
+        let mut state = self.rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        end_session_in(&mut state, self.id, self.peer_id, &self.fp, self.generation);
+        // The mesh loop left the row of the address in place while it
+        // showed a link, and goes over its rows once more.
+        state.mesh.peers_wake.notify_one();
+    }
 }
 
 fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
@@ -1861,25 +2218,34 @@ fn attach_status(
 }
 
 /// Call the device of a link by `name` from now on, in its label and on its
-/// rows.
-fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) {
+/// rows. Returns whether the link went by another name. An entry without a
+/// name is left without one: it is that of a device whose address leads to
+/// another now, kept for a control or a subscription, and is not to be
+/// found by name. `admit` names the device when it links again.
+fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) -> bool {
     let label = sanitise_label(&name);
-    let Some(link) = state.links.try_get_mut(id).filter(|link| link.mesh_raw_name != label) else {
-        return;
+    let other = |raw: &str| !raw.is_empty() && raw != label;
+    let Some(link) = state.links.try_get_mut(id).filter(|link| other(&link.mesh_raw_name)) else {
+        return false;
     };
     link.mesh_raw_name = label;
     restamp_mesh_labels(state);
     name_rows(&mut state.mesh.peers, fp, &name);
+    true
 }
 
 /// Give the rows of the device `fp` that carry a name the one it goes by
 /// now. `mesh status` lists a device once, under the first name its rows
-/// have. A row without a name stays without one.
-fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) {
+/// have. A row without a name stays without one. Returns whether a row went
+/// by another name.
+fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) -> bool {
     let named = |row: &&mut PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
-    for row in rows.iter_mut().filter(named) {
+    let mut renamed = false;
+    for row in rows.iter_mut().filter(named).filter(|row| row.name != name) {
         row.name = name.to_string();
+        renamed = true;
     }
+    renamed
 }
 
 /// The name the rows of the device `fp` go by: the one on the row of its
@@ -2243,7 +2609,10 @@ async fn wait_install_gate() {
 /// waits there, a file of that name with `.held` added exists too.
 /// PI_FAMULUS_MESH_HOLD_PRESENT stops a device between storing a credential
 /// and presenting it, PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE the root between
-/// reading the state of its mesh directory and writing its registry.
+/// reading the state of its mesh directory and writing its registry, and
+/// PI_FAMULUS_MESH_HOLD_ADMISSION a machine between authorizing a device
+/// and showing its link, and PI_FAMULUS_MESH_HOLD_SESSION a machine between
+/// showing a link and starting its session.
 #[cfg(feature = "test-clock")]
 fn test_hold(var: &str) {
     let Ok(path) = std::env::var(var) else {
@@ -2253,6 +2622,15 @@ fn test_hold(var: &str) {
         let _ = std::fs::write(format!("{path}.held"), b"");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Black-box tests make the daemon fail at a point of its work for as long
+/// as the file that the environment variable `var` names exists.
+/// PI_FAMULUS_MESH_FAIL_REGISTRY_READ fails the reading of the registry that
+/// a machine was handed with the root key.
+#[cfg(feature = "test-clock")]
+fn test_fault(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|path| Path::new(&path).exists())
 }
 
 async fn handle_own_credential(rt: &Shared, v: &Value) {
@@ -2461,6 +2839,14 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
     rt.state.lock().unwrap().links.try_send_all_mesh(frame);
 }
 
+/// The channel a link is written through. What is pushed to the writer of
+/// the link waits in it until the session of the link writes it.
+type Pushes = (mpsc::Sender<crate::intercom::Push>, mpsc::Receiver<crate::intercom::Push>);
+
+fn pushes() -> Pushes {
+    mpsc::channel(128)
+}
+
 #[allow(clippy::too_many_arguments)] // Keep authenticated peer/session provenance explicit at this transport seam.
 async fn session(
     rt: Shared,
@@ -2476,7 +2862,9 @@ async fn session(
     redeemed_first: bool,
     configured_address: Option<String>,
     remote_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
     work: &MeshWork,
+    pushes: Pushes,
     initial_frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
 ) {
     if *rt.stop.subscribe().borrow() {
@@ -2498,7 +2886,7 @@ async fn session(
     });
     drive_session(
         rt, id, peer_id, fp, generation, local, admitted, redeemed_first,
-        configured_address, remote_ip, work, &out_tx,
+        configured_address, remote_ip, local_ip, work, &out_tx, pushes,
         futures_util::stream::iter(initial_frame).chain(incoming),
     ).await;
     drop(out_tx);
@@ -2519,11 +2907,12 @@ async fn drive_session(
     redeemed_first: bool,
     configured_address: Option<String>,
     remote_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
     work: &MeshWork,
     out_tx: &mpsc::Sender<Message>,
+    (tx, mut rx): Pushes,
     mut incoming: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 ) {
-    let (tx, mut rx) = mpsc::channel::<crate::intercom::Push>(128);
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     let writer = SocketWriter { rt: &rt, peer_id, generation, out: out_tx, wake: &wake };
@@ -2615,7 +3004,7 @@ async fn drive_session(
     });
     // Receipts have no RPC id to reject when the remote-op pool is full.
     // Keep them ordered and independent of slow requests from any peer.
-    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(64);
+    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(RECEIPT_LANE);
     let mut receipt_overflow_logged = false;
     control_worker.spawn({
         let rt = rt.clone();
@@ -2646,6 +3035,9 @@ async fn drive_session(
         return;
     }
     let mut endpoint_tasks = JoinSet::new();
+    // Set while the peer has been told of no listener because none was bound
+    // yet, and one is still to be.
+    let mut listener_untold = false;
     if live && (remote_ip.is_some() || configured_address.is_some()) {
         let rt_ep = rt.clone();
         let out_ep = out_tx.clone();
@@ -2653,12 +3045,12 @@ async fn drive_session(
         let peer_name_ep = sanitise_peer_name(&admitted.peer_name);
         let cfg_addr_ep = configured_address.clone();
         let remote_ip_str = remote_ip.map(|ip| ip.to_string());
-        let bound_port = rt.state.lock().unwrap().mesh.bound_port;
+        let bound = rt.state.lock().unwrap().mesh.bound;
+        listener_untold = bound.is_none() && !rt.cfg.effective_mesh_listen().is_empty();
         let now_ep = rt.clock.now_ms();
         endpoint_tasks.spawn(async move {
             let state_dir = rt_ep.cfg.state_dir.clone();
-            let listen = rt_ep.cfg.effective_mesh_listen().to_string();
-            let (addrs, known): (Vec<String>, Vec<Value>) = tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 let initial_addrs: Vec<String> = cfg_addr_ep.into_iter().collect();
                 let _ = super::peers::record_connected(
                     &state_dir,
@@ -2669,23 +3061,9 @@ async fn drive_session(
                     "handshake",
                     now_ep,
                 );
-                let addrs = super::net::advertised_addrs(&listen, bound_port);
-                let book = super::peers::load_peers(&state_dir);
-                (addrs, gossip(book))
             })
-            .await
-            .unwrap_or_default();
-            let listen_port = bound_port.unwrap_or(0);
-            let frame = json!({
-                "type": "mesh_endpoints",
-                "v": 1,
-                "listen_port": listen_port,
-                "addrs": addrs,
-                "known": known,
-            });
-            if !stale_generation(&rt_ep, peer_id, generation) {
-                let _ = out_ep.try_send(Message::Text(frame.to_string().into()));
-            }
+            .await;
+            tell_endpoints(&rt_ep, &out_ep, peer_id, generation, bound, local_ip).await;
         });
     }
     if live && admitted.kind == CredentialKind::Member && root_key_present(local.identity_dir()) {
@@ -2717,6 +3095,20 @@ async fn drive_session(
     // then only read, until its peer closes it or the grace period ends.
     let mut drain_until: Option<u64> = None;
     loop {
+        // Made before the state is looked at: it also completes for a wake
+        // that comes between that look and the wait below.
+        let woken = wake.notified();
+        if listener_untold {
+            let bound = rt.state.lock().unwrap().mesh.bound;
+            if bound.is_some() {
+                listener_untold = false;
+                let rt = rt.clone();
+                let out_tx = out_tx.clone();
+                endpoint_tasks.spawn(async move {
+                    tell_endpoints(&rt, &out_tx, peer_id, generation, bound, local_ip).await;
+                });
+            }
+        }
         let now = rt.clock.now_ms();
         if drain_until.is_none() && stale_generation(&rt, peer_id, generation) {
             if !superseded() {
@@ -2730,6 +3122,13 @@ async fn drive_session(
         }
         if drain_until.is_some_and(|until| now >= until || !superseded()) {
             let _ = out_tx.try_send(Message::Close(None));
+            teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+            return;
+        }
+        if drain_until.is_none() && write_receipts(&writer, id, ping_seq.wrapping_add(1)).await.is_err() {
+            if superseded() {
+                continue;
+            }
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
@@ -2782,7 +3181,7 @@ async fn drive_session(
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
-            _ = wake.notified() => {
+            _ = woken => {
                 snap_deadline = rt.clock.now_ms();
                 continue;
             }
@@ -2865,12 +3264,17 @@ async fn drive_session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
+                let receipt = (str_field(&packet.value, "type") == "receipt").then(|| packet.value.clone());
                 if let Err(packet) = queue_packet(&writer, id, packet).await {
                     if !superseded() {
                         teardown_with_packet(&rt, id, peer_id, &fp, generation, &mut rx, Some(packet));
                         return;
                     }
                     release_inbox(&rt, id, generation, &mut rx, Some(packet));
+                } else if let Some(receipt) = receipt {
+                    // The peer has read it once it answers the next ping.
+                    let mut state = rt.state.lock().unwrap();
+                    state.mesh.receipts.wrote(id, generation, &receipt, ping_seq.wrapping_add(1));
                 }
             }
             incoming = incoming.next() => {
@@ -2908,6 +3312,7 @@ async fn drive_session(
                                             .saturating_add(PING_INTERVAL.as_millis() as u64);
                                     }
                                     let mut state = rt.state.lock().unwrap();
+                                    state.mesh.receipts.confirmed(id, generation, seq);
                                     if let Some(peer) = state
                                         .mesh
                                         .peers
@@ -2973,7 +3378,7 @@ async fn drive_session(
                             let rt_rt = rt.clone();
                             let out_rt = out_tx.clone();
                             endpoint_tasks.spawn(async move {
-                                handle_root_transfer(&rt_rt, &out_rt, v).await;
+                                handle_root_transfer(&rt_rt, &out_rt, peer_id, v).await;
                             });
                             continue;
                         }
@@ -3151,6 +3556,22 @@ async fn queue_packet(
     Ok(())
 }
 
+/// Writes the receipts that wait for the device of this connection: those
+/// made while it had none, those its inbox had no room for, and those an
+/// earlier connection was handed without an answer from its peer
+/// afterwards. Each is taken only once the socket has room for it. `ping`
+/// is the next one this connection sends.
+async fn write_receipts(writer: &SocketWriter<'_>, id: LinkId, ping: u64) -> Result<(), ()> {
+    while writer.rt.state.lock().unwrap().receipt_waits(id) {
+        let room = writer.reserve().await?;
+        match writer.rt.state.lock().unwrap().take_receipt(id, writer.generation, Some(ping)) {
+            Some(receipt) => room.send(Message::Text(receipt.to_string().into())),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::intercom) fn note_local_sessions_changed(rt: &Shared) {
     rt.state.lock().unwrap().mesh.wake.notify_waiters();
 }
@@ -3212,6 +3633,40 @@ async fn publish_snapshot(
     *last = encoded;
     *last_ms = now;
     true
+}
+
+/// Tell the peer of a link where the listener of this machine takes
+/// connections, and the addresses it has on record for other devices. The
+/// peer adds what it is told to what it has: it can be told again.
+async fn tell_endpoints(
+    rt: &Shared,
+    out: &mpsc::Sender<Message>,
+    peer_id: [u8; 32],
+    generation: u64,
+    bound: Option<super::net::Bound>,
+    local_ip: Option<IpAddr>,
+) {
+    let state_dir = rt.cfg.state_dir.clone();
+    let listen = rt.cfg.effective_mesh_listen().to_string();
+    let (addrs, known) = tokio::task::spawn_blocking(move || {
+        let addrs = super::net::advertised_addrs(&listen, bound);
+        (addrs, gossip(super::peers::load_peers(&state_dir)))
+    })
+    .await
+    .unwrap_or_default();
+    // The peer records this port with the address the link comes from,
+    // which is the one it leaves this machine from.
+    let listen_port = super::net::port_at(bound, local_ip).unwrap_or(0);
+    let frame = json!({
+        "type": "mesh_endpoints",
+        "v": 1,
+        "listen_port": listen_port,
+        "addrs": addrs,
+        "known": known,
+    });
+    if !stale_generation(rt, peer_id, generation) {
+        let _ = out.try_send(Message::Text(frame.to_string().into()));
+    }
 }
 
 /// What this device passes on about the others it knows: up to four
@@ -3333,7 +3788,10 @@ fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
     }
 }
 
-fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String> {
+/// Take the identity on disk for the one this mesh runs under, with its
+/// links as they are. `asked_by` is the device that handed this machine the
+/// root key, when it became the root that way.
+fn reload_live_identity_from_disk(rt: &Shared, dir: &Path, asked_by: Option<[u8; 32]>) -> Result<(), String> {
     let loaded = match load_mesh(dir) {
         MeshIdentity::Ready(loaded) => *loaded,
         MeshIdentity::Absent => return Err("mesh identity absent after update".into()),
@@ -3348,8 +3806,13 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     let renewal = renewal_due_at(loaded.presentation.as_bytes()).ok();
     let new_local = LocalIdentity::from_loaded(loaded);
     let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
-    let registry = is_root.then(|| RootAuthority::load(dir).ok()).flatten();
+    let registry = is_root.then(|| RootAuthority::load(dir));
+    #[cfg(feature = "test-clock")]
+    let registry = registry.map(|read| {
+        if test_fault("PI_FAMULUS_MESH_FAIL_REGISTRY_READ") { Err(identity::IdentityError::Io) } else { read }
+    });
     let mut state = rt.state.lock().unwrap();
+    let linked = if is_root { linked_devices(&state) } else { Vec::new() };
     if let Some(slot) = state.mesh.live_identity.as_ref() {
         if let Ok(mut guard) = slot.write() {
             *guard = new_local;
@@ -3366,9 +3829,36 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     // The links stay as they are. A machine that has just become the root
     // has named them after the newest credentials it holds, and goes by
     // the registry it was handed from here on.
-    if let Some(root) = registry {
+    if let Some(Ok(root)) = &registry {
         name_devices_from_registry(&mut state, &root.list());
     }
+    drop(state);
+    // That registry may revoke a device this machine is linked to: only the
+    // root knows of a revocation. The link of a device it revokes ends here,
+    // as it does when a root takes a revocation. The link the registry came
+    // over stays whatever the registry says: the answer to the root that
+    // handed it over is still to be written on it. When the registry cannot
+    // be read or asked, every link stays. A revocation that is not acted on
+    // here is acted on when this root next takes a change of its registry.
+    // A device that links from now on is admitted by a root.
+    let mut revoked = Vec::new();
+    let mut unasked = None;
+    for (peer_id, spki) in linked {
+        let asked = registry.as_ref().map(|read| read.as_ref().map_err(|error| *error).and_then(|root| root.is_revoked(&spki)));
+        match asked {
+            Some(Ok(true)) if Some(peer_id) == asked_by => mesh_log(&format!(
+                "the registry revokes {}, which handed it over with the root key: its link stays until the registry next changes",
+                fingerprint(&spki)
+            )),
+            Some(Ok(true)) => revoked.push((peer_id, spki)),
+            Some(Err(error)) => unasked = Some(error),
+            _ => {}
+        }
+    }
+    if let Some(error) = unasked {
+        mesh_log(&format!("the new root could not ask its registry about the devices it is linked to, and keeps their links: {error}"));
+    }
+    end_revoked(rt, revoked);
     Ok(())
 }
 
@@ -3542,7 +4032,7 @@ pub(in crate::intercom) async fn transfer_root(
             let _gate = gate.lock().unwrap();
             identity::demote_root_with_guard(&dir, &transfer_guard, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
                 .map_err(|e| e.to_string())?;
-            reload_live_identity_from_disk(&rt, &dir)
+            reload_live_identity_from_disk(&rt, &dir, None)
         }
     })
     .await
@@ -3571,7 +4061,7 @@ async fn send_root_transfer_ack(
     let _ = enqueue_write(out, Message::Text(ack.to_string().into())).await;
 }
 
-async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, v: Value) {
+async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, from: [u8; 32], v: Value) {
     let rpc_id = v["id"].clone();
     if v["v"] != 1 {
         send_root_transfer_ack(out, rpc_id, false, Some("unsupported root_transfer version")).await;
@@ -3612,7 +4102,7 @@ async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, v: Value
                 DEFAULT_MEMBER_VALIDITY_MS,
             )
             .map_err(|e| e.to_string())?;
-            reload_live_identity_from_disk(&rt, &dir)
+            reload_live_identity_from_disk(&rt, &dir, Some(from))
         }
     })
     .await;
@@ -3901,6 +4391,10 @@ pub(in crate::intercom) async fn handle_mesh_send(
     if mid.is_empty() || to.is_empty() {
         return error("protocol", "send requires message_id and to");
     }
+    // The receipt carries the id back, and may be held for the sender.
+    if mid.len() > super::super::replay::MESSAGE_ID_MAX {
+        return error("protocol", "invalid device message");
+    }
     let label = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(id) else {
@@ -3986,10 +4480,19 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     let route = {
         let mut state = rt.state.lock().unwrap();
         state.prune_deliveries(rt.clock.now_ms());
+        // The receipt path of a Claude session advances the delivery itself
+        // and retries a final status the session did not take, so it has to
+        // see what the filter for other senders drops. But not a repeat of
+        // the status the delivery has, below `delivered`: it would tell the
+        // session the same thing again.
+        let below_delivered = super::super::deliveries::rank(status) < 3;
         state.messages.get(mid)
             .filter(|delivery| delivery.outbound_link == Some(id) && delivery.target == reporter)
-            .filter(|delivery| delivery.origin.starts_with("claude/")
-                || (delivery.status != status && !delivery.ignores(status, true)))
+            .filter(|delivery| if delivery.origin.starts_with("claude/") {
+                delivery.status != status || !below_delivered
+            } else {
+                delivery.status != status && !delivery.ignores(status, true)
+            })
             .map(|delivery| (delivery.origin.clone(), delivery.token.clone()))
     };
     let Some((origin, token)) = route else {
@@ -4022,6 +4525,12 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
+}
+
+/// The link of the device with this fingerprint, whether or not the device
+/// is linked now.
+pub(in crate::intercom) fn device_link(fingerprint: &str) -> Option<LinkId> {
+    Some(LinkId::Mesh(decode_hex(fingerprint).ok()?.try_into().ok()?))
 }
 
 /// A device's label as the other machines of its mesh show it.
@@ -4133,8 +4642,11 @@ fn release_inbox(
 }
 
 fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
-    let mut state = rt.state.lock().unwrap();
-    settle_generation(&mut state, id, generation);
+    end_session_in(&mut rt.state.lock().unwrap(), id, peer_id, fp, generation);
+}
+
+fn end_session_in(state: &mut State, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
+    settle_generation(state, id, generation);
     let current = state
         .mesh
         .arbitration
@@ -4152,7 +4664,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     if !keep {
         state.links.remove(id);
     }
-    restamp_mesh_labels(&mut state);
+    restamp_mesh_labels(state);
     state.mesh.mesh_links = state.links.mesh_count();
     links_ended(&mut state.mesh.peers, Some(fp));
     state.mesh.wake.notify_waiters();
@@ -4433,6 +4945,33 @@ mod tests {
             rows(&rt.state.lock().unwrap().mesh),
             ["cube connected-outbound minis.example:7447", "- backoff 100.108.191.102:7447"]
         );
+    }
+
+    /// A device lost its address to another of the same name, and its entry
+    /// is kept for a control that is still to be written to it. The registry
+    /// has it as a member under that name, and does not give the entry the
+    /// name back.
+    #[test]
+    fn a_link_entry_that_lost_its_name_does_not_get_it_back_from_the_registry() {
+        let rt = runtime();
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.is_root = true;
+        let members = [b"old".to_vec(), b"new".to_vec()].map(|spki| super::identity::MemberInfo { spki, name: "leaf".into() });
+        let [old, new] = [0, 1].map(|at| LinkId::Mesh(super::mesh_id(&members[at].spki)));
+        for (id, member) in [old, new].into_iter().zip(&members) {
+            super::claim_configured_address(&mut state, id, "leaf.example:7447".into());
+            let link = state.links.insert(id);
+            link.mesh_raw_name = "leaf".into();
+            link.mesh_fingerprint = super::fingerprint(&member.spki);
+            link.control_outbox.push_back(super::json!({"type": "idle_cancel"}));
+            super::restamp_mesh_labels(&mut state);
+        }
+        assert_eq!(state.links.mesh_for_label("leaf"), Ok(Some(new)));
+
+        let renamed = super::name_devices_from_registry(&mut state, &members);
+        assert_eq!(state.links.mesh_for_label("leaf"), Ok(Some(new)));
+        assert!(!renamed, "no device goes by another name");
+        assert_eq!(state.links.try_get(old).unwrap().mesh_label, "");
     }
 
     #[test]
@@ -4772,6 +5311,104 @@ mod tests {
             assert!(shown.reason.contains("refused"), "the row says why the dial failed: {shown:?}");
             assert!(shown.retry_at_ms.is_some(), "and when it is tried again: {shown:?}");
         }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// An entry of `mesh.peers` whose key is this machine's own is left out,
+    /// and its address may be dialled for a device that the peer book
+    /// records there. The entry does not make that link a pinned one.
+    #[test]
+    fn an_entry_with_this_machines_own_key_pins_no_link_to_its_address() {
+        let spki = |byte: &str| format!("302a300506032b6570032100{}", byte.repeat(32));
+        let (own, castle) = (spki("6b"), spki("5a"));
+        let fp = |spki: &str| super::fingerprint(&super::decode_hex(spki).unwrap());
+        let at = |key: &str| vec![crate::intercom::config::MeshPeer { address: "10.0.0.1:7447".into(), key: key.into() }];
+        let pinned = |key: &str, dialled: Option<&str>| {
+            super::pinned_by_configuration(&at(key), dialled, &fp(&own), &super::decode_hex(&castle).unwrap())
+        };
+        for key in [fp(&own), fp(&own).to_uppercase(), own.clone(), own.to_uppercase()] {
+            assert!(!pinned(&key, Some("10.0.0.1:7447")), "{key}");
+        }
+        // The key of the device that answered pins the link, to the address
+        // of its entry and to any other; an entry without a key pins none.
+        for key in [fp(&castle), castle.to_uppercase()] {
+            assert!(pinned(&key, Some("10.0.0.1:7447")) && pinned(&key, Some("10.0.0.2:7447")) && pinned(&key, None), "{key}");
+        }
+        assert!(!pinned("", Some("10.0.0.1:7447")) && !pinned("", None));
+    }
+
+    /// A key that is neither a fingerprint nor a public key gives no pin.
+    /// The configuration refuses one, and a peer book that was edited by
+    /// hand can hold one. Its address is not dialled as one without a key.
+    #[tokio::test]
+    async fn an_address_whose_key_gives_no_pin_is_not_connected_to() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (rt, local, temp) = root_runtime();
+        // Something answers at the address: a dial without a pin reaches it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let answering = tokio::spawn({
+            let reached = reached.clone();
+            async move {
+                while let Ok(connection) = listener.accept().await {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    drop(connection);
+                }
+            }
+        });
+        for key in ["zz", "abcd", &"a".repeat(63)] {
+            rt.state.lock().unwrap().mesh.peers.clear();
+            let shown = dialled_row(&rt, &local, &address, key, |row| row.state != "connecting").await;
+            assert_eq!(reached.load(Ordering::SeqCst), 0, "the address was connected to, with the key {key}: {shown:?}");
+            assert_eq!(shown.state, "backoff", "{key}: {shown:?}");
+            assert!(shown.pinned && shown.retry_at_ms.is_none(), "it is not tried again, with the key {key}: {shown:?}");
+            assert!(shown.reason.contains("neither a device fingerprint nor a public key"), "the row says what is wrong with the key {key}: {shown:?}");
+        }
+        answering.abort();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The row of such an address says what is wrong for as long as the
+    /// address is on record: while the root takes a change of its registry
+    /// without a new start, while the mesh is inactive, where a row that
+    /// said `connecting` says `disconnected`, and once it is active again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_row_of_an_address_whose_key_gives_no_pin_outlasts_a_registry_change_and_an_inactive_mesh() {
+        let (mut rt, _, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some(String::new()), ..Default::default()
+        });
+        let dir = rt.cfg.state_dir.join("mesh");
+        let book = super::json!({"version":1,"peers":[{
+            "fingerprint":"zz", "name":"someone",
+            "addresses":[{"addr":"127.0.0.1:1","source":"handshake","lastSeenMs":1}],
+        }]});
+        std::fs::write(dir.join("mesh-peers.json"), book.to_string()).unwrap();
+        let shown = || -> Vec<(String, String, Option<u64>)> {
+            let state = rt.state.lock().unwrap();
+            state.mesh.peers.iter().map(|row| (row.state.clone(), row.reason.clone(), row.retry_at_ms)).collect()
+        };
+        let refused = [("backoff".to_string(), super::KEY_GIVES_NO_PIN.to_string(), None)];
+        let mesh_is = |wanted: &'static str| (rt.state.lock().unwrap().mesh.state == wanted).then_some(());
+        let mesh = tokio::spawn(super::supervise(rt.clone()));
+        wait_for(|| (shown() == refused).then_some(())).await;
+
+        let before = rt.state.lock().unwrap().mesh.stamp.clone();
+        super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+        wait_for(|| (rt.state.lock().unwrap().mesh.stamp != before).then_some(())).await;
+        assert_eq!(shown(), refused, "after a change of the registry");
+
+        let aside = temp.join("aside");
+        std::fs::rename(&dir, &aside).unwrap();
+        wait_for(|| mesh_is("inactive")).await;
+        assert_eq!(shown(), refused, "while the mesh is inactive");
+        std::fs::rename(&aside, &dir).unwrap();
+        wait_for(|| mesh_is("active")).await;
+        wait_for(|| (shown() == refused).then_some(())).await;
+
+        rt.stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), mesh).await.expect("the mesh loop did not stop").unwrap();
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -5156,7 +5793,7 @@ mod tests {
         let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
         let driver = async {
             tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
-                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, &work, &out, incoming,
+                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, None, &work, &out, super::pushes(), incoming,
             )).await
         };
         let observe = async {
@@ -5219,6 +5856,18 @@ mod tests {
         generation: u64,
         incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
     ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        drive_test_pushes(rt, local, work, generation, super::pushes(), incoming)
+    }
+
+    /// The same, with the channel the link was given when it was shown.
+    fn drive_test_pushes(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        pushes: super::Pushes,
+        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
         let (out, outgoing) = tokio::sync::mpsc::channel(64);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
@@ -5227,7 +5876,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, &work, &out, incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, pushes, incoming).await;
         });
         (task, outgoing)
     }
@@ -5522,16 +6171,18 @@ mod tests {
             state.admit("mid", "pi/stalled", "pi/target", true, rt.clock.now_ms()).unwrap();
             state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
         }
-        let (inbound, rx) = tokio::sync::mpsc::channel(128);
+        // The burst is two more than the lane holds.
+        let burst = super::RECEIPT_LANE + 2;
+        let (inbound, rx) = tokio::sync::mpsc::channel(burst + 2);
         let stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|msg| (Ok(msg), rx)) }));
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
         let receipt = text(json!({"type":"receipt","message_id":"mid","from":"pi/target","status":"delivered"}));
         inbound.send(receipt.clone()).await.unwrap();
         let stalled = tokio::time::timeout(Duration::from_secs(1), plugin.recv()).await.unwrap().unwrap();
         assert_eq!(stalled.value["status"], "delivered");
-        // Hold the write ACK so the receipt worker cannot drain its 64 slots.
+        // Hold the write ACK so the receipt worker cannot drain its lane.
         let stalled_ack = stalled.written.unwrap();
-        for _ in 0..65 {
+        for _ in 0..burst {
             inbound.try_send(receipt.clone()).unwrap();
         }
         inbound.try_send(text(json!({"type":"status","id":"after-burst"}))).unwrap();
@@ -5688,7 +6339,7 @@ mod tests {
         };
         let session = super::session(
             rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
-            admitted, false, None, None, &work, None,
+            admitted, false, None, None, None, &work, super::pushes(), None,
         );
         tokio::pin!(session);
         assert!(futures_util::poll!(&mut session).is_pending());
@@ -5811,6 +6462,67 @@ mod tests {
         assert!(RootAuthority::load(dir).unwrap().is_revoked(peer.device.spki()).unwrap());
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
         assert_ne!(mesh_dir_stamp(dir), previous);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A mesh that goes inactive has no listener, and says so: the address
+    /// its listener was bound to does not outlast it.
+    #[test]
+    fn an_inactive_mesh_has_no_bound_listener() {
+        let rt = runtime();
+        let bound = crate::intercom::mesh::net::Bound { addr: "127.0.0.1:7447".parse().unwrap(), takes_v4: false };
+        rt.state.lock().unwrap().mesh.bound = Some(bound);
+        super::set_inactive(&rt, "absent");
+        assert!(rt.state.lock().unwrap().mesh.bound.is_none());
+    }
+
+    /// A link is ended once, and whoever ends it is told whether it was
+    /// there: the root logs the links it closed, and no others.
+    #[test]
+    fn ending_a_link_says_whether_the_device_had_one() {
+        let rt = runtime();
+        up(&rt);
+        let mut state = rt.state.lock().unwrap();
+        assert!(!super::end_link(&mut state, [9; 32]), "a device without a link had one ended");
+        assert!(super::end_link(&mut state, TEST_PEER) && !state.mesh.peer_up(&TEST_PEER));
+        assert!(!super::end_link(&mut state, TEST_PEER), "a link was ended twice");
+    }
+
+    /// The root takes a registry that another process wrote, and keeps its
+    /// mesh running. It does not take another identity for one: a mesh
+    /// directory that holds other keys, and whose credential and root key
+    /// files have the times and lengths of the ones it replaced.
+    #[tokio::test]
+    async fn only_a_change_of_the_registry_alone_is_taken_without_a_new_start() {
+        let (rt, local, temp) = root_runtime();
+        let dir = local.identity_dir();
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.stamp = super::mesh_dir_stamp(dir);
+            state.mesh.is_root = true;
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        }
+        let before = super::mesh_dir_stamp(dir);
+        super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+        assert_ne!(super::mesh_dir_stamp(dir), before);
+        assert!(super::take_registry_change(&rt).await, "an invite was not taken as a change of the registry");
+        assert_eq!(rt.state.lock().unwrap().mesh.stamp, super::mesh_dir_stamp(dir));
+
+        // Another root of the same name: its files are as long as these.
+        let other = Config { state_dir: temp.join("other"), ..Config::default() };
+        std::fs::create_dir(&other.state_dir).unwrap();
+        super::super::commands::create(&other, Some("root"), rt.clock.now_ms()).unwrap();
+        let taken = rt.state.lock().unwrap().mesh.stamp.clone();
+        for name in ["mesh-device.pk8", "mesh-membership.bin", "mesh-root.pk8", "mesh-registry.json"] {
+            let modified = std::fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+            std::fs::copy(other.state_dir.join("mesh").join(name), dir.join(name)).unwrap();
+            let kept = if name == "mesh-registry.json" { modified + Duration::from_millis(5) } else { modified };
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(kept).unwrap();
+        }
+        let replaced = super::mesh_dir_stamp(dir);
+        assert!(replaced != taken && super::own_registry_write(&taken, &replaced), "the stamp tells the two identities apart");
+        assert!(!super::take_registry_change(&rt).await, "another identity was taken for a change of the registry");
+        assert_eq!(rt.state.lock().unwrap().mesh.stamp, taken);
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -6192,7 +6904,10 @@ mod tests {
             }
             let tcp = super::TcpStream::connect(&addr).await.unwrap();
             wait_for(|| (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())).await;
-            super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+            // The credential file is written anew, which is more than a
+            // change of the registry: the mesh starts anew for it.
+            let credential = dir.join("mesh-membership.bin");
+            std::fs::write(&credential, std::fs::read(&credential).unwrap()).unwrap();
             tokio::time::timeout(Duration::from_secs(2), runner).await.unwrap().unwrap();
             assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty(), "reload kept a pending source reservation");
             drop(tcp);
@@ -6456,7 +7171,7 @@ mod tests {
                     async move {
                         super::drive_session(
                             rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false,
-                            None, None, &work, &out, futures_util::stream::pending(),
+                            None, None, None, &work, &out, super::pushes(), futures_util::stream::pending(),
                         ).await;
                     }
                 });
@@ -6494,6 +7209,424 @@ mod tests {
         assert!(new_rx.try_recv().is_err());
         let state = rt.state.lock().unwrap();
         assert_eq!(state.links.get(TEST_LINK).control_outbox, [second, parked]);
+    }
+
+    /// Report `status` for `message` to the test device.
+    async fn owe(rt: &Shared, message: &str, status: &str) {
+        super::engine::send_receipt(rt, TEST_LINK, message, "pi/target", status).await;
+    }
+
+    /// The receipts a connection of the test device writes, as (message,
+    /// status), up to the one for the message `last`.
+    async fn written_receipts(
+        out: &mut tokio::sync::mpsc::Receiver<super::Message>,
+        last: &str,
+    ) -> Vec<(String, String)> {
+        let mut written = Vec::new();
+        loop {
+            let receipt = socket_text_until(out, |frame| frame["type"] == "receipt").await;
+            let field = |name: &str| receipt[name].as_str().unwrap().to_string();
+            written.push((field("message_id"), field("status")));
+            if receipt["message_id"] == last {
+                return written;
+            }
+        }
+    }
+
+    /// The receipts a new connection of the test device has been written by
+    /// the time it answers a request made on it.
+    async fn receipts_written_at_start(rt: &Shared, local: Arc<super::LocalIdentity>) -> Vec<super::Value> {
+        use futures_util::StreamExt;
+        let request = text(super::json!({"type":"status","id":"asked"}));
+        let stream = futures_util::stream::iter([Ok(request)]).chain(futures_util::stream::pending());
+        let (task, mut out) = drive_test_socket(rt, local, new_work(rt), stream);
+        let mut receipts = Vec::new();
+        loop {
+            let frame = socket_text_until(&mut out, |_| true).await;
+            if frame["id"] == "asked" {
+                break;
+            }
+            if frame["type"] == "receipt" {
+                receipts.push(frame);
+            }
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        receipts
+    }
+
+    #[tokio::test]
+    async fn one_receipt_waits_per_message_and_a_full_store_gives_up_one_that_is_not_final() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        // The device has no connection. Its message "twice" is delivered and
+        // then read. A late repeat of the earlier status changes nothing,
+        // and neither does another final status: the first one stands.
+        for status in ["delivered", "read", "delivered", "dropped"] {
+            owe(&rt, "twice", status).await;
+        }
+        owe(&rt, "not-final", "delivered").await;
+        let finals: Vec<String> =
+            (2..crate::intercom::link::RECEIPTS_HELD).map(|n| format!("final-{n}")).collect();
+        for message in &finals {
+            owe(&rt, message, "read").await;
+        }
+        // As many wait as may. The next takes the place of the one whose
+        // message will be reported again.
+        owe(&rt, "last", "read").await;
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let written = written_receipts(&mut out, "last").await;
+        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        let expected: Vec<&str> =
+            ["twice"].into_iter().chain(finals.iter().map(String::as_str)).chain(["last"]).collect();
+        assert_eq!(messages, expected);
+        assert!(written.iter().all(|(_, status)| status == "read"), "{written:?}");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_from_another_session_waits_beside_the_one_from_the_target() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        owe(&rt, "reported-twice", "delivered").await;
+        // Another session reports on the same message. The sender takes a
+        // receipt only from the target, and still has to get that one.
+        super::engine::send_receipt(&rt, TEST_LINK, "reported-twice", "pi/other", "read").await;
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        let mut written = Vec::new();
+        for _ in 0..2 {
+            let receipt = socket_text_until(&mut out, |frame| frame["type"] == "receipt").await;
+            written.push(format!("{} {}", receipt["from"].as_str().unwrap(), receipt["status"].as_str().unwrap()));
+        }
+        assert_eq!(written, ["pi/target delivered", "pi/other read"]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_and_an_idle_notice_outlast_a_connection_that_takes_no_more() {
+        let (rt, local, temp) = root_runtime();
+        let notice = staged_control(&rt);
+        // The connection in use takes one more frame and then no other:
+        // nothing reads its inbox.
+        let (stuck, mut unread) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(stuck);
+        for message in ["first", "second"] {
+            // Whoever reports a status stops waiting for the link in the end.
+            let _ = tokio::time::timeout(Duration::from_secs(6), owe(&rt, message, "read")).await;
+        }
+        // That connection ends, and the device connects again. The receipt
+        // the first connection took and never wrote is written as well.
+        teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
+        up_as(&rt, 2);
+        let (task, mut out) = drive_test_generation(&rt, local, new_work(&rt), 2, futures_util::stream::pending());
+        let parked = socket_text_until(&mut out, |frame| frame["type"] == "idle_notice").await;
+        assert_eq!(parked, notice);
+        let written = written_receipts(&mut out, "second").await;
+        let read = |message: &str| (message.to_string(), "read".to_string());
+        assert_eq!(written, [read("first"), read("second")]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The test device's link, with its connection `generation` in use.
+    fn up_as(rt: &Shared, generation: u64) {
+        up(rt);
+        let mut state = rt.state.lock().unwrap();
+        state.links.get_mut(TEST_LINK).connection.generation = generation;
+        state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
+            generation, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
+        });
+    }
+
+    /// A link takes a receipt from the step that shows it, before its
+    /// session has started. The session writes it, once. When the session
+    /// never starts, the receipt is still owed, and the device's next
+    /// connection writes it.
+    #[tokio::test]
+    async fn a_receipt_taken_before_the_session_starts_is_written_once_also_when_that_session_never_starts() {
+        let (rt, local, temp) = root_runtime();
+        // A link as `admit` shows it: the writer is in place, and what is
+        // pushed to it waits for the session.
+        let shown = |generation: u64| {
+            up_as(&rt, generation);
+            let pushes = super::pushes();
+            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(pushes.0.clone());
+            pushes
+        };
+        let unread = shown(1);
+        owe(&rt, "never-started", "read").await;
+        assert!(!rt.state.lock().unwrap().receipt_waits(TEST_LINK), "the link that shows did not take the receipt");
+        // The dialer is stopped here: the connection goes with its session.
+        let end = super::SessionEnd { rt: rt.clone(), id: TEST_LINK, peer_id: TEST_PEER, fp: "trusted".into(), generation: 1, ended: false };
+        drop(unread);
+        drop(end);
+
+        let pushes = shown(2);
+        owe(&rt, "before-the-session", "read").await;
+        let (task, mut out) = drive_test_pushes(&rt, local, new_work(&rt), 2, pushes, futures_util::stream::pending());
+        let mut written = written_receipts(&mut out, "before-the-session").await;
+        owe(&rt, "last", "read").await;
+        written.extend(written_receipts(&mut out, "last").await);
+        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        assert_eq!(messages, ["never-started", "before-the-session", "last"]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// What the test holds of a connection of the test device whose peer
+    /// it plays, on a clock that only the test moves.
+    struct Played {
+        clock: crate::clock::Clock,
+        peer: tokio::sync::mpsc::Sender<Result<super::Message, tokio_tungstenite::tungstenite::Error>>,
+        out: tokio::sync::mpsc::Receiver<super::Message>,
+        driver: tokio::task::JoinHandle<()>,
+    }
+
+    impl Played {
+        /// Connection 1 of the device, started and waiting for its timers.
+        async fn start(rt: &mut Shared, local: Arc<super::LocalIdentity>) -> Self {
+            let clock = crate::clock::Clock::manual_for_test();
+            clock.resume_at(1_000_000);
+            Arc::get_mut(rt).unwrap().clock = clock.clone();
+            up(rt);
+            let (peer, from_peer) = tokio::sync::mpsc::channel(8);
+            let incoming = Box::pin(futures_util::stream::unfold(from_peer, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            }));
+            let (driver, out) = drive_test_socket(rt, local, new_work(rt), incoming);
+            let ping = super::PING_INTERVAL.as_millis() as u64;
+            armed(&clock, &[("intercom-mesh-ping", ping), ("intercom-mesh-snapshot", 250)]).await;
+            Self { clock, peer, out, driver }
+        }
+
+        /// The connection sends its first ping, and the test has read it.
+        async fn pinged(&mut self) -> Vec<u8> {
+            let ping = super::PING_INTERVAL.as_millis() as u64;
+            self.clock.manual().unwrap().advance(ping - 250);
+            armed(&self.clock, &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)]).await;
+            self.clock.manual().unwrap().advance(250);
+            let sent = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(super::Message::Ping(payload)) = self.out.recv().await {
+                        break payload.to_vec();
+                    }
+                }
+            });
+            sent.await.expect("the connection sent no ping")
+        }
+
+        /// The peer answers `ping`. The connection has taken the answer by
+        /// the time it answers a ping of the peer's that follows.
+        async fn answered(&mut self, ping: Vec<u8>) {
+            use super::Message;
+            self.peer.send(Ok(Message::Pong(ping.into()))).await.unwrap();
+            self.peer.send(Ok(Message::Ping(b"then".to_vec().into()))).await.unwrap();
+            let taken = tokio::time::timeout(Duration::from_secs(2), async {
+                while !matches!(self.out.recv().await, Some(Message::Pong(payload)) if payload.as_ref() == b"then") {}
+            });
+            taken.await.expect("the connection answered no ping");
+        }
+
+        /// The connection ends and the device connects again. Returns the
+        /// receipts its next connection writes, up to the one for `last`.
+        async fn reconnected(self, rt: &Shared, local: Arc<super::LocalIdentity>, last: &str) -> Vec<(String, String)> {
+            drop(self.peer);
+            self.driver.await.unwrap();
+            up_as(rt, 2);
+            let (task, mut out) = drive_test_generation(rt, local, new_work(rt), 2, futures_util::stream::pending());
+            let written = written_receipts(&mut out, last).await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            written
+        }
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_written_again_unless_its_connection_answered_a_ping_after_it() {
+        let (mut rt, local, temp) = root_runtime();
+        let mut first = Played::start(&mut rt, local.clone()).await;
+        owe(&rt, "answered", "read").await;
+        assert_eq!(written_receipts(&mut first.out, "answered").await.len(), 1);
+        // The peer answers a ping that came after the receipt: it has read
+        // the receipt. Another receipt is written after the answer.
+        let ping = first.pinged().await;
+        first.answered(ping).await;
+        owe(&rt, "not-answered", "read").await;
+        assert_eq!(written_receipts(&mut first.out, "not-answered").await.len(), 1);
+        let written = first.reconnected(&rt, local, "not-answered").await;
+        assert_eq!(written, [("not-answered".to_string(), "read".to_string())]);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_written_after_a_ping_went_out_is_not_done_with_when_that_ping_is_answered() {
+        let (mut rt, local, temp) = root_runtime();
+        let mut first = Played::start(&mut rt, local.clone()).await;
+        // The ping is on its way when the receipt is written behind it.
+        // The answer to the ping says nothing about the receipt.
+        let ping = first.pinged().await;
+        owe(&rt, "behind-the-ping", "read").await;
+        assert_eq!(written_receipts(&mut first.out, "behind-the-ping").await.len(), 1);
+        first.answered(ping).await;
+        let written = first.reconnected(&rt, local, "behind-the-ping").await;
+        assert_eq!(written, [("behind-the-ping".to_string(), "read".to_string())]);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_store_keeps_a_receipt_that_an_ended_connection_took_and_never_wrote() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        // The connection in use takes one frame into its inbox and writes
+        // nothing: nothing reads the inbox.
+        let (stuck, mut unread) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(stuck);
+        owe(&rt, "taken", "read").await;
+        owe(&rt, "not-final", "delivered").await;
+        let finals: Vec<String> =
+            (2..crate::intercom::link::RECEIPTS_HELD).map(|n| format!("final-{n}")).collect();
+        for message in &finals {
+            owe(&rt, message, "read").await;
+        }
+        // That connection ends with as many waiting as may, and another
+        // status is made. The receipt the connection took is still owed:
+        // the one that gives way is the one whose message gets another.
+        teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
+        owe(&rt, "last", "read").await;
+        up_as(&rt, 2);
+        let (task, mut out) = drive_test_generation(&rt, local, new_work(&rt), 2, futures_util::stream::pending());
+        let written = written_receipts(&mut out, "last").await;
+        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        let expected: Vec<&str> =
+            ["taken"].into_iter().chain(finals.iter().map(String::as_str)).chain(["last"]).collect();
+        assert_eq!(messages, expected);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn a_full_store_of_final_receipts_gives_up_a_new_one_that_is_not_final() {
+        use crate::intercom::link::{Receipts, RECEIPTS_HELD};
+        let mut receipts = Receipts::default();
+        let mut hold = |message: &str, status: &str| {
+            let receipt = super::json!({"message_id":message,"from":"pi/target","status":status});
+            let lost = receipts.hold(TEST_LINK, receipt, "root".into(), 0, None)?;
+            Some(format!("{} {}", lost["message_id"].as_str().unwrap(), lost["status"].as_str().unwrap()))
+        };
+        for n in 0..RECEIPTS_HELD {
+            assert_eq!(hold(&format!("final-{n}"), "read"), None);
+        }
+        // Another status follows "delivered", and none follows "read".
+        assert_eq!(hold("late", "delivered").as_deref(), Some("late delivered"));
+        // One that is final still takes the place of the oldest.
+        assert_eq!(hold("late", "read").as_deref(), Some("final-0 read"));
+        let written: Vec<String> = std::iter::from_fn(|| receipts.take(TEST_LINK, "root", 1, None))
+            .map(|receipt| receipt["message_id"].as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<String> =
+            (1..RECEIPTS_HELD).map(|n| format!("final-{n}")).chain(["late".to_string()]).collect();
+        assert_eq!(written, expected);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_status_below_delivered_is_passed_to_a_claude_session_once() {
+        use super::json;
+        let rt = runtime();
+        // What this machine passes on to the Claude session that sent the
+        // message is read from the link the fixture routes it to.
+        let (told, mut heard) = tokio::sync::mpsc::channel(8);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.admit("mid", "claude/origin", "pi/target", true, rt.clock.now_ms()).unwrap();
+            let delivery = state.messages.get_mut("mid").unwrap();
+            delivery.outbound_link = Some(TEST_LINK);
+            delivery.reply_link = Some(TEST_LINK);
+            state.links.insert(TEST_LINK).connection.writer = Some(told);
+        }
+        let receipt = |status: &str| json!({"message_id":"mid","from":"pi/target","status":status});
+        // The receiving machine repeats what its peer did not confirm.
+        for status in ["held", "held", "read", "read"] {
+            super::handle_mesh_receipt(&rt, TEST_LINK, &receipt(status)).await;
+        }
+        let mut passed_on = Vec::new();
+        while let Ok(frame) = heard.try_recv() {
+            passed_on.push(frame.value["status"].as_str().unwrap().to_string());
+        }
+        assert_eq!(passed_on, ["held", "read"]);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_that_finds_the_inbox_full_is_written_by_the_connection_when_it_has_room() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let filler = || super::json!({"type":"error"});
+        let stream = fill_inbox_then_send(rt.clone(), filler());
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), stream);
+        let writer = wait_for(|| rt.state.lock().unwrap().links.get(TEST_LINK).connection.writer.clone()).await;
+        // The socket is not read: the connection stops with frames left in
+        // its inbox. Once that is full, a receipt has to wait.
+        let mut made = 0;
+        let waiting = loop {
+            while writer.try_send(filler().into()).is_ok() {}
+            made += 1;
+            let message = format!("made-{made}");
+            owe(&rt, &message, "read").await;
+            if rt.state.lock().unwrap().receipt_waits(TEST_LINK) {
+                break message;
+            }
+            tokio::task::yield_now().await;
+        };
+        let written = written_receipts(&mut out, &waiting).await;
+        assert_eq!(written.len(), made, "{written:?}");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_written_only_in_the_mesh_its_message_came_in() {
+        let linked_in = |rt: &Shared, root: &str| {
+            up(rt);
+            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.mesh_root = root.into();
+        };
+        // The device is in another mesh when it connects again.
+        let (rt, local, temp) = root_runtime();
+        linked_in(&rt, "first-mesh");
+        owe(&rt, "in-the-first", "read").await;
+        linked_in(&rt, "second-mesh");
+        let written = receipts_written_at_start(&rt, local).await;
+        assert!(written.is_empty(), "a receipt went to a device of another mesh: {written:?}");
+        std::fs::remove_dir_all(temp).unwrap();
+        // This machine left its mesh meanwhile, and is in it again.
+        let (rt, local, temp) = root_runtime();
+        linked_in(&rt, "first-mesh");
+        owe(&rt, "before-leaving", "read").await;
+        super::set_inactive(&rt, "no mesh identity");
+        linked_in(&rt, "first-mesh");
+        let written = receipts_written_at_start(&rt, local).await;
+        assert!(written.is_empty(), "a receipt outlasted the mesh it was held in: {written:?}");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_id_longer_than_a_receipt_may_carry_is_refused_for_a_webhook_too() {
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.endpoints.push(crate::intercom::config::Endpoint {
+            name: "hook".into(), url: "http://127.0.0.1:1".into(), secret: "secret".into(), auth: "hmac".into(),
+            relay_plaintext: false,
+        });
+        up(&rt);
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        let send = super::json!({"type":"send","id":"long","message_id":"m".repeat(129),"to":"webhook/hook","body":"body"});
+        let response = super::handle_mesh_send(&rt, TEST_LINK, 1, &send, &new_work(&rt).deliveries, &mut None).await;
+        assert_eq!(response["code"], "protocol", "{response}");
     }
 
     #[test]
@@ -7116,5 +8249,210 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(temp_a).unwrap();
+    }
+
+    /// A session that is dropped ends its link also when another thread has
+    /// panicked with the state locked: that thread is the one to fail, not
+    /// the task that is dropped.
+    #[test]
+    fn a_dropped_session_ends_its_link_after_another_thread_panicked_with_the_state_locked() {
+        let rt = runtime();
+        up(&rt);
+        let panicking = std::thread::spawn({
+            let rt = rt.clone();
+            move || {
+                let _state = rt.state.lock().unwrap();
+                panic!("this thread fails with the state locked");
+            }
+        });
+        assert!(panicking.join().is_err() && rt.state.is_poisoned());
+        drop(super::SessionEnd { rt: rt.clone(), id: TEST_LINK, peer_id: TEST_PEER, fp: "trusted".into(), generation: 1, ended: false });
+        let state = rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!state.mesh.peer_up(&TEST_PEER), "the link is still listed");
+    }
+
+    // What a dialer leaves behind when the mesh loop stops it.
+
+    /// A root that listens and a member, each with the loop that runs its
+    /// mesh. The member dials `peers`, where `ROOT` stands for the root, and
+    /// the address it dials the root at is returned: the root's port under
+    /// a name, which is not what the root reports of itself.
+    async fn supervised_pair(peers: &[&str]) -> (Shared, Shared, String, std::path::PathBuf, [tokio::task::JoinHandle<()>; 2]) {
+        let (mut root_rt, _, temp) = root_runtime();
+        Arc::get_mut(&mut root_rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()), ..Default::default()
+        });
+        first_member(&root_rt, &temp);
+        let mut peer_rt = runtime();
+        let peer_cfg = &mut Arc::get_mut(&mut peer_rt).unwrap().cfg;
+        peer_cfg.state_dir = temp.join("peer");
+        peer_cfg.mesh = Some(crate::intercom::config::MeshConfig { listen: Some(String::new()), ..Default::default() });
+        let root_task = tokio::spawn(super::supervise(root_rt.clone()));
+        let bound: std::net::SocketAddr = bound_address(&root_rt).await.parse().unwrap();
+        let addr = format!("localhost:{}", bound.port());
+        for peer in peers {
+            let at = if *peer == "ROOT" { addr.as_str() } else { peer };
+            super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", at, "lan", 1).unwrap();
+        }
+        let peer_task = tokio::spawn(super::supervise(peer_rt.clone()));
+        (root_rt, peer_rt, addr, temp, [root_task, peer_task])
+    }
+
+    /// Wait until the two are linked and the member's peer book holds all
+    /// that their link puts there. That is the address the member dialled,
+    /// which its dialer records when the session starts, and the root's port
+    /// at the address the link goes to, which is what the root reports of
+    /// itself. Each is written once, by a task of its own, in either order,
+    /// and nothing more comes into the book.
+    async fn linked(root_rt: &Shared, peer_rt: &Shared, dialled: &str) {
+        for rt in [root_rt, peer_rt] {
+            wait_for(|| (rt.state.lock().unwrap().mesh.mesh_links == 1).then_some(())).await;
+        }
+        let reported = bound_address(root_rt).await;
+        let on_record = || {
+            let book = super::super::peers::load_peers(&peer_rt.cfg.state_dir);
+            let from_link = |addr: &str| {
+                book.peers.iter().flat_map(|peer| &peer.addresses).any(|at| at.addr == addr && at.source == "handshake")
+            };
+            (from_link(dialled) && from_link(&reported)).then_some(())
+        };
+        wait_for(on_record).await;
+    }
+
+    async fn stop_pair(rts: [&Shared; 2], tasks: [tokio::task::JoinHandle<()>; 2], temp: std::path::PathBuf) {
+        for rt in rts {
+            rt.stop.send(true).unwrap();
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("the mesh loop did not stop").unwrap();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The one link of `rt`, and a request written to its connection in use
+    /// that waits for its reply.
+    fn written_request(rt: &Shared) -> ([u8; 32], super::Arbitration, tokio::sync::oneshot::Receiver<super::Value>) {
+        let mut state = rt.state.lock().unwrap();
+        let (peer_id, row) = state.mesh.arbitration.iter().next().map(|(peer_id, row)| (*peer_id, row.clone())).unwrap();
+        let (reply, waiter) = tokio::sync::oneshot::channel();
+        let connection = &mut state.links.get_mut(row.id).connection;
+        connection.pending.insert((row.generation, "written".into()), reply);
+        connection.written.insert((row.generation, "written".into()));
+        (peer_id, row, waiter)
+    }
+
+    /// Take `addr` out of the peer book of `rt` and tell its mesh loop,
+    /// which stops the dialer of that address.
+    fn forget_address(rt: &Shared, addr: &str) {
+        assert!(super::super::peers::remove_peer(&rt.cfg.state_dir, addr).unwrap());
+        rt.state.lock().unwrap().mesh.peers_wake.notify_one();
+    }
+
+    /// The mesh loop stops the dialer of an address that has left the peer
+    /// book. The link that dialer made ends with it: its connection is
+    /// closed, so the machine may not go on listing the link as up, and a
+    /// request written to it has no reply to wait for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_ends_with_the_dialer_that_made_it() {
+        let (root_rt, peer_rt, addr, temp, tasks) = supervised_pair(&["ROOT"]).await;
+        linked(&root_rt, &peer_rt, &addr).await;
+        let (_, _, mut waiter) = written_request(&peer_rt);
+
+        forget_address(&peer_rt, &addr);
+        let ended = || {
+            let state = peer_rt.state.lock().unwrap();
+            let mesh = &state.mesh;
+            (mesh.arbitration.is_empty() && mesh.live_sockets == 0 && mesh.mesh_links == 0 && mesh.peers.is_empty())
+                .then_some(())
+        };
+        if tokio::time::timeout(Duration::from_secs(2), wait_for(ended)).await.is_err() {
+            let state = peer_rt.state.lock().unwrap();
+            let rows: Vec<_> = state.mesh.peers.iter().map(|row| format!("{} {}", row.address, row.state)).collect();
+            panic!(
+                "the link outlived its dialer: {} links, {} sockets, rows {rows:?}",
+                state.mesh.arbitration.len(), state.mesh.live_sockets
+            );
+        }
+        assert_eq!(waiter.try_recv().expect("the request was left waiting")["code"], "unknown");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// The same for a connection that a newer one of the device has
+    /// replaced and that is still read: when its dialer is stopped, nothing
+    /// reads it any more, and the connection in use stays as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replaced_connection_is_no_longer_read_once_its_dialer_is_stopped() {
+        let (root_rt, peer_rt, addr, temp, tasks) = supervised_pair(&["ROOT"]).await;
+        linked(&root_rt, &peer_rt, &addr).await;
+        let (peer_id, dialled, mut waiter) = written_request(&peer_rt);
+        // A newer connection of the root takes the link over, as one that
+        // wins the tie-break does.
+        let (in_use, _inlet) = tokio::sync::mpsc::channel(1);
+        let newer = {
+            let mut state = peer_rt.state.lock().unwrap();
+            super::supersede(&mut state, dialled.id);
+            let generation = state.mesh.allocate_generation();
+            let direction = super::Direction::Inbound;
+            state.mesh.arbitration.insert(peer_id, super::Arbitration { generation, direction, ..dialled.clone() });
+            let connection = &mut state.links.get_mut(dialled.id).connection;
+            connection.generation = generation;
+            connection.writer = Some(in_use);
+            state.mesh.live_sockets += 1;
+            generation
+        };
+        let standing = || {
+            let state = peer_rt.state.lock().unwrap();
+            let connection = &state.links.get(dialled.id).connection;
+            (connection.draining, state.mesh.arbitration[&peer_id].generation, state.mesh.live_sockets)
+        };
+        assert_eq!(standing(), (Some(dialled.generation), newer, 1));
+
+        forget_address(&peer_rt, &addr);
+        let unread = || standing().0.is_none().then_some(());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), wait_for(unread)).await.is_ok(),
+            "the replaced connection is still listed as read, with its dialer stopped"
+        );
+        assert_eq!(standing(), (None, newer, 1), "the connection in use was touched");
+        assert_eq!(waiter.try_recv().expect("the request was left waiting")["code"], "unknown");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// A dial that is under way when its dialer is stopped leaves nothing
+    /// behind when its address left the peer book. When the mesh went
+    /// inactive, the row of the address may not go on saying `connecting`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dial_under_way_leaves_no_row_that_says_connecting() {
+        // An address that takes a connection and then says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at_silent = silent.local_addr().unwrap().to_string();
+        let (taken, dials) = std::sync::mpsc::channel();
+        std::thread::spawn(move || silent.incoming().flatten().try_for_each(|dial| taken.send(dial)));
+        let closed = |mut dial: std::net::TcpStream| {
+            dial.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut hello = Vec::new();
+            std::io::Read::read_to_end(&mut dial, &mut hello).is_ok()
+        };
+        let (root_rt, peer_rt, _, temp, tasks) = supervised_pair(&[&at_silent]).await;
+        let rows = || -> Vec<String> {
+            peer_rt.state.lock().unwrap().mesh.peers.iter().map(|row| format!("{} {}", row.address, row.state)).collect()
+        };
+        let connecting = [format!("{at_silent} connecting")];
+
+        let dial = dials.recv_timeout(Duration::from_secs(5)).expect("the address was never dialled");
+        assert_eq!(rows(), connecting);
+        forget_address(&peer_rt, &at_silent);
+        wait_for(|| rows().is_empty().then_some(())).await;
+        assert!(closed(dial), "the dial was left open");
+
+        super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", &at_silent, "lan", 2).unwrap();
+        peer_rt.state.lock().unwrap().mesh.peers_wake.notify_one();
+        let dial = dials.recv_timeout(Duration::from_secs(5)).expect("the address was never dialled again");
+        assert_eq!(rows(), connecting);
+        std::fs::remove_dir_all(peer_rt.cfg.state_dir.join("mesh")).unwrap();
+        wait_for(|| (peer_rt.state.lock().unwrap().mesh.state == "inactive").then_some(())).await;
+        assert!(closed(dial), "the dial was left open");
+        assert_eq!(rows(), [format!("{at_silent} disconnected")], "nothing is dialled while the mesh is inactive");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 }

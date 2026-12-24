@@ -1,4 +1,4 @@
-use super::identity::{is_fingerprint, sibling_lock_path};
+use super::identity::{fingerprint, hex_decode, is_fingerprint, raw_from_spki, sibling_lock_path};
 use crate::intercom::config::MeshPeer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -51,7 +51,8 @@ impl PeerBook {
     /// The record of the device `fingerprint`. Without a fingerprint, or
     /// for a device not on record, the first record that lists `address`.
     pub fn record_for(&self, fingerprint: &str, address: &str) -> Option<&RecordedPeer> {
-        let of_device = |r: &&RecordedPeer| !fingerprint.is_empty() && r.fingerprint.eq_ignore_ascii_case(fingerprint);
+        let of_device =
+            |r: &&RecordedPeer| !fingerprint.is_empty() && device_fingerprint(&r.fingerprint).eq_ignore_ascii_case(fingerprint);
         let lists = |r: &&RecordedPeer| r.addresses.iter().any(|a| a.addr == address);
         self.peers.iter().find(of_device).or_else(|| self.peers.iter().find(lists))
     }
@@ -139,7 +140,7 @@ fn find_peer_mut<'a>(
         if let Some(idx) = book
             .peers
             .iter()
-            .position(|p| p.fingerprint.eq_ignore_ascii_case(fp))
+            .position(|p| device_fingerprint(&p.fingerprint).eq_ignore_ascii_case(fp))
         {
             return Some(&mut book.peers[idx]);
         }
@@ -266,7 +267,7 @@ pub fn record_connected(
         let idx = if let Some(idx) = book
             .peers
             .iter()
-            .position(|p| p.fingerprint.eq_ignore_ascii_case(&fp_norm))
+            .position(|p| device_fingerprint(&p.fingerprint).eq_ignore_ascii_case(&fp_norm))
         {
             idx
         } else if let Some(idx) = book
@@ -303,25 +304,18 @@ pub fn record_connected(
     })
 }
 
+/// Forget the record that lists the address `target`, with all its
+/// addresses, and the device whose last link came from the IP `target`.
+/// Nothing else names a record to forget. A device chooses its own name,
+/// which can be the address of another device, and a record without a
+/// fingerprint or without a name is not the only one of its kind.
 pub fn remove_peer(state_dir: &Path, target: &str) -> Result<bool, String> {
     let mut removed = false;
     with_locked_book(state_dir, |book| {
         let before = book.peers.len();
-        book.peers.retain(|peer| {
-            !peer.fingerprint.eq_ignore_ascii_case(target)
-                && !peer.name.eq_ignore_ascii_case(target)
-                && !peer.addresses.iter().any(|a| a.addr == target)
-        });
-        for peer in &mut book.peers {
-            let len_before = peer.addresses.len();
-            peer.addresses.retain(|a| a.addr != target);
-            if peer.addresses.len() != len_before {
-                removed = true;
-            }
-        }
-        if book.peers.len() != before {
-            removed = true;
-        }
+        book.peers
+            .retain(|peer| !peer.addresses.iter().any(|a| a.addr == target) && peer.last_ip.as_deref() != Some(target));
+        removed = book.peers.len() != before;
         removed
     })?;
     Ok(removed)
@@ -339,6 +333,22 @@ pub struct DialTarget {
     pub last_seen_ms: Option<u64>,
 }
 
+/// The fingerprint of the device that `key` names. `mesh.peers` takes the
+/// key of a device as its fingerprint, in small or in capital letters, or as
+/// its whole public key in hex, and a peer book that was edited by hand may
+/// hold either. A link and the rows of its device carry the fingerprint in
+/// small letters, and what a dial target carries is compared with them as it
+/// stands. Text that is no key of a device is left as it is.
+pub(super) fn device_fingerprint(key: &str) -> String {
+    if is_fingerprint(key) {
+        return key.to_ascii_lowercase();
+    }
+    match hex_decode(key).filter(|spki| raw_from_spki(spki).is_some()) {
+        Some(spki) => fingerprint(&spki),
+        None => key.to_string(),
+    }
+}
+
 pub fn merged_dial_targets(
     static_peers: &[MeshPeer],
     book: &PeerBook,
@@ -346,38 +356,56 @@ pub fn merged_dial_targets(
 ) -> Vec<DialTarget> {
     let mut out = Vec::new();
     let mut seen_addrs = HashSet::new();
+    // Addresses of entries whose key is this machine's own.
+    let mut own_addrs = HashSet::new();
 
     for peer in static_peers {
-        if !own_fp.is_empty() && peer.key.eq_ignore_ascii_case(own_fp) {
+        // The configuration keeps the key as it was written. The address is
+        // dialled, pinned and listed under the device that the key names.
+        let key = device_fingerprint(&peer.key);
+        if !own_fp.is_empty() && key.eq_ignore_ascii_case(own_fp) {
+            // The entry is left out: no other device passes that pin. The
+            // peer book may still have a device at the address.
+            own_addrs.insert(peer.address.as_str());
             continue;
         }
         if seen_addrs.insert(peer.address.clone()) {
-            let recorded = book.peers.iter().find(|r| {
-                (!peer.key.is_empty() && r.fingerprint.eq_ignore_ascii_case(&peer.key))
-                    || r.addresses.iter().any(|a| a.addr == peer.address)
-            });
+            // An address with a key has the name of the device that the key
+            // names, and not that of another device recorded at the address.
+            let recorded = book
+                .record_for(&key, &peer.address)
+                .filter(|r| key.is_empty() || device_fingerprint(&r.fingerprint) == key);
             out.push(DialTarget {
-                peer: peer.clone(),
+                peer: MeshPeer { address: peer.address.clone(), key: key.clone() },
                 configured: true,
                 source: "config".into(),
                 name: recorded.map(|r| r.name.clone()).unwrap_or_default(),
-                fingerprint: peer.key.clone(),
+                fingerprint: key,
                 last_seen_ms: recorded.and_then(|r| r.last_connected_ms),
             });
         }
     }
 
     for recorded in &book.peers {
-        if !own_fp.is_empty() && recorded.fingerprint.eq_ignore_ascii_case(own_fp) {
+        if !own_fp.is_empty() && device_fingerprint(&recorded.fingerprint).eq_ignore_ascii_case(own_fp) {
             continue;
         }
         for addr in &recorded.addresses {
+            // An address that the configuration gave this machine's own key
+            // is dialled for a device recorded there, with that device's
+            // pin, and not for a record that names none: that dial would
+            // have no pin where the configuration asked for one.
+            if recorded.fingerprint.is_empty() && own_addrs.contains(addr.addr.as_str()) {
+                continue;
+            }
             if seen_addrs.insert(addr.addr.clone()) {
                 // A record without a fingerprint only says that the address
                 // exists. When the record of another device lists it too, the
                 // address is that device's: the one seen there last, whichever
                 // record comes first. Its dial stays as it was, without a pin.
-                let listed = |p: &&RecordedPeer| !p.fingerprint.is_empty() && !p.fingerprint.eq_ignore_ascii_case(own_fp);
+                let listed = |p: &&RecordedPeer| {
+                    !p.fingerprint.is_empty() && !device_fingerprint(&p.fingerprint).eq_ignore_ascii_case(own_fp)
+                };
                 let owner = if recorded.fingerprint.is_empty() {
                     book.peers
                         .iter()
@@ -391,12 +419,12 @@ pub fn merged_dial_targets(
                 out.push(DialTarget {
                     peer: MeshPeer {
                         address: addr.addr.clone(),
-                        key: recorded.fingerprint.clone(),
+                        key: device_fingerprint(&recorded.fingerprint),
                     },
                     configured: false,
                     source: addr.source.clone(),
                     name: owner.name.clone(),
-                    fingerprint: owner.fingerprint.clone(),
+                    fingerprint: device_fingerprint(&owner.fingerprint),
                     last_seen_ms: Some(addr.last_seen_ms),
                 });
             }
@@ -500,6 +528,151 @@ mod tests {
                 // Only this machine's own record lists this one. The beacon
                 // came from another device, so it is dialled as it was.
                 ("192.168.50.169:7447".to_string(), String::new(), String::new(), String::new()),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_configured_key_in_any_form_is_dialled_as_the_fingerprint_of_its_device() {
+        // The public key of a device as hex, and its fingerprint.
+        let spki = format!("302a300506032b6570032100{}", "5a".repeat(32));
+        let castle = fingerprint(&hex_decode(&spki).unwrap());
+        // A LAN beacon was heard from the configured address before castle
+        // linked, so a record without a device lists it and comes first.
+        let book = PeerBook {
+            version: 1,
+            peers: vec![
+                record("", "", &[("192.168.50.5:7447", "lan")]),
+                record(&castle, "castle", &[("100.86.59.51:7447", "handshake")]),
+            ],
+        };
+        for key in [castle.clone(), castle.to_uppercase(), spki.clone(), spki.to_uppercase()] {
+            let configured = [MeshPeer { address: "192.168.50.5:7447".into(), key: key.clone() }];
+            let targets = merged_dial_targets(&configured, &book, "");
+            let at = &targets[0];
+            assert_eq!(
+                (at.peer.address.as_str(), at.fingerprint.as_str(), at.peer.key.as_str(), at.name.as_str()),
+                ("192.168.50.5:7447", castle.as_str(), castle.as_str(), "castle"),
+                "{key}"
+            );
+            // The name is that of the device the key names. A record of
+            // another device that lists the address does not name this one.
+            let elsewhere = PeerBook {
+                version: 1,
+                peers: vec![record(&"b".repeat(64), "minis", &[("192.168.50.5:7447", "handshake")])],
+            };
+            assert_eq!(merged_dial_targets(&configured, &elsewhere, "")[0].name, "", "{key}");
+            // An entry with this machine's own key is left out, and its
+            // address is not dialled without a pin for a record that names
+            // no device.
+            assert!(merged_dial_targets(&configured, &book, &castle).is_empty(), "{key}");
+            // A device that the peer book records at the address is dialled
+            // there, pinned to that device, whichever record comes first.
+            let minis = "b".repeat(64);
+            let recorded = PeerBook {
+                version: 1,
+                peers: vec![
+                    record("", "", &[("192.168.50.5:7447", "lan")]),
+                    record(&minis, "minis", &[("192.168.50.5:7447", "handshake")]),
+                ],
+            };
+            let targets = merged_dial_targets(&configured, &recorded, &castle);
+            assert_eq!(targets.len(), 1, "{key}: {targets:?}");
+            let at = &targets[0];
+            assert_eq!(
+                (at.peer.address.as_str(), at.peer.key.as_str(), at.fingerprint.as_str(), at.name.as_str(), at.configured),
+                ("192.168.50.5:7447", minis.as_str(), minis.as_str(), "minis", false),
+                "{key}"
+            );
+        }
+    }
+
+    /// A peer book that was edited by hand may hold the public key of a
+    /// device where its fingerprint belongs. What is recorded of the device
+    /// later goes into that record, and not into a second one beside it.
+    #[test]
+    fn a_device_recorded_by_its_public_key_keeps_one_record() {
+        let spki = format!("302a300506032b6570032100{}", "5a".repeat(32));
+        let castle = fingerprint(&hex_decode(&spki).unwrap());
+        let edited = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("mesh")).unwrap();
+            std::fs::write(dir.join("mesh/mesh-membership.bin"), b"stub").unwrap();
+            let book = PeerBook { version: 1, peers: vec![record(&spki.to_uppercase(), "castle", &[("192.168.1.10:7447", "handshake")])] };
+            std::fs::write(dir.join("mesh").join(PEERS_FILE), serde_json::to_vec(&book).unwrap()).unwrap();
+        };
+        let addresses = |peer: &RecordedPeer| -> Vec<String> { peer.addresses.iter().map(|a| a.addr.clone()).collect() };
+
+        // The device links: its record has the fingerprint every version
+        // writes from then on, and the IP the link came from.
+        let dir = crate::relay::tests::TempDir::new();
+        edited(&dir.0);
+        record_connected(&dir.0, &castle, "castle", Some("10.0.0.5"), &["10.0.0.5:7447".into()], "handshake", 2000).unwrap();
+        let book = load_peers(&dir.0);
+        assert_eq!(book.peers.len(), 1, "{book:?}");
+        assert_eq!((book.peers[0].fingerprint.as_str(), book.peers[0].last_ip.as_deref()), (castle.as_str(), Some("10.0.0.5")));
+        assert_eq!(addresses(&book.peers[0]), ["10.0.0.5:7447", "192.168.1.10:7447"]);
+
+        // Another machine passes an address of the device on.
+        let dir = crate::relay::tests::TempDir::new();
+        edited(&dir.0);
+        upsert_peer_addr(&dir.0, &castle, "castle", "10.0.0.5:7447", "gossip", 2000).unwrap();
+        let book = load_peers(&dir.0);
+        assert_eq!(book.peers.len(), 1, "{book:?}");
+        assert_eq!(addresses(&book.peers[0]), ["10.0.0.5:7447", "192.168.1.10:7447"]);
+    }
+
+    /// A peer book that was edited by hand may hold the public key of a
+    /// device where its fingerprint belongs. The record is that of the
+    /// device all the same: it names the device, and this machine's own is
+    /// not dialled.
+    #[test]
+    fn a_public_key_in_the_peer_book_is_the_record_of_its_device() {
+        let key = |byte: &str| format!("302a300506032b6570032100{}", byte.repeat(32));
+        let fp = |spki: &str| fingerprint(&hex_decode(spki).unwrap());
+        let (castle, own) = (key("5a"), key("6b"));
+        let book = PeerBook {
+            version: 1,
+            peers: vec![
+                record("", "", &[("192.168.50.9:7447", "lan")]),
+                record(&castle, "castle", &[("100.86.59.51:7447", "handshake")]),
+                record(&own.to_uppercase(), "leaf", &[("192.168.50.169:7447", "handshake"), ("192.168.50.9:7447", "handshake")]),
+            ],
+        };
+        let configured = [MeshPeer { address: "192.168.50.5:7447".into(), key: castle.clone() }];
+        let targets: Vec<_> = merged_dial_targets(&configured, &book, &fp(&own))
+            .into_iter()
+            .map(|t| (t.peer.address, t.fingerprint, t.name, t.peer.key))
+            .collect();
+        let castle = fp(&castle);
+        assert_eq!(
+            targets,
+            [
+                ("192.168.50.5:7447".to_string(), castle.clone(), "castle".to_string(), castle.clone()),
+                // Only this machine's own record lists this one as well: it
+                // stays the bare address it was.
+                ("192.168.50.9:7447".to_string(), String::new(), String::new(), String::new()),
+                ("100.86.59.51:7447".to_string(), castle.clone(), "castle".to_string(), castle.clone()),
+            ],
+        );
+    }
+
+    /// Every version has written a fingerprint to the peer book in small
+    /// letters. A file that was edited by hand may hold it in capitals.
+    #[test]
+    fn a_fingerprint_in_capitals_in_the_peer_book_is_dialled_as_its_device() {
+        let castle = "c".repeat(64);
+        let book = PeerBook {
+            version: 1,
+            peers: vec![
+                record("", "", &[("192.168.50.5:7447", "lan")]),
+                record(&castle.to_uppercase(), "castle", &[("100.86.59.51:7447", "handshake"), ("192.168.50.5:7447", "handshake")]),
+            ],
+        };
+        assert_eq!(
+            dialled(&book, ""),
+            [
+                ("192.168.50.5:7447".to_string(), castle.clone(), "castle".to_string(), String::new()),
+                ("100.86.59.51:7447".to_string(), castle.clone(), "castle".to_string(), castle.clone()),
             ],
         );
     }

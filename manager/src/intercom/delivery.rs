@@ -280,15 +280,11 @@ pub(super) fn deliver_target(v: &Value) -> &str {
         str_field(v, "session_id")
     }
 }
+/// Reports what became of a message to the device that sent it: on the
+/// connection its link uses, or on its next one while the link is down.
 pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, target: &str, status: &str) {
-    let writer = rt.state.lock().unwrap().links.try_get(link_id).and_then(|link| {
-        link.connection.writer.clone()
-    });
-    if let Some(writer) = writer {
-        let _ = writer
-            .send(json!({"type":"receipt","message_id":mid,"from":target,"status":status}).into())
-            .await;
-    }
+    let receipt = json!({"type":"receipt","message_id":mid,"from":target,"status":status});
+    super::link_rpc::owe_receipt(rt, link_id, None, receipt);
 }
 // Every relay-initiated operation is refused, reads included: status and
 // agent_read/agent_wait expose local session state and terminal contents.

@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 
 pub(super) const LOCAL_PREFIX: &str = "remote-";
 
+/// The longest id a message from another device may have. Its receipt
+/// carries the id back, and may be held for the sender meanwhile.
+pub(super) const MESSAGE_ID_MAX: usize = 128;
+
 // How often the bridge looks for ledger records past their retention. The
 // retention is days long, so an hour between passes adds under one percent
 // to it, and a pass with nothing to remove reads the floor and probes three
@@ -189,27 +193,18 @@ impl Runtime {
         status: &str,
     ) {
         match path {
-            PathTaken::Direct { generation, epoch } => {
-                let writer = {
-                    let state = self.state.lock().unwrap();
-                    if self.persistence.epoch.to_string() != *epoch {
-                        return;
-                    }
-                    state
-                        .links
-                        .mesh_identity_rows()
-                        .into_iter()
-                        .find(|(_, _, fp)| fp == &key.origin)
-                        .and_then(|(link, _, _)| state.links.try_get(link))
-                        .filter(|link| {
-                            link.connection.mesh_root == key.root
-                                && link.connection.generation == *generation
-                        })
-                        .and_then(|link| link.connection.writer.clone())
+            PathTaken::Direct { epoch, .. } => {
+                // The receipt is owed to the device that sent the message, on
+                // the connection its link uses now or on its next one. The
+                // connection the message came on may have ended since.
+                let Some(link) = super::mesh::transport::device_link(&key.origin) else {
+                    return;
                 };
-                if let Some(writer) = writer {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer.send(json!({"type":"receipt","from":target,"message_id":key.id,"status":status}).into())).await;
+                if self.persistence.epoch.to_string() != *epoch {
+                    return;
                 }
+                let receipt = json!({"type":"receipt","from":target,"message_id":key.id,"status":status});
+                super::link_rpc::owe_receipt(self, link, Some(&key.root), receipt);
             }
             PathTaken::Relay { .. } => {
                 super::relay_link::queue_receipt(self, key, target, path, _boundary, status)
@@ -412,7 +407,7 @@ pub(super) async fn direct(
         || !valid_device_session(target)
         || !frame["body"].is_string()
         || mid.is_empty()
-        || mid.len() > 128
+        || mid.len() > MESSAGE_ID_MAX
         || !mid.bytes().all(|b| b.is_ascii_graphic())
     {
         return error("protocol", "invalid device message");

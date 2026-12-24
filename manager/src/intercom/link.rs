@@ -1,4 +1,4 @@
-use super::Push;
+use super::{str_field, Push};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio::sync::{mpsc, oneshot};
@@ -8,6 +8,200 @@ pub(super) enum LinkId {
     Mesh([u8; 32]),
     #[cfg(test)]
     Synthetic,
+}
+
+impl std::fmt::Display for LinkId {
+    /// The fingerprint of the device the link leads to.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mesh(device) => f.write_str(&super::mesh::identity::hex_encode(device)),
+            #[cfg(test)]
+            Self::Synthetic => f.write_str("synthetic"),
+        }
+    }
+}
+
+/// How many receipts wait for one device at most. A connection takes as
+/// many in at once from its peer: see the receipt lane in `mesh::transport`.
+pub(super) const RECEIPTS_HELD: usize = 256;
+
+/// What became of the messages a device sent, kept until a connection of
+/// its link has written it and the peer has answered a ping sent after it.
+/// One receipt is kept per message and reporting session:
+/// its latest status, or the first one that is final. They wait apart from
+/// the links: a device that is owed a receipt and has no link is not a
+/// machine anyone can name or send to.
+#[derive(Debug, Default)]
+pub(super) struct Receipts(HashMap<LinkId, VecDeque<Receipt>>);
+
+#[derive(Debug)]
+struct Receipt {
+    frame: Value,
+    /// The mesh the device was in when its message came, by the fingerprint
+    /// of its root. The receipt is written to no connection under another.
+    root: String,
+    made_ms: u64,
+    /// The connection the receipt was handed to, by its generation, and
+    /// once that connection has written it, the ping its peer answers only
+    /// after reading the receipt off the socket. Until that answer comes
+    /// the receipt is kept, and a later connection of the device is handed
+    /// it again.
+    sent: Option<(u64, Option<u64>)>,
+}
+
+impl Receipt {
+    fn status(&self) -> &str {
+        str_field(&self.frame, "status")
+    }
+
+    fn rank(&self) -> u8 {
+        super::deliveries::rank(self.status())
+    }
+
+    /// Whether no other status follows this one.
+    fn is_final(&self) -> bool {
+        self.rank() == 4
+    }
+
+    /// Whether a connection wrote the receipt. It is then kept only to be
+    /// written again, and is not lost when it goes.
+    fn written(&self) -> bool {
+        matches!(self.sent, Some((_, Some(_))))
+    }
+
+    /// Whether the connection `generation`, in the mesh `root`, is to
+    /// write the receipt.
+    fn due(&self, root: &str, generation: u64) -> bool {
+        self.root == root && self.sent.is_none_or(|(on, _)| on != generation)
+    }
+
+    /// Whether `other` is about the same message and from the same session.
+    /// The sender takes a receipt only from the target of its message, so
+    /// one from another session must not take the target's place.
+    fn of_same(&self, other: &Self) -> bool {
+        let same = |field| str_field(&self.frame, field) == str_field(&other.frame, field);
+        same("message_id") && same("from")
+    }
+}
+
+impl Receipts {
+    /// Holds a receipt for the device `id`, whose link uses the connection
+    /// `in_use`, if it has one. Returns the one that a full store gave up,
+    /// when that one is lost: one it held, or the new one.
+    pub(super) fn hold(
+        &mut self,
+        id: LinkId,
+        frame: Value,
+        root: String,
+        now: u64,
+        in_use: Option<u64>,
+    ) -> Option<Value> {
+        let held = self.0.entry(id).or_default();
+        let made = Receipt { frame, root, made_ms: now, sent: None };
+        if let Some(kept) = held.iter_mut().find(|kept| kept.of_same(&made)) {
+            // The sender takes no status that is behind the one it has, and
+            // keeps the first final status it is shown.
+            let another_final = kept.is_final() && kept.status() != made.status();
+            if made.rank() >= kept.rank() && !another_final {
+                *kept = made;
+            }
+            return None;
+        }
+        // One that the connection in use was handed goes first: it is on
+        // its way, and only its repeat is given up. Then one that is not
+        // final, which is followed by another for its message: the new one,
+        // when all that are held are final.
+        let on_its_way = |r: &Receipt| in_use.is_some() && r.sent.map(|(on, _)| on) == in_use;
+        let mut lost = None;
+        if held.len() >= RECEIPTS_HELD {
+            let handed = held.iter().position(&on_its_way);
+            let gives_way = handed.or_else(|| held.iter().position(|r| !r.is_final()));
+            if gives_way.is_none() && !made.is_final() {
+                return Some(made.frame);
+            }
+            lost = held.remove(gives_way.unwrap_or(0));
+        }
+        held.push_back(made);
+        lost.filter(|receipt| !on_its_way(receipt)).map(|receipt| receipt.frame)
+    }
+
+    /// Whether a receipt waits for the device that its connection
+    /// `generation`, in the mesh `root`, is to write.
+    pub(super) fn waits(&self, id: LinkId, root: &str, generation: u64) -> bool {
+        self.0.get(&id).is_some_and(|held| held.iter().any(|r| r.due(root, generation)))
+    }
+
+    /// Hands the next of them to that connection. `ping` is the one that
+    /// follows the receipt on the socket, when the connection writes it now.
+    pub(super) fn take(&mut self, id: LinkId, root: &str, generation: u64, ping: Option<u64>) -> Option<Value> {
+        let next = self.0.get_mut(&id)?.iter_mut().find(|r| r.due(root, generation))?;
+        next.sent = Some((generation, ping));
+        Some(next.frame.clone())
+    }
+
+    /// The connection `generation` wrote a receipt from its inbox. Its
+    /// peer has read the receipt off the socket once it answers `ping`.
+    pub(super) fn wrote(&mut self, id: LinkId, generation: u64, frame: &Value, ping: u64) {
+        let held = self.0.get_mut(&id).into_iter().flatten();
+        for receipt in held.filter(|r| r.sent == Some((generation, None)) && r.frame == *frame) {
+            receipt.sent = Some((generation, Some(ping)));
+        }
+    }
+
+    /// The peer of the connection `generation` answered `ping`: it has
+    /// read the receipts written before that ping, and they are done with.
+    pub(super) fn confirmed(&mut self, id: LinkId, generation: u64, ping: u64) {
+        let Some(held) = self.0.get_mut(&id) else {
+            return;
+        };
+        held.retain(|r| !matches!(r.sent, Some((on, Some(before))) if on == generation && before <= ping));
+        if held.is_empty() {
+            self.0.remove(&id);
+        }
+    }
+
+    /// Drops the receipts made 10 minutes ago or longer, and returns those
+    /// that no connection wrote. The sender of a message forgets it 10
+    /// minutes after its last status.
+    pub(super) fn expire(&mut self, now: u64) -> Vec<(LinkId, Value)> {
+        let mut expired = Vec::new();
+        self.0.retain(|id, held| {
+            held.retain(|r| {
+                let kept = now.saturating_sub(r.made_ms) < super::deliveries::TTL_MS;
+                if !kept && !r.written() {
+                    expired.push((*id, r.frame.clone()));
+                }
+                kept
+            });
+            !held.is_empty()
+        });
+        expired
+    }
+
+    /// Drops the receipts of every mesh but `root`, all of them without
+    /// one, and returns how many of them no connection wrote.
+    pub(super) fn keep_mesh(&mut self, root: Option<&str>) -> usize {
+        let mut lost = 0;
+        self.0.retain(|_, held| {
+            held.retain(|r| {
+                let kept = Some(r.root.as_str()) == root;
+                lost += usize::from(!kept && !r.written());
+                kept
+            });
+            !held.is_empty()
+        });
+        lost
+    }
+}
+
+/// One line for a receipt that is lost, naming its message and the device
+/// it was owed to. Call it without the state lock.
+pub(super) fn log_lost_receipt(id: LinkId, receipt: &Value, why: &str) {
+    eprintln!(
+        "intercom: dropped receipt {:?} for message {:?} of device {id}: {why}",
+        str_field(receipt, "status"),
+        str_field(receipt, "message_id"),
+    );
 }
 
 #[derive(Default)]

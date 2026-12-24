@@ -1563,6 +1563,7 @@ mod tests {
                     fingerprint: "aa".into(),
                     address: "10.0.0.2:7447".into(),
                     state: "backoff".into(),
+                    retry_at_ms: Some(30_000),
                     ..Default::default()
                 }],
                 relay: Some(crate::proto::RelayDetailStatus {

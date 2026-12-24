@@ -3233,6 +3233,467 @@ fn mesh_late_local_read_survives_inbound_peer_disconnect() {
     assert!(root.sessions().iter().any(|row| row["id"] == "pi/target"));
 }
 
+/// A sending daemon (`leaf`) and a receiving one (`root`) whose link the test
+/// takes down and brings back. The leaf has no listener: only the leaf can
+/// bring the link back, and the root keeps nothing of a link that has ended.
+struct CutLink {
+    at_root: String,
+    leaf_pid: u32,
+    as_leaf: std::sync::Arc<LocalIdentity>,
+}
+
+impl Drop for CutLink {
+    /// A test that fails between `cut` and `restore` leaves the leaf
+    /// stopped. Let it run again, so that its fixture can end it.
+    fn drop(&mut self) {
+        super::common::kill_pid(self.leaf_pid, libc::SIGCONT);
+    }
+}
+
+impl CutLink {
+    /// `root_config` goes ahead of the root's mesh section, and
+    /// `before_start` runs on the root before its daemon starts.
+    fn between(root_config: &str, before_start: impl FnOnce(&Fixture)) -> (Fixture, Fixture, Self) {
+        Self::between_with(root_config, before_start, |root| root.start())
+    }
+
+    /// `between`, with the root's daemon started by `start`.
+    fn between_with(
+        root_config: &str,
+        before_start: impl FnOnce(&Fixture),
+        start: impl FnOnce(&mut Fixture),
+    ) -> (Fixture, Fixture, Self) {
+        let mut root = Fixture::new();
+        let mut leaf = Fixture::new();
+        provision_root(&root, "rooty");
+        join_from(&root, &leaf, "leaf");
+        redeem_member(&root, &leaf);
+        before_start(&root);
+        // The leaf dials the root at the address it is configured with.
+        let at_root = reserve_addr().local_addr().unwrap().to_string();
+        configure_mesh(&root, &format!("{root_config}[mesh]\nlisten = '{at_root}'\n"));
+        start(&mut root);
+        wait_listening(&root);
+        configure_mesh(
+            &leaf,
+            &format!("[mesh]\nlisten = ''\n[[mesh.peers]]\naddress = '{at_root}'\n"),
+        );
+        leaf.start();
+        wait_peer_state(&leaf, "connected");
+        wait_peer_state(&root, "connected");
+        let leaf_pid = daemon_status(&leaf)["pid"].as_u64().unwrap() as u32;
+        let as_leaf = local_identity(&leaf);
+        (root, leaf, Self { at_root, leaf_pid, as_leaf })
+    }
+
+    /// Leave the root with a connection to the leaf that nobody reads, as a
+    /// link that fails without closing does. The test opens it as the leaf,
+    /// and the root uses it in place of the leaf's own. The leaf is stopped,
+    /// so that it cannot dial again before `restore`.
+    fn freeze(&self) -> (RawPeer, tokio::runtime::Runtime) {
+        let rt = mesh_rt();
+        let mut stand_in = dial_on(&rt, self.as_leaf.clone(), &self.at_root, 0).unwrap();
+        super::common::kill_pid(self.leaf_pid, libc::SIGSTOP);
+        // The root writes its sessions to the connection it now uses.
+        rt.block_on(read_frame(&mut stand_in, |frame| frame["type"] == "snapshot"));
+        (stand_in, rt)
+    }
+
+    /// Take the link down: the root closes the leaf's connection together
+    /// with the one it used in its place.
+    fn cut(&self, root: &Fixture) {
+        drop(self.freeze());
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.is_down(root) {
+            assert!(
+                Instant::now() < deadline,
+                "the root never saw its link end: {}",
+                daemon_status(root)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn is_down(&self, root: &Fixture) -> bool {
+        daemon_status(root)["mesh"]["liveSockets"] == 0
+    }
+
+    /// Bring the link back: the leaf dials again when its backoff has run
+    /// out. Only the leaf's clock is stepped. The root answers a dial
+    /// without its own.
+    fn restore(&self, root: &Fixture, leaf: &Fixture) {
+        super::common::kill_pid(self.leaf_pid, libc::SIGCONT);
+        let deadline = leaf.deadline(Duration::from_secs(30));
+        while daemon_status(root)["mesh"]["meshLinks"] != 1 {
+            assert!(
+                deadline.alive(),
+                "the leaf never linked to the root again: {} log={}",
+                daemon_status(leaf),
+                leaf.log()
+            );
+            leaf.tick_within(&deadline);
+        }
+        wait_peer_state(leaf, "connected");
+    }
+}
+
+/// The sending session is shown `status` for its message: `message_status`
+/// reports it, and the receipt has been pushed to the session.
+fn sender_is_shown(leaf: &Fixture, sender: &mut Peer, mid: &Value, status: &str) {
+    let recorded = || leaf.connect().ok(json!({"op":"message_status","message_id":mid}))["status"].clone();
+    let deadline = leaf.deadline(TIMEOUT);
+    while recorded() != status {
+        assert!(
+            deadline.alive(),
+            "the sender is still shown {} for a message that is {status}",
+            recorded()
+        );
+        leaf.tick_within(&deadline);
+    }
+    let receipt = sender.event("receipt");
+    assert_eq!(receipt["message_id"], *mid, "{receipt}");
+    assert_eq!(receipt["status"], status, "{receipt}");
+}
+
+/// The sending session is shown `status` for every one of `messages`, in
+/// the order it sent them. It takes each receipt as it comes, as a session
+/// does.
+fn sender_is_shown_all(leaf: &Fixture, sender: &mut Peer, messages: &[Value], status: &str) {
+    for (shown, mid) in messages.iter().enumerate() {
+        let receipt = sender.event_stepping(leaf, "receipt", 5_000);
+        assert_eq!(receipt["status"], status, "{receipt}");
+        assert_eq!(
+            receipt["message_id"], *mid,
+            "the sender was shown {status} for {shown} of its {} messages, and then: {receipt}",
+            messages.len()
+        );
+    }
+    let last = messages.last().unwrap();
+    let recorded = || leaf.connect().ok(json!({"op":"message_status","message_id":last}))["status"].clone();
+    let deadline = leaf.deadline(TIMEOUT);
+    while recorded() != status {
+        assert!(deadline.alive(), "the sender's last message is recorded as {}", recorded());
+        leaf.tick_within(&deadline);
+    }
+}
+
+/// The leaf lists the root's `id`: its sessions can send to it.
+fn listed_on_the_leaf(root: &Fixture, leaf: &Fixture, id: &str) {
+    root.let_pass(500);
+    leaf.let_pass(500);
+    wait_listed_on(leaf, id, &[root]);
+}
+
+#[test]
+fn mesh_read_receipt_reaches_the_sender_after_the_link_was_replaced() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read after the link came back"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    link.restore(&root, &leaf);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_read_receipt_made_while_the_link_is_down_reaches_the_sender_after_reconnect() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    assert!(link.is_down(&root), "the link came back before the target had read the message");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+/// The new link shows and its session has not started when the target reads
+/// the message. The receipt waits for the session, which writes it.
+#[test]
+fn mesh_read_receipt_made_before_the_session_of_the_new_link_starts_reaches_the_sender() {
+    let (root, leaf, link) = CutLink::between_with("", |_| {}, |root| {
+        let hold = root.root.join("hold-session");
+        root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())]);
+    });
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read before the session starts"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    let (hold, held) = (root.root.join("hold-session"), root.root.join("hold-session.held"));
+    fs::write(&hold, b"").unwrap();
+    link.restore(&root, &leaf);
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the root never stopped before the session of the link");
+        thread::sleep(Duration::from_millis(10));
+    }
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    fs::remove_file(&hold).unwrap();
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_delivery_that_ends_after_the_link_was_replaced_is_reported_to_the_sender() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    // Larger than the socket's buffers: the root is still writing it to the
+    // target, which has read none of it, while the link goes and returns.
+    let body = "d".repeat(900 * 1024);
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":body}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    target.wait_incoming();
+
+    link.cut(&root);
+    link.restore(&root, &leaf);
+    let deliver = target.event("deliver");
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_webhook_result_while_the_link_is_down_reaches_the_sender_after_reconnect() {
+    // The endpoint answers a POST when the test lets it. The root handles
+    // the messages for one target in order, so the second POST arrives once
+    // the first message is settled, its receipt included.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (posted, posted_rx) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap();
+            posted.send(read).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(30));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let (root, leaf, link) =
+        CutLink::between(&format!("[[endpoint]]\nname = 'hook'\nurl = '{url}'\n"), |_| {});
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "webhook/hook");
+    let mut send = |body: &str| {
+        let sent = sender.ok(json!({"op":"send","to":"webhook/hook@rooty","body":body}));
+        assert_eq!(sent["status"], "accepted", "{sent}");
+        sent["message_id"].clone()
+    };
+    let (first, second) = (send("answered while the link is down"), send("answered after it"));
+    let posted = |why: &str| assert!(posted_rx.recv_timeout(Duration::from_secs(10)).expect(why) > 0);
+    posted("the root never posted the first message");
+
+    link.cut(&root);
+    release.send(()).unwrap();
+    posted("the root never posted the second message");
+    assert!(link.is_down(&root), "the link came back before the endpoint had answered");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &first, "delivered");
+    release.send(()).unwrap();
+    sender_is_shown(&leaf, &mut sender, &second, "delivered");
+}
+
+#[test]
+fn mesh_read_receipt_for_a_message_taken_without_the_ledger_reaches_the_sender_after_reconnect() {
+    // Another manager of the same state directory holds the ingress ledger.
+    // The root then takes direct messages without it, under their own ids,
+    // and returns their receipts on the link they came from.
+    let mut ledger_owner = None;
+    let (root, leaf, link) = CutLink::between("", |root| {
+        let lock = root.root.join("state/mesh/device-ingress.lock");
+        let file = fs::File::create(&lock).unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        file.lock().unwrap();
+        ledger_owner = Some(file);
+    });
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    assert_eq!(deliver["message_id"], sent["message_id"], "the root used its ledger: {deliver}");
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    assert!(link.is_down(&root), "the link came back before the target had read the message");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+    drop(ledger_owner);
+}
+
+#[test]
+fn mesh_every_receipt_made_while_the_link_is_down_reaches_the_sender() {
+    // As many as wait for one device at most.
+    const MESSAGES: usize = 256;
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let (mut sent, mut delivered) = (Vec::new(), Vec::new());
+    for n in 0..MESSAGES {
+        let reply = sender.ok(json!({"op":"send","to":"pi/target","body":format!("message {n}")}));
+        sent.push(reply["message_id"].clone());
+        delivered.push(target.event_stepping(&root, "deliver", 5_000)["message_id"].clone());
+    }
+    sender_is_shown_all(&leaf, &mut sender, &sent, "delivered");
+
+    link.cut(&root);
+    for message in &delivered {
+        target.ok(json!({"op":"receipt","message_id":message,"status":"read"}));
+    }
+    assert!(link.is_down(&root), "the link came back before the target had read the messages");
+    link.restore(&root, &leaf);
+    sender_is_shown_all(&leaf, &mut sender, &sent, "read");
+}
+
+#[test]
+fn mesh_device_that_is_owed_a_receipt_is_not_a_machine_while_it_has_no_link() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    // Once a minute the root names the devices its registry lists.
+    root.let_pass(61_000);
+    let (ok, stdout, stderr) = run_cli(&root, &["agents", "--machine", "leaf"]);
+    assert!(!ok && stdout.is_empty(), "the root lists sessions of a machine it has no link to: {stdout:?}");
+    assert!(stderr.contains("no machine named 'leaf'"), "{stderr}");
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+#[test]
+fn mesh_device_that_joins_again_is_reached_by_its_name_while_a_receipt_waits_for_its_former_key() {
+    let (root, mut leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    root.let_pass(61_000);
+    // The leaf leaves the mesh and joins it again: the same name, another
+    // key. The receipt is owed to the key it had.
+    drop((link, sender));
+    leaf.stop();
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // The root takes the change of its registry, which lists both devices
+    // as `leaf` now. It does that here, before the leaf dials, and not at
+    // some point after.
+    advance_clock(&root, 250);
+    wait_timer(&root, "intercom-mesh-stamp", 250);
+    wait_listening(&root);
+    leaf.start();
+    wait_peer_state(&leaf, "connected");
+    let _again = leaf.plugin("again", "idle");
+    leaf.let_pass(500);
+    wait_listed_on(&root, "pi/again", &[&leaf]);
+    assert_eq!(agents_on(&root, "leaf"), ["pi/again"]);
+    let asked = target.call(json!({"op":"send","to":"pi/again@leaf","body":"to the leaf by its name"}));
+    assert_eq!(asked["status"], "accepted", "{asked}");
+}
+
+#[test]
+fn mesh_receipt_that_waited_ten_minutes_is_dropped() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+    // The sender is shown the status of a second message, and the link ends
+    // before the leaf has answered a ping after it.
+    let shown = sender.ok(json!({"op":"send","to":"pi/target","body":"delivered, and never read"}));
+    target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &shown["message_id"], "delivered");
+
+    link.cut(&root);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    // The sender forgets a message ten minutes after its last status, so a
+    // receipt that old is of no use to it. This sender is six minutes on,
+    // which the handshake allows between two clocks, and would still take it.
+    advance_clock(&root, 10 * 60 * 1000);
+    root.let_pass(500);
+    super::common::kill_pid(link.leaf_pid, libc::SIGCONT);
+    advance_clock(&leaf, 6 * 60 * 1000);
+    link.restore(&root, &leaf);
+    wait_listed_on(&leaf, "pi/target", &[&root]);
+    // The next status the sender is shown is that of a message it sends
+    // now: the receipt for the first did not come with the link.
+    let again = sender.ok(json!({"op":"send","to":"pi/target","body":"after the link came back"}));
+    target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &again["message_id"], "delivered");
+    let first = leaf.connect().ok(json!({"op":"message_status","message_id":sent["message_id"]}));
+    assert_eq!(first["status"], "delivered", "{first}");
+    // The root says which receipt went, and for which device.
+    let dropped = format!("dropped receipt \"read\" for message {:?} of device", sent["message_id"].as_str().unwrap());
+    let logged = root.manager_log();
+    assert!(
+        logged.lines().any(|line| line.contains(&dropped) && line.contains("10 minutes")),
+        "the root logged no dropped receipt: {logged}"
+    );
+    // The receipt the sender was shown went too. It was only kept in case
+    // the leaf had not read it, and nothing is said of it.
+    let shown = format!("{:?}", shown["message_id"].as_str().unwrap());
+    assert!(!logged.contains(&shown), "the root reports a receipt as dropped that the sender was shown: {logged}");
+}
+
+#[test]
+fn mesh_read_receipt_written_to_a_link_that_had_failed_reaches_the_sender_after_reconnect() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read on a link that had failed"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    // The link fails without closing. The root still writes to it, and
+    // learns that nobody reads when its ping is not answered.
+    let failed = link.freeze();
+    wait_timer(&root, "intercom-mesh-ping", PING_INTERVAL_MS);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    root.let_pass(PING_INTERVAL_MS);
+    wait_timer(&root, "intercom-mesh-pong", PONG_WAIT_MS);
+    root.let_pass(PONG_WAIT_MS);
+    wait_peer_state_wall(&root, "disconnected");
+    drop(failed);
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
 #[test]
 fn mesh_send_ack_is_success_and_receipts_flow_to_the_sender() {
     let mut root = Fixture::new();
@@ -4429,6 +4890,327 @@ fn mesh_status_puts_the_unused_addresses_of_a_linked_peer_on_standby() {
     }
 }
 
+/// Where nothing answers.
+const UNANSWERED: &str = "127.0.0.1:1";
+
+/// How often `fixture` has logged a dial of `address` that failed.
+fn failed_dials(fixture: &Fixture, address: &str) -> usize {
+    fixture.manager_log().matches(&format!("intercom mesh: {address}: ")).count()
+}
+
+/// Wait on the wall clock until a mesh dialer of `fixture` sleeps between
+/// two dials: after one that failed, or while its address stands by for a
+/// link. A dial that failed is in the log by then.
+fn wait_dialer_asleep(fixture: &Fixture) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = super::common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+        let asleep = |timer: &Value| timer["label"] == "intercom-mesh-dial";
+        if status["pending"].as_array().is_some_and(|pending| pending.iter().any(asleep)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no mesh dialer went to sleep: {status}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A root and a leaf of its mesh. The leaf lists two addresses for the root
+/// in `mesh.peers`, each with the root's key as `written` gives it: the one
+/// the root answers at, and `UNANSWERED`, which an earlier link went through
+/// and which comes first when `unanswered_first`. The leaf is linked through
+/// the address that answers; the other was dialled when the leaf started,
+/// and its dialer has gone to sleep. Returns the root, the leaf and the
+/// address that answers.
+fn leaf_with_two_pinned_addresses_of_the_root(written: fn(&[u8]) -> String, unanswered_first: bool) -> (Fixture, Fixture, String) {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    // The leaf is a member before it starts. With the credential of its
+    // invite it would get its member credential before its link is up, and
+    // dial every address that is waiting to be retried once more for it.
+    redeem_member(&root, &leaf);
+    let spki = ready_mesh(&root).device.spki().to_vec();
+    recorded_for(&leaf, &fingerprint(&spki), "atlas", UNANSWERED);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let answered = wait_listening(&root);
+    let key = written(&spki);
+    let listed = if unanswered_first { [UNANSWERED, answered.as_str()] } else { [answered.as_str(), UNANSWERED] };
+    let peers: String = listed.iter().map(|address| format!("[[mesh.peers]]\naddress = '{address}'\nkey = '{key}'\n")).collect();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '127.0.0.1:0'\n{peers}"));
+    leaf.start();
+    wait_status_rows(&leaf, "the leaf never linked to the root", |rows| {
+        rows.iter().any(|row| row["address"] == answered.as_str() && row["state"] == "connected-outbound")
+    });
+    wait_dialer_asleep(&leaf);
+    (root, leaf, answered)
+}
+
+/// A key in `mesh.peers` names one device, however it is written. While the
+/// leaf is linked to the root through one of the two addresses it lists for
+/// it, the other stands by: it is not dialled. `mesh status` lists the root
+/// once, under the name it goes by, also after it has been renamed.
+fn a_pinned_address_stands_by_while_its_device_is_linked(written: fn(&[u8]) -> String) {
+    let (root, leaf, answered) = leaf_with_two_pinned_addresses_of_the_root(written, false);
+    let state_of = |rows: &[Value], address: &str| {
+        let row = rows.iter().find(|row| row["address"] == address);
+        row.and_then(|row| row["state"].as_str()).unwrap_or("-").to_string()
+    };
+    // The dial that failed when the leaf started is in the log. One that
+    // fails is tried again after about a second, then two, then four.
+    let dialled = failed_dials(&leaf, UNANSWERED);
+    assert!(dialled > 0, "the log does not show the dial that failed before the link was up:\n{}", leaf.manager_log());
+    leaf.let_pass(10_000);
+    let rows = mesh_status_rows(&leaf);
+    let again = failed_dials(&leaf, UNANSWERED) - dialled;
+    assert!(
+        state_of(&rows, UNANSWERED) == "standby" && again == 0,
+        "the root is linked, and its other address was dialled {again} more times: {rows:?}"
+    );
+    assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+    let one_device = |name: &str| {
+        let text = mesh_status_text(&leaf);
+        let section = peers_section(&text);
+        assert_eq!(section[0], "peers:    1 device, 1 connected", "{text}");
+        assert!(section.len() == 2 && section[1].split_whitespace().next() == Some(name), "{text}");
+    };
+    one_device("atlas");
+
+    // A credential only replaces an earlier one: let the root's clock move
+    // past the moment it was given its own.
+    root.let_pass(1_000);
+    mesh_rename(&root, &["omega"]);
+    // The two link again after the rename, and either may be the one that
+    // dials: the link is on the row of the first address all the same.
+    let standing_by = |rows: &[Value]| {
+        rows.len() == 2 && state_of(rows, &answered).starts_with("connected") && state_of(rows, UNANSWERED) == "standby"
+    };
+    settle(&[&root, &leaf], "the leaf kept the former name of the root", || {
+        known_machines(&leaf) == sorted(&["leaf", "omega"]) && standing_by(&mesh_status_rows(&leaf))
+    });
+    let rows = mesh_status_rows(&leaf);
+    assert!(rows.iter().all(|row| row["name"] == "omega"), "a row kept the former name: {rows:?}");
+    one_device("omega");
+}
+
+#[test]
+fn a_pinned_address_stands_by_for_a_key_written_as_a_fingerprint() {
+    a_pinned_address_stands_by_while_its_device_is_linked(fingerprint);
+}
+
+#[test]
+fn a_pinned_address_stands_by_for_a_key_written_as_a_fingerprint_in_capitals() {
+    a_pinned_address_stands_by_while_its_device_is_linked(|spki| fingerprint(spki).to_uppercase());
+}
+
+#[test]
+fn a_pinned_address_stands_by_for_a_key_written_as_the_public_key() {
+    a_pinned_address_stands_by_while_its_device_is_linked(hex);
+}
+
+/// How it is today, and not how it should be. A pinned address that is
+/// listed before the one its device is linked through has no row while that
+/// link is up, where it should have one that says `standby`: its row is
+/// folded into the row of the link. It is not dialled either way. Change
+/// this test when the address keeps its row.
+#[test]
+fn today_a_pinned_address_listed_before_the_one_in_use_is_not_dialled_and_has_no_row() {
+    let (_root, leaf, answered) = leaf_with_two_pinned_addresses_of_the_root(|spki| fingerprint(spki).to_uppercase(), true);
+    let dialled = failed_dials(&leaf, UNANSWERED);
+    assert!(dialled > 0, "the log does not show the dial that failed before the link was up:\n{}", leaf.manager_log());
+    leaf.let_pass(10_000);
+    let rows = mesh_status_rows(&leaf);
+    let again = failed_dials(&leaf, UNANSWERED) - dialled;
+    assert_eq!(again, 0, "the root is linked, and its other address was dialled again: {rows:?}");
+    assert!(
+        rows.len() == 1 && rows[0]["address"] == answered.as_str() && rows[0]["state"] == "connected-outbound",
+        "{rows:?}"
+    );
+    assert_eq!(peers_section(&mesh_status_text(&leaf))[0], "peers:    1 device, 1 connected");
+}
+
+/// Every version has written a fingerprint to the peer book in small
+/// letters. A file that was edited by hand may hold it in capitals: the
+/// addresses it lists are those of the same device all the same, and are not
+/// dialled while that device is linked. The file is read as it is, and not
+/// written for it.
+#[test]
+fn a_fingerprint_in_capitals_in_a_peer_book_edited_by_hand_names_the_same_device() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let root_fp = fingerprint(ready_mesh(&root).device.spki());
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:2");
+    let book = leaf.root.join("state/mesh/mesh-peers.json");
+    let edited = fs::read_to_string(&book).unwrap().replace(&root_fp, &root_fp.to_uppercase());
+    assert!(edited.contains(&root_fp.to_uppercase()), "{edited}");
+    fs::write(&book, &edited).unwrap();
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    wait_status_rows(&leaf, "the addresses in the peer book were not dialled", |rows| {
+        rows.len() == 2 && rows.iter().all(|row| row["state"] == "backoff")
+    });
+    assert_eq!(fs::read_to_string(&book).unwrap(), edited, "the peer book was written when it was read");
+    // The root dials the leaf, so the link is not one the leaf made.
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    let rows = wait_status_rows(&leaf, "an address the peer book lists for the linked device is still dialled", |rows| {
+        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
+        states.iter().filter(|state| state.starts_with("connected")).count() == 1
+            && states.iter().all(|state| state.starts_with("connected") || *state == "standby")
+    });
+    assert!(rows.len() >= 2 && rows.iter().all(|row| row["fingerprint"] == root_fp.as_str()), "{rows:?}");
+    assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+    let text = mesh_status_text(&leaf);
+    assert_eq!(peers_section(&text)[0], "peers:    1 device, 1 connected", "{text}");
+}
+
+/// An entry of `mesh.peers` whose key is this machine's own is left out,
+/// however the key is written, and the log says so. Its address is then not
+/// dialled without a pin: here the peer book has it from a LAN beacon, for
+/// no device, and another device answers there.
+#[test]
+fn an_address_with_this_machines_own_key_is_not_dialled_without_a_pin() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // Both listen on reserved ports: nothing outside this test dials them,
+    // and each handshake they count is one of the two machines' own.
+    let [at_root, at_leaf] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
+    root.start();
+    let addr = wait_listening(&root);
+    seen_on_lan(&leaf, &addr);
+    let spki = ready_mesh(&leaf).device.spki().to_vec();
+    let fp = fingerprint(&spki);
+    for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
+        configure_mesh(
+            &leaf,
+            &format!("[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
+        );
+        leaf.start();
+        wait_listening(&leaf);
+        // A dial starts with the mesh: one that was made is over by now.
+        leaf.let_pass(3_000);
+        let rows = mesh_status_rows(&leaf);
+        assert!(rows.is_empty(), "{key}: {rows:?}");
+        for fixture in [&root, &leaf] {
+            let mesh = &daemon_status(fixture)["mesh"];
+            assert!(mesh["meshLinks"] == 0 && mesh["handshakes"] == 0, "{key}: {mesh}");
+        }
+        leaf.stop();
+    }
+    let said = format!("intercom mesh: {addr}: its key in mesh.peers is this machine's own");
+    assert_eq!(leaf.manager_log().matches(&said).count(), 4, "once for each start:\n{}", leaf.manager_log());
+}
+
+/// The same entry where the peer book records a device at the address, as
+/// the invite of that device leaves it: the address is dialled for that
+/// device and pinned to it, and the entry of the configuration has no part
+/// in it. The log says that the entry is left out.
+#[test]
+fn an_address_with_this_machines_own_key_is_dialled_for_the_device_recorded_there() {
+    use pi_famulus::intercom::mesh::handshake::HandshakeError;
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &other, "other");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let own = hex(ready_mesh(&leaf).device.spki());
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{own}'\n"),
+    );
+    let book = leaf.root.join("state/mesh/mesh-peers.json");
+    let said = format!("intercom mesh: {addr}: its key in mesh.peers is this machine's own");
+
+    // The peer book has another member at the address: the root answers
+    // there, and the dial is refused.
+    recorded_for(&leaf, &device_fp(&other), "other", &addr);
+    leaf.start();
+    let rows = wait_status_rows(&leaf, "the address was not dialled for the device recorded there", |rows| {
+        rows.len() == 1 && rows[0]["state"] == "backoff"
+    });
+    assert_eq!(rows[0]["reason"], format!("{:?}", HandshakeError::UnexpectedPeer).as_str(), "{}", rows[0]);
+    assert_eq!(rows[0]["fingerprint"], device_fp(&other).as_str(), "{}", rows[0]);
+    assert!(no_connected_link(&root) && no_connected_link(&leaf));
+    assert_eq!(leaf.manager_log().matches(&said).count(), 1, "{}", leaf.manager_log());
+    leaf.stop();
+
+    // The peer book has the root at the address: the leaf links to it.
+    fs::remove_file(&book).unwrap();
+    recorded_for(&leaf, &device_fp(&root), "atlas", &addr);
+    leaf.start();
+    let rows = wait_status_rows(&leaf, "the leaf never linked to the device recorded at the address", |rows| {
+        rows.len() == 1 && rows[0]["state"] == "connected-outbound"
+    });
+    assert!(rows[0]["fingerprint"] == device_fp(&root).as_str() && rows[0]["name"] == "atlas", "{}", rows[0]);
+    assert_eq!(leaf.manager_log().matches(&said).count(), 2, "{}", leaf.manager_log());
+}
+
+/// A peer book that was edited by hand holds the public key of a device
+/// where its fingerprint belongs. When the device links, what is recorded of
+/// it goes into that record: it has one record, and `mesh status` shows the
+/// address its link comes from.
+#[test]
+fn a_device_recorded_by_its_public_key_has_one_record_after_it_links() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let spki = ready_mesh(&root).device.spki().to_vec();
+    let path = leaf.root.join("state/mesh/mesh-peers.json");
+    let edited = json!({"version":1,"peers":[{
+        "fingerprint":hex(&spki),
+        "name":"atlas",
+        "addresses":[{"addr":"127.0.0.1:1","source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let at_leaf = wait_listening(&leaf);
+    // Time passes: what is recorded from now on is newer than what the
+    // file held.
+    leaf.let_pass(1_000);
+    // The root dials the leaf, and tells it where it listens.
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_leaf}'\n"),
+    );
+    root.start();
+    let at_root = wait_listening(&root);
+    let linked = |row: &&Value| row["state"] == "connected-inbound";
+    let rows = wait_status_rows(&leaf, "the link does not show the address it comes from", |rows| {
+        rows.iter().find(linked).is_some_and(|row| row["remote_ip"] == "127.0.0.1")
+            && rows.iter().any(|row| row["all_addrs"].as_array().is_some_and(|all| all.iter().any(|a| a["addr"] == at_root.as_str())))
+    });
+    let book: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let records = book["peers"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{book}");
+    assert_eq!(records[0]["fingerprint"], fingerprint(&spki).as_str(), "{book}");
+    assert_eq!(records[0]["lastIp"], "127.0.0.1", "{book}");
+    let text = mesh_status_text(&leaf);
+    let section = peers_section(&text);
+    assert_eq!(section[0], "peers:    1 device, 1 connected", "{text}");
+    assert!(section[1].contains("connected-inbound") && section[1].split_whitespace().any(|word| word == at_root), "{text}\n{rows:?}");
+}
+
 /// What the root's `mesh status` shows for the one address it dials, once
 /// that row has stopped saying `connecting`: the JSON row and the text line.
 fn settled_row(root: &Fixture, addr: &str) -> (Value, String) {
@@ -5355,6 +6137,34 @@ fn accept_dial(
     })
 }
 
+/// Answer as `leaf` the dial the root makes once it has waited out the end
+/// of its last link to that device. The listener has a port the system
+/// chose, which the daemon of another test may still be dialling from the
+/// time it was another listener's: a connection that does not get through
+/// the handshake is not the root's, and is left.
+fn accept_next_dial(
+    rt: &tokio::runtime::Runtime,
+    listener: &tokio::net::TcpListener,
+    leaf: &Fixture,
+    root: &Fixture,
+) -> RawPeer {
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        let dialled = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
+        });
+        if let Ok(accepted) = dialled {
+            let (tcp, _) = accepted.unwrap();
+            let _ = tcp.set_nodelay(true);
+            if let Ok(link) = rt.block_on(accept(tcp, local_identity(leaf), 0)) {
+                return link;
+            }
+        }
+        assert!(deadline.alive(), "the root never dialled its peer again");
+        root.tick_within(&deadline);
+    }
+}
+
 /// Dial the root again as the same device. The root replaces the connection
 /// it was using, and starts its session on the new one with a snapshot.
 fn redial(rt: &tokio::runtime::Runtime, leaf: &Fixture, addr: &str) -> RawPeer {
@@ -5676,12 +6486,9 @@ fn revoking_a_device_closes_its_replaced_connection_without_waiting() {
     assert!(closed(&rt, &mut first), "a revoked device kept its replaced connection");
     assert!(closed(&rt, &mut second), "a revoked device kept its link");
     wait_established_tcp(&root, 0);
-    let deadline = root.deadline(TIMEOUT);
-    while wait_listening(&root) == addr {
-        assert!(deadline.alive(), "the root never listened again after the revocation");
-        root.tick_within(&deadline);
-    }
-    assert!(dial_on(&rt, leaf_id, &wait_listening(&root), 0).is_err());
+    // The root keeps its listener, and refuses the device there.
+    assert_eq!(wait_listening(&root), addr, "the root bound its listener again for the revocation");
+    assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
 }
 
 #[test]
@@ -6116,6 +6923,105 @@ fn fingerprint_and_spki_pins_both_connect() {
     );
     by_spki.start();
     wait_peer_state(&by_spki, "connected");
+}
+
+/// A key in `mesh.peers` pins its address to one device. Where another
+/// device of the mesh answers, the dial is refused and no link is made,
+/// however the key is written.
+#[test]
+fn a_pinned_address_where_another_device_answers_is_refused() {
+    use pi_famulus::intercom::mesh::handshake::HandshakeError;
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &other, "other");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    // The address is the root's; the key is that of another member.
+    let spki = ready_mesh(&other).device.spki().to_vec();
+    let fp = fingerprint(&spki);
+    for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
+        configure_mesh(
+            &leaf,
+            &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
+        );
+        leaf.start();
+        let rows = wait_status_rows(&leaf, "a dial that another device answered was not refused", |rows| {
+            rows.len() == 1 && rows[0]["state"] == "backoff"
+        });
+        let row = &rows[0];
+        assert_eq!(row["reason"], format!("{:?}", HandshakeError::UnexpectedPeer).as_str(), "{key}: {row}");
+        assert!(row["pinned"] == true && row["fingerprint"] == fp.as_str(), "{key}: {row}");
+        // The address is dialled again, and refused again.
+        let refused = |fixture: &Fixture| failed_dials(fixture, &addr);
+        let before = refused(&leaf);
+        assert!(before > 0, "{key}: the log does not show the refused dial:\n{}", leaf.manager_log());
+        step_until(&leaf, 10_000, "the address was not dialled again", |_| refused(&leaf) > before);
+        for fixture in [&root, &leaf] {
+            let mesh = &daemon_status(fixture)["mesh"];
+            assert!(no_connected_link(fixture) && mesh["meshLinks"] == 0, "{key}: {mesh}");
+        }
+        leaf.stop();
+    }
+}
+
+/// The configuration refuses a key that is neither a fingerprint nor a
+/// public key. A peer book that was edited by hand can give an address
+/// one. The address is not dialled without a pin, as one that has no key
+/// is: no link is made, and its row says what is wrong with the key and
+/// what to do. It is not tried again, and what the row says to do works.
+#[test]
+fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // Both listen on reserved ports: nothing outside this test dials them,
+    // and each handshake they count is one of the two machines' own.
+    let [at_root, at_leaf] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
+    root.start();
+    let addr = wait_listening(&root);
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":"zz",
+        "name":"someone",
+        "addresses":[{"addr":addr,"source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(leaf.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{at_leaf}'\n"));
+    leaf.start();
+    let refused = |rows: &[Value]| {
+        rows.len() == 1 && rows[0]["state"] == "backoff" && rows[0].get("retry_at_ms").is_none()
+    };
+    let rows = wait_status_rows(&leaf, "the address was dialled without a pin, or is tried again", refused);
+    let reason = rows[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("neither a device fingerprint nor a public key"), "{}", rows[0]);
+    assert_eq!(failed_dials(&leaf, &addr), 1, "the refusal is logged once:\n{}", leaf.manager_log());
+    // The dialer keeps the key it started with, so the address is not tried
+    // again: not after the longest wait between two dials, and not when a
+    // reconnect is asked for.
+    leaf.let_pass(40_000);
+    manager_conn(&leaf).request_ok(json!({"type":"messaging_reconnect"}));
+    let (ok, stdout, stderr) = run_cli(&leaf, &["mesh", "reconnect"]);
+    assert!(!ok && stderr.contains("nothing to reconnect: no mesh peer to dial"), "{stdout}{stderr}");
+    leaf.let_pass(5_000);
+    assert_eq!(failed_dials(&leaf, &addr), 1, "the address was tried again:\n{}", leaf.manager_log());
+    assert!(refused(&mesh_status_rows(&leaf)), "{:?}", mesh_status_rows(&leaf));
+    for fixture in [&root, &leaf] {
+        let mesh = &daemon_status(fixture)["mesh"];
+        assert!(no_connected_link(fixture) && mesh["meshLinks"] == 0 && mesh["handshakes"] == 0, "{mesh}");
+    }
+    let text = mesh_status_text(&leaf);
+    assert!(text.contains(&format!("err={reason}")) && reason.contains("mesh peers rm"), "{text}");
+    // What the row says to do: the address is forgotten, and no longer listed.
+    let (ok, _, stderr) = run_cli(&leaf, &["mesh", "peers", "rm", &addr]);
+    assert!(ok, "{stderr}");
+    wait_status_rows(&leaf, "the address is still listed after `mesh peers rm`", |rows| rows.is_empty());
 }
 
 #[test]
@@ -7159,6 +8065,159 @@ fn a_recorded_peer_cannot_forge_or_hide_a_line() {
     );
 }
 
+/// `mesh peers rm <address>` forgets the record that lists the address, or
+/// the device whose last link came from that IP, and no other record. A
+/// record of an address that was only heard of, as a LAN beacon leaves one,
+/// has no fingerprint, and it is not the only one of that kind; a device
+/// that another machine passed on may have no name. A device chooses its
+/// own name, which can be the address or the IP of another: a name names no
+/// record to forget, and neither does a fingerprint.
+#[test]
+fn peers_rm_forgets_the_record_of_that_address_and_no_other() {
+    use pi_famulus::intercom::mesh::peers::{load_peers, record_connected};
+    let fixture = Fixture::new();
+    provision_root(&fixture, "atlas");
+    let state = fixture.root.join("state");
+    let fp = |letter: &str| letter.repeat(64);
+    seen_on_lan(&fixture, "127.0.0.1:1");
+    seen_on_lan(&fixture, "127.0.0.1:2");
+    recorded_for(&fixture, &fp("b"), "", "127.0.0.1:3");
+    // castle has linked: its record has the IP that link came from.
+    record_connected(&state, &fp("c"), "castle", Some("127.0.0.9"), &["127.0.0.1:4".to_string()], "handshake", 1).unwrap();
+    // Two devices that go by the address of the third record and by the IP
+    // of the fourth.
+    recorded_for(&fixture, &fp("d"), "127.0.0.1:3", "127.0.0.1:5");
+    recorded_for(&fixture, &fp("e"), "127.0.0.9", "127.0.0.1:6");
+    // The name and the first address of every record.
+    let recorded = || -> Vec<(String, String)> {
+        load_peers(&state).peers.iter().map(|peer| (peer.name.clone(), peer.addresses[0].addr.clone())).collect()
+    };
+    let named = |name: &str, address: &str| (name.to_string(), address.to_string());
+    let mut left = vec![
+        named("", "127.0.0.1:1"),
+        named("", "127.0.0.1:2"),
+        named("", "127.0.0.1:3"),
+        named("castle", "127.0.0.1:4"),
+        named("127.0.0.1:3", "127.0.0.1:5"),
+        named("127.0.0.9", "127.0.0.1:6"),
+    ];
+    assert_eq!(recorded(), left);
+    // A name, in any case, and a fingerprint name nothing to forget.
+    for given in ["castle", "CASTLE", fp("c").as_str(), fp("C").as_str()] {
+        let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", given]);
+        assert!(!ok && stdout.is_empty(), "{given}: {stdout}");
+        assert_eq!(stderr.trim(), format!("pi-famulus: peer {given:?} not found in config or peer book"));
+        assert_eq!(recorded(), left, "{given}");
+    }
+    // An address heard on the LAN, an address of a device, and the IP the
+    // last link of a device came from: each forgets one record.
+    for (given, forgotten) in [("127.0.0.1:1", 0), ("127.0.0.1:3", 1), ("127.0.0.9", 1)] {
+        let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", given]);
+        assert!(ok, "{given}: {stderr}");
+        assert_eq!(stdout.trim(), format!("removed peer {given}"));
+        left.remove(forgotten);
+        assert_eq!(recorded(), left, "more or less than the record of {given} was forgotten");
+    }
+}
+
+/// `mesh peers rm` says so when the peer book cannot be changed, and does
+/// not answer that the address was not found.
+#[test]
+fn peers_rm_says_why_the_peer_book_was_not_changed() {
+    use pi_famulus::intercom::mesh::peers::load_peers;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: a directory that may not be written does not stop root");
+        return;
+    }
+    let fixture = Fixture::new();
+    provision_root(&fixture, "atlas");
+    recorded_for(&fixture, &"b".repeat(64), "minis", "127.0.0.1:3");
+    let mesh = fixture.root.join("state/mesh");
+    let writable = fs::metadata(&mesh).unwrap().permissions();
+    fs::set_permissions(&mesh, fs::Permissions::from_mode(0o500)).unwrap();
+    let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", "127.0.0.1:3"]);
+    fs::set_permissions(&mesh, writable).unwrap();
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("127.0.0.1:3") && !stderr.contains("not found"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("permission denied"), "{stderr}");
+    assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
+}
+
+/// An address that is in the configuration and in the peer book, which
+/// cannot be changed: `mesh peers rm` says that only the first is done.
+#[test]
+fn peers_rm_says_that_only_the_configuration_was_changed() {
+    use pi_famulus::intercom::mesh::peers::load_peers;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: a directory that may not be written does not stop root");
+        return;
+    }
+    let fixture = Fixture::new();
+    provision_root(&fixture, "atlas");
+    configure_mesh(&fixture, "[mesh]\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n");
+    recorded_for(&fixture, &"b".repeat(64), "minis", "127.0.0.1:3");
+    let mesh = fixture.root.join("state/mesh");
+    let writable = fs::metadata(&mesh).unwrap().permissions();
+    fs::set_permissions(&mesh, fs::Permissions::from_mode(0o500)).unwrap();
+    let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", "127.0.0.1:3"]);
+    fs::set_permissions(&mesh, writable).unwrap();
+    let config = fs::read_to_string(fixture.root.join("manager/config.json")).unwrap();
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["messaging"]["mesh"]["peers"], json!([]), "the configuration still has the address");
+    assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
+    assert!(!ok && stdout.is_empty(), "ok={ok} stdout={stdout:?} stderr={stderr:?}");
+    assert!(stderr.contains("127.0.0.1:3 was removed from the configuration"), "{stderr}");
+    assert!(stderr.contains("the peer book could not be changed"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("permission denied"), "{stderr}");
+}
+
+/// `mesh peers ls` shows the start of a device's fingerprint after `fp=`,
+/// and `mesh rename` takes those characters for the device. A key that is
+/// written as a public key begins alike for every device: in `mesh.peers`,
+/// and in a peer book that was edited by hand.
+#[test]
+fn peers_ls_shows_the_fingerprint_of_a_peer_given_by_its_public_key() {
+    let root = Fixture::new();
+    let first = Fixture::new();
+    let second = Fixture::new();
+    provision_root(&root, "atlas");
+    for (member, name) in [(&first, "box"), (&second, "crate")] {
+        join_from(&root, member, name);
+        redeem_member(&root, member);
+    }
+    let keys = [hex(ready_mesh(&first).device.spki()), hex(ready_mesh(&second).device.spki()).to_uppercase()];
+    configure_mesh(
+        &root,
+        &format!(
+            "[mesh]\n[[mesh.peers]]\naddress = '127.0.0.1:1'\nkey = '{}'\n[[mesh.peers]]\naddress = '127.0.0.1:2'\nkey = '{}'\n",
+            keys[0], keys[1]
+        ),
+    );
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":keys[0],
+        "name":"box",
+        "addresses":[{"addr":"127.0.0.1:3","source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(root.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "peers", "ls"]);
+    assert!(ok, "{stderr}");
+    // Two configured lines and a recorded one.
+    fn after_fp(line: &str) -> Option<&str> {
+        line.split("fp=").nth(1)?.split_whitespace().next()
+    }
+    let shown: Vec<&str> = stdout.lines().filter_map(after_fp).collect();
+    let (first, second) = (device_fp(&first), device_fp(&second));
+    assert_eq!(shown, [&first[..12], &second[..12], &first[..12]], "{stdout}");
+    let (renamed, _) = mesh_rename(&root, &[shown[1], "chest"]);
+    assert_eq!(renamed, format!("renamed {} from crate to chest", shown[1]));
+    // `--json` gives the configuration as it is written.
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "peers", "ls", "--json"]);
+    assert!(ok, "{stderr}");
+    let listed: Value = serde_json::from_str(&stdout).unwrap();
+    let written: Vec<&str> = listed["configured"].as_array().unwrap().iter().filter_map(|peer| peer["key"].as_str()).collect();
+    assert_eq!(written, keys, "{stdout}");
+}
+
 #[test]
 fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     let root = Fixture::new();
@@ -7185,20 +8244,6 @@ fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     assert_eq!(stdout.trim(), format!("revoked {}", device_fp(&upper)));
 }
 
-/// As many loopback addresses as asked for, each free when it was chosen.
-/// Their ports lie below those the system hands out by itself, so no other
-/// test is given one before the daemon it is meant for has bound it.
-fn free_addrs<const N: usize>() -> [String; N] {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::array::from_fn(|_| loop {
-        let turn = u64::from(std::process::id()) * 131 + NEXT.fetch_add(1, Ordering::Relaxed);
-        let addr = format!("127.0.0.1:{}", 20_000 + turn % 10_000);
-        if TcpListener::bind(&addr).is_ok() {
-            break addr;
-        }
-    })
-}
-
 /// A device presents a credential it has stored even when the link that
 /// brought the credential closes before it has been presented.
 #[test]
@@ -7210,7 +8255,7 @@ fn a_stored_credential_is_presented_after_the_link_that_brought_it_closed() {
     join_from(&root, &leaf, "leaf");
     join_from(&root, &third, "third");
     redeem_member(&root, &third);
-    let [addr_root] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     let rt = mesh_rt();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -7277,7 +8322,7 @@ fn a_link_being_opened_when_a_credential_arrives_is_presented_it() {
     join_from(&root, &leaf, "leaf");
     join_from(&root, &third, "third");
     redeem_member(&root, &third);
-    let [addr_root] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     let rt = mesh_rt();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -7433,7 +8478,9 @@ fn linked_trio(names: [&str; 3]) -> [Fixture; 3] {
     provision_root(&root, names[0]);
     join_from(&root, &second, names[1]);
     join_from(&root, &third, names[2]);
-    let [addr_root, addr_second, addr_third] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
+    let addr_second = reserve_addr().local_addr().unwrap().to_string();
+    let addr_third = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
         &second,
@@ -7522,7 +8569,7 @@ fn trio_with_beta_out_of_reach_of_gamma(
     for addr in beacons {
         seen_on_lan(&gamma, addr);
     }
-    let addrs: [String; 3] = free_addrs();
+    let addrs: [String; 3] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     let [addr_root, addr_beta, addr_gamma] = &addrs;
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
@@ -7559,7 +8606,7 @@ fn trio_with_beta_out_of_reach_of_gamma(
 #[test]
 fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
     const CONFIGURED: &str = "127.0.0.1:2";
-    let [spare]: [String; 1] = free_addrs();
+    let spare = reserve_addr().local_addr().unwrap().to_string();
     let unanswered = ["127.0.0.1:1", spare.as_str(), CONFIGURED];
     let ([mut root, mut beta, mut gamma], [_, _, addr_gamma]) =
         trio_with_beta_out_of_reach_of_gamma(&unanswered, &[CONFIGURED], &[]);
@@ -7636,7 +8683,7 @@ fn a_renamed_device_goes_by_its_new_name_at_every_address_listed_for_it() {
 /// by now, whatever name came with the address.
 #[test]
 fn an_address_recorded_for_a_renamed_device_is_listed_under_its_new_name() {
-    let [heard]: [String; 1] = free_addrs();
+    let heard = reserve_addr().local_addr().unwrap().to_string();
     let ([root, beta, gamma], _) =
         trio_with_beta_out_of_reach_of_gamma(&["127.0.0.1:1"], &[], &[&heard]);
     let fp = device_fp(&beta);
@@ -7719,7 +8766,8 @@ fn root_hub_and_leaf() -> [Fixture; 3] {
     provision_root(&root, "atlas");
     join_from(&root, &hub, "hub");
     join_from(&root, &leaf, "leaf");
-    let [addr_root, addr_hub] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
+    let addr_hub = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
         &hub,
@@ -7758,37 +8806,22 @@ fn root_hub_and_leaf() -> [Fixture; 3] {
 fn a_member_with_no_link_to_the_root_is_renamed_through_another_member() {
     let [root, hub, leaf] = root_hub_and_leaf();
     let mesh = [&root, &hub, &leaf];
-    let linked = |leaf_name: &str| {
-        known_machines(&root) == sorted(&["atlas", "hub"])
-            && known_machines(&hub) == sorted(&["atlas", "hub", leaf_name])
-            && known_machines(&leaf) == sorted(&["hub", leaf_name])
-    };
+    let before = handshakes(&mesh);
 
     mesh_rename(&root, &["leaf", "twig"]);
-    // The root renews credentials once a minute, counted from when it read
-    // the registry again. The round after the rename issues the leaf a
-    // credential under its new name, and the hub passes it on. Two minutes
-    // cover a root that had not read the registry yet at the first.
-    for _ in 0..2 {
-        root.let_pass(500);
-        settle(&mesh, "the root and the hub never linked up again", || {
-            known_machines(&root) == sorted(&["atlas", "hub"])
-                && known_machines(&hub).contains(&"atlas".to_string())
-        });
-        // Past the time a connection that another replaced is still read:
-        // the link between the two is the one the round will be sent on.
-        for fixture in [&root, &hub] {
-            fixture.let_pass(DRAIN_GRACE_MS + 1_000);
-        }
-        for fixture in [&leaf, &hub, &root] {
-            advance_clock(fixture, 60_000);
-        }
-    }
-    settle(&mesh, "the new name never reached the leaf through the hub", || {
-        linked("twig")
+    // The root reads its registry again within a moment, keeps its link to
+    // the hub and issues the leaf a credential under its new name at once,
+    // not in the renewal round that comes once a minute. It has no link to
+    // the leaf: it sends the credential to the hub, which passes it on, and
+    // the leaf shows it to the hub.
+    within(&mesh, 5_000, "the new name never reached the leaf through the hub", || {
+        known_machines(&root) == sorted(&["atlas", "hub"])
+            && known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
+            && known_machines(&leaf) == sorted(&["hub", "twig"])
             && identity_line(&leaf).starts_with("twig (member, fp=")
             && peer_names(&hub) == sorted(&["atlas", "twig"])
     });
+    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
 }
 
 #[test]
@@ -7900,7 +8933,7 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     let rt = mesh_rt();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr_leaf = listener.local_addr().unwrap();
-    let [addr] = free_addrs();
+    let addr = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -7908,17 +8941,16 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     root.start();
     wait_listening(&root);
     let former = local_identity(&leaf);
-    let _first = accept_dial(&rt, &listener, &leaf);
+    let mut link = accept_dial(&rt, &listener, &leaf);
     settle(&[&root], "the root never linked to the leaf", || peer_names(&root) == ["leaf"]);
     root.let_pass(1_000);
 
-    // The root reads its registry again, dials anew and issues the leaf,
-    // played by the test, a credential under its new name. The root goes by
-    // its registry from then on, although the leaf keeps to the credential
-    // it presented.
+    // The root reads its registry again and issues the leaf, played by the
+    // test, a credential under its new name on the link it has. The root
+    // goes by its registry from then on, although the leaf keeps to the
+    // credential it presented.
     mesh_rename(&root, &[&device_fp(&leaf)[..12], "twig"]);
     root.let_pass(500);
-    let mut link = accept_dial(&rt, &listener, &leaf);
     rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
     let renamed = || {
         peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"])
@@ -7980,7 +9012,8 @@ fn an_earlier_credential_does_not_bring_back_a_former_name() {
         .unwrap()
         .issue_for(ready_mesh(&leaf).device.spki(), 1, 7 * 86_400_000)
         .unwrap();
-    let [addr_root, addr_gamma] = free_addrs();
+    let addr_root = reserve_addr().local_addr().unwrap().to_string();
+    let addr_gamma = reserve_addr().local_addr().unwrap().to_string();
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr_root}'\n"));
     configure_mesh(
         &gamma,
@@ -8071,7 +9104,8 @@ fn the_root_names_a_device_as_its_registry_does() {
         &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
     );
     root.start();
-    let _first = accept_dial(&rt, &listener, &leaf);
+    let listening = wait_listening(&root);
+    let mut first = accept_dial(&rt, &listener, &leaf);
     settle(&[&root], "the root never linked to the leaf", || peer_names(&root) == ["leaf"]);
     root.let_pass(1_000);
 
@@ -8080,9 +9114,16 @@ fn the_root_names_a_device_as_its_registry_does() {
     let renamed = || {
         peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"])
     };
-    // The root dials anew, and the leaf, played by the test, presents the
-    // credential it holds. The root starts its session under the new name.
-    let mut link = accept_dial(&rt, &listener, &leaf);
+    // The root keeps the link it has and issues the leaf a credential on
+    // it. The leaf, played by the test, keeps to the one it holds and
+    // closes the link, once the root's clock has moved on: a credential the
+    // root issues later is then a later one. The root dials anew, and the
+    // leaf presents the credential it holds. The root starts its session
+    // under the new name.
+    rt.block_on(read_frame(&mut first, |frame| frame["type"] == "credential"));
+    root.let_pass(250);
+    drop(first);
+    let mut link = accept_next_dial(&rt, &listener, &leaf, &root);
     assert_eq!(link.admitted.peer_name, "atlas");
     rt.block_on(read_frame(&mut link, |frame| frame["type"] == "snapshot"));
     assert!(renamed(), "{:?} {:?}", peer_names(&root), known_machines(&root));
@@ -8105,6 +9146,9 @@ fn the_root_names_a_device_as_its_registry_does() {
         let sent = &frame["type"];
         assert!(renamed(), "{sent} {:?} {:?}", peer_names(&root), known_machines(&root));
     }
+    // The root dialled anew because its link was closed, and for nothing
+    // else: its mesh, and so its listener, are the ones it started with.
+    assert_eq!(wait_listening(&root), listening, "the root started its mesh anew");
 }
 
 #[test]
@@ -8398,21 +9442,139 @@ fn a_rename_made_during_a_registry_write_of_the_daemon_shows_on_the_root() {
     root.let_pass(1_000);
     assert_eq!(peer_names(&root), ["late", "twig"]);
     assert_eq!(known_machines(&root), sorted(&["atlas", "late", "twig"]));
+    // It issues the leaf a credential under the new name on the link the
+    // leaf has, in a renewal round it starts for the rename: the round that
+    // comes once a minute is not due yet.
+    let issued = rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
+    let on_record = load_issued(&root.root.join("state/mesh"));
+    let on_record = on_record.get(&device_fp(&leaf)).expect("the root has no credential on record for the leaf");
+    assert_eq!(issued["credential"], test_b64(on_record), "{issued}");
+    let names = pi_famulus::intercom::mesh::identity::verify_member_anywhere(&ready_mesh(&root).root_spki, on_record, 0);
+    assert_eq!(names.unwrap().name, "twig");
     // The leaf is still on the connection it had.
     send_and_wait(&rt, &mut link, &json!({"type":"credential_bundle","v":1,"credentials":[]}));
+}
+
+/// The same for a rename of the root itself: it has no link and no row to
+/// go by another name on, and runs under the name in its credential.
+#[test]
+fn a_rename_of_the_root_during_a_registry_write_takes_effect_at_once() {
+    let mut root = Fixture::new();
+    let late = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &late, "late");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let hold = root.root.join("hold-registry-write");
+    let held = root.root.join("hold-registry-write.held");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &hold.to_string_lossy())]);
+    let addr = wait_listening(&root);
+    // A credential only replaces an earlier one: let the root's clock move
+    // past the moment its own was made.
+    root.let_pass(1_000);
+
+    // A device redeems its invite. The daemon has read the state of its
+    // mesh directory and is about to write the registry.
+    let rt = mesh_rt();
+    fs::write(&hold, b"").unwrap();
+    let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the daemon never began its registry write");
+        thread::sleep(Duration::from_millis(10));
+    }
+    mesh_rename(&root, &["omega"]);
+    fs::remove_file(&hold).unwrap();
+    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+
+    // The daemon takes the rename with its own write and issues itself a
+    // credential under the new name in a renewal round it starts for that:
+    // the round that comes once a minute is not due yet.
+    within(&[&root], 1_000, "the root kept its former name", || {
+        identity_line(&root).starts_with("omega (root, fp=")
+    });
+}
+
+/// The root is renamed while its clock is behind the moment its credential
+/// was made: here the clock was set back after that. A credential only
+/// replaces one that expires earlier, so the root cannot take one under the
+/// new name yet. It tries once a minute and not one try after the other,
+/// and goes by the new name once its clock has passed that moment.
+#[test]
+fn a_rename_of_a_root_whose_clock_was_set_back_starts_one_renewal_round() {
+    let mut root = Fixture::new();
+    provision_root(&root, "atlas");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    root.let_pass(BEHIND_MS);
+    mesh_rename(&root, &["zeta"]);
+    within(&[&root], 5_000, "the root never took its first new name", || {
+        identity_line(&root).starts_with("zeta (root, fp=")
+    });
+    // The clock of a fixture starts again from 0 with its daemon.
+    root.stop();
+    rename_a_root_behind_its_credential(root, "zeta");
+}
+
+/// The same for a root whose first credential was made ahead of its clock.
+/// The root has none on record as issued then, and the one the round
+/// issues under the new name goes on record without being taken.
+#[test]
+fn a_rename_of_a_root_made_ahead_of_its_clock_takes_effect_once_the_clock_has_passed() {
+    let root = Fixture::new();
+    provision_root_at(&root, "atlas", BEHIND_MS);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    rename_a_root_behind_its_credential(root, "atlas");
+}
+
+const BEHIND_MS: u64 = 31_000;
+
+/// Start `root`, which has a credential under `name` that was made at most
+/// `BEHIND_MS` and a few seconds after its clock starts, and rename it.
+fn rename_a_root_behind_its_credential(mut root: Fixture, name: &str) {
+    let leaf = Fixture::new();
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+
+    // A renewal round that issues a credential tells the linked devices of
+    // it in one bundle.
+    mesh_rename(&root, &["omega"]);
+    root.let_pass(500);
+    rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential_bundle"));
+    let mut rounds = 1;
+    let quiet = Duration::from_millis(500);
+    while let Ok(text) = rt.block_on(async { tokio::time::timeout(quiet, link.read_text()).await }) {
+        let frame: Value = serde_json::from_str(&text.expect("the root closed the link")).unwrap();
+        rounds += usize::from(frame["type"] == "credential_bundle");
+        assert!(rounds < 10, "each renewal round started the next");
+    }
+    assert_eq!(rounds, 1, "one rename started more than one renewal round");
+    let shown = identity_line(&root);
+    assert!(shown.starts_with(&format!("{name} (root, fp=")), "{shown}");
+    drop(link);
+
+    within(&[&root], BEHIND_MS + 65_000, "the root never took its new name", || {
+        identity_line(&root).starts_with("omega (root, fp=")
+    });
 }
 
 /// A machine that becomes the root while its links are up calls the devices
 /// it is linked to what the registry it was handed calls them.
 #[test]
 fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
-    let [root, hub, leaf] = root_hub_and_leaf();
-    let mesh = [&root, &hub, &leaf];
+    let [mut root, hub, leaf] = root_hub_and_leaf();
+    // The leaf is renamed while the root's daemon is stopped. The root
+    // issues the leaf's credential in its first renewal round, a minute
+    // after it starts, which has not come yet: the hub, which the leaf is
+    // linked to, has it under its former name.
+    root.stop();
     mesh_rename(&root, &["leaf", "twig"]);
-    // The root reads its registry and opens its links again. It issues the
-    // leaf's credential in its next renewal round, which has not come yet:
-    // the hub, which the leaf is linked to, has it under its former name.
-    root.let_pass(500);
+    root.start();
+    let mesh = [&root, &hub, &leaf];
     let before = sorted(&["atlas", "hub", "leaf"]);
     settle(&mesh, "the root and the hub never linked up again", || {
         known_machines(&root) == sorted(&["atlas", "hub"]) && known_machines(&hub) == before
@@ -8429,6 +9591,227 @@ fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
         known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
     });
     assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
+}
+
+/// Two devices of one name, of which the second answers at the address the
+/// first had. The root keeps an entry for the first, whose session it has
+/// an idle subscription on. A change of the registry does not make that
+/// entry a machine the name can mean, and the device is named again when it
+/// links again.
+#[test]
+fn a_device_that_lost_its_address_is_named_again_only_when_it_links_again() {
+    let mut root = Fixture::new();
+    let [old, new] = [(); 2].map(|()| Fixture::new());
+    provision_root(&root, "atlas");
+    for leaf in [&old, &new] {
+        join_from(&root, leaf, "leaf");
+        redeem_member(&root, leaf);
+    }
+    let rt = mesh_rt();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let at_leaf = listener.local_addr().unwrap();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_leaf}'\n"));
+    root.start();
+    let mut first = accept_dial(&rt, &listener, &old);
+    rt.block_on(first.send_text(RAW_MEMBER_SESSIONS)).unwrap();
+    wait_listed(&root, "pi/dest");
+
+    let mut watcher = root.plugin("watcher", "busy");
+    let subscribing = thread::spawn(move || {
+        let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+        (reply, watcher)
+    });
+    rt.block_on(async {
+        let asked = read_frame(&mut first, |frame| frame["type"] == "idle_subscribe").await;
+        let reply = json!({
+            "type":"idle_subscribe","id":asked["id"],"rpc_reply":true,
+            "subscription_id":asked["subscription_id"],"status":"subscribed",
+        });
+        first.send_text(&reply.to_string()).await.unwrap();
+    });
+    let (subscribed, _watcher) = subscribing.join().unwrap();
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+
+    drop(first);
+    let _second = accept_next_dial(&rt, &listener, &new, &root);
+    within(&[&root], 5_000, "the second device never linked", || {
+        peer_fps(&root, "connected") == [device_fp(&new)]
+    });
+    assert_eq!(known_machines(&root), sorted(&["atlas", "leaf"]));
+
+    mesh_rename(&root, &["omega"]);
+    within(&[&root], 5_000, "the root never took the change of its registry", || {
+        identity_line(&root).starts_with("omega (root, fp=")
+    });
+    assert_eq!(known_machines(&root), sorted(&["leaf", "omega"]), "the entry of the first device has its name back");
+
+    let addr = wait_listening(&root);
+    let _again = dial_on(&rt, local_identity(&old), &addr, 0).unwrap();
+    let labels = [&old, &new].map(|leaf| format!("leaf#{}", &device_fp(leaf)[..8]));
+    let both = sorted(&[&labels[0], &labels[1], "omega"]);
+    within(&[&root], 5_000, "the first device is not named on its new link", || known_machines(&root) == both);
+}
+
+/// The devices whose rows are in `state`, by fingerprint.
+fn peer_fps(fixture: &Fixture, state: &str) -> Vec<String> {
+    let rows = live_rows(fixture).into_iter();
+    rows.filter(|row| row["state"].as_str().is_some_and(|at| at.starts_with(state)))
+        .map(|row| row["fingerprint"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// A machine that becomes the root while its links are up closes the link
+/// to a device that the registry it was handed revokes. Only the root
+/// knows of a revocation: the machine was linked to the device as one
+/// member is to another.
+#[test]
+fn a_machine_that_becomes_the_root_closes_its_link_to_a_device_the_registry_revokes() {
+    let [root, hub, leaf] = root_hub_and_leaf();
+    let mesh = [&root, &hub, &leaf];
+    // The root has no link to the leaf, and tells no machine of the
+    // revocation: the hub keeps its link to the leaf.
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "leaf"]);
+    assert!(ok, "{stderr}");
+    for fixture in mesh {
+        fixture.let_pass(1_000);
+    }
+    assert_eq!(known_machines(&hub), sorted(&["atlas", "hub", "leaf"]));
+    let before = handshakes(&[&root]);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "{stderr}");
+    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    let left = sorted(&["atlas", "hub"]);
+    within(&mesh, 2_000, "the new root kept its link to a device that its registry revokes", || {
+        known_machines(&hub) == left
+    });
+    let closed = format!("root closed the mesh link of {}: member is revoked", device_fp(&leaf));
+    wait_root_handshake_log(&hub, &closed);
+    // The leaf dials the hub again, and the hub, which is the root now,
+    // refuses it.
+    for fixture in mesh {
+        fixture.let_pass(3_000);
+    }
+    wait_root_handshake_log(&hub, "inbound handshake: Revoked");
+    assert_eq!(known_machines(&hub), left);
+    let status = daemon_status(&leaf);
+    assert!(no_connected_link(&leaf) && status["mesh"]["liveSockets"] == 0, "{status}");
+    // The hub did not start its mesh anew: its link to the machine that
+    // was the root is the one it had.
+    assert_eq!(handshakes(&[&root]), before, "the link between the two was opened again");
+}
+
+/// A machine that becomes the root may be unable to read the registry it
+/// was handed at that moment. It keeps its links then, the one the root
+/// handed its key over among them: the transfer completes and one machine
+/// holds the root key. Its log says that it could not ask the registry,
+/// and calls no device revoked.
+#[test]
+fn a_new_root_that_cannot_read_its_registry_keeps_its_links() {
+    let [root, mut hub, leaf] = root_hub_and_leaf();
+    // While this file exists, the hub fails to read a registry it is handed.
+    let fault = hub.root.join("fail-registry-read");
+    hub.stop();
+    hub.start_with(&[], &[("PI_FAMULUS_MESH_FAIL_REGISTRY_READ", &fault.to_string_lossy())]);
+    let mesh = [&root, &hub, &leaf];
+    let linked = sorted(&["atlas", "hub", "leaf"]);
+    settle(&mesh, "the hub never linked to the other two again", || {
+        known_machines(&hub) == linked && known_machines(&root) == sorted(&["atlas", "hub"])
+    });
+
+    fs::write(&fault, b"").unwrap();
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "the transfer failed: {stderr}");
+    assert!(
+        ready_mesh(&hub).root.is_some() && ready_mesh(&root).root.is_none(),
+        "the root key is not held by the hub alone"
+    );
+    fs::remove_file(&fault).unwrap();
+    for fixture in mesh {
+        fixture.let_pass(1_000);
+    }
+    assert_eq!(known_machines(&hub), linked, "the new root closed a link");
+    wait_root_handshake_log(&hub, "could not ask its registry about the devices it is linked to");
+    let logs = ["serve.log", "manager/manager.log", "manager/daemon.stderr"]
+        .map(|path| fs::read_to_string(hub.root.join(path)).unwrap_or_default())
+        .join("\n");
+    assert!(!logs.contains("root closed the mesh link"), "{logs}");
+}
+
+/// The registry a root hands over calls the root's own device revoked only
+/// when it was written by hand: `mesh revoke` refuses the machine it runs
+/// on. The machine that takes the root over keeps the link the registry
+/// came over all the same, and answers the root on it. It says so in its
+/// log, and closes that link when its registry next changes.
+#[test]
+fn a_new_root_answers_the_root_that_its_registry_revokes() {
+    let [root, hub, leaf] = root_hub_and_leaf();
+    let path = root.root.join("state/mesh/mesh-registry.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    registry["revoked"].as_array_mut().unwrap().push(json!(device_fp(&root)));
+    fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+    root.let_pass(500);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "the transfer failed: {stderr}");
+    assert!(
+        ready_mesh(&hub).root.is_some() && ready_mesh(&root).root.is_none(),
+        "the root key is not held by the hub alone"
+    );
+    let former = device_fp(&root);
+    wait_root_handshake_log(&hub, &format!("the registry revokes {former}, which handed it over with the root key"));
+    assert_eq!(known_machines(&hub), sorted(&["atlas", "hub", "leaf"]));
+
+    let (ok, _, stderr) = run_cli(&hub, &["mesh", "invite"]);
+    assert!(ok, "{stderr}");
+    wait_root_handshake_log(&hub, &format!("root closed the mesh link of {former}: member is revoked"));
+    let mesh = [&root, &hub, &leaf];
+    within(&mesh, 2_000, "the new root kept its link to the device its registry revokes", || no_connected_link(&root));
+    // The two dial each other again, and the hub admits no revoked device.
+    for fixture in mesh {
+        fixture.let_pass(3_000);
+    }
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+/// A device may be on its way in while the machine becomes the root. The
+/// machine admitted it as one member admits another, without a registry,
+/// and asks the registry it was handed about it as about the devices it is
+/// linked to: the link of the device does not show.
+#[test]
+fn a_device_on_its_way_in_while_a_machine_becomes_the_root_is_held_to_the_registry() {
+    let [root, mut hub, mut leaf] = root_hub_and_leaf();
+    // While the hold file exists, the hub stops between authorizing a
+    // device and showing its link.
+    let hold = hub.root.join("hold-admission");
+    let held = hub.root.join("hold-admission.held");
+    leaf.stop();
+    hub.stop();
+    hub.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    let linked = sorted(&["atlas", "hub"]);
+    settle(&[&root, &hub], "the hub never linked to the root again", || {
+        known_machines(&hub) == linked && known_machines(&root) == linked
+    });
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "leaf"]);
+    assert!(ok, "{stderr}");
+    root.let_pass(500);
+
+    // The leaf dials the hub, which is a member and admits it.
+    fs::write(&hold, b"").unwrap();
+    leaf.start();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the hub never admitted the leaf");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "{stderr}");
+    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    fs::remove_file(&hold).unwrap();
+
+    let refused = format!("root refused mesh admission of {}: member is revoked", device_fp(&leaf));
+    wait_root_handshake_log(&hub, &refused);
+    assert_eq!(known_machines(&hub), linked);
 }
 
 /// The root goes by its registry for a member it has no link to as well: a
@@ -8520,4 +9903,647 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
     let refused = refused.expect_err("an invite was made for text that is no address");
     assert!(refused.contains("invalid invite address") && refused.contains("host:port"), "{refused}");
     invite_with_options(&home, Some("1h"), Some("fd7a::1:7447"), true, false, 0).unwrap();
+}
+
+// A change of the root's registry alone. `mesh invite`, `mesh rename` and
+// `mesh revoke` write the registry behind the root's daemon, which looks at
+// its identity files every 250 ms. It takes a registry that changed as it is
+// now and keeps its links and its listener; any other change of those files
+// starts its mesh anew.
+
+/// A root and two members, named as given and each linked to the other two,
+/// with the address the root listens on and the time their clocks started
+/// at. That is the time of day, which `mesh invite` and `mesh join` stamp
+/// what they write with. The root listens on a port the system chose: a
+/// listener that is bound again is at another port. A daemon of another test
+/// may still dial that port from the time it was another listener's, so the
+/// handshakes to compare are those of the members. They listen on reserved
+/// ports, and every link of the root is a link of one of them.
+fn trio_on_a_system_port(names: [&str; 3]) -> ([Fixture; 3], String, u64) {
+    trio_with_the_root_at(names, "127.0.0.1:0")
+}
+
+/// The same, with the root's `mesh.listen` as given.
+fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], String, u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let start = now.to_string();
+    let clock = [("PI_FAMULUS_TEST_CLOCK_START_MS", start.as_str())];
+    let mut root = Fixture::new();
+    let mut second = Fixture::new();
+    let mut third = Fixture::new();
+    provision_root_at(&root, names[0], now);
+    join_from_at(&root, &second, names[1], now);
+    join_from_at(&root, &third, names[2], now);
+    let [at_second, at_third] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{root_listen}'\n"));
+    root.start_with(&[], &clock);
+    let addr_root = wait_listening(&root);
+    configure_mesh(
+        &second,
+        &format!("[mesh]\nlisten = '{at_second}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    second.start_with(&[], &clock);
+    wait_member(&second);
+    let addr_second = wait_listening(&second);
+    configure_mesh(
+        &third,
+        &format!(
+            "[mesh]\nlisten = '{at_third}'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_second}'\n"
+        ),
+    );
+    third.start_with(&[], &clock);
+    wait_member(&third);
+    let all = sorted(&names);
+    settle(&[&root, &second, &third], "the three machines never linked up", || {
+        [&root, &second, &third].iter().all(|fixture| known_machines(fixture) == all)
+    });
+    // A credential only replaces an earlier one: let the root's clock move
+    // past the moment it admitted the members.
+    root.let_pass(1_000);
+    ([root, second, third], addr_root, now)
+}
+
+/// The handshakes each daemon of `mesh` has begun since it started. Every
+/// link a daemon opens, and every one it is asked for, begins with one. That
+/// includes a dial from outside the test, which a listener on a port the
+/// system chose can get: compare the counts of daemons on reserved ports.
+fn handshakes(mesh: &[&Fixture]) -> Vec<u64> {
+    mesh.iter()
+        .map(|fixture| daemon_status(fixture)["mesh"]["handshakes"].as_u64().unwrap())
+        .collect()
+}
+
+/// Wait until no daemon of `mesh` opens a link any more: the links they
+/// have are the ones they keep. Returns the handshake counts of `counted`,
+/// the daemons of it that nothing outside the test dials.
+fn at_rest(mesh: &[&Fixture], counted: &[&Fixture]) -> Vec<u64> {
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    let mut seen = handshakes(counted);
+    loop {
+        // Longer than a connection that another replaced is still read.
+        for fixture in mesh {
+            fixture.let_pass(DRAIN_GRACE_MS + 1_000);
+        }
+        let now = handshakes(counted);
+        if now == seen {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "the mesh never came to rest: {seen:?}, then {now:?}");
+        seen = now;
+    }
+}
+
+/// Step the clock of every daemon in `mesh` until `done` holds, for at most
+/// `budget_ms` of daemon time. What one daemon has sent another arrives in
+/// time of day, which is waited for once the budget is spent.
+fn within(mesh: &[&Fixture], budget_ms: u64, waiting_for: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..budget_ms / 250 {
+        if done() {
+            return;
+        }
+        for fixture in mesh {
+            fixture.let_pass(250);
+        }
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{waiting_for} within {budget_ms} ms of daemon time");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `mesh invite` on a running root: the root and its two members keep the
+/// links they have, the root keeps its listener, and a fourth machine joins
+/// with the invite.
+#[test]
+fn an_invite_made_on_a_running_root_opens_no_link_again() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh, &[&beta, &gamma]);
+
+    let (ok, token, stderr) = run_cli(&root, &["mesh", "invite", "--ttl", "1h"]);
+    assert!(ok, "mesh invite failed: {stderr}");
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again after `mesh invite`");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again after `mesh invite`");
+
+    let mut delta = Fixture::new();
+    configure_mesh(
+        &delta,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{listening}'\n"),
+    );
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .to_string();
+    delta.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", start.as_str())]);
+    let (ok, _, stderr) = run_cli(&delta, &["mesh", "join", token.trim(), "--name", "delta"]);
+    assert!(ok, "mesh join failed: {stderr}");
+    wait_member(&delta);
+    settle(&[&root, &beta, &gamma, &delta], "the machine that joined never linked to the root", || {
+        known_machines(&root).contains(&"delta".to_string())
+            && known_machines(&delta).contains(&"atlas".to_string())
+    });
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again");
+}
+
+/// `mesh rename` of a linked member: every machine shows the new name within
+/// a few seconds, over the links they have.
+#[test]
+fn renaming_a_linked_member_opens_no_link_again() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh, &[&beta, &gamma]);
+
+    mesh_rename(&root, &["beta", "delta"]);
+    within(&mesh, 5_000, "a machine kept the former name of the device", || {
+        beta_is_delta(&root, &beta, &gamma)
+    });
+    assert_eq!(ready_mesh(&beta).name, "delta");
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the rename");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
+    assert!(beta_is_delta(&root, &beta, &gamma), "the new name did not last");
+}
+
+/// `mesh rename` of the root itself, with its links up.
+#[test]
+fn renaming_the_root_opens_no_link_again() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh, &[&beta, &gamma]);
+
+    mesh_rename(&root, &["omega"]);
+    let machines = sorted(&["beta", "gamma", "omega"]);
+    let renamed = || {
+        mesh.iter().all(|fixture| known_machines(fixture) == machines)
+            && peer_names(&beta) == sorted(&["gamma", "omega"])
+            && peer_names(&gamma) == sorted(&["beta", "omega"])
+            && identity_line(&root).starts_with("omega (root, fp=")
+    };
+    within(&mesh, 5_000, "a machine kept the former name of the root", renamed);
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the rename");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
+    assert!(renamed(), "the new name did not last");
+}
+
+/// `mesh revoke` of a linked member closes the root's link to it. The root
+/// keeps its listener and its link to the other member.
+#[test]
+fn revoking_a_linked_member_closes_its_link_and_no_other() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh, &[&gamma]);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "beta"]);
+    assert!(ok, "mesh revoke failed: {stderr}");
+    let left = sorted(&["atlas", "gamma"]);
+    within(&[&root], 1_000, "the root kept its link to the device it revoked", || {
+        known_machines(&root) == left && daemon_status(&root)["mesh"]["liveSockets"] == 1
+    });
+    // The root's log says which link it closed, and why.
+    let closed = format!("root closed the mesh link of {}: member is revoked", device_fp(&beta));
+    wait_root_handshake_log(&root, &closed);
+    // The root and the revoked device dial each other again, and the root
+    // refuses each time.
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(known_machines(&root), left, "the root linked to the device it revoked");
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
+    // The third machine dialled the root when it started, and not since.
+    assert_eq!(handshakes(&[&gamma]), before, "the link of another member was opened again");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
+}
+
+/// `mesh revoke` of a device the root has no link to closes none.
+#[test]
+fn revoking_a_device_that_is_not_linked_opens_no_link_again() {
+    let ([root, beta, gamma], listening, now) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    // A fourth machine holds an invite and has not connected.
+    let outsider = Fixture::new();
+    join_from_at(&root, &outsider, "delta", now);
+    let before = at_rest(&mesh, &[&beta, &gamma]);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", &device_fp(&outsider)]);
+    assert!(ok, "mesh revoke failed: {stderr}");
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the revocation");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
+    assert!(
+        dial_on(&mesh_rt(), local_identity(&outsider), &listening, now).is_err(),
+        "the root admitted a device it had revoked"
+    );
+}
+
+/// The root authorizes a device and then shows its link. A revocation it
+/// takes in between finds no link to close, so the root asks its registry
+/// about the devices on their way in as it asks about the linked ones, and
+/// the link of one that the registry revokes does not show.
+#[test]
+fn a_device_revoked_while_the_root_admits_it_gets_no_link() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // While the hold file exists, the root stops between authorizing a
+    // device and showing its link.
+    let hold = root.root.join("hold-admission");
+    let held = root.root.join("hold-admission.held");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    fs::write(&hold, b"").unwrap();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the root never authorized the device");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    revoke(&mesh_home(&root), Some(&device_fp(&leaf)), None).unwrap();
+    // The root takes the registry as it is now. The device has no link yet.
+    root.let_pass(500);
+    assert_eq!(wait_listening(&root), addr, "the root bound its listener again for the revocation");
+    fs::remove_file(&hold).unwrap();
+
+    assert!(closed(&rt, &mut link), "a device revoked during its admission kept its connection");
+    root.let_pass(500);
+    let status = daemon_status(&root);
+    assert!(no_connected_link(&root) && status["mesh"]["liveSockets"] == 0, "{status}");
+    // The renewal round that the root starts for the change writes the
+    // registry and the root's own credential. The root takes both as its
+    // own, with the revoked device still on its way in.
+    assert_eq!(wait_listening(&root), addr, "the root started its mesh anew after the revocation");
+}
+
+/// A revocation can reach the registry while the root's daemon is about to
+/// write the registry itself, to admit another device, and the daemon then
+/// takes it with its own write. It asks the registry about the devices on
+/// their way in there as well: one that it authorized before the
+/// revocation, and whose link does not show yet, gets no link.
+#[test]
+fn a_device_on_its_way_in_revoked_during_a_registry_write_gets_no_link() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let late = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    join_from(&root, &late, "late");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // While these files exist, the root stops between authorizing a device
+    // and showing its link, and between reading the state of its mesh
+    // directory and writing its registry.
+    let admission = root.root.join("hold-admission");
+    let write = root.root.join("hold-registry-write");
+    root.start_with(
+        &[],
+        &[
+            ("PI_FAMULUS_MESH_HOLD_ADMISSION", &admission.to_string_lossy()),
+            ("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &write.to_string_lossy()),
+        ],
+    );
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let reached = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // The leaf is authorized, and its link does not show yet.
+    fs::write(&admission, b"").unwrap();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    reached("the root never authorized the leaf", &|| root.root.join("hold-admission.held").exists());
+    // Another device redeems its invite, and the daemon is about to write
+    // the registry for it.
+    fs::write(&write, b"").unwrap();
+    let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
+    reached("the daemon never began its registry write", &|| root.root.join("hold-registry-write.held").exists());
+    revoke(&mesh_home(&root), Some(&device_fp(&leaf)), None).unwrap();
+    fs::remove_file(&write).unwrap();
+    let registry = root.root.join("state/mesh");
+    let late_spki = ready_mesh(&late).device.spki().to_vec();
+    reached("the daemon never wrote its registry", &|| {
+        pi_famulus::intercom::mesh::identity::RootAuthority::load(&registry)
+            .is_ok_and(|root| root.member_name(&late_spki).is_some())
+    });
+    // The root looks at its mesh directory again.
+    root.let_pass(500);
+    fs::remove_file(&admission).unwrap();
+
+    // The root refuses the device. If the device came in before the root
+    // had looked, the root shows its link and closes it when it has.
+    assert!(closed(&rt, &mut link), "a device revoked during its admission kept its connection");
+    // The device that joined is sent its credential, and its link shows
+    // after that: it is linked, and it alone.
+    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+    within(&[&root], 2_000, "the device that joined is not the one device linked", || {
+        daemon_status(&root)["mesh"]["liveSockets"] == 1
+    });
+    assert_eq!(wait_listening(&root), addr, "the root started its mesh anew for the revocation");
+}
+
+/// Holds the lock on the root's registry, as a command that writes the
+/// registry does while it writes: `mesh invite`, `mesh rename`, `mesh
+/// revoke`. The lock is released when the file is closed.
+fn lock_registry(root: &Fixture) -> fs::File {
+    use std::os::fd::AsRawFd;
+    // The file is there once the registry has been written under its lock.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.root.join("state/.mesh-registry.lock"))
+        .expect("the registry of the root has no lock file where its commands take the lock");
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0, "the lock on the registry was not taken");
+    file
+}
+
+/// A link that the root shows as connected answers a request. The root has
+/// asked its registry about the device by the time the link shows, and
+/// does not ask it between showing the link and starting its session: a
+/// read of the registry waits for as long as another process holds the
+/// lock on it, and the link would have no session to answer on meanwhile.
+#[test]
+fn a_link_the_root_shows_answers_while_the_registry_is_locked() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = reserve_addr();
+    let addr = bind.local_addr().unwrap().to_string();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr);
+    // While the hold file exists, the root stops between authorizing a
+    // device and showing its link.
+    let hold = root.root.join("hold-admission");
+    let held = root.root.join("hold-admission.held");
+    fs::write(&hold, b"").unwrap();
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    let deadline = root.deadline(TIMEOUT);
+    while !held.exists() {
+        assert!(deadline.alive(), "the root never authorized the device");
+        root.tick_within(&deadline);
+    }
+
+    // Another process holds the lock on the registry from here on.
+    let lock = lock_registry(&root);
+    fs::remove_file(&hold).unwrap();
+    wait_peer_state(&root, "connected-outbound");
+    let reply = root.connect().call(json!({"op":"status","machine":"leaf"}));
+    assert!(reply["ok"] == true, "the link shows as connected and does not answer: {reply}");
+    drop(lock);
+}
+
+/// A link takes a request from the step that shows it. Its session starts
+/// right after that step, but not within it: another thread can see the
+/// link and ask for its machine first. Such a request waits for the session
+/// and is answered. It was refused as `not connected to peer`, by a machine
+/// that had just shown the link as connected.
+#[test]
+fn a_link_takes_a_request_before_its_session_has_started() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = reserve_addr();
+    let addr = bind.local_addr().unwrap().to_string();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr);
+    // While the hold file exists, the root stops between showing a link and
+    // starting its session.
+    let hold = root.root.join("hold-session");
+    let held = root.root.join("hold-session.held");
+    fs::write(&hold, b"").unwrap();
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())]);
+    wait_peer_state(&root, "connected-outbound");
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the root never stopped before the session of the link");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut caller = root.connect();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let asking = thread::spawn(move || {
+        let _ = answer.send(caller.call(json!({"op":"status","machine":"leaf"})));
+    });
+    // No answer comes while the session has not started: the request waits.
+    if let Ok(reply) = answered.recv_timeout(Duration::from_millis(500)) {
+        panic!("the link shows as connected and its session has not started: {reply}");
+    }
+    fs::remove_file(&hold).unwrap();
+    let reply = answered.recv_timeout(TIMEOUT).expect("no answer once the session had started");
+    assert!(reply["ok"] == true, "the request that waited for the session was not answered: {reply}");
+    asking.join().unwrap();
+}
+
+/// A root that leaves its mesh and joins another one behind its daemon:
+/// more than its registry changed, and the daemon starts its mesh anew
+/// under the identity it finds. The members go on dialling the root's
+/// address, so it is one that stays the root's: on a port the system chose
+/// they would dial whichever listener was given that port next.
+#[test]
+fn a_root_that_joins_another_mesh_behind_its_daemon_keeps_no_link() {
+    let reserved = reserve_addr().local_addr().unwrap().to_string();
+    let ([root, beta, gamma], listening, now) =
+        trio_with_the_root_at(["atlas", "beta", "gamma"], &reserved);
+    let other = Fixture::new();
+    provision_root_at(&other, "elsewhere", now);
+    let token = invite(&mesh_home(&other), Some("1h"), false, now).unwrap().stdout;
+    let own_mesh = mesh_status_json(&root)["mesh"]["mesh_id"].clone();
+
+    leave(&mesh_home(&root), true, true, false).unwrap();
+    join(&mesh_home(&root), &token, Some("atlas"), now).unwrap();
+    within(&[&root, &beta, &gamma], 2_000, "the root kept the mesh it had left", || {
+        let status = mesh_status_json(&root);
+        status["mesh"]["is_root"] == false
+            && status["mesh"]["mesh_id"] != own_mesh
+            && daemon_status(&root)["mesh"]["liveSockets"] == 0
+            && no_connected_link(&root)
+    });
+    // It listens where it did, for the mesh it is in now: the members of
+    // the one it left dial it there and are not admitted.
+    assert_eq!(wait_listening(&root), listening);
+    for fixture in [&root, &beta, &gamma] {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(known_machines(&root), ["atlas"]);
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+/// A daemon whose `mesh.listen` is a name tells its peers that name, as it
+/// is written. The address the name led its listener to follows the name
+/// when another machine can reach it, which the loopback address of a
+/// fixture is not. It tells them nothing else: nothing listens on that port
+/// at the other addresses of the machine. One address in the place of the
+/// name is told alone in the same way; a fixture cannot show that, as its
+/// daemons stay on loopback, and a loopback address was always told alone.
+#[test]
+fn a_listener_at_a_name_that_leads_to_loopback_is_told_as_the_name_alone() {
+    let port = reserve_addr().local_addr().unwrap().port();
+    let listen = format!("localhost:{port}");
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{listen}'\n"));
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{listen}'\n"),
+    );
+    root.start();
+    let bound: std::net::SocketAddr = wait_listening(&root).parse().unwrap();
+    assert!(bound.ip().is_loopback() && bound.port() == port, "the root listens on {bound}");
+    leaf.start();
+    wait_member(&leaf);
+
+    let status = mesh_status_json(&root);
+    assert_eq!(status["mesh"]["advertised_addrs"], json!([listen]), "{status}");
+
+    // What the leaf has on record for the root. The root tells it the port
+    // it listens on and the addresses it advertises in one frame, and the
+    // leaf records the port with the address its link goes to: once that
+    // one is on record, so is everything else the frame held.
+    let fp = device_fp(&root);
+    let recorded = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["fingerprint"] == fp.as_str())
+            .flat_map(|row| row["all_addrs"].as_array().cloned().unwrap_or_default())
+            .map(|at| at["addr"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let socket = |addr: &str| addr.parse::<std::net::SocketAddr>().ok();
+    let rows = wait_status_rows(&leaf, "the leaf never recorded where the root listens", |rows| {
+        recorded(rows).iter().any(|addr| socket(addr).is_some_and(|at| at.port() == port))
+    });
+    for addr in recorded(&rows) {
+        assert!(
+            addr == listen || socket(&addr).is_some_and(|at| at.ip().is_loopback()),
+            "the leaf was told of {addr}, where nothing listens: {rows:?}"
+        );
+    }
+}
+
+/// A machine tells a peer the port of its listener over a link, and the
+/// peer records it with the address the link comes from. The port is told
+/// only when the listener takes connections at that address. A leaf that
+/// listens on 127.0.0.1 and reaches the root over ::1 does not have the
+/// root record ::1 with that port, where nothing listens.
+#[test]
+fn a_link_that_leaves_from_an_address_the_listener_does_not_take_tells_no_port() {
+    if TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: this machine has no IPv6 loopback address");
+        return;
+    }
+    let at_root = format!("[::1]:{}", reserve_addr().local_addr().unwrap().port());
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_root}'\n"),
+    );
+    root.start();
+    assert_eq!(wait_listening(&root), at_root);
+    leaf.start();
+    wait_member(&leaf);
+    let at_leaf = wait_listening(&leaf);
+
+    // The leaf tells the root its port and the address it listens on in one
+    // frame: once the root has the address on record, it has dealt with all
+    // the frame held.
+    let fp = device_fp(&leaf);
+    let recorded = |rows: &[Value]| -> Vec<String> {
+        let mut addrs: Vec<String> = rows
+            .iter()
+            .filter(|row| row["fingerprint"] == fp.as_str())
+            .flat_map(|row| row["all_addrs"].as_array().cloned().unwrap_or_default())
+            .map(|at| at["addr"].as_str().unwrap_or_default().to_string())
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    };
+    let rows = wait_status_rows(&root, "the root never recorded where the leaf listens", |rows| {
+        recorded(rows).contains(&at_leaf)
+    });
+    assert_eq!(recorded(&rows), [at_leaf], "{rows:?}");
+}
+
+/// A link can be up before the listener of a machine is: here something
+/// else holds its port when it starts. It has no address to tell its peer
+/// then, and tells it over the same link as soon as the listener is bound.
+#[test]
+fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
+    let at_leaf = reserve_addr().local_addr().unwrap().to_string();
+    let held = TcpListener::bind(&at_leaf).unwrap();
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    // On a reserved port, as the leaf: nothing outside this test dials it.
+    let at_root = reserve_addr().local_addr().unwrap().to_string();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
+    root.start();
+    assert_eq!(wait_listening(&root), at_root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{at_root}'\n"),
+    );
+    leaf.start();
+    wait_member(&leaf);
+    let mesh = [&root, &leaf];
+    let before = at_rest(&mesh, &mesh);
+    let listener = daemon_status(&leaf)["mesh"]["listener"].clone();
+    assert!(listener.as_str().unwrap_or_default().contains("bind failed"), "the leaf's port was not held: {listener}");
+
+    let fp = device_fp(&leaf);
+    let recorded = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["fingerprint"] == fp.as_str())
+            .flat_map(|row| row["all_addrs"].as_array().cloned().unwrap_or_default())
+            .map(|at| at["addr"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let rows = mesh_status_rows(&root);
+    assert!(!recorded(&rows).contains(&at_leaf), "the root was told of a port nothing listens on: {rows:?}");
+
+    // The leaf waits longer after each bind that fails, up to 37.5 seconds.
+    drop(held);
+    within(&[&leaf], 38_000, "the leaf never bound its listener", || {
+        daemon_status(&leaf)["mesh"]["listener"] == format!("listening {at_leaf}").as_str()
+    });
+    wait_status_rows(&root, "the root was never told where the leaf listens", |rows| recorded(rows).contains(&at_leaf));
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&mesh), before, "a link was opened again");
 }

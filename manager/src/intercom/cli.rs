@@ -188,7 +188,7 @@ pub enum MeshPeersCommand {
     },
     /// Add a peer address (`host:port`) to config and hot-reload.
     Add { addr: String },
-    /// Remove a peer address from config and peer book, then hot-reload.
+    /// Remove a peer address from config and peer book, then hot-reload. Takes an address, or the IP a device last linked from; not a name or a fingerprint.
     Rm { addr: String },
 }
 
@@ -201,10 +201,12 @@ Lines:
               fingerprint, and when its credential expires
     mesh      active or inactive, the listen address, LAN discovery; a
               `mesh err` line gives the reason when it is inactive
-    addrs     the addresses told to peers and written into invites. Left out:
-              198.18.0.0/15 and container or VM bridges, which no other
-              machine reaches. An address named in mesh.listen is always
-              kept, but the daemon then listens only on that address
+    addrs     the addresses told to peers and written into invites: those the
+              listener is bound to. Left out: 198.18.0.0/15 and container or
+              VM bridges, which no other machine reaches. One address named
+              in mesh.listen is told whatever it is, and nothing else: the
+              daemon then listens only on that address. A name there is told
+              as written, then the address it led to unless that is left out
     relay     off without a relay; else starting, connected, retrying or
               disabled (offline while no daemon runs), with URL and key pin
     peers     how many devices are known and connected, then a row for each:
@@ -221,7 +223,8 @@ States of a peer row:
                         recorded for it at the IP the link comes from
     connecting          a dial to the address is in progress or about to start
     backoff             the last dial failed or left no link, err= says why;
-                        it is retried after 1 to about 30 seconds
+                        it is retried after 1 to about 30 seconds. An address
+                        whose key gives no pin is not dialled, and not retried
     standby             not dialled, because the device is linked through
                         another of its addresses
     disconnected        the link ended; the address is dialled again shortly

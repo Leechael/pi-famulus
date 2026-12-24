@@ -916,6 +916,11 @@ impl Runtime {
             }
             self.refresh_idle().await;
             self.native.maintain_idle(self).await;
+            let expired = self.state.lock().unwrap().mesh.receipts.expire(self.clock.now_ms());
+            for (device, receipt) in expired {
+                let why = "the device did not connect within 10 minutes";
+                super::link::log_lost_receipt(device, &receipt, why);
+            }
             let retries = {
                 let mut state = self.state.lock().unwrap();
                 let now = self.clock.now_ms();

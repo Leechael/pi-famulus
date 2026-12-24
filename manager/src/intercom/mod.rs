@@ -364,6 +364,28 @@ impl State {
                 && (record.status == "subscribed" || record.admitting)
         })
     }
+
+    /// Whether a receipt waits for the device of the link `id` that the
+    /// connection the link uses may write.
+    pub(in crate::intercom) fn receipt_waits(&self, id: link::LinkId) -> bool {
+        self.links.try_get(id).is_some_and(|link| {
+            let connection = &link.connection;
+            self.mesh.receipts.waits(id, &connection.mesh_root, connection.generation)
+        })
+    }
+
+    /// Hands the next of them to the connection `generation` of the link.
+    /// `ping` is the one that follows the receipt on the socket, when the
+    /// connection writes it now and does not put it in its inbox.
+    pub(in crate::intercom) fn take_receipt(
+        &mut self,
+        id: link::LinkId,
+        generation: u64,
+        ping: Option<u64>,
+    ) -> Option<Value> {
+        let link = self.links.try_get(id).filter(|link| link.connection.generation == generation)?;
+        self.mesh.receipts.take(id, &link.connection.mesh_root, generation, ping)
+    }
 }
 pub struct Runtime {
     pub cfg: Config,
@@ -545,7 +567,7 @@ impl Runtime {
             Some(config::RelaySection::Invalid(_)) => (String::new(), true),
             None => (String::new(), false),
         };
-        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status, local_default) = {
+        let (mesh_state, connected_peers, known_peers, bound, mesh_error, mesh_fatal, relay_status, local_default) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
             let relay_status = state.incoming.replay.relay_status.clone();
@@ -562,7 +584,7 @@ impl Runtime {
                     "active".to_string(),
                     mesh.mesh_links,
                     mesh.peers.len(),
-                    mesh.bound_port,
+                    mesh.bound,
                     err,
                     bind_failed,
                     relay_status,
@@ -610,7 +632,7 @@ impl Runtime {
         };
         let listen = self.cfg.effective_mesh_listen().to_string();
         let advertised_addrs = if mesh_state == "active" {
-            mesh::net::advertised_addrs(&listen, bound_port)
+            mesh::net::advertised_addrs(&listen, bound)
         } else {
             Vec::new()
         };
