@@ -45,10 +45,13 @@ const RECEIPT_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// on. Its peer writes all it held for this device when the connection
 /// starts, `RECEIPTS_HELD` at most, and others as they are made.
 const RECEIPT_LANE: usize = 64 + crate::intercom::link::RECEIPTS_HELD;
-/// The sends a connection takes in ahead of the worker that queues them for
-/// their targets, one at a time and in the order they were read. One more
-/// is refused: the sender is told to retry.
-const SEND_LANE: usize = engine::REMOTE_OP_TASKS;
+/// The sends that all connections together have read and not answered yet.
+/// Each connection keeps its own in the order it read them, for the worker
+/// that queues them for their targets one at a time; all of them count
+/// here. A send is read as a frame of at most `MAX_FRAME`, so what waits in
+/// front of the delivery queues is 64 frames, 64 MiB as read, however many
+/// connections there are. One more is refused: the sender is told to retry.
+const SENDS_PENDING: usize = engine::REMOTE_OP_TASKS;
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -400,15 +403,26 @@ async fn wait_admit_gate() {
 struct MeshWork {
     deliveries: Arc<engine::Lanes<engine::MeshDelivery>>,
     ops: std::sync::Mutex<JoinSet<()>>,
+    /// Room for `SENDS_PENDING` sends. A send has its place from when its
+    /// connection reads it until the worker has answered it, or until the
+    /// connection ends with it not yet answered.
+    sends: Arc<Semaphore>,
+}
+
+impl MeshWork {
+    fn new(rt: &Shared) -> Self {
+        Self {
+            deliveries: Arc::new(engine::delivery_lanes(rt)),
+            ops: std::sync::Mutex::new(JoinSet::new()),
+            sends: Arc::new(Semaphore::new(SENDS_PENDING)),
+        }
+    }
 }
 
 pub async fn supervise(rt: Shared) {
     // Accepted work belongs to the daemon, not to any socket generation or
     // identity reload. Dropping this pool on shutdown cancels outstanding work.
-    let work = Arc::new(MeshWork {
-        deliveries: Arc::new(engine::delivery_lanes(&rt)),
-        ops: std::sync::Mutex::new(JoinSet::new()),
-    });
+    let work = Arc::new(MeshWork::new(&rt));
     let mut stop = rt.stop.subscribe();
     loop {
         if *stop.borrow() {
@@ -3503,14 +3517,19 @@ async fn drive_session(
     // a task of its own, a send could be overtaken on its way to that queue
     // by one read after it. The worker ends with the connection, and what
     // it has not queued by then is not queued.
-    let (send_tx, mut send_rx) = mpsc::channel::<Value>(SEND_LANE);
+    //
+    // Each send comes with its place among the `SENDS_PENDING` of all
+    // connections, which is free again once the worker has answered the
+    // send, or once the worker is dropped with the send still waiting.
+    let (send_tx, mut send_rx) =
+        mpsc::channel::<(Value, tokio::sync::OwnedSemaphorePermit)>(SENDS_PENDING);
     control_worker.spawn({
         let rt = rt.clone();
         let out_tx = out_tx.clone();
         let deliveries = work.deliveries.clone();
         let dispatch_failed = dispatch_failed.clone();
         async move {
-            while let Some(frame) = send_rx.recv().await {
+            while let Some((frame, _place)) = send_rx.recv().await {
                 let sent = dispatch_frame(&rt, &out_tx, id, generation, &deliveries, frame);
                 if let Err(error) = sent.await {
                     let _ = dispatch_failed.try_send(error);
@@ -3857,8 +3876,13 @@ async fn drive_session(
                         if slow {
                             let rpc_id = v["id"].clone();
                             let taken = if kind == "send" {
-                                // In the order read, behind the sends before it.
-                                send_tx.try_send(v).is_ok()
+                                // In the order read, behind the sends before
+                                // it, if the sends of all connections leave
+                                // it a place.
+                                work.sends
+                                    .clone()
+                                    .try_acquire_owned()
+                                    .is_ok_and(|place| send_tx.try_send((v, place)).is_ok())
                             } else {
                                 engine::spawn_remote_op(&mut work.ops.lock().unwrap(), {
                                     let rt = rt.clone();
@@ -7045,7 +7069,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_send_ack_timeout_tears_down_its_link() {
-        use super::{drive_session, engine, json, CredentialKind, Direction, MeshWork, Message};
+        use super::{drive_session, json, CredentialKind, Direction, MeshWork, Message};
         use tokio::sync::mpsc;
         let (rt, local, temp) = root_runtime();
         let peer_id = [3; 32];
@@ -7067,10 +7091,7 @@ mod tests {
             presented: vec![],
             tls_kx: String::new(),
         };
-        let work = MeshWork {
-            deliveries: Arc::new(engine::delivery_lanes(&rt)),
-            ops: Mutex::default(),
-        };
+        let work = MeshWork::new(&rt);
         // The initial snapshot fills the writer channel. Keep it full while a
         // slow send produces an RPC reply, and leave the incoming socket open.
         let (out, mut blocked_writer) = mpsc::channel(1);
@@ -7157,10 +7178,7 @@ mod tests {
     }
 
     fn new_work(rt: &Shared) -> Arc<super::MeshWork> {
-        Arc::new(super::MeshWork {
-            deliveries: Arc::new(super::engine::delivery_lanes(rt)),
-            ops: Mutex::default(),
-        })
+        Arc::new(super::MeshWork::new(rt))
     }
 
     fn drive_test_socket(
@@ -7213,6 +7231,27 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
+        drive_test_device(rt, local, work, TEST_PEER, generation, pushes, incoming)
+    }
+
+    /// Run a session on the link of the device `peer` as its connection
+    /// `generation`.
+    fn drive_test_device(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        peer: [u8; 32],
+        generation: u64,
+        pushes: super::Pushes,
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
         let (out, outgoing) = tokio::sync::mpsc::channel(64);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
@@ -7228,8 +7267,8 @@ mod tests {
             };
             super::drive_session(
                 rt,
-                TEST_LINK,
-                TEST_PEER,
+                LinkId::Mesh(peer),
+                peer,
                 "trusted".into(),
                 generation,
                 local,
@@ -7517,7 +7556,9 @@ mod tests {
         assert!(super::str_field(&delivery.value, "message_id").starts_with("remote-"));
         assert_eq!(delivery.value["body"], "accepted while blocked");
         delivery.written.unwrap().send(Ok(())).unwrap();
-        let super::MeshWork { deliveries, ops } = Arc::try_unwrap(work)
+        let super::MeshWork {
+            deliveries, ops, ..
+        } = Arc::try_unwrap(work)
             .unwrap_or_else(|_| panic!("socket task retained mesh work after teardown"));
         let mut ops = ops.into_inner().unwrap();
         while let Some(result) = ops.join_next().await {
@@ -7660,16 +7701,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_send_that_finds_the_send_lane_full_is_refused_and_the_others_keep_their_order() {
-        use super::{json, SEND_LANE};
+        use super::{json, SENDS_PENDING};
         let (rt, local, temp) = device_runtime();
         let mut session = add_session(&rt, "pi/target");
         let (feed, incoming) = frame_feed();
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
         // The worker stops at the first send, and the lane fills behind it.
+        // The send with the worker has a place as those in the lane have.
         let mut first = super::held::hold("send first");
         feed.send(device_send(&rt, "first", "pi/target")).unwrap();
         first.reached().await;
-        let queued: Vec<String> = (0..SEND_LANE).map(|n| format!("queued-{n}")).collect();
+        let queued: Vec<String> = (1..SENDS_PENDING).map(|n| format!("queued-{n}")).collect();
         for name in &queued {
             feed.send(device_send(&rt, name, "pi/target")).unwrap();
         }
@@ -7695,7 +7737,7 @@ mod tests {
         // What the connection writes meanwhile is read: it stops at a
         // socket that takes no more.
         let bodies = tokio::select! {
-            bodies = given(&mut session, SEND_LANE + 2) => bodies,
+            bodies = given(&mut session, SENDS_PENDING + 1) => bodies,
             _ = async { while out.recv().await.is_some() {} } => panic!("the connection ended"),
         };
         let mut expected = vec!["first".to_string()];
@@ -7704,6 +7746,167 @@ mod tests {
         assert_eq!(bodies, expected);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    const OTHER_PEER: [u8; 32] = [8; 32];
+    const OTHER_LINK: LinkId = LinkId::Mesh(OTHER_PEER);
+
+    /// A second device, linked as `device_up_as` links the test device.
+    fn other_device_up(rt: &Shared) {
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.force_up(OTHER_PEER, OTHER_LINK);
+        let link = state.links.insert(OTHER_LINK);
+        link.connection.generation = 1;
+        link.connection.peer_not_after = u64::MAX;
+        link.mesh_raw_name = "other".into();
+        link.mesh_label = "other".into();
+        link.mesh_fingerprint = "other-peer".into();
+        link.connection.mesh_root = "authenticated-root".into();
+    }
+
+    /// The test device and a second one, each on a connection of its own,
+    /// with the work of one daemon. The test device has sent all the sends
+    /// there is room for: its worker stops at `first`, and the others, whose
+    /// names are returned, wait behind it.
+    #[allow(clippy::type_complexity)] // Two test sockets, as `drive_test_socket` gives each.
+    async fn two_devices_and_no_room_for_a_send(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: &Arc<super::MeshWork>,
+    ) -> (
+        super::held::Held,
+        Vec<String>,
+        [(
+            tokio::sync::mpsc::UnboundedSender<super::Message>,
+            tokio::task::JoinHandle<()>,
+            tokio::sync::mpsc::Receiver<super::Message>,
+        ); 2],
+    ) {
+        other_device_up(rt);
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(rt, local.clone(), work.clone(), incoming);
+        let (other_feed, incoming) = frame_feed();
+        let (other, other_out) = drive_test_device(
+            rt,
+            local,
+            work.clone(),
+            OTHER_PEER,
+            1,
+            super::pushes(),
+            incoming,
+        );
+        let mut first = super::held::hold("send first");
+        feed.send(device_send(rt, "first", "pi/target")).unwrap();
+        first.reached().await;
+        let queued: Vec<String> = (1..super::SENDS_PENDING)
+            .map(|n| format!("queued-{n}"))
+            .collect();
+        for name in &queued {
+            feed.send(device_send(rt, name, "pi/target")).unwrap();
+        }
+        read_so_far(&feed, &mut out, "all read").await;
+        (
+            first,
+            queued,
+            [(feed, task, out), (other_feed, other, other_out)],
+        )
+    }
+
+    /// The answer to a send that found no room.
+    fn assert_no_room(refused: &super::Value) {
+        assert_eq!(
+            (refused["type"].as_str(), refused["code"].as_str()),
+            (Some("error"), Some("unavailable")),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["message"], "mesh operation capacity reached; retry later",
+            "{refused}"
+        );
+    }
+
+    // Regression: each connection had room of its own for the sends it read,
+    // so what waited was bounded per connection and not for the daemon.
+    #[tokio::test]
+    async fn the_sends_waiting_on_all_connections_share_one_bound() {
+        use super::{json, SENDS_PENDING};
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (first, queued, [(_feed, task, mut out), (other_feed, other, mut other_out)]) =
+            two_devices_and_no_room_for_a_send(&rt, local, &work).await;
+        other_feed
+            .send(device_send(&rt, "refused", "pi/target"))
+            .unwrap();
+        // The connection is still read, and its other requests are served.
+        other_feed
+            .send(text(json!({"type":"status","id":"asked"})))
+            .unwrap();
+        let refused = socket_text_until(&mut other_out, |v| v["id"] == "refused").await;
+        assert_no_room(&refused);
+        let status = socket_text_until(&mut other_out, |v| v["id"] == "asked").await;
+        assert_eq!(status["type"], "status", "{status}");
+        first.release();
+        // There is room again once the sends that had it are answered.
+        let last = queued.last().unwrap().clone();
+        let answered = socket_text_until(&mut out, |v| v["id"] == last.as_str()).await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        other_feed
+            .send(device_send(&rt, "admitted", "pi/target"))
+            .unwrap();
+        let answered = socket_text_until(&mut other_out, |v| v["id"] == "admitted").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        // What the first connection writes meanwhile is read: it stops at a
+        // socket that takes no more.
+        let bodies = tokio::select! {
+            bodies = given(&mut session, SENDS_PENDING + 1) => bodies,
+            _ = async { while out.recv().await.is_some() {} } => panic!("the connection ended"),
+        };
+        let mut expected = vec!["first".to_string()];
+        expected.extend(queued);
+        expected.push("admitted".into());
+        assert_eq!(bodies, expected);
+        for task in [task, other] {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sends_a_connection_ends_with_leave_their_room_to_the_other_connections() {
+        use super::SENDS_PENDING;
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (_first, _queued, [(feed, task, _out), (other_feed, other, mut other_out)]) =
+            two_devices_and_no_room_for_a_send(&rt, local, &work).await;
+        other_feed
+            .send(device_send(&rt, "refused", "pi/target"))
+            .unwrap();
+        let refused = socket_text_until(&mut other_out, |v| v["id"] == "refused").await;
+        assert_no_room(&refused);
+        // The first connection ends with none of its sends answered.
+        feed.send(super::Message::Close(None)).unwrap();
+        task.await.unwrap();
+        // Its worker is dropped after it, and the sends it had with it.
+        let all = tokio::time::timeout(
+            Duration::from_secs(2),
+            work.sends.acquire_many(SENDS_PENDING as u32),
+        )
+        .await
+        .expect("a connection that ended kept the room of its sends")
+        .unwrap();
+        drop(all);
+        other_feed
+            .send(device_send(&rt, "admitted", "pi/target"))
+            .unwrap();
+        let answered = socket_text_until(&mut other_out, |v| v["id"] == "admitted").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        assert_eq!(given(&mut session, 1).await, ["admitted"]);
+        other.abort();
+        assert!(other.await.unwrap_err().is_cancelled());
         std::fs::remove_dir_all(temp).unwrap();
     }
 
