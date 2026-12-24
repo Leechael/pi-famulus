@@ -764,23 +764,35 @@ fn scope_sort_segments(state: &TopState) -> (Vec<Span<'static>>, usize, usize) {
 /// Bottom border: the live prompt (stop confirm / filter / message) and
 /// the keys that apply to this tab, fitted to `room`.
 fn bottom_segments(state: &TopState, room: usize) -> Vec<Span<'static>> {
+    // A request that is out with the daemon says so here whenever no message
+    // does: a message can be replaced or cleared while the request is out.
+    let out = || state.in_progress().map(|line| seg_bottom(BOX_MAIN, vec![sp(fg(WARN), line)])).unwrap_or_default();
+    // A prompt and its keys stay as they are: there it comes after the keys,
+    // and only where there is room for it.
+    let prompt = |prefix: Vec<Span<'static>>| {
+        let mut line = fit_keys(prefix, &main_keys(state), room);
+        let out = out();
+        if spans_width(&line) + spans_width(&out) <= room {
+            line.extend(out);
+        }
+        line
+    };
     if let Some(id) = &state.confirm_stop {
-        let prefix = seg_bottom(BOX_MAIN, vec![sp(fg(ERR).add_modifier(Modifier::BOLD), format!("■ stop {id}?"))]);
-        return fit_keys(prefix, &main_keys(state), room);
+        return prompt(seg_bottom(BOX_MAIN, vec![sp(fg(ERR).add_modifier(Modifier::BOLD), format!("■ stop {id}?"))]));
     }
     if state.filter_editing {
-        let prefix = seg_bottom(
+        return prompt(seg_bottom(
             BOX_MAIN,
             vec![sp(fg(ACCENT).add_modifier(Modifier::BOLD), "/ "), sp(fg(TEXT), state.filter.clone()), sp(fg(ACCENT), "▏")],
-        );
-        return fit_keys(prefix, &main_keys(state), room);
+        ));
     }
     let mut prefix = Vec::new();
     if !state.filter.is_empty() {
         prefix.extend(seg_bottom(BOX_MAIN, vec![sp(fg(ACCENT), "/ "), sp(fg(TEXT), state.filter.clone())]));
     }
-    if let Some(m) = &state.message {
-        prefix.extend(seg_bottom(BOX_MAIN, vec![sp(fg(WARN), m.clone())]));
+    match &state.message {
+        Some(m) => prefix.extend(seg_bottom(BOX_MAIN, vec![sp(fg(WARN), m.clone())])),
+        None => prefix.extend(out()),
     }
     fit_keys(prefix, &main_keys(state), room)
 }
@@ -3710,6 +3722,76 @@ mod tests {
             let bottom = text.lines().last().unwrap();
             assert!(bottom.contains("esc"), "{w}x{h}: {bottom}");
             assert!(!text.lines().next().unwrap().contains("┌ following"), "{w}x{h}: pill collides with the title");
+        }
+    }
+
+    /// A request that is out with the daemon is in the footer whenever no
+    /// message is: the message that first said so can be replaced by
+    /// another (a tick error, a live session's) and cleared (the filter
+    /// and stop prompts) while the request is still out.
+    #[test]
+    fn the_footer_says_which_request_is_out_when_no_message_does() {
+        use crate::top::model::Ask;
+        let bottom = |state: &mut TopState| render(100, 24, state).lines().last().unwrap().to_string();
+        let mut state = main_state();
+        state.asks = vec![Ask::Reload, Ask::Reconnect];
+        let text = bottom(&mut state);
+        assert!(text.contains("reloading messaging…") && !text.contains("reconnecting"), "the oldest one: {text}");
+        state.message = Some("collect failed".into());
+        let text = bottom(&mut state);
+        assert!(text.contains("collect failed") && !text.contains("reloading"), "another message comes first: {text}");
+        state.message = None;
+        assert!(bottom(&mut state).contains("reloading messaging…"), "and it is back when that one is cleared");
+        // The prompts keep it beside them.
+        state.filter_editing = true;
+        assert!(bottom(&mut state).contains("reloading messaging…"), "{}", bottom(&mut state));
+        state.filter_editing = false;
+        state.confirm_stop = Some("sh_live".into());
+        let text = bottom(&mut state);
+        assert!(text.contains("stop sh_live?") && text.contains("reloading messaging…"), "{text}");
+        // With nothing out the footer says nothing of the kind.
+        state.confirm_stop = None;
+        state.asks.clear();
+        assert!(!bottom(&mut state).contains("reloading"), "{}", bottom(&mut state));
+    }
+
+    /// The stop and filter prompts keep their text and their keys when a
+    /// request is out. What is out comes after the keys, and only where
+    /// there is room for it: at 40 columns it used to push `y ⏎ confirm`
+    /// off the stop prompt, and at 80 with a long task id all but `y ⏎`.
+    #[test]
+    fn a_request_that_is_out_leaves_the_prompts_and_their_keys_as_they_are() {
+        use crate::top::model::Ask;
+        let bottom = |state: &mut TopState, cols: u16| render(cols, 24, state).lines().last().unwrap().to_string();
+        let long = "sh_0123456789abcdef0123456789abcdef0";
+        assert_eq!(long.len(), 36);
+        for (prompt, keys) in [("stop", ["y ⏎ confirm", "n esc cancel"]), ("filter", ["enter apply", "esc clear"])] {
+            for id in ["sh_live", long] {
+                for cols in [40, 80, 160] {
+                    let mut state = main_state();
+                    if prompt == "stop" {
+                        state.confirm_stop = Some(id.into());
+                    } else {
+                        state.filter_editing = true;
+                        state.filter = id.into();
+                    }
+                    let plain = bottom(&mut state, cols);
+                    state.asks = vec![Ask::Reload];
+                    let busy = bottom(&mut state, cols);
+                    let case = format!("{prompt} prompt, {id}, {cols} columns:\n  {plain}\n  {busy}");
+                    // The prompt and its keys are where they were ...
+                    let kept = keys.iter().filter_map(|key| plain.find(key).map(|at| at + key.len())).max().unwrap_or(0);
+                    assert_eq!(busy.get(..kept), plain.get(..kept), "{case}");
+                    // ... and what is out follows them, or is left out.
+                    match busy.find("reloading messaging…") {
+                        Some(at) => assert!(at >= kept, "{case}"),
+                        None => assert_eq!(busy, plain, "{case}"),
+                    }
+                    if cols == 160 {
+                        assert!(busy.contains("reloading messaging…"), "{case}");
+                    }
+                }
+            }
         }
     }
 

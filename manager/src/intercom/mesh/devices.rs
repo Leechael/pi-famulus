@@ -52,7 +52,8 @@ impl Device<'_> {
 
 /// What groups a row with others: the device's fingerprint. A configured
 /// address has none until it answers, but the peer book may record it for a
-/// device, whose rows then list it.
+/// device, whose rows then list it. Fingerprints are compared with
+/// [`same_device`].
 fn device_key<'a>(row: &'a PeerDetailStatus, rows: &'a [PeerDetailStatus]) -> (u8, &'a str) {
     let listed = |other: &&PeerDetailStatus| {
         !other.fingerprint.is_empty() && other.all_addrs.iter().any(|a| a.addr == row.address)
@@ -66,6 +67,12 @@ fn device_key<'a>(row: &'a PeerDetailStatus, rows: &'a [PeerDetailStatus]) -> (u
     } else {
         (2, &row.address)
     }
+}
+
+/// Whether two keys name one device. A fingerprint is hex, and a key in
+/// `mesh.peers` is kept as it was typed: its letter case says nothing.
+fn same_device(a: (u8, &str), b: (u8, &str)) -> bool {
+    a.0 == b.0 && if a.0 == 0 { a.1.eq_ignore_ascii_case(b.1) } else { a.1 == b.1 }
 }
 
 /// Which row speaks for a device: its link, then a dial in progress, then
@@ -88,7 +95,7 @@ pub fn devices(rows: &[PeerDetailStatus]) -> Vec<Device<'_>> {
     let mut groups: Vec<((u8, &str), Vec<&PeerDetailStatus>)> = Vec::new();
     for row in rows {
         let key = device_key(row, rows);
-        match groups.iter_mut().find(|(other, _)| *other == key) {
+        match groups.iter_mut().find(|(other, _)| same_device(*other, key)) {
             Some((_, members)) => members.push(row),
             None => groups.push((key, vec![row])),
         }
@@ -200,6 +207,26 @@ mod tests {
         assert_eq!(listed(&rows), ["cube connecting 10.0.0.2:7447 (+1 more)"]);
         // Alone, it is still a device: it has answered under that name before.
         assert_eq!(listed(&rows[..1]), ["cube backoff 10.0.0.1:7447 (+1 more)"]);
+    }
+
+    #[test]
+    fn a_fingerprint_written_in_capitals_is_the_same_device() {
+        // `mesh.peers` takes a key as it was typed. The peer book and a
+        // link write fingerprints in lower case.
+        let recorded = ["10.0.0.1:7447", "10.0.0.2:7447"];
+        let rows = [
+            row("cube", "AA", "10.0.0.1:7447", "standby", &recorded),
+            row("cube", "aa", "10.0.0.2:7447", "connected-outbound", &recorded),
+        ];
+        assert_eq!(listed(&rows), ["cube connected-outbound 10.0.0.2:7447"]);
+        assert_eq!(headline(&devices(&rows)), "1 device, 1 connected");
+        // So is the device whose rows record an address that has no key.
+        let rows = [
+            row("cube", "", "10.0.0.1:7447", "backoff", &recorded),
+            row("cube", "AA", "10.0.0.2:7447", "backoff", &recorded),
+            row("cube", "aa", "10.0.0.3:7447", "connecting", &recorded),
+        ];
+        assert_eq!(listed(&rows), ["cube connecting 10.0.0.3:7447 (+2 more)"]);
     }
 
     #[test]

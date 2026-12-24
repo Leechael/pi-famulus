@@ -672,6 +672,80 @@ pub struct CopyRequest {
     pub text: String,
 }
 
+/// A request that a key of the main view sends to the daemon. The
+/// controller sends it off the loop that draws and reads keys, and the
+/// footer says that it is out until the daemon has answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// `r` on the Network tab: dial the mesh peers and the relay now.
+    Reconnect,
+    /// `R` on the Network tab: start the messaging bridge again.
+    Reload,
+    /// `[` and `]`: `maxLoad` was saved; look at the queue now.
+    MaxLoad,
+    /// `N`: admit a shell that waits for load, or renice a running one.
+    Nice { task_id: String, queued: bool },
+    /// `y` at the stop prompt.
+    Stop { task_id: String },
+}
+
+impl Ask {
+    /// The request in a word or two, for the lines that say how it ended.
+    pub fn name(&self) -> String {
+        match self {
+            Ask::Reconnect => "reconnect".into(),
+            Ask::Reload => "reload".into(),
+            Ask::MaxLoad => "maxLoad".into(),
+            Ask::Nice { task_id, queued: true } => format!("admit {task_id}"),
+            Ask::Nice { task_id, .. } => format!("renice {task_id}"),
+            Ask::Stop { task_id } => format!("stop {task_id}"),
+        }
+    }
+
+    /// What the footer says while the request is out.
+    pub fn in_progress(&self) -> String {
+        match self {
+            Ask::Reconnect => "reconnecting…".into(),
+            Ask::Reload => "reloading messaging…".into(),
+            Ask::MaxLoad => "telling the daemon about maxLoad…".into(),
+            Ask::Nice { task_id, queued: true } => format!("admitting {task_id}…"),
+            Ask::Nice { task_id, .. } => format!("renicing {task_id}…"),
+            Ask::Stop { task_id } => format!("stopping {task_id}…"),
+        }
+    }
+
+    /// What is not known to have happened when the daemon does not answer.
+    /// The request is written only once the daemon has answered a hello, so
+    /// it may never have been read; one that was read may still be carried
+    /// out. `None` for a request that loses nothing either way.
+    fn lost(&self) -> Option<&'static str> {
+        Some(match self {
+            Ask::Reconnect => "the mesh peers and the relay may not have been dialled",
+            Ask::Reload => "messaging may not have been reloaded",
+            // The setting is saved, and the daemon looks at its queue anyway.
+            Ask::MaxLoad => return None,
+            Ask::Nice { queued: true, .. } => "it may not have been admitted",
+            Ask::Nice { .. } => "it may not have been reniced",
+            Ask::Stop { .. } => "it may not have been stopped",
+        })
+    }
+
+    /// What it says when the daemon has not answered within `secs` seconds.
+    pub fn timed_out(&self, secs: u64) -> String {
+        match self.lost() {
+            Some(lost) => format!("{}: no answer within {secs}s; {lost}", self.name()),
+            None => format!("{} is saved; the daemon did not answer within {secs}s", self.name()),
+        }
+    }
+
+    /// What is said after quitting of a request the daemon had not answered
+    /// by then. `None` for one that loses nothing by it.
+    pub fn unanswered(&self) -> Option<String> {
+        let lost = self.lost()?;
+        Some(format!("{}: no answer from the daemon before quitting; {lost}", self.name()))
+    }
+}
+
 #[derive(Debug)]
 pub struct TopState {
     pub tab: Tab,
@@ -708,6 +782,9 @@ pub struct TopState {
     pub header: Header,
     pub network: Option<crate::proto::NetworkStatusOk>,
     pub network_sel: usize,
+    /// What keys have asked the daemon for and it has not answered yet,
+    /// oldest first. The controller sends each of them once.
+    pub asks: Vec<Ask>,
     /// First REMOTE AGENTS row on screen, counted in the order it lists them.
     pub remote_scroll: usize,
     /// REMOTE AGENTS rows the last frame had room for; 0 before the first.
@@ -807,6 +884,7 @@ impl TopState {
             header: Header::default(),
             network: None,
             network_sel: 0,
+            asks: Vec::new(),
             remote_scroll: 0,
             remote_page: 0,
             visible: Vec::new(),
@@ -1396,6 +1474,20 @@ impl TopState {
             self.tab = Tab::Events;
             self.recompute_visible();
         }
+    }
+
+    /// A key asks the daemon for `ask`. While the same request is out
+    /// another press sends nothing; either way the footer says it is out.
+    pub fn ask(&mut self, ask: Ask) {
+        self.message = Some(ask.in_progress());
+        if !self.asks.contains(&ask) {
+            self.asks.push(ask);
+        }
+    }
+
+    /// The oldest request that is still out, as the footer says it.
+    pub fn in_progress(&self) -> Option<String> {
+        self.asks.first().map(Ask::in_progress)
     }
 
     pub fn selected_node(&self) -> Option<&Node> {

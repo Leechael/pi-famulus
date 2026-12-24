@@ -465,25 +465,40 @@ async fn endpoint_post_conflict_and_capacity_return_signed_drop_so_claim_can_adv
     f.stop().await;
 }
 
+/// What the bridge of `cfg` reports for message `mid` once that is `status`.
+/// The failure names the message, the status and what was reported last.
 async fn wait_status(cfg: &Config, mid: &str, status: &str) -> Value {
-    tokio::time::timeout(LIMIT, async {
+    let mut last = Value::Null;
+    let reached = tokio::time::timeout(LIMIT, async {
         loop {
-            let result = localrpc::call_raw(cfg, json!({"op":"message_status","message_id":mid}))
+            last = localrpc::call_raw(cfg, json!({"op":"message_status","message_id":mid}))
                 .await
                 .unwrap();
-            if result["status"] == status {
-                break result;
+            if last["status"] == status {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("endpoint status not observed")
+    .await;
+    assert!(
+        reached.is_ok(),
+        "message {mid} was not reported as {status:?} within {LIMIT:?}; last report: {last}"
+    );
+    last
 }
 
-async fn post(listener: &tokio::net::TcpListener) -> (Value, String, tokio::net::TcpStream) {
-    tokio::time::timeout(LIMIT, async {
+/// The next request the webhook receives: its JSON body, its headers and the
+/// connection, not yet answered. `what` names the request in the failure when
+/// none arrives, which also says whether a connection was made.
+async fn post(
+    listener: &tokio::net::TcpListener,
+    what: &str,
+) -> (Value, String, tokio::net::TcpStream) {
+    let mut connected = false;
+    let request = tokio::time::timeout(LIMIT, async {
         let (socket, _) = listener.accept().await.unwrap();
+        connected = true;
         let mut reader = BufReader::new(socket);
         let mut headers = String::new();
         let mut length = 0;
@@ -506,8 +521,15 @@ async fn post(listener: &tokio::net::TcpListener) -> (Value, String, tokio::net:
             reader.into_inner(),
         )
     })
-    .await
-    .unwrap()
+    .await;
+    request.unwrap_or_else(|_| {
+        let seen = if connected {
+            "a connection was made and its request did not arrive in full"
+        } else {
+            "no connection was made"
+        };
+        panic!("the webhook did not receive {what} within {LIMIT:?}: {seen}")
+    })
 }
 
 fn persisted_submission(f: &Fixture, mid: &str) -> String {
@@ -550,10 +572,11 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
     let owner_plugin = Plugin::connect(&hosting, TARGET).await;
     let sender = intercom::start(sender_cfg.clone(), clock()).await.unwrap();
     let mut tx = Plugin::connect(&sender, SOURCE).await;
-    tokio::time::timeout(LIMIT, async {
+    let mut listing = Value::Null;
+    let listed = tokio::time::timeout(LIMIT, async {
         loop {
-            let rows = tx.request(json!({"op":"list"})).await;
-            if rows["sessions"].as_array().unwrap().iter().any(|r| {
+            listing = tx.request(json!({"op":"list"})).await;
+            if listing["sessions"].as_array().unwrap().iter().any(|r| {
                 r["id"] == HOOK
                     && r["plaintext"] == true
                     && r["machine_id"] == owner
@@ -564,27 +587,33 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        listed.is_ok(),
+        "the sender did not list {HOOK} of hook-owner as a plaintext relay endpoint within {LIMIT:?}; \
+         its last listing: {listing}"
+    );
 
     let qualified_hook = format!("{HOOK}@{owner}");
     let stale_origin = "codex/stale-endpoint-origin";
     let stale = Plugin::connect(&sender, stale_origin).await;
     drop(stale);
-    tokio::time::timeout(LIMIT, async {
-        while sender
-            .runtime
-            .state
-            .lock()
-            .unwrap()
-            .sessions
-            .contains_key(stale_origin)
-        {
+    let sessions = || {
+        let state = sender.runtime.state.lock().unwrap();
+        state.sessions.keys().cloned().collect::<Vec<_>>()
+    };
+    let gone = tokio::time::timeout(LIMIT, async {
+        while sessions().iter().any(|id| id == stale_origin) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("stale endpoint origin did not disconnect");
+    .await;
+    assert!(
+        gone.is_ok(),
+        "{stale_origin} was still a session of the sender {LIMIT:?} after its connection closed; \
+         the sender's sessions: {:?}",
+        sessions()
+    );
     for origin in ["pi/spoofed-endpoint-origin", stale_origin] {
         let error = sender
             .runtime
@@ -625,7 +654,7 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
     ));
 
     let mut rx = owner_plugin;
-    let (payload, headers, mut webhook) = post(&listener).await;
+    let (payload, headers, mut webhook) = post(&listener, "the POST of the first message").await;
     assert_eq!(payload["message"]["body"], BODY);
     assert_eq!(payload["message"]["to"], "alerts");
     assert_eq!(payload["message"]["from"], SOURCE);
@@ -641,7 +670,9 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         .await
         .unwrap();
     let receipt = tx
-        .until(|v| v["type"] == "receipt" && v["message_id"] == mid)
+        .until("the receipt of the message the webhook answered 200", |v| {
+            v["type"] == "receipt" && v["message_id"] == mid
+        })
         .await;
     assert_eq!(receipt["status"], "delivered", "{receipt}");
     assert_eq!(receipt["last_hop"], "unencrypted");
@@ -679,7 +710,9 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         .is_string());
     let ingress = localrpc::call_raw(&owner_cfg, allow).await.unwrap();
     assert_eq!(ingress["unverified_source"], true, "{ingress}");
-    let delivered = rx.until(|v| v["type"] == "deliver").await;
+    let delivered = rx
+        .until("the reply the webhook sent in", |v| v["type"] == "deliver")
+        .await;
     assert_eq!(delivered["body"], "a reply");
     assert_eq!(delivered["unverified_source"], true);
     assert!(delivered.get("proof").is_none() && delivered.get("reply_to").is_none());
@@ -735,9 +768,10 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         "endpoint ingress durable projection did not advance to read after restart"
     );
 
-    let authorized = tokio::time::timeout(LIMIT, async {
+    let mut authorized = Value::Null;
+    let signed = tokio::time::timeout(LIMIT, async {
         loop {
-            let authorized = localrpc::call_raw(
+            authorized = localrpc::call_raw(
                 &owner_cfg,
                 json!({"op":"endpoint_ingress","endpoint":HOOK,"secret":SECRET,
                 "recipient_device":sender_device,"to":SOURCE,"body":"hosted reply"}),
@@ -745,13 +779,17 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
             .await
             .unwrap();
             if authorized["signed"].is_object() {
-                break authorized;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("restarted endpoint owner did not reconnect to the relay");
+    .await;
+    assert!(
+        signed.is_ok(),
+        "the restarted endpoint owner did not sign a reply for the sender's device within {LIMIT:?}, \
+         which it does once it is back on the relay; its last answer: {authorized}"
+    );
     let remote = json!({"op":"endpoint_ingress","signed":authorized["signed"]});
     let mut tampered = remote.clone();
     tampered["signed"]["body"] = json!("changed reply");
@@ -764,7 +802,11 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         .await
         .unwrap();
     assert_eq!(accepted["unverified_source"], true, "{accepted}");
-    let hosted = tx.until(|v| v["type"] == "deliver").await;
+    let hosted = tx
+        .until("the signed reply of the webhook on the other machine", |v| {
+            v["type"] == "deliver"
+        })
+        .await;
     assert_eq!(hosted["body"], "hosted reply");
     assert_eq!(hosted["unverified_source"], true);
     assert!(localrpc::call_raw(&sender_cfg, remote).await.unwrap()["error"].is_string());
@@ -821,7 +863,7 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
     let failed = tx.request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"ambiguous"})).await;
     let failed_mid = failed["message_id"].as_str().unwrap();
     assert_eq!(failed["status"], "queued", "{failed}");
-    let (_, _, mut webhook) = post(&listener).await;
+    let (_, _, mut webhook) = post(&listener, "the POST of the message it then answers 503").await;
     webhook.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
     let unknown = wait_status(&sender_cfg, failed_mid, "unknown").await;
     assert_eq!(unknown["authority"], "relay");

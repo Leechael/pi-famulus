@@ -60,17 +60,26 @@ impl Plugin {
         }
     }
 
-    async fn until(&mut self, matches: impl Fn(&Value) -> bool) -> Value {
-        tokio::time::timeout(LIMIT, async {
+    /// The next pushed frame that `matches`. `what` names it in the failure
+    /// when none comes, next to the types of the frames that came instead.
+    async fn until(&mut self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let mut others = Vec::new();
+        let found = tokio::time::timeout(LIMIT, async {
             loop {
                 let v = self.pushed.recv().await.expect("plugin port closed");
                 if matches(&v) {
                     return v;
                 }
+                others.push(v["type"].to_string());
             }
         })
-        .await
-        .expect("plugin frame not received")
+        .await;
+        found.unwrap_or_else(|_| {
+            panic!(
+                "the session was not pushed {what} within {LIMIT:?}; pushed meanwhile: [{}]",
+                others.join(", ")
+            )
+        })
     }
 }
 
@@ -432,7 +441,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     .unwrap();
     let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
     let mut rx = Plugin::connect(&recipient, TARGET).await;
-    let delivery = rx.until(|v| v["type"] == "deliver").await;
+    let delivery = rx
+        .until("the message queued before the restart", |v| v["type"] == "deliver")
+        .await;
     assert_eq!(delivery["body"], MARKER);
     assert!(delivery.get("plaintext").is_none() && delivery.get("unverified_source").is_none());
     let qualified_source = format!("{SOURCE}@{sender_fp}");
@@ -443,7 +454,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .await;
     assert_eq!(answered["status"], "accepted", "{answered}");
     assert_eq!(answered["authority"], "relay");
-    let reply = tx.until(|v| v["type"] == "deliver").await;
+    let reply = tx
+        .until("the recipient's reply", |v| v["type"] == "deliver")
+        .await;
     assert_eq!(reply["body"], "actual reply");
     assert_eq!(reply["reply_to"], qualified);
 
@@ -458,12 +471,14 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     wait_status(&f, mid, "read").await;
     wait_projection(&sender_cfg, mid, "read").await;
     let read = tx
-        .until(|v| v["type"] == "receipt" && v["message_id"] == mid && v["status"] == "read")
+        .until("the read receipt of its message", |v| {
+            v["type"] == "receipt" && v["message_id"] == mid && v["status"] == "read"
+        })
         .await;
     assert_eq!(read["from"], TARGET);
     assert!(tokio::time::timeout(
         Duration::from_millis(300),
-        rx.until(|v| v["type"] == "deliver")
+        rx.until("a second delivery", |v| v["type"] == "deliver")
     )
     .await
     .is_err());
@@ -491,7 +506,9 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     let recipient = intercom::start(recv_cfg.clone(), clock()).await.unwrap();
     let mut rx = Plugin::connect(&recipient, TARGET).await;
     let cli_delivery = rx
-        .until(|v| v["type"] == "deliver" && v["body"] == "ledger-only CLI")
+        .until("the message the CLI sent", |v| {
+            v["type"] == "deliver" && v["body"] == "ledger-only CLI"
+        })
         .await;
     wait_projection(&sender_cfg, cli_mid, "delivered").await;
     tokio::time::timeout(LIMIT, async {

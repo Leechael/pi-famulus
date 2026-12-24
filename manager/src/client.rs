@@ -332,33 +332,20 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
 }
 
 /// How many peers a reconnect applies to, and how many of them are
-/// connected. The daemon lists a row for every address it dials, so a device
-/// is one peer however many rows it has: they share its fingerprint. A
-/// configured address has none until it answers; it belongs to the device
-/// whose rows list it, and stands for itself when the peer book has recorded
-/// it for nobody. Rows that nothing dials are left out: this machine's own
-/// address (`self`), and a device with neither a link nor an address, which
-/// only it can bring back.
+/// connected. The daemon lists a row for every address it dials; a peer is
+/// one device as `mesh status` and `top` list them (`devices`), however many
+/// rows it has. Those that nothing dials are left out: a device has to have
+/// a row with a link or an address, other than this machine's own address
+/// (`self`). One with neither can only come back by itself.
 fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
-    let mut peers = std::collections::BTreeMap::new();
-    for row in rows {
-        let connected = row.state.starts_with("connected");
-        if row.state == "self" || (!connected && row.address.is_empty()) {
-            continue;
-        }
-        let fingerprint = if row.fingerprint.is_empty() {
-            rows.iter()
-                .find(|other| {
-                    !other.fingerprint.is_empty() && other.all_addrs.iter().any(|known| known.addr == row.address)
-                })
-                .map(|owner| owner.fingerprint.as_str())
-        } else {
-            Some(row.fingerprint.as_str())
-        };
-        let device = fingerprint.map_or_else(|| row.address.clone(), str::to_ascii_lowercase);
-        *peers.entry(device).or_insert(false) |= connected;
-    }
-    (peers.len(), peers.values().filter(|connected| **connected).count())
+    let dialled = |row: &&PeerDetailStatus| {
+        row.state != "self" && (row.state.starts_with("connected") || !row.address.is_empty())
+    };
+    let peers: Vec<_> = crate::intercom::mesh::devices::devices(rows)
+        .into_iter()
+        .filter(|device| device.rows.iter().any(dialled))
+        .collect();
+    (peers.len(), peers.iter().filter(|device| device.connected()).count())
 }
 
 /// Connect to a running daemon and say hello; never spawns one.
@@ -1476,6 +1463,63 @@ mod reconnect_tests {
             line(&[("bb", "10.0.0.3:7447", "backoff")], unreadable()).unwrap(),
             "reconnect requested for 1 mesh peer (0 connected); the relay is not configured correctly \
              (InvalidRelayConfig: bad pin)"
+        );
+    }
+
+    /// `mesh status` and `top` show one entry for each device (`devices`).
+    /// The line counts those entries, less the ones that nothing dials, so
+    /// the two never differ over what one device is.
+    #[test]
+    fn the_line_counts_the_devices_that_mesh_status_lists() {
+        use crate::intercom::mesh::devices::{devices, headline};
+        let recorded = ["10.0.0.1:7447", "10.0.0.2:7447"];
+        let row = |name: &str, fingerprint: &str, address: &str, state: &str| PeerDetailStatus {
+            name: name.into(),
+            fingerprint: fingerprint.into(),
+            address: address.into(),
+            state: state.into(),
+            all_addrs: recorded
+                .iter()
+                .map(|addr| PeerAddrInfo { addr: addr.to_string(), source: "handshake".into(), last_seen_ms: 1 })
+                .collect(),
+            ..Default::default()
+        };
+        // What `mesh status` says of the rows, and what a reconnect says.
+        let both = |peers: Vec<PeerDetailStatus>| {
+            let listed = headline(&devices(&peers));
+            let asked = reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() })).unwrap();
+            (listed, asked.strip_prefix("reconnect requested for ").unwrap().to_string())
+        };
+        // Two addresses of a device the peer book calls cube, both added
+        // without a key: no row has a fingerprint, and it is one device.
+        assert_eq!(
+            both(vec![row("cube", "", "10.0.0.1:7447", "backoff"), row("cube", "", "10.0.0.2:7447", "connecting")]),
+            ("1 device, 0 connected".into(), "1 mesh peer (0 connected)".into())
+        );
+        // A key typed in capitals in the configuration.
+        assert_eq!(
+            both(vec![row("cube", "AA", "10.0.0.1:7447", "backoff"), row("cube", "aa", "10.0.0.2:7447", "connected-outbound")]),
+            ("1 device, 1 connected".into(), "1 mesh peer (1 connected)".into())
+        );
+        // A linked device: its other addresses are on standby.
+        assert_eq!(
+            both(vec![row("cube", "aa", "10.0.0.1:7447", "standby"), row("cube", "aa", "10.0.0.2:7447", "connected-inbound")]),
+            ("1 device, 1 connected".into(), "1 mesh peer (1 connected)".into())
+        );
+        // Addresses where no device has answered are dialled like the rest.
+        assert_eq!(
+            both(vec![
+                row("cube", "aa", "10.0.0.2:7447", "connected-outbound"),
+                row("", "", "10.0.0.8:7447", "backoff"),
+                row("", "", "10.0.0.9:7447", "backoff"),
+            ]),
+            ("1 device, 1 connected, 2 unidentified addresses".into(), "3 mesh peers (1 connected)".into())
+        );
+        // The one difference that is meant: a device that left no address
+        // is listed, and nothing dials it.
+        assert_eq!(
+            both(vec![row("minis", "cc", "", "disconnected"), row("cube", "aa", "10.0.0.2:7447", "backoff")]),
+            ("2 devices, 0 connected".into(), "1 mesh peer (0 connected)".into())
         );
     }
 

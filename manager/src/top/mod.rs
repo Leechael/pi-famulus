@@ -16,7 +16,7 @@ use crate::proto::{RequestKind, UnitOk};
 use crate::top::collector::{open_detail, CollectView, Tick};
 use crate::top::controller::Controller;
 use crate::top::live::{LiveCmd, LiveMsg};
-use crate::top::model::{AgentComposer, Chat, CopyRequest, Detail, DetailBody, NodeKind, Tab, TabHit, TopState};
+use crate::top::model::{AgentComposer, Ask, Chat, CopyRequest, Detail, DetailBody, NodeKind, Tab, TabHit, TopState};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton, MouseEvent, MouseEventKind,
@@ -25,7 +25,7 @@ use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use std::io::{self, stdout};
+use std::io::{self, stdout, Write};
 use std::panic;
 use std::path::Path;
 use std::time::Duration;
@@ -76,6 +76,106 @@ impl Drop for CopyJob {
     }
 }
 
+/// How long a key's request waits for the daemon. One that works answers
+/// most of them at once. Reloading stops the messaging bridge and starts it
+/// again, with waits of its own: it is given 30s in all, where the key
+/// used to wait 30s for each of its two answers.
+fn ask_bound(ask: &Ask) -> Duration {
+    Duration::from_secs(if *ask == Ask::Reload { 30 } else { 10 })
+}
+
+/// How a request ended. `Ok` is the line to show, or none when the answer
+/// adds nothing to what the footer says. `Err` is the line of one that did
+/// not go well: refused, nobody to ask, or no answer in time.
+type Ended = Result<Option<String>, String>;
+
+/// A request a key sent to the daemon (`Ask`), off the loop that draws and
+/// reads keys. Leaving the frontend drops it, which gives the request up.
+struct AskJob {
+    ask: Ask,
+    task: tokio::task::JoinHandle<Ended>,
+}
+
+impl AskJob {
+    fn start(home: &Path, ask: Ask) -> Self {
+        let (home, sent, bound) = (home.to_path_buf(), ask.clone(), ask_bound(&ask));
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                // The bound is looked at first: a wait inside the client
+                // that ends at the same moment must not speak for it.
+                biased;
+                () = tokio::time::sleep(bound) => Err(sent.timed_out(bound.as_secs())),
+                ended = answer(&home, &sent) => ended,
+            }
+        });
+        Self { ask, task }
+    }
+
+    /// The request ended: it is no longer out, and the footer shows what
+    /// came of it. When it did not go well the line is also returned, with
+    /// the request's name in it, for a frontend that quits before a frame
+    /// has shown it. A request that loses nothing by going unanswered has
+    /// nothing to say then either.
+    fn finish(&self, state: &mut TopState, ended: Result<Ended, tokio::task::JoinError>) -> Option<String> {
+        state.asks.retain(|ask| ask != &self.ask);
+        if state.message == Some(self.ask.in_progress()) {
+            state.message = None;
+        }
+        let name = self.ask.name();
+        match ended.unwrap_or_else(|e| Err(format!("{name} failed: {e}"))) {
+            Ok(None) => None,
+            Ok(Some(line)) => {
+                state.message = Some(line);
+                None
+            }
+            Err(line) => {
+                state.message = Some(line.clone());
+                self.ask.unanswered()?;
+                Some(if line.contains(&name) { line } else { format!("{name}: {line}") })
+            }
+        }
+    }
+}
+
+impl Drop for AskJob {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Sends `ask` and says how the daemon answered it.
+async fn answer(home: &Path, ask: &Ask) -> Ended {
+    match ask {
+        // What was asked, or why nothing was.
+        Ask::Reconnect => client::reconnect_messaging(home).await.map(Some),
+        Ask::Reload => match client::reload_messaging(home).await {
+            Ok(Some(res)) if res.error.is_empty() => Ok(Some(format!("reloaded ({})", res.state))),
+            Ok(Some(res)) => Err(format!("reload error: {}", res.error)),
+            Ok(None) => Err("daemon is not running".to_string()),
+            Err(e) => Err(format!("reload failed: {e}")),
+        },
+        Ask::MaxLoad => {
+            // The key has saved the setting and shown it. The daemon reads
+            // it whenever it looks at its queue, which this makes it do
+            // now. No daemon, or one that refuses, is nothing to report.
+            if let Ok(mut conn) = client::connect_existing(home, &HelloMode::Cli).await {
+                let _: Result<UnitOk, String> = conn.roundtrip(RequestKind::CapacityChanged).await;
+            }
+            Ok(None)
+        }
+        Ask::Nice { task_id, queued } => nice_or_admit(home, task_id, *queued).await.map(Some),
+        Ask::Stop { task_id } => stop_task(home, task_id).await.map(|()| Some(format!("stopped {task_id}"))),
+    }
+}
+
+/// Says what no frame was left to say when the frontend quit
+/// (`Controller::unsaid`), a line each.
+fn say_unsaid(ctl: &Controller, to: &mut impl Write) {
+    for line in ctl.unsaid() {
+        let _ = writeln!(to, "pi-famulus: {line}");
+    }
+}
+
 pub fn wants_interactive(json: bool, once: bool) -> bool {
     !json && !once && crate::sys::stdio_interactive()
 }
@@ -88,7 +188,7 @@ pub async fn run(
     focus: Option<String>,
 ) -> Result<(), String> {
     let mut ctl = Controller::start(home, interval_ms, session, cwd, focus);
-    let _guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
+    let guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout())).map_err(|e| e.to_string())?;
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -107,14 +207,14 @@ pub async fn run(
         }
     });
 
-    loop {
+    'frames: loop {
         terminal.draw(|f| ui::draw(f, ctl.state_mut())).map_err(|e| e.to_string())?;
         tokio::select! {
             () = ctl.wait() => {}
             Some(ev) = ev_rx.recv() => {
                 if let Some(input) = Input::from_event(ev) {
                     if ctl.input(input).await? {
-                        break;
+                        break 'frames;
                     }
                 }
             }
@@ -122,12 +222,17 @@ pub async fn run(
         while let Ok(ev) = ev_rx.try_recv() {
             if let Some(input) = Input::from_event(ev) {
                 if ctl.input(input).await? {
-                    return Ok(());
+                    break 'frames;
                 }
             }
         }
         ctl.settle();
     }
+    // The screen goes back first: these lines are for the terminal the
+    // program was started from.
+    drop(terminal);
+    drop(guard);
+    say_unsaid(&ctl, &mut io::stderr());
     Ok(())
 }
 
@@ -571,7 +676,8 @@ async fn handle_key(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<
         return Ok(true);
     }
     if state.confirm_stop.is_some() {
-        return handle_confirm(state, key, home).await;
+        handle_confirm(state, key);
+        return Ok(false);
     }
     if state.filter_editing {
         return Ok(handle_filter(state, key));
@@ -588,22 +694,17 @@ async fn handle_key(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<
     handle_main(state, key, home).await
 }
 
-async fn handle_confirm(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<bool, String> {
+fn handle_confirm(state: &mut TopState, key: KeyEvent) {
     match key.code {
         KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-            let id = state.confirm_stop.take().unwrap();
-            match stop_task(home, &id).await {
-                Ok(()) => state.message = Some(format!("stopped {id}")),
-                Err(e) => state.message = Some(e),
-            }
-            state.want_refresh = true;
+            let task_id = state.confirm_stop.take().unwrap();
+            state.ask(Ask::Stop { task_id });
         }
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
             state.confirm_stop = None;
         }
         _ => {}
     }
-    Ok(false)
 }
 
 fn handle_mouse(state: &mut TopState, ev: MouseEvent) {
@@ -1004,7 +1105,8 @@ fn handle_live_keys(state: &mut TopState, key: KeyEvent) -> bool {
 
 async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<bool, String> {
     // A status message lasts until the next key; the key may set a new one.
-    state.message = None;
+    // A request that is still with the daemon says so until it ends.
+    state.message = state.in_progress();
     if (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X')))
         || key.code == KeyCode::F(9)
     {
@@ -1040,22 +1142,10 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
                 state.move_sel(1);
             }
         }
-        KeyCode::Char('r') if state.tab == Tab::Network => {
-            // Ok or Err, it is the line to show: what was asked, or why not.
-            let msg = client::reconnect_messaging(home).await.unwrap_or_else(|why| why);
-            state.message = Some(msg);
-            state.want_refresh = true;
-        }
-        KeyCode::Char('R') if state.tab == Tab::Network => {
-            let msg = match client::reload_messaging(home).await {
-                Ok(Some(res)) if res.error.is_empty() => format!("reloaded ({})", res.state),
-                Ok(Some(res)) => format!("reload error: {}", res.error),
-                Ok(None) => "daemon is not running".to_string(),
-                Err(e) => format!("reload failed: {e}"),
-            };
-            state.message = Some(msg);
-            state.want_refresh = true;
-        }
+        // The keys that ask the daemon for something leave the request to
+        // the controller (`Ask`, `AskJob`): none of them waits here.
+        KeyCode::Char('r') if state.tab == Tab::Network => state.ask(Ask::Reconnect),
+        KeyCode::Char('R') if state.tab == Tab::Network => state.ask(Ask::Reload),
         KeyCode::Char('c') if state.tab == Tab::Network => {
             if let Some(net) = &state.network {
                 let devices = crate::intercom::mesh::devices::devices(&net.peers);
@@ -1125,63 +1215,48 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
         KeyCode::Char('+') | KeyCode::Char('=') => state.bump_interval(true),
         KeyCode::Char('-') => state.bump_interval(false),
         KeyCode::Char('?') => state.help = true,
-        KeyCode::Char('[') => {
-            match adjust_max_load(home, false).await {
-                Ok(msg) => state.message = Some(msg),
+        KeyCode::Char('[') | KeyCode::Char(']') => {
+            match save_max_load(home, key.code == KeyCode::Char(']')) {
+                Ok(saved) => {
+                    state.ask(Ask::MaxLoad);
+                    state.message = Some(saved);
+                }
                 Err(e) => state.message = Some(e),
             }
             state.want_refresh = true;
         }
-        KeyCode::Char(']') => {
-            match adjust_max_load(home, true).await {
-                Ok(msg) => state.message = Some(msg),
-                Err(e) => state.message = Some(e),
+        KeyCode::Char('N') => match state.selected.clone() {
+            Some(task_id) => {
+                let queued = state.nodes.get(&task_id).is_some_and(|n| n.status == "queued(load)");
+                state.ask(Ask::Nice { task_id, queued });
             }
-            state.want_refresh = true;
-        }
-        KeyCode::Char('N') => {
-            match nice_or_admit(state, home).await {
-                Ok(msg) => state.message = Some(msg),
-                Err(e) => state.message = Some(e),
-            }
-            state.want_refresh = true;
-        }
+            None => state.message = Some("select a running or queued shell".into()),
+        },
         _ => {}
     }
     Ok(false)
 }
 
-async fn adjust_max_load(home: &Path, up: bool) -> Result<String, String> {
+/// Saves the next step of `maxLoad` and returns the line that shows it.
+fn save_max_load(home: &Path, up: bool) -> Result<String, String> {
     let ncpu = crate::load::ncpu();
     let current = crate::load::max_load(home).map_err(|e| e.to_string())?;
     let next = crate::load::step_max_load(current, ncpu, up);
     crate::load::set_max_load(home, next).map_err(|e| e.to_string())?;
-    if let Ok(mut conn) = client::connect_existing(home, &HelloMode::Cli).await {
-        let _: Result<UnitOk, String> = conn.roundtrip(RequestKind::CapacityChanged).await;
-    }
     Ok(format!("maxLoad {}", next.display()))
 }
 
-async fn nice_or_admit(state: &TopState, home: &Path) -> Result<String, String> {
-    let Some(id) = state.selected.clone() else {
-        return Err("select a running or queued shell".into());
-    };
-    let queued = state.nodes.get(&id).is_some_and(|n| n.status == "queued(load)");
-    let stop = async {
-        let mut conn = client::connect_existing(home, &HelloMode::Cli)
-            .await
-            .map_err(|_| "pi-famulus is not running".to_string())?;
-        if queued {
-            let _: UnitOk = conn.roundtrip(RequestKind::AdmitQueued { task_id: id.clone() }).await?;
-            Ok(format!("admitted {id}"))
-        } else {
-            let _: UnitOk = conn.roundtrip(RequestKind::ReniceTask { task_id: id.clone() }).await?;
-            Ok(format!("reniced {id}"))
-        }
-    };
-    tokio::time::timeout(STOP_TIMEOUT, stop)
+async fn nice_or_admit(home: &Path, id: &str, queued: bool) -> Result<String, String> {
+    let mut conn = client::connect_existing(home, &HelloMode::Cli)
         .await
-        .unwrap_or_else(|_| Err(format!("{id}: pi-famulus did not answer")))
+        .map_err(|_| "pi-famulus is not running".to_string())?;
+    if queued {
+        let _: UnitOk = conn.roundtrip(RequestKind::AdmitQueued { task_id: id.to_string() }).await?;
+        Ok(format!("admitted {id}"))
+    } else {
+        let _: UnitOk = conn.roundtrip(RequestKind::ReniceTask { task_id: id.to_string() }).await?;
+        Ok(format!("reniced {id}"))
+    }
 }
 
 fn request_stop(state: &mut TopState) {
@@ -1201,26 +1276,17 @@ fn request_stop(state: &mut TopState) {
     }
 }
 
-/// The stop runs on the UI loop, so a daemon that never answers must not
-/// freeze keys and drawing: give up after a few seconds.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
 async fn stop_task(home: &Path, task_id: &str) -> Result<(), String> {
-    let stop = async {
-        let mut conn = client::connect_existing(home, &HelloMode::Cli)
-            .await
-            .map_err(|_| "pi-famulus is not running".to_string())?;
-        let _: UnitOk = conn
-            .roundtrip(RequestKind::Stop {
-                task_id: task_id.to_string(),
-                reason: Some("tui".into()),
-            })
-            .await?;
-        Ok(())
-    };
-    tokio::time::timeout(STOP_TIMEOUT, stop)
+    let mut conn = client::connect_existing(home, &HelloMode::Cli)
         .await
-        .unwrap_or_else(|_| Err(format!("stop {task_id}: pi-famulus did not answer")))
+        .map_err(|_| "pi-famulus is not running".to_string())?;
+    let _: UnitOk = conn
+        .roundtrip(RequestKind::Stop {
+            task_id: task_id.to_string(),
+            reason: Some("tui".into()),
+        })
+        .await?;
+    Ok(())
 }
 
 struct TerminalGuard;
@@ -1423,11 +1489,747 @@ mod tests {
         let mut state = TopState::new(1_000, None, None);
         state.set_tab(Tab::Network);
         assert!(!handle_key(&mut state, key(KeyCode::Char('r')), &home).await.unwrap());
+        // The controller sends what the key asked for and shows the answer
+        // (`settle`, `wait`). Its collector and lease are left out here:
+        // they have their own reasons to look at the home.
+        assert_eq!(state.asks, [Ask::Reconnect]);
+        let mut job = AskJob::start(&home, Ask::Reconnect);
+        let ended = (&mut job.task).await;
+        let unsaid = job.finish(&mut state, ended);
+        assert!(state.asks.is_empty());
+        assert_eq!(
+            unsaid.as_deref(),
+            Some("reconnect: pi-famulus daemon is not running; start it with 'pi-famulus serve'"),
+            "what a frontend that is quitting says of it"
+        );
         assert_eq!(
             state.message.as_deref(),
             Some("pi-famulus daemon is not running; start it with 'pi-famulus serve'")
         );
         assert!(!home.exists(), "the key created a home or started a daemon");
+    }
+
+    /// The keys of the main view that ask the daemon for something, against
+    /// a manager on the home's socket and driven as a frontend drives the
+    /// controller. Unix: the tests bind that socket the way a manager does
+    /// there.
+    #[cfg(unix)]
+    mod daemon_keys {
+        use super::*;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        /// What a manager has to answer before a key's request is sent.
+        const HELLO: &[&str] = &["hello", "network_status"];
+        /// The requests the keys send.
+        const ASKED: &[&str] = &[
+            "messaging_reconnect",
+            "reload_messaging",
+            "capacity_changed",
+            "renice_task",
+            "admit_queued",
+            "stop",
+        ];
+        const ALL: &[&str] = &[
+            "hello",
+            "network_status",
+            "messaging_reconnect",
+            "reload_messaging",
+            "capacity_changed",
+            "renice_task",
+            "admit_queued",
+            "stop",
+        ];
+
+        /// A manager that answers the requests whose type is in `answers` (a
+        /// reconnect with `refusal`, if there is one) and reads every other
+        /// request without answering it, as one that has stopped working does.
+        struct Manager {
+            home: std::path::PathBuf,
+            /// How many requests of each type it has read.
+            read: Arc<Mutex<HashMap<String, usize>>>,
+            /// Connections that carried a key's request and have closed since.
+            hung_up: Arc<AtomicUsize>,
+            /// Lets the answer to one request of a `held` type go out.
+            release: Arc<tokio::sync::Notify>,
+            serving: tokio::task::JoinHandle<()>,
+        }
+
+        /// One peer waiting to be dialled again and a relay link that retries.
+        fn network() -> crate::proto::NetworkStatusOk {
+            crate::proto::NetworkStatusOk {
+                peers: vec![crate::proto::PeerDetailStatus {
+                    fingerprint: "aa".into(),
+                    address: "10.0.0.2:7447".into(),
+                    state: "backoff".into(),
+                    ..Default::default()
+                }],
+                relay: Some(crate::proto::RelayDetailStatus {
+                    url: "wss://relay.example/relay/v1".into(),
+                    state: "retrying".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
+
+        impl Manager {
+            async fn start(tag: &str, answers: &'static [&'static str], refusal: Option<&'static str>) -> Manager {
+                Manager::holding(tag, answers, refusal, &[]).await
+            }
+
+            /// `start`, with the answers to requests of the `held` types kept
+            /// back until `release` lets one go.
+            async fn holding(
+                tag: &str,
+                answers: &'static [&'static str],
+                refusal: Option<&'static str>,
+                held: &'static [&'static str],
+            ) -> Manager {
+                static HOMES: AtomicUsize = AtomicUsize::new(0);
+                let home = std::env::temp_dir().join(format!(
+                    "pft-{tag}{}-{}",
+                    HOMES.fetch_add(1, Ordering::SeqCst),
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&home).unwrap();
+                let listener = crate::ipc::bind(&home).await.unwrap();
+                let (read, hung_up) = (Arc::new(Mutex::new(HashMap::new())), Arc::new(AtomicUsize::new(0)));
+                let release = Arc::new(tokio::sync::Notify::new());
+                let shared = (read.clone(), hung_up.clone(), release.clone());
+                let serving = tokio::spawn(async move {
+                    while let Ok(stream) = listener.accept().await {
+                        let (read, hung_up, release) = shared.clone();
+                        tokio::spawn(async move {
+                            let (mut rd, mut wr) = tokio::io::split(stream);
+                            let mut asked = false;
+                            while let Ok(Some(frame)) = crate::proto::read_frame(&mut rd).await {
+                                let request: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                                let kind = request["type"].as_str().unwrap_or_default();
+                                *read.lock().unwrap().entry(kind.to_string()).or_default() += 1;
+                                asked |= ASKED.contains(&kind);
+                                if !answers.contains(&kind) {
+                                    continue;
+                                }
+                                if held.contains(&kind) {
+                                    release.notified().await;
+                                }
+                                let mut answer = match (kind, refusal) {
+                                    ("hello", _) => serde_json::json!({
+                                        "version": "test", "pid": 1, "started_at": 0, "protocol": crate::proto::PROTOCOL,
+                                    }),
+                                    ("network_status", _) => serde_json::to_value(network()).unwrap(),
+                                    ("messaging_reconnect", Some(why)) => serde_json::json!({
+                                        "error": {"code": "E_INTERCOM_DISABLED", "message": why},
+                                    }),
+                                    ("reload_messaging", _) => serde_json::json!({"state": "active"}),
+                                    _ => serde_json::json!({}),
+                                };
+                                let ok = answer.get("error").is_none();
+                                answer["v"] = crate::proto::PROTO_VERSION.into();
+                                answer["id"] = request["id"].clone();
+                                answer["ok"] = ok.into();
+                                if crate::proto::write_frame(&mut wr, &crate::proto::encode(&answer)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if asked {
+                                hung_up.fetch_add(1, Ordering::SeqCst);
+                            }
+                        });
+                    }
+                });
+                Manager { home, read, hung_up, release, serving }
+            }
+
+            /// How many requests of type `kind` it has read.
+            fn read(&self, kind: &str) -> usize {
+                self.read.lock().unwrap().get(kind).copied().unwrap_or(0)
+            }
+
+            /// Waits until a connection that carried a key's request closes.
+            async fn hangs_up(&self) {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while self.hung_up.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the request outlived the frontend that sent it");
+            }
+        }
+
+        impl Drop for Manager {
+            fn drop(&mut self) {
+                self.serving.abort();
+                // A frontend that was just dropped may still be reading the
+                // home on a blocking thread, and `lifecycle::lock_held`
+                // there creates `manager.lock`: a file that appears while
+                // the home is being removed keeps it. Nothing brings the
+                // home back once it is gone.
+                for _ in 0..400 {
+                    let _ = std::fs::remove_dir_all(&self.home);
+                    if !self.home.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        /// A key that asks the daemon for something.
+        struct Asking {
+            /// Names the fixture's home: short, it is part of a socket path.
+            tag: &'static str,
+            /// Puts the view where the key applies.
+            prepare: fn(&mut TopState),
+            code: KeyCode,
+            /// The request the key sends.
+            request: &'static str,
+            /// What the footer says while the request is out.
+            out: &'static str,
+            /// The line once the daemon has answered.
+            done: fn(&Path) -> String,
+            /// How many seconds it is given, and the line when they are over.
+            bound: u64,
+            late: &'static str,
+            /// What quitting says of it when it is still out two seconds
+            /// later, if quitting waits for it at all.
+            left: Option<&'static str>,
+        }
+
+        const RECONNECT: Asking = Asking {
+            tag: "rc",
+            prepare: |state| state.set_tab(Tab::Network),
+            code: KeyCode::Char('r'),
+            request: "messaging_reconnect",
+            out: "reconnecting…",
+            done: |_| "reconnect requested for 1 mesh peer (0 connected) and the relay (retrying)".into(),
+            bound: 10,
+            late: "reconnect: no answer within 10s; the mesh peers and the relay may not have been dialled",
+            left: Some(
+                "reconnect: no answer from the daemon before quitting; \
+                 the mesh peers and the relay may not have been dialled",
+            ),
+        };
+        /// The daemon stops the bridge and starts it again before it
+        /// answers: this one is given 30s.
+        const RELOAD: Asking = Asking {
+            tag: "rl",
+            prepare: |state| state.set_tab(Tab::Network),
+            code: KeyCode::Char('R'),
+            request: "reload_messaging",
+            out: "reloading messaging…",
+            done: |_| "reloaded (active)".into(),
+            bound: 30,
+            late: "reload: no answer within 30s; messaging may not have been reloaded",
+            left: Some("reload: no answer from the daemon before quitting; messaging may not have been reloaded"),
+        };
+        /// `]` saves the setting itself and shows it at once. What it asks
+        /// the daemon is to look at its queue now, which the daemon does by
+        /// itself anyway: nothing is lost when that is dropped.
+        const MAX_LOAD: Asking = Asking {
+            tag: "ml",
+            prepare: |_| {},
+            code: KeyCode::Char(']'),
+            request: "capacity_changed",
+            out: "telling the daemon about maxLoad…",
+            done: |home| format!("maxLoad {}", crate::load::max_load(home).unwrap().display()),
+            bound: 10,
+            late: "maxLoad is saved; the daemon did not answer within 10s",
+            left: None,
+        };
+        const RENICE: Asking = Asking {
+            tag: "rn",
+            prepare: |state| state.selected = Some("sh_1".into()),
+            code: KeyCode::Char('N'),
+            request: "renice_task",
+            out: "renicing sh_1…",
+            done: |_| "reniced sh_1".into(),
+            bound: 10,
+            late: "renice sh_1: no answer within 10s; it may not have been reniced",
+            left: Some("renice sh_1: no answer from the daemon before quitting; it may not have been reniced"),
+        };
+        /// `N` on a shell that waits for load.
+        const ADMIT: Asking = Asking {
+            tag: "ad",
+            prepare: |state| {
+                let queued = crate::top::model::Node {
+                    id: "sh_1".into(),
+                    kind: NodeKind::Task,
+                    session_id: String::new(),
+                    parent: None,
+                    label: String::new(),
+                    extra: String::new(),
+                    title: String::new(),
+                    status: "queued(load)".into(),
+                    reason: None,
+                    work_kind: None,
+                    cwd: None,
+                    exit: None,
+                    metrics: Default::default(),
+                    children: Vec::new(),
+                };
+                state.nodes.insert("sh_1".into(), queued);
+                state.selected = Some("sh_1".into());
+            },
+            code: KeyCode::Char('N'),
+            request: "admit_queued",
+            out: "admitting sh_1…",
+            done: |_| "admitted sh_1".into(),
+            bound: 10,
+            late: "admit sh_1: no answer within 10s; it may not have been admitted",
+            left: Some("admit sh_1: no answer from the daemon before quitting; it may not have been admitted"),
+        };
+        /// `y` at the stop prompt.
+        const STOP: Asking = Asking {
+            tag: "st",
+            prepare: |state| state.confirm_stop = Some("sh_1".into()),
+            code: KeyCode::Char('y'),
+            request: "stop",
+            out: "stopping sh_1…",
+            done: |_| "stopped sh_1".into(),
+            bound: 10,
+            late: "stop sh_1: no answer within 10s; it may not have been stopped",
+            left: Some("stop sh_1: no answer from the daemon before quitting; it may not have been stopped"),
+        };
+
+        /// Hands the key to the controller, which must take it without
+        /// waiting for the daemon. True when the key quits.
+        async fn key_now(ctl: &mut Controller, code: KeyCode) -> bool {
+            tokio::time::timeout(Duration::from_secs(2), ctl.input(Input::Key(key(code))))
+                .await
+                .unwrap_or_else(|_| panic!("{code:?} waited for the daemon"))
+                .unwrap()
+        }
+
+        /// `q`, which may wait for the daemon, but not for long. The limit
+        /// is well above that wait, so that a slow host does not fail it.
+        async fn quit(ctl: &mut Controller) {
+            let quit = tokio::time::timeout(Duration::from_secs(20), ctl.input(Input::Key(key(KeyCode::Char('q')))))
+                .await
+                .expect("quitting took more than 20s")
+                .unwrap();
+            assert!(quit);
+        }
+
+        /// What `top` prints once it has quit and the screen is back.
+        fn said(ctl: &Controller) -> String {
+            let mut said = Vec::new();
+            say_unsaid(ctl, &mut said);
+            String::from_utf8(said).unwrap()
+        }
+
+        /// Presses the key of `asking` where it applies.
+        async fn press(ctl: &mut Controller, asking: &Asking) {
+            (asking.prepare)(ctl.state_mut());
+            assert!(!key_now(ctl, asking.code).await);
+        }
+
+        /// What a frontend does between two frames, until `done` or `limit`:
+        /// start what the keys asked for, then wait for the next change.
+        async fn frames(ctl: &mut Controller, limit: Duration, done: impl Fn(&TopState) -> bool) -> bool {
+            let end = tokio::time::Instant::now() + limit;
+            loop {
+                ctl.settle();
+                if done(ctl.state()) {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= end {
+                    return false;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(20), ctl.wait()).await;
+            }
+        }
+
+        /// A frontend on `manager`'s home that has sent the request of `asking`.
+        async fn asked(manager: &Manager, asking: &Asking) -> Controller {
+            let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+            press(&mut ctl, asking).await;
+            assert!(
+                frames(&mut ctl, Duration::from_secs(10), |_| manager.read(asking.request) == 1).await,
+                "the request was not sent"
+            );
+            ctl
+        }
+
+        /// The bottom line of the frame a 100x24 frontend draws now.
+        fn footer(ctl: &mut Controller) -> String {
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+            term.draw(|f| ui::draw(f, ctl.state_mut())).unwrap();
+            let buf = term.backend().buffer();
+            (0..100).map(|x| buf[(x, 23)].symbol()).collect()
+        }
+
+        /// These keys used to wait for the daemon's answers on the loop that
+        /// draws and reads keys, up to 30s for each answer. Until then
+        /// nothing was drawn, and every key pressed meanwhile, `q` and
+        /// ctrl-c included, waited behind it. Here the manager takes the
+        /// request and never answers it.
+        async fn leaves_the_screen_alive(asking: &Asking) {
+            let manager = Manager::start(asking.tag, HELLO, None).await;
+            let mut ctl = asked(&manager, asking).await;
+            // Other keys are taken while the request is out.
+            assert!(!key_now(&mut ctl, KeyCode::Char('2')).await);
+            assert_eq!(ctl.state().tab, Tab::Agents);
+            // A second press sends nothing while the first is out.
+            press(&mut ctl, asking).await;
+            assert!(
+                !frames(&mut ctl, Duration::from_millis(300), |_| manager.read(asking.request) > 1).await,
+                "a second request was sent while the first was out"
+            );
+        }
+
+        /// The footer says that a request is out for as long as it is, also
+        /// when the message that said so is gone. Here the filter prompt
+        /// clears it; a tick error, a live session's message and the stop
+        /// prompt replace it the same way.
+        async fn stays_in_the_footer(asking: &Asking) {
+            let manager = Manager::start(asking.tag, HELLO, None).await;
+            let mut ctl = asked(&manager, asking).await;
+            for code in [KeyCode::Char('/'), KeyCode::Esc] {
+                assert!(!key_now(&mut ctl, code).await);
+            }
+            assert_eq!(ctl.state().message, None, "the filter prompt clears the message");
+            assert!(footer(&mut ctl).contains(asking.out), "{}", footer(&mut ctl));
+        }
+
+        /// The request ends with its line, which lasts until the next key as
+        /// every message does. After that the key asks again.
+        async fn ends_with_its_line(asking: &Asking) {
+            let manager = Manager::start(asking.tag, ALL, None).await;
+            let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+            for sent in 1..=2 {
+                press(&mut ctl, asking).await;
+                let line = (asking.done)(&manager.home);
+                let said = |state: &TopState| {
+                    state.message.as_deref() == Some(line.as_str()) && manager.read(asking.request) == sent
+                };
+                assert!(
+                    frames(&mut ctl, Duration::from_secs(10), said).await,
+                    "{:?} after {} requests",
+                    ctl.state().message,
+                    manager.read(asking.request)
+                );
+                assert!(!key_now(&mut ctl, KeyCode::Down).await);
+                assert!(
+                    frames(&mut ctl, Duration::from_secs(2), |state| state.message.is_none()).await,
+                    "{:?}",
+                    ctl.state().message
+                );
+            }
+            assert!(ctl.state().asks.is_empty(), "{:?}", ctl.state().asks);
+        }
+
+        /// A manager that answers nothing at all, not even the hello: the
+        /// request is given up when its time is over, and the line says
+        /// after how long. The daemon never read the request: the line may
+        /// not say that it will still be done.
+        async fn is_given_up_when_never_answered(asking: &Asking) {
+            let manager = Manager::start(asking.tag, &[], None).await;
+            let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+            press(&mut ctl, asking).await;
+            let began = tokio::time::Instant::now();
+            let late = |state: &TopState| state.message.as_deref() == Some(asking.late);
+            assert!(
+                frames(&mut ctl, Duration::from_secs(60), late).await,
+                "after 60s: {:?}",
+                ctl.state().message
+            );
+            let (waited, bound) = (began.elapsed(), Duration::from_secs(asking.bound));
+            assert!(waited >= bound && waited < bound + Duration::from_secs(1), "{waited:?}");
+            assert!(ctl.state().asks.is_empty(), "{:?}", ctl.state().asks);
+        }
+
+        /// A request asked for just before quitting is still sent. A
+        /// frontend reads keys in batches: `y` at the stop prompt and `q`,
+        /// read together, used to end it before the stop had gone out, and
+        /// so did a `q` right after the request's job was started.
+        async fn is_sent_before_quitting(asking: &Asking) {
+            for started in [false, true] {
+                let manager = Manager::start(asking.tag, ALL, None).await;
+                let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+                press(&mut ctl, asking).await;
+                if started {
+                    ctl.settle();
+                }
+                quit(&mut ctl).await;
+                assert_eq!(said(&ctl), "", "a request that went well leaves nothing to say");
+                // As `run` does next: no frame is drawn, the controller goes.
+                drop(ctl);
+                if asking.left.is_some() {
+                    assert_eq!(manager.read(asking.request), 1, "job started before `q`: {started}");
+                }
+            }
+        }
+
+        /// Quitting waits for the daemon's answer, but not for long: a
+        /// daemon that does not answer keeps the user for two seconds. Then
+        /// the request is given up, and that is said once the screen is back.
+        async fn is_given_up_two_seconds_after_quitting(asking: &Asking) {
+            let manager = Manager::start(asking.tag, HELLO, None).await;
+            let mut ctl = asked(&manager, asking).await;
+            let began = tokio::time::Instant::now();
+            quit(&mut ctl).await;
+            let waited = began.elapsed();
+            match asking.left {
+                Some(left) => {
+                    assert!(
+                        waited >= Duration::from_secs(2) && waited < Duration::from_millis(2_100),
+                        "{waited:?}"
+                    );
+                    assert_eq!(said(&ctl), format!("pi-famulus: {left}\n"));
+                }
+                // Nothing is lost with this one: no wait, and nothing to say.
+                None => {
+                    assert!(waited < Duration::from_millis(100), "{waited:?}");
+                    assert_eq!(said(&ctl), "");
+                }
+            }
+            // The frontend goes, and the request with it: the manager sees
+            // its connection close.
+            drop(ctl);
+            manager.hangs_up().await;
+        }
+
+        /// A request whose own time runs out while quitting waits for it has
+        /// ended, and not well: no frame is left to say so, and silence
+        /// after a quit would read as done. Here `q` comes a second before
+        /// the time is over.
+        async fn says_so_when_its_time_ends_while_quitting(asking: &Asking) {
+            let manager = Manager::start(asking.tag, HELLO, None).await;
+            let mut ctl = asked(&manager, asking).await;
+            tokio::time::sleep(Duration::from_secs(asking.bound - 1)).await;
+            let began = tokio::time::Instant::now();
+            quit(&mut ctl).await;
+            let waited = began.elapsed();
+            match asking.left {
+                Some(_) => {
+                    assert!(waited <= Duration::from_secs(1), "{waited:?}");
+                    assert_eq!(said(&ctl), format!("pi-famulus: {}\n", asking.late));
+                }
+                None => {
+                    assert!(waited < Duration::from_millis(100), "{waited:?}");
+                    assert_eq!(said(&ctl), "");
+                }
+            }
+        }
+
+        macro_rules! keys {
+            ($($key:ident: $asking:ident,)*) => {$(
+                mod $key {
+                    use super::*;
+
+                    #[tokio::test]
+                    async fn leaves_the_screen_alive() {
+                        super::leaves_the_screen_alive(&$asking).await
+                    }
+
+                    #[tokio::test]
+                    async fn stays_in_the_footer() {
+                        super::stays_in_the_footer(&$asking).await
+                    }
+
+                    #[tokio::test]
+                    async fn ends_with_its_line() {
+                        super::ends_with_its_line(&$asking).await
+                    }
+
+                    #[tokio::test(start_paused = true)]
+                    async fn is_given_up_when_never_answered() {
+                        super::is_given_up_when_never_answered(&$asking).await
+                    }
+
+                    #[tokio::test]
+                    async fn is_sent_before_quitting() {
+                        super::is_sent_before_quitting(&$asking).await
+                    }
+
+                    #[tokio::test(start_paused = true)]
+                    async fn is_given_up_two_seconds_after_quitting() {
+                        super::is_given_up_two_seconds_after_quitting(&$asking).await
+                    }
+
+                    #[tokio::test(start_paused = true)]
+                    async fn says_so_when_its_time_ends_while_quitting() {
+                        super::says_so_when_its_time_ends_while_quitting(&$asking).await
+                    }
+                }
+            )*};
+        }
+        keys! {
+            reconnect: RECONNECT,
+            reload: RELOAD,
+            max_load: MAX_LOAD,
+            renice: RENICE,
+            admit: ADMIT,
+            stop: STOP,
+        }
+
+        /// Two different requests out at once: each ends by itself, the line
+        /// of the one that ends later takes the place of the earlier line,
+        /// and nothing is left out.
+        #[tokio::test]
+        async fn two_requests_out_at_once_end_one_after_the_other() {
+            let manager = Manager::holding("two", ALL, None, &["stop"]).await;
+            let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+            press(&mut ctl, &RELOAD).await;
+            press(&mut ctl, &STOP).await;
+            let stop = Ask::Stop { task_id: "sh_1".into() };
+            assert_eq!(ctl.state().asks, [Ask::Reload, stop.clone()]);
+            // The reload is answered while the stop is still out.
+            let reloaded = |state: &TopState| {
+                state.message.as_deref() == Some("reloaded (active)") && manager.read("stop") == 1
+            };
+            assert!(frames(&mut ctl, Duration::from_secs(10), reloaded).await, "{:?}", ctl.state().message);
+            assert_eq!(ctl.state().asks, [stop]);
+            assert!(!key_now(&mut ctl, KeyCode::Down).await);
+            assert_eq!(ctl.state().message.as_deref(), Some("stopping sh_1…"), "what is still out");
+            manager.release.notify_one();
+            let stopped = |state: &TopState| state.message.as_deref() == Some("stopped sh_1");
+            assert!(frames(&mut ctl, Duration::from_secs(10), stopped).await, "{:?}", ctl.state().message);
+            assert!(ctl.state().asks.is_empty(), "{:?}", ctl.state().asks);
+            assert_eq!((manager.read("reload_messaging"), manager.read("stop")), (1, 1));
+        }
+
+        /// A request that ends badly while quitting waits for it is said
+        /// once the screen is back, with the request's name where the line
+        /// has none: `r` and `q` with a daemon that refuses, `y` and `q`
+        /// and `R` and `q` with nothing listening.
+        #[tokio::test]
+        async fn a_request_that_ends_badly_while_quitting_says_so() {
+            let refusing = Manager::start("bad", ALL, Some("mesh is inactive; there is nothing to reconnect")).await;
+            let mut ctl = Controller::start(&refusing.home, 1_000, None, None, None);
+            press(&mut ctl, &RECONNECT).await;
+            quit(&mut ctl).await;
+            assert_eq!(
+                said(&ctl),
+                "pi-famulus: cannot reconnect: mesh is inactive; there is nothing to reconnect\n"
+            );
+            drop(ctl);
+            // A home that does not exist: nothing listens, nothing is made.
+            let nowhere = std::env::temp_dir().join(format!("pft-nowhere-{}", std::process::id()));
+            for (asking, line) in [
+                (&STOP, "pi-famulus: stop sh_1: pi-famulus is not running\n"),
+                (&RELOAD, "pi-famulus: reload: daemon is not running\n"),
+            ] {
+                let mut ctl = Controller::start(&nowhere, 1_000, None, None, None);
+                press(&mut ctl, asking).await;
+                quit(&mut ctl).await;
+                assert_eq!(said(&ctl), line);
+            }
+            assert!(!nowhere.exists());
+        }
+
+        /// A request that ends badly between two frames is said at a quit
+        /// that comes before the next one. `y` at the stop prompt with
+        /// nothing listening, then `q` a moment later: the stop's job ends
+        /// while the frame is drawn, the frontend takes its line, and `q`
+        /// is the next key it reads, before any frame has shown the line.
+        /// The stop was never sent, and nothing said so. Once a frame has
+        /// shown the line, quitting has nothing to add.
+        #[tokio::test]
+        async fn a_request_that_ended_badly_since_the_last_frame_is_said_at_quit() {
+            let nowhere = std::env::temp_dir().join(format!("pft-nowhere-{}", std::process::id()));
+            for shown in [false, true] {
+                let mut ctl = Controller::start(&nowhere, 1_000, None, None, None);
+                press(&mut ctl, &STOP).await;
+                ctl.settle();
+                while !ctl.state().asks.is_empty() {
+                    tokio::time::timeout(Duration::from_secs(10), ctl.wait())
+                        .await
+                        .expect("the stop did not end");
+                }
+                assert_eq!(ctl.state().message.as_deref(), Some("pi-famulus is not running"));
+                if shown {
+                    // The loop's next turn: `settle`, then the frame.
+                    ctl.settle();
+                    assert!(footer(&mut ctl).contains("pi-famulus is not running"), "{}", footer(&mut ctl));
+                }
+                quit(&mut ctl).await;
+                let line = if shown { "" } else { "pi-famulus: stop sh_1: pi-famulus is not running\n" };
+                assert_eq!(said(&ctl), line, "a frame showed the line: {shown}");
+            }
+        }
+
+        /// The `maxLoad` nudge loses nothing and says nothing at a quit,
+        /// also when its time ends while quitting waits for another
+        /// request. The daemon here takes connections and answers nothing:
+        /// `]`, nine seconds later `y` at the stop prompt and `q`.
+        #[tokio::test(start_paused = true)]
+        async fn the_max_load_nudge_says_nothing_at_a_quit_that_waits_for_another_request() {
+            let manager = Manager::start("nd", &[], None).await;
+            let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+            press(&mut ctl, &MAX_LOAD).await;
+            ctl.settle();
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            press(&mut ctl, &STOP).await;
+            quit(&mut ctl).await;
+            assert_eq!(
+                said(&ctl),
+                "pi-famulus: stop sh_1: no answer from the daemon before quitting; it may not have been stopped\n"
+            );
+        }
+
+        /// `N` that could not be asked for has not gone well, for a running
+        /// shell and for one that waits for load: the footer says why, as
+        /// before, and so does a quit that comes before any frame.
+        #[tokio::test]
+        async fn a_renice_or_an_admit_that_fails_is_a_bad_outcome() {
+            let nowhere = std::env::temp_dir().join(format!("pft-nowhere-{}", std::process::id()));
+            for (asking, name) in [(&RENICE, "renice sh_1"), (&ADMIT, "admit sh_1")] {
+                let mut ctl = Controller::start(&nowhere, 1_000, None, None, None);
+                press(&mut ctl, asking).await;
+                let failed = |state: &TopState| state.message.as_deref() == Some("pi-famulus is not running");
+                assert!(
+                    frames(&mut ctl, Duration::from_secs(10), failed).await,
+                    "{name}: {:?}",
+                    ctl.state().message
+                );
+                assert!(footer(&mut ctl).contains("pi-famulus is not running"), "{name}: {}", footer(&mut ctl));
+                drop(ctl);
+
+                let mut ctl = Controller::start(&nowhere, 1_000, None, None, None);
+                press(&mut ctl, asking).await;
+                quit(&mut ctl).await;
+                assert_eq!(said(&ctl), format!("pi-famulus: {name}: pi-famulus is not running\n"));
+            }
+        }
+
+        /// A reconnect the daemon refuses ends with why.
+        #[tokio::test]
+        async fn a_refused_reconnect_ends_with_the_reason() {
+            let refusing = Manager::start("no", ALL, Some("mesh is inactive; there is nothing to reconnect")).await;
+            let mut ctl = Controller::start(&refusing.home, 1_000, None, None, None);
+            press(&mut ctl, &RECONNECT).await;
+            let why = "cannot reconnect: mesh is inactive; there is nothing to reconnect";
+            assert!(
+                frames(&mut ctl, Duration::from_secs(10), |state| state.message.as_deref() == Some(why)).await,
+                "{:?}",
+                ctl.state().message
+            );
+        }
+    }
+
+    /// A request whose task did not run to its end is named in the line
+    /// that says so.
+    #[tokio::test]
+    async fn a_request_whose_task_fails_is_named() {
+        let mut state = TopState::new(1_000, None, None);
+        let ask = Ask::Stop { task_id: "sh_1".into() };
+        state.ask(ask.clone());
+        let mut job = AskJob { ask, task: tokio::spawn(std::future::pending()) };
+        job.task.abort();
+        let ended = (&mut job.task).await;
+        let unsaid = job.finish(&mut state, ended);
+        assert!(
+            state.message.as_deref().is_some_and(|line| line.starts_with("stop sh_1 failed: ")),
+            "{:?}",
+            state.message
+        );
+        assert_eq!(unsaid, state.message, "it did not go well: a frontend that is quitting says it too");
+        assert!(state.asks.is_empty());
     }
 
     #[tokio::test]
