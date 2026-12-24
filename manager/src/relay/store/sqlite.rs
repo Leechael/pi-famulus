@@ -53,9 +53,15 @@ fn database_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(sidecar)
 }
 
+/// Makes the WAL and shared-memory files private, and returns the
+/// descriptors it did that through. SQLite marks a WAL database as in use
+/// with a POSIX lock on the `-shm` file, and a process loses such a lock
+/// when it closes any descriptor of the locked file: descriptors opened
+/// while a connection is open must be closed after it.
 #[cfg(unix)]
-fn harden_database_sidecars(path: &Path) -> Result<(), StoreError> {
+fn harden_database_sidecars(path: &Path) -> Result<Vec<File>, StoreError> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut hardened = Vec::new();
     for suffix in ["-wal", "-shm"] {
         let sidecar = database_sidecar_path(path, suffix);
         let mut options = OpenOptions::new();
@@ -77,13 +83,14 @@ fn harden_database_sidecars(path: &Path) -> Result<(), StoreError> {
         }
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|_| StoreError::Unavailable)?;
+        hardened.push(file);
     }
-    Ok(())
+    Ok(hardened)
 }
 
 #[cfg(not(unix))]
-fn harden_database_sidecars(_: &Path) -> Result<(), StoreError> {
-    Ok(())
+fn harden_database_sidecars(_: &Path) -> Result<Vec<File>, StoreError> {
+    Ok(Vec::new())
 }
 
 // Keep these literal predicates in sync with the partial indexes in the migrations.
@@ -139,6 +146,9 @@ impl ProcessLock {
 
 struct Inner {
     connection: Mutex<Connection>,
+    /// Closed after `connection`, which is dropped first: see
+    /// `harden_database_sidecars`.
+    _sidecars: Vec<File>,
     _lock: Option<ProcessLock>,
 }
 
@@ -297,7 +307,8 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf, StoreError> {
 fn open_database(path: &Path) -> Result<Inner, StoreError> {
     let lock_path = lock_path(path);
     let process_lock = ProcessLock::acquire(&lock_path)?;
-    harden_database_sidecars(path)?;
+    // No connection is open yet: these descriptors can be closed at once.
+    drop(harden_database_sidecars(path)?);
     drop(open_private_file(path)?);
     let mut connection = Connection::open(path).map_err(map_sql_error)?;
     connection
@@ -306,9 +317,10 @@ fn open_database(path: &Path) -> Result<Inner, StoreError> {
     run_with_busy_retry(&mut connection, |connection| configure_database(connection))?;
     migrate(&mut connection)?;
     recover(&mut connection)?;
-    harden_database_sidecars(path)?;
+    let sidecars = harden_database_sidecars(path)?;
     Ok(Inner {
         connection: Mutex::new(connection),
+        _sidecars: sidecars,
         _lock: Some(process_lock),
     })
 }
@@ -322,6 +334,7 @@ fn open_unlocked_database_for_test(path: &Path) -> Result<Inner, StoreError> {
     configure_database(&connection)?;
     Ok(Inner {
         connection: Mutex::new(connection),
+        _sidecars: Vec::new(),
         _lock: None,
     })
 }
@@ -1772,6 +1785,48 @@ mod tests {
                 sidecar.display()
             );
         }
+    }
+
+    /// SQLite marks a WAL database as in use with a POSIX lock on its `-shm`
+    /// file, and a process loses such a lock when it closes any descriptor
+    /// of that file. Hardening the sidecars after the connection had opened
+    /// them closed one. A second process that then opened the database (a
+    /// `sqlite3` shell, a backup, a test reading the relay's tables) took it
+    /// for unused and truncated the `-shm` file, and the relay died of
+    /// SIGBUS if it touched its mapping of that file just then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sqlite_store_keeps_sqlites_in_use_lock_on_the_shared_memory_file() {
+        use std::os::fd::AsRawFd;
+
+        let dir = crate::relay::tests::TempDir::new();
+        let path = dir.0.join("relay.sqlite3");
+        let store = SqliteStore::open(&path, Clock::manual_for_test(), Policy::default())
+            .await
+            .unwrap();
+        // Would a write lock on any part of the file be refused? Asked for an
+        // open file description of its own, which conflicts with the POSIX
+        // locks of every process, this one included.
+        let shm = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(database_sidecar_path(&path, "-shm"))
+            .unwrap();
+        // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
+        let mut held: libc::flock = unsafe { std::mem::zeroed() };
+        held.l_type = libc::F_WRLCK as libc::c_short;
+        held.l_whence = libc::SEEK_SET as libc::c_short;
+        // SAFETY: F_OFD_GETLK reads and writes only the live `held`.
+        let asked = unsafe { libc::fcntl(shm.as_raw_fd(), libc::F_OFD_GETLK, &mut held) };
+        assert_eq!(asked, 0, "{}", std::io::Error::last_os_error());
+        assert_ne!(
+            held.l_type,
+            libc::F_UNLCK as libc::c_short,
+            "the process with the store open holds no lock on the -shm file"
+        );
+        // The store first: closing `shm` is what would take its lock away.
+        drop(store);
+        drop(shm);
     }
 
     #[test]
