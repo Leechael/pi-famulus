@@ -188,7 +188,7 @@ pub enum MeshPeersCommand {
     },
     /// Add a peer address (`host:port`) to config and hot-reload.
     Add { addr: String },
-    /// Remove a peer address from config and peer book, then hot-reload.
+    /// Remove a peer address from config and peer book, then hot-reload. Takes an address, or the IP a device last linked from; not a name or a fingerprint.
     Rm { addr: String },
 }
 

@@ -304,25 +304,18 @@ pub fn record_connected(
     })
 }
 
+/// Forget the record that lists the address `target`, with all its
+/// addresses, and the device whose last link came from the IP `target`.
+/// Nothing else names a record to forget. A device chooses its own name,
+/// which can be the address of another device, and a record without a
+/// fingerprint or without a name is not the only one of its kind.
 pub fn remove_peer(state_dir: &Path, target: &str) -> Result<bool, String> {
     let mut removed = false;
     with_locked_book(state_dir, |book| {
         let before = book.peers.len();
-        book.peers.retain(|peer| {
-            !peer.fingerprint.eq_ignore_ascii_case(target)
-                && !peer.name.eq_ignore_ascii_case(target)
-                && !peer.addresses.iter().any(|a| a.addr == target)
-        });
-        for peer in &mut book.peers {
-            let len_before = peer.addresses.len();
-            peer.addresses.retain(|a| a.addr != target);
-            if peer.addresses.len() != len_before {
-                removed = true;
-            }
-        }
-        if book.peers.len() != before {
-            removed = true;
-        }
+        book.peers
+            .retain(|peer| !peer.addresses.iter().any(|a| a.addr == target) && peer.last_ip.as_deref() != Some(target));
+        removed = book.peers.len() != before;
         removed
     })?;
     Ok(removed)

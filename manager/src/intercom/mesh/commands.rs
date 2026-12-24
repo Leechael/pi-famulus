@@ -1160,14 +1160,16 @@ pub fn peers_rm(home: &Path, config: &Config, addr: &str) -> Result<CommandOutpu
         }
         Ok(())
     })?;
-    let book = super::peers::load_peers(&config.state_dir);
-    for peer in &book.peers {
-        if peer.addresses.iter().any(|a| a.addr == addr)
-            || peer.last_ip.as_deref() == Some(addr)
-        {
-            let _ = super::peers::remove_peer(&config.state_dir, &peer.fingerprint);
-            removed = true;
+    // The record that lists the address is forgotten, with all its
+    // addresses, or the device whose last link came from that IP. When the
+    // peer book could not be changed and the configuration had no such
+    // address either, that is the answer, and not that nothing was found.
+    match super::peers::remove_peer(&config.state_dir, addr) {
+        Ok(forgotten) => removed |= forgotten,
+        Err(error) if !removed => {
+            return Err(format!("peer {addr} was not forgotten: the peer book could not be changed: {error}"));
         }
+        Err(_) => {}
     }
     if removed {
         Ok(CommandOutput::line(format!("removed peer {addr}")))

@@ -7571,6 +7571,84 @@ fn a_recorded_peer_cannot_forge_or_hide_a_line() {
     );
 }
 
+/// `mesh peers rm <address>` forgets the record that lists the address, or
+/// the device whose last link came from that IP, and no other record. A
+/// record of an address that was only heard of, as a LAN beacon leaves one,
+/// has no fingerprint, and it is not the only one of that kind; a device
+/// that another machine passed on may have no name. A device chooses its
+/// own name, which can be the address or the IP of another: a name names no
+/// record to forget, and neither does a fingerprint.
+#[test]
+fn peers_rm_forgets_the_record_of_that_address_and_no_other() {
+    use pi_famulus::intercom::mesh::peers::{load_peers, record_connected};
+    let fixture = Fixture::new();
+    provision_root(&fixture, "atlas");
+    let state = fixture.root.join("state");
+    let fp = |letter: &str| letter.repeat(64);
+    seen_on_lan(&fixture, "127.0.0.1:1");
+    seen_on_lan(&fixture, "127.0.0.1:2");
+    recorded_for(&fixture, &fp("b"), "", "127.0.0.1:3");
+    // castle has linked: its record has the IP that link came from.
+    record_connected(&state, &fp("c"), "castle", Some("127.0.0.9"), &["127.0.0.1:4".to_string()], "handshake", 1).unwrap();
+    // Two devices that go by the address of the third record and by the IP
+    // of the fourth.
+    recorded_for(&fixture, &fp("d"), "127.0.0.1:3", "127.0.0.1:5");
+    recorded_for(&fixture, &fp("e"), "127.0.0.9", "127.0.0.1:6");
+    // The name and the first address of every record.
+    let recorded = || -> Vec<(String, String)> {
+        load_peers(&state).peers.iter().map(|peer| (peer.name.clone(), peer.addresses[0].addr.clone())).collect()
+    };
+    let named = |name: &str, address: &str| (name.to_string(), address.to_string());
+    let mut left = vec![
+        named("", "127.0.0.1:1"),
+        named("", "127.0.0.1:2"),
+        named("", "127.0.0.1:3"),
+        named("castle", "127.0.0.1:4"),
+        named("127.0.0.1:3", "127.0.0.1:5"),
+        named("127.0.0.9", "127.0.0.1:6"),
+    ];
+    assert_eq!(recorded(), left);
+    // A name, in any case, and a fingerprint name nothing to forget.
+    for given in ["castle", "CASTLE", fp("c").as_str(), fp("C").as_str()] {
+        let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", given]);
+        assert!(!ok && stdout.is_empty(), "{given}: {stdout}");
+        assert_eq!(stderr.trim(), format!("pi-famulus: peer {given:?} not found in config or peer book"));
+        assert_eq!(recorded(), left, "{given}");
+    }
+    // An address heard on the LAN, an address of a device, and the IP the
+    // last link of a device came from: each forgets one record.
+    for (given, forgotten) in [("127.0.0.1:1", 0), ("127.0.0.1:3", 1), ("127.0.0.9", 1)] {
+        let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", given]);
+        assert!(ok, "{given}: {stderr}");
+        assert_eq!(stdout.trim(), format!("removed peer {given}"));
+        left.remove(forgotten);
+        assert_eq!(recorded(), left, "more or less than the record of {given} was forgotten");
+    }
+}
+
+/// `mesh peers rm` says so when the peer book cannot be changed, and does
+/// not answer that the address was not found.
+#[test]
+fn peers_rm_says_why_the_peer_book_was_not_changed() {
+    use pi_famulus::intercom::mesh::peers::load_peers;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: a directory that may not be written does not stop root");
+        return;
+    }
+    let fixture = Fixture::new();
+    provision_root(&fixture, "atlas");
+    recorded_for(&fixture, &"b".repeat(64), "minis", "127.0.0.1:3");
+    let mesh = fixture.root.join("state/mesh");
+    let writable = fs::metadata(&mesh).unwrap().permissions();
+    fs::set_permissions(&mesh, fs::Permissions::from_mode(0o500)).unwrap();
+    let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", "127.0.0.1:3"]);
+    fs::set_permissions(&mesh, writable).unwrap();
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("127.0.0.1:3") && !stderr.contains("not found"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("permission denied"), "{stderr}");
+    assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
+}
+
 /// `mesh peers ls` shows the start of a device's fingerprint after `fp=`,
 /// and `mesh rename` takes those characters for the device. A key that is
 /// written as a public key begins alike for every device: in `mesh.peers`,
