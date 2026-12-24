@@ -712,12 +712,14 @@ impl RelayStore {
                 Ok(lease)
             });
             let undelivered = result.as_ref().ok().cloned();
-            let abandoned = report.send(result).is_err();
+            // The waiter can go away before the report or between the report
+            // and its acknowledgement; either way nobody took the result.
+            let abandoned = report.send(result).is_err() || delivery.blocking_recv().is_err();
             #[cfg(test)]
             if abandoned {
                 faults.connect_canceled.pass();
             }
-            if abandoned || delivery.blocking_recv().is_err() {
+            if abandoned {
                 let Some(lease) = undelivered else { return };
                 let _ = run_with_busy_retry(&mut db, |db| {
                     disconnect_device(db, &lease, &clock)
