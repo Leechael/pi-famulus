@@ -202,10 +202,11 @@ Lines:
     mesh      active or inactive, the listen address, LAN discovery; a
               `mesh err` line gives the reason when it is inactive
     addrs     the addresses told to peers and written into invites: those the
-              listener takes connections on. Left out: 198.18.0.0/15 and
-              container or VM bridges, which no other machine reaches. An
-              address named in mesh.listen is told whatever it is, and alone:
-              the daemon then listens only on that address
+              listener is bound to. Left out: 198.18.0.0/15 and container or
+              VM bridges, which no other machine reaches. One address named
+              in mesh.listen is told whatever it is, and nothing else: the
+              daemon then listens only on that address. A name there is told
+              as written, then the address it led to unless that is left out
     relay     off without a relay; else starting, connected, retrying or
               disabled (offline while no daemon runs), with URL and key pin
     peers     how many devices are known and connected, then a row for each:

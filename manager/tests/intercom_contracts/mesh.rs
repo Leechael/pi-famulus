@@ -9983,13 +9983,14 @@ fn a_root_that_joins_another_mesh_behind_its_daemon_keeps_no_link() {
 }
 
 /// A daemon whose `mesh.listen` is a name tells its peers that name, as it
-/// is written, and nothing else: its listener is bound where the name
-/// leads, and nothing listens on that port at the other addresses of the
-/// machine. One address in the place of the name is told alone in the same
-/// way; a fixture cannot show that, as its daemons stay on loopback, and a
-/// loopback address was always told alone.
+/// is written. The address the name led its listener to follows the name
+/// when another machine can reach it, which the loopback address of a
+/// fixture is not. It tells them nothing else: nothing listens on that port
+/// at the other addresses of the machine. One address in the place of the
+/// name is told alone in the same way; a fixture cannot show that, as its
+/// daemons stay on loopback, and a loopback address was always told alone.
 #[test]
-fn a_listener_at_a_name_is_told_as_that_name_alone() {
+fn a_listener_at_a_name_that_leads_to_loopback_is_told_as_the_name_alone() {
     let port = reserve_addr().local_addr().unwrap().port();
     let listen = format!("localhost:{port}");
     let mut root = Fixture::new();

@@ -89,7 +89,7 @@ pub(in crate::intercom) struct MeshLive {
     /// Starts the root's renewal round before its minute is over.
     renew_wake: Arc<Notify>,
     pub(in crate::intercom) reconnect_epoch: u64,
-    pub bound_port: Option<u16>,
+    pub bound: Option<super::net::Bound>,
     pub lan_discovery: String,
     pub local_not_after: Option<u64>,
     pub local_kind: Option<String>,
@@ -127,7 +127,7 @@ impl Default for MeshLive {
             peers_wake: Arc::new(Notify::new()),
             renew_wake: Arc::new(Notify::new()),
             reconnect_epoch: 0,
-            bound_port: None,
+            bound: None,
             lan_discovery: String::new(),
             local_not_after: None,
             local_kind: None,
@@ -357,6 +357,7 @@ fn set_inactive(rt: &Shared, reason: &str) {
     state.mesh.state = "inactive".into();
     state.mesh.reason = reason.into();
     state.mesh.listener = "unbound".into();
+    state.mesh.bound = None;
     state.mesh.live_sockets = 0;
     // The machine takes no part in a mesh now, and is no longer named by one.
     state.mesh.live_identity = None;
@@ -406,7 +407,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
         state.mesh.reason.clear();
-        state.mesh.bound_port = None;
+        state.mesh.bound = None;
         state.mesh.lan_discovery = if rt.cfg.lan_discovery_enabled()
             && !super::net::lan_discovery_disabled_by_env()
             && !rt.clock.is_manual()
@@ -800,7 +801,7 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
         if *stop.borrow() {
             return;
         }
-        let port = rt.state.lock().unwrap().mesh.bound_port;
+        let port = rt.state.lock().unwrap().mesh.bound.map(|bound| bound.addr.port());
         if let Some(port) = port {
             if let Some(beacon) = super::net::encode_beacon(&mesh_hex, &dev_hex, port) {
                 let _ = sock.send_to(&beacon, mcast_dest).await;
@@ -885,7 +886,7 @@ async fn listener_loop(
                 {
                     let mut state = rt.state.lock().unwrap();
                     state.mesh.listener = format!("listening {bound}");
-                    state.mesh.bound_port = local_addr.map(|addr| addr.port());
+                    state.mesh.bound = super::net::bound(&listener);
                     state.mesh.listener_retry_at_ms = None;
                 }
                 loop {
@@ -2962,7 +2963,7 @@ async fn drive_session(
         let peer_name_ep = sanitise_peer_name(&admitted.peer_name);
         let cfg_addr_ep = configured_address.clone();
         let remote_ip_str = remote_ip.map(|ip| ip.to_string());
-        let bound_port = rt.state.lock().unwrap().mesh.bound_port;
+        let bound = rt.state.lock().unwrap().mesh.bound;
         let now_ep = rt.clock.now_ms();
         endpoint_tasks.spawn(async move {
             let state_dir = rt_ep.cfg.state_dir.clone();
@@ -2978,13 +2979,13 @@ async fn drive_session(
                     "handshake",
                     now_ep,
                 );
-                let addrs = super::net::advertised_addrs(&listen, bound_port);
+                let addrs = super::net::advertised_addrs(&listen, bound);
                 let book = super::peers::load_peers(&state_dir);
                 (addrs, gossip(book))
             })
             .await
             .unwrap_or_default();
-            let listen_port = bound_port.unwrap_or(0);
+            let listen_port = bound.map_or(0, |bound| bound.addr.port());
             let frame = json!({
                 "type": "mesh_endpoints",
                 "v": 1,
@@ -6229,6 +6230,17 @@ mod tests {
         assert_eq!(rt.state.lock().unwrap().mesh.stamp, previous);
         assert_ne!(mesh_dir_stamp(dir), previous);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A mesh that goes inactive has no listener, and says so: the address
+    /// its listener was bound to does not outlast it.
+    #[test]
+    fn an_inactive_mesh_has_no_bound_listener() {
+        let rt = runtime();
+        let bound = crate::intercom::mesh::net::Bound { addr: "127.0.0.1:7447".parse().unwrap(), takes_v4: false };
+        rt.state.lock().unwrap().mesh.bound = Some(bound);
+        super::set_inactive(&rt, "absent");
+        assert!(rt.state.lock().unwrap().mesh.bound.is_none());
     }
 
     /// A link is ended once, and whoever ends it is told whether it was

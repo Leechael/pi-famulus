@@ -354,6 +354,7 @@ pub fn invite_with_options(
     }
     let device_fp = fingerprint(loaded.device.spki());
     let mut peer_hints = Vec::new();
+    let mut note = String::new();
     if let Some(explicit) = addr.map(str::trim).filter(|s| !s.is_empty()) {
         // A machine that joins records only what it can dial.
         if !super::peers::dialable(explicit) {
@@ -362,7 +363,16 @@ pub fn invite_with_options(
         peer_hints.push(encode_invite_peer(explicit, &device_fp, &loaded.name));
     } else {
         let listen = config.effective_mesh_listen();
-        for adv in super::net::advertised_addrs(listen, None) {
+        let bound = super::net::would_bind(listen);
+        let mut told = super::net::advertised_addrs(listen, bound);
+        if bound.is_none() && super::peers::dialable(listen) {
+            // A name with a port that does not resolve on this machine: the
+            // machine that joins resolves it itself.
+            let host = listen.rsplit_once(':').map_or(listen, |(host, _)| host);
+            note = format!("note: {host} did not resolve on this machine; the invite carries {listen} as it is written");
+            told.push(listen.to_string());
+        }
+        for adv in told {
             peer_hints.push(encode_invite_peer(&adv, &device_fp, &loaded.name));
         }
     }
@@ -387,16 +397,18 @@ pub fn invite_with_options(
         .last_invite_id()
         .ok_or_else(|| "invite id missing".to_string())?;
     if json {
-        return Ok(CommandOutput::secret(
+        let mut output = CommandOutput::secret(
             serde_json::to_string(&json!({
                 "id": id,
                 "token": token.expose_secret(),
             }))
             .expect("invite json"),
-        ));
+        );
+        output.stderr = note;
+        return Ok(output);
     }
     let mut output = CommandOutput::secret(token.expose_secret().to_string());
-    output.stderr = format!("invite-id {id}");
+    output.stderr = if note.is_empty() { format!("invite-id {id}") } else { format!("invite-id {id}\n{note}") };
     Ok(output)
 }
 
@@ -1272,6 +1284,58 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    /// The addresses a machine records when it joins with an invite that a
+    /// root with this `mesh.listen` made, sorted, and what making the invite
+    /// said on stderr.
+    fn invited_to(listen: &str) -> (Vec<String>, String) {
+        let (home, joiner) = (temp("invite-listen"), temp("invite-listen-joiner"));
+        let mut cfg = config_at(&home);
+        cfg.mesh = Some(MeshConfig { listen: Some(listen.into()), ..Default::default() });
+        create(&cfg, Some("rooty"), 1_000).unwrap();
+        let made = invite(&cfg, Some("1h"), false, 1_000).unwrap();
+        join(&config_at(&joiner), &made.stdout, Some("leaf"), 1_000).unwrap();
+        let book = super::super::peers::load_peers(&joiner);
+        for dir in [home, joiner] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let mut recorded: Vec<String> = book.peers.into_iter().flat_map(|peer| peer.addresses).map(|at| at.addr).collect();
+        recorded.sort();
+        (recorded, made.stderr)
+    }
+
+    /// An invite is made by a process that has no listener. It carries what
+    /// the listener for `mesh.listen` is told as: for a name that leads to a
+    /// wildcard, as `0` does, the addresses of the machine and not the name.
+    /// A name is carried as it is written, and the address it leads to only
+    /// if another machine can reach it, which a loopback address is not.
+    #[test]
+    fn an_invite_carries_the_addresses_a_listener_for_mesh_listen_is_told_as() {
+        // The machine this test runs on may have no address to tell: it is
+        // given two.
+        let given = ["192.168.50.5", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
+        super::super::net::TEST_LOCAL_IPS.set(Some(given));
+        assert_eq!(invited_to("localhost:7447").0, ["localhost:7447"]);
+        #[cfg(unix)]
+        assert_eq!(invited_to("0:7447").0, ["192.168.50.5:7447"]);
+    }
+
+    /// A name that does not resolve where the invite is made is carried as it
+    /// is written, for the machine that joins to resolve, and `mesh invite`
+    /// says so.
+    #[test]
+    fn an_invite_carries_a_name_that_does_not_resolve_here_as_written() {
+        let listen = "no-such-host.invalid:7447";
+        if super::super::net::would_bind(listen).is_some() {
+            eprintln!("skipped: the resolver of this machine answers for {listen}");
+            return;
+        }
+        let (recorded, stderr) = invited_to(listen);
+        assert_eq!(recorded, [listen]);
+        assert!(stderr.contains("no-such-host.invalid did not resolve on this machine"), "{stderr}");
+        // A name without a port names no listener.
+        assert!(invited_to("no-such-host.invalid:0").0.is_empty());
     }
 
     #[test]

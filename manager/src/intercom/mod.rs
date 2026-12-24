@@ -567,7 +567,7 @@ impl Runtime {
             Some(config::RelaySection::Invalid(_)) => (String::new(), true),
             None => (String::new(), false),
         };
-        let (mesh_state, connected_peers, known_peers, bound_port, mesh_error, mesh_fatal, relay_status, local_default) = {
+        let (mesh_state, connected_peers, known_peers, bound, mesh_error, mesh_fatal, relay_status, local_default) = {
             let state = self.state.lock().unwrap();
             let mesh = &state.mesh;
             let relay_status = state.incoming.replay.relay_status.clone();
@@ -584,7 +584,7 @@ impl Runtime {
                     "active".to_string(),
                     mesh.mesh_links,
                     mesh.peers.len(),
-                    mesh.bound_port,
+                    mesh.bound,
                     err,
                     bind_failed,
                     relay_status,
@@ -632,7 +632,7 @@ impl Runtime {
         };
         let listen = self.cfg.effective_mesh_listen().to_string();
         let advertised_addrs = if mesh_state == "active" {
-            mesh::net::advertised_addrs(&listen, bound_port)
+            mesh::net::advertised_addrs(&listen, bound)
         } else {
             Vec::new()
         };
