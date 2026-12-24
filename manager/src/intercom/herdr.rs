@@ -787,13 +787,17 @@ async fn run(rt: &Runtime, req: &Value, relay: bool) -> Result<Value, String> {
             row.ok()
         }
     };
-    let target = resolved.as_ref().map_or(requested, |(row, _)| str_field(row, "id"));
+    let target = resolved
+        .as_ref()
+        .map_or(requested, |(row, _)| str_field(row, "id"));
     let owner = resolved
         .as_ref()
         .map(|(row, _)| str_field(row, "machine_id"))
         .unwrap_or("");
     if qualified && !machine.is_empty() && machine != owner {
-        return Err(format!("target {requested:?} is not on machine {machine:?}"));
+        return Err(format!(
+            "target {requested:?} is not on machine {machine:?}"
+        ));
     }
     let remote = if machine.is_empty() || qualified {
         owner
