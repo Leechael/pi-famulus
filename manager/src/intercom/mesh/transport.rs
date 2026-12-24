@@ -2218,10 +2218,14 @@ fn attach_status(
 }
 
 /// Call the device of a link by `name` from now on, in its label and on its
-/// rows. Returns whether the link went by another name.
+/// rows. Returns whether the link went by another name. An entry without a
+/// name is left without one: it is that of a device whose address leads to
+/// another now, kept for a control or a subscription, and is not to be
+/// found by name. `admit` names the device when it links again.
 fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) -> bool {
     let label = sanitise_label(&name);
-    let Some(link) = state.links.try_get_mut(id).filter(|link| link.mesh_raw_name != label) else {
+    let other = |raw: &str| !raw.is_empty() && raw != label;
+    let Some(link) = state.links.try_get_mut(id).filter(|link| other(&link.mesh_raw_name)) else {
         return false;
     };
     link.mesh_raw_name = label;
@@ -4941,6 +4945,33 @@ mod tests {
             rows(&rt.state.lock().unwrap().mesh),
             ["cube connected-outbound minis.example:7447", "- backoff 100.108.191.102:7447"]
         );
+    }
+
+    /// A device lost its address to another of the same name, and its entry
+    /// is kept for a control that is still to be written to it. The registry
+    /// has it as a member under that name, and does not give the entry the
+    /// name back.
+    #[test]
+    fn a_link_entry_that_lost_its_name_does_not_get_it_back_from_the_registry() {
+        let rt = runtime();
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.is_root = true;
+        let members = [b"old".to_vec(), b"new".to_vec()].map(|spki| super::identity::MemberInfo { spki, name: "leaf".into() });
+        let [old, new] = [0, 1].map(|at| LinkId::Mesh(super::mesh_id(&members[at].spki)));
+        for (id, member) in [old, new].into_iter().zip(&members) {
+            super::claim_configured_address(&mut state, id, "leaf.example:7447".into());
+            let link = state.links.insert(id);
+            link.mesh_raw_name = "leaf".into();
+            link.mesh_fingerprint = super::fingerprint(&member.spki);
+            link.control_outbox.push_back(super::json!({"type": "idle_cancel"}));
+            super::restamp_mesh_labels(&mut state);
+        }
+        assert_eq!(state.links.mesh_for_label("leaf"), Ok(Some(new)));
+
+        let renamed = super::name_devices_from_registry(&mut state, &members);
+        assert_eq!(state.links.mesh_for_label("leaf"), Ok(Some(new)));
+        assert!(!renamed, "no device goes by another name");
+        assert_eq!(state.links.try_get(old).unwrap().mesh_label, "");
     }
 
     #[test]

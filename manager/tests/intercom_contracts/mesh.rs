@@ -9520,6 +9520,73 @@ fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
     assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
 }
 
+/// Two devices of one name, of which the second answers at the address the
+/// first had. The root keeps an entry for the first, whose session it has
+/// an idle subscription on. A change of the registry does not make that
+/// entry a machine the name can mean, and the device is named again when it
+/// links again.
+#[test]
+fn a_device_that_lost_its_address_is_named_again_only_when_it_links_again() {
+    let mut root = Fixture::new();
+    let [old, new] = [(); 2].map(|()| Fixture::new());
+    provision_root(&root, "atlas");
+    for leaf in [&old, &new] {
+        join_from(&root, leaf, "leaf");
+        redeem_member(&root, leaf);
+    }
+    let rt = mesh_rt();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let at_leaf = listener.local_addr().unwrap();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_leaf}'\n"));
+    root.start();
+    let mut first = accept_dial(&rt, &listener, &old);
+    rt.block_on(first.send_text(RAW_MEMBER_SESSIONS)).unwrap();
+    wait_listed(&root, "pi/dest");
+
+    let mut watcher = root.plugin("watcher", "busy");
+    let subscribing = thread::spawn(move || {
+        let reply = watcher.ok(json!({"op":"subscribe_idle","to":"pi/dest"}));
+        (reply, watcher)
+    });
+    rt.block_on(async {
+        let asked = read_frame(&mut first, |frame| frame["type"] == "idle_subscribe").await;
+        let reply = json!({
+            "type":"idle_subscribe","id":asked["id"],"rpc_reply":true,
+            "subscription_id":asked["subscription_id"],"status":"subscribed",
+        });
+        first.send_text(&reply.to_string()).await.unwrap();
+    });
+    let (subscribed, _watcher) = subscribing.join().unwrap();
+    assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
+
+    drop(first);
+    let _second = accept_next_dial(&rt, &listener, &new, &root);
+    within(&[&root], 5_000, "the second device never linked", || {
+        peer_fps(&root, "connected") == [device_fp(&new)]
+    });
+    assert_eq!(known_machines(&root), sorted(&["atlas", "leaf"]));
+
+    mesh_rename(&root, &["omega"]);
+    within(&[&root], 5_000, "the root never took the change of its registry", || {
+        identity_line(&root).starts_with("omega (root, fp=")
+    });
+    assert_eq!(known_machines(&root), sorted(&["leaf", "omega"]), "the entry of the first device has its name back");
+
+    let addr = wait_listening(&root);
+    let _again = dial_on(&rt, local_identity(&old), &addr, 0).unwrap();
+    let labels = [&old, &new].map(|leaf| format!("leaf#{}", &device_fp(leaf)[..8]));
+    let both = sorted(&[&labels[0], &labels[1], "omega"]);
+    within(&[&root], 5_000, "the first device is not named on its new link", || known_machines(&root) == both);
+}
+
+/// The devices whose rows are in `state`, by fingerprint.
+fn peer_fps(fixture: &Fixture, state: &str) -> Vec<String> {
+    let rows = live_rows(fixture).into_iter();
+    rows.filter(|row| row["state"].as_str().is_some_and(|at| at.starts_with(state)))
+        .map(|row| row["fingerprint"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
 /// A machine that becomes the root while its links are up closes the link
 /// to a device that the registry it was handed revokes. Only the root
 /// knows of a revocation: the machine was linked to the device as one
