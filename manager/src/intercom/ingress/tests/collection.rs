@@ -7,12 +7,13 @@ use crate::{
         config::{Config, Endpoint},
         localrpc,
         prekey::QUEUE_TTL_MS,
+        Push, Session,
     },
     relay::{endpoint::ingress::LIFETIME_MS, tests::TempDir},
 };
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 const NOW: u64 = 1_000_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -88,30 +89,38 @@ impl Machine {
 
     /// A webhook posts into a session of this machine. The message expires
     /// `LIFETIME_MS` from now. The session is gone again before this
-    /// returns: while one is registered, a step of the clock makes the
-    /// bridge start its alias helper from the running executable, which in
-    /// a unit test is the test binary.
+    /// returns: while the bridge has one, a step of the clock makes it
+    /// start its alias helper from the running executable, which in a unit
+    /// test is the test binary.
     async fn post(&self, bridge: &intercom::Running) -> Value {
-        let mut session = BufReader::new(
-            tokio::net::UnixStream::connect(&self.cfg.sock)
-                .await
-                .unwrap(),
-        );
-        let register = json!({"op":"register","id":"register","session":{"id":TARGET}});
-        session
-            .get_mut()
-            .write_all(format!("{register}\n").as_bytes())
-            .await
-            .unwrap();
-        loop {
-            let mut line = String::new();
-            assert_ne!(session.read_line(&mut line).await.unwrap(), 0);
-            let reply: Value = serde_json::from_str(&line).unwrap();
-            if reply["id"] == "register" {
-                assert_eq!(reply["ok"], true, "{reply}");
-                break;
-            }
+        // The session is put into the bridge's table and taken out of it
+        // again, as `endpoints.rs` and the relay link's tests put theirs:
+        // how a session registers is not under test here.
+        let (tx, mut frames) = mpsc::channel::<Push>(8);
+        {
+            let mut state = bridge.runtime.state.lock().unwrap();
+            state.next_conn += 1;
+            state.next_epoch += 1;
+            let session = Session {
+                value: json!({"id":TARGET,"harness":"pi"}),
+                owner: state.next_conn,
+                epoch: state.next_epoch,
+                tx,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
+            };
+            state.sessions.insert(TARGET.into(), session);
         }
+        // The session's connection: every frame pushed to it is written. It
+        // ends when the session is gone.
+        tokio::spawn(async move {
+            while let Some(push) = frames.recv().await {
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+        });
         let posted = localrpc::call_raw(
             &self.cfg,
             json!({"op":"endpoint_ingress","endpoint":"webhook/alerts","secret":SECRET,
@@ -121,23 +130,7 @@ impl Machine {
         .unwrap();
         assert!(posted["message_id"].is_string(), "{posted}");
         assert_eq!(posted["status"], "delivered", "{posted}");
-        drop(session);
-        let registered = || {
-            bridge
-                .runtime
-                .state
-                .lock()
-                .unwrap()
-                .sessions
-                .contains_key(TARGET)
-        };
-        let left = tokio::time::timeout(LIMIT, async {
-            while registered() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(left.is_ok(), "the session stayed registered");
+        bridge.runtime.state.lock().unwrap().sessions.remove(TARGET);
         posted
     }
 
