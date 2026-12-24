@@ -915,6 +915,64 @@ async fn relay_early_input_releases_store_before_its_close_write() {
 }
 
 #[tokio::test]
+async fn relay_early_input_releases_a_running_store_connect_before_its_close_write() {
+    timeout(TEST_LIMIT, async {
+        let mut fixture = Fixture::start().await;
+        let root = fixture.root();
+        let (bystander, bystander_member) = delivery_wire::add_member(&mut fixture, "bystander");
+
+        // A foreign write lock keeps the early peer's Store job retrying, so
+        // that job is running, not queued, when the peer speaks. It retries
+        // for 127 ms and the peer has to be at its held close before that:
+        // without Nagle its frame needs under a millisecond, not 40 ms.
+        let mut database = rusqlite::Connection::open(&fixture.db).unwrap();
+        let locked = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (closing, close) = fixture.write_gate.arm();
+        let tcp = TcpStream::connect(fixture.addr).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let mut early = dial_relay_socket(
+            tcp,
+            &fixture.mesh.device,
+            fixture.pin,
+            Instant::now() + TEST_LIMIT,
+        )
+        .await
+        .unwrap();
+        early
+            .send(text(hello(&root, fixture.mesh.credential.as_bytes())))
+            .await
+            .unwrap();
+        while fixture.events.recv().await != Some(Phase::ConnectWaiting) {}
+        early
+            .send(text(json!({"type":"list","v":1,"id":"before-grant"})))
+            .await
+            .unwrap();
+        closing.await.unwrap();
+        locked.rollback().unwrap();
+
+        // The job finds its grant gone. It must not go on holding the
+        // database for a peer whose close frame is still unwritten.
+        let mut other = fixture.dial(&bystander.device, fixture.pin).await.unwrap();
+        other
+            .send(text(hello(&root, bystander_member.as_bytes())))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(3), reply(&mut other))
+            .await
+            .expect("the Store job of a peer that does not take its close frame kept the database");
+        assert_eq!(ready["type"], "relay_ready");
+        close.send(true).unwrap();
+        generic_close(&mut early, 1002, "protocol error").await;
+        assert_eq!(fixture.lease_rows(), 1, "the refused peer left a lease");
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_disconnect_fences_store_lease_when_replacement_holds_principal_slot() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;
