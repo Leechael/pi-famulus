@@ -3533,6 +3533,14 @@ async fn drive_session(
                 let sent = dispatch_frame(&rt, &out_tx, id, generation, &deliveries, frame);
                 if let Err(error) = sent.await {
                     let _ = dispatch_failed.try_send(error);
+                    // The connection closes for this error, and no send it
+                    // read after the one that failed is queued: the worker
+                    // takes no more, and is dropped with the connection and
+                    // with what is left in its lane. It does not end here.
+                    // The session would be told of that as well, and could
+                    // act on it first: it would then go without the close
+                    // frame that tells the peer why.
+                    std::future::pending::<()>().await;
                 }
             }
         }
@@ -7231,17 +7239,20 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
-        drive_test_device(rt, local, work, TEST_PEER, generation, pushes, incoming)
+        drive_test_device(rt, local, work, TEST_PEER, generation, 64, pushes, incoming)
     }
 
     /// Run a session on the link of the device `peer` as its connection
-    /// `generation`.
+    /// `generation`. Its socket takes `room` frames ahead of the test that
+    /// reads them.
+    #[allow(clippy::too_many_arguments)] // What `drive_session` is given, as a test sets it.
     fn drive_test_device(
         rt: &Shared,
         local: Arc<super::LocalIdentity>,
         work: Arc<super::MeshWork>,
         peer: [u8; 32],
         generation: u64,
+        room: usize,
         pushes: super::Pushes,
         incoming: impl futures_util::Stream<
                 Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
@@ -7252,7 +7263,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
-        let (out, outgoing) = tokio::sync::mpsc::channel(64);
+        let (out, outgoing) = tokio::sync::mpsc::channel(room);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
             let admitted = super::super::handshake::Admitted {
@@ -7793,6 +7804,7 @@ mod tests {
             work.clone(),
             OTHER_PEER,
             1,
+            64,
             super::pushes(),
             incoming,
         );
@@ -7907,6 +7919,143 @@ mod tests {
         assert_eq!(given(&mut session, 1).await, ["admitted"]);
         other.abort();
         assert!(other.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The device connects again as `generation`, after the connection it
+    /// had ended, and sends `after` to `pi/target`. What that session is
+    /// given next is returned: `after`, unless a send of the ended
+    /// connection was queued for the session and not given to it yet.
+    async fn next_given_after_reconnect(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        session: &mut tokio::sync::mpsc::Receiver<crate::intercom::Push>,
+    ) -> Vec<String> {
+        device_up_as(rt, generation);
+        let (feed, incoming) = frame_feed();
+        let (next, mut out) = drive_test_generation(rt, local, work, generation, incoming);
+        feed.send(device_send(rt, "after", "pi/target")).unwrap();
+        let answered = socket_text_until(&mut out, |v| v["id"] == "after").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        let bodies = given(session, 1).await;
+        next.abort();
+        assert!(next.await.unwrap_err().is_cancelled());
+        bodies
+    }
+
+    // Regression: the worker told the connection of the send that failed and
+    // took the next from its lane. That one was queued for its target and
+    // answered before the connection closed.
+    #[tokio::test]
+    async fn a_send_read_after_one_that_closes_the_connection_is_not_queued() {
+        use super::json;
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local.clone(), work.clone(), incoming);
+        // The worker stops at a first send. Two wait behind it in the lane
+        // before it goes on: one with no message id, then a valid one.
+        let mut first = super::held::hold("send first");
+        feed.send(device_send(&rt, "first", "pi/target")).unwrap();
+        first.reached().await;
+        feed.send(text(
+            json!({"type":"send","id":"bad","to":"pi/target","body":"bad"}),
+        ))
+        .unwrap();
+        feed.send(device_send(&rt, "good", "pi/target")).unwrap();
+        read_so_far(&feed, &mut out, "both read").await;
+        first.release();
+        // All the connection writes from here on, up to the frame it closes
+        // with.
+        let mut written = Vec::new();
+        let close = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match out.recv().await {
+                    Some(super::Message::Text(payload)) => {
+                        written.push(serde_json::from_str::<super::Value>(&payload).unwrap())
+                    }
+                    Some(super::Message::Close(close)) => break close,
+                    Some(_) => {}
+                    None => panic!("the connection ended with no close frame"),
+                }
+            }
+        })
+        .await
+        .expect("the send that failed left the connection open");
+        assert!(
+            matches!(&close, Some(frame) if u16::from(frame.code) == 1002),
+            "a protocol error must close with 1002, got {close:?}"
+        );
+        let failed = written.iter().find(|v| v["id"] == "bad");
+        assert_eq!(
+            failed.map(|v| v["code"].as_str()),
+            Some(Some("protocol")),
+            "{written:?}"
+        );
+        task.await.unwrap();
+        assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        assert_eq!(given(&mut session, 1).await, ["first"]);
+        // The send read after the one that failed got no answer, and was
+        // not queued for the session: a later one is what the session is
+        // given next.
+        let answers: Vec<&super::Value> = written.iter().filter(|v| v["id"] == "good").collect();
+        let next = next_given_after_reconnect(&rt, local, work, 2, &mut session).await;
+        assert_eq!(
+            (answers, next),
+            (Vec::new(), vec!["after".to_string()]),
+            "a send was taken up after the one that closed its connection"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    // The same when the answer to a send is not written in time: the
+    // connection closes for that too.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_read_after_one_whose_answer_was_not_written_is_not_queued() {
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (feed, incoming) = frame_feed();
+        // The socket takes the first snapshot, and nothing while that is
+        // not read: no answer is written.
+        let (task, mut out) = drive_test_device(
+            &rt,
+            local.clone(),
+            work.clone(),
+            TEST_PEER,
+            1,
+            1,
+            super::pushes(),
+            incoming,
+        );
+        feed.send(device_send(&rt, "unanswered", "pi/target"))
+            .unwrap();
+        feed.send(device_send(&rt, "good", "pi/target")).unwrap();
+        assert_eq!(given(&mut session, 1).await, ["unanswered"]);
+        // The time to write the answer in passes, as time does on a paused
+        // clock: once nothing else is left to do, and so with the second
+        // send read. Then the socket has room for the frame that closes it.
+        tokio::time::sleep(super::WRITE_TIMEOUT + Duration::from_millis(20)).await;
+        let snapshot = out.try_recv().unwrap();
+        assert!(snapshot.to_text().unwrap().contains("snapshot"));
+        let close = tokio::time::timeout(Duration::from_millis(500), out.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            matches!(&close, Some(super::Message::Close(Some(frame))) if u16::from(frame.code) == 1011),
+            "an answer not written in time must close with 1011, got {close:?}"
+        );
+        task.await.unwrap();
+        tokio::time::resume();
+        assert_eq!(
+            next_given_after_reconnect(&rt, local, work, 2, &mut session).await,
+            ["after"],
+            "a send was taken up after the one that closed its connection"
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 
