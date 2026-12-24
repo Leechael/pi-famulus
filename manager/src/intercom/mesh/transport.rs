@@ -113,6 +113,79 @@ pub(in crate::intercom) struct MeshLive {
     /// What became of the messages other devices sent, for the devices that
     /// have not been told yet.
     pub(in crate::intercom) receipts: crate::intercom::link::Receipts,
+    /// The receipts of other devices that this one read and did not pass
+    /// on, since the daemon started.
+    receipts_dropped: ReceiptsDropped,
+}
+
+/// Receipts that this device read off a connection and did not pass on, for
+/// a cause that is not in the receipt, by that cause. Its peer takes a
+/// receipt for read once a ping it wrote after it is answered, and does not
+/// write it again: one counted here is lost unless the connection ended
+/// before that answer.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReceiptsDropped {
+    /// The receipt lane of the connection was full.
+    overflow: u64,
+    /// The connection ended, or was no longer served, with the receipt in
+    /// its lane or being passed on.
+    connection_ended: u64,
+    /// The session of a Claude sender did not take it in time. The receipt
+    /// path of that session keeps its own record of the message, and passes
+    /// a final status on again.
+    native_timeout: u64,
+    /// The write to the session of a Pi sender failed or was not confirmed
+    /// in time, and the status of the message stays as it was.
+    local_write_failed: u64,
+}
+
+impl ReceiptsDropped {
+    fn report(&self) -> Value {
+        json!({
+            "overflow": self.overflow,
+            "connectionEnded": self.connection_ended,
+            "nativeTimeout": self.native_timeout,
+            "localWriteFailed": self.local_write_failed,
+        })
+    }
+}
+
+/// Count a receipt that this device read and does not pass on.
+fn count_dropped_receipts(rt: &Shared, count: impl FnOnce(&mut ReceiptsDropped)) {
+    // Another thread may have panicked with the state locked. The count is
+    // taken all the same, also where a connection is being dropped.
+    let mut state = rt
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    count(&mut state.mesh.receipts_dropped);
+}
+
+/// The receipts a connection has read and not passed on yet. Those still
+/// here when the connection goes are counted as dropped.
+struct ReceiptLane {
+    rt: Shared,
+    read: mpsc::Receiver<Value>,
+    /// One was taken from the lane and is not passed on yet.
+    in_hand: bool,
+}
+
+impl Drop for ReceiptLane {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        // One that the connection reads from now on is counted where it is
+        // refused.
+        self.read.close();
+        let mut left = u64::from(self.in_hand);
+        while self.read.try_recv().is_ok() {
+            left += 1;
+        }
+        if left > 0 {
+            count_dropped_receipts(&self.rt, |dropped| dropped.connection_ended += left);
+        }
+    }
 }
 
 impl Default for MeshLive {
@@ -150,6 +223,7 @@ impl Default for MeshLive {
             identity_gate: Arc::new(std::sync::Mutex::new(())),
             bundle: HashMap::new(),
             receipts: Default::default(),
+            receipts_dropped: Default::default(),
         }
     }
 }
@@ -228,6 +302,7 @@ impl MeshLive {
             "credentialKind": self.local_kind,
             "credentialNotAfter": self.local_not_after,
             "renewalDueAt": self.renewal_due_at,
+            "receiptsDropped": self.receipts_dropped.report(),
             "peers": self.peers.iter().map(|peer| json!({
                 "address": peer.address,
                 "pinned": peer.pinned,
@@ -3339,16 +3414,26 @@ async fn drive_session(
     });
     // Receipts have no RPC id to reject when the remote-op pool is full.
     // Keep them ordered and independent of slow requests from any peer.
-    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(RECEIPT_LANE);
+    let (receipt_tx, receipt_rx) = mpsc::channel::<Value>(RECEIPT_LANE);
     let mut receipt_overflow_logged = false;
     control_worker.spawn({
-        let rt = rt.clone();
+        // Made here, so that it counts what the lane holds also when the
+        // connection goes before the worker has run.
+        let mut lane = ReceiptLane {
+            rt: rt.clone(),
+            read: receipt_rx,
+            in_hand: false,
+        };
         async move {
-            while let Some(frame) = receipt_rx.recv().await {
-                if !serves(&rt, id, peer_id, generation) {
+            while let Some(frame) = lane.read.recv().await {
+                lane.in_hand = true;
+                #[cfg(test)]
+                held::pass("receipt").await;
+                if !serves(&lane.rt, id, peer_id, generation) {
                     break;
                 }
-                handle_mesh_receipt(&rt, id, &frame).await;
+                handle_mesh_receipt(&lane.rt, id, &frame).await;
+                lane.in_hand = false;
             }
         }
     });
@@ -3712,9 +3797,21 @@ async fn drive_session(
                             continue;
                         }
                         if kind == "receipt" {
-                            if receipt_tx.try_send(v).is_err() && !receipt_overflow_logged {
-                                mesh_log("receipt queue full; dropping receipt and keeping link up");
-                                receipt_overflow_logged = true;
+                            if let Err(refused) = receipt_tx.try_send(v) {
+                                // The peer takes it for read all the same,
+                                // once its next ping is answered.
+                                let full = matches!(refused, mpsc::error::TrySendError::Full(_));
+                                count_dropped_receipts(&rt, |dropped| {
+                                    if full {
+                                        dropped.overflow += 1;
+                                    } else {
+                                        dropped.connection_ended += 1;
+                                    }
+                                });
+                                if !receipt_overflow_logged {
+                                    mesh_log("receipt queue full; dropping receipt and keeping link up");
+                                    receipt_overflow_logged = true;
+                                }
                             }
                             continue;
                         }
@@ -4855,8 +4952,8 @@ fn restamp_mesh_labels(state: &mut State) {
 }
 
 /// Where a test stops the work of a connection until it lets it go on: a
-/// send before it is queued for its target. A test has its own thread, and
-/// so its own points.
+/// send before it is queued for its target, the worker of the receipt lane
+/// with a receipt in hand. A test has its own thread, and so its own points.
 #[cfg(test)]
 mod held {
     use std::cell::RefCell;
@@ -5082,6 +5179,7 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         .await
         .is_err()
         {
+            count_dropped_receipts(rt, |dropped| dropped.native_timeout += 1);
             log_refusal(rt, &format!("{id:?}"), "native receipt forward timed out");
         }
         return;
@@ -5096,6 +5194,7 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
+            count_dropped_receipts(rt, |dropped| dropped.local_write_failed += 1);
             log_refusal(
                 rt,
                 &format!("{id:?}"),
@@ -7784,7 +7883,169 @@ mod tests {
                     pushed.written.unwrap().send(result).unwrap();
                 }
             );
-            assert_eq!(rt.state.lock().unwrap().messages["mid"].status, expected);
+            let state = rt.state.lock().unwrap();
+            assert_eq!(state.messages["mid"].status, expected);
+            // The write that failed is counted, and the one that did not is not.
+            assert_eq!(
+                state.mesh.report()["receiptsDropped"],
+                dropped_receipts(&[("localWriteFailed", 1)])
+            );
+        }
+    }
+
+    /// What the status report says of the receipts this machine read off a
+    /// mesh connection and did not pass on: none, but `counted` by cause.
+    fn dropped_receipts(counted: &[(&str, u64)]) -> super::Value {
+        let mut dropped = super::json!({
+            "overflow": 0, "connectionEnded": 0, "nativeTimeout": 0, "localWriteFailed": 0
+        });
+        for (cause, count) in counted {
+            dropped[*cause] = super::json!(count);
+        }
+        dropped
+    }
+
+    /// That part of the status report of `rt`.
+    async fn reported_dropped_receipts(rt: &Shared) -> super::Value {
+        rt.status_report().await["mesh"]["receiptsDropped"].clone()
+    }
+
+    /// A message `origin` sent to `pi/target` on the test device.
+    fn sent_to_device(rt: &Shared, origin: &str) {
+        let mut state = rt.state.lock().unwrap();
+        state
+            .admit("mid", origin, "pi/target", true, rt.clock.now_ms())
+            .unwrap();
+        state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
+    }
+
+    /// What the test device tells of that message.
+    fn receipt_of_device(status: &str) -> super::Message {
+        text(super::json!({
+            "type": "receipt", "message_id": "mid", "from": "pi/target", "status": status
+        }))
+    }
+
+    #[tokio::test]
+    async fn receipts_that_find_the_receipt_lane_full_are_counted_in_the_status_report() {
+        let (rt, local, temp) = device_runtime();
+        sent_to_device(&rt, "codex/sender");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        // The worker stops with the first receipt in hand, and the lane
+        // fills behind it. Three more find it full.
+        let mut first = super::held::hold("receipt");
+        feed.send(receipt_of_device("delivered")).unwrap();
+        first.reached().await;
+        for _ in 0..super::RECEIPT_LANE + 3 {
+            feed.send(receipt_of_device("delivered")).unwrap();
+        }
+        // The device is told that all of them were read.
+        read_so_far(&feed, &mut out, "after the burst").await;
+        assert_eq!(
+            reported_dropped_receipts(&rt).await,
+            dropped_receipts(&[("overflow", 3)])
+        );
+        assert!(rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        first.release();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipts_that_are_passed_on_are_not_counted_as_dropped() {
+        let (rt, local, temp) = device_runtime();
+        let mut sender = add_session(&rt, "pi/sender");
+        sent_to_device(&rt, "pi/sender");
+        let (feed, incoming) = frame_feed();
+        let (task, _out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        for status in ["delivered", "read"] {
+            feed.send(receipt_of_device(status)).unwrap();
+            let passed_on = tokio::time::timeout(Duration::from_secs(2), sender.recv())
+                .await
+                .expect("the sender's session was not given the receipt")
+                .unwrap();
+            assert_eq!(passed_on.value["status"], status);
+            passed_on.written.unwrap().send(Ok(())).unwrap();
+        }
+        // The connection ends with nothing left in its lane.
+        feed.send(super::Message::Close(None)).unwrap();
+        task.await.unwrap();
+        assert_eq!(rt.state.lock().unwrap().messages["mid"].status, "read");
+        assert_eq!(reported_dropped_receipts(&rt).await, dropped_receipts(&[]));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipts_left_in_the_lane_of_a_connection_that_ends_are_counted_in_the_status_report()
+    {
+        let (rt, local, temp) = device_runtime();
+        sent_to_device(&rt, "codex/sender");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        // The worker stops with the first receipt in hand, and four wait
+        // in the lane behind it.
+        let mut first = super::held::hold("receipt");
+        for _ in 0..5 {
+            feed.send(receipt_of_device("delivered")).unwrap();
+        }
+        first.reached().await;
+        // The device is told that they were read, and its connection ends.
+        read_so_far(&feed, &mut out, "after the receipts").await;
+        feed.send(super::Message::Close(None)).unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            reported_dropped_receipts(&rt).await,
+            dropped_receipts(&[("connectionEnded", 5)])
+        );
+        assert_eq!(
+            rt.state.lock().unwrap().messages["mid"].status,
+            "accepted",
+            "a receipt of the ended connection was passed on"
+        );
+        first.release();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    // The waits for the sender's session are on tokio's clock: paused, it
+    // moves on only when nothing else is left to do.
+    #[tokio::test(start_paused = true)]
+    async fn receipts_that_the_senders_session_does_not_take_in_time_are_counted() {
+        use super::json;
+        let rt = runtime();
+        // A Pi session that takes the receipt and never says it wrote it,
+        // and a Claude session behind a link that takes no more.
+        let _stalled = add_session(&rt, "pi/sender");
+        let (told, _unread) = tokio::sync::mpsc::channel(1);
+        told.try_send(json!({"type":"earlier"}).into())
+            .unwrap_or_else(|_| panic!("fill the link"));
+        {
+            let mut state = rt.state.lock().unwrap();
+            let now = rt.clock.now_ms();
+            for (message, origin) in [("to-pi", "pi/sender"), ("to-claude", "claude/sender")] {
+                state
+                    .admit(message, origin, "pi/target", true, now)
+                    .unwrap();
+                let delivery = state.messages.get_mut(message).unwrap();
+                delivery.outbound_link = Some(TEST_LINK);
+            }
+            state.messages.get_mut("to-claude").unwrap().reply_link = Some(TEST_LINK);
+            state.links.insert(TEST_LINK).connection.writer = Some(told);
+        }
+        for (message, dropped) in [
+            ("to-pi", dropped_receipts(&[("localWriteFailed", 1)])),
+            (
+                "to-claude",
+                dropped_receipts(&[("localWriteFailed", 1), ("nativeTimeout", 1)]),
+            ),
+        ] {
+            let receipt = json!({"message_id":message,"from":"pi/target","status":"read"});
+            super::handle_mesh_receipt(&rt, TEST_LINK, &receipt).await;
+            assert_eq!(
+                rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+                dropped
+            );
         }
     }
 
