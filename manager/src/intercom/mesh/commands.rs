@@ -1063,14 +1063,19 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
         }
         for peer in &book.peers {
             let fp: String = peer.fingerprint.chars().take(12).collect();
+            // A recorded name and address are what an invite or another
+            // machine supplied: they are printed without anything that could
+            // redraw the terminal.
+            let printable = |text: &str| text.chars().filter(|ch| !ch.is_control()).collect::<String>();
+            let name = super::transport::sanitise_peer_name(&peer.name);
             let addrs: Vec<String> = peer
                 .addresses
                 .iter()
-                .map(|a| format!("{} ({})", a.addr, a.source))
+                .map(|a| format!("{} ({})", printable(&a.addr), a.source))
                 .collect();
             lines.push(format!(
                 "recorded    {:<16}  fp={}  addrs={}",
-                if peer.name.is_empty() { "-" } else { &peer.name },
+                if name.is_empty() { "-" } else { &name },
                 fp,
                 if addrs.is_empty() {
                     "-".into()

@@ -7138,6 +7138,28 @@ fn a_device_not_yet_admitted_joins_again_with_the_same_invite() {
 }
 
 #[test]
+fn a_recorded_peer_cannot_forge_or_hide_a_line() {
+    // What a machine records of a peer comes from an invite or from other
+    // machines.
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.join("state/mesh")).unwrap();
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":"ab".repeat(32),
+        "name":FORGING_NAME,
+        "addresses":[{"addr":"192.0.2.7:7447\u{1b}[2K","source":"invite","lastSeenMs":0}],
+    }]});
+    let path = fixture.root.join("state/mesh/mesh-peers.json");
+    fs::write(path, serde_json::to_vec(&book).unwrap()).unwrap();
+    let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "ls"]);
+    assert!(ok, "{stderr}");
+    assert!(!stdout.contains('\u{1b}'), "an escape sequence reached the terminal: {stdout:?}");
+    assert_eq!(
+        stdout.trim_end(),
+        "recorded    ghost[1A[2Kpi-famulus: nothing fits  fp=abababababab  addrs=192.0.2.7:7447[2K (invite)"
+    );
+}
+
+#[test]
 fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     let root = Fixture::new();
     let lower = Fixture::new();
