@@ -5084,7 +5084,10 @@ fn an_address_with_this_machines_own_key_is_not_dialled_without_a_pin() {
     provision_root(&root, "atlas");
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // Both listen on reserved ports: nothing outside this test dials them,
+    // and each handshake they count is one of the two machines' own.
+    let [at_root, at_leaf] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
     root.start();
     let addr = wait_listening(&root);
     seen_on_lan(&leaf, &addr);
@@ -5093,7 +5096,7 @@ fn an_address_with_this_machines_own_key_is_not_dialled_without_a_pin() {
     for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
         configure_mesh(
             &leaf,
-            &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
+            &format!("[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
         );
         leaf.start();
         wait_listening(&leaf);
@@ -6978,7 +6981,10 @@ fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
     provision_root(&root, "atlas");
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // Both listen on reserved ports: nothing outside this test dials them,
+    // and each handshake they count is one of the two machines' own.
+    let [at_root, at_leaf] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
     root.start();
     let addr = wait_listening(&root);
     let book = json!({"version":1,"peers":[{
@@ -6987,7 +6993,7 @@ fn an_address_whose_key_in_the_peer_book_gives_no_pin_is_not_dialled() {
         "addresses":[{"addr":addr,"source":"handshake","lastSeenMs":1}],
     }]});
     fs::write(leaf.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
-    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{at_leaf}'\n"));
     leaf.start();
     let refused = |rows: &[Value]| {
         rows.len() == 1 && rows[0]["state"] == "backoff" && rows[0].get("retry_at_ms").is_none()
@@ -9881,7 +9887,10 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
 /// with the address the root listens on and the time their clocks started
 /// at. That is the time of day, which `mesh invite` and `mesh join` stamp
 /// what they write with. The root listens on a port the system chose: a
-/// listener that is bound again is at another port.
+/// listener that is bound again is at another port. A daemon of another test
+/// may still dial that port from the time it was another listener's, so the
+/// handshakes to compare are those of the members. They listen on reserved
+/// ports, and every link of the root is a link of one of them.
 fn trio_on_a_system_port(names: [&str; 3]) -> ([Fixture; 3], String, u64) {
     trio_with_the_root_at(names, "127.0.0.1:0")
 }
@@ -9900,12 +9909,13 @@ fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], 
     provision_root_at(&root, names[0], now);
     join_from_at(&root, &second, names[1], now);
     join_from_at(&root, &third, names[2], now);
+    let [at_second, at_third] = std::array::from_fn(|_| reserve_addr().local_addr().unwrap().to_string());
     configure_mesh(&root, &format!("[mesh]\nlisten = '{root_listen}'\n"));
     root.start_with(&[], &clock);
     let addr_root = wait_listening(&root);
     configure_mesh(
         &second,
-        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+        &format!("[mesh]\nlisten = '{at_second}'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
     );
     second.start_with(&[], &clock);
     wait_member(&second);
@@ -9913,7 +9923,7 @@ fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], 
     configure_mesh(
         &third,
         &format!(
-            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_second}'\n"
+            "[mesh]\nlisten = '{at_third}'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_second}'\n"
         ),
     );
     third.start_with(&[], &clock);
@@ -9929,7 +9939,9 @@ fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], 
 }
 
 /// The handshakes each daemon of `mesh` has begun since it started. Every
-/// link a daemon opens, and every one it is asked for, begins with one.
+/// link a daemon opens, and every one it is asked for, begins with one. That
+/// includes a dial from outside the test, which a listener on a port the
+/// system chose can get: compare the counts of daemons on reserved ports.
 fn handshakes(mesh: &[&Fixture]) -> Vec<u64> {
     mesh.iter()
         .map(|fixture| daemon_status(fixture)["mesh"]["handshakes"].as_u64().unwrap())
@@ -9937,16 +9949,17 @@ fn handshakes(mesh: &[&Fixture]) -> Vec<u64> {
 }
 
 /// Wait until no daemon of `mesh` opens a link any more: the links they
-/// have are the ones they keep. Returns their handshake counts.
-fn at_rest(mesh: &[&Fixture]) -> Vec<u64> {
+/// have are the ones they keep. Returns the handshake counts of `counted`,
+/// the daemons of it that nothing outside the test dials.
+fn at_rest(mesh: &[&Fixture], counted: &[&Fixture]) -> Vec<u64> {
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    let mut seen = handshakes(mesh);
+    let mut seen = handshakes(counted);
     loop {
         // Longer than a connection that another replaced is still read.
         for fixture in mesh {
             fixture.let_pass(DRAIN_GRACE_MS + 1_000);
         }
-        let now = handshakes(mesh);
+        let now = handshakes(counted);
         if now == seen {
             return now;
         }
@@ -9981,14 +9994,14 @@ fn within(mesh: &[&Fixture], budget_ms: u64, waiting_for: &str, mut done: impl F
 fn an_invite_made_on_a_running_root_opens_no_link_again() {
     let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
     let mesh = [&root, &beta, &gamma];
-    let before = at_rest(&mesh);
+    let before = at_rest(&mesh, &[&beta, &gamma]);
 
     let (ok, token, stderr) = run_cli(&root, &["mesh", "invite", "--ttl", "1h"]);
     assert!(ok, "mesh invite failed: {stderr}");
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&mesh), before, "a link was opened again after `mesh invite`");
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again after `mesh invite`");
     assert_eq!(wait_listening(&root), listening, "the root bound its listener again after `mesh invite`");
 
     let mut delta = Fixture::new();
@@ -10018,7 +10031,7 @@ fn an_invite_made_on_a_running_root_opens_no_link_again() {
 fn renaming_a_linked_member_opens_no_link_again() {
     let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
     let mesh = [&root, &beta, &gamma];
-    let before = at_rest(&mesh);
+    let before = at_rest(&mesh, &[&beta, &gamma]);
 
     mesh_rename(&root, &["beta", "delta"]);
     within(&mesh, 5_000, "a machine kept the former name of the device", || {
@@ -10028,7 +10041,7 @@ fn renaming_a_linked_member_opens_no_link_again() {
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the rename");
     assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
     assert!(beta_is_delta(&root, &beta, &gamma), "the new name did not last");
 }
@@ -10038,7 +10051,7 @@ fn renaming_a_linked_member_opens_no_link_again() {
 fn renaming_the_root_opens_no_link_again() {
     let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
     let mesh = [&root, &beta, &gamma];
-    let before = at_rest(&mesh);
+    let before = at_rest(&mesh, &[&beta, &gamma]);
 
     mesh_rename(&root, &["omega"]);
     let machines = sorted(&["beta", "gamma", "omega"]);
@@ -10052,7 +10065,7 @@ fn renaming_the_root_opens_no_link_again() {
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the rename");
     assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
     assert!(renamed(), "the new name did not last");
 }
@@ -10063,7 +10076,7 @@ fn renaming_the_root_opens_no_link_again() {
 fn revoking_a_linked_member_closes_its_link_and_no_other() {
     let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
     let mesh = [&root, &beta, &gamma];
-    let before = at_rest(&mesh);
+    let before = at_rest(&mesh, &[&gamma]);
 
     let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "beta"]);
     assert!(ok, "mesh revoke failed: {stderr}");
@@ -10082,7 +10095,7 @@ fn revoking_a_linked_member_closes_its_link_and_no_other() {
     assert_eq!(known_machines(&root), left, "the root linked to the device it revoked");
     assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
     // The third machine dialled the root when it started, and not since.
-    assert_eq!(handshakes(&[&gamma]), before[2..], "the link of another member was opened again");
+    assert_eq!(handshakes(&[&gamma]), before, "the link of another member was opened again");
     assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
 }
 
@@ -10094,14 +10107,14 @@ fn revoking_a_device_that_is_not_linked_opens_no_link_again() {
     // A fourth machine holds an invite and has not connected.
     let outsider = Fixture::new();
     join_from_at(&root, &outsider, "delta", now);
-    let before = at_rest(&mesh);
+    let before = at_rest(&mesh, &[&beta, &gamma]);
 
     let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", &device_fp(&outsider)]);
     assert!(ok, "mesh revoke failed: {stderr}");
     for fixture in mesh {
         fixture.let_pass(2_000);
     }
-    assert_eq!(handshakes(&mesh), before, "a link was opened again for the revocation");
+    assert_eq!(handshakes(&[&beta, &gamma]), before, "a link was opened again for the revocation");
     assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
     assert!(
         dial_on(&mesh_rt(), local_identity(&outsider), &listening, now).is_err(),
@@ -10468,9 +10481,11 @@ fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
     let mut leaf = Fixture::new();
     provision_root(&root, "atlas");
     join_from(&root, &leaf, "leaf");
-    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // On a reserved port, as the leaf: nothing outside this test dials it.
+    let at_root = reserve_addr().local_addr().unwrap().to_string();
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
     root.start();
-    let at_root = wait_listening(&root);
+    assert_eq!(wait_listening(&root), at_root);
     configure_mesh(
         &leaf,
         &format!("[mesh]\nlisten = '{at_leaf}'\n[[mesh.peers]]\naddress = '{at_root}'\n"),
@@ -10478,7 +10493,7 @@ fn a_listener_bound_after_a_link_is_up_is_told_over_that_link() {
     leaf.start();
     wait_member(&leaf);
     let mesh = [&root, &leaf];
-    let before = at_rest(&mesh);
+    let before = at_rest(&mesh, &mesh);
     let listener = daemon_status(&leaf)["mesh"]["listener"].clone();
     assert!(listener.as_str().unwrap_or_default().contains("bind failed"), "the leaf's port was not held: {listener}");
 
