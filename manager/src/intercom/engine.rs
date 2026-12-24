@@ -14,7 +14,7 @@ use std::time::Duration;
 pub(super) use super::delivery::{delivery_lanes, deliver_target, send_receipt, Lanes, LaneCaps, MeshDelivery, REMOTE_REFUSED};
 #[allow(unused_imports)]
 pub(super) use super::link_rpc::{
-    call, call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link, park_controls,
+    call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link, park_controls,
     send_on, snapshot_rows, spawn_remote_op, status_from_call_error,
     REMOTE_OP_TASKS,
 };

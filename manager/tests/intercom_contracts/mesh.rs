@@ -1130,7 +1130,7 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
     assert_eq!(wait_listening(&leaf), addr.to_string());
     root.start();
     wait_peer_state(&root, "connected-outbound");
-    let mut caller = root.plugin("caller", "idle");
+    let mut caller = root.connect();
     assert!(caller.ok(json!({"op":"status","machine":"leaf"}))["report"].is_object());
     let old = fingerprint(ready_mesh(&leaf).device.spki());
 
@@ -1505,7 +1505,7 @@ fn mesh_idle_watch_survives_link_drop_and_notices_keep_subscription_id() {
     root.let_pass(500);
     leaf.let_pass(500);
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed",
         "replacing the mesh generation must not terminate an acked watch"
     );
@@ -1662,7 +1662,7 @@ fn mesh_idle_mismatched_origin_target_watcher_or_uuid_never_consumes_the_watch()
     leaf.let_pass(500);
     watcher.no_event();
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed"
     );
 }
@@ -1877,9 +1877,8 @@ fn mesh_remote_status_redacts_token_and_key_material() {
     let mut root = Fixture::new();
     let mut leaf = Fixture::new();
     connect_listed_pair(&mut root, &mut leaf);
-    let mut watcher = leaf.plugin("watcher", "idle");
     wait_member(&leaf);
-    let reply = watcher.ok(json!({"op":"status","machine":"rooty"}));
+    let reply = leaf.connect().ok(json!({"op":"status","machine":"rooty"}));
     let report = &reply["report"];
     assert!(report.is_object(), "{reply}");
     assert!(
@@ -2052,7 +2051,7 @@ fn mesh_idle_notice_mismatch(from: &str, watcher_id: &str, sub: Option<&str>) {
     leaf.let_pass(500);
     watcher.no_event();
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed"
     );
 }
@@ -2095,7 +2094,7 @@ fn mesh_third_member_idle_frame(kind: &str) {
     leaf.let_pass(500);
     watcher.no_event();
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+        leaf.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
         "subscribed",
         "{kind} from a third member completed the A-B watch"
     );
@@ -2177,7 +2176,7 @@ fn mesh_idle_notice_on_watch_link(from: &str, watcher_id: &str) {
     assert_eq!(subscribed["status"], "subscribed", "{subscribed}");
     watcher.no_event();
     assert_eq!(
-        watcher.ok(json!({"op":"idle_status","subscription_id":sub_id}))["status"],
+        root.connect().ok(json!({"op":"idle_status","subscription_id":sub_id}))["status"],
         "subscribed"
     );
 }
@@ -2637,8 +2636,7 @@ fn mesh_remote_status_omits_mcp_token_file_while_mcp_is_running() {
     assert_eq!(local["mcp_status"], "running", "{local}");
     let token_file = local["mcp_token_file"].as_str().unwrap_or_default();
     assert!(!token_file.is_empty(), "mcp token file missing locally: {local}");
-    let mut watcher = leaf.plugin("watcher", "idle");
-    let reply = watcher.ok(json!({"op":"status","machine":"rooty"}));
+    let reply = leaf.connect().ok(json!({"op":"status","machine":"rooty"}));
     let report = &reply["report"];
     assert!(report.get("mcp_token_file").is_none(), "mcp token path leaked: {report}");
 }
@@ -2649,8 +2647,7 @@ fn mesh_unknown_machine_name_is_an_error() {
     let mut leaf = Fixture::new();
     connect_listed_pair(&mut root, &mut leaf);
     wait_member(&leaf);
-    let mut watcher = leaf.plugin("watcher", "idle");
-    let reply = watcher.call(json!({"op":"status","machine":"typo"}));
+    let reply = leaf.connect().call(json!({"op":"status","machine":"typo"}));
     assert_ne!(reply["ok"], true, "typo routed to the only link: {reply}");
 }
 
@@ -3244,7 +3241,7 @@ fn mesh_early_receipt_before_ack_keeps_exact_message_id() {
     }
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let status = sender.ok(json!({"op":"message_status","message_id":mid}));
+        let status = root.connect().ok(json!({"op":"message_status","message_id":mid}));
         if status["status"] == "held" {
             break;
         }

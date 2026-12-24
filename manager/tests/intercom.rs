@@ -1,4 +1,6 @@
-//! Intercom contracts exercise the installed Rust binary over the legacy Pi JSONL socket.
+//! Intercom contracts exercise the installed Rust binary: its pi sessions
+//! over the manager socket, as the extension holds them, and the CLI's ops
+//! over the bridge's own JSONL socket.
 #![cfg(unix)]
 
 #[path = "intercom_contracts/cli.rs"]
@@ -577,14 +579,39 @@ impl Fixture {
         }
     }
 
+    /// A client of the bridge's own socket, as the CLI is: it speaks for no
+    /// session.
     fn connect(&self) -> Peer {
         let mut peer = Peer::new(UnixStream::connect(&self.sock).unwrap());
         peer.manual = self.manual;
         peer
     }
 
+    /// The manager connection of pi session `id`'s extension, which has not
+    /// registered the session with the bridge yet.
+    fn session(&self, id: &str) -> Peer {
+        self.session_of(id, std::process::id())
+    }
+
+    /// `session`, for a pi process other than this test.
+    fn session_of(&self, id: &str, pi_pid: u32) -> Peer {
+        let stream = UnixStream::connect(self.root.join("manager/manager.sock")).unwrap();
+        let mut peer = Peer::new(stream);
+        peer.manual = self.manual;
+        let id = id.strip_prefix("pi/").unwrap_or(id);
+        let hello = json!({"v":1,"id":"hello","type":"hello","client_kind":"extension","session_id":id,"pi_pid":pi_pid});
+        peer.write_frame(&hello);
+        let reply = peer.read_frame();
+        assert_eq!(reply["id"], "hello", "the manager answered something else first: {reply}");
+        assert_eq!(reply["ok"], true, "the manager refused pi session {id}: {reply}");
+        peer.session = true;
+        peer
+    }
+
+    /// A pi session registered with the bridge by its extension, on the
+    /// manager connection.
     fn plugin(&self, id: &str, status: &str) -> Peer {
-        let mut peer = self.connect();
+        let mut peer = self.session(id);
         peer.register(id, status, &["read_receipts", "idle_state_v1"]);
         peer
     }
@@ -644,8 +671,19 @@ impl Drop for Fixture {
     }
 }
 
+/// One connection to a fixture's daemon, in the one shape the contracts are
+/// written in: a request is an op object, its answer carries `ok` or an
+/// `error` string, and whatever else arrives is a pushed frame with a `type`.
+///
+/// It is either a client of the bridge's own socket (`Fixture::connect`,
+/// JSON lines) or the manager connection of one pi session's extension
+/// (`Fixture::session`): there an op travels in an `intercom` request, a
+/// pushed frame arrives in an `intercom` event, and any other event the
+/// manager sends the session reads as a frame of that event's name.
 struct Peer {
     reader: BufReader<UnixStream>,
+    /// The connection is a pi session's, on the manager socket.
+    session: bool,
     pushed: VecDeque<Value>,
     sequence: u64,
     /// Its daemon runs on the manual clock (see `no_event`).
@@ -658,6 +696,7 @@ impl Peer {
         stream.set_write_timeout(Some(TIMEOUT)).unwrap();
         Self {
             reader: BufReader::new(stream),
+            session: false,
             pushed: VecDeque::new(),
             sequence: 0,
             manual: false,
@@ -687,10 +726,33 @@ impl Peer {
         }
     }
 
+    /// Send one request: a JSON line on the bridge's socket, an `intercom`
+    /// request frame on a pi session's manager connection.
     fn try_write(&mut self, value: &Value, deadline: Instant) -> std::io::Result<()> {
+        if self.session {
+            let request = json!({"v":1,"id":value["id"],"type":"intercom","op":value});
+            return self.try_write_bytes(&Self::frame(&request), deadline);
+        }
         let mut bytes = serde_json::to_vec(value).unwrap();
         bytes.push(b'\n');
-        let mut remaining = bytes.as_slice();
+        self.try_write_bytes(&bytes, deadline)
+    }
+
+    /// A manager protocol frame: a big-endian length, then the JSON.
+    fn frame(value: &Value) -> Vec<u8> {
+        let body = serde_json::to_vec(value).unwrap();
+        let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    /// Write a manager protocol frame as it is (the hello, a raw request).
+    fn write_frame(&mut self, value: &Value) {
+        self.try_write_bytes(&Self::frame(value), Instant::now() + RESPONSE_TIMEOUT).unwrap();
+    }
+
+    fn try_write_bytes(&mut self, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+        let mut remaining = bytes;
         while !remaining.is_empty() {
             Self::set_timeout(self.reader.get_mut().set_write_timeout(Some(Self::remaining(deadline)?)))?;
             match self.reader.get_mut().write(remaining) {
@@ -713,7 +775,93 @@ impl Peer {
         self.try_write(value, Instant::now() + RESPONSE_TIMEOUT).unwrap();
     }
 
+    /// The next answer or pushed frame, in the shape described on `Peer`.
     fn try_read(&mut self, deadline: Instant) -> std::io::Result<Value> {
+        if !self.session {
+            return self.try_read_line(deadline);
+        }
+        let mut frame = self.try_read_frame(deadline)?;
+        if frame["type"] == "event" {
+            return Ok(if frame["event"] == "intercom" {
+                frame["frame"].take()
+            } else {
+                let fields = frame.as_object_mut().unwrap();
+                fields.remove("v");
+                let event = fields.remove("event").unwrap_or_default();
+                fields.insert("type".into(), event);
+                frame
+            });
+        }
+        // A refused request carries the manager's `{code, message}`; an op
+        // that answered with its own error string is not `ok` on the
+        // bridge's socket either.
+        let fields = frame.as_object_mut().unwrap();
+        fields.remove("v");
+        match fields.remove("error") {
+            Some(Value::Object(error)) => {
+                fields.remove("ok");
+                fields.insert("error".into(), error["message"].clone());
+                fields.insert("code".into(), error["code"].clone());
+            }
+            Some(error) => {
+                if error.as_str().is_some_and(|error| !error.is_empty()) {
+                    fields.remove("ok");
+                }
+                fields.insert("error".into(), error);
+            }
+            None => {}
+        }
+        Ok(frame)
+    }
+
+    /// Read one manager protocol frame as it is.
+    fn read_frame(&mut self) -> Value {
+        self.try_read_frame(Instant::now() + RESPONSE_TIMEOUT)
+            .expect("read manager frame before deadline")
+    }
+
+    fn try_read_frame(&mut self, deadline: Instant) -> std::io::Result<Value> {
+        let mut bytes = Vec::new();
+        // The length prefix, then a body of that length.
+        let mut wanted = 4;
+        let mut prefix = true;
+        loop {
+            while bytes.len() < wanted {
+                Self::set_timeout(self.reader.get_mut().set_read_timeout(Some(Self::remaining(deadline)?)))?;
+                let available = match self.reader.fill_buf() {
+                    Ok(available) => available,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                };
+                if available.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "manager closed socket before response",
+                    ));
+                }
+                let consumed = available.len().min(wanted - bytes.len());
+                bytes.extend_from_slice(&available[..consumed]);
+                self.reader.consume(consumed);
+                Self::remaining(deadline)?;
+            }
+            if !prefix {
+                break;
+            }
+            wanted = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            bytes.clear();
+            prefix = false;
+        }
+        let frame = serde_json::from_slice(&bytes).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid manager frame: {error}: {:?}", String::from_utf8_lossy(&bytes)),
+            )
+        })?;
+        Self::remaining(deadline)?;
+        Ok(frame)
+    }
+
+    fn try_read_line(&mut self, deadline: Instant) -> std::io::Result<Value> {
         let mut line = Vec::new();
         loop {
             Self::set_timeout(self.reader.get_mut().set_read_timeout(Some(Self::remaining(deadline)?)))?;
@@ -813,13 +961,16 @@ impl Peer {
         assert!(fixture.manual, "event_stepping needs the manual clock");
         let mut stepped = 0;
         while self.pushed.is_empty() {
+            // Wait briefly for a frame to start; once it has, read all of it.
             self.reader
                 .get_mut()
                 .set_read_timeout(Some(Duration::from_millis(20)))
                 .unwrap();
-            let mut line = String::new();
-            match self.reader.read_line(&mut line) {
-                Ok(n) if n > 0 => self.pushed.push_back(serde_json::from_str(&line).unwrap()),
+            match self.reader.fill_buf().map(<[u8]>::len) {
+                Ok(buffered) if buffered > 0 => {
+                    let frame = self.read();
+                    self.pushed.push_back(frame);
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -835,6 +986,14 @@ impl Peer {
         }
         self.reader.get_mut().set_read_timeout(Some(TIMEOUT)).unwrap();
         self.event(kind)
+    }
+
+    /// Block until the next frame has started to arrive, and leave it
+    /// unread. The daemon is then still writing a frame too large for the
+    /// socket's buffers.
+    fn wait_incoming(&mut self) {
+        let buffered = self.reader.fill_buf().expect("a frame entered the socket").len();
+        assert!(buffered > 0, "the connection closed before a frame arrived");
     }
 
     /// Nothing has been pushed to this peer. On the manual clock this is a
@@ -903,6 +1062,47 @@ fn peer_rpc_rejects_buffered_success_after_its_deadline() {
         matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::TimedOut),
         "expired readiness budget accepted buffered success: {result:?}"
     );
+}
+
+#[test]
+fn a_session_peer_reads_manager_frames_in_the_bridge_socket_shape() {
+    use std::io::Read;
+    let (client, mut manager) = UnixStream::pair().unwrap();
+    let mut peer = Peer::new(client);
+    peer.session = true;
+    let request = thread::spawn(move || {
+        let mut prefix = [0u8; 4];
+        manager.read_exact(&mut prefix).unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+        manager.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        // A pushed frame split across writes, another event, then answers.
+        let deliver = Peer::frame(&json!({"v":1,"type":"event","event":"intercom","frame":{"type":"deliver","body":"hi"}}));
+        manager.write_all(&deliver[..7]).unwrap();
+        manager.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        manager.write_all(&deliver[7..]).unwrap();
+        for frame in [
+            json!({"v":1,"type":"event","event":"intercom_reset"}),
+            json!({"v":1,"id":request["id"],"ok":false,"error":{"code":"E_BAD_REQUEST","message":"session not registered"}}),
+            json!({"v":1,"id":"request-2","ok":true,"status":"unknown","error":"peer unreachable"}),
+            json!({"v":1,"id":"request-3","ok":true,"session_id":"pi/one"}),
+        ] {
+            manager.write_all(&Peer::frame(&frame)).unwrap();
+        }
+        (request, manager)
+    });
+    let refused = peer.reject(json!({"op":"send","to":"pi/two","body":"x"}), "not registered");
+    assert_eq!(refused, json!({"id":"request-1","error":"session not registered","code":"E_BAD_REQUEST"}));
+    let (request, _manager) = request.join().unwrap();
+    assert_eq!(
+        request,
+        json!({"v":1,"id":"request-1","type":"intercom","op":{"id":"request-1","op":"send","to":"pi/two","body":"x"}})
+    );
+    assert_eq!(peer.event("deliver")["body"], "hi");
+    assert_eq!(peer.event("intercom_reset"), json!({"type":"intercom_reset"}));
+    assert_eq!(peer.read(), json!({"id":"request-2","status":"unknown","error":"peer unreachable"}));
+    assert_eq!(peer.read(), json!({"id":"request-3","ok":true,"session_id":"pi/one"}));
 }
 
 #[test]
@@ -1260,7 +1460,7 @@ fn malformed_config_fails_cli_commands_and_leaves_serve_without_a_bridge() {
 }
 
 #[test]
-fn registration_refresh_switch_and_disconnect_keep_directory_live() {
+fn registration_refresh_and_disconnect_keep_directory_live() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut plugin = fixture.plugin("one", "busy");
@@ -1284,26 +1484,39 @@ fn registration_refresh_switch_and_disconnect_keep_directory_live() {
             .count(),
         1
     );
-    plugin.register("two", "idle", &["read_receipts", "idle_state_v1"]);
-    fixture.wait_absent("pi/one");
-    assert!(fixture.sessions().iter().any(|s| s["id"] == "pi/two"));
+    assert_eq!(
+        fixture.sessions().iter().find(|s| s["id"] == "pi/one").unwrap()["status"],
+        "waiting"
+    );
+    // The connection speaks for this one session and no other.
+    plugin.reject(
+        json!({"op":"register","session":{"id":"two","status":"idle"}}),
+        "session id mismatch",
+    );
+    assert!(!fixture.sessions().iter().any(|s| s["id"] == "pi/two"));
     drop(plugin);
-    fixture.wait_absent("pi/two");
+    fixture.wait_absent("pi/one");
 }
 
 #[test]
-fn replacement_owner_survives_old_unregister_and_rejects_old_send() {
+fn replacement_owner_survives_the_old_connection_and_rejects_old_send() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut old = fixture.plugin("owner", "busy");
     let mut replacement = fixture.plugin("owner", "idle");
     let mut target = fixture.plugin("target", "busy");
-    old.reject(
+    // The manager closes the connection a session was rebound from. A send
+    // already on its way is refused or never answered.
+    let stale = old.try_call(
         json!({"op":"send","to":"pi/target","body":"must not arrive"}),
-        "ownership",
+        Instant::now() + TIMEOUT,
+    );
+    assert!(
+        !matches!(&stale, Ok(reply) if reply["ok"] == true),
+        "the old connection still sent: {stale:?}"
     );
     target.no_event();
-    old.ok(json!({"op":"unregister"}));
+    drop(old);
     assert!(fixture.sessions().iter().any(|s| s["id"] == "pi/owner"));
     let sent = replacement.ok(json!({"op":"send","to":"pi/target","body":"current owner"}));
     assert_eq!(target.event("deliver")["message_id"], sent["message_id"]);
@@ -1355,13 +1568,13 @@ fn forged_cross_session_receipt_does_not_consume_the_real_target_route() {
 fn receipt_validation_and_unknown_operations_leave_connection_usable() {
     let mut fixture = Fixture::new();
     fixture.start();
-    let mut unbound = fixture.connect();
+    let mut unbound = fixture.session("target");
     unbound.reject(
         json!({"op":"receipt","message_id":"missing","status":"read"}),
         "registered",
     );
     unbound.reject(json!({"op":"register"}), "session.id");
-    unbound.reject(json!({"op":"not-an-operation"}), "unknown");
+    unbound.reject(json!({"op":"not-an-operation"}), "not registered");
     unbound.ok(json!({"op":"list"}));
     unbound.register("target", "busy", &["read_receipts"]);
     unbound.reject(
@@ -1369,7 +1582,12 @@ fn receipt_validation_and_unknown_operations_leave_connection_usable() {
         "read or dropped",
     );
     unbound.reject(json!({"op":"receipt","status":"read"}), "message_id");
+    unbound.reject(json!({"op":"not-an-operation"}), "not available");
     unbound.ok(json!({"op":"list"}));
+    // The bridge's own socket names an operation it does not know.
+    let mut cli = fixture.connect();
+    cli.reject(json!({"op":"not-an-operation"}), "unknown");
+    cli.ok(json!({"op":"list"}));
 }
 
 #[test]
@@ -1412,7 +1630,12 @@ fn idle_is_one_shot_bound_to_watcher_and_not_a_message_receipt() {
     let mut watcher = fixture.plugin("watcher", "busy");
     let mut target = fixture.plugin("target", "busy");
     let mut stranger = fixture.plugin("stranger", "busy");
-    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/target","as":"pi/stranger"}));
+    // A session watches as itself and as nobody else.
+    watcher.reject(
+        json!({"op":"subscribe_idle","to":"pi/target","as":"pi/stranger"}),
+        "as= is not available",
+    );
+    let subscribed = watcher.ok(json!({"op":"subscribe_idle","to":"pi/target"}));
     assert_eq!(subscribed["status"], "subscribed");
     assert!(!subscribed["delivery_mode"]
         .as_str()
@@ -1430,12 +1653,13 @@ fn idle_is_one_shot_bound_to_watcher_and_not_a_message_receipt() {
     assert_eq!(notice["session_id"], "pi/watcher");
     assert_eq!(notice["from"], "pi/target");
     assert!(notice.get("body").is_none_or(|v| v == ""));
-    let status = watcher.ok(json!({"op":"idle_status","subscription_id":id}));
+    let status = fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}));
     assert_eq!(status["status"], "idle");
     stranger.reject(
         json!({"op":"idle_status","subscription_id":id}),
-        "another session",
+        "not available to a pi session",
     );
+    stranger.no_event();
     target.register("target", "busy", &["read_receipts", "idle_state_v1"]);
     target.register("target", "idle", &["read_receipts", "idle_state_v1"]);
     watcher.quiet_for(&fixture, IDLE_QUIET_MS);
@@ -1446,13 +1670,13 @@ fn idle_requires_capability_and_explicit_local_watcher() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut watcher = fixture.plugin("watcher", "busy");
-    let mut old = fixture.connect();
+    let mut old = fixture.session("legacy");
     old.register("legacy", "idle", &["read_receipts"]);
     watcher.reject(json!({"op":"subscribe_idle","to":"pi/legacy"}), "upgrade");
     fixture
         .connect()
         .reject(json!({"op":"subscribe_idle","to":"pi/watcher"}), "watcher");
-    watcher.reject(
+    fixture.connect().reject(
         json!({"op":"idle_status","subscription_id":"missing"}),
         "unknown",
     );
@@ -1468,8 +1692,9 @@ fn idle_explicit_unregister_is_exit_but_transport_loss_is_not() {
     drop(target);
     fixture.wait_absent("pi/target");
     watcher.quiet_for(&fixture, IDLE_QUIET_MS);
-    let status =
-        watcher.ok(json!({"op":"idle_status","subscription_id":subscription["subscription_id"]}));
+    let status = fixture
+        .connect()
+        .ok(json!({"op":"idle_status","subscription_id":subscription["subscription_id"]}));
     assert_eq!(status["status"], "subscribed");
     target = fixture.plugin("target", "busy");
     target.ok(json!({"op":"unregister"}));
@@ -1509,7 +1734,7 @@ fn idle_per_watcher_capacity_rejects_fifth_without_evicting_first() {
     watcher.reject(json!({"op":"subscribe_idle","to":"pi/target"}), "capacity");
     for id in ids {
         assert_eq!(
-            watcher.ok(json!({"op":"idle_status","subscription_id":id}))["status"],
+            fixture.connect().ok(json!({"op":"idle_status","subscription_id":id}))["status"],
             "subscribed"
         );
     }
@@ -1520,32 +1745,18 @@ fn publication_unpublish_restore_requires_fresh_registration() {
     let mut fixture = Fixture::new();
     fixture.start();
     let mut target = fixture.plugin("target", "busy");
-    // macOS rejects SO_RCVTIMEO with EINVAL once the peer has shut down.
-    target
-        .reader
-        .get_mut()
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
     let mut admin = fixture.connect();
     admin.ok(json!({"op":"session_unpublish","args":["pi/target"]}));
     fixture.wait_absent("pi/target");
-    let mut line = String::new();
-    assert_eq!(
-        target
-            .reader
-            .read_line(&mut line)
-            .expect("unpublish must close the idle owner connection"),
-        0,
-        "unpublish emitted a frame instead of EOF: {line}"
-    );
+    // The owner's port is closed under it, which its extension is told.
+    target.event("intercom_reset");
     let rows = admin.ok(json!({"op":"session_registrations","all":true}));
     assert!(rows["sessions"]
         .as_array()
         .unwrap()
         .iter()
         .any(|s| s["id"] == "pi/target" && s["status"] == "unpublished"));
-    let mut blocked = fixture.connect();
-    blocked.reject(
+    target.reject(
         json!({"op":"register","session":{"id":"target"}}),
         "unpublished",
     );
@@ -1557,28 +1768,9 @@ fn publication_unpublish_restore_requires_fresh_registration() {
         .unwrap()
         .iter()
         .any(|s| s["id"] == "pi/target" && s["status"] == "restoring"));
-    drop(target);
-    let mut target = fixture.plugin("target", "idle");
+    target.register("target", "idle", &["read_receipts", "idle_state_v1"]);
     assert!(fixture.sessions().iter().any(|s| s["id"] == "pi/target"));
     target.ok(json!({"op":"unregister"}));
-}
-
-#[test]
-fn publication_restoring_rejects_inbound_until_fresh_registration() {
-    let mut fixture = Fixture::new();
-    fixture.start();
-    let target = fixture.plugin("target", "idle");
-    let mut admin = fixture.connect();
-    let mut inbound = fixture.connect();
-    let request =
-        json!({"op":"inbound","session":{"id":"target"},"body":"restoring must not forward"});
-    admin.ok(json!({"op":"session_unpublish","args":["pi/target"]}));
-    inbound.reject(request.clone(), "unpublished");
-    admin.ok(json!({"op":"session_restore","args":["pi/target"]}));
-    inbound.reject(request.clone(), "unpublished");
-    drop(target);
-    let _fresh = fixture.plugin("target", "idle");
-    inbound.ok(request);
 }
 
 #[test]
@@ -1588,7 +1780,7 @@ fn publication_batch_validation_is_atomic_local_and_unbound_only() {
     let mut plugin = fixture.plugin("keep", "busy");
     plugin.reject(
         json!({"op":"session_unpublish","args":["pi/keep"]}),
-        "unregistered",
+        "not available to a pi session",
     );
     let mut admin = fixture.connect();
     admin.reject(
@@ -1617,6 +1809,15 @@ fn jsonl_fragmentation_pipelining_and_oversize_do_not_break_other_clients() {
         .unwrap();
     assert_eq!(peer.read()["id"], "split");
     assert_eq!(peer.read()["id"], "second");
+    // A line that is not a request is answered, then the connection ends.
+    let mut garbled = fixture.connect();
+    garbled.reader.get_mut().write_all(b"not a request\n").unwrap();
+    assert_eq!(garbled.read(), json!({"error":"invalid JSON request"}));
+    let closed = garbled.try_read(Instant::now() + TIMEOUT);
+    assert!(
+        matches!(&closed, Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "the connection stayed open after an invalid line: {closed:?}"
+    );
     let mut oversized = fixture.connect();
     let bytes = vec![b'x'; (1 << 20) + 1];
     let _ = oversized.reader.get_mut().write_all(&bytes);
@@ -1647,20 +1848,33 @@ fn live_socket_is_never_stolen_by_a_second_manager_home() {
         .any(|row| row["id"] == "pi/first-home"));
 }
 
+/// A pi session's extension, as a process the manager hosts: it registers
+/// the session on the manager socket, watches `pi/target`, and appends every
+/// frame it is sent to a file.
 const TASK_WATCHER: &str = r#"
-import json, signal, socket, sys
+import json, os, signal, socket, struct, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 stream = socket.socket(socket.AF_UNIX)
 stream.connect(sys.argv[1])
 out = open(sys.argv[2], 'a')
 for request in [
-    {'id': 'register', 'op': 'register', 'session': {'id': 'task-watcher', 'name': 'task watcher', 'cwd': '/fixture/project', 'status': 'busy', 'caps': ['read_receipts', 'idle_state_v1'], 'updated_at': 1}},
-    {'id': 'subscribe', 'op': 'subscribe_idle', 'to': 'pi/target'},
+    {'id': 'hello', 'type': 'hello', 'client_kind': 'extension', 'session_id': 'task-watcher', 'pi_pid': os.getpid()},
+    {'id': 'register', 'type': 'intercom', 'op': {'op': 'register', 'session': {'id': 'task-watcher', 'name': 'task watcher', 'cwd': '/fixture/project', 'status': 'busy', 'caps': ['read_receipts', 'idle_state_v1'], 'updated_at': 1}}},
+    {'id': 'subscribe', 'type': 'intercom', 'op': {'op': 'subscribe_idle', 'to': 'pi/target'}},
 ]:
-    stream.sendall((json.dumps(request) + '\n').encode())
-for line in stream.makefile():
-    out.write(line)
-    out.flush()
+    body = json.dumps(dict(request, v=1)).encode()
+    stream.sendall(struct.pack('>I', len(body)) + body)
+received = b''
+while True:
+    while len(received) >= 4 and len(received) - 4 >= struct.unpack('>I', received[:4])[0]:
+        size = struct.unpack('>I', received[:4])[0]
+        out.write(received[4:4 + size].decode() + '\n')
+        out.flush()
+        received = received[4 + size:]
+    chunk = stream.recv(65536)
+    if not chunk:
+        break
+    received += chunk
 "#;
 
 
@@ -1676,7 +1890,7 @@ fn shutdown_notifies_a_task_hosted_idle_watcher_before_terminating_it() {
         UnixStream::connect(fixture.root.join("manager/manager.sock")).unwrap(),
     );
     manager.hello_ext("watcher-host");
-    manager.request_ok(json!({"type":"start","kind":"shell","command":format!("exec python3 {} {} {}", script.display(), fixture.sock.display(), frames.display()),"cwd":fixture.root,"env":{},"run_in_background":true}));
+    manager.request_ok(json!({"type":"start","kind":"shell","command":format!("exec python3 {} {} {}", script.display(), fixture.root.join("manager/manager.sock").display(), frames.display()),"cwd":fixture.root,"env":{},"run_in_background":true}));
     let deadline = Instant::now() + TIMEOUT;
     let subscription = loop {
         let subscribed = fs::read_to_string(&frames)
@@ -1703,7 +1917,8 @@ fn shutdown_notifies_a_task_hosted_idle_watcher_before_terminating_it() {
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|frame| frame["type"] == "idle_notice")
+        .filter(|frame| frame["event"] == "intercom" && frame["frame"]["type"] == "idle_notice")
+        .map(|mut frame| frame["frame"].take())
         .collect();
     assert!(
         notices
@@ -1926,7 +2141,7 @@ fn mixed_version_watchers_share_one_target_without_pushing_to_legacy_plugin() {
     let mut fixture = Fixture::new();
     fixture.start_clocked();
     let mut modern = fixture.plugin("modern-watcher", "busy");
-    let mut legacy = fixture.connect();
+    let mut legacy = fixture.session("legacy-watcher");
     legacy.register("legacy-watcher", "busy", &["read_receipts"]);
     let mut target = fixture.plugin("mixed-target", "busy");
     let pushed = modern.ok(json!({"op":"subscribe_idle","to":"pi/mixed-target"}));
@@ -1939,7 +2154,7 @@ fn mixed_version_watchers_share_one_target_without_pushing_to_legacy_plugin() {
     assert_eq!(notice["subscription_id"], pushed["subscription_id"]);
     assert_eq!(notice["status"], "idle");
     assert_eq!(
-        legacy.ok(json!({"op":"idle_status","subscription_id":polled["subscription_id"]}))
+        fixture.connect().ok(json!({"op":"idle_status","subscription_id":polled["subscription_id"]}))
             ["status"],
         "idle"
     );

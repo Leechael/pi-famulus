@@ -70,7 +70,7 @@ The messaging bridge reads only the `messaging` object in this same file. Messag
 | `enabled` | leftover | Parsed and ignored, whether `true` or `false`: not a switch, messaging is always on. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true`. |
 | `name` | `""` | Device name shown by messaging status surfaces; the hostname when empty. |
 | `server` / `token` / `tlsInsecure` | leftover | Parsed; the hosted relay they configured is gone, so they are ignored and never dialed. `pi-famulus status --tools --json` reports the names that are set in `"legacyRelayIgnored"`. |
-| `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket. |
+| `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket, for the `pi-famulus` messaging commands. Sessions do not register on it. |
 | `stateDir` | `"~/.pi/agent/pi-famulus/messaging"` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
 | `mcpToken` | `""` | MCP bearer token; empty generates a stable private token. |

@@ -1,44 +1,54 @@
-//! The per-connection intercom port: one client's session registration and
-//! ops against the bridge runtime, shared by the legacy client socket and the
-//! famulus manager connection (`intercom` request, protocol 7).
+//! The per-connection intercom port: the ops one connection may issue
+//! against the bridge runtime. Two kinds of connection have one.
 //!
-//! Extracted from `localrpc.rs` (pi-famulus client protocol) so the
-//! famulus manager connection serves the same protocol over manager.sock
-//! without a second socket. The manager variant binds the registration to
-//! the hello session identity and marks its connection ids in
-//! [`State::port_conns`] so a legacy client socket cannot claim the same
-//! session (and the manager takes a legacy-owned id over instead).
+//! A pi session's famulus manager connection (`intercom` request, protocol
+//! 7) registers that session, bound to the hello session identity, and is
+//! where its frames are pushed. It is the only way a pi session registers.
+//!
+//! A connection to the bridge's own socket speaks for no session. It is what
+//! the local CLI uses: it lists, sends, watches as a named watcher, and runs
+//! the publication, status and herdr ops.
 
 use super::{str_field, Push, Session, Shared};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use tokio::sync::{mpsc, watch};
 
-/// Who owns the port: a legacy `client.sock` connection, or the famulus
-/// manager connection itself.
+/// What a client of the bridge's socket is told when it sends an op that
+/// only a session's own connection has. Only a client that registers on
+/// this socket reads it. The agent-intercom pi plugin registers on
+/// `agent-intercom/client.sock` unless it is pointed here; when it is, it
+/// shows this to its user.
+const NO_SESSIONS_HERE: &str = "this socket no longer registers sessions: the pi-famulus \
+     extension registers pi sessions itself. Remove the agent-intercom pi plugin \
+     (agent-intercom-pi) from pi";
+
+/// Who owns the port.
 pub enum PortOrigin {
-    /// The legacy local socket (old plugins, the local CLI).
+    /// The bridge's own socket (the local CLI). It registers no session.
     Client,
     /// The famulus manager connection: `register` is bound to the hello
-    /// session identity; `pi_pid` fills the (publicly stripped) pid.
-    Manager { session_id: String, pi_pid: u32 },
+    /// session identity; `pi_pid` fills the (publicly stripped) pid; `tx`
+    /// takes the session's frames (`deliver`, `receipt`, `idle_notice`, …),
+    /// which the daemon relays as `intercom` events, resolving
+    /// `Push::written` after the write.
+    Manager {
+        session_id: String,
+        pi_pid: u32,
+        tx: mpsc::Sender<Push>,
+    },
 }
 
-/// One connection's intercom session: the ops of the pi-famulus client
-/// protocol plus end-of-life cleanup identical to a client socket
-/// disconnect (remove the owned session, settle its idle watchers, unpublish
-/// from native adapters).
+/// One connection's ops and, on a manager connection, its session with the
+/// end-of-life cleanup of a closed connection (remove the owned session,
+/// settle its idle watchers, unpublish from native adapters).
 pub struct Port {
     rt: Shared,
     /// The bridge-runtime connection id (`State::next_conn` space; session
     /// ownership and native alias generations key on it).
     pub conn: u64,
-    /// Frames for this session (`deliver`, `receipt`, `idle_notice`, …).
-    /// The socket side drains it resolving `Push::written` after the write;
-    /// the manager side relays it as `intercom` events with the same ack.
-    pub tx: mpsc::Sender<Push>,
     /// Fired when the session is unpublished remotely (`session_unpublish`),
-    /// telling the socket/relay side to stop serving this port.
+    /// telling the manager's worker to stop serving this port.
     disconnect: watch::Sender<bool>,
     /// The session id this connection registered, empty before register.
     bound: String,
@@ -46,20 +56,16 @@ pub struct Port {
 }
 
 impl Port {
-    pub fn new(rt: Shared, tx: mpsc::Sender<Push>, origin: PortOrigin) -> Port {
+    pub fn new(rt: Shared, origin: PortOrigin) -> Port {
         let conn = {
             let mut s = rt.state.lock().unwrap();
             s.next_conn += 1;
             s.next_conn
         };
-        if matches!(origin, PortOrigin::Manager { .. }) {
-            rt.state.lock().unwrap().port_conns.insert(conn);
-        }
         let (disconnect, _) = watch::channel(false);
         Port {
             rt,
             conn,
-            tx,
             disconnect,
             bound: String::new(),
             origin,
@@ -71,45 +77,60 @@ impl Port {
         self.disconnect.subscribe()
     }
 
-    /// Handle one client-protocol op. Mirrors the legacy client socket:
-    /// `Ok` values are wrapped with `ok: true`, `Err` becomes `{"error": e}`.
+    /// Handle one op. The caller answers `Ok` with the value, and `Err` with
+    /// the error.
     pub async fn handle(&mut self, req: &Value) -> Result<Value, String> {
         let conn = self.conn;
         let op = str_field(req, "op");
         if op == "send" && req.get("as").is_some() {
             return Err("send as= is no longer supported".into());
         }
-        // The manager connection serves exactly the old pi plugin's surface.
-        // Before register, only registration and read-only lookups; spoofed
-        // origins (reply_to/inbound/session ops) are not available at all.
-        if matches!(self.origin, PortOrigin::Manager { .. }) {
-            // `as` would name an arbitrary watcher; a manager connection
-            // only ever watches as its own bound session.
-            if !str_field(req, "as").is_empty() {
-                return Err("op as= is not available to a pi session over the manager connection".into());
-            }
-            let allowed: &[&str] = if self.bound.is_empty() {
-                &["register", "list"]
-            } else {
-                &[
-                    "register",
-                    "unregister",
-                    "list",
-                    "send",
-                    "receipt",
-                    "subscribe_idle",
-                ]
-            };
-            if !allowed.contains(&op) {
-                return Err(if self.bound.is_empty() {
-                    "session not registered".to_string()
+        match self.origin {
+            // A session's connection has the session ops and nothing else.
+            // Before register, only registration and read-only lookups;
+            // spoofed origins (reply_to, session ops) are not available at
+            // all.
+            PortOrigin::Manager { .. } => {
+                // `as` would name an arbitrary watcher; a manager connection
+                // only ever watches as its own bound session.
+                if !str_field(req, "as").is_empty() {
+                    return Err(
+                        "op as= is not available to a pi session over the manager connection"
+                            .into(),
+                    );
+                }
+                let allowed: &[&str] = if self.bound.is_empty() {
+                    &["register", "list"]
                 } else {
-                    format!("op {op:?} is not available to a pi session over the manager connection")
-                });
+                    &[
+                        "register",
+                        "unregister",
+                        "list",
+                        "send",
+                        "receipt",
+                        "subscribe_idle",
+                    ]
+                };
+                if !allowed.contains(&op) {
+                    return Err(if self.bound.is_empty() {
+                        "session not registered".to_string()
+                    } else {
+                        format!(
+                            "op {op:?} is not available to a pi session over the manager connection"
+                        )
+                    });
+                }
+            }
+            // The socket has no session to register, to leave or to
+            // acknowledge a message for.
+            PortOrigin::Client => {
+                if ["register", "unregister", "receipt"].contains(&op) {
+                    return Err(NO_SESSIONS_HERE.into());
+                }
             }
         }
         if !self.bound.is_empty()
-            && ["send", "receipt", "subscribe_idle", "inbound"].contains(&op)
+            && ["send", "receipt", "subscribe_idle"].contains(&op)
             && self
                 .rt
                 .state
@@ -123,6 +144,15 @@ impl Port {
         }
         match op {
             "register" => {
+                let PortOrigin::Manager {
+                    session_id,
+                    pi_pid,
+                    tx,
+                } = &self.origin
+                else {
+                    return Err(NO_SESSIONS_HERE.into());
+                };
+                let tx = tx.clone();
                 let mut v = req["session"].clone();
                 let id = str_field(&v, "id");
                 if id.is_empty() {
@@ -133,22 +163,15 @@ impl Port {
                 } else {
                     format!("pi/{id}")
                 };
-                match &self.origin {
-                    PortOrigin::Manager { session_id, pi_pid } => {
-                        // The manager connection speaks for exactly one pi
-                        // session: register is bound to the hello session
-                        // id, so one connection cannot pose as another.
-                        if id != format!("pi/{session_id}") {
-                            return Err(format!(
-                                "session id mismatch: this connection is bound to pi/{session_id}"
-                            ));
-                        }
-                        v["pid"] = json!(pi_pid);
-                    }
-                    // Client.sock coexistence is enforced under the state
-                    // lock below, together with the takeover.
-                    PortOrigin::Client => {}
+                // The manager connection speaks for exactly one pi session:
+                // register is bound to the hello session id, so one
+                // connection cannot pose as another.
+                if id != format!("pi/{session_id}") {
+                    return Err(format!(
+                        "session id mismatch: this connection is bound to pi/{session_id}"
+                    ));
                 }
+                v["pid"] = json!(pi_pid);
                 v["id"] = json!(id);
                 v["harness"] = json!("pi");
                 if str_field(&v, "status").is_empty() {
@@ -161,6 +184,11 @@ impl Port {
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
+                // deferred: taking `idle_state_v1` as given for every pi session | impact: none
+                // for a session the extension registers, which has always declared it; a
+                // registration without it still makes a `notify_idle: false` row, the only local
+                // row two native-alias contracts can revoke the idle capability of | trigger:
+                // when those contracts revoke it on a remote row instead
                 v["notify_idle"] = json!(caps.contains("idle_state_v1"));
                 if v.get("name").is_none() {
                     v["name"] = json!("");
@@ -177,22 +205,6 @@ impl Port {
                         return Err(
                             "session is unpublished; restore it with the local CLI".into()
                         );
-                    }
-                    if let PortOrigin::Client = self.origin {
-                        // Coexistence with the famulus extension: a session
-                        // served over the manager socket is not claimable by
-                        // the legacy socket (the extension wins in either
-                        // order, with no flapping). Checked under the same
-                        // lock as the takeover below.
-                        if s.sessions
-                            .get(&id)
-                            .map(|session| session.owner)
-                            .is_some_and(|owner| s.port_conns.contains(&owner))
-                        {
-                            return Err(format!(
-                                "session {id} is served by the pi-famulus extension over the manager socket"
-                            ));
-                        }
                     }
                     if !self.bound.is_empty()
                         && *self.bound != id
@@ -242,7 +254,7 @@ impl Port {
                             value: v,
                             owner: conn,
                             epoch,
-                            tx: self.tx.clone(),
+                            tx,
                             disconnect: Some(self.disconnect.clone()),
                             caps,
                             idle_since,
@@ -288,8 +300,8 @@ impl Port {
                     rows.retain(|r| r["all"] != true);
                 }
                 let mut reply = json!({"sessions":rows});
-                // The CLI resolves `--machine` against this. A pi session on
-                // the manager connection keeps the old plugin's surface.
+                // The CLI resolves `--machine` against this. A pi session
+                // does not ask for it.
                 if req["machines"] == true && matches!(self.origin, PortOrigin::Client) {
                     reply["machines"] = self.rt.machines();
                 }
@@ -309,77 +321,7 @@ impl Port {
                     .await?;
                 Ok(result)
             }
-            "inbound" => {
-                if !req["session"].is_object() {
-                    return Ok(json!({}));
-                }
-                let raw = str_field(&req["session"], "id");
-                let id = if raw.starts_with("pi/") {
-                    raw.to_string()
-                } else {
-                    format!("pi/{raw}")
-                };
-                if self.rt.state.lock().unwrap().unpublished.contains_key(&id) {
-                    return Err("session is unpublished".into());
-                }
-                let mid = uuid::Uuid::new_v4().to_string();
-                let result = match self.rt.resolve_with_link(&id).await {
-                    Ok((_, None)) => Ok(json!({
-                        "type":"inbound",
-                        "message_id":mid,
-                        "status":"accepted"
-                    })),
-                    Ok((_, Some(_))) => {
-                        super::engine::call(
-                            &self.rt,
-                            json!({
-                                "type":"inbound",
-                                "message_id":mid,
-                                "session_id":id,
-                                "from":id,
-                                "body":req["body"].as_str().unwrap_or(""),
-                                "reply_to":req["reply_to"].as_str().unwrap_or("")
-                            }),
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                let status = match result {
-                    Ok(response)
-                        if response["type"] == "inbound"
-                            && response["message_id"] == mid
-                            && matches!(str_field(&response, "status"), "accepted" | "queued") =>
-                    {
-                        let status = str_field(&response, "status").to_string();
-                        self.rt.record_status(&mid, &status, true);
-                        status
-                    }
-                    // `{:?}` below: the session id is the caller's and the
-                    // error can quote a peer's reply. Neither may add a line.
-                    Ok(_) => {
-                        eprintln!(
-                            "intercom: inbound {mid} for {id:?} is unknown: the peer's acknowledgement is invalid"
-                        );
-                        "unknown".into()
-                    }
-                    Err(error) => {
-                        let status = if error.contains("not connected") {
-                            "unavailable"
-                        } else {
-                            "unknown"
-                        };
-                        self.rt.record_status(&mid, status, true);
-                        eprintln!("intercom: inbound {mid} for {id:?} is {status}: {error:?}");
-                        status.into()
-                    }
-                };
-                Ok(json!({"message_id":mid,"status":status}))
-            }
             "receipt" => {
-                if self.bound.is_empty() {
-                    return Err("receipt requires a registered session".into());
-                }
                 let status = str_field(req, "status");
                 if !["read", "dropped"].contains(&status) || str_field(req, "message_id").is_empty()
                 {
@@ -426,18 +368,9 @@ impl Port {
                     .subscriptions
                     .get(str_field(req, "subscription_id"))
                     .ok_or("unknown subscription id")?;
-                if !self.bound.is_empty() && self.bound != w.watcher {
-                    return Err("subscription belongs to another session".into());
-                }
                 Ok(json!({"subscription_id":req["subscription_id"],"status":w.status,"from":w.target,"delivery_mode":w.mode}))
             }
             "session_registrations" | "session_unpublish" | "session_restore" => {
-                if !self.bound.is_empty() {
-                    return Err(
-                        "session publication operations require an unregistered local connection"
-                            .into(),
-                    );
-                }
                 if !str_field(req, "machine").is_empty() {
                     return Err("session publication operations are local-only".into());
                 }
@@ -538,17 +471,6 @@ impl Port {
                 super::Runtime::add_message_provenance(d, &mut output);
                 Ok(output)
             }
-            "session_name" => {
-                let row = self.rt.resolve(str_field(req, "to")).await?;
-                let id = str_field(&row, "id");
-                let name = str_field(req, "name");
-                if name.is_empty() {
-                    return Err("name required".into());
-                }
-                self.rt.native.rename(&row, name).await?;
-                self.rt.state.lock().unwrap().aliases.insert(id.into(), name.into());
-                Ok(json!({}))
-            }
             "status" => {
                 let machine = str_field(req, "machine");
                 if !machine.is_empty() && machine != self.rt.machine {
@@ -570,14 +492,11 @@ impl Port {
         }
     }
 
-    /// End-of-life cleanup, identical to a client socket disconnect: remove
-    /// the owned session, settle its idle watchers, unpublish from native
-    /// adapters. Idempotent. Returns the session id when this close removed
-    /// it (the caller may settle that session's unread deliveries).
+    /// End-of-life cleanup when the connection closes: remove the owned
+    /// session, settle its idle watchers, unpublish from native adapters.
+    /// Idempotent. Returns the session id when this close removed it (the
+    /// caller may settle that session's unread deliveries).
     pub async fn close(&mut self) -> Option<String> {
-        if matches!(self.origin, PortOrigin::Manager { .. }) {
-            self.rt.state.lock().unwrap().port_conns.remove(&self.conn);
-        }
         let removed = {
             let mut state = self.rt.state.lock().unwrap();
             if !self.bound.is_empty()
@@ -603,5 +522,80 @@ impl Port {
         }
         self.bound.clear();
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intercom::{engine, Config};
+
+    /// A pi session's port, and the frames pushed to it. A task stands in
+    /// for its connection's writer and reports every frame as written.
+    fn session_port(rt: &Shared, session: &str) -> (Port, mpsc::UnboundedReceiver<Value>) {
+        let (tx, mut pushes) = mpsc::channel::<Push>(8);
+        let (seen, pushed) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(push) = pushes.recv().await {
+                let _ = seen.send(push.value);
+                if let Some(written) = push.written {
+                    let _ = written.send(Ok(()));
+                }
+            }
+        });
+        let origin = PortOrigin::Manager {
+            session_id: session.into(),
+            pi_pid: std::process::id(),
+            tx,
+        };
+        (Port::new(rt.clone(), origin), pushed)
+    }
+
+    fn register(session: &str) -> Value {
+        json!({"op":"register","session":{"id":session,"caps":["read_receipts","idle_state_v1"]}})
+    }
+
+    /// A port can outlive its session for a moment: a newer connection
+    /// registered it, or the CLI unpublished it, and the manager has not
+    /// closed the port yet. Until it does, the port may not send, acknowledge
+    /// or watch as the session it no longer has.
+    #[tokio::test]
+    async fn a_port_that_lost_its_session_is_refused_the_session_ops() {
+        let rt = engine::transport_runtime_on(Config::default(), crate::clock::Clock::default());
+        let (mut target, mut delivered) = session_port(&rt, "target");
+        target.handle(&register("target")).await.unwrap();
+        let send = json!({"op":"send","to":"pi/target","body":"as the owner"});
+        let session_ops = [
+            send.clone(),
+            json!({"op":"receipt","message_id":"any","status":"read"}),
+            json!({"op":"subscribe_idle","to":"pi/target"}),
+        ];
+
+        let (mut first, _first_frames) = session_port(&rt, "owner");
+        first.handle(&register("owner")).await.unwrap();
+        // While the port has its session, each of the three is served.
+        for op in &session_ops {
+            let served = first.handle(op).await;
+            assert!(served.is_ok(), "{op}: {served:?}");
+        }
+        assert_eq!(delivered.recv().await.unwrap()["body"], "as the owner");
+
+        // A newer connection registers the session.
+        let (mut second, _second_frames) = session_port(&rt, "owner");
+        second.handle(&register("owner")).await.unwrap();
+        for op in &session_ops {
+            assert_eq!(first.handle(op).await.unwrap_err(), "session ownership ended", "{op}");
+        }
+        second.handle(&send).await.unwrap();
+        assert_eq!(delivered.recv().await.unwrap()["from"], "pi/owner");
+
+        // The CLI unpublishes the session.
+        let mut cli = Port::new(rt.clone(), PortOrigin::Client);
+        cli.handle(&json!({"op":"session_unpublish","args":["pi/owner"]})).await.unwrap();
+        for op in &session_ops {
+            assert_eq!(second.handle(op).await.unwrap_err(), "session ownership ended", "{op}");
+        }
+        // Nothing a refused port sent reached the target.
+        assert!(delivered.try_recv().is_err());
     }
 }

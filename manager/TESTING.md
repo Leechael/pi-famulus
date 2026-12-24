@@ -119,9 +119,18 @@ The contract modules cover these boundaries:
 - Existing-daemon enable is CLI-only, bounded and idempotent for the same
   configuration. Shutdown stops intercom admission before task grace; exec
   upgrade cleans up its helpers and restores the runtime on rollback.
-- Pi publication, inbound RPC, ownership fencing and transport UUIDs are
-  exercised over the real local RPC connection. Unpublishing closes the owner
-  connection; restoring still blocks inbound messages until fresh registration.
+- A contract holds a pi session the way the extension does. `Fixture::plugin`
+  and `Fixture::session` open a manager connection that says hello for the
+  session and registers it in `intercom` requests; the frames pushed to the
+  session arrive as `intercom` events. `Fixture::connect` is a client of the
+  bridge's own socket, used as the CLI uses it: it registers no session, and
+  one contract pins what a `register` sent there is told. A session's answers
+  and pushed frames have one writer, so a contract checks that nothing was
+  pushed to a session with a round trip on its connection (`Peer::no_event`).
+- Pi publication, ownership fencing and transport UUIDs are exercised over
+  those real connections. Unpublishing resets the owner's port
+  (`intercom_reset`); a restored session stays out of the directory until it
+  registers again.
   Receipt tests distinguish physical dispatch, ledger-only read observations,
   Codex receipt sinks and native callback delivery, including normalized drop
   reasons, canonical-terminal retries and admission-identity commit fencing.

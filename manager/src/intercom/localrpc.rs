@@ -1,9 +1,8 @@
-use super::{Config, Push, Shared};
+use super::{Config, Shared};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
 
 /// What `bind` answers when a live listener already holds the socket.
 pub const IN_USE: &str = "intercom socket already in use";
@@ -96,102 +95,72 @@ pub async fn serve(rt: Shared, listener: tokio::net::UnixListener) {
 #[cfg(not(unix))]
 pub async fn serve(_rt: Shared, _listener: tokio::net::TcpListener) {}
 
+/// Serve one client of the bridge's socket: a request line in, its answer
+/// line out, in order. The client speaks for no session, so nothing else is
+/// ever written to it.
 #[cfg(unix)]
 async fn connection(rt: Shared, stream: tokio::net::UnixStream) {
     if *rt.closing.borrow() {
         return;
     }
     let (read, mut write) = stream.into_split();
-    let (tx, mut rx) = mpsc::channel::<Push>(128);
-    let mut port = super::port::Port::new(rt.clone(), tx.clone(), super::port::PortOrigin::Client);
-    let mut writer_stop = rt.stop.subscribe();
-    let writer = tokio::spawn(async move {
-        loop {
-            let p = tokio::select! {_=writer_stop.changed()=>break,p=rx.recv()=>match p{Some(p)=>p,None=>break}};
-            let mut data = p.value.to_string().into_bytes();
-            data.push(b'\n');
-            let r = tokio::select! {biased;_=writer_stop.changed()=>break,result=tokio::time::timeout(Duration::from_secs(5),write.write_all(&data))=>result.map_err(|_|"write timeout".to_string()).and_then(|value|value.map_err(|e|e.to_string()))};
-            let failed = r.is_err();
-            drop(p.fence);
-            if let Some(reply) = p.written {
-                let _ = reply.send(r);
-            }
-            if failed {
-                break;
-            }
-        }
-    });
-    let mut disconnected = port.disconnected();
+    let mut port = super::port::Port::new(rt.clone(), super::port::PortOrigin::Client);
     let mut reader = BufReader::new(read);
     let mut stop = rt.stop.subscribe();
     let mut closing = rt.closing.subscribe();
     loop {
-        if *disconnected.borrow() {
-            break;
-        }
         if *closing.borrow() {
             if !*stop.borrow() {
-                tokio::select! { _ = stop.changed() => {}, _ = disconnected.changed() => {} }
+                let _ = stop.changed().await;
             }
             break;
         }
         let mut bytes = Vec::new();
         let mut limited = (&mut reader).take(1024 * 1024 + 1);
-        let result = tokio::select! {biased;_=stop.changed()=>break,_=disconnected.changed()=>break,_=closing.changed()=>continue,r=limited.read_until(b'\n',&mut bytes)=>r};
+        let result = tokio::select! {biased;_=stop.changed()=>break,_=closing.changed()=>continue,r=limited.read_until(b'\n',&mut bytes)=>r};
         match result {
             Ok(0) | Err(_) => break,
             Ok(_) if bytes.len() > 1024 * 1024 => break,
             _ => {}
         }
-        let req = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) if v.is_object() => v,
-            _ => {
-                let _ = tx
-                    .send(Push {
-                        value: json!({"error":"invalid JSON request"}),
-                        written: None,
-                        fence: None,
-                    })
-                    .await;
-                break;
-            }
-        };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let result = tokio::select! {biased;_=stop.changed()=>break,_=disconnected.changed()=>break,_=closing.changed()=>continue,result=async {
-            if super::str_field(&req, "op") != "endpoint_ingress" {
-                return port.handle(&req).await;
-            }
-            let mut payload = req.clone();
-            let fields = payload.as_object_mut().expect("request object");
-            fields.remove("op");
-            fields.remove("id");
-            let ingress = serde_json::from_value(payload).map_err(|_| "invalid endpoint ingress")?;
-            rt.endpoint_ingress(ingress).await
-        }=>result};
-        let mut response = match result {
-            Ok(mut v) => {
-                if super::str_field(&v, "error").is_empty() {
-                    v["ok"] = json!(true);
+        let (response, last) = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(req) if req.is_object() => {
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                let result = tokio::select! {biased;_=stop.changed()=>break,_=closing.changed()=>continue,result=async {
+                    if super::str_field(&req, "op") != "endpoint_ingress" {
+                        return port.handle(&req).await;
+                    }
+                    let mut payload = req.clone();
+                    let fields = payload.as_object_mut().expect("request object");
+                    fields.remove("op");
+                    fields.remove("id");
+                    let ingress = serde_json::from_value(payload).map_err(|_| "invalid endpoint ingress")?;
+                    rt.endpoint_ingress(ingress).await
+                }=>result};
+                let mut response = match result {
+                    Ok(mut v) => {
+                        if super::str_field(&v, "error").is_empty() {
+                            v["ok"] = json!(true);
+                        }
+                        v
+                    }
+                    Err(e) => json!({"error":e}),
+                };
+                if !id.is_null() {
+                    response["id"] = id;
                 }
-                v
+                (response, false)
             }
-            Err(e) => json!({"error":e}),
+            _ => (json!({"error":"invalid JSON request"}), true),
         };
-        if !id.is_null() {
-            response["id"] = id;
-        }
-        let sent = tokio::select! {biased;_=stop.changed()=>break,_=disconnected.changed()=>break,_=closing.changed()=>continue,result=tx.send(Push{value:response,written:None,fence:None})=>result};
-        if sent.is_err() {
+        let mut data = response.to_string().into_bytes();
+        data.push(b'\n');
+        let written = tokio::select! {biased;_=stop.changed()=>break,result=tokio::time::timeout(Duration::from_secs(5),write.write_all(&data))=>result};
+        if last || !matches!(written, Ok(Ok(()))) {
             break;
         }
     }
-    port.close().await;
-    drop(tx);
-    writer.abort();
-    let _ = writer.await;
 }
-
-
 
 #[cfg(unix)]
 pub async fn call_raw(cfg: &Config, mut req: Value) -> Result<Value, String> {

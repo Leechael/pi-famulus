@@ -538,41 +538,6 @@ fn message_still_answers_for_a_webhook_message_after_the_daemon_restarts() {
 }
 
 // ---------------------------------------------------------------------------
-// Failures only the daemon can report
-// ---------------------------------------------------------------------------
-
-/// A forward the bridge could not make is answered with a status and no
-/// reason. The reason goes to the daemon log: one line, with the ids and
-/// the error, and nothing of the message.
-#[test]
-fn a_failed_inbound_forward_is_logged_once_without_its_body() {
-    let home = bridge_home("inlog", json!({"localOnly": true}));
-    let _daemon = start_daemon(&home, &[]);
-    let mut alice = session(&home, "alice-session");
-    assert_eq!(register(&mut alice, "alice-session", "alice")["ok"], true);
-
-    let reply = bridge_op(
-        &home,
-        json!({"op":"inbound","session":{"id":"nobody"},"body":"BODY-THAT-MUST-NOT-BE-LOGGED"}),
-    );
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["status"], "unknown", "{reply}");
-    let id = reply["message_id"].as_str().expect("a message id");
-
-    let log = poll_until(Duration::from_secs(10), || {
-        let log = fs::read_to_string(home.path.join("manager.log")).unwrap_or_default();
-        log.contains(id).then_some(log)
-    })
-    .unwrap_or_else(|| panic!("nothing about {id} in manager.log"));
-    let lines: Vec<&str> = log.lines().filter(|line| line.contains(id)).collect();
-    assert_eq!(lines.len(), 1, "{log}");
-    let line = lines[0];
-    assert!(line.starts_with(&format!("intercom: inbound {id} for \"pi/nobody\" is unknown: ")), "{line}");
-    assert!(line.contains("unknown session"), "{line}");
-    assert!(!log.contains("BODY-THAT-MUST-NOT-BE-LOGGED"), "{log}");
-}
-
-// ---------------------------------------------------------------------------
 // Keys left over from earlier versions
 // ---------------------------------------------------------------------------
 

@@ -322,10 +322,6 @@ pub struct State {
     pub next_epoch: u64,
     pub next_conn: u64,
     links: link::Links,
-    /// Bridge-runtime connection ids owned by famulus manager-connection
-    /// ports (protocol 7 `intercom`): a legacy client socket refuses to
-    /// claim their sessions, and closing the port drops the mark.
-    pub port_conns: HashSet<u64>,
     pub aliases: HashMap<String, String>,
     pub mcp_status: String,
     pub native_status: String,
@@ -872,7 +868,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             next_epoch: 0,
             next_conn: 0,
             links: Default::default(),
-            port_conns: HashSet::new(),
             aliases: HashMap::new(),
             mcp_status,
             native_status: "starting".into(),
@@ -1545,20 +1540,10 @@ impl Runtime {
                 panes += 1;
             }
         }
-        let (mcp, native, mut legacy) = {
+        let (mcp, native) = {
             let state = self.state.lock().unwrap();
-            (
-                state.mcp_status.clone(),
-                state.native_status.clone(),
-                state
-                    .sessions
-                    .iter()
-                    .filter(|(_, session)| !session.caps.contains("read_receipts"))
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>(),
-            )
+            (state.mcp_status.clone(), state.native_status.clone())
         };
-        legacy.sort();
         report.as_object_mut().unwrap().extend(json!({"machine":self.machine,"name":self.cfg.display_name(),"daemon":"running","pid":std::process::id(),"daemon_version":crate::VERSION,"cwd":std::env::current_dir().map(|path|path.to_string_lossy().into_owned()).unwrap_or_default(),"socket":self.cfg.sock,"mcp_listen":self.cfg.mcp_listen,"mcp_status":mcp,"mcp_url":if mcp=="running"{self.mcp_url.lock().unwrap().clone()}else{String::new()},"mcp_token_file":if mcp=="running"{self.generated_mcp_token_file()}else{String::new()},"native_status":native,"supervised":self.state.lock().unwrap().supervised}).as_object().unwrap().clone());
         for (key, count) in [
             ("claude_n", claude),
@@ -1569,9 +1554,6 @@ impl Runtime {
             if count > 0 {
                 report[key] = json!(count);
             }
-        }
-        if !legacy.is_empty() {
-            report["pi_legacy"] = json!(legacy);
         }
         {
             let state = self.state.lock().unwrap();

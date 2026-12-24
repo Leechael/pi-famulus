@@ -30,14 +30,14 @@ impl Liveness {
 /// for it: `(pid, recorded start time or "")`.
 ///
 /// - Another machine's row never names a local process, whatever pid it carries.
-/// - A pi row's pid is vouched only when the row is owned by a manager
-///   connection (`manager_port`): the daemon set it from the hello's `pi_pid`.
-///   A client-socket registration copies the caller's session object, so its
-///   pid (and any `_proc_start`) is self-declared.
+/// - A pi row's pid is vouched only when this daemon holds the session's
+///   registration (`registered`): it set the pid from the manager hello's
+///   `pi_pid`, whatever the session object said. The object's `_proc_start`
+///   is still self-declared.
 /// - A Claude row comes from the native registry scan, which already checked
 ///   the pid against the registry file name and its recorded `procStart`.
 /// - Codex, webhook and herdr placeholder (`all`) rows carry no process.
-pub fn vouched_process(row: &Value, machine: &str, manager_port: bool) -> Option<(u32, String)> {
+pub fn vouched_process(row: &Value, machine: &str, registered: bool) -> Option<(u32, String)> {
     let owner = str_field(row, "machine_id");
     if (!owner.is_empty() && owner != machine) || row["all"] == true {
         return None;
@@ -49,7 +49,7 @@ pub fn vouched_process(row: &Value, machine: &str, manager_port: bool) -> Option
         // session, but after the pane is closed it reports `still_running` for good and the
         // record never becomes `exited` | trigger: before anything signals a pi pid, or when
         // stuck `still_running` records are seen
-        "pi" if manager_port => "",
+        "pi" if registered => "",
         "claude" => str_field(row, "_proc_start"),
         _ => return None,
     };
@@ -170,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_socket_pi_row_is_never_vouched() {
+    fn a_pi_row_this_daemon_did_not_register_is_never_vouched() {
         let row = json!({"id":"pi/a","harness":"pi","pid":me()});
         assert_eq!(vouched_process(&row, HERE, false), None);
     }

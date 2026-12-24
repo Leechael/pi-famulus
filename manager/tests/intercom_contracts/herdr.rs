@@ -234,7 +234,7 @@ impl Drop for Herdr {
 }
 
 fn pane_plugin(fixture: &Fixture, id: &str, pane: &str) -> Peer {
-    let mut plugin = fixture.connect();
+    let mut plugin = fixture.session(id);
     plugin.ok(json!({"op":"register","session":{"id":id,"name":id,"cwd":"/fixture/project","status":"busy","pid":std::process::id(),"herdr_pane_id":pane,"caps":["read_receipts","idle_state_v1"]}}));
     plugin
 }
@@ -421,7 +421,7 @@ fn herdr_session_create_prompt_keys_read_wait_and_close_use_native_methods() {
     let path = herdr.path.to_str().unwrap().to_string();
     fixture.start_with(&[], &[("HERDR_SOCKET_PATH", &path)]);
     let _pane = pane_plugin(&fixture, "pi-pane", "pane-one");
-    let mut created_plugin = fixture.connect();
+    let mut created_plugin = fixture.session("pi-created");
     created_plugin.ok(json!({"op":"register","session":{"id":"pi-created","name":"Created Pi","cwd":"/fixture/new","status":"idle","pid":std::process::id(),"herdr_pane_id":"pane-new","caps":["read_receipts","idle_state_v1"]}}));
     let mut cli = fixture.connect();
     let created=cli.ok(json!({"op":"session_create","name":"Created Pi","cwd":"/fixture/new","agent":"pi","workspace":"ws-one","args":["--offline"]}));
@@ -473,7 +473,7 @@ fn herdr_session_create_waits_for_the_agent_registration_not_the_pane_placeholde
         // real pi does a few seconds after `agent.start`.
         let late = scope.spawn(move || {
             thread::sleep(Duration::from_millis(800));
-            let mut plugin = fixture.connect();
+            let mut plugin = fixture.session("pi-created");
             plugin.ok(json!({"op":"register","session":{"id":"pi-created","name":"Created Pi","cwd":"/fixture/new","status":"idle","pid":std::process::id(),"herdr_pane_id":"pane-new","caps":["read_receipts","idle_state_v1"]}}));
             plugin
         });
@@ -638,7 +638,7 @@ fn herdr_session_rm_by_pane_id_unknown_id_and_reassigned_pane() {
 }
 
 fn register_in_pane(fixture: &Fixture, id: &str, name: &str, pane: &str) -> Peer {
-    let mut plugin = fixture.connect();
+    let mut plugin = fixture.session(id);
     plugin.ok(json!({"op":"register","session":{"id":id,"name":name,"cwd":"/fixture/project","status":"busy","herdr_pane_id":pane,"caps":["read_receipts","idle_state_v1"]}}));
     plugin
 }
@@ -1175,7 +1175,7 @@ fn mesh_herdr_workspace_extend_and_close_only_for_creating_tls_peer() {
         "pane_id":"pane-new","workspace_id":"ws-new","cwd":cwd,"agent":"pi","agent_status":"idle",
         "agent_session":{"agent":"pi","kind":"session_id","value":"pi-created"}
     })]);
-    let mut created_session = root.connect();
+    let mut created_session = root.session("pi-created");
     created_session.ok(json!({"op":"register","session":{"id":"pi-created","name":"Created Pi","cwd":cwd,"status":"idle","pid":std::process::id(),"herdr_pane_id":"pane-new","caps":["read_receipts","idle_state_v1"]}}));
     let mut other_cli = other.connect();
     let extend = json!({"op":"session_create","name":"Created Pi","cwd":cwd,"agent":"pi","workspace":"ws-new","machine":"rooty"});

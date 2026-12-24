@@ -3853,7 +3853,6 @@ mod tests {
                 next_epoch: 0,
                 next_conn: 0,
                 links: Default::default(),
-                port_conns: HashSet::new(),
                 aliases: HashMap::new(),
                 mcp_status: String::new(),
                 native_status: String::new(),

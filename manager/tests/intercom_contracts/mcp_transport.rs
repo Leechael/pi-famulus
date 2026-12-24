@@ -735,9 +735,6 @@ fn session_status_reports_the_process_not_the_registry_status() {
         std::process::id(),
         json!({"name":"twin"}),
     );
-    // A client-socket registration's pid is self-declared, never vouched.
-    let mut client = fixture.connect();
-    client.ok(json!({"op":"register","session":{"id":"client-session","name":"client","status":"idle","pid":pid}}));
     let listed = list_sessions(address);
 
     let by_name = session_status(address, "alive-name").unwrap();
@@ -756,11 +753,7 @@ fn session_status_reports_the_process_not_the_registry_status() {
     assert_eq!(paned["herdr_pane_id"], "pane-7", "{paned}");
     assert_eq!(paned["state"], "alive", "{paned}");
 
-    for session in [
-        "pi/elsewhere-session",
-        "pi/init-session",
-        "pi/client-session",
-    ] {
+    for session in ["pi/elsewhere-session", "pi/init-session"] {
         let status = session_status(address, session).unwrap();
         assert_eq!(status["state"], "unknown", "{status}");
         assert!(status.get("pid").is_none(), "{status}");
@@ -1261,7 +1254,7 @@ fn a_pane_that_hosts_another_agent_is_never_acted_on() {
 
     // Or: its pi registered and exited before any call saw it (so no pid),
     // and another pi now runs in the pane.
-    let mut flash = fixture.connect();
+    let mut flash = fixture.session_of("pi-created", 0);
     flash.ok(json!({"op":"register","session":{"id":"pi-created","name":"gone","status":"busy","herdr_pane_id":"pane-new"}}));
     drop(flash);
     wait_unlisted(address, "pi/pi-created");
@@ -1319,7 +1312,7 @@ fn overlapping_stops_dispatch_once() {
     let (started, _registration) = thread::scope(|scope| {
         let late = scope.spawn(move || {
             thread::sleep(Duration::from_millis(800));
-            let mut plugin = fixture_ref.connect();
+            let mut plugin = fixture_ref.session_of("pi-created", 0);
             plugin.ok(json!({"op":"register","session":{"id":"pi-created","name":"twice","status":"busy","herdr_pane_id":"pane-new"}}));
             plugin
         });
@@ -1574,8 +1567,8 @@ fn a_failed_agent_start_closes_its_pane_and_records_nothing() {
     assert!(text.contains("pane pane-new is left open"), "{text}");
 }
 
-/// Start a session whose pi registers over the client socket (so no pid is
-/// vouched) while start_session waits.
+/// Start a session whose pi registers with a hello that names no process
+/// (so no pid is vouched) while start_session waits.
 fn start_registered_without_pid(
     fixture: &Fixture,
     address: SocketAddr,
@@ -1584,7 +1577,7 @@ fn start_registered_without_pid(
     thread::scope(|scope| {
         let late = scope.spawn(move || {
             thread::sleep(Duration::from_millis(800));
-            let mut plugin = fixture.connect();
+            let mut plugin = fixture.session_of("pi-created", 0);
             plugin.ok(json!({"op":"register","session":{"id":"pi-created","name":name,"status":"busy","herdr_pane_id":"pane-new"}}));
             plugin
         });
@@ -1722,7 +1715,7 @@ fn a_start_name_that_names_more_than_one_session_is_ambiguous() {
     drop(registration);
     wait_unlisted(address, "pi/pi-created");
     // Another session that happens to carry the same name.
-    let mut other = fixture.connect();
+    let mut other = fixture.session("other");
     other.ok(json!({"op":"register","session":{"id":"other","name":"solo","status":"idle"}}));
     for tool in ["session_status", "stop_session"] {
         let text = call(address, tool, json!({"session":"solo"})).unwrap_err();

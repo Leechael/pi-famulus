@@ -1,7 +1,7 @@
 /**
  * End-to-end integration: the extension's intercom port <-> real pi-famulus
  * binary (two ManagerClients speaking protocol 7 `intercom` over manager.sock,
- * plus a legacy client.sock JSONL peer).
+ * plus a JSONL client of the bridge's own client.sock).
  *
  * Opt-in (spawns real processes):
  *   PI_FAMULUS_INTEG=1 npx vitest run tests/integration/intercom-real-manager.test.ts
@@ -122,49 +122,52 @@ describe.skipIf(!RUN)("real pi-famulus intercom integration", () => {
     expect(receipt.frame?.status).toBe("read");
   });
 
-  it("exchanges with a legacy client.sock peer and refuses identity mismatches", { timeout: 60_000 }, async () => {
-    // Legacy JSONL peer on the bridge's client.sock.
+  it("refuses a session registration on client.sock and an identity mismatch", { timeout: 60_000 }, async () => {
+    // What the agent-intercom pi plugin was: a JSONL client of client.sock
+    // that registered its session there.
     await waitFor(() => existsSync(bridgeSock), "the bridge client.sock");
     const socket = connectStream(bridgeSock);
     const rl = createInterface({ input: socket });
-    const pushed: Record<string, unknown>[] = [];
     let seq = 0;
     const pending = new Map<string, (frame: Record<string, unknown>) => void>();
     rl.on("line", (line) => {
       const frame = JSON.parse(line) as Record<string, unknown>;
-      if (frame.id && pending.has(frame.id as string)) {
-        pending.get(frame.id as string)!(frame);
-        pending.delete(frame.id as string);
-      } else if (frame.type) {
-        pushed.push(frame);
+      const id = frame.id as string | undefined;
+      if (id && pending.has(id)) {
+        pending.get(id)!(frame);
+        pending.delete(id);
       }
     });
     const call = (request: Record<string, unknown>) =>
       new Promise<Record<string, unknown>>((resolve, reject) => {
         seq += 1;
-        const id = `legacy-${seq}`;
+        const id = `socket-${seq}`;
         pending.set(id, resolve);
         socket.write(JSON.stringify({ id, ...request }) + "\n");
         setTimeout(() => {
-          if (pending.delete(id)) reject(new Error("legacy peer request timed out"));
+          if (pending.delete(id)) reject(new Error("client.sock request timed out"));
         }, 10_000).unref?.();
       });
-    const registered = await call({
-      op: "register",
-      session: { id: "legacy-peer", name: "legacy", caps: ["read_receipts", "idle_state_v1"] },
-    });
-    expect(registered.ok).toBe(true);
+    // Whether the id is free or belongs to a session the extension registered.
+    for (const id of ["old-plugin-session", "alice-session"]) {
+      const refused = await call({
+        op: "register",
+        session: { id, name: "old plugin", caps: ["read_receipts", "idle_state_v1"] },
+      });
+      expect(refused.ok).not.toBe(true);
+      expect(refused.error).toMatch(/no longer registers sessions/);
+      expect(refused.error).toMatch(/Remove the agent-intercom pi plugin/);
+    }
 
-    // alice messages the legacy peer; it answers with a receipt.
-    const sent = await alice.intercom({ op: "send", to: "pi/legacy-peer", body: "cross-transport" });
-    await waitFor(() => pushed.some((frame) => frame.type === "deliver"), "legacy deliver frame");
-    const deliver = pushed.find((frame) => frame.type === "deliver")!;
-    expect(deliver.message_id).toBe(sent.message_id);
-    await call({ op: "receipt", message_id: sent.message_id, status: "read" });
-    await waitFor(
-      () => aliceEvents.some((event) => event.event === "intercom" && (event.frame as Record<string, unknown> | undefined)?.type === "receipt"),
-      "alice's receipt from the legacy peer",
-    );
+    // The socket still answers what the CLI asks of it, and lists only what
+    // the extension registered.
+    const listed = await call({ op: "list" });
+    expect(listed.ok).toBe(true);
+    const piSessions = (listed.sessions as { id: string; harness?: string }[])
+      .filter((row) => row.harness === "pi")
+      .map((row) => row.id)
+      .sort();
+    expect(piSessions).toEqual(["pi/alice-session", "pi/bob-session"]);
 
     // A manager connection cannot register as another session.
     const mismatch = await alice.intercom({
@@ -177,13 +180,6 @@ describe.skipIf(!RUN)("real pi-famulus intercom integration", () => {
     expect(mismatch).toBeDefined();
     expect(String(mismatch.message ?? mismatch)).toMatch(/session id mismatch/);
 
-    // A legacy register cannot claim the manager port's session.
-    const theft = await call({
-      op: "register",
-      session: { id: "alice-session", name: "thief" },
-    });
-    expect(theft.ok).not.toBe(true);
-    expect(theft.error).toMatch(/served by the pi-famulus extension/);
     socket.end();
   });
 });

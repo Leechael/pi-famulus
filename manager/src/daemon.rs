@@ -33,6 +33,12 @@ const CHUNK_JSON_BUDGET: usize = MAX_FRAME_SIZE as usize - 64 * 1024;
 const GROUP_POLL: Duration = Duration::from_millis(500);
 /// Best-effort live process-group CPU refresh interval.
 const LIVE_CPU_POLL: Duration = Duration::from_secs(2);
+/// How long a closing intercom port waits for its relay to write what its
+/// worker already answered. It is what the bridge gives a session to take
+/// one frame before it calls the write's outcome unknown
+/// (`intercom-write-ack`), so a frame still being written is not cut short
+/// of that either.
+const INTERCOM_DRAIN: Duration = Duration::from_secs(5);
 
 type OutTx = mpsc::Sender<OutFrame>;
 
@@ -1180,7 +1186,7 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
         }
         // Intercom ops (protocol 7) are queued to the connection's own
         // worker instead of being dispatched as independent tasks: a
-        // connection's ops must apply in wire order, like a client socket.
+        // connection's ops must apply in wire order.
         if let RequestKind::Intercom { op } = req.kind {
             let id = req.id;
             match enqueue_intercom_op(&state, conn_id) {
@@ -3801,40 +3807,86 @@ async fn close_intercom_port(state: &Shared, conn_id: u64) {
     }
 }
 
-/// Relay one port's push frames onto its manager connection as `intercom`
-/// events. `Push::written` resolves only after the frame was actually
-/// written to the socket (or failed), because delivered/read receipt
-/// semantics depend on it; `Push::fence` is released with the ack. An
-/// oversized frame is settled as an error without touching the connection
-/// (and without killing the relay); the relay only dies with the
-/// connection's output channel.
-async fn intercom_port_relay(mut rx: mpsc::Receiver<crate::intercom::Push>, out: OutTx) {
-    while let Some(push) = rx.recv().await {
-        let frame = encode_event(&EventKind::Intercom { frame: push.value });
-        let written = if frame.bytes.len() > MAX_FRAME_SIZE as usize {
-            Err("intercom frame exceeds the 4 MiB limit".to_string())
-        } else {
-            let (ack, wait) = tokio::sync::oneshot::channel();
-            match out.send(OutFrame::ack(frame.bytes, ack)).await {
-                Ok(()) => wait
-                    .await
-                    .unwrap_or_else(|_| Err("connection closed before write".to_string())),
-                // The connection is gone; nothing more can be delivered.
-                Err(_) => break,
-            }
+/// The one writer of a connection's intercom port: its push frames, as
+/// `intercom` events, and what its worker answers (op responses,
+/// `intercom_reset`), in the order they were queued. An answer is written
+/// after every push queued for the port before it; the worker never writes
+/// to the connection itself. The relay ends once the worker is done and
+/// everything it answered is written, or with the connection's output
+/// channel.
+async fn intercom_port_relay(
+    mut pushes: mpsc::Receiver<crate::intercom::Push>,
+    mut answers: mpsc::Receiver<OutFrame>,
+    out: OutTx,
+) {
+    loop {
+        let alive = tokio::select! {
+            biased;
+            answer = answers.recv() => match answer {
+                Some(answer) => {
+                    // The pushes queued by now include every one queued
+                    // before the answer. They go first, and only they: a
+                    // push queued later waits behind the answer, so a
+                    // stream of pushes cannot hold an answer back.
+                    let mut alive = true;
+                    for _ in 0..pushes.len() {
+                        let Ok(push) = pushes.try_recv() else { break };
+                        alive = relay_push(push, &out).await;
+                        if !alive {
+                            break;
+                        }
+                    }
+                    alive && out.send(answer).await.is_ok()
+                }
+                // The worker is done and all it answered is written. A
+                // push still queued was for its port, which is closed: it
+                // goes with the relay, its outcome unknown to its sender.
+                None => return,
+            },
+            push = pushes.recv() => match push {
+                Some(push) => relay_push(push, &out).await,
+                None => return,
+            },
         };
-        if let Some(reply) = push.written {
-            let _ = reply.send(written);
+        if !alive {
+            break;
         }
-        drop(push.fence);
     }
-    // The connection is gone: fail whatever is still queued.
-    while let Some(push) = rx.recv().await {
+    // The connection is gone: take no more answers, and fail whatever is
+    // still queued.
+    drop(answers);
+    while let Some(push) = pushes.recv().await {
         if let Some(reply) = push.written {
             let _ = reply.send(Err("connection closed".to_string()));
         }
         drop(push.fence);
     }
+}
+
+/// Write one push frame; false once the connection is gone.
+/// `Push::written` resolves only after the frame was actually written to
+/// the socket (or failed), because delivered/read receipt semantics depend
+/// on it; `Push::fence` is released with the ack. An oversized frame is
+/// settled as an error without touching the connection.
+async fn relay_push(push: crate::intercom::Push, out: &OutTx) -> bool {
+    let frame = encode_event(&EventKind::Intercom { frame: push.value });
+    let written = if frame.bytes.len() > MAX_FRAME_SIZE as usize {
+        Err("intercom frame exceeds the 4 MiB limit".to_string())
+    } else {
+        let (ack, wait) = tokio::sync::oneshot::channel();
+        match out.send(OutFrame::ack(frame.bytes, ack)).await {
+            Ok(()) => wait
+                .await
+                .unwrap_or_else(|_| Err("connection closed before write".to_string())),
+            // The connection is gone; nothing more can be delivered.
+            Err(_) => return false,
+        }
+    };
+    if let Some(reply) = push.written {
+        let _ = reply.send(written);
+    }
+    drop(push.fence);
+    true
 }
 
 /// Serve one intercom op for a manager connection (protocol 7). Extension
@@ -3948,7 +4000,9 @@ fn idle_watch() -> (
 /// reset can never leave a port attached to a dead runtime, and it never
 /// holds anything but the port across an op: a slow op delays only that
 /// connection's later intercom ops, never other sessions, and never the
-/// accept loop's close/reset paths.
+/// accept loop's close/reset paths. Its answers and the port's push frames
+/// share one writer (`intercom_port_relay`), so the session reads them in
+/// the order the daemon queued them.
 #[allow(unused_assignments)] // the watch senders matter alive, not read
 #[allow(clippy::too_many_arguments)] // the connection context plus its three wake sources
 async fn intercom_worker(
@@ -3957,12 +4011,15 @@ async fn intercom_worker(
     session_id: String,
     pi_pid: u32,
     mut ops: mpsc::Receiver<IntercomOp>,
-    out: OutTx,
+    connection: OutTx,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut reset: tokio::sync::watch::Receiver<u64>,
 ) {
     let (push_tx, push_rx) = mpsc::channel::<crate::intercom::Push>(128);
-    let relay = tokio::spawn(intercom_port_relay(push_rx, out.clone()));
+    // Everything this worker answers goes through the relay, behind the
+    // pushes already queued for the port.
+    let (out, answers) = mpsc::channel::<OutFrame>(64);
+    let mut relay = tokio::spawn(intercom_port_relay(push_rx, answers, connection));
     // The port and its bridge runtime; the watches start never-fired and
     // are replaced with each port so an unpublish interrupts the wait
     // below. The senders are never read; keeping them alive is what
@@ -3984,10 +4041,10 @@ async fn intercom_worker(
             if let Some(rt) = current {
                 let created = crate::intercom::port::Port::new(
                     rt.clone(),
-                    push_tx.clone(),
                     crate::intercom::port::PortOrigin::Manager {
                         session_id: session_id.clone(),
                         pi_pid,
+                        tx: push_tx.clone(),
                     },
                 );
                 unpublished = created.disconnected();
@@ -4128,7 +4185,18 @@ async fn intercom_worker(
             }
         }
     }
-    relay.abort();
+    // What the worker answered is still owed to the session: an answer
+    // queued behind a push that is being written says, for one, that a
+    // message was sent. Let the relay write those, for as long as one frame
+    // may take, before it goes.
+    drop(out);
+    drop(push_tx);
+    let clock = state.lock().unwrap().clock.clone();
+    tokio::select! {
+        biased;
+        _ = &mut relay => {}
+        _ = clock.sleep("intercom-port-drain", INTERCOM_DRAIN) => relay.abort(),
+    }
 }
 
 /// The bridge runtime currently published for intercom, if any.
