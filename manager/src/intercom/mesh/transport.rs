@@ -1180,7 +1180,7 @@ fn write_registry_under_gate<T, E>(
                 .iter()
                 .all(|(_, spki)| matches!(root.is_revoked(spki), Ok(false)))
         }) {
-            advance_own_stamp(rt, &previous, after);
+            advance_own_stamp(rt, &previous, after, || mesh_dir_stamp(dir));
             // The stamp now covers whatever the CLI wrote while this write
             // waited for the registry lock, so the links are not opened
             // again for it. A revocation was ruled out above. A rename is
@@ -1279,18 +1279,27 @@ fn write_membership_under_gate<T, E>(
     let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
     let _gate = gate.lock().unwrap();
     let previous = rt.state.lock().unwrap().mesh.stamp.clone();
-    let before = mesh_dir_stamp(dir);
+    // A CLI write can land before, during or just after installation.
+    // Compare membership and root key at all three reads, but never mark
+    // that registry as seen: take_registry_change must check revocations.
+    let stamp = || mesh_dir_stamp(dir).with_registry_from(&previous);
+    let before = stamp();
     let value = write()?;
-    let after = mesh_dir_stamp(dir);
+    let after = stamp();
     if before == previous && own_membership_write(&before, &after) {
-        advance_own_stamp(rt, &previous, after);
+        advance_own_stamp(rt, &previous, after, stamp);
     }
     Ok(value)
 }
 
-fn advance_own_stamp(rt: &Shared, previous: &MeshStamp, after: MeshStamp) {
+fn advance_own_stamp(
+    rt: &Shared,
+    previous: &MeshStamp,
+    after: MeshStamp,
+    current: impl FnOnce() -> MeshStamp,
+) {
     let mut state = rt.state.lock().unwrap();
-    if state.mesh.stamp == *previous && identity::mesh_stamp(&rt.cfg.state_dir) == after {
+    if state.mesh.stamp == *previous && current() == after {
         state.mesh.stamp = after;
     }
 }
@@ -7871,6 +7880,69 @@ mod tests {
             rt.state.lock().unwrap().mesh.bundle[&fp] == renewed.as_bytes(),
             "First retry replaced the credential bundle"
         );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    // Regression: an invite wakes the renewal round. A CLI revocation can
+    // land while that round is installing the root's own credential.
+    #[tokio::test]
+    async fn renewal_leaves_a_concurrent_revocation_for_the_running_mesh() {
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let now = rt.clock.now_ms();
+        let dir = local.identity_dir();
+        let mut root = super::RootAuthority::load(dir).unwrap();
+        root.admit_first(
+            peer.presentation.as_bytes(),
+            peer.device.spki(),
+            now,
+            60_000,
+        )
+        .unwrap();
+        let renewal = root
+            .issue_for(
+                local.device_spki(),
+                now,
+                super::DEFAULT_MEMBER_VALIDITY_MS * 2,
+            )
+            .unwrap();
+        // The stamp has millisecond resolution, even on a fast filesystem.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("mesh-membership.bin"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.get_mut(TEST_LINK).mesh_peer_spki = peer.device.spki().to_vec();
+            state.mesh.is_root = true;
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+            state.mesh.stamp = super::mesh_dir_stamp(dir);
+        }
+        super::write_membership_under_gate(&rt, dir, || {
+            super::RootAuthority::load(dir)?.revoke(peer.device.spki())?;
+            super::install_own_member(
+                dir,
+                local.root_spki(),
+                local.device_spki(),
+                renewal.as_bytes(),
+                now,
+                0,
+            )
+        })
+        .unwrap();
+        assert!(
+            super::take_registry_change(&rt).await,
+            "renewal and revocation together restarted the listener"
+        );
+        let state = rt.state.lock().unwrap();
+        assert!(
+            !state.mesh.peer_up(&TEST_PEER),
+            "renewal hid the revocation"
+        );
+        assert_eq!(state.mesh.stamp, super::mesh_dir_stamp(dir));
         std::fs::remove_dir_all(temp).unwrap();
     }
 

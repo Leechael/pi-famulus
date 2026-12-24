@@ -80,6 +80,15 @@ pub struct MeshStamp {
     root_key: Option<(u64, u64)>,
 }
 
+impl MeshStamp {
+    /// Installing our credential acknowledges only the membership file.
+    /// Leave any registry change pending for the running root to process.
+    pub(super) fn with_registry_from(mut self, previous: &Self) -> Self {
+        self.registry = previous.registry;
+        self
+    }
+}
+
 pub fn mesh_stamp(state_dir: &Path) -> MeshStamp {
     mesh_dir_stamp(&state_dir.join("mesh"))
 }
