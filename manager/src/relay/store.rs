@@ -289,6 +289,10 @@ impl MessageStatus {
         matches!(self, Self::Delivered | Self::Read | Self::Refused)
     }
 
+    /// A read needs no delivered before it: a recipient that reads a message
+    /// before its write is confirmed, or as it is injected, sends the read
+    /// receipt alone. A queued message has not been handed to anyone, so no
+    /// recipient delivered or read it.
     pub(crate) fn permits(self, next: Self) -> bool {
         if self == next {
             return true;
@@ -296,7 +300,7 @@ impl MessageStatus {
         match (self, next) {
             (Self::Accepted, Self::Held | Self::Unknown | Self::Delivered)
             | (Self::Held | Self::Unknown, Self::Delivered)
-            | (Self::Delivered, Self::Read) => true,
+            | (Self::Accepted | Self::Held | Self::Unknown | Self::Delivered, Self::Read) => true,
             (current, Self::Refused | Self::Denied | Self::Dropped) => current.is_undelivered(),
             _ => false,
         }

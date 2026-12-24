@@ -2502,6 +2502,188 @@ async fn sqlite_store_rejects_creation_at_envelope_credential_exclusive_upper_bo
     );
 }
 
+/// Every pair of the message status machine: the statuses `permits` lets
+/// each status change to. It also permits a status to repeat, and refuses
+/// every other pair.
+#[test]
+fn message_status_permits_only_the_listed_transitions() {
+    use MessageStatus::*;
+    const STATUSES: [MessageStatus; 10] = [
+        Queued, Accepted, Held, Unknown, Delivered, Read, Refused, Denied, Dropped, Expired,
+    ];
+    const CHANGES: [(MessageStatus, &[MessageStatus]); 10] = [
+        // Never dispatched, so there is nothing a recipient delivered or read.
+        (Queued, &[Refused, Denied, Dropped]),
+        (
+            Accepted,
+            &[Held, Unknown, Delivered, Read, Refused, Denied, Dropped],
+        ),
+        (Held, &[Delivered, Read, Refused, Denied, Dropped]),
+        (Unknown, &[Delivered, Read, Refused, Denied, Dropped]),
+        (Delivered, &[Read]),
+        (Read, &[]),
+        (Refused, &[]),
+        (Denied, &[]),
+        (Dropped, &[]),
+        // A late delivered or read proof leaves it, by a rule of its own.
+        (Expired, &[]),
+    ];
+    assert_eq!(CHANGES.map(|(from, _)| from), STATUSES);
+    for status in STATUSES {
+        // Exhaustive on purpose: a new status needs a row of its own above.
+        match status {
+            Queued | Accepted | Held | Unknown | Delivered | Read | Refused | Denied | Dropped
+            | Expired => {}
+        }
+    }
+    let mut wrong = Vec::new();
+    for (from, changes) in CHANGES {
+        for to in STATUSES {
+            if from.permits(to) != (from == to || changes.contains(&to)) {
+                let answer = if from.permits(to) {
+                    "permitted"
+                } else {
+                    "refused"
+                };
+                wrong.push(format!("{from:?} -> {to:?} is {answer}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a verified receipt does to a message in each status. A `true` is a
+/// receipt the Store records, or has already; a `false` is one it refuses
+/// with `InvalidTransition`, which leaves the message as it was.
+#[tokio::test]
+async fn sqlite_store_answers_each_receipt_by_the_status_of_its_message() {
+    use MessageStatus::*;
+    const RECEIPTS: [MessageStatus; 3] = [Delivered, Read, Refused];
+    const RECORDED: [(MessageStatus, [bool; 3]); 10] = [
+        (Queued, [false, false, true]),
+        (Accepted, [true, true, true]),
+        (Held, [true, true, true]),
+        (Unknown, [true, true, true]),
+        (Delivered, [true, true, false]),
+        (Read, [false, true, false]),
+        (Refused, [false, false, true]),
+        (Denied, [false, false, false]),
+        (Dropped, [false, false, false]),
+        // Until its receipt deadline.
+        (Expired, [true, true, false]),
+    ];
+    let path = TestPath::new("receipt-answers");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let cases: Vec<(MessageStatus, MessageStatus, bool)> = RECORDED
+        .iter()
+        .flat_map(|(from, recorded)| {
+            RECEIPTS
+                .iter()
+                .zip(recorded)
+                .map(move |(receipt, recorded)| (*from, *receipt, *recorded))
+        })
+        .collect();
+    let name = |from: MessageStatus, receipt: MessageStatus| {
+        format!("{}-then-{}", from.as_str(), receipt.as_str())
+    };
+    // A session for each case: a message with nothing ahead of it is accepted.
+    let sessions = cases
+        .iter()
+        .map(|(from, receipt, _)| session(&format!("pi/{}", name(*from, *receipt))))
+        .collect();
+    publish(&store, &recipient, sessions).await.unwrap();
+    let rows = rusqlite::Connection::open(&path.0).unwrap();
+    let mut wrong = Vec::new();
+    for (from, receipt, recorded) in cases {
+        let id = name(from, receipt);
+        let target = format!("pi/{id}");
+        let proof = |status| {
+            let mut proof = receipt_fixture(&recipient, id.as_str(), status, b"opaque");
+            proof.proof.to_session.clone_from(&target);
+            proof
+        };
+        if from == Queued {
+            let ahead = message(&format!("{id}-ahead"), &target, b"opaque");
+            store.submit(&sender, ahead).await.unwrap();
+        }
+        let mut request = message(&id, &target, b"opaque");
+        if from == Expired {
+            request.signed_expires_at_ms = clock.now_ms() + 1;
+        }
+        let submitted = store.submit(&sender, request).await.unwrap().status;
+        assert_eq!(submitted, if from == Queued { Queued } else { Accepted });
+        match from {
+            Queued => {}
+            Accepted | Delivered | Read | Refused => {
+                let dispatched = relay
+                    .delivery_candidates(&recipient, None, &[])
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|candidate| candidate.message_id == id)
+                    .unwrap();
+                let claimed = relay.claim_delivery(&recipient, dispatched).await;
+                assert!(matches!(claimed, Ok(Some(Outbound::Delivery(_)))), "{id}");
+                if from == Read {
+                    store
+                        .acknowledge(&recipient, proof(Delivered))
+                        .await
+                        .unwrap();
+                }
+                if from != Accepted {
+                    store.acknowledge(&recipient, proof(from)).await.unwrap();
+                }
+            }
+            Expired => {
+                clock.manual().unwrap().advance(1);
+                assert_eq!(store.maintain().await.unwrap().expired, 1, "{id}");
+            }
+            // The schema has these statuses and nothing writes them yet.
+            Held | Unknown | Denied | Dropped => {
+                let changed = rows
+                    .execute(
+                        "UPDATE messages SET status = ?1 WHERE message_id = ?2",
+                        [from.as_str(), id.as_str()],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1, "{id}");
+            }
+        }
+        let stored = || -> (String, i64) {
+            rows.query_row(
+                "SELECT status, (SELECT COUNT(*) FROM message_events events
+                   WHERE events.message_id = messages.message_id
+                     AND events.recipient_proof IS NOT NULL)
+                 FROM messages WHERE message_id = ?1",
+                [id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (before, proofs) = stored();
+        assert_eq!(before, from.as_str(), "{id}");
+        let expected = if recorded {
+            let added = i64::from(from != receipt);
+            (Ok(()), receipt.as_str().to_owned(), proofs + added)
+        } else {
+            (Err(StoreError::InvalidTransition), before, proofs)
+        };
+        let answer = store.acknowledge(&recipient, proof(receipt)).await;
+        let (after, proofs) = stored();
+        let observed = (answer, after, proofs);
+        if observed != expected {
+            wrong.push(format!("{id}: {observed:?}, expected {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test]
 async fn sqlite_store_rejected_late_proof_closes_window_across_rollback_and_reopen() {
     let path = TestPath::new("proof-watermark");

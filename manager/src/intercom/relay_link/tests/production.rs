@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::sync::mpsc;
 
 mod endpoint;
+mod receipt_order;
 
 const MARKER: &str = "relay-e2ee-plain-marker-cf621-e943";
 const LIMIT: Duration = Duration::from_secs(10);
