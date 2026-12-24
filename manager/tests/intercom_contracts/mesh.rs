@@ -7477,6 +7477,53 @@ fn a_recorded_peer_cannot_forge_or_hide_a_line() {
     );
 }
 
+/// `mesh peers ls` shows the start of a device's fingerprint after `fp=`,
+/// and `mesh rename` takes those characters for the device. A key that is
+/// written as a public key begins alike for every device: in `mesh.peers`,
+/// and in a peer book that was edited by hand.
+#[test]
+fn peers_ls_shows_the_fingerprint_of_a_peer_given_by_its_public_key() {
+    let root = Fixture::new();
+    let first = Fixture::new();
+    let second = Fixture::new();
+    provision_root(&root, "atlas");
+    for (member, name) in [(&first, "box"), (&second, "crate")] {
+        join_from(&root, member, name);
+        redeem_member(&root, member);
+    }
+    let keys = [hex(ready_mesh(&first).device.spki()), hex(ready_mesh(&second).device.spki()).to_uppercase()];
+    configure_mesh(
+        &root,
+        &format!(
+            "[mesh]\n[[mesh.peers]]\naddress = '127.0.0.1:1'\nkey = '{}'\n[[mesh.peers]]\naddress = '127.0.0.1:2'\nkey = '{}'\n",
+            keys[0], keys[1]
+        ),
+    );
+    let book = json!({"version":1,"peers":[{
+        "fingerprint":keys[0],
+        "name":"box",
+        "addresses":[{"addr":"127.0.0.1:3","source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(root.root.join("state/mesh/mesh-peers.json"), serde_json::to_vec(&book).unwrap()).unwrap();
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "peers", "ls"]);
+    assert!(ok, "{stderr}");
+    // Two configured lines and a recorded one.
+    fn after_fp(line: &str) -> Option<&str> {
+        line.split("fp=").nth(1)?.split_whitespace().next()
+    }
+    let shown: Vec<&str> = stdout.lines().filter_map(after_fp).collect();
+    let (first, second) = (device_fp(&first), device_fp(&second));
+    assert_eq!(shown, [&first[..12], &second[..12], &first[..12]], "{stdout}");
+    let (renamed, _) = mesh_rename(&root, &[shown[1], "chest"]);
+    assert_eq!(renamed, format!("renamed {} from crate to chest", shown[1]));
+    // `--json` gives the configuration as it is written.
+    let (ok, stdout, stderr) = run_cli(&root, &["mesh", "peers", "ls", "--json"]);
+    assert!(ok, "{stderr}");
+    let listed: Value = serde_json::from_str(&stdout).unwrap();
+    let written: Vec<&str> = listed["configured"].as_array().unwrap().iter().filter_map(|peer| peer["key"].as_str()).collect();
+    assert_eq!(written, keys, "{stdout}");
+}
+
 #[test]
 fn a_name_two_devices_answer_to_lists_them_with_their_fingerprints() {
     let root = Fixture::new();

@@ -1068,15 +1068,17 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
         lines.push("no configured or recorded mesh peers".to_string());
     } else {
         for peer in configured {
+            // The start of the device's fingerprint, here and for a recorded
+            // peer. A key written as a public key begins alike for every device.
             let fp = if peer.key.is_empty() {
                 "auto".to_string()
             } else {
-                peer.key.chars().take(12).collect()
+                super::peers::device_fingerprint(&peer.key).chars().take(12).collect()
             };
             lines.push(format!("configured  {:<30}  fp={}", peer.address, fp));
         }
         for peer in &book.peers {
-            let fp: String = peer.fingerprint.chars().take(12).collect();
+            let fp: String = super::peers::device_fingerprint(&peer.fingerprint).chars().take(12).collect();
             // A recorded name and address are what an invite or another
             // machine supplied: they are printed without anything that could
             // redraw the terminal.
