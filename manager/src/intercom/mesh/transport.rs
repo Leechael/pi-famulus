@@ -5369,6 +5369,49 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    /// The row of such an address says what is wrong for as long as the
+    /// address is on record: while the root takes a change of its registry
+    /// without a new start, while the mesh is inactive, where a row that
+    /// said `connecting` says `disconnected`, and once it is active again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_row_of_an_address_whose_key_gives_no_pin_outlasts_a_registry_change_and_an_inactive_mesh() {
+        let (mut rt, _, temp) = root_runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some(String::new()), ..Default::default()
+        });
+        let dir = rt.cfg.state_dir.join("mesh");
+        let book = super::json!({"version":1,"peers":[{
+            "fingerprint":"zz", "name":"someone",
+            "addresses":[{"addr":"127.0.0.1:1","source":"handshake","lastSeenMs":1}],
+        }]});
+        std::fs::write(dir.join("mesh-peers.json"), book.to_string()).unwrap();
+        let shown = || -> Vec<(String, String, Option<u64>)> {
+            let state = rt.state.lock().unwrap();
+            state.mesh.peers.iter().map(|row| (row.state.clone(), row.reason.clone(), row.retry_at_ms)).collect()
+        };
+        let refused = [("backoff".to_string(), super::KEY_GIVES_NO_PIN.to_string(), None)];
+        let mesh_is = |wanted: &'static str| (rt.state.lock().unwrap().mesh.state == wanted).then_some(());
+        let mesh = tokio::spawn(super::supervise(rt.clone()));
+        wait_for(|| (shown() == refused).then_some(())).await;
+
+        let before = rt.state.lock().unwrap().mesh.stamp.clone();
+        super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+        wait_for(|| (rt.state.lock().unwrap().mesh.stamp != before).then_some(())).await;
+        assert_eq!(shown(), refused, "after a change of the registry");
+
+        let aside = temp.join("aside");
+        std::fs::rename(&dir, &aside).unwrap();
+        wait_for(|| mesh_is("inactive")).await;
+        assert_eq!(shown(), refused, "while the mesh is inactive");
+        std::fs::rename(&aside, &dir).unwrap();
+        wait_for(|| mesh_is("active")).await;
+        wait_for(|| (shown() == refused).then_some(())).await;
+
+        rt.stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), mesh).await.expect("the mesh loop did not stop").unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     #[tokio::test]
     async fn an_address_that_lost_its_row_is_listed_again_when_it_is_dialled() {
         let (rt, local, temp) = root_runtime();
@@ -5813,6 +5856,18 @@ mod tests {
         generation: u64,
         incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
     ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        drive_test_pushes(rt, local, work, generation, super::pushes(), incoming)
+    }
+
+    /// The same, with the channel the link was given when it was shown.
+    fn drive_test_pushes(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        pushes: super::Pushes,
+        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
         let (out, outgoing) = tokio::sync::mpsc::channel(64);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
@@ -5821,7 +5876,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, super::pushes(), incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, pushes, incoming).await;
         });
         (task, outgoing)
     }
@@ -7286,6 +7341,42 @@ mod tests {
         state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
             generation, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
         });
+    }
+
+    /// A link takes a receipt from the step that shows it, before its
+    /// session has started. The session writes it, once. When the session
+    /// never starts, the receipt is still owed, and the device's next
+    /// connection writes it.
+    #[tokio::test]
+    async fn a_receipt_taken_before_the_session_starts_is_written_once_also_when_that_session_never_starts() {
+        let (rt, local, temp) = root_runtime();
+        // A link as `admit` shows it: the writer is in place, and what is
+        // pushed to it waits for the session.
+        let shown = |generation: u64| {
+            up_as(&rt, generation);
+            let pushes = super::pushes();
+            rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(pushes.0.clone());
+            pushes
+        };
+        let unread = shown(1);
+        owe(&rt, "never-started", "read").await;
+        assert!(!rt.state.lock().unwrap().receipt_waits(TEST_LINK), "the link that shows did not take the receipt");
+        // The dialer is stopped here: the connection goes with its session.
+        let end = super::SessionEnd { rt: rt.clone(), id: TEST_LINK, peer_id: TEST_PEER, fp: "trusted".into(), generation: 1, ended: false };
+        drop(unread);
+        drop(end);
+
+        let pushes = shown(2);
+        owe(&rt, "before-the-session", "read").await;
+        let (task, mut out) = drive_test_pushes(&rt, local, new_work(&rt), 2, pushes, futures_util::stream::pending());
+        let mut written = written_receipts(&mut out, "before-the-session").await;
+        owe(&rt, "last", "read").await;
+        written.extend(written_receipts(&mut out, "last").await);
+        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        assert_eq!(messages, ["never-started", "before-the-session", "last"]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     /// What the test holds of a connection of the test device whose peer

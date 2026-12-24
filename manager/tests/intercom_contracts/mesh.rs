@@ -3254,17 +3254,25 @@ impl CutLink {
     /// `root_config` goes ahead of the root's mesh section, and
     /// `before_start` runs on the root before its daemon starts.
     fn between(root_config: &str, before_start: impl FnOnce(&Fixture)) -> (Fixture, Fixture, Self) {
+        Self::between_with(root_config, before_start, |root| root.start())
+    }
+
+    /// `between`, with the root's daemon started by `start`.
+    fn between_with(
+        root_config: &str,
+        before_start: impl FnOnce(&Fixture),
+        start: impl FnOnce(&mut Fixture),
+    ) -> (Fixture, Fixture, Self) {
         let mut root = Fixture::new();
         let mut leaf = Fixture::new();
         provision_root(&root, "rooty");
         join_from(&root, &leaf, "leaf");
         redeem_member(&root, &leaf);
         before_start(&root);
-        // The root listens where it can be found again: it opens its links
-        // anew whenever its registry changes.
+        // The leaf dials the root at the address it is configured with.
         let at_root = reserve_addr().local_addr().unwrap().to_string();
         configure_mesh(&root, &format!("{root_config}[mesh]\nlisten = '{at_root}'\n"));
-        root.start();
+        start(&mut root);
         wait_listening(&root);
         configure_mesh(
             &leaf,
@@ -3408,6 +3416,36 @@ fn mesh_read_receipt_made_while_the_link_is_down_reaches_the_sender_after_reconn
     target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
     assert!(link.is_down(&root), "the link came back before the target had read the message");
     link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
+}
+
+/// The new link shows and its session has not started when the target reads
+/// the message. The receipt waits for the session, which writes it.
+#[test]
+fn mesh_read_receipt_made_before_the_session_of_the_new_link_starts_reaches_the_sender() {
+    let (root, leaf, link) = CutLink::between_with("", |_| {}, |root| {
+        let hold = root.root.join("hold-session");
+        root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())]);
+    });
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read before the session starts"}));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    link.cut(&root);
+    let (hold, held) = (root.root.join("hold-session"), root.root.join("hold-session.held"));
+    fs::write(&hold, b"").unwrap();
+    link.restore(&root, &leaf);
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the root never stopped before the session of the link");
+        thread::sleep(Duration::from_millis(10));
+    }
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    fs::remove_file(&hold).unwrap();
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
 }
 
@@ -3570,8 +3608,9 @@ fn mesh_device_that_joins_again_is_reached_by_its_name_while_a_receipt_waits_for
     leave(&mesh_home(&leaf), true, false, false).unwrap();
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    // The root reads its registry again and opens its links anew. It does
-    // that here, before the leaf dials, and not at some point after.
+    // The root takes the change of its registry, which lists both devices
+    // as `leaf` now. It does that here, before the leaf dials, and not at
+    // some point after.
     advance_clock(&root, 250);
     wait_timer(&root, "intercom-mesh-stamp", 250);
     wait_listening(&root);
