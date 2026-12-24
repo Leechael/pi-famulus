@@ -2800,7 +2800,7 @@ async fn drive_session(
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
-        if drain_until.is_none() && write_receipts(&writer, id).await.is_err() {
+        if drain_until.is_none() && write_receipts(&writer, id, ping_seq.wrapping_add(1)).await.is_err() {
             if superseded() {
                 continue;
             }
@@ -2939,12 +2939,17 @@ async fn drive_session(
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
+                let receipt = (str_field(&packet.value, "type") == "receipt").then(|| packet.value.clone());
                 if let Err(packet) = queue_packet(&writer, id, packet).await {
                     if !superseded() {
                         teardown_with_packet(&rt, id, peer_id, &fp, generation, &mut rx, Some(packet));
                         return;
                     }
                     release_inbox(&rt, id, generation, &mut rx, Some(packet));
+                } else if let Some(receipt) = receipt {
+                    // The peer has read it once it answers the next ping.
+                    let mut state = rt.state.lock().unwrap();
+                    state.mesh.receipts.wrote(id, generation, &receipt, ping_seq.wrapping_add(1));
                 }
             }
             incoming = incoming.next() => {
@@ -2982,6 +2987,7 @@ async fn drive_session(
                                             .saturating_add(PING_INTERVAL.as_millis() as u64);
                                     }
                                     let mut state = rt.state.lock().unwrap();
+                                    state.mesh.receipts.confirmed(id, generation, seq);
                                     if let Some(peer) = state
                                         .mesh
                                         .peers
@@ -3226,12 +3232,14 @@ async fn queue_packet(
 }
 
 /// Writes the receipts that wait for the device of this connection: those
-/// made while it had none, and those its inbox had no room for. Each leaves
-/// its place only once the socket has room for it.
-async fn write_receipts(writer: &SocketWriter<'_>, id: LinkId) -> Result<(), ()> {
+/// made while it had none, those its inbox had no room for, and those an
+/// earlier connection was handed without an answer from its peer
+/// afterwards. Each is taken only once the socket has room for it. `ping`
+/// is the next one this connection sends.
+async fn write_receipts(writer: &SocketWriter<'_>, id: LinkId, ping: u64) -> Result<(), ()> {
     while writer.rt.state.lock().unwrap().receipt_waits(id) {
         let room = writer.reserve().await?;
-        match writer.rt.state.lock().unwrap().take_receipt(id, writer.generation) {
+        match writer.rt.state.lock().unwrap().take_receipt(id, writer.generation, Some(ping)) {
             Some(receipt) => room.send(Message::Text(receipt.to_string().into())),
             None => break,
         }
@@ -4078,10 +4086,19 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     let route = {
         let mut state = rt.state.lock().unwrap();
         state.prune_deliveries(rt.clock.now_ms());
+        // The receipt path of a Claude session advances the delivery itself
+        // and retries a final status the session did not take, so it has to
+        // see what the filter for other senders drops. But not a repeat of
+        // the status the delivery has, below `delivered`: it would tell the
+        // session the same thing again.
+        let below_delivered = super::super::deliveries::rank(status) < 3;
         state.messages.get(mid)
             .filter(|delivery| delivery.outbound_link == Some(id) && delivery.target == reporter)
-            .filter(|delivery| delivery.origin.starts_with("claude/")
-                || (delivery.status != status && !delivery.ignores(status, true)))
+            .filter(|delivery| if delivery.origin.starts_with("claude/") {
+                delivery.status != status || !below_delivered
+            } else {
+                delivery.status != status && !delivery.ignores(status, true)
+            })
             .map(|delivery| (delivery.origin.clone(), delivery.token.clone()))
     };
     let Some((origin, token)) = route else {
@@ -6758,17 +6775,188 @@ mod tests {
             // Whoever reports a status stops waiting for the link in the end.
             let _ = tokio::time::timeout(Duration::from_secs(6), owe(&rt, message, "read")).await;
         }
-        // That connection ends, and the device connects again.
+        // That connection ends, and the device connects again. The receipt
+        // the first connection took and never wrote is written as well.
         teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
-        up(&rt);
-        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), futures_util::stream::pending());
+        up_as(&rt, 2);
+        let (task, mut out) = drive_test_generation(&rt, local, new_work(&rt), 2, futures_util::stream::pending());
         let parked = socket_text_until(&mut out, |frame| frame["type"] == "idle_notice").await;
         assert_eq!(parked, notice);
         let written = written_receipts(&mut out, "second").await;
-        assert_eq!(written, [("second".to_string(), "read".to_string())]);
+        let read = |message: &str| (message.to_string(), "read".to_string());
+        assert_eq!(written, [read("first"), read("second")]);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The test device's link, with its connection `generation` in use.
+    fn up_as(rt: &Shared, generation: u64) {
+        up(rt);
+        let mut state = rt.state.lock().unwrap();
+        state.links.get_mut(TEST_LINK).connection.generation = generation;
+        state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
+            generation, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
+        });
+    }
+
+    /// What the test holds of a connection of the test device whose peer
+    /// it plays, on a clock that only the test moves.
+    struct Played {
+        clock: crate::clock::Clock,
+        peer: tokio::sync::mpsc::Sender<Result<super::Message, tokio_tungstenite::tungstenite::Error>>,
+        out: tokio::sync::mpsc::Receiver<super::Message>,
+        driver: tokio::task::JoinHandle<()>,
+    }
+
+    impl Played {
+        /// Connection 1 of the device, started and waiting for its timers.
+        async fn start(rt: &mut Shared, local: Arc<super::LocalIdentity>) -> Self {
+            let clock = crate::clock::Clock::manual_for_test();
+            clock.resume_at(1_000_000);
+            Arc::get_mut(rt).unwrap().clock = clock.clone();
+            up(rt);
+            let (peer, from_peer) = tokio::sync::mpsc::channel(8);
+            let incoming = Box::pin(futures_util::stream::unfold(from_peer, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            }));
+            let (driver, out) = drive_test_socket(rt, local, new_work(rt), incoming);
+            let ping = super::PING_INTERVAL.as_millis() as u64;
+            armed(&clock, &[("intercom-mesh-ping", ping), ("intercom-mesh-snapshot", 250)]).await;
+            Self { clock, peer, out, driver }
+        }
+
+        /// The connection sends its first ping, and the test has read it.
+        async fn pinged(&mut self) -> Vec<u8> {
+            let ping = super::PING_INTERVAL.as_millis() as u64;
+            self.clock.manual().unwrap().advance(ping - 250);
+            armed(&self.clock, &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)]).await;
+            self.clock.manual().unwrap().advance(250);
+            let sent = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(super::Message::Ping(payload)) = self.out.recv().await {
+                        break payload.to_vec();
+                    }
+                }
+            });
+            sent.await.expect("the connection sent no ping")
+        }
+
+        /// The peer answers `ping`. The connection has taken the answer by
+        /// the time it answers a ping of the peer's that follows.
+        async fn answered(&mut self, ping: Vec<u8>) {
+            use super::Message;
+            self.peer.send(Ok(Message::Pong(ping.into()))).await.unwrap();
+            self.peer.send(Ok(Message::Ping(b"then".to_vec().into()))).await.unwrap();
+            let taken = tokio::time::timeout(Duration::from_secs(2), async {
+                while !matches!(self.out.recv().await, Some(Message::Pong(payload)) if payload.as_ref() == b"then") {}
+            });
+            taken.await.expect("the connection answered no ping");
+        }
+
+        /// The connection ends and the device connects again. Returns the
+        /// receipts its next connection writes, up to the one for `last`.
+        async fn reconnected(self, rt: &Shared, local: Arc<super::LocalIdentity>, last: &str) -> Vec<(String, String)> {
+            drop(self.peer);
+            self.driver.await.unwrap();
+            up_as(rt, 2);
+            let (task, mut out) = drive_test_generation(rt, local, new_work(rt), 2, futures_util::stream::pending());
+            let written = written_receipts(&mut out, last).await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            written
+        }
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_written_again_unless_its_connection_answered_a_ping_after_it() {
+        let (mut rt, local, temp) = root_runtime();
+        let mut first = Played::start(&mut rt, local.clone()).await;
+        owe(&rt, "answered", "read").await;
+        assert_eq!(written_receipts(&mut first.out, "answered").await.len(), 1);
+        // The peer answers a ping that came after the receipt: it has read
+        // the receipt. Another receipt is written after the answer.
+        let ping = first.pinged().await;
+        first.answered(ping).await;
+        owe(&rt, "not-answered", "read").await;
+        assert_eq!(written_receipts(&mut first.out, "not-answered").await.len(), 1);
+        let written = first.reconnected(&rt, local, "not-answered").await;
+        assert_eq!(written, [("not-answered".to_string(), "read".to_string())]);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_written_after_a_ping_went_out_is_not_done_with_when_that_ping_is_answered() {
+        let (mut rt, local, temp) = root_runtime();
+        let mut first = Played::start(&mut rt, local.clone()).await;
+        // The ping is on its way when the receipt is written behind it.
+        // The answer to the ping says nothing about the receipt.
+        let ping = first.pinged().await;
+        owe(&rt, "behind-the-ping", "read").await;
+        assert_eq!(written_receipts(&mut first.out, "behind-the-ping").await.len(), 1);
+        first.answered(ping).await;
+        let written = first.reconnected(&rt, local, "behind-the-ping").await;
+        assert_eq!(written, [("behind-the-ping".to_string(), "read".to_string())]);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_store_keeps_a_receipt_that_an_ended_connection_took_and_never_wrote() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        // The connection in use takes one frame into its inbox and writes
+        // nothing: nothing reads the inbox.
+        let (stuck, mut unread) = tokio::sync::mpsc::channel(1);
+        rt.state.lock().unwrap().links.get_mut(TEST_LINK).connection.writer = Some(stuck);
+        owe(&rt, "taken", "read").await;
+        owe(&rt, "not-final", "delivered").await;
+        let finals: Vec<String> =
+            (2..crate::intercom::link::RECEIPTS_HELD).map(|n| format!("final-{n}")).collect();
+        for message in &finals {
+            owe(&rt, message, "read").await;
+        }
+        // That connection ends with as many waiting as may, and another
+        // status is made. The receipt the connection took is still owed:
+        // the one that gives way is the one whose message gets another.
+        teardown(&rt, TEST_LINK, TEST_PEER, "trusted", 1, &mut unread);
+        owe(&rt, "last", "read").await;
+        up_as(&rt, 2);
+        let (task, mut out) = drive_test_generation(&rt, local, new_work(&rt), 2, futures_util::stream::pending());
+        let written = written_receipts(&mut out, "last").await;
+        let messages: Vec<&str> = written.iter().map(|(message, _)| message.as_str()).collect();
+        let expected: Vec<&str> =
+            ["taken"].into_iter().chain(finals.iter().map(String::as_str)).chain(["last"]).collect();
+        assert_eq!(messages, expected);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_status_below_delivered_is_passed_to_a_claude_session_once() {
+        use super::json;
+        let rt = runtime();
+        // What this machine passes on to the Claude session that sent the
+        // message is read from the link the fixture routes it to.
+        let (told, mut heard) = tokio::sync::mpsc::channel(8);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.admit("mid", "claude/origin", "pi/target", true, rt.clock.now_ms()).unwrap();
+            let delivery = state.messages.get_mut("mid").unwrap();
+            delivery.outbound_link = Some(TEST_LINK);
+            delivery.reply_link = Some(TEST_LINK);
+            state.links.insert(TEST_LINK).connection.writer = Some(told);
+        }
+        let receipt = |status: &str| json!({"message_id":"mid","from":"pi/target","status":status});
+        // The receiving machine repeats what its peer did not confirm.
+        for status in ["held", "held", "read", "read"] {
+            super::handle_mesh_receipt(&rt, TEST_LINK, &receipt(status)).await;
+        }
+        let mut passed_on = Vec::new();
+        while let Ok(frame) = heard.try_recv() {
+            passed_on.push(frame.value["status"].as_str().unwrap().to_string());
+        }
+        assert_eq!(passed_on, ["held", "read"]);
     }
 
     #[tokio::test]

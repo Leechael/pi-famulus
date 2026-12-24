@@ -369,14 +369,22 @@ impl State {
     /// connection the link uses may write.
     pub(in crate::intercom) fn receipt_waits(&self, id: link::LinkId) -> bool {
         self.links.try_get(id).is_some_and(|link| {
-            self.mesh.receipts.waits(id, &link.connection.mesh_root)
+            let connection = &link.connection;
+            self.mesh.receipts.waits(id, &connection.mesh_root, connection.generation)
         })
     }
 
-    /// Takes the next of them for the connection `generation` of the link.
-    pub(in crate::intercom) fn take_receipt(&mut self, id: link::LinkId, generation: u64) -> Option<Value> {
+    /// Hands the next of them to the connection `generation` of the link.
+    /// `ping` is the one that follows the receipt on the socket, when the
+    /// connection writes it now and does not put it in its inbox.
+    pub(in crate::intercom) fn take_receipt(
+        &mut self,
+        id: link::LinkId,
+        generation: u64,
+        ping: Option<u64>,
+    ) -> Option<Value> {
         let link = self.links.try_get(id).filter(|link| link.connection.generation == generation)?;
-        self.mesh.receipts.take(id, &link.connection.mesh_root)
+        self.mesh.receipts.take(id, &link.connection.mesh_root, generation, ping)
     }
 }
 pub struct Runtime {

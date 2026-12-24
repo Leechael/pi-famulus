@@ -3278,15 +3278,23 @@ impl CutLink {
         (root, leaf, Self { at_root, leaf_pid, as_leaf })
     }
 
-    /// Take the link down. The root uses a connection the test opens as the
-    /// leaf in place of the leaf's own, and closes both when that one ends.
-    /// The leaf is stopped, so that it cannot dial again before `restore`.
-    fn cut(&self, root: &Fixture) {
+    /// Leave the root with a connection to the leaf that nobody reads, as a
+    /// link that fails without closing does. The test opens it as the leaf,
+    /// and the root uses it in place of the leaf's own. The leaf is stopped,
+    /// so that it cannot dial again before `restore`.
+    fn freeze(&self) -> (RawPeer, tokio::runtime::Runtime) {
         let rt = mesh_rt();
-        let stand_in = dial_on(&rt, self.as_leaf.clone(), &self.at_root, 0).unwrap();
+        let mut stand_in = dial_on(&rt, self.as_leaf.clone(), &self.at_root, 0).unwrap();
         super::common::kill_pid(self.leaf_pid, libc::SIGSTOP);
-        drop(stand_in);
-        drop(rt);
+        // The root writes its sessions to the connection it now uses.
+        rt.block_on(read_frame(&mut stand_in, |frame| frame["type"] == "snapshot"));
+        (stand_in, rt)
+    }
+
+    /// Take the link down: the root closes the leaf's connection together
+    /// with the one it used in its place.
+    fn cut(&self, root: &Fixture) {
+        drop(self.freeze());
         let deadline = Instant::now() + TIMEOUT;
         while !self.is_down(root) {
             assert!(
@@ -3586,6 +3594,11 @@ fn mesh_receipt_that_waited_ten_minutes_is_dropped() {
     let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read while the link is down"}));
     let deliver = target.event_stepping(&root, "deliver", 5_000);
     sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+    // The sender is shown the status of a second message, and the link ends
+    // before the leaf has answered a ping after it.
+    let shown = sender.ok(json!({"op":"send","to":"pi/target","body":"delivered, and never read"}));
+    target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &shown["message_id"], "delivered");
 
     link.cut(&root);
     target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
@@ -3612,6 +3625,34 @@ fn mesh_receipt_that_waited_ten_minutes_is_dropped() {
         logged.lines().any(|line| line.contains(&dropped) && line.contains("10 minutes")),
         "the root logged no dropped receipt: {logged}"
     );
+    // The receipt the sender was shown went too. It was only kept in case
+    // the leaf had not read it, and nothing is said of it.
+    let shown = format!("{:?}", shown["message_id"].as_str().unwrap());
+    assert!(!logged.contains(&shown), "the root reports a receipt as dropped that the sender was shown: {logged}");
+}
+
+#[test]
+fn mesh_read_receipt_written_to_a_link_that_had_failed_reaches_the_sender_after_reconnect() {
+    let (root, leaf, link) = CutLink::between("", |_| {});
+    let mut target = root.plugin("target", "idle");
+    let mut sender = leaf.plugin("sender", "idle");
+    listed_on_the_leaf(&root, &leaf, "pi/target");
+    let sent = sender.ok(json!({"op":"send","to":"pi/target","body":"read on a link that had failed"}));
+    let deliver = target.event_stepping(&root, "deliver", 5_000);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "delivered");
+
+    // The link fails without closing. The root still writes to it, and
+    // learns that nobody reads when its ping is not answered.
+    let failed = link.freeze();
+    wait_timer(&root, "intercom-mesh-ping", PING_INTERVAL_MS);
+    target.ok(json!({"op":"receipt","message_id":deliver["message_id"],"status":"read"}));
+    root.let_pass(PING_INTERVAL_MS);
+    wait_timer(&root, "intercom-mesh-pong", PONG_WAIT_MS);
+    root.let_pass(PONG_WAIT_MS);
+    wait_peer_state_wall(&root, "disconnected");
+    drop(failed);
+    link.restore(&root, &leaf);
+    sender_is_shown(&leaf, &mut sender, &sent["message_id"], "read");
 }
 
 #[test]

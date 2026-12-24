@@ -141,7 +141,10 @@ pub(super) fn owe_receipt(rt: &Runtime, id: LinkId, root: Option<&str>, receipt:
             let linked = state.links.try_get(id).map(|link| link.connection.mesh_root.clone());
             linked.filter(|root| !root.is_empty()).unwrap_or_else(|| state.mesh.local_root())
         });
-        let lost = state.mesh.receipts.hold(id, receipt, root, rt.clock.now_ms());
+        let in_use = state.links.try_get(id).and_then(|link| {
+            link.connection.writer.as_ref().map(|_| link.connection.generation)
+        });
+        let lost = state.mesh.receipts.hold(id, receipt, root, rt.clock.now_ms(), in_use);
         hand_over_receipts(&mut state, id);
         lost
     };
@@ -160,7 +163,7 @@ fn hand_over_receipts(state: &mut State, id: LinkId) {
         return;
     };
     while let Ok(room) = writer.try_reserve() {
-        match state.take_receipt(id, generation) {
+        match state.take_receipt(id, generation, None) {
             Some(receipt) => room.send(receipt.into()),
             None => return,
         }
