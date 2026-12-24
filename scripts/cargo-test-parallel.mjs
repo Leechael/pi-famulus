@@ -5,16 +5,16 @@
 //   node scripts/cargo-test-parallel.mjs [cargo test args...]
 //
 // Every test binary cargo would run is built by one `cargo test --no-run`
-// with the same arguments and then executed exactly as cargo runs it (from
-// the package root, no filters or skips). Any binary that exits unsuccessfully fails
-// the run. Unit tests are the library's harness (`pi_famulus`, kind lib); the
+// with the same arguments and then executed from the package root without
+// filters or skips. Any unsuccessful exit fails the run.
+// Unit tests are the library's harness (`pi_famulus`, kind lib); the
 // binary's own harness (`pi-famulus`, kind bin) has no tests. Because doctests
 // are not built by `--no-run`, a separate `cargo test --doc` with the same
 // Cargo arguments runs after the test binaries.
 //
 // Coverage is identical to `cargo test`; only scheduling differs:
 // - ordinary binaries start longest-first, at most PI_FAMULUS_TEST_JOBS at a
-//   time, each with libtest's own default thread count;
+//   time, sharing the available CPUs unless RUST_TEST_THREADS is set;
 // - SOLO binaries then run one by one with the machine to themselves. They
 //   either load every CPU on purpose (lifecycle_stress) or assert wall-clock
 //   bounds that must not measure other suites' load (lifecycle_adversarial,
@@ -56,6 +56,15 @@ export const SOLO = ['lifecycle_stress', 'lifecycle_adversarial', 'backpressure'
 export function defaultJobs(platform = process.platform, cpus = availableParallelism()) {
   if (platform === 'win32') return 1;
   return Math.max(2, Math.min(3, cpus));
+}
+
+// Without a budget each overlapping harness starts a full machine's worth
+// of workers, before any daemons or shell tasks. Give the first (longest)
+// suites the remainder. Both libtest and the taskkit harness accept this.
+export function parallelArgs(slot, jobs, cpus = availableParallelism(), env = process.env) {
+  if (jobs === 1 || env.RUST_TEST_THREADS) return [];
+  const threads = Math.floor(cpus / jobs) + (slot < cpus % jobs ? 1 : 0);
+  return [`--test-threads=${Math.max(1, threads)}`];
 }
 
 /** Test executables from `cargo --message-format=json` stdout lines. */
@@ -214,9 +223,9 @@ function report(r) {
 async function pool(items, jobs, each) {
   const results = [];
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(jobs, items.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(jobs, items.length) }, async (_, slot) => {
     while (next < items.length) {
-      const result = await each(items[next++]);
+      const result = await each(items[next++], slot);
       report(result);
       results.push(result);
     }
@@ -240,7 +249,7 @@ async function main(args) {
     console.log(`[${Math.round((now - started) / 1000)}s] still running: ${busy}`);
   }, 120_000);
   const results = [
-    ...await pool(parallel, jobs, b => runWithRetries(b, { retries })),
+    ...await pool(parallel, jobs, (b, slot) => runWithRetries(b, { args: parallelArgs(slot, jobs), retries })),
     ...await pool(solo, 1, b => runWithRetries(b, { retries })),
   ];
   clearInterval(heartbeat);

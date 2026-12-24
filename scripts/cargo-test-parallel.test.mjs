@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { SOLO, defaultJobs, run, runDoctests, runWithRetries, schedule, testBinaries } from './cargo-test-parallel.mjs';
+import { SOLO, defaultJobs, parallelArgs, run, runDoctests, runWithRetries, schedule, testBinaries } from './cargo-test-parallel.mjs';
 
 const artifact = (name, kind, test, executable) => JSON.stringify({
   reason: 'compiler-artifact', target: { name, kind: [kind], src_path: `/m/${name}.rs` }, profile: { test }, executable,
@@ -78,6 +78,15 @@ test('overlaps binaries on Unix but keeps Windows sequential', () => {
   assert.equal(defaultJobs('darwin', 3), 3);
   assert.equal(defaultJobs('linux', 1), 2);
   assert.equal(defaultJobs('linux', 64), 3);
+});
+
+test('overlapping harnesses share CPUs, giving spare threads to the longest suites', () => {
+  const args = (cpus, jobs) => Array.from({ length: jobs }, (_, slot) => parallelArgs(slot, jobs, cpus, {}));
+  assert.deepEqual(args(10, 3), [['--test-threads=4'], ['--test-threads=3'], ['--test-threads=3']]);
+  assert.deepEqual(args(4, 2), [['--test-threads=2'], ['--test-threads=2']]);
+  assert.deepEqual(args(1, 2), [['--test-threads=1'], ['--test-threads=1']]);
+  assert.deepEqual(args(4, 1), [[]]);
+  assert.deepEqual(parallelArgs(0, 3, 10, { RUST_TEST_THREADS: '2' }), []);
 });
 
 test('a process a test leaves behind holding stdout does not hang the run', { skip: process.platform === 'win32' }, async () => {

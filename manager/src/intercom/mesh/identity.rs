@@ -50,7 +50,10 @@ pub fn device_name_fault(name: &str) -> Option<&'static str> {
         Some("device name must not be empty")
     } else if name.len() > MAX_DEVICE_NAME_BYTES {
         Some("device name must be at most 255 bytes long")
-    } else if name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+    } else if name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
         Some("device name must not contain control characters or line breaks")
     } else {
         None
@@ -77,6 +80,15 @@ pub struct MeshStamp {
     root_key: Option<(u64, u64)>,
 }
 
+impl MeshStamp {
+    /// Installing our credential acknowledges only the membership file.
+    /// Leave any registry change pending for the running root to process.
+    pub(super) fn with_registry_from(mut self, previous: &Self) -> Self {
+        self.registry = previous.registry;
+        self
+    }
+}
+
 pub fn mesh_stamp(state_dir: &Path) -> MeshStamp {
     mesh_dir_stamp(&state_dir.join("mesh"))
 }
@@ -91,11 +103,15 @@ pub fn mesh_dir_stamp(dir: &Path) -> MeshStamp {
 
 /// Own writes must not hide a concurrent change to any other identity file.
 pub fn own_registry_write(before: &MeshStamp, after: &MeshStamp) -> bool {
-    after.registry.is_some() && before.membership == after.membership && before.root_key == after.root_key
+    after.registry.is_some()
+        && before.membership == after.membership
+        && before.root_key == after.root_key
 }
 
 pub fn own_membership_write(before: &MeshStamp, after: &MeshStamp) -> bool {
-    after.membership.is_some() && before.registry == after.registry && before.root_key == after.root_key
+    after.membership.is_some()
+        && before.registry == after.registry
+        && before.root_key == after.root_key
 }
 
 fn file_stamp(path: &Path) -> Option<(u64, u64)> {
@@ -474,7 +490,10 @@ impl RegistryLock {
 
 pub(super) struct RootTransferGuard(#[allow(dead_code)] std::fs::File);
 
-fn open_transfer_lock_file(dir: &Path, create: bool) -> Result<Option<std::fs::File>, IdentityError> {
+fn open_transfer_lock_file(
+    dir: &Path,
+    create: bool,
+) -> Result<Option<std::fs::File>, IdentityError> {
     let path = sibling_lock_path(dir, TRANSFER_LOCK_KIND)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(create).truncate(false);
@@ -1049,7 +1068,11 @@ impl RootAuthority {
                     // A name is whatever its device joined under: it is
                     // printed without anything that could redraw a terminal.
                     .map(|(fp, name)| {
-                        format!("{} ({})", super::transport::sanitise_peer_name(name), &fp[..12])
+                        format!(
+                            "{} ({})",
+                            super::transport::sanitise_peer_name(name),
+                            &fp[..12]
+                        )
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -1083,7 +1106,8 @@ impl RootAuthority {
         // An earlier version stored any name a device joined under: it is
         // printed without anything that could redraw a terminal.
         let shown = super::transport::sanitise_peer_name(&former);
-        if hex_decode(&members[index].spki).is_some_and(|spki| self.registry.device_revoked(&spki)) {
+        if hex_decode(&members[index].spki).is_some_and(|spki| self.registry.device_revoked(&spki))
+        {
             return Err(format!("device {short} ({shown}) is revoked"));
         }
         if former == name {
@@ -1141,7 +1165,11 @@ impl RootAuthority {
         trusted_root: &[u8],
         device_spki: &[u8],
     ) -> Result<bool, IdentityError> {
-        if !dir.join(ROOT_KEY_FILE).try_exists().map_err(|_| IdentityError::Io)? {
+        if !dir
+            .join(ROOT_KEY_FILE)
+            .try_exists()
+            .map_err(|_| IdentityError::Io)?
+        {
             return Ok(true);
         }
         let root = Self::load(dir)?;
@@ -1590,12 +1618,15 @@ pub(super) fn store_latest_issued(
     };
     let fp = fingerprint.to_ascii_lowercase();
     let verified = |bytes: &[u8]| {
-        verify_member_ignore_expiry(root.root_spki(), bytes, &[]).ok()
+        verify_member_ignore_expiry(root.root_spki(), bytes, &[])
+            .ok()
             .filter(|member| self::fingerprint(&member.spki) == fp)
     };
     if let Some(old) = file.credentials.get(&fp).and_then(|hex| hex_decode(hex)) {
-        if old == presented || verified(&old).zip(verified(presented))
-            .is_some_and(|(old, new)| old.not_after >= new.not_after)
+        if old == presented
+            || verified(&old)
+                .zip(verified(presented))
+                .is_some_and(|(old, new)| old.not_after >= new.not_after)
         {
             return Ok(old);
         }
@@ -1847,12 +1878,8 @@ pub(super) fn demote_root_with_guard(
         MeshIdentity::Ready(loaded) => loaded,
     };
     let mut authority = loaded.root.ok_or(IdentityError::NotRoot)?;
-    let credential = authority.issue_member(
-        loaded.device.spki(),
-        &loaded.name,
-        now_ms,
-        validity_ms,
-    )?;
+    let credential =
+        authority.issue_member(loaded.device.spki(), &loaded.name, now_ms, validity_ms)?;
     private_write(&dir.join(MEMBERSHIP_FILE), credential.as_bytes())?;
     let trust = StoredTrust {
         version: 1,
@@ -3919,12 +3946,23 @@ mod tests {
         // issued under the new name.
         assert_eq!(issued_member_name(held).as_deref(), Some("founder"));
         let renewed = mesh.authority.renew(held, &spki, now + 1, 100_000).unwrap();
-        assert_eq!(issued_member_name(renewed.as_bytes()).as_deref(), Some("elder"));
+        assert_eq!(
+            issued_member_name(renewed.as_bytes()).as_deref(),
+            Some("elder")
+        );
         let issued = mesh.authority.issue_for(&spki, now + 2, 100_000).unwrap();
-        let verified = verify(mesh.authority.root_spki(), Some(issued.as_bytes()), &spki, now + 2);
+        let verified = verify(
+            mesh.authority.root_spki(),
+            Some(issued.as_bytes()),
+            &spki,
+            now + 2,
+        );
         assert_eq!(verified.unwrap().name, "elder");
 
-        for (name, refusal) in [("elder", "is already named elder"), ("", "must not be empty")] {
+        for (name, refusal) in [
+            ("elder", "is already named elder"),
+            ("", "must not be empty"),
+        ] {
             let error = mesh.authority.rename_member(&fp, name).unwrap_err();
             assert!(error.contains(refusal), "{error}");
         }
@@ -3940,7 +3978,14 @@ mod tests {
     fn a_device_name_is_bounded_text_without_control_characters() {
         let longest = "n".repeat(MAX_DEVICE_NAME_BYTES);
         let wide = "漢".repeat(MAX_DEVICE_NAME_BYTES / 3);
-        for name in ["leaf", "Cube.local", "my laptop", "büro \"quoted\"", &longest, &wide] {
+        for name in [
+            "leaf",
+            "Cube.local",
+            "my laptop",
+            "büro \"quoted\"",
+            &longest,
+            &wide,
+        ] {
             assert_eq!(device_name_fault(name), None, "{name:?}");
         }
         let too_long = "device name must be at most 255 bytes long";
@@ -3970,12 +4015,21 @@ mod tests {
             "device name must not contain control characters or line breaks",
         );
         let root_dir = temp_dir("names-root");
-        assert_eq!(RootAuthority::init(&root_dir, bad, now, 100_000).err(), Some(fault));
+        assert_eq!(
+            RootAuthority::init(&root_dir, bad, now, 100_000).err(),
+            Some(fault)
+        );
         assert!(!root_dir.exists());
         let mut mesh = RootAuthority::init(&root_dir, "founder", now, 100_000).unwrap();
-        let token = mesh.authority.create_invite(now, 50_000, Vec::new()).unwrap();
+        let token = mesh
+            .authority
+            .create_invite(now, 50_000, Vec::new())
+            .unwrap();
         let joiner_dir = temp_dir("names-joiner");
-        assert_eq!(join_local(&joiner_dir, token.expose_secret(), bad, now).err(), Some(fault));
+        assert_eq!(
+            join_local(&joiner_dir, token.expose_secret(), bad, now).err(),
+            Some(fault)
+        );
         assert!(!joiner_dir.exists());
 
         // A device that wrote such a name into its invite credential by
@@ -3995,7 +4049,9 @@ mod tests {
         let statement =
             sign_statement(&delegate, FIRST_DOMAIN, encode_first(&first).unwrap()).unwrap();
         let presented = encode_first_bundle(&delegation.mesh_id, &invite.delegation, &statement);
-        let refused = mesh.authority.admit_first(&presented, device.spki(), now, 100_000);
+        let refused = mesh
+            .authority
+            .admit_first(&presented, device.spki(), now, 100_000);
         assert_eq!(refused.err(), Some(fault));
         assert_eq!(RootAuthority::load(&root_dir).unwrap().list().len(), 1);
         let joined = join_local(&joiner_dir, token.expose_secret(), "member", now).unwrap();
@@ -4010,7 +4066,14 @@ mod tests {
         // A root restored into a clean home names its new device the same way.
         let backup = mesh.authority.export_root("backup passphrase").unwrap();
         let restored_dir = temp_dir("names-restored");
-        let restored = restore_root(&restored_dir, &backup, "backup passphrase", bad, now, 100_000);
+        let restored = restore_root(
+            &restored_dir,
+            &backup,
+            "backup passphrase",
+            bad,
+            now,
+            100_000,
+        );
         assert_eq!(restored.err(), Some(fault));
         assert!(!restored_dir.exists());
         std::fs::remove_dir_all(root_dir).unwrap();
@@ -4024,20 +4087,35 @@ mod tests {
         let mut mesh = RootAuthority::init(&root_dir, "founder", now, 100_000).unwrap();
         // The backup is from before the device joined: it does not list it.
         let backup = mesh.authority.export_root("backup passphrase").unwrap();
-        let token = mesh.authority.create_invite(now, 50_000, Vec::new()).unwrap();
+        let token = mesh
+            .authority
+            .create_invite(now, 50_000, Vec::new())
+            .unwrap();
         let member_dir = temp_dir("old-name-member");
         let joined = join_local(&member_dir, token.expose_secret(), "member", now).unwrap();
         // An earlier version issued a credential under any name.
         let old_name = format!("tab\tstop {}", "n".repeat(MAX_DEVICE_NAME_BYTES));
         let spki = joined.device.spki();
-        let credential = mesh.authority.issue_member(spki, &old_name, now, 100_000).unwrap();
+        let credential = mesh
+            .authority
+            .issue_member(spki, &old_name, now, 100_000)
+            .unwrap();
         let root_spki = mesh.authority.root_spki();
         install_own_member(&member_dir, root_spki, spki, credential.as_bytes(), now, 0).unwrap();
 
-        let restored =
-            restore_root(&member_dir, &backup, "backup passphrase", "ignored", now + 1, 100_000);
+        let restored = restore_root(
+            &member_dir,
+            &backup,
+            "backup passphrase",
+            "ignored",
+            now + 1,
+            100_000,
+        );
         let restored = restored.unwrap_or_else(|error| panic!("the import was refused: {error}"));
-        let listed = restored.list().into_iter().find(|member| member.spki == spki);
+        let listed = restored
+            .list()
+            .into_iter()
+            .find(|member| member.spki == spki);
         assert_eq!(listed.map(|member| member.name), Some(old_name.clone()));
         let MeshIdentity::Ready(loaded) = load_mesh(&member_dir) else {
             panic!("the device lost its identity");
@@ -4420,23 +4498,46 @@ mod tests {
         let source = temp_dir("restore-interrupted-source");
         let target = temp_dir("restore-interrupted-target");
         let foreign = temp_dir("restore-foreign");
-        let root = RootAuthority::init(&source, "root", now, 86_400_000).unwrap().authority;
-        let other = RootAuthority::init(&foreign, "other", now, 86_400_000).unwrap().authority;
+        let root = RootAuthority::init(&source, "root", now, 86_400_000)
+            .unwrap()
+            .authority;
+        let other = RootAuthority::init(&foreign, "other", now, 86_400_000)
+            .unwrap()
+            .authority;
         let backup = root.export_root("backup passphrase").unwrap();
         let other_backup = other.export_root("backup passphrase").unwrap();
-        let restore = |backup| restore_root(&target, backup, "backup passphrase", "ignored", now, 86_400_000);
+        let restore = |backup| {
+            restore_root(
+                &target,
+                backup,
+                "backup passphrase",
+                "ignored",
+                now,
+                86_400_000,
+            )
+        };
         let mut root = root;
         let invite = root.create_invite(now, 60_000, Vec::new()).unwrap();
-        let device = join_local(&target, invite.expose_secret(), "leaf", now).unwrap().device;
+        let device = join_local(&target, invite.expose_secret(), "leaf", now)
+            .unwrap()
+            .device;
         restore(&backup).unwrap();
 
-        assert_eq!(restore(&other_backup).unwrap_err(), IdentityError::WrongMesh);
+        assert_eq!(
+            restore(&other_backup).unwrap_err(),
+            IdentityError::WrongMesh
+        );
         // Registry and refreshed Member reached disk; the last-published
         // root marker did not. The original device and trust files survived.
         std::fs::remove_file(target.join(ROOT_KEY_FILE)).unwrap();
-        assert_eq!(restore(&other_backup).unwrap_err(), IdentityError::WrongMesh);
+        assert_eq!(
+            restore(&other_backup).unwrap_err(),
+            IdentityError::WrongMesh
+        );
         restore(&backup).unwrap();
-        let MeshIdentity::Ready(loaded) = load_mesh(&target) else { panic!("restore did not recover") };
+        let MeshIdentity::Ready(loaded) = load_mesh(&target) else {
+            panic!("restore did not recover")
+        };
         assert!(loaded.root.is_some());
         assert_eq!(loaded.kind, CredentialKind::Member);
         assert_eq!(loaded.device.spki(), device.spki());
@@ -4887,7 +4988,12 @@ mod tests {
         let joined = join_local(&member_dir, used_invite.expose_secret(), "beta", now).unwrap();
         let beta_cred = initialized
             .authority
-            .admit_first(joined.credential.as_bytes(), joined.device.spki(), now, 86_400_000)
+            .admit_first(
+                joined.credential.as_bytes(),
+                joined.device.spki(),
+                now,
+                86_400_000,
+            )
             .unwrap();
         install_own_member(
             &member_dir,
@@ -4941,7 +5047,13 @@ mod tests {
         let other_init = RootAuthority::load(&other_dir).unwrap();
         let mut other_auth = other_init;
         let other_invite = other_auth.create_invite(now, 60_000, Vec::new()).unwrap();
-        join_local(&other_member_dir, other_invite.expose_secret(), "other-m", now).unwrap();
+        join_local(
+            &other_member_dir,
+            other_invite.expose_secret(),
+            "other-m",
+            now,
+        )
+        .unwrap();
         assert_eq!(
             install_transferred_root(
                 &other_member_dir,
@@ -4955,9 +5067,14 @@ mod tests {
         );
 
         // Happy path: install onto beta.
-        let new_auth =
-            install_transferred_root(&member_dir, &root_pkcs8, &registry_json, now + 100, 86_400_000)
-                .unwrap();
+        let new_auth = install_transferred_root(
+            &member_dir,
+            &root_pkcs8,
+            &registry_json,
+            now + 100,
+            86_400_000,
+        )
+        .unwrap();
         let members = new_auth.list();
         assert_eq!(members.len(), 2);
         assert!(members.iter().any(|m| m.name == "alpha"));
@@ -4965,11 +5082,17 @@ mod tests {
         assert!(new_auth.is_revoked(revoked_joined.device.spki()).unwrap());
         // Used invite stays rejected for another device.
         let dup_dir = temp_dir("xfer-dup");
-        let dup_joined = join_local(&dup_dir, revoked_invite.expose_secret(), "delta", now).unwrap();
+        let dup_joined =
+            join_local(&dup_dir, revoked_invite.expose_secret(), "delta", now).unwrap();
         assert_eq!(
             RootAuthority::load(&member_dir)
                 .unwrap()
-                .admit_first(dup_joined.credential.as_bytes(), dup_joined.device.spki(), now + 100, 86_400_000)
+                .admit_first(
+                    dup_joined.credential.as_bytes(),
+                    dup_joined.device.spki(),
+                    now + 100,
+                    86_400_000
+                )
                 .err(),
             Some(IdentityError::InviteUsed)
         );
@@ -5002,17 +5125,28 @@ mod tests {
         let joined = join_local(&member_dir, invite.expose_secret(), "beta", now).unwrap();
         initialized
             .authority
-            .admit_first(joined.credential.as_bytes(), joined.device.spki(), now, 86_400_000)
+            .admit_first(
+                joined.credential.as_bytes(),
+                joined.device.spki(),
+                now,
+                86_400_000,
+            )
             .unwrap();
 
         let guard = begin_root_transfer(&root_dir).unwrap();
-        assert_eq!(begin_root_transfer(&root_dir).err(), Some(IdentityError::TransferInProgress));
+        assert_eq!(
+            begin_root_transfer(&root_dir).err(),
+            Some(IdentityError::TransferInProgress)
+        );
         assert_eq!(
             initialized.authority.revoke(joined.device.spki()).err(),
             Some(IdentityError::TransferInProgress)
         );
         assert_eq!(
-            initialized.authority.create_invite(now, 60_000, Vec::new()).err(),
+            initialized
+                .authority
+                .create_invite(now, 60_000, Vec::new())
+                .err(),
             Some(IdentityError::TransferInProgress)
         );
         drop(guard);

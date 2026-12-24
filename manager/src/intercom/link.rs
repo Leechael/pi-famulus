@@ -97,13 +97,22 @@ impl Receipts {
         in_use: Option<u64>,
     ) -> Option<Value> {
         let held = self.0.entry(id).or_default();
-        let made = Receipt { frame, root, made_ms: now, sent: None };
-        if let Some(kept) = held.iter_mut().find(|kept| kept.of_same(&made)) {
+        let made = Receipt {
+            frame,
+            root,
+            made_ms: now,
+            sent: None,
+        };
+        if let Some(index) = held.iter().position(|kept| kept.of_same(&made)) {
+            let kept = &held[index];
             // The sender takes no status that is behind the one it has, and
             // keeps the first final status it is shown.
             let another_final = kept.is_final() && kept.status() != made.status();
             if made.rank() >= kept.rank() && !another_final {
-                *kept = made;
+                // Replay in the order statuses were made, even if a ping
+                // already confirmed some of the earlier deliveries.
+                held.remove(index);
+                held.push_back(made);
             }
             return None;
         }
@@ -122,19 +131,32 @@ impl Receipts {
             lost = held.remove(gives_way.unwrap_or(0));
         }
         held.push_back(made);
-        lost.filter(|receipt| !on_its_way(receipt)).map(|receipt| receipt.frame)
+        lost.filter(|receipt| !on_its_way(receipt))
+            .map(|receipt| receipt.frame)
     }
 
     /// Whether a receipt waits for the device that its connection
     /// `generation`, in the mesh `root`, is to write.
     pub(super) fn waits(&self, id: LinkId, root: &str, generation: u64) -> bool {
-        self.0.get(&id).is_some_and(|held| held.iter().any(|r| r.due(root, generation)))
+        self.0
+            .get(&id)
+            .is_some_and(|held| held.iter().any(|r| r.due(root, generation)))
     }
 
     /// Hands the next of them to that connection. `ping` is the one that
     /// follows the receipt on the socket, when the connection writes it now.
-    pub(super) fn take(&mut self, id: LinkId, root: &str, generation: u64, ping: Option<u64>) -> Option<Value> {
-        let next = self.0.get_mut(&id)?.iter_mut().find(|r| r.due(root, generation))?;
+    pub(super) fn take(
+        &mut self,
+        id: LinkId,
+        root: &str,
+        generation: u64,
+        ping: Option<u64>,
+    ) -> Option<Value> {
+        let next = self
+            .0
+            .get_mut(&id)?
+            .iter_mut()
+            .find(|r| r.due(root, generation))?;
         next.sent = Some((generation, ping));
         Some(next.frame.clone())
     }
@@ -154,7 +176,9 @@ impl Receipts {
         let Some(held) = self.0.get_mut(&id) else {
             return;
         };
-        held.retain(|r| !matches!(r.sent, Some((on, Some(before))) if on == generation && before <= ping));
+        held.retain(
+            |r| !matches!(r.sent, Some((on, Some(before))) if on == generation && before <= ping),
+        );
         if held.is_empty() {
             self.0.remove(&id);
         }
@@ -251,9 +275,7 @@ impl Links {
     pub(super) fn mesh_count(&self) -> usize {
         self.0
             .iter()
-            .filter(|(id, link)| {
-                matches!(id, LinkId::Mesh(_)) && link.connection.writer.is_some()
-            })
+            .filter(|(id, link)| matches!(id, LinkId::Mesh(_)) && link.connection.writer.is_some())
             .count()
     }
 
@@ -262,7 +284,10 @@ impl Links {
     pub(super) fn claim_mesh_address(&mut self, id: LinkId, address: String) -> Vec<LinkId> {
         let mut displaced = Vec::new();
         for (&other, link) in &mut self.0 {
-            if other != id && link.mesh_configured.remove(&address) && link.mesh_configured.is_empty() {
+            if other != id
+                && link.mesh_configured.remove(&address)
+                && link.mesh_configured.is_empty()
+            {
                 displaced.push(other);
             }
         }
@@ -274,7 +299,13 @@ impl Links {
         self.0
             .iter()
             .filter(|(id, link)| matches!(id, LinkId::Mesh(_)) && !link.mesh_raw_name.is_empty())
-            .map(|(id, link)| (*id, link.mesh_raw_name.clone(), link.mesh_fingerprint.clone()))
+            .map(|(id, link)| {
+                (
+                    *id,
+                    link.mesh_raw_name.clone(),
+                    link.mesh_fingerprint.clone(),
+                )
+            })
             .collect()
     }
 
@@ -442,7 +473,9 @@ impl ConnectionState {
                 "unavailable"
             };
             if let Some(proof) = self.prewrite_loss.remove(&(gen, pid.clone())) {
-                if code == "unavailable" { let _ = proof.send(()); }
+                if code == "unavailable" {
+                    let _ = proof.send(());
+                }
             }
             let _ = tx.send(json!({
                 "type": "error",
@@ -452,8 +485,11 @@ impl ConnectionState {
                 "message": "link closed"
             }));
         }
-        self.written
-            .extend(written.into_iter().filter(|(gen, _)| *gen != generation || !written_too));
+        self.written.extend(
+            written
+                .into_iter()
+                .filter(|(gen, _)| *gen != generation || !written_too),
+        );
     }
 }
 
@@ -567,17 +603,32 @@ mod tests {
         let (written_tx, mut written) = oneshot::channel();
         let (unwritten_tx, mut unwritten) = oneshot::channel();
         connection.pending.insert((1, "written".into()), written_tx);
-        connection.pending.insert((1, "unwritten".into()), unwritten_tx);
+        connection
+            .pending
+            .insert((1, "unwritten".into()), unwritten_tx);
         connection.written.insert((1, "written".into()));
 
         connection.supersede();
         connection.generation = 2;
 
-        assert!(connection.writer.is_none(), "the replaced connection still takes writes");
-        assert_eq!(connection.directory.len(), 1, "the peer's sessions were dropped");
+        assert!(
+            connection.writer.is_none(),
+            "the replaced connection still takes writes"
+        );
+        assert_eq!(
+            connection.directory.len(),
+            1,
+            "the peer's sessions were dropped"
+        );
         assert_eq!(unwritten.try_recv().unwrap()["code"], "unavailable");
-        assert!(written.try_recv().is_err(), "a written request was settled before its reply");
-        assert!(connection.serves(1), "the replaced connection is no longer read");
+        assert!(
+            written.try_recv().is_err(),
+            "a written request was settled before its reply"
+        );
+        assert!(
+            connection.serves(1),
+            "the replaced connection is no longer read"
+        );
         connection
             .take_pending(1, "written")
             .unwrap()
