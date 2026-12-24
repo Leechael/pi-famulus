@@ -104,7 +104,7 @@ impl Drop for Slot {
         }
     }
 }
-pub(super) struct Return {
+pub(in crate::intercom) struct Return {
     pub endpoint: Value,
     pub reply: Value,
     pub original: String,
@@ -127,6 +127,18 @@ fn install_return(routes: &mut HashMap<String, Return>, id: &str, route: Return)
     }
     routes.insert(id.into(), route);
     true
+}
+/// Drops the routes of subscriptions that are no longer pending. The caller
+/// holds the state lock: a subscription admitted between reading which are
+/// pending and dropping the others would keep its place and lose its route.
+fn prune_returns(routes: &mut HashMap<String, Return>, state: &crate::intercom::State) {
+    routes.retain(|id, route| {
+        route.admitting
+            || state
+                .subscriptions
+                .get(id)
+                .is_some_and(|record| record.status == "subscribed")
+    });
 }
 fn native_state(state: &str) -> &str {
     match state {
@@ -925,10 +937,10 @@ impl Native {
                 })
                 .collect::<Vec<_>>()
         };
-        self.idle_returns
-            .lock()
-            .unwrap()
-            .retain(|id, route| route.admitting || pending.contains(id));
+        {
+            let state = runtime.state.lock().unwrap();
+            prune_returns(&mut self.idle_returns.lock().unwrap(), &state);
+        }
         for (target, serial, epoch, seq) in due {
             self.tick_native_slot(&target, &serial, epoch, seq);
         }
@@ -967,25 +979,49 @@ impl Native {
             }
         }
     }
+    /// Takes the route `record`'s native watcher is answered on. Called
+    /// under the state lock that holds `record`, so that pruning, which reads
+    /// the pending subscriptions under that lock, sees the subscription
+    /// pending with its route or ended without one.
+    pub(in crate::intercom) fn take_idle_return(
+        &self,
+        id: &str,
+        record: &crate::intercom::Idle,
+    ) -> Option<Return> {
+        if !record.native {
+            return None;
+        }
+        let mut routes = self.idle_returns.lock().unwrap();
+        if routes.get(id).is_some_and(|route| {
+            route.source_identity == record.source_identity && route.target == record.target
+        }) {
+            routes.remove(id)
+        } else {
+            None
+        }
+    }
+    /// Answers a request whose subscription was already over when it was
+    /// admitted (a replay, or a target that was idle at once).
     pub async fn idle_notice(&self, id: &str, status: &str) -> Result<(), String> {
         let route = self.owner.lock().unwrap().upgrade().and_then(|runtime| {
             let state = runtime.state.lock().unwrap();
             let record = state.subscriptions.get(id)?;
-            if !record.native || record.status != status {
+            if record.status != status {
                 return None;
             }
-            let mut routes = self.idle_returns.lock().unwrap();
-            if routes.get(id).is_some_and(|route| {
-                route.source_identity == record.source_identity && route.target == record.target
-            }) {
-                routes.remove(id)
-            } else {
-                None
-            }
+            self.take_idle_return(id, record)
         });
-        let Some(route) = route else {
-            return Ok(());
-        };
+        match route {
+            Some(route) => self.send_idle_notice(route, status).await,
+            None => Ok(()),
+        }
+    }
+    /// Tells a native watcher how its subscription ended.
+    pub(in crate::intercom) async fn send_idle_notice(
+        &self,
+        route: Return,
+        status: &str,
+    ) -> Result<(), String> {
         if !["idle", "exited", "unavailable"].contains(&status) {
             return Ok(());
         }
@@ -1376,18 +1412,10 @@ pub(super) async fn incoming(
     let Ok(child) = control_id(original, &identity) else {
         return;
     };
-    let pending = runtime
-        .state
-        .lock()
-        .unwrap()
-        .subscriptions
-        .iter()
-        .filter(|(_, record)| record.status == "subscribed")
-        .map(|(id, _)| id.clone())
-        .collect::<HashSet<_>>();
     let accepted = {
+        let state = runtime.state.lock().unwrap();
         let mut routes = runtime.native.idle_returns.lock().unwrap();
-        routes.retain(|id, route| route.admitting || pending.contains(id));
+        prune_returns(&mut routes, &state);
         install_return(
             &mut routes,
             &child,
@@ -2274,6 +2302,144 @@ mod tests {
             delivered["from"],
             alias::from_identity("/tmp/retired-alias-a.sock")
         );
+        runtime.native.stop_idle_state();
+    }
+    /// A runtime with a native session `claude/source`, which can ask to be
+    /// told about the Pi session `pi/target`, busy for now.
+    #[cfg(unix)]
+    fn watcher_and_target() -> (Shared, SocketFixture) {
+        let runtime = runtime();
+        let mut source = SocketFixture::new();
+        source.register("source", 1);
+        runtime
+            .native
+            .rows
+            .lock()
+            .unwrap()
+            .push(source.endpoint.clone());
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        runtime.state.lock().unwrap().sessions.insert(
+            "pi/target".into(),
+            crate::intercom::Session {
+                value: json!({"id":"pi/target","harness":"pi","notify_idle":true,"status":"busy"}),
+                owner: 1,
+                epoch: 1,
+                tx,
+                disconnect: None,
+                caps: HashSet::from(["idle_state_v1".into()]),
+                idle_since: None,
+            },
+        );
+        (runtime, source)
+    }
+    /// A request repeated after its subscription ended is answered again,
+    /// with how it ended. A watcher that repeats a request therefore takes a
+    /// notice for each time it asked, also when the repeat arrives while the
+    /// first notice is being written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_repeated_after_its_notice_is_answered_again() {
+        let (runtime, source) = watcher_and_target();
+        let id = uuid::Uuid::new_v4().to_string();
+        let frame = json!({"type":"control","action":"notify_when_idle","msg_id":id});
+        let reply = json!({"_socket":"/tmp/retired-alias.sock","_generation":"a"});
+        incoming(&runtime, &source.endpoint, &frame, "pi/target", &reply).await;
+        let ((), (first, stream)) =
+            tokio::join!(runtime.complete_idle(&id, "idle"), source.request());
+        drop(stream);
+        assert_eq!(first["state"], "idle");
+        let ((), (again, stream)) = tokio::join!(
+            incoming(&runtime, &source.endpoint, &frame, "pi/target", &reply),
+            source.request()
+        );
+        drop(stream);
+        assert_eq!(again["action"], "peer_idle_notice");
+        assert_eq!(again["state"], "idle");
+        assert_eq!(again["orig_msg_id"], id);
+        runtime.native.stop_idle_state();
+    }
+    /// Pruning keeps the routes of pending subscriptions only, and runs on
+    /// every maintenance tick and on every native request. A subscription
+    /// that has just ended is no longer pending: here a tick falls between
+    /// its end and its notice, and the watcher is still answered.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ended_subscription_is_answered_when_routes_are_pruned_before_its_notice() {
+        let (runtime, source) = watcher_and_target();
+        let id = uuid::Uuid::new_v4().to_string();
+        let frame = json!({"type":"control","action":"notify_when_idle","msg_id":id});
+        let reply = json!({"_socket":"/tmp/retired-alias.sock","_generation":"a"});
+        incoming(&runtime, &source.endpoint, &frame, "pi/target", &reply).await;
+        assert_eq!(
+            runtime.state.lock().unwrap().subscriptions[&id].status,
+            "subscribed"
+        );
+        let (record, route) = {
+            let mut state = runtime.state.lock().unwrap();
+            runtime.end_idle(&mut state, &id, "idle").unwrap()
+        };
+        runtime.native.maintain_idle(&runtime).await;
+        let ((), (delivered, stream)) = tokio::join!(
+            runtime.dispatch_idle(&id, record, route),
+            source.request()
+        );
+        drop(stream);
+        assert_eq!(delivered["action"], "peer_idle_notice");
+        assert_eq!(delivered["state"], "idle");
+        assert_eq!(delivered["orig_msg_id"], id);
+        assert!(runtime.native.idle_returns.lock().unwrap().is_empty());
+        runtime.native.stop_idle_state();
+    }
+    /// Pruning reads which subscriptions are pending and drops the routes of
+    /// the others. Both happen under the state lock: a subscription admitted
+    /// between the two would be pending with its route gone, and its watcher
+    /// never answered. Here requests are admitted while a second thread
+    /// prunes without pause; each must still have its route once every
+    /// pruning pass that began before it was admitted has ended.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn subscription_admitted_while_routes_are_pruned_keeps_its_route() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let (runtime, source) = watcher_and_target();
+        let (stop, begun, ended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let pruner = tokio::spawn({
+            let (runtime, stop, begun, ended) =
+                (runtime.clone(), stop.clone(), begun.clone(), ended.clone());
+            async move {
+                while !stop.load(Ordering::SeqCst) {
+                    begun.fetch_add(1, Ordering::SeqCst);
+                    runtime.native.maintain_idle(&runtime).await;
+                    ended.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let reply = json!({"_socket":"/tmp/retired-alias.sock","_generation":"a"});
+        for round in 0..20_000 {
+            let id = uuid::Uuid::new_v4().to_string();
+            let frame = json!({"type":"control","action":"notify_when_idle","msg_id":id});
+            incoming(&runtime, &source.endpoint, &frame, "pi/target", &reply).await;
+            let passes = begun.load(Ordering::SeqCst);
+            while ended.load(Ordering::SeqCst) < passes {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                runtime.state.lock().unwrap().subscriptions[&id].status,
+                "subscribed"
+            );
+            assert!(
+                runtime.native.idle_returns.lock().unwrap().contains_key(&id),
+                "round {round}: a pending subscription lost its route"
+            );
+            runtime.state.lock().unwrap().subscriptions.remove(&id);
+            runtime.native.idle_returns.lock().unwrap().remove(&id);
+        }
+        stop.store(true, Ordering::SeqCst);
+        pruner.await.unwrap();
         runtime.native.stop_idle_state();
     }
     #[cfg(unix)]

@@ -123,9 +123,8 @@ fn mesh_invite_cli_enforces_maximum_ttl() {
 #[test]
 fn mesh_without_identity_does_not_enable_mesh_status() {
     let mut fixture = Fixture::new();
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     fixture.config(&format!("[mesh]\nlisten = '{addr}'\n"));
     fixture.start();
     let status = daemon_status(&fixture);
@@ -222,6 +221,26 @@ fn wait_listed_on(fixture: &Fixture, id: &str, publishers: &[&Fixture]) {
         for publisher in publishers {
             publisher.tick_within(&deadline);
         }
+    }
+}
+
+/// Waits until `fixture`'s daemon records idle subscription `id` as `status`.
+/// A subscription crosses processes and a link, which takes real time and
+/// no daemon time, so the clock is not stepped.
+fn wait_idle_record(fixture: &Fixture, id: &str, status: &str) {
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        let reply = fixture
+            .connect()
+            .call(json!({"op":"idle_status","subscription_id":id}));
+        if reply["status"] == status {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle subscription {id} never became {status}: {reply}"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -452,12 +471,10 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -549,12 +566,10 @@ fn mesh_root_does_not_redial_a_member_it_has_just_renewed() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -648,12 +663,10 @@ fn mesh_half_life_renewal_extends_peer_expiry_and_keeps_links() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -859,15 +872,12 @@ fn mesh_member_renews_through_a_peer_without_reaching_the_root() {
     provision_root(&root, "rooty");
     join_from(&root, &hub, "hub");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_hub = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_hub = bind_hub.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_hub);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_hub}'\n"),
@@ -1121,9 +1131,8 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap();
-    drop(bind);
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
     configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
     leaf.start();
@@ -1164,9 +1173,8 @@ fn mesh_revoking_an_active_device_closes_its_socket() {
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
     configure_mesh(&leaf, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
     root.start();
@@ -1380,12 +1388,10 @@ fn mesh_offline_at_renewal_tick_is_pushed_on_reconnect() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -1546,10 +1552,16 @@ fn mesh_native_idle_refresh_cancels_previous_watch_and_only_notifies_latest() {
         );
     };
     subscribe(first);
+    wait_idle_record(&root, first, "subscribed");
     leaf.let_pass(1_000);
     root.let_pass(1_000);
     native.no_frame();
     subscribe(latest);
+    // The target's daemon holds the latest watch, and no longer the first,
+    // before the target goes idle.
+    wait_idle_record(&root, latest, "subscribed");
+    wait_idle_record(&root, first, "unavailable");
+    wait_idle_record(&leaf, first, "cancelled");
     leaf.let_pass(1_000);
     root.let_pass(1_000);
     native.no_frame();
@@ -4697,9 +4709,8 @@ fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
 fn self_in_the_peer_list_stops_retrying() {
     let mut fixture = Fixture::new();
     provision_root(&fixture, "rooty");
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(
         &fixture,
         &format!("[mesh]\nlisten = '{addr}'\n[[mesh.peers]]\naddress = '{addr}'\n"),
@@ -4812,12 +4823,10 @@ fn simultaneous_dial_ends_with_one_link_each() {
     provision_root(&a, "alpha");
     join_from(&a, &b, "beta");
     redeem_member(&a, &b); // This test arbitrates established members, not competing invite redemptions.
-    let bind_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_a = reserve_addr();
+    let bind_b = reserve_addr();
     let addr_a = bind_a.local_addr().unwrap().to_string();
     let addr_b = bind_b.local_addr().unwrap().to_string();
-    drop(bind_a);
-    drop(bind_b);
     configure_mesh(
         &a,
         &format!(
@@ -5004,6 +5013,33 @@ fn wait_peer_state_wall(fixture: &Fixture, needle: &str) {
             fixture.log()
         );
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits, without stepping the clock, until the daemon has a timer `label`
+/// with exactly `due_in_ms` of daemon time left. A task arms its timers anew
+/// each time it wakes, so the timer shows once the task has caught up with
+/// the last step.
+pub(crate) fn wait_timer(fixture: &Fixture, label: &str, due_in_ms: u64) {
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    loop {
+        let state =
+            common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+        let armed = state["pending"]
+            .as_array()
+            .is_some_and(|pending| {
+                pending
+                    .iter()
+                    .any(|timer| timer["label"] == label && timer["due_in_ms"] == due_in_ms)
+            });
+        if armed {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {label} timer due in {due_in_ms}ms: {state}"
+        );
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -5655,15 +5691,27 @@ fn unauthenticated_dial_does_not_replace_the_link_or_stay_open() {
 
 /// A member whose device key sorts after the root's (`root_first`) or before
 /// it. Of two crossing dials, the one from the smaller key is kept.
+///
+/// The root, whose daemon must not have started, is given a new identity
+/// with every draw as well. Against one root the chance that a member's key
+/// falls on the wanted side is the place of the root's key among all keys,
+/// not one half: one root in a hundred needs more than a hundred members.
+/// With both keys new, a draw is a coin flip.
 fn member_ordered(root: &Fixture, root_first: bool) -> Fixture {
-    loop {
+    const DRAWS: usize = 64;
+    assert!(root.child.is_none(), "the root's daemon has loaded its identity");
+    let name = ready_mesh(root).name;
+    for _ in 0..DRAWS {
         let leaf = Fixture::new();
         join_from(root, &leaf, "leaf");
         redeem_member(root, &leaf);
         if (ready_mesh(root).device.spki() < ready_mesh(&leaf).device.spki()) == root_first {
             return leaf;
         }
+        fs::remove_dir_all(root.root.join("state")).unwrap();
+        provision_root(root, &name);
     }
+    panic!("{DRAWS} pairs of new device keys all sorted the same way (root first: {})", !root_first);
 }
 
 /// The root and a member dial each other. Whichever connection the tie-break
@@ -5829,14 +5877,27 @@ fn ping_timeout_closes_the_link() {
     let addr = wait_listening(&root);
     let local = local_identity(&leaf);
     let established = dial_addr(local, &addr, 0).unwrap();
-    wait_peer_state(&root, "connected");
+    // The link's session works in real time and only this test moves the
+    // clock. Before each stretch of steps the test waits, without stepping,
+    // until the session has armed the timer the stretch ends at, so the ping
+    // goes out and the link closes at a known daemon time.
+    wait_peer_state_wall(&root, "connected");
     let _hold = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(90));
         drop(established);
     });
+    // The first ping is due one interval after the session started.
+    wait_timer(&root, "intercom-mesh-ping", PING_INTERVAL_MS);
     root.let_pass(PING_INTERVAL_MS);
-    root.let_pass(PONG_WAIT_MS + 250);
-    wait_peer_state_for(&root, "disconnected", Duration::from_secs(15));
+    // It went out when it was due: the peer has the whole wait to answer.
+    wait_timer(&root, "intercom-mesh-pong", PONG_WAIT_MS);
+    root.let_pass(PONG_WAIT_MS - 250);
+    wait_timer(&root, "intercom-mesh-pong", 250);
+    let status = daemon_status(&root);
+    assert_eq!(status["mesh"]["liveSockets"], 1, "closed before the pong was overdue: {status}");
+    // The peer never answered: the link closes as the wait ends.
+    root.let_pass(250);
+    wait_peer_state_wall(&root, "disconnected");
 }
 
 #[test]
@@ -5908,12 +5969,10 @@ fn removing_listen_stops_accepting_but_keeps_outbound() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -6172,9 +6231,8 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     let mut fixture = Fixture::new();
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let server = format!("http://{}", probe.local_addr().unwrap());
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(&fixture, &format!("[mesh]\nlisten = '{addr}'\n"));
     let path = fixture.root.join("client.toml");
     let mut text = fs::read_to_string(&path).unwrap();
@@ -6294,9 +6352,8 @@ fn configured_peer_state(fixture: &Fixture) -> String {
 fn connect_leaf_to_root(root: &mut Fixture, leaf: &mut Fixture) {
     provision_root(root, "rooty");
     join_from(root, leaf, "leaf");
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(root, &format!("[mesh]\nlisten = '{addr}'\n"));
     root.start();
     wait_listening(root);

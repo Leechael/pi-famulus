@@ -2535,10 +2535,7 @@ async fn drive_session(
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
-        let until_ping = Duration::from_millis(ping_deadline.saturating_sub(now).max(1));
         let until_expiry = Duration::from_millis(expiry.saturating_sub(now).max(1));
-        let until_pong =
-            pong_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_rtt_probe =
             rtt_probe_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
@@ -2577,11 +2574,17 @@ async fn drive_session(
                 continue;
             }
             _ = rt.clock.sleep("intercom-mesh-drain", until_drained), if drain_until.is_some() => {}
-            _ = rt.clock.sleep("intercom-mesh-pong", until_pong.unwrap_or(Duration::from_secs(365 * 86400))), if pong_deadline.is_some() => {
+            // The ping and pong waits are given their deadlines, not what
+            // was left of them at `now`: a deadline that has passed is acted
+            // on in this pass. Another branch can win the pass in which one
+            // comes due (a snapshot is due every 250 ms); a wait of at least
+            // 1 ms would then start again and, on a clock that moves in
+            // steps, end a whole step late each time that happens.
+            _ = rt.clock.sleep_until("intercom-mesh-pong", pong_deadline.unwrap_or(u64::MAX)), if pong_deadline.is_some() => {
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
-            _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() && drain_until.is_none() => {
+            _ = rt.clock.sleep_until("intercom-mesh-ping", ping_deadline), if pong_deadline.is_none() && drain_until.is_none() => {
                 ping_seq = ping_seq.wrapping_add(1);
                 let seq = ping_seq;
                 if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
@@ -6447,6 +6450,78 @@ mod tests {
         driver.abort();
         let _ = driver.await;
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Waits, without moving the clock, until every `(label, due_in_ms)`
+    /// timer is pending: the session has caught up with the last step.
+    async fn armed(clock: &crate::clock::Clock, timers: &[(&str, u64)]) {
+        let manual = clock.manual().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let pending = manual.status().pending;
+            if timers.iter().all(|(label, due)| {
+                pending
+                    .iter()
+                    .any(|timer| timer.label == *label && timer.due_in_ms == *due)
+            }) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timers {timers:?} never armed: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A snapshot is due every 250ms, so on a clock that moves in 250ms
+    /// steps the ping and the pong deadline always come due together with
+    /// one. Whichever the session takes first, the ping is sent and the
+    /// silent link is closed in the step that reaches the deadline. The
+    /// order is random, hence the rounds.
+    #[tokio::test]
+    async fn heartbeat_deadlines_due_together_with_a_snapshot_are_met_in_that_step() {
+        let ping = super::PING_INTERVAL.as_millis() as u64;
+        let pong = super::PONG_WAIT.as_millis() as u64;
+        for round in 0..8 {
+            let (mut rt, local, temp) = root_runtime();
+            let clock = crate::clock::Clock::manual_for_test();
+            clock.resume_at(1_000_000);
+            Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+            up(&rt);
+            rt.state.lock().unwrap().mesh.peers.push(super::PeerLive {
+                fingerprint: "trusted".into(),
+                state: "connected-inbound".into(),
+                ..super::PeerLive::default()
+            });
+            let work = new_work(&rt);
+            // Held open and never written: a peer that answers nothing.
+            let (_silent, in_rx) = tokio::sync::mpsc::channel(8);
+            let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            }));
+            let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
+            let manual = clock.manual().unwrap();
+            armed(&clock, &[("intercom-mesh-ping", ping), ("intercom-mesh-snapshot", 250)]).await;
+            manual.advance(ping - 250);
+            armed(&clock, &[("intercom-mesh-ping", 250), ("intercom-mesh-snapshot", 250)]).await;
+            manual.advance(250);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !matches!(outgoing.recv().await, Some(super::Message::Ping(_))) {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: no ping in the step it was due"));
+            armed(&clock, &[("intercom-mesh-pong", pong), ("intercom-mesh-snapshot", 250)]).await;
+            manual.advance(pong - 250);
+            armed(&clock, &[("intercom-mesh-pong", 250), ("intercom-mesh-snapshot", 250)]).await;
+            assert!(!driver.is_finished(), "round {round}: closed before the pong was overdue");
+            manual.advance(250);
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: link open after the step its pong was due"))
+                .unwrap();
+            std::fs::remove_dir_all(temp).unwrap();
+        }
     }
 
     #[tokio::test]

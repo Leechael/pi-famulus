@@ -12,6 +12,11 @@
 //! - [`CC_SOCKS_ROOT_ENV`] is this process's own root, so the sockets its
 //!   daemons publish for Claude Code stay out of the directory the machine's
 //!   real Claude Code sessions share;
+//! - [`MESH_LISTEN_ENV`] is [`MESH_LISTEN`], so a daemon whose configuration
+//!   names no mesh listen address binds loopback on a port of its own, not
+//!   every interface on the port a live daemon uses, and advertises nothing
+//!   else to its peers; [`NO_LAN_DISCOVERY_ENV`] is set, so no daemon sends
+//!   or hears mesh beacons on the network, on either clock;
 //! - of the rest, only [`KEPT`] passes: no proxy, no `XDG_*`, no
 //!   `HERDR_*`/`CODEX_*`/`CLAUDE_*` endpoint, no `PI_FAMULUS_HOME`, no
 //!   `TERM`/`COLUMNS`/`NO_COLOR`.
@@ -35,6 +40,14 @@ pub const HOST_PATH_ENV: &str = "PI_FAMULUS_TEST_HOST_PATH";
 /// Where the daemons a test starts keep the sockets they publish for Claude
 /// Code (read by `namespace` in `src/intercom/native.rs`).
 pub const CC_SOCKS_ROOT_ENV: &str = "PI_FAMULUS_TEST_CC_SOCKS_ROOT";
+/// The mesh listen address of a daemon whose configuration names none (read
+/// by `default_mesh_listen` in `src/intercom/config.rs`).
+pub const MESH_LISTEN_ENV: &str = "PI_FAMULUS_TEST_MESH_LISTEN";
+/// Loopback, on a port the system picks.
+pub const MESH_LISTEN: &str = "127.0.0.1:0";
+/// No mesh LAN discovery (read by `lan_discovery_disabled_by_env` in
+/// `src/intercom/mesh/net.rs`).
+pub const NO_LAN_DISCOVERY_ENV: &str = "PI_FAMULUS_NO_LAN_DISCOVERY";
 /// Programs a test must never reach on the host.
 pub const HOST_TOOLS: [&str; 4] = ["claude", "pi", "herdr", "codex"];
 /// Host variables a test binary keeps: the toolchain's and CI's own knobs,
@@ -143,6 +156,8 @@ mod reexec {
         env.extend([
             ("HOME".into(), home.into_os_string()),
             (super::CC_SOCKS_ROOT_ENV.into(), root.clone().into_os_string()),
+            (super::MESH_LISTEN_ENV.into(), super::MESH_LISTEN.into()),
+            (super::NO_LAN_DISCOVERY_ENV.into(), "1".into()),
             ("PATH".into(), without_tools(&host_path, &root.join("path"))),
             ("TZ".into(), "UTC".into()),
             ("LC_ALL".into(), "C".into()),
@@ -220,12 +235,34 @@ pub fn violations() -> Vec<String> {
         found.push(format!("{MARKER_ENV} unset: the test binary did not re-execute"));
     }
     // macOS adds __CF_USER_TEXT_ENCODING to every process it starts.
-    let set = ["HOME", "PATH", "TZ", "LC_ALL", HOST_PATH_ENV, MARKER_ENV, CC_SOCKS_ROOT_ENV, "__CF_USER_TEXT_ENCODING"];
+    let set = [
+        "HOME",
+        "PATH",
+        "TZ",
+        "LC_ALL",
+        HOST_PATH_ENV,
+        MARKER_ENV,
+        CC_SOCKS_ROOT_ENV,
+        MESH_LISTEN_ENV,
+        NO_LAN_DISCOVERY_ENV,
+        "__CF_USER_TEXT_ENCODING",
+    ];
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy();
         if !set.contains(&key.as_ref()) && !kept(&key) {
             found.push(format!("host variable {key} reached the test process"));
         }
+    }
+    // What a daemon started from here binds when its configuration is silent.
+    let listen = std::env::var(MESH_LISTEN_ENV).unwrap_or_default();
+    if !listen
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() == 0)
+    {
+        found.push(format!("{MESH_LISTEN_ENV} is {listen:?}, not a loopback address with port 0"));
+    }
+    if std::env::var_os(NO_LAN_DISCOVERY_ENV).is_none() {
+        found.push(format!("{NO_LAN_DISCOVERY_ENV} unset: a daemon could send mesh beacons"));
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
     if !home.ends_with(format!("pfu-{}/home", std::process::id())) {

@@ -139,6 +139,8 @@ Machines of one mesh connect to each other directly where they can. On the same 
 | `PI_FAMULUS_NO_NATIVE_FETCH` | Set to `1` to skip restoring a missing native manager package. |
 | `PI_OFFLINE` | Set to `1` to disable native package downloads. |
 | `PI_FAMULUS_NO_INTERCOM` | For test harnesses: when present, the daemon starts no messaging bridge and the plugin registers no messaging. |
+| `PI_FAMULUS_TEST_MESH_LISTEN` | For test harnesses: the mesh listen address when `mesh.listen` is not set, in place of `0.0.0.0:7447`. An empty value is ignored; to run without a listener, set `mesh.listen` to an empty string. |
+| `PI_FAMULUS_NO_LAN_DISCOVERY` | When present, the daemon sends and listens for no LAN discovery beacons, whatever `mesh.lanDiscovery` says. |
 | `HERDR_SOCKET_PATH` | Override the Herdr socket path. |
 | `HERDR_SESSION` | Select the Herdr session socket namespace. |
 | `HERDR_PANE_ID` | Include Herdr pane metadata when registering a session. |

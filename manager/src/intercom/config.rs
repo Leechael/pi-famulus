@@ -3,6 +3,26 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MESH_PORT: u16 = 7447;
 pub const DEFAULT_MESH_LISTEN: &str = "0.0.0.0:7447";
+/// Set by test harnesses (`hermetic.rs` sets it for every test binary and so
+/// for the daemons it starts): the mesh listen address of a configuration
+/// that names none, in place of [`DEFAULT_MESH_LISTEN`]. With that default a
+/// test daemon would bind every interface on the port a live daemon on the
+/// machine uses and advertise the machine's addresses on it, and the test's
+/// other daemons would then dial the live one. An empty value is ignored:
+/// as an address it would mean no listener at all.
+pub const MESH_LISTEN_ENV: &str = "PI_FAMULUS_TEST_MESH_LISTEN";
+
+/// The mesh listen address of a configuration that names none.
+fn default_mesh_listen() -> &'static str {
+    static LISTEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LISTEN.get_or_init(|| mesh_listen_or_default(std::env::var(MESH_LISTEN_ENV).ok()))
+}
+
+fn mesh_listen_or_default(harness: Option<String>) -> String {
+    harness
+        .filter(|listen| !listen.is_empty())
+        .unwrap_or_else(|| DEFAULT_MESH_LISTEN.into())
+}
 
 fn default_true() -> bool {
     true
@@ -218,7 +238,7 @@ impl MeshConfig {
         match self.listen.as_deref() {
             Some("") | Some("off") => "",
             Some(addr) => addr,
-            None => DEFAULT_MESH_LISTEN,
+            None => default_mesh_listen(),
         }
     }
 }
@@ -407,10 +427,10 @@ impl Config {
         if self.local_only {
             return "";
         }
-        self.mesh
-            .as_ref()
-            .map(MeshConfig::effective_listen)
-            .unwrap_or(DEFAULT_MESH_LISTEN)
+        match &self.mesh {
+            Some(mesh) => mesh.effective_listen(),
+            None => default_mesh_listen(),
+        }
     }
 
     pub fn lan_discovery_enabled(&self) -> bool {
@@ -1157,8 +1177,24 @@ mod tests {
 
     #[test]
     fn mesh_listen_defaults_to_7447_and_can_be_turned_off() {
+        assert_eq!(mesh_listen_or_default(None), "0.0.0.0:7447");
+        assert_eq!(mesh_listen_or_default(Some("127.0.0.1:0".into())), "127.0.0.1:0");
+        // An empty value names no address. Taken as one, it would turn the
+        // listener off, as an empty `mesh.listen` does.
+        assert_eq!(mesh_listen_or_default(Some(String::new())), "0.0.0.0:7447");
+        assert_eq!(MESH_LISTEN_ENV, crate::hermetic::MESH_LISTEN_ENV);
         let mut cfg = Config::default();
-        assert_eq!(cfg.effective_mesh_listen(), DEFAULT_MESH_LISTEN);
+        // Unix test binaries start in the environment `hermetic.rs` builds,
+        // which names a loopback address. Windows ones keep the host's.
+        if cfg!(unix) {
+            assert_eq!(
+                mesh_listen_or_default(std::env::var(MESH_LISTEN_ENV).ok()),
+                crate::hermetic::MESH_LISTEN
+            );
+            assert_eq!(cfg.effective_mesh_listen(), crate::hermetic::MESH_LISTEN);
+        }
+        cfg.mesh = Some(MeshConfig::default());
+        assert_eq!(cfg.effective_mesh_listen(), default_mesh_listen());
 
         cfg.mesh = Some(MeshConfig {
             listen: Some("off".into()),

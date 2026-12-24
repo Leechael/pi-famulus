@@ -1951,7 +1951,15 @@ async fn malformed_upgrade_releases_its_handshake_slot() {
 #[tokio::test]
 async fn full_fleet_holding_streams_can_still_call_rpcs() {
     timeout(LONG, async {
-        let mut fixture = start(small(2, 2)).await;
+        // The handshake window is also how long the relay keeps an idle
+        // connection. The hop reuses its connection for every request, and a
+        // round here takes as long as the store's commits do: with the 500 ms
+        // of `small` the relay closed that connection under the next request.
+        let mut fixture = start(Options {
+            handshake: Some(Duration::from_secs(10)),
+            ..small(2, 2)
+        })
+        .await;
         let hop = hop(fixture.addr).await;
         let (target, sender) = (Peer::target(&fixture), Peer::sender(&mut fixture));
         let mut rx = target.online(&fixture, &hop.url, None, "chunked").await;

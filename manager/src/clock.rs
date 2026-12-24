@@ -71,6 +71,20 @@ impl Clock {
         tokio::time::sleep(d).await
     }
 
+    /// Sleep until this clock reads `deadline_ms` (the units of `now_ms`);
+    /// not at all when it already does. The manual clock keeps the deadline
+    /// itself, where `sleep` with what the caller worked out to be left of
+    /// it would wake later by any step taken since the caller read the time.
+    #[allow(unused_variables)]
+    pub async fn sleep_until(&self, label: &'static str, deadline_ms: u64) {
+        #[cfg(any(test, feature = "test-clock"))]
+        if let Some(m) = &self.manual {
+            return m.sleep_until(label, deadline_ms).await;
+        }
+        let left = deadline_ms.saturating_sub(self.now_ms());
+        tokio::time::sleep(Duration::from_millis(left)).await
+    }
+
     /// Current time on this clock, in ms: wall time (epoch) normally, the
     /// virtual time on the manual clock. Deadlines of this clock's timers
     /// (e.g. a stop's kill grace) are kept in these units.
@@ -181,12 +195,22 @@ mod manual {
 
     impl Manual {
         pub async fn sleep(&self, label: &'static str, d: Duration) {
+            self.sleep_to(label, |now| now + d.as_millis() as u64).await
+        }
+
+        pub async fn sleep_until(&self, label: &'static str, deadline_ms: u64) {
+            self.sleep_to(label, |_| deadline_ms).await
+        }
+
+        /// Sleep until `deadline`, worked out from the time at which the
+        /// timer is registered.
+        async fn sleep_to(&self, label: &'static str, deadline: impl FnOnce(u64) -> u64) {
             let wake = Arc::new(Notify::new());
             let (id, deadline) = {
                 let mut st = self.state.lock().unwrap();
                 let id = st.next_id;
                 st.next_id += 1;
-                let deadline = st.now_ms + d.as_millis() as u64;
+                let deadline = deadline(st.now_ms);
                 st.sleepers.insert(
                     id,
                     Sleeper {
@@ -283,6 +307,31 @@ mod manual {
                 m.status().pending.is_empty(),
                 "finished sleepers are removed"
             );
+        }
+
+        #[tokio::test]
+        async fn sleep_until_keeps_its_deadline_and_does_not_wait_for_one_that_passed() {
+            let m = Arc::new(Manual::default());
+            m.advance(1000);
+            let m2 = m.clone();
+            let t = tokio::spawn(async move { m2.sleep_until("ping", 1250).await });
+            while m.status().pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(m.status().pending[0].due_in_ms, 250);
+            m.advance(249);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!t.is_finished(), "woke before its deadline");
+            m.advance(1);
+            tokio::time::timeout(Duration::from_secs(1), t)
+                .await
+                .unwrap()
+                .unwrap();
+            // The clock already reads the deadline: no step is needed.
+            tokio::time::timeout(Duration::from_secs(1), m.sleep_until("ping", 1250))
+                .await
+                .unwrap();
+            assert!(m.status().pending.is_empty());
         }
 
         #[tokio::test]
