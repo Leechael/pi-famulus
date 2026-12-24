@@ -8317,3 +8317,31 @@ fn rename_refusals_leave_the_registry_as_it_was() {
     assert!(stderr.contains(&expected), "{stderr}");
     assert_eq!(registry_names(&root), names);
 }
+
+/// The root dials a member that was renamed while it was away for longer
+/// than its credential lasts. The dial renews the member and leaves no
+/// link, and the root lists the address under the name in its registry.
+#[test]
+fn the_root_names_a_member_it_renews_over_a_dial_as_its_registry_does() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    mesh_rename(&root, &["leaf", "twig"]);
+    // Both machines start after the member's seven days are over.
+    let late = (7 * 86_400_000u64 + 5 * 60_000 + 2_000).to_string();
+    let late = [("PI_FAMULUS_TEST_CLOCK_START_MS", late.as_str())];
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start_with(&[], &late);
+    let addr = wait_listening(&leaf);
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start_with(&[], &late);
+    let (row, line) = settled_row(&root, &addr);
+    assert!(row["reason"].as_str().unwrap_or_default().contains("was renewed over this dial"), "{row}");
+    assert_eq!(row["name"], "twig", "{row}");
+    assert_eq!(line.split_whitespace().next(), Some("twig"), "{line}");
+}

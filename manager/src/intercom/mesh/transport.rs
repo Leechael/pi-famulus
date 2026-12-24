@@ -1387,8 +1387,12 @@ async fn admit(
             // has just served dials the address again. That duplicate goes to
             // the tie-break, which may replace the link already in use.
             let fp = fingerprint(&admitted.peer_spki);
-            let name = sanitise_peer_name(&admitted.peer_name);
-            let name = if name.is_empty() { fp[..8].to_string() } else { name };
+            // The root goes by its registry here as well. A device that was
+            // renamed while it was away presents its former name, and the
+            // renewal it is about to be sent carries the new one.
+            let is_root = rt.state.lock().unwrap().mesh.is_root;
+            let registered = if is_root { registry_name(local, &admitted.peer_spki).await } else { None };
+            let name = shown_name(&fp, registered.as_deref().unwrap_or(&admitted.peer_name));
             let mut state = rt.state.lock().unwrap();
             let live = state.mesh.arbitration.get(&mesh_id(&admitted.peer_spki)).map(|row| {
                 if row.direction == Direction::Inbound {
@@ -1397,7 +1401,10 @@ async fn admit(
                     "connected-outbound"
                 }
             });
-            let name = linked_name(&state.mesh, &fp).unwrap_or(name);
+            let name = match registered {
+                Some(_) => name,
+                None => linked_name(&state.mesh, &fp).unwrap_or(name),
+            };
             attach_status(&mut state.mesh, Some(address), fp, name, false, live, None);
         }
         let reason = match send_renewal_credential(rt, local, &admitted, &mut stream).await {
