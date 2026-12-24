@@ -194,14 +194,26 @@ async fn manual_clock_collects_endpoint_tables_and_reports_only_the_persisted_ju
         INSERT INTO endpoint_submission VALUES ('scope','two','session','binding',1000001,'delivered',1000000);
         INSERT INTO endpoint_ingress VALUES ('three','source',1000001,'delivered',1000000,'pi/target');").unwrap();
     let delta = 2 * crate::intercom::prekey::QUEUE_TTL_MS;
+    const JUMP: &str = "ingress_floor_forward_jump_ms";
+    // No jump is reported before the clock moves: the one read below is
+    // this step's.
+    assert!(bridge.runtime.status_report().await.get(JUMP).is_none());
     clock.manual().unwrap().advance(delta);
     bridge.runtime.collect_ingress_for_test_clock().await.unwrap();
     for table in ["endpoint_post", "endpoint_submission", "endpoint_ingress"] {
         let rows: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "{table}");
     }
-    let status = bridge.runtime.status_report().await;
-    assert_eq!(status["ingress_floor_forward_jump_ms"], delta);
+    // A status read leaves the jump out while the ledger is in use, and
+    // the bridge's hourly collection uses it when the clock moves. Status
+    // is asked until it reports a jump: none, or a wrong one, still fails.
+    let asked = std::time::Instant::now();
+    let mut status = bridge.runtime.status_report().await;
+    while status.get(JUMP).is_none() && asked.elapsed() < LIMIT {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        status = bridge.runtime.status_report().await;
+    }
+    assert_eq!(status[JUMP], delta);
     assert!(!status.to_string().contains("scope"));
     bridge.shutdown().await;
     std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
