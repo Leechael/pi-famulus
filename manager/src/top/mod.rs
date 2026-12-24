@@ -1412,10 +1412,12 @@ mod tests {
     /// same line: with no daemon, that there is none.
     #[tokio::test]
     async fn the_reconnect_key_says_when_no_daemon_is_running() {
+        // A short name: the socket path in this home has to fit the 103
+        // bytes macOS allows, of which its temporary directory takes 49.
         let home = std::env::temp_dir().join(format!(
-            "pi-famulus-top-reconnect-{}-{}",
+            "pft-rk-{}-{}",
             std::process::id(),
-            crate::proto::now_ms()
+            crate::proto::now_ms() % 100_000
         ));
         let mut state = TopState::new(1_000, None, None);
         state.set_tab(Tab::Network);

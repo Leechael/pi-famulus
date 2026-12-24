@@ -833,8 +833,8 @@ fn mesh_reconnect_with_only_a_misconfigured_relay_says_what_is_wrong_with_it() {
 /// home's bridge through the socket the two homes share.
 #[test]
 fn mesh_reconnect_in_a_home_without_the_bridge_says_another_home_runs_it() {
-    let first = empty_home("rc-home1");
-    let second = empty_home("rc-home2");
+    let first = empty_home("rch1");
+    let second = empty_home("rch2");
     let runtime = runtime_dir(&first);
     let _first_daemon = start_daemon(&first, &[("XDG_RUNTIME_DIR", &runtime)]);
     let mut one = current_session(&first, "one-session");
