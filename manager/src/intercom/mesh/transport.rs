@@ -3515,8 +3515,13 @@ async fn drive_session(
     // A send is queued for its target in the order this connection read it:
     // one worker takes the sends one at a time, up to the reply to each. As
     // a task of its own, a send could be overtaken on its way to that queue
-    // by one read after it. The worker ends with the connection, and what
-    // it has not queued by then is not queued.
+    // by one read after it. That orders the sends of this connection among
+    // themselves, and not against those of another connection of the same
+    // device. The worker is dropped with the connection, at a point where
+    // it waits, and a send is refused if its connection had ended when it
+    // was last looked at. That look comes before the push to the queue and
+    // is not one step with it: a send whose connection ends between the two
+    // is still queued, and may then come after sends of the next connection.
     //
     // Each send comes with its place among the `SENDS_PENDING` of all
     // connections, which is free again once the worker has answered the
@@ -8059,8 +8064,12 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    /// Nothing orders the sends of a replaced connection against those of
+    /// the one in use: each is queued when it gets to the queue. The send of
+    /// the replaced connection waits here before the last look at its
+    /// connection, which is still read then, so it is taken.
     #[tokio::test]
-    async fn a_send_pending_on_a_replaced_connection_neither_blocks_nor_overtakes_those_of_the_one_in_use(
+    async fn sends_of_a_replaced_connection_and_of_the_one_in_use_are_queued_as_each_gets_to_the_queue(
     ) {
         let (rt, local, temp) = device_runtime();
         let mut session = add_session(&rt, "pi/target");
@@ -8109,8 +8118,13 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    /// The send waits before the last look at its connection, and its worker
+    /// is dropped there when the connection ends: on the one thread of this
+    /// test, nothing runs between the two. A connection that ends after that
+    /// look and before the push is not what this shows; such a send is
+    /// still queued.
     #[tokio::test]
-    async fn a_send_pending_on_a_connection_that_ended_is_not_queued_among_those_of_the_next() {
+    async fn a_send_whose_connection_ended_before_it_was_last_looked_at_is_not_queued() {
         let (rt, local, temp) = device_runtime();
         let mut session = add_session(&rt, "pi/target");
         let work = new_work(&rt);
