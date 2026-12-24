@@ -112,7 +112,10 @@ mod reexec {
             // SAFETY: dyld passes the process's own argc/argv.
             (0..argc.max(0) as usize)
                 .filter_map(|i| unsafe { argv.add(i).read().as_ref() })
-                .map(|arg| OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr(arg) }.to_bytes()).to_owned())
+                .map(|arg| {
+                    OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr(arg) }.to_bytes())
+                        .to_owned()
+                })
                 .collect()
         };
         #[cfg(not(target_vendor = "apple"))]
@@ -120,7 +123,10 @@ mod reexec {
             let _ = (argc, argv);
             let cmdline = std::fs::read("/proc/self/cmdline").unwrap_or_default();
             let cmdline = cmdline.strip_suffix(&[0]).unwrap_or(&cmdline);
-            cmdline.split(|b| *b == 0).map(|arg| OsStr::from_bytes(arg).to_owned()).collect()
+            cmdline
+                .split(|b| *b == 0)
+                .map(|arg| OsStr::from_bytes(arg).to_owned())
+                .collect()
         };
         // A test binary started as a task program (`taskkit`, tests/common/
         // kit.rs) runs with exactly the task environment a test asked for.
@@ -155,7 +161,10 @@ mod reexec {
             .collect();
         env.extend([
             ("HOME".into(), home.into_os_string()),
-            (super::CC_SOCKS_ROOT_ENV.into(), root.clone().into_os_string()),
+            (
+                super::CC_SOCKS_ROOT_ENV.into(),
+                root.clone().into_os_string(),
+            ),
             (super::MESH_LISTEN_ENV.into(), super::MESH_LISTEN.into()),
             (super::NO_LAN_DISCOVERY_ENV.into(), "1".into()),
             ("PATH".into(), without_tools(&host_path, &root.join("path"))),
@@ -174,8 +183,11 @@ mod reexec {
     /// case-insensitively, as on the default macOS file system.
     fn without_tools(path: &OsStr, mirrors: &Path) -> OsString {
         let is_tool = |name: &OsStr| {
-            name.to_str()
-                .is_some_and(|name| super::HOST_TOOLS.iter().any(|tool| name.eq_ignore_ascii_case(tool)))
+            name.to_str().is_some_and(|name| {
+                super::HOST_TOOLS
+                    .iter()
+                    .any(|tool| name.eq_ignore_ascii_case(tool))
+            })
         };
         let mut dirs: Vec<PathBuf> = Vec::new();
         for (index, dir) in std::env::split_paths(path).enumerate() {
@@ -207,12 +219,20 @@ mod reexec {
 
     /// Roots left by test processes that have exited.
     fn remove_dead_roots(own: &Path) {
-        let (Some(parent), Some(own_name)) = (own.parent(), own.file_name()) else { return };
-        let Ok(entries) = std::fs::read_dir(parent) else { return };
+        let (Some(parent), Some(own_name)) = (own.parent(), own.file_name()) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("pfu-")) else { continue };
-            let Ok(pid) = pid.parse::<i32>() else { continue };
+            let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("pfu-")) else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<i32>() else {
+                continue;
+            };
             // SAFETY: signal 0 only checks that the pid exists.
             let alive = unsafe { libc::kill(pid, 0) } == 0
                 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
@@ -232,7 +252,9 @@ pub fn violations() -> Vec<String> {
         return found;
     }
     if std::env::var_os(MARKER_ENV).is_none() {
-        found.push(format!("{MARKER_ENV} unset: the test binary did not re-execute"));
+        found.push(format!(
+            "{MARKER_ENV} unset: the test binary did not re-execute"
+        ));
     }
     // macOS adds __CF_USER_TEXT_ENCODING to every process it starts.
     let set = [
@@ -259,14 +281,23 @@ pub fn violations() -> Vec<String> {
         .parse::<std::net::SocketAddr>()
         .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() == 0)
     {
-        found.push(format!("{MESH_LISTEN_ENV} is {listen:?}, not a loopback address with port 0"));
+        found.push(format!(
+            "{MESH_LISTEN_ENV} is {listen:?}, not a loopback address with port 0"
+        ));
     }
     if std::env::var_os(NO_LAN_DISCOVERY_ENV).is_none() {
-        found.push(format!("{NO_LAN_DISCOVERY_ENV} unset: a daemon could send mesh beacons"));
+        found.push(format!(
+            "{NO_LAN_DISCOVERY_ENV} unset: a daemon could send mesh beacons"
+        ));
     }
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
     if !home.ends_with(format!("pfu-{}/home", std::process::id())) {
-        found.push(format!("HOME is {}, not this process's own", home.display()));
+        found.push(format!(
+            "HOME is {}, not this process's own",
+            home.display()
+        ));
     }
     for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
         for tool in HOST_TOOLS {

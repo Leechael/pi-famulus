@@ -53,7 +53,9 @@ pub fn bytes_pattern(n: usize) -> Vec<u8> {
 fn run_tests(tests: &[(&'static str, TestFn)], args: &[String]) -> i32 {
     let mut filters = Vec::new();
     let mut skips = Vec::new();
-    let mut threads = std::env::var("RUST_TEST_THREADS").ok().and_then(|v| v.parse().ok());
+    let mut threads = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let (mut exact, mut list) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -67,7 +69,9 @@ fn run_tests(tests: &[(&'static str, TestFn)], args: &[String]) -> i32 {
                 }
             }
             "--ignored" | "--include-ignored" => {}
-            s if s.starts_with("--test-threads=") => threads = s["--test-threads=".len()..].parse().ok(),
+            s if s.starts_with("--test-threads=") => {
+                threads = s["--test-threads=".len()..].parse().ok()
+            }
             s if s.starts_with("--skip=") => skips.push(s["--skip=".len()..].to_string()),
             s if s.starts_with('-') => {}
             s => filters.push(s.to_string()),
@@ -76,8 +80,21 @@ fn run_tests(tests: &[(&'static str, TestFn)], args: &[String]) -> i32 {
     let selected: Vec<&(&str, TestFn)> = tests
         .iter()
         .filter(|(name, _)| {
-            let pass = filters.is_empty() || filters.iter().any(|f| if exact { name == f } else { name.contains(f.as_str()) });
-            let skipped = skips.iter().any(|s| if exact { name == s } else { name.contains(s.as_str()) });
+            let pass = filters.is_empty()
+                || filters.iter().any(|f| {
+                    if exact {
+                        name == f
+                    } else {
+                        name.contains(f.as_str())
+                    }
+                });
+            let skipped = skips.iter().any(|s| {
+                if exact {
+                    name == s
+                } else {
+                    name.contains(s.as_str())
+                }
+            });
             pass && !skipped
         })
         .collect();
@@ -88,7 +105,11 @@ fn run_tests(tests: &[(&'static str, TestFn)], args: &[String]) -> i32 {
         return 0;
     }
     let threads: usize = threads
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
         .clamp(1, selected.len().max(1));
     println!("\nrunning {} tests", selected.len());
     // Hold the MSYS runtime's shared state for the whole run (see MsysKeeper).
@@ -100,13 +121,18 @@ fn run_tests(tests: &[(&'static str, TestFn)], args: &[String]) -> i32 {
         for _ in 0..threads {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some((name, f)) = selected.get(i) else { break };
+                let Some((name, f)) = selected.get(i) else {
+                    break;
+                };
                 let t0 = Instant::now();
                 super::enter_test_scope(i + 1);
                 let ok = catch_unwind(AssertUnwindSafe(f)).is_ok();
                 super::end_test_scope();
                 let took = t0.elapsed().as_secs_f64();
-                println!("test {name} ... {} ({took:.1}s)", if ok { "ok" } else { "FAILED" });
+                println!(
+                    "test {name} ... {} ({took:.1}s)",
+                    if ok { "ok" } else { "FAILED" }
+                );
                 if !ok {
                     failed.lock().unwrap().push(*name);
                 }
@@ -116,7 +142,10 @@ fn run_tests(tests: &[(&'static str, TestFn)], args: &[String]) -> i32 {
     let failed = failed.into_inner().unwrap();
     let took = started.elapsed().as_secs_f64();
     if failed.is_empty() {
-        println!("\ntest result: ok. {} passed; 0 failed; finished in {took:.1}s\n", selected.len());
+        println!(
+            "\ntest result: ok. {} passed; 0 failed; finished in {took:.1}s\n",
+            selected.len()
+        );
         0
     } else {
         println!("\nfailures:");
@@ -164,7 +193,11 @@ pub fn taskkit(args: &[String]) -> i32 {
         }
         "env" => {
             let name = rest.first().map(String::as_str).unwrap_or("");
-            let _ = writeln!(out, "{}", std::env::var(name).unwrap_or_else(|_| "<unset>".into()));
+            let _ = writeln!(
+                out,
+                "{}",
+                std::env::var(name).unwrap_or_else(|_| "<unset>".into())
+            );
         }
         "cwd" => {
             let _ = writeln!(out, "{}", std::env::current_dir().unwrap().display());
@@ -251,14 +284,18 @@ impl MsysKeeper {
         use std::io::{BufRead, BufReader};
         // Same resolution the daemon uses for task shells.
         let shell = pi_famulus_task_shell();
-        let Some(bash) = shell else { return MsysKeeper { child: None } };
+        let Some(bash) = shell else {
+            return MsysKeeper { child: None };
+        };
         let child = super::command(&bash)
             .args(["-c", "echo ready; read _"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn();
-        let Ok(mut child) = child else { return MsysKeeper { child: None } };
+        let Ok(mut child) = child else {
+            return MsysKeeper { child: None };
+        };
         // "ready" means the runtime finished initializing its shared state.
         let mut line = String::new();
         if let Some(out) = child.stdout.take() {
@@ -294,7 +331,10 @@ fn pi_famulus_task_shell() -> Option<std::path::PathBuf> {
     use std::path::{Path, PathBuf};
     if let Some(s) = std::env::var_os("PI_FAMULUS_SHELL").filter(|s| !s.is_empty()) {
         let p = PathBuf::from(s);
-        let cmd = p.file_stem().map(|s| s.to_string_lossy().eq_ignore_ascii_case("cmd")).unwrap_or(false);
+        let cmd = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().eq_ignore_ascii_case("cmd"))
+            .unwrap_or(false);
         return if cmd { None } else { Some(p) };
     }
     for root in ["ProgramFiles", "ProgramFiles(x86)"] {
@@ -306,9 +346,12 @@ fn pi_famulus_task_shell() -> Option<std::path::PathBuf> {
         }
     }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("bash.exe")).find(|b| {
-        let lower = b.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-        let wsl = lower.ends_with("\\system32\\bash.exe") || lower.ends_with("\\sysnative\\bash.exe");
-        !wsl && b.is_file()
-    })
+    std::env::split_paths(&path)
+        .map(|d| d.join("bash.exe"))
+        .find(|b| {
+            let lower = b.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+            let wsl =
+                lower.ends_with("\\system32\\bash.exe") || lower.ends_with("\\sysnative\\bash.exe");
+            !wsl && b.is_file()
+        })
 }
