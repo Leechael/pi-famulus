@@ -204,7 +204,7 @@ fn advertised_from(listen: &str, bound: Option<Bound>, local_ips: impl FnOnce() 
     };
     let at = |ip: IpAddr| format_host_port(ip, addr.port());
     if addr.ip().is_unspecified() {
-        let taken = |ip: &IpAddr| if ip.is_ipv4() { addr.is_ipv4() || takes_v4 } else { addr.is_ipv6() };
+        let taken = |ip: &IpAddr| Bound { addr, takes_v4 }.takes(*ip);
         return local_ips().into_iter().filter(taken).map(at).collect();
     }
     let Some((host, _)) = listen.rsplit_once(':').filter(|_| listen.parse::<SocketAddr>().is_err()) else {
@@ -220,6 +220,66 @@ fn advertised_from(listen: &str, bound: Option<Bound>, local_ips: impl FnOnce() 
 pub struct Bound {
     pub addr: SocketAddr,
     pub takes_v4: bool,
+}
+
+/// The port of the listener, to tell a machine that will dial `from`: the
+/// address of this machine that a link to it leaves from. None when the
+/// listener takes no connection there, or when that address is not known.
+pub fn port_at(bound: Option<Bound>, from: Option<IpAddr>) -> Option<u16> {
+    bound.filter(|bound| from.is_some_and(|from| bound.takes(from))).map(|bound| bound.addr.port())
+}
+
+/// The port of the listener, to announce in a LAN beacon. A machine that
+/// hears a beacon dials the address it came from, which `source` gives when
+/// the system tells it. A listener that takes connections at every IPv4
+/// address of this machine takes one there whichever address that is: it is
+/// announced, and `source` is not asked. Any other listener is announced
+/// only when the beacon leaves from an address it takes connections at.
+/// When the system does not tell that address, such a listener is not
+/// announced: the machines that hear a beacon would dial a port that may be
+/// closed there, and a machine that is not announced is still reached at
+/// the addresses of its invite and of `mesh.peers`.
+pub fn beacon_port(bound: Option<Bound>, source: impl FnOnce() -> Option<IpAddr>) -> Option<u16> {
+    let bound = bound?;
+    let taken = bound.takes_every_v4() || source().is_some_and(|from| bound.takes(from));
+    taken.then(|| bound.addr.port())
+}
+
+impl Bound {
+    /// Whether the listener takes a connection to `ip`, an address of this
+    /// machine: every address of its family for a wildcard, and the IPv4
+    /// ones too for an IPv6 wildcard that takes them; else its own address.
+    /// An IPv4 address in its IPv6-mapped form, the listener's or `ip`,
+    /// counts as that IPv4 address: a link that a listener on [::] took
+    /// over IPv4 has one, and a listener on [::ffff:0.0.0.0] is one on IPv4.
+    fn takes(&self, ip: IpAddr) -> bool {
+        let (at, ip) = (self.addr.ip().to_canonical(), ip.to_canonical());
+        match at.is_unspecified() {
+            true if ip.is_ipv4() => self.takes_every_v4(),
+            true => at.is_ipv6(),
+            false => at == ip,
+        }
+    }
+
+    /// Whether the listener takes a connection at every IPv4 address of this
+    /// machine: one on the IPv4 wildcard, or on the IPv6 wildcard where it
+    /// takes IPv4 connections too.
+    fn takes_every_v4(&self) -> bool {
+        let at = self.addr.ip().to_canonical();
+        at.is_unspecified() && (at.is_ipv4() || self.takes_v4)
+    }
+}
+
+/// The address a datagram to `dest` leaves this machine from, as the system
+/// routes it now. Nothing is sent. None when the system does not tell: it
+/// refuses to connect a socket to `dest`, as some do for a multicast group
+/// or the broadcast address without a route, or gives the unspecified
+/// address.
+pub fn source_toward(dest: SocketAddr) -> Option<IpAddr> {
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe.set_broadcast(true).ok()?;
+    probe.connect(dest).ok()?;
+    probe.local_addr().ok().map(|addr| addr.ip()).filter(|ip| !ip.is_unspecified())
 }
 
 /// Where `listener` takes connections, as its socket says once it is bound.
@@ -514,6 +574,76 @@ mod tests {
         assert_eq!(told("[fe80::1%3]:7447", "[fe80::1%3]:7447", true), ["[fe80::1]:7447"]);
         // A listener without a port.
         assert!(told("192.168.50.5:0", "192.168.50.5:0", true).is_empty());
+    }
+
+    /// A machine tells the port of its listener for an address of its own
+    /// only where the listener takes connections: a peer records the port
+    /// with the address a link comes from, and a machine that hears a beacon
+    /// dials the address the beacon came from.
+    #[test]
+    fn the_port_is_told_only_for_an_address_the_listener_takes() {
+        let port = |at: &str, takes_v4: bool, from: &str| port_at(bound_at(at, takes_v4), Some(from.parse().unwrap()));
+        // A listener on one address: that address, and no other.
+        assert_eq!(port("127.0.0.1:7447", false, "127.0.0.1"), Some(7447));
+        assert_eq!(port("127.0.0.1:7447", false, "::1"), None);
+        assert_eq!(port("192.168.50.5:7447", false, "100.86.59.51"), None);
+        // The IPv4 wildcard: every IPv4 address, and no IPv6 one.
+        assert_eq!(port("0.0.0.0:7447", false, "192.168.50.5"), Some(7447));
+        assert_eq!(port("0.0.0.0:7447", false, "fd12:3456:789a::5"), None);
+        // The IPv6 wildcard: IPv4 ones too where its socket takes them. A
+        // link it took over IPv4 has that address in its mapped form.
+        assert_eq!(port("[::]:7447", false, "fd12:3456:789a::5"), Some(7447));
+        assert_eq!(port("[::]:7447", false, "192.168.50.5"), None);
+        assert_eq!(port("[::]:7447", true, "192.168.50.5"), Some(7447));
+        assert_eq!(port("[::]:7447", true, "::ffff:192.168.50.5"), Some(7447));
+        // The IPv4 wildcard in its mapped form is a listener on IPv4 alone.
+        assert_eq!(port("[::ffff:0.0.0.0]:7447", true, "::ffff:192.168.50.5"), Some(7447));
+        assert_eq!(port("[::ffff:0.0.0.0]:7447", true, "fd12:3456:789a::5"), None);
+        // No listener, or no address to tell it for.
+        assert_eq!(port_at(None, Some(Ipv4Addr::LOCALHOST.into())), None);
+        assert_eq!(port_at(bound_at("0.0.0.0:7447", false), None), None);
+    }
+
+    /// A machine that hears a beacon dials the address it came from, so a
+    /// beacon carries the port only when the listener takes connections at
+    /// the address the system sends it from. A datagram to this machine
+    /// leaves from the address it goes to; nothing is sent here.
+    #[test]
+    fn a_beacon_tells_the_port_only_from_an_address_the_listener_takes() {
+        let dest: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(source_toward(dest), Some(Ipv4Addr::LOCALHOST.into()));
+        let beacon = |at: &str| beacon_port(bound_at(at, false), || source_toward(dest));
+        assert_eq!(beacon("0.0.0.0:7447"), Some(7447));
+        assert_eq!(beacon("127.0.0.1:7447"), Some(7447));
+        assert_eq!(beacon("127.0.0.2:7447"), None);
+        assert_eq!(beacon("[::]:7447"), None);
+        assert_eq!(beacon_port(bound_at("[::]:7447", true), || source_toward(dest)), Some(7447));
+    }
+
+    /// The system does not always say which address a beacon leaves from:
+    /// it may refuse to connect a socket to the multicast group or to the
+    /// broadcast address, or give the unspecified address for it. A
+    /// listener that takes connections at every IPv4 address of the machine
+    /// is announced all the same, as it takes one at whichever address that
+    /// is, and the address is not asked for. A listener on one address, and
+    /// one on the IPv6 wildcard that takes no IPv4 connections, are not
+    /// announced then: nothing is announced that may be closed.
+    #[test]
+    fn a_beacon_without_a_known_source_is_sent_for_a_listener_on_every_ipv4_address_alone() {
+        for unknown in [None, Some(IpAddr::from(Ipv4Addr::UNSPECIFIED))] {
+            let beacon = |at: &str, takes_v4: bool| beacon_port(bound_at(at, takes_v4), || unknown);
+            assert_eq!(beacon("0.0.0.0:7447", false), Some(7447), "{unknown:?}");
+            assert_eq!(beacon("[::]:7447", true), Some(7447), "{unknown:?}");
+            assert_eq!(beacon("[::ffff:0.0.0.0]:7447", true), Some(7447), "{unknown:?}");
+            assert_eq!(beacon("[::]:7447", false), None, "{unknown:?}");
+            assert_eq!(beacon("192.168.50.5:7447", false), None, "{unknown:?}");
+            assert_eq!(beacon("[fd12:3456:789a::5]:7447", false), None, "{unknown:?}");
+        }
+        // The address is not asked for where it decides nothing.
+        let unasked = || -> Option<IpAddr> { panic!("the source of a beacon was asked for") };
+        assert_eq!(beacon_port(bound_at("0.0.0.0:7447", false), unasked), Some(7447));
+        assert_eq!(beacon_port(bound_at("[::]:7447", true), unasked), Some(7447));
+        assert_eq!(beacon_port(None, unasked), None);
     }
 
     /// `mesh.listen` may give a name that leads to a wildcard, as `0` does:

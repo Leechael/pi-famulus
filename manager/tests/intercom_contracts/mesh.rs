@@ -10188,3 +10188,51 @@ fn a_listener_at_a_name_that_leads_to_loopback_is_told_as_the_name_alone() {
         );
     }
 }
+
+/// A machine tells a peer the port of its listener over a link, and the
+/// peer records it with the address the link comes from. The port is told
+/// only when the listener takes connections at that address. A leaf that
+/// listens on 127.0.0.1 and reaches the root over ::1 does not have the
+/// root record ::1 with that port, where nothing listens.
+#[test]
+fn a_link_that_leaves_from_an_address_the_listener_does_not_take_tells_no_port() {
+    if TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("skipped: this machine has no IPv6 loopback address");
+        return;
+    }
+    let at_root = format!("[::1]:{}", reserve_addr().local_addr().unwrap().port());
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{at_root}'\n"));
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_root}'\n"),
+    );
+    root.start();
+    assert_eq!(wait_listening(&root), at_root);
+    leaf.start();
+    wait_member(&leaf);
+    let at_leaf = wait_listening(&leaf);
+
+    // The leaf tells the root its port and the address it listens on in one
+    // frame: once the root has the address on record, it has dealt with all
+    // the frame held.
+    let fp = device_fp(&leaf);
+    let recorded = |rows: &[Value]| -> Vec<String> {
+        let mut addrs: Vec<String> = rows
+            .iter()
+            .filter(|row| row["fingerprint"] == fp.as_str())
+            .flat_map(|row| row["all_addrs"].as_array().cloned().unwrap_or_default())
+            .map(|at| at["addr"].as_str().unwrap_or_default().to_string())
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    };
+    let rows = wait_status_rows(&root, "the root never recorded where the leaf listens", |rows| {
+        recorded(rows).contains(&at_leaf)
+    });
+    assert_eq!(recorded(&rows), [at_leaf], "{rows:?}");
+}

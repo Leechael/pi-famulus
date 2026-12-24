@@ -801,11 +801,14 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
         if *stop.borrow() {
             return;
         }
-        let port = rt.state.lock().unwrap().mesh.bound.map(|bound| bound.addr.port());
-        if let Some(port) = port {
-            if let Some(beacon) = super::net::encode_beacon(&mesh_hex, &dev_hex, port) {
-                let _ = sock.send_to(&beacon, mcast_dest).await;
-                let _ = sock.send_to(&beacon, bcast_dest).await;
+        let bound = rt.state.lock().unwrap().mesh.bound;
+        for dest in [mcast_dest, bcast_dest] {
+            // A machine that hears a beacon dials the address it came from:
+            // a listener that does not take connections at every IPv4
+            // address is announced only from an address it takes them at.
+            let port = super::net::beacon_port(bound, || super::net::source_toward(dest));
+            if let Some(beacon) = port.and_then(|port| super::net::encode_beacon(&mesh_hex, &dev_hex, port)) {
+                let _ = sock.send_to(&beacon, dest).await;
             }
         }
         let sleep = rt.clock.sleep("intercom-mesh-lan", Duration::from_secs(5));
@@ -1335,6 +1338,7 @@ async fn inbound_handshake(
     work: Arc<MeshWork>,
 ) {
     let ip = source.ip;
+    let local_ip = tcp.local_addr().ok().map(|addr| addr.ip());
     if local_expired(&rt) {
         renew_self(&rt).await;
     }
@@ -1358,7 +1362,7 @@ async fn inbound_handshake(
                 receive_renewal_credential(&rt, established.stream).await;
                 return;
             }
-            admit(&rt, &local, established, None, Some(ip), true, &work).await;
+            admit(&rt, &local, established, None, Some(ip), local_ip, true, &work).await;
         }
         Err(error) => {
             log_refusal(
@@ -1595,6 +1599,7 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
     let local = current_local(rt, &local);
     let now = rt.clock.now_ms();
     let remote_ip = tcp.peer_addr().ok().map(|addr| addr.ip());
+    let local_ip = tcp.local_addr().ok().map(|addr| addr.ip());
     let connect_result = dial(tcp, local.clone(), expected, now).await;
     match connect_result {
         Ok(established) => {
@@ -1607,7 +1612,7 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
                 let reason = "this device's credential has expired and the peer could not renew it; connect to the root machine";
                 return DialOutcome::Lost { peer_id, reason: reason.into() };
             }
-            match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, false, work).await {
+            match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, local_ip, false, work).await {
                 AdmitEnd::Kept { lived_ms } => DialOutcome::Up { lived_ms, peer_id },
                 AdmitEnd::Lost(reason) => DialOutcome::Lost { peer_id, reason: reason.into() },
             }
@@ -1667,6 +1672,7 @@ async fn admit(
     established: super::handshake::Established,
     configured_address: Option<String>,
     remote_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
     inbound: bool,
     work: &MeshWork,
 ) -> AdmitEnd {
@@ -1938,6 +1944,7 @@ async fn admit(
         first_member.is_some(),
         configured_address,
         remote_ip,
+        local_ip,
         work,
         initial_frame,
     )
@@ -2795,6 +2802,7 @@ async fn session(
     redeemed_first: bool,
     configured_address: Option<String>,
     remote_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
     work: &MeshWork,
     initial_frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
 ) {
@@ -2817,7 +2825,7 @@ async fn session(
     });
     drive_session(
         rt, id, peer_id, fp, generation, local, admitted, redeemed_first,
-        configured_address, remote_ip, work, &out_tx,
+        configured_address, remote_ip, local_ip, work, &out_tx,
         futures_util::stream::iter(initial_frame).chain(incoming),
     ).await;
     drop(out_tx);
@@ -2838,6 +2846,7 @@ async fn drive_session(
     redeemed_first: bool,
     configured_address: Option<String>,
     remote_ip: Option<IpAddr>,
+    local_ip: Option<IpAddr>,
     work: &MeshWork,
     out_tx: &mpsc::Sender<Message>,
     mut incoming: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -2994,7 +3003,9 @@ async fn drive_session(
             })
             .await
             .unwrap_or_default();
-            let listen_port = bound.map_or(0, |bound| bound.addr.port());
+            // The peer records this port with the address the link comes
+            // from, which is the one it leaves this machine from.
+            let listen_port = super::net::port_at(bound, local_ip).unwrap_or(0);
             let frame = json!({
                 "type": "mesh_endpoints",
                 "v": 1,
@@ -5616,7 +5627,7 @@ mod tests {
         let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
         let driver = async {
             tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
-                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, &work, &out, incoming,
+                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, None, &work, &out, incoming,
             )).await
         };
         let observe = async {
@@ -5687,7 +5698,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, &work, &out, incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, incoming).await;
         });
         (task, outgoing)
     }
@@ -6150,7 +6161,7 @@ mod tests {
         };
         let session = super::session(
             rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
-            admitted, false, None, None, &work, None,
+            admitted, false, None, None, None, &work, None,
         );
         tokio::pin!(session);
         assert!(futures_util::poll!(&mut session).is_pending());
@@ -6982,7 +6993,7 @@ mod tests {
                     async move {
                         super::drive_session(
                             rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false,
-                            None, None, &work, &out, futures_util::stream::pending(),
+                            None, None, None, &work, &out, futures_util::stream::pending(),
                         ).await;
                     }
                 });
