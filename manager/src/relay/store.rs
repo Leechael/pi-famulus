@@ -525,11 +525,6 @@ pub trait Store: Send + Sync {
         connection: &ConnectionLease,
         message: NewMessage,
     ) -> Result<SubmitOutcome, StoreError>;
-    async fn claim_outbound(
-        &self,
-        connection: &ConnectionLease,
-        limit: usize,
-    ) -> Result<Vec<Outbound>, StoreError>;
     async fn confirm_outbound(
         &self,
         connection: &ConnectionLease,

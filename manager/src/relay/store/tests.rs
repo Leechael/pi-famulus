@@ -254,6 +254,57 @@ async fn confirm_submit(store: &SqliteStore, lease: &ConnectionLease, outcome: &
     }
 }
 
+/// One connection's turn at the relay's writers, through the Store calls they
+/// make: scan a page of candidates and claim each in order. Deliveries come
+/// before receipts here. No policy denies a candidate and no session is paused.
+impl SqliteStore {
+    async fn claim_outbound(
+        &self,
+        lease: &ConnectionLease,
+        limit: usize,
+    ) -> Result<Vec<Outbound>, StoreError> {
+        let relay = RelayStore::new(self.clone(), std::sync::Arc::new(Faults::default()));
+        let mut outbound = Vec::new();
+        let mut after = None;
+        while outbound.len() < limit {
+            let page = relay.delivery_candidates(lease, after, &[]).await?;
+            after = page.last().cloned();
+            if after.is_none() {
+                break;
+            }
+            for candidate in page {
+                if outbound.len() == limit {
+                    break;
+                }
+                outbound.extend(relay.claim_delivery(lease, candidate).await?);
+            }
+        }
+        let mut after = None;
+        while outbound.len() < limit {
+            let page = relay.receipt_candidates(lease, after).await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.event_id);
+            for candidate in page {
+                if outbound.len() == limit {
+                    break;
+                }
+                outbound.extend(relay.claim_receipt(lease, candidate).await?);
+            }
+        }
+        Ok(outbound)
+    }
+}
+
+fn delivery_ids(outbound: Vec<Outbound>) -> Vec<MessageId> {
+    outbound
+        .into_iter()
+        .map(|outbound| match outbound {
+            Outbound::Delivery(delivery) => delivery.message_id,
+            Outbound::Receipt(_) => panic!("unexpected receipt"),
+        })
+        .collect()
+}
+
 #[test]
 fn store_debug_output_redacts_payloads_and_nonces() {
     let payload = vec![222, 173, 190, 239, 17, 34];
@@ -447,6 +498,8 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
         .await
         .unwrap()
         .is_empty());
+    // The scans only read. The sweep records the expiry the sender is owed.
+    assert_eq!(store.maintain().await.unwrap().expired, 1);
     let receipt = store.claim_outbound(&sender, 10).await.unwrap();
     assert!(matches!(
         receipt.as_slice(),
@@ -970,6 +1023,68 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
             "m-inserted-first",
             "z-inserted-second",
         ]
+    );
+}
+
+/// The relay holds no message back for an earlier one that is unsettled. A
+/// writer may pass over a candidate, and a claim that is released is offered
+/// again, by then behind a later message that was already handed out.
+#[tokio::test]
+async fn relay_delivery_does_not_wait_for_an_earlier_unsettled_message() {
+    let path = TestPath::new("no-session-blocking");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    for id in ["1-first", "2-second", "3-third"] {
+        let outcome = store
+            .submit(&sender, message(id, "pi/recipient", b"opaque"))
+            .await
+            .unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
+    let offered = relay
+        .delivery_candidates(&recipient, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        offered
+            .iter()
+            .map(|candidate| candidate.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["1-first", "2-second", "3-third"]
+    );
+
+    // Passed over, as after a policy denial: "1-first" stays unclaimed.
+    let second = relay
+        .claim_delivery(&recipient, offered[1].clone())
+        .await
+        .unwrap()
+        .map(|outbound| delivery_ids(vec![outbound]));
+    assert_eq!(
+        second,
+        Some(vec!["2-second".to_owned()]),
+        "an earlier unsettled message held the next one back"
+    );
+
+    // Claimed but never written, so released: offered again after "2-second".
+    let first = store.claim_outbound(&recipient, 1).await.unwrap();
+    let [Outbound::Delivery(first)] = first.as_slice() else {
+        panic!("expected the message that was passed over")
+    };
+    assert_eq!(first.message_id, "1-first");
+    relay
+        .release_claim(&recipient, first.token.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_ids(store.claim_outbound(&recipient, 10).await.unwrap()),
+        ["1-first", "3-third"]
     );
 }
 
@@ -2057,13 +2172,8 @@ async fn sqlite_store_dedup_does_not_borrow_same_lease_backfill_token() {
         .confirm_outbound(&sender, backfill.token)
         .await
         .unwrap();
-    assert!(matches!(
-        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
-        [Outbound::Receipt(ReceiptAttempt {
-            status: MessageStatus::Accepted,
-            ..
-        })]
-    ));
+    // The acceptance is not pushed: the reply to the retry carried it.
+    assert!(store.claim_outbound(&sender, 1).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2813,17 +2923,8 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
         confirm_submit(&store, &sender, &outcome).await;
     }
     let deliveries = store.claim_outbound(&recipient, 3).await.unwrap();
-    // Claiming the queued rows added Accepted events; clear them before testing expiry.
-    for outbound in store.claim_outbound(&sender, 3).await.unwrap() {
-        let Outbound::Receipt(receipt) = outbound else {
-            panic!("expected receipt")
-        };
-        assert_eq!(receipt.status, MessageStatus::Accepted);
-        store
-            .confirm_outbound(&sender, receipt.token)
-            .await
-            .unwrap();
-    }
+    // Claiming the queued rows recorded acceptances. Those are not pushed.
+    assert!(store.claim_outbound(&sender, 3).await.unwrap().is_empty());
     assert_eq!(deliveries.len(), 3);
     for attempt in &deliveries {
         let Outbound::Delivery(attempt) = attempt else {
@@ -3021,19 +3122,21 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
     assert!(
         matches!(for_a.as_slice(), [Outbound::Receipt(a)] if a.proof.as_ref() == Some(&stored_proof_fixture(&proof_a)))
     );
-    // B was queued by A's older row. It must receive its own Accepted before Delivered.
-    let [Outbound::Receipt(accepted)] = for_b.as_slice() else {
-        panic!("expected origin B's acceptance")
+    // B was queued by A's older row. The acceptance that followed is not
+    // pushed: B's first push is its own proof, and confirming that steps
+    // over the acceptance.
+    let [Outbound::Receipt(delivered)] = for_b.as_slice() else {
+        panic!("expected origin B's proof")
     };
-    assert_eq!(accepted.status, MessageStatus::Accepted);
+    assert_eq!(
+        delivered.proof.as_ref(),
+        Some(&stored_proof_fixture(&proof_b))
+    );
     store
-        .confirm_outbound(&second, accepted.token.clone())
+        .confirm_outbound(&second, delivered.token.clone())
         .await
         .unwrap();
-    let for_b = store.claim_outbound(&second, 1).await.unwrap();
-    assert!(
-        matches!(for_b.as_slice(), [Outbound::Receipt(b)] if b.proof.as_ref() == Some(&stored_proof_fixture(&proof_b)))
-    );
+    assert!(store.claim_outbound(&second, 1).await.unwrap().is_empty());
 }
 
 fn legacy_schema_fixture(path: &TestPath, version: i64, populated: bool) {
@@ -3645,6 +3748,8 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
             .await,
         Err(StoreError::InvalidTransition)
     );
+    // The refused proof changed nothing. The sweep records that expiry won.
+    assert_eq!(store.maintain().await.unwrap().expired, 1);
     assert!(matches!(
         store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
         [Outbound::Receipt(ReceiptAttempt {
