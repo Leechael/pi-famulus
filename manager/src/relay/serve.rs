@@ -1096,9 +1096,11 @@ impl<A: Authenticator, Z: Authorizer, T: TenantResolver> Relay<A, Z, T> {
                 // peer can stall the close write. That includes the connect
                 // itself: alive, it keeps its turn at the Store's one worker,
                 // and a job already running waits for its acknowledgement.
+                // The place among the admitted goes too: it will not be used.
                 drop(grant);
                 drop(connect);
                 drop(actor);
+                drop(new_capacity);
                 let _ = timeout_at(deadline, async {
                     #[cfg(test)]
                     if !self.observer.write_gate.pass().await {

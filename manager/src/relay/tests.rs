@@ -973,6 +973,75 @@ async fn relay_early_input_releases_a_running_store_connect_before_its_close_wri
 }
 
 #[tokio::test]
+async fn relay_early_input_returns_its_place_before_its_close_write() {
+    timeout(TEST_LIMIT, async {
+        let (temp, mesh) = Fixture::mesh();
+        let trusted = mesh.authority.root_spki().to_vec();
+        let mut tenants = super::policy::EnrolledTenants::default();
+        tenants
+            .enroll(&trusted, identity::fingerprint(&trusted))
+            .unwrap();
+        let mut fixture = Fixture::start_with_options(
+            temp,
+            mesh,
+            vec![trusted],
+            super::policy::RelayPolicy::new(
+                super::policy::MemberAuthenticator,
+                super::policy::InNetwork,
+                tenants,
+            ),
+            serve::Options {
+                limits: serve::Limits {
+                    admitted: 1,
+                    ..Default::default()
+                },
+                plaintext_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let root = fixture.root();
+        let (bystander, bystander_member) = delivery_wire::add_member(&mut fixture, "bystander");
+
+        // The early peer takes the relay's one place for a device. It speaks
+        // while its Store connect is held and then does not take the close.
+        let (connecting, _connect) = fixture.faults.connect.arm();
+        let mut early = fixture
+            .dial(&fixture.mesh.device, fixture.pin)
+            .await
+            .unwrap();
+        early
+            .send(text(hello(&root, fixture.mesh.credential.as_bytes())))
+            .await
+            .unwrap();
+        connecting.await.unwrap();
+        let (closing, close) = fixture.write_gate.arm();
+        early
+            .send(text(json!({"type":"list","v":1,"id":"before-grant"})))
+            .await
+            .unwrap();
+        closing.await.unwrap();
+
+        // It will not be admitted any more, so another device gets the place.
+        let mut other = fixture.dial(&bystander.device, fixture.pin).await.unwrap();
+        other
+            .send(text(hello(&root, bystander_member.as_bytes())))
+            .await
+            .unwrap();
+        let admitted = other.next().await;
+        assert!(
+            matches!(&admitted, Some(Ok(Message::Text(ready))) if ready.contains("relay_ready")),
+            "a peer that does not take its close frame kept the relay's one place: {admitted:?}"
+        );
+        close.send(true).unwrap();
+        generic_close(&mut early, 1002, "protocol error").await;
+        fixture.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn relay_disconnect_fences_store_lease_when_replacement_holds_principal_slot() {
     timeout(TEST_LIMIT, async {
         let mut fixture = Fixture::start().await;
