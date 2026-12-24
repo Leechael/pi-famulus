@@ -8143,6 +8143,34 @@ fn peers_rm_says_why_the_peer_book_was_not_changed() {
     assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
 }
 
+/// An address that is in the configuration and in the peer book, which
+/// cannot be changed: `mesh peers rm` says that only the first is done.
+#[test]
+fn peers_rm_says_that_only_the_configuration_was_changed() {
+    use pi_famulus::intercom::mesh::peers::load_peers;
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: a directory that may not be written does not stop root");
+        return;
+    }
+    let fixture = Fixture::new();
+    provision_root(&fixture, "atlas");
+    configure_mesh(&fixture, "[mesh]\n[[mesh.peers]]\naddress = '127.0.0.1:3'\n");
+    recorded_for(&fixture, &"b".repeat(64), "minis", "127.0.0.1:3");
+    let mesh = fixture.root.join("state/mesh");
+    let writable = fs::metadata(&mesh).unwrap().permissions();
+    fs::set_permissions(&mesh, fs::Permissions::from_mode(0o500)).unwrap();
+    let (ok, stdout, stderr) = run_cli(&fixture, &["mesh", "peers", "rm", "127.0.0.1:3"]);
+    fs::set_permissions(&mesh, writable).unwrap();
+    let config = fs::read_to_string(fixture.root.join("manager/config.json")).unwrap();
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(config["messaging"]["mesh"]["peers"], json!([]), "the configuration still has the address");
+    assert_eq!(load_peers(&fixture.root.join("state")).peers.len(), 1, "the record is still there");
+    assert!(!ok && stdout.is_empty(), "ok={ok} stdout={stdout:?} stderr={stderr:?}");
+    assert!(stderr.contains("127.0.0.1:3 was removed from the configuration"), "{stderr}");
+    assert!(stderr.contains("the peer book could not be changed"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("permission denied"), "{stderr}");
+}
+
 /// `mesh peers ls` shows the start of a device's fingerprint after `fp=`,
 /// and `mesh rename` takes those characters for the device. A key that is
 /// written as a public key begins alike for every device: in `mesh.peers`,

@@ -1174,14 +1174,19 @@ pub fn peers_rm(home: &Path, config: &Config, addr: &str) -> Result<CommandOutpu
     })?;
     // The record that lists the address is forgotten, with all its
     // addresses, or the device whose last link came from that IP. When the
-    // peer book could not be changed and the configuration had no such
-    // address either, that is the answer, and not that nothing was found.
+    // peer book could not be changed, that is the answer, and not that
+    // nothing was found or that the peer is gone.
     match super::peers::remove_peer(&config.state_dir, addr) {
         Ok(forgotten) => removed |= forgotten,
         Err(error) if !removed => {
             return Err(format!("peer {addr} was not forgotten: the peer book could not be changed: {error}"));
         }
-        Err(_) => {}
+        Err(error) => {
+            return Err(format!(
+                "peer {addr} was removed from the configuration, but the peer book could not be changed: {error}; \
+                 if the address is recorded there, it can still be dialled"
+            ));
+        }
     }
     if removed {
         Ok(CommandOutput::line(format!("removed peer {addr}")))
