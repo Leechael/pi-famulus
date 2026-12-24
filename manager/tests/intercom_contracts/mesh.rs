@@ -123,9 +123,8 @@ fn mesh_invite_cli_enforces_maximum_ttl() {
 #[test]
 fn mesh_without_identity_does_not_enable_mesh_status() {
     let mut fixture = Fixture::new();
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     fixture.config(&format!("[mesh]\nlisten = '{addr}'\n"));
     fixture.start();
     let status = daemon_status(&fixture);
@@ -472,12 +471,10 @@ fn mesh_expired_members_recover_when_the_root_returns() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -569,12 +566,10 @@ fn mesh_root_does_not_redial_a_member_it_has_just_renewed() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -668,12 +663,10 @@ fn mesh_half_life_renewal_extends_peer_expiry_and_keeps_links() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -879,15 +872,12 @@ fn mesh_member_renews_through_a_peer_without_reaching_the_root() {
     provision_root(&root, "rooty");
     join_from(&root, &hub, "hub");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_hub = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_hub = bind_hub.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_hub);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_hub}'\n"),
@@ -1141,9 +1131,8 @@ fn mesh_rekey_at_configured_address_retires_old_route() {
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap();
-    drop(bind);
     configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
     configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
     leaf.start();
@@ -1184,9 +1173,8 @@ fn mesh_revoking_an_active_device_closes_its_socket() {
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
     redeem_member(&root, &leaf);
-    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(&root, &format!("[mesh]\nlisten = '{addr}'\n"));
     configure_mesh(&leaf, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
     root.start();
@@ -1400,12 +1388,10 @@ fn mesh_offline_at_renewal_tick_is_pushed_on_reconnect() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -3869,9 +3855,8 @@ fn mesh_hostile_directory_rows_never_shadow_or_impersonate_local_sessions() {
 fn self_in_the_peer_list_stops_retrying() {
     let mut fixture = Fixture::new();
     provision_root(&fixture, "rooty");
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(
         &fixture,
         &format!("[mesh]\nlisten = '{addr}'\n[[mesh.peers]]\naddress = '{addr}'\n"),
@@ -3984,12 +3969,10 @@ fn simultaneous_dial_ends_with_one_link_each() {
     provision_root(&a, "alpha");
     join_from(&a, &b, "beta");
     redeem_member(&a, &b); // This test arbitrates established members, not competing invite redemptions.
-    let bind_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_a = reserve_addr();
+    let bind_b = reserve_addr();
     let addr_a = bind_a.local_addr().unwrap().to_string();
     let addr_b = bind_b.local_addr().unwrap().to_string();
-    drop(bind_a);
-    drop(bind_b);
     configure_mesh(
         &a,
         &format!(
@@ -5132,12 +5115,10 @@ fn removing_listen_stops_accepting_but_keeps_outbound() {
     let mut leaf = Fixture::new();
     provision_root(&root, "rooty");
     join_from(&root, &leaf, "leaf");
-    let bind_root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind_leaf = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind_root = reserve_addr();
+    let bind_leaf = reserve_addr();
     let addr_root = bind_root.local_addr().unwrap().to_string();
     let addr_leaf = bind_leaf.local_addr().unwrap().to_string();
-    drop(bind_root);
-    drop(bind_leaf);
     configure_mesh(
         &root,
         &format!("[mesh]\nlisten = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
@@ -5396,9 +5377,8 @@ fn mesh_configured_without_identity_is_inactive_and_skips_legacy() {
     let mut fixture = Fixture::new();
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let server = format!("http://{}", probe.local_addr().unwrap());
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(&fixture, &format!("[mesh]\nlisten = '{addr}'\n"));
     let path = fixture.root.join("client.toml");
     let mut text = fs::read_to_string(&path).unwrap();
@@ -5518,9 +5498,8 @@ fn configured_peer_state(fixture: &Fixture) -> String {
 fn connect_leaf_to_root(root: &mut Fixture, leaf: &mut Fixture) {
     provision_root(root, "rooty");
     join_from(root, leaf, "leaf");
-    let bind = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = reserve_addr();
     let addr = bind.local_addr().unwrap().to_string();
-    drop(bind);
     configure_mesh(root, &format!("[mesh]\nlisten = '{addr}'\n"));
     root.start();
     wait_listening(root);
