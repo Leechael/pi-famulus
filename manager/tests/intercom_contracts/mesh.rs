@@ -9421,6 +9421,74 @@ fn a_rename_of_the_root_during_a_registry_write_takes_effect_at_once() {
     });
 }
 
+/// The root is renamed while its clock is behind the moment its credential
+/// was made: here the clock was set back after that. A credential only
+/// replaces one that expires earlier, so the root cannot take one under the
+/// new name yet. It tries once a minute and not one try after the other,
+/// and goes by the new name once its clock has passed that moment.
+#[test]
+fn a_rename_of_a_root_whose_clock_was_set_back_starts_one_renewal_round() {
+    let mut root = Fixture::new();
+    provision_root(&root, "atlas");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    root.let_pass(BEHIND_MS);
+    mesh_rename(&root, &["zeta"]);
+    within(&[&root], 5_000, "the root never took its first new name", || {
+        identity_line(&root).starts_with("zeta (root, fp=")
+    });
+    // The clock of a fixture starts again from 0 with its daemon.
+    root.stop();
+    rename_a_root_behind_its_credential(root, "zeta");
+}
+
+/// The same for a root whose first credential was made ahead of its clock.
+/// The root has none on record as issued then, and the one the round
+/// issues under the new name goes on record without being taken.
+#[test]
+fn a_rename_of_a_root_made_ahead_of_its_clock_takes_effect_once_the_clock_has_passed() {
+    let root = Fixture::new();
+    provision_root_at(&root, "atlas", BEHIND_MS);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    rename_a_root_behind_its_credential(root, "atlas");
+}
+
+const BEHIND_MS: u64 = 31_000;
+
+/// Start `root`, which has a credential under `name` that was made at most
+/// `BEHIND_MS` and a few seconds after its clock starts, and rename it.
+fn rename_a_root_behind_its_credential(mut root: Fixture, name: &str) {
+    let leaf = Fixture::new();
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    root.start();
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    wait_peer_state(&root, "connected");
+
+    // A renewal round that issues a credential tells the linked devices of
+    // it in one bundle.
+    mesh_rename(&root, &["omega"]);
+    root.let_pass(500);
+    rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential_bundle"));
+    let mut rounds = 1;
+    let quiet = Duration::from_millis(500);
+    while let Ok(text) = rt.block_on(async { tokio::time::timeout(quiet, link.read_text()).await }) {
+        let frame: Value = serde_json::from_str(&text.expect("the root closed the link")).unwrap();
+        rounds += usize::from(frame["type"] == "credential_bundle");
+        assert!(rounds < 10, "each renewal round started the next");
+    }
+    assert_eq!(rounds, 1, "one rename started more than one renewal round");
+    let shown = identity_line(&root);
+    assert!(shown.starts_with(&format!("{name} (root, fp=")), "{shown}");
+    drop(link);
+
+    within(&[&root], BEHIND_MS + 65_000, "the root never took its new name", || {
+        identity_line(&root).starts_with("omega (root, fp=")
+    });
+}
+
 /// A machine that becomes the root while its links are up calls the devices
 /// it is linked to what the registry it was handed calls them.
 #[test]

@@ -88,6 +88,9 @@ pub(in crate::intercom) struct MeshLive {
     pub(in crate::intercom) peers_wake: Arc<Notify>,
     /// Starts the root's renewal round before its minute is over.
     renew_wake: Arc<Notify>,
+    /// The name the registry has for the root itself that a renewal round
+    /// was last started for, while the root does not run under it yet.
+    renewed_as: Option<String>,
     pub(in crate::intercom) reconnect_epoch: u64,
     pub bound: Option<super::net::Bound>,
     pub lan_discovery: String,
@@ -126,6 +129,7 @@ impl Default for MeshLive {
             wake: Arc::new(Notify::new()),
             peers_wake: Arc::new(Notify::new()),
             renew_wake: Arc::new(Notify::new()),
+            renewed_as: None,
             reconnect_epoch: 0,
             bound: None,
             lan_discovery: String::new(),
@@ -1080,7 +1084,9 @@ fn write_registry_under_gate<T, E>(
             // issues the renamed device its credential, starts at once.
             if let Ok(root) = registry {
                 let mut state = rt.state.lock().unwrap();
-                if name_devices_from_registry(&mut state, &root.list()) {
+                let members = root.list();
+                let renamed = name_devices_from_registry(&mut state, &members);
+                if own_name_is_new(&mut state, &members) || renamed {
                     state.mesh.renew_wake.notify_one();
                 }
             }
@@ -1093,23 +1099,37 @@ fn write_registry_under_gate<T, E>(
 /// and on its rows. The root names a device when it opens a link to it or
 /// lists its addresses. A name that the registry gets afterwards is taken
 /// from here, in each place where the root reads its registry and does not
-/// open its links again. Returns whether a device went by another name: one
-/// the root is linked to or lists an address of, or the root itself, which
-/// has neither and runs under the name in its credential.
+/// open its links again. Returns whether a device that the root is linked to
+/// or lists an address of went by another name.
 fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) -> bool {
     if !state.mesh.is_root {
         return false;
     }
-    let own = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
     let mut renamed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
         let name = shown_name(&fp, &member.name);
         renamed |= relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
         renamed |= name_rows(&mut state.mesh.peers, &fp, &name);
-        renamed |= own.as_ref().is_some_and(|local| local.device_spki() == member.spki && local.name() != member.name);
     }
     renamed
+}
+
+/// Whether the registry has a name for the root itself that it does not run
+/// under, and for which no renewal round has been started. The root has no
+/// link and no row to itself: it runs under the name in its credential, and
+/// under a new one once it has installed the credential the round issues it.
+/// It does not install one that expires no later than the one it has, as
+/// when its clock is behind the moment that one was made. The names then
+/// stay different, and every round writes the registry. So a name counts
+/// once, and the round that comes once a minute tries it again.
+fn own_name_is_new(state: &mut State, members: &[identity::MemberInfo]) -> bool {
+    let own = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
+    let member = own.as_ref().and_then(|local| members.iter().find(|member| member.spki == local.device_spki()));
+    let named = own.as_ref().zip(member).filter(|(local, member)| local.name() != member.name).map(|(_, member)| member.name.clone());
+    let new = state.mesh.is_root && named.is_some() && named != state.mesh.renewed_as;
+    state.mesh.renewed_as = named;
+    new
 }
 
 /// On the root, the name its registry has for each member, by fingerprint.
@@ -1185,7 +1205,14 @@ async fn tick_renewal(rt: &Shared) {
         return;
     };
     let issued = load_issued(&dir);
-    name_devices_from_registry(&mut rt.state.lock().unwrap(), &members);
+    let renamed_self = {
+        let mut state = rt.state.lock().unwrap();
+        name_devices_from_registry(&mut state, &members);
+        // This is the round for the name the root has there now.
+        own_name_is_new(&mut state, &members);
+        state.mesh.renewed_as.is_some()
+    };
+    let own_spki = local_device_spki(rt);
     let mut changed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
@@ -1198,6 +1225,9 @@ async fn tick_renewal(rt: &Shared) {
             }
             None => true,
         };
+        // The one on record for the root itself may name it as the registry
+        // does and be one it could not install.
+        let due = due || (renamed_self && own_spki.as_ref() == Some(&member.spki));
         if !due {
             continue;
         }
