@@ -8451,6 +8451,7 @@ mod tests {
     /// What is kept of the message `to-claude` for passing its status on:
     /// the status, whether the session of its sender is still owed it,
     /// whether it is being passed on now, and when it is next due.
+    #[cfg(unix)]
     fn owed_to_claude(rt: &Shared) -> (String, bool, bool, u64) {
         let state = rt.state.lock().unwrap();
         let delivery = &state.messages["to-claude"];
@@ -8477,6 +8478,10 @@ mod tests {
     // The waits of the adapter are on tokio's clock: paused, it moves on
     // only when nothing else is left to do. The retry is due on the clock
     // of the runtime, which only the test moves.
+    //
+    // The adapter exists on Unix only. Elsewhere it refuses the receipt at
+    // once, which is not a wait that runs out, so nothing is counted.
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_receipt_that_the_adapter_of_a_claude_sender_does_not_write_in_time_is_counted_and_passed_on_again(
     ) {
