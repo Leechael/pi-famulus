@@ -119,6 +119,8 @@ The default socket is `$XDG_RUNTIME_DIR/pi-famulus/client.sock` when `XDG_RUNTIM
 
 A non-loopback `mcpListen` requires `mcpAllowNonLoopback: true` and a non-empty `mcpToken`. A webhook with a secret must use HTTPS or a loopback URL.
 
+See [Antigravity CLI as an MCP client](agy-mcp.md) for loopback client setup and the limits of using MCP without a registered intercom session.
+
 Hosted enrollment is gone, and `server` / `token` / `tlsInsecure` are leftover keys (see above). Mesh identity lives under `stateDir/mesh/`. A `device.json` that an earlier version wrote into `stateDir` is no longer read or written: the daemon leaves it where it is, and it can be deleted. Set `localOnly: true` for same-machine messaging only.
 
 For the complete `mesh init` → `mesh invite` → `mesh join` → `mesh status` setup, see the [two-step LAN walkthrough](cli.md#two-step-lan-walkthrough).
