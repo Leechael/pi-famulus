@@ -27,6 +27,9 @@ outputs:
   eval:
     description: Whether the eval harness changed ('true' or 'false')
     value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.changes.outputs.code == 'true' && (steps.areas.outputs.eval == 'true' || steps.areas.outputs.ci_core == 'true' || steps.changes.outputs.unmapped == 'true')) && 'true' || 'false') }}
+  cli_text:
+    description: Whether the CLI text scan must run as a job of its own, because text it reads changed and the manager tests that include it are not selected ('true' or 'false')
+    value: ${{ (inputs.force == 'true' || (github.event_name != 'push' && github.event_name != 'pull_request')) && 'true' || ((steps.areas.outputs.ci_core == 'true' || steps.changes.outputs.unmapped == 'true' || (steps.areas.outputs.cli_text == 'true' && !(steps.changes.outputs.code == 'true' && steps.areas.outputs.rust == 'true'))) && 'true' || 'false') }}
 runs:
   using: composite
   steps:
@@ -86,6 +89,19 @@ runs:
             - 'scripts/install-pi-compat.sh'
           eval:
             - 'eval/**'
+          # ROOTS of `text_files` in manager/tests/cli.rs: what the test
+          # `no_text_names_a_command_the_cli_does_not_have` reads. It skips
+          # docs/plans, which `docs/**` cannot leave out here.
+          cli_text:
+            - 'manager/src/**'
+            - 'manager/TESTING.md'
+            - 'extension/src/**'
+            - 'extension/prompts/**'
+            - 'docs/**'
+            - 'eval/**'
+            - 'scripts/**'
+            - 'README.md'
+            - 'README_CN.md'
           ci_core:
             - '.github/workflows/ci.yml'
             - '.github/actions/ci-scope/**'

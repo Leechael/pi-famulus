@@ -37,6 +37,7 @@ jobs:
       rust_src: ${{ steps.scope.outputs.rust_src }}
       extension: ${{ steps.scope.outputs.extension }}
       eval: ${{ steps.scope.outputs.eval }}
+      cli_text: ${{ steps.scope.outputs.cli_text }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -134,6 +135,37 @@ jobs:
           name: manager-logs-linux-x64
           path: pi-famulus-test-artifacts
           if-no-files-found: ignore
+
+  # One manager test reads text outside manager/: docs, extension, evals and
+  # scripts must not name a command the CLI does not have. The scope selects
+  # this job where that text changed and the manager tests do not run.
+  cli-text:
+    needs: pi-matrix
+    if: needs.pi-matrix.outputs.cli_text == 'true'
+    name: cli text scan (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        working-directory: manager
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - uses: dtolnay/rust-toolchain@stable
+      # The manager tests' cache, restored where one exists and never saved
+      # from here. This job builds less than they do, and after an exact hit
+      # on a cache saved under their key they would not save their own.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: manager
+          shared-key: manager-tests-linux-x64
+          cache-on-failure: true
+          cache-bin: false
+          save-if: false
+      - run: cargo test --locked --features test-clock --test cli -- --exact no_text_names_a_command_the_cli_does_not_have
 
   extension-compat:
     name: extension (pi ${{ matrix.pi-version }})
@@ -279,7 +311,7 @@ jobs:
 
   # Keep the historical required check name, now covering the Linux PR pipeline.
   extension:
-    needs: [pi-matrix, scripts, clippy, manager-tests, extension-compat, extension-node26, build-manager, e2e]
+    needs: [pi-matrix, scripts, clippy, manager-tests, cli-text, extension-compat, extension-node26, build-manager, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
@@ -303,6 +335,7 @@ jobs:
           const rustSrc = decision('rust_src');
           const extension = decision('extension');
           const evalHarness = decision('eval');
+          const cliText = decision('cli_text');
           assert.ok(code || !(scripts || rust || rustSrc || extension || evalHarness), 'docs-only scope cannot select a component');
           assert.ok(rust || !rustSrc, 'rust_src requires rust');
           const needsRelease = rustSrc || extension || evalHarness;
@@ -310,6 +343,7 @@ jobs:
             scripts,
             clippy: rust,
             'manager-tests': rust,
+            'cli-text': cliText,
             'extension-compat': extension,
             'extension-node26': extension,
             'build-manager': needsRelease,
