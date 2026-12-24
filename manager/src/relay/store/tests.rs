@@ -677,10 +677,14 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
         .await
         .unwrap();
 
-    for index in 0..65 {
-        for sender in [&sender_a, &sender_b] {
-            let id = format!("message-{index:03}");
-            let mut request = message(&id, "pi/recipient", b"opaque");
+    // Admitted against the order the ids and the origins sort in.
+    let ids = (0..65)
+        .rev()
+        .map(|index| format!("message-{index:03}"))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        for sender in [&sender_b, &sender_a] {
+            let mut request = message(id, "pi/recipient", b"opaque");
             request.signed_sender_device_id = sender.device_id().into();
             request.envelope_sender = envelope_sender_fixture(sender);
             let outcome = store.submit(sender, request).await.unwrap();
@@ -711,11 +715,9 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
         delivery_after = page.last().cloned();
         deliveries.extend(page.into_iter().map(|c| (c.message_id, c.origin_device_id)));
     }
-    let expected = (0..65)
-        .flat_map(|index| {
-            ["sender-a", "sender-b"]
-                .map(move |origin| (format!("message-{index:03}"), origin.to_owned()))
-        })
+    let expected = ids
+        .iter()
+        .flat_map(|id| ["sender-b", "sender-a"].map(|origin| (id.clone(), origin.to_owned())))
         .collect::<Vec<_>>();
     assert_eq!(deliveries, expected);
 
@@ -735,12 +737,7 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
         receipt_messages.extend(page.into_iter().map(|candidate| candidate.message_id));
     }
     assert!(receipt_ids.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(
-        receipt_messages,
-        (0..65)
-            .map(|index| format!("message-{index:03}"))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(receipt_messages, ids);
 
     let mut connection = rusqlite::Connection::open(&path.0).unwrap();
     let tx = connection.transaction().unwrap();
@@ -965,7 +962,7 @@ async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
 }
 
 #[tokio::test]
-async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
+async fn sqlite_store_replays_fifo_by_admission_order_not_message_id() {
     let path = TestPath::new("fifo");
     let clock = clock_at(1_000);
     let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
@@ -982,7 +979,7 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
         .await
         .unwrap();
     clock.manual().unwrap().advance(1);
-    // Same creation time: message ID, not insertion order, breaks the tie.
+    // Same store time: the order of admission, not the message ID, decides.
     store
         .submit(
             &sender,
@@ -1004,26 +1001,125 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
         )
         .await
         .unwrap();
+    let same_store_time: i64 = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(DISTINCT created_at_ms) FROM messages WHERE message_id != 'zz-older'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(same_store_time, 1);
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
     publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let claimed = store.claim_outbound(&recipient, 4).await.unwrap();
     assert_eq!(
-        claimed
-            .into_iter()
-            .map(|outbound| match outbound {
-                Outbound::Delivery(delivery) => delivery.message_id,
-                Outbound::Receipt(_) => panic!("unexpected receipt"),
-            })
-            .collect::<Vec<_>>(),
-        vec![
+        delivery_ids(claimed),
+        [
             "zz-older",
-            "a-inserted-third",
             "m-inserted-first",
             "z-inserted-second",
+            "a-inserted-third",
         ]
     );
+}
+
+/// After the wall clock steps back, every message is stored at the floor
+/// until real time passes it again.
+#[tokio::test]
+async fn sqlite_store_delivers_in_admission_order_while_the_clock_is_behind_its_floor() {
+    let path = TestPath::new("clock-behind-floor");
+    let clock = clock_at(10_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+
+    let admitted = ["run-e", "run-b", "run-d", "run-a", "run-c"];
+    for (step, id) in (0..).zip(admitted) {
+        // Real time goes on, still behind the floor.
+        clock.resume_at(4_000 + step * 100);
+        store
+            .submit(&sender, message(id, "pi/recipient", b"opaque"))
+            .await
+            .unwrap();
+    }
+    let store_times = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .prepare("SELECT DISTINCT created_at_ms FROM messages")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        store_times,
+        [10_000],
+        "the floor did not pin the store time"
+    );
+
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_ids(store.claim_outbound(&recipient, 10).await.unwrap()),
+        admitted
+    );
+}
+
+/// The sequence of a message that is gone is not given to a later one.
+#[tokio::test]
+async fn sqlite_store_never_hands_out_an_admission_sequence_twice() {
+    let path = TestPath::new("admission-sequence-reuse");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .unwrap();
+    let sequence = |id: &str| -> i64 {
+        connection
+            .query_row(
+                "SELECT admission_seq FROM messages WHERE message_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for id in ["first", "second"] {
+        store
+            .submit(&sender, message(id, "pi/recipient", b"opaque"))
+            .await
+            .unwrap();
+    }
+    assert_eq!((sequence("first"), sequence("second")), (1, 2));
+
+    // The newest message is collected, so no row holds the highest sequence.
+    assert_eq!(
+        connection
+            .execute("DELETE FROM messages WHERE message_id = 'second'", [])
+            .unwrap(),
+        1
+    );
+    store
+        .submit(&sender, message("third", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert_eq!(sequence("third"), 3);
 }
 
 /// The relay holds no message back for an earlier one that is unsettled. A
@@ -1495,7 +1591,7 @@ async fn sqlite_store_retries_busy_startup_migration() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[tokio::test]
@@ -1642,17 +1738,22 @@ async fn sqlite_store_candidate_continuations_use_index_seek_bounds() {
     let delivery = explain_query_plan(
         &connection,
         delivery_sql,
-        rusqlite::params![
-            "tenant", "device", 1_000_i64, 1_000_i64, "message", "origin", 64_i64, "[]"
-        ],
+        rusqlite::params!["tenant", "device", 1_000_i64, 1_i64, 64_i64, "[]"],
     );
     // The paused list is read once, not for every message.
     assert!(!delivery.contains("CORRELATED"), "{delivery}");
     assert!(!delivery.contains("TEMP B-TREE"), "{delivery}");
     assert!(delivery.contains("messages_replay_device"), "{delivery}");
+    assert!(delivery.contains("admission_seq>?"), "{delivery}");
+    let first_page = explain_query_plan(
+        &connection,
+        super::sqlite::relay_connect::delivery_candidates_sql(false),
+        rusqlite::params!["tenant", "device", 1_000_i64, 64_i64, "[]"],
+    );
+    assert!(!first_page.contains("TEMP B-TREE"), "{first_page}");
     assert!(
-        delivery.contains("(created_at_ms,message_id,origin_device_id)>(?,?,?)"),
-        "{delivery}"
+        first_page.contains("messages_replay_device"),
+        "{first_page}"
     );
 
     let receipt_sql = super::sqlite::relay_connect::receipt_candidates_sql(true);
@@ -1987,24 +2088,17 @@ async fn sqlite_store_v5_migrates_a_real_v4_schema() {
                 row.get::<_, i64>(0)
             })
             .unwrap(),
-        7
+        8
     );
 }
 
 #[tokio::test]
 async fn sqlite_store_v6_migration_materializes_live_explicit_endpoint_unknown() {
     let path = TestPath::new("v6-endpoint-unknown-migration");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
-        .await
-        .unwrap();
-    drop(store);
-    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let connection = deployed_schema_fixture(&path, 5);
     connection
         .execute_batch(
-            "DROP INDEX endpoint_inbox_replay_owner;
-            ALTER TABLE endpoint_inbox DROP COLUMN unknown;
-            DELETE FROM schema_migrations WHERE version>=6;
-            INSERT INTO endpoint_inbox(tenant_id,owner_device_id,endpoint_id,endpoint_generation,
+            "INSERT INTO endpoint_inbox(tenant_id,owner_device_id,endpoint_id,endpoint_generation,
                 origin_device_id,message_id,commitment,submission,expires_at_ms,receipt)
             VALUES ('tenant','owner','webhook/hook','00000000-0000-0000-0000-000000000001',
                 'origin','legacy-unknown',zeroblob(32),NULL,2000,NULL);",
@@ -2024,6 +2118,173 @@ async fn sqlite_store_v6_migration_materializes_live_explicit_endpoint_unknown()
             |row| row.get::<_, bool>(0),
         )
         .unwrap());
+}
+
+/// The schema a relay at `version` had deployed, built from the migration
+/// files rather than by undoing later migrations on a current database.
+fn deployed_schema_fixture(path: &TestPath, version: usize) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations(
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    let migrations = [
+        include_str!("migrations/001_initial.sql"),
+        include_str!("migrations/002_global_maintenance_indexes.sql"),
+        include_str!("migrations/003_origin_scoped_messages.sql"),
+        include_str!("migrations/004_endpoint_inbox.sql"),
+        include_str!("migrations/005_store_hardening.sql"),
+        include_str!("migrations/006_endpoint_unknown.sql"),
+        include_str!("migrations/007_candidate_seek_indexes.sql"),
+    ];
+    for (applied, migration) in (1_i64..).zip(migrations.into_iter().take(version)) {
+        connection.execute_batch(migration).unwrap();
+        connection
+            .execute("INSERT INTO schema_migrations VALUES (?1, 0)", [applied])
+            .unwrap();
+    }
+    connection
+}
+
+// migration safety: a relay that upgrades with messages waiting offers them in
+// the order it would have before, and everything admitted later comes after.
+#[tokio::test]
+async fn sqlite_store_v8_migration_keeps_the_queued_order_and_continues_the_sequence() {
+    let path = TestPath::new("v8-admission-order-migration");
+    let connection = deployed_schema_fixture(&path, 7);
+    connection
+        .execute_batch(
+            "INSERT INTO tenants VALUES ('tenant', 0);
+             INSERT INTO devices(
+                tenant_id, device_id, credential_not_after_ms, last_seen_at_ms
+             ) VALUES
+                ('tenant', 'sender', 10000000000, 0),
+                ('tenant', 'recipient', 10000000000, 0);
+             INSERT INTO sessions(
+                tenant_id, session_id, owner_device_id, name, harness,
+                metadata_json, online, last_seen_at_ms
+             ) VALUES ('tenant', 'pi/recipient', 'recipient', NULL, 'pi', '{}', 0, 0);
+             UPDATE trusted_store_time SET floor_ms = 2000;",
+        )
+        .unwrap();
+    // Not written in the order they were offered in.
+    for (id, status, created_at_ms) in [
+        ("c-late", "queued", 2_000),
+        ("b-tie", "queued", 1_000),
+        ("a-tie", "queued", 1_000),
+        ("d-settled", "expired", 500),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO messages(
+                    tenant_id, message_id, origin_device_id, to_session_id,
+                    to_device_id, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms
+                 ) VALUES (
+                    'tenant', ?1, 'sender', 'pi/recipient', 'recipient', 'session',
+                    X'41', ?2, 10000000000, 0, X'01', 1000, 9000000, 9000000,
+                    zeroblob(32), ?3, ?3, 9000000
+                 )",
+                rusqlite::params![id, status, created_at_ms],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_events(
+                    tenant_id, message_id, status, actor_device_id, detail_json,
+                    at_ms, origin_device_id
+                 ) VALUES ('tenant', ?1, ?2, NULL, '{\"before\":8}', ?3, 'sender')",
+                rusqlite::params![id, status, created_at_ms],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    // Stored at the floor, the store time of "c-late", under an id that sorts
+    // before every queued one.
+    store
+        .submit(&sender, message("0-new", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_ids(store.claim_outbound(&recipient, 10).await.unwrap()),
+        ["a-tie", "b-tie", "c-late", "0-new"]
+    );
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let sequences = connection
+        .prepare("SELECT message_id, admission_seq FROM messages ORDER BY admission_seq")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sequences,
+        [
+            ("d-settled".to_owned(), 1),
+            ("a-tie".to_owned(), 2),
+            ("b-tie".to_owned(), 3),
+            ("c-late".to_owned(), 4),
+            ("0-new".to_owned(), 5),
+        ]
+    );
+    let (last_seq, version, legacy_events): (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT last_seq FROM message_admission),
+                    (SELECT MAX(version) FROM schema_migrations),
+                    (SELECT COUNT(*) FROM message_events WHERE detail_json = '{\"before\":8}')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((last_seq, version, legacy_events), (5, 8, 4));
+    let indexes = connection
+        .prepare(
+            "SELECT name, lower(replace(replace(sql, char(10), ''), ' ', ''))
+             FROM sqlite_master WHERE type = 'index' AND name IN
+                ('messages_admission_seq', 'messages_replay_device', 'messages_fifo_session')
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    let [(unique, unique_sql), (replay, replay_sql)] = indexes.as_slice() else {
+        panic!("unexpected indexes: {indexes:?}")
+    };
+    assert_eq!(
+        (unique.as_str(), replay.as_str()),
+        ("messages_admission_seq", "messages_replay_device")
+    );
+    assert!(
+        unique_sql.starts_with("createuniqueindex"),
+        "unexpected {unique}: {unique_sql}"
+    );
+    assert!(
+        replay_sql.contains("messages(tenant_id,to_device_id,admission_seq)where"),
+        "unexpected {replay}: {replay_sql}"
+    );
 }
 
 #[tokio::test]
@@ -2065,7 +2326,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (8, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (9, 0)",
             [],
         )
         .unwrap();
@@ -3220,7 +3481,7 @@ async fn sqlite_store_upgrades_empty_legacy_schema() {
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
 }
 

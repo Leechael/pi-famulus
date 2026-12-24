@@ -505,6 +505,8 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
             .unwrap();
         for index in 0..64 {
             let message_id = format!("receipt-scan-{index:03}");
+            // A copy is admitted as it is written, like a message that was sent.
+            let admission_seq = crate::relay::store::sqlite::next_admission_seq(&tx).unwrap();
             tx.execute(
                 "INSERT INTO messages(
                     tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
@@ -513,16 +515,16 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, admission_seq
                  ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
                     sender_not_before_ms, sender_credential, signed_created_at_ms,
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, ?2
                  FROM messages WHERE message_id = 'receipt-scan-seed'",
-                [&message_id],
+                rusqlite::params![message_id, admission_seq],
             )
             .unwrap();
             tx.execute(
@@ -1172,6 +1174,8 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
             .unwrap();
         for index in 1..64 {
             let message_id = format!("denied-{index:03}");
+            // A copy is admitted as it is written, like a message that was sent.
+            let admission_seq = crate::relay::store::sqlite::next_admission_seq(&tx).unwrap();
             tx.execute(
                 "INSERT INTO messages(
                     tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
@@ -1180,16 +1184,16 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, admission_seq
                  ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
                     sender_not_before_ms, sender_credential, signed_created_at_ms,
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, ?2
                  FROM messages WHERE message_id = 'denied-000'",
-                [&message_id],
+                rusqlite::params![message_id, admission_seq],
             )
             .unwrap();
             tx.execute(

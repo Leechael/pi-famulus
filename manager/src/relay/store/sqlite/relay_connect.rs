@@ -24,10 +24,11 @@ type Barrier = (oneshot::Sender<()>, oneshot::Receiver<bool>);
 pub(in crate::relay) const DELIVERY_POLICY_PAGE: usize = 64;
 pub(in crate::relay) const RECEIPT_POLICY_PAGE: usize = 64;
 
+/// Offers a recipient's messages in the order the relay admitted them.
 pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
     if after {
         concat!(
-            "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
+            "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.admission_seq
              FROM messages JOIN sessions
                ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id
              WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2
@@ -36,13 +37,13 @@ pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
             undelivered_statuses!(),
             " AND messages.expires_at_ms > ?3
                AND messages.delivery_claim_generation IS NULL
-               AND (messages.created_at_ms, messages.message_id, messages.origin_device_id) > (?4, ?5, ?6)
-               AND messages.to_session_id NOT IN (SELECT value FROM json_each(?8))
-             ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?7",
+               AND messages.admission_seq > ?4
+               AND messages.to_session_id NOT IN (SELECT value FROM json_each(?6))
+             ORDER BY messages.admission_seq LIMIT ?5",
         )
     } else {
         concat!(
-            "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.created_at_ms
+            "SELECT messages.message_id, messages.origin_device_id, messages.to_session_id, messages.admission_seq
              FROM messages JOIN sessions
                ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id
              WHERE messages.tenant_id = ?1 AND messages.to_device_id = ?2
@@ -52,7 +53,7 @@ pub(in crate::relay) fn delivery_candidates_sql(after: bool) -> &'static str {
             " AND messages.expires_at_ms > ?3
                AND messages.delivery_claim_generation IS NULL
                AND messages.to_session_id NOT IN (SELECT value FROM json_each(?5))
-             ORDER BY messages.created_at_ms, messages.message_id, messages.origin_device_id LIMIT ?4",
+             ORDER BY messages.admission_seq LIMIT ?4",
         )
     }
 }
@@ -115,7 +116,8 @@ pub(in crate::relay) struct DeliveryCandidate {
     pub(in crate::relay) message_id: String,
     pub(in crate::relay) origin_device_id: String,
     pub(in crate::relay) to_session: String,
-    created_at_ms: u64,
+    /// Where a scan continues, and which admission of this id was offered.
+    admission_seq: i64,
 }
 
 #[derive(Clone)]
@@ -138,7 +140,7 @@ fn query_delivery_candidates(
                 message_id: row.get(0)?,
                 origin_device_id: row.get(1)?,
                 to_session: row.get(2)?,
-                created_at_ms: row_u64(row, 3)?,
+                admission_seq: row.get(3)?,
             })
         })
         .map_err(map_sql_error)?;
@@ -262,30 +264,21 @@ impl RelayStore {
     ) -> Result<Vec<DeliveryCandidate>, StoreError> {
         let lease = lease.clone();
         let paused = serde_json::to_string(paused).map_err(|_| StoreError::InvalidInput)?;
-        let (after_created, after_message, after_origin) = match after {
-            Some(candidate) => (
-                Some(checked_i64(candidate.created_at_ms)?),
-                candidate.message_id,
-                candidate.origin_device_id,
-            ),
-            None => (None, String::new(), String::new()),
-        };
+        let after = after.map(|candidate| candidate.admission_seq);
         let result = self
             .db
             .run(move |db| {
                 read_transaction(db, |tx, now| {
                     verify_live_lease(tx, &lease, now)?;
-                    match after_created {
-                        Some(after_created) => query_delivery_candidates(
+                    match after {
+                        Some(after) => query_delivery_candidates(
                             tx,
                             delivery_candidates_sql(true),
                             params![
                                 lease.tenant_id,
                                 lease.device_id,
                                 now,
-                                after_created,
-                                after_message,
-                                after_origin,
+                                after,
                                 sqlite_limit(DELIVERY_POLICY_PAGE),
                                 paused
                             ],
@@ -332,19 +325,20 @@ impl RelayStore {
                             messages.from_mode, messages.payload, messages.status, messages.to_device_id,
                             messages.sender_not_before_ms, messages.sender_not_after_ms,
                             messages.sender_credential, messages.signed_created_at_ms,
-                            messages.signed_expires_at_ms, messages.expires_at_ms
+                            messages.signed_expires_at_ms, messages.expires_at_ms,
+                            messages.created_at_ms
                      FROM messages JOIN sessions
                        ON sessions.tenant_id = messages.tenant_id AND sessions.session_id = messages.to_session_id
                      WHERE messages.tenant_id = ?1 AND messages.message_id = ?2
                        AND messages.origin_device_id = ?3 AND messages.to_device_id = ?4
-                       AND messages.created_at_ms = ?5 AND sessions.owner_device_id = ?4
+                       AND messages.admission_seq = ?5 AND sessions.owner_device_id = ?4
                        AND sessions.online = 1 AND messages.status IN ",
                     undelivered_statuses!(),
                     " AND messages.expires_at_ms > ?6
                        AND messages.delivery_claim_generation IS NULL",
                 ),
                 params![lease.tenant_id, candidate.message_id, candidate.origin_device_id,
-                    lease.device_id, checked_i64(candidate.created_at_ms)?, now],
+                    lease.device_id, candidate.admission_seq, now],
                 |row| {
                     let status: String = row.get(5)?;
                     Ok((DeliveryAttempt {
@@ -359,7 +353,7 @@ impl RelayStore {
                         signed_created_at_ms: row_u64(row, 10)?,
                         signed_expires_at_ms: row_u64(row, 11)?,
                         dispatch_deadline_ms: row_u64(row, 12)?,
-                        store_created_at_ms: candidate.created_at_ms,
+                        store_created_at_ms: row_u64(row, 13)?,
                         to_session: row.get(0)?,
                         from_session: row.get(1)?,
                         reply_to: row.get(2)?,
@@ -379,7 +373,7 @@ impl RelayStore {
                     "UPDATE messages SET delivery_claim_generation = ?3, delivery_claim_nonce = ?4,
                             attempts = attempts + 1
                      WHERE tenant_id = ?1 AND message_id = ?2 AND origin_device_id = ?6
-                       AND to_device_id = ?5 AND created_at_ms = ?7
+                       AND to_device_id = ?5 AND admission_seq = ?7
                        AND delivery_claim_generation IS NULL AND status IN ",
                     undelivered_statuses!(),
                     " AND expires_at_ms > ?8
@@ -389,7 +383,7 @@ impl RelayStore {
                 ),
                 params![lease.tenant_id, attempt.message_id, checked_i64(lease.generation)?,
                     lease.nonce.as_slice(), lease.device_id, attempt.origin_device_id,
-                    checked_i64(attempt.store_created_at_ms)?, now],
+                    candidate.admission_seq, now],
             ).map_err(map_sql_error)?;
             if changed != 1 {
                 return Ok(None);
@@ -864,15 +858,15 @@ mod tests {
             message_id,
             origin_device_id,
             to_session,
-            created_at_ms,
+            admission_seq,
         } = DeliveryCandidate {
             message_id: "message".into(),
             origin_device_id: "origin".into(),
             to_session: "session".into(),
-            created_at_ms: 1,
+            admission_seq: 1,
         };
         assert_eq!(
-            (message_id, origin_device_id, to_session, created_at_ms),
+            (message_id, origin_device_id, to_session, admission_seq),
             ("message".into(), "origin".into(), "session".into(), 1)
         );
 

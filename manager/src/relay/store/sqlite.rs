@@ -11,7 +11,8 @@ use std::time::Duration;
 
 pub(in crate::relay) mod endpoints;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
+const ADMISSION_ORDER: &str = include_str!("migrations/008_admission_order.sql");
 const CANDIDATE_SEEK_INDEXES: &str = include_str!("migrations/007_candidate_seek_indexes.sql");
 const ENDPOINT_UNKNOWN: &str = include_str!("migrations/006_endpoint_unknown.sql");
 const STORE_HARDENING: &str = include_str!("migrations/005_store_hardening.sql");
@@ -506,8 +507,37 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             .map_err(map_migration_error)?;
             tx.commit().map_err(map_migration_error)
         })?;
+        current = 7;
+    }
+    if current < 8 {
+        run_with_busy_retry(connection, |connection| {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_migration_error)?;
+            tx.execute_batch(ADMISSION_ORDER)
+                .map_err(map_migration_error)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (8, ?1)",
+                [crate::proto::now_ms() as i64],
+            )
+            .map_err(map_migration_error)?;
+            tx.commit().map_err(map_migration_error)
+        })?;
     }
     Ok(())
+}
+
+/// The relay's own order of admission, taken in the transaction that inserts
+/// the message. Store time cannot order deliveries: it repeats within a
+/// millisecond and for as long as the clock is behind its floor.
+pub(in crate::relay) fn next_admission_seq(tx: &Transaction<'_>) -> Result<i64, StoreError> {
+    tx.query_row(
+        "UPDATE message_admission SET last_seq = last_seq + 1 WHERE singleton = 1
+         RETURNING last_seq",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_sql_error)
 }
 
 fn advance_store_time_floor(tx: &Transaction<'_>, measured: i64) -> Result<i64, StoreError> {
@@ -1310,13 +1340,15 @@ impl Store for SqliteStore {
             } else {
                 MessageStatus::Queued
             };
+            let admission_seq = next_admission_seq(transaction)?;
             transaction
                 .execute(
-                    "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms,\n                       sender_not_before_ms, sender_credential, signed_created_at_ms, signed_expires_at_ms, receipt_deadline_ms, envelope_commitment)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    "INSERT INTO messages(tenant_id, message_id, origin_device_id, to_session_id, to_device_id,\n                       from_session, reply_to, from_mode, payload, status, sender_not_after_ms, created_at_ms, updated_at_ms, expires_at_ms,\n                       sender_not_before_ms, sender_credential, signed_created_at_ms, signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,\n                       admission_seq)\n                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                     params![lease.tenant_id, message.id, lease.device_id, message.to_session, to_device_id,
                         message.from_session, message.reply_to, message.from_mode, message.payload,
                         status.as_str(), not_after, now, expires_at, not_before, credential.signed_bytes,
-                        signed_created, signed_expiry, receipt_deadline, &Sha256::digest(&message.payload)[..]],
+                        signed_created, signed_expiry, receipt_deadline, &Sha256::digest(&message.payload)[..],
+                        admission_seq],
                 )
                 .map_err(map_sql_error)?;
             transaction

@@ -593,12 +593,12 @@ fn queue_copies(fixture: &OhttpFixture, accepted: &str, ids: impl Iterator<Item 
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
                     sender_not_before_ms, sender_credential, signed_created_at_ms,
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
-                    created_at_ms, updated_at_ms, expires_at_ms
+                    created_at_ms, updated_at_ms, expires_at_ms, admission_seq
                  ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
                     sender_not_before_ms, sender_credential, signed_created_at_ms,
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
-                    created_at_ms, updated_at_ms, expires_at_ms
+                    created_at_ms, updated_at_ms, expires_at_ms, ?5
                  FROM messages
                  WHERE tenant_id = ?2 AND origin_device_id = ?3 AND message_id = ?4",
             )
@@ -617,8 +617,11 @@ fn queue_copies(fixture: &OhttpFixture, accepted: &str, ids: impl Iterator<Item 
             )
             .unwrap();
         for id in ids {
+            // A copy is admitted as it is written, like a message that was sent.
+            let admission_seq = crate::relay::store::sqlite::next_admission_seq(&tx).unwrap();
+            let admitted = rusqlite::params![id, tenant, origin, accepted, admission_seq];
+            assert_eq!(message.execute(admitted).unwrap(), 1);
             let copy = [id.as_str(), &tenant, &origin, accepted];
-            assert_eq!(message.execute(copy).unwrap(), 1);
             assert_eq!(event.execute(copy).unwrap(), 1);
         }
     }
