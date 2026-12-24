@@ -537,6 +537,76 @@ fn malformed_json_and_http_content_negotiation_never_produce_successful_tools() 
     );
 }
 
+/// `local_sender` accepts any live local session, so this text is all that
+/// keeps a client without a session of its own from sending as another one.
+fn assert_from_guidance(name: &str, text: &str) {
+    for part in [
+        "your own registered local session",
+        "codex/<threadId> in Codex",
+        "no registered session, it cannot use this tool",
+        "never use another session's ID",
+    ] {
+        assert!(text.contains(part), "{name}: missing {part:?}: {text}");
+    }
+    // The directory does not mark the caller's own row.
+    assert!(!text.contains("list_sessions"), "{name}: {text}");
+}
+
+#[test]
+fn mcp_tool_discovery_tells_callers_to_use_only_their_own_session_id() {
+    let (_fixture, address) = start();
+    let response = request(
+        address,
+        "POST",
+        &[
+            ("MCP-Protocol-Version", MODERN),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &modern("tools/list", json!({})),
+    );
+    assert_eq!(response.status, 200);
+    let result = response.json();
+    for name in ["send", "notify_when_idle"] {
+        let tool = result["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        let description = tool["inputSchema"]["properties"]["from"]["description"]
+            .as_str()
+            .unwrap();
+        assert_from_guidance(name, description);
+    }
+}
+
+#[test]
+fn missing_mcp_sender_explains_whose_session_id_to_use() {
+    let (fixture, address) = start();
+    let mut target = fixture.plugin("target", "busy");
+    for (name, base) in [
+        (
+            "send",
+            json!({"to":"pi/target","message":"must not dispatch"}),
+        ),
+        ("notify_when_idle", json!({"to":"pi/target"})),
+    ] {
+        for from in [None, Some(""), Some(" \t\n")] {
+            let mut args = base.clone();
+            if let Some(from) = from {
+                args["from"] = json!(from);
+            }
+            let error = call(address, name, args).unwrap_err();
+            assert!(
+                error.contains("from required"),
+                "{name} from={from:?}: {error}"
+            );
+            assert_from_guidance(name, &error);
+        }
+    }
+    target.no_event();
+}
+
 #[test]
 fn notify_when_idle_enforces_the_same_local_sender_policy_as_send() {
     let (fixture, address) = start();

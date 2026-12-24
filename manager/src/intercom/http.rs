@@ -28,6 +28,10 @@ const VERSIONS: [&str; 5] = [
 const START_SESSION: &str = "start_session";
 const SESSION_STATUS: &str = "session_status";
 const STOP_SESSION: &str = "stop_session";
+/// Describes `from` in the tool list and, after "from ", is the error when it is
+/// missing. `local_sender` cannot tell whose session an ID is, so the text must
+/// not send a client without one to the directory for somebody else's.
+const FROM_REQUIRED: &str = "required: the ID of your own registered local session, for example codex/<threadId> in Codex. If your client has no registered session, it cannot use this tool; never use another session's ID.";
 // Nothing larger than one relay frame can be delivered remotely.
 const MAX_BODY: usize = super::frame::MAX_FRAME;
 type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -727,6 +731,10 @@ fn validate_arguments(tool: &Value, args: &Value) -> Result<(), String> {
         .filter_map(Value::as_str)
     {
         if !args.contains_key(field) {
+            // An omitted watcher ID never reaches the tool's empty-value check.
+            if field == "from" && tool["name"] == "notify_when_idle" {
+                return Err(format!("from {FROM_REQUIRED}"));
+            }
             return Err(format!(
                 "validating arguments: missing required property {field:?}"
             ));
@@ -1354,9 +1362,7 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
         "send" => {
             let from = str_field(args, "from").trim();
             if from.is_empty() {
-                return Err(
-                    "from required: pass your intercom session id (codex/<threadId>)".into(),
-                );
+                return Err(format!("from {FROM_REQUIRED}"));
             }
             local_sender(rt, from).await?;
             let to = resolve_to(rt, str_field(args, "to")).await?;
@@ -1405,9 +1411,7 @@ async fn call_tool(rt: &Shared, name: &str, args: &Value) -> Result<Value, Strin
             // session"), which is exactly what `local_sender` enforces.
             let from = str_field(args, "from").trim();
             if from.is_empty() {
-                return Err(
-                    "from required: pass your intercom session id (codex/<threadId>)".into(),
-                );
+                return Err(format!("from {FROM_REQUIRED}"));
             }
             let to = resolve_to(rt, str_field(args, "to")).await?;
             let value = rt.subscribe(from, &to).await?;
@@ -1538,7 +1542,7 @@ fn tools() -> Vec<Value> {
         ("send", "Send a message to another agent session over intercom", &[
             ("to", "target session name or id", true),
             ("message", "message text", true),
-            ("from", "sender intercom session id (required)", false),
+            ("from", FROM_REQUIRED, false),
         ]),
         ("list_sessions", "List agent sessions visible over intercom", &[
             ("query", "optional filter over id, name, machine, cwd", false),
@@ -1551,7 +1555,7 @@ fn tools() -> Vec<Value> {
             ("message_id", "message id returned by send", true),
         ]),
         ("notify_when_idle", "Subscribe once to an agent becoming idle. Returns delivery_mode: pi_push for an upgraded Pi watcher, otherwise query_only (use idle_status); does not inject a turn or native notification into Codex or MCP Claude.", &[
-            ("from", "watcher intercom session id (e.g. codex/<threadId>)", true),
+            ("from", FROM_REQUIRED, true),
             ("to", "target session name or id", true),
         ]),
         ("idle_status", "Look up the latest status of an idle notification subscription", &[
