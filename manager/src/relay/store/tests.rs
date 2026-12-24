@@ -68,12 +68,18 @@ fn clock_at(now_ms: u64) -> Clock {
 }
 
 fn explain_query_plan(
-    connection: &rusqlite::Connection, sql: &str, params: impl rusqlite::Params,
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
 ) -> String {
     let sql = format!("EXPLAIN QUERY PLAN {sql}");
     let mut statement = connection.prepare(&sql).unwrap();
-    statement.query_map(params, |row| row.get::<_, String>(3)).unwrap()
-        .map(Result::unwrap).collect::<Vec<_>>().join("\n")
+    statement
+        .query_map(params, |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn device(tenant: &str, device: &str, not_after_ms: u64) -> AuthenticatedDevice {
@@ -246,6 +252,57 @@ async fn confirm_submit(store: &SqliteStore, lease: &ConnectionLease, outcome: &
     if let Some(token) = outcome.initial_receipt_token.clone() {
         store.confirm_outbound(lease, token).await.unwrap();
     }
+}
+
+/// One connection's turn at the relay's writers, through the Store calls they
+/// make: scan a page of candidates and claim each in order. Deliveries come
+/// before receipts here. No policy denies a candidate and no session is paused.
+impl SqliteStore {
+    async fn claim_outbound(
+        &self,
+        lease: &ConnectionLease,
+        limit: usize,
+    ) -> Result<Vec<Outbound>, StoreError> {
+        let relay = RelayStore::new(self.clone(), std::sync::Arc::new(Faults::default()));
+        let mut outbound = Vec::new();
+        let mut after = None;
+        while outbound.len() < limit {
+            let page = relay.delivery_candidates(lease, after, &[]).await?;
+            after = page.last().cloned();
+            if after.is_none() {
+                break;
+            }
+            for candidate in page {
+                if outbound.len() == limit {
+                    break;
+                }
+                outbound.extend(relay.claim_delivery(lease, candidate).await?);
+            }
+        }
+        let mut after = None;
+        while outbound.len() < limit {
+            let page = relay.receipt_candidates(lease, after).await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.event_id);
+            for candidate in page {
+                if outbound.len() == limit {
+                    break;
+                }
+                outbound.extend(relay.claim_receipt(lease, candidate).await?);
+            }
+        }
+        Ok(outbound)
+    }
+}
+
+fn delivery_ids(outbound: Vec<Outbound>) -> Vec<MessageId> {
+    outbound
+        .into_iter()
+        .map(|outbound| match outbound {
+            Outbound::Delivery(delivery) => delivery.message_id,
+            Outbound::Receipt(_) => panic!("unexpected receipt"),
+        })
+        .collect()
 }
 
 #[test]
@@ -441,6 +498,8 @@ async fn sqlite_store_expires_at_ttl_boundary_and_never_dispatches_expired() {
         .await
         .unwrap()
         .is_empty());
+    // The scans only read. The sweep records the expiry the sender is owed.
+    assert_eq!(store.maintain().await.unwrap().expired, 1);
     let receipt = store.claim_outbound(&sender, 10).await.unwrap();
     assert!(matches!(
         receipt.as_slice(),
@@ -477,85 +536,168 @@ async fn relay_candidate_scan_defers_raw_time_to_exact_claim_and_persists_expiry
     let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
 
     clock.resume_at(1_500);
-    let candidates = relay.delivery_candidates(&recipient, None, &[]).await.unwrap();
-    assert_eq!(candidates.len(), 1, "metadata scan sampled unpersisted raw time");
+    let candidates = relay
+        .delivery_candidates(&recipient, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        candidates.len(),
+        1,
+        "metadata scan sampled unpersisted raw time"
+    );
     assert_eq!(candidates[0].message_id, "expires-after-scan");
     assert_eq!(candidates[0].origin_device_id, "sender");
     assert_eq!(candidates[0].to_session, "pi/recipient");
     let connection = rusqlite::Connection::open(&path.0).unwrap();
-    assert_eq!(connection.query_row(
-        "SELECT floor_ms FROM trusted_store_time", [], |row| row.get::<_, i64>(0),
-    ).unwrap(), 1_000, "read-only candidate scan advanced trusted time");
-    assert_eq!(connection.query_row(
-        "SELECT status FROM messages WHERE message_id='expires-after-scan'", [],
-        |row| row.get::<_, String>(0),
-    ).unwrap(), "accepted", "metadata scan transitioned message state");
+    assert_eq!(
+        connection
+            .query_row("SELECT floor_ms FROM trusted_store_time", [], |row| row
+                .get::<_, i64>(0),)
+            .unwrap(),
+        1_000,
+        "read-only candidate scan advanced trusted time"
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT status FROM messages WHERE message_id='expires-after-scan'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "accepted",
+        "metadata scan transitioned message state"
+    );
 
     let candidate = candidates[0].clone();
-    assert!(relay.claim_delivery(&recipient, candidate.clone()).await.unwrap().is_none(),
-        "authoritative claim returned an expired body");
-    assert_eq!(connection.query_row(
-        "SELECT floor_ms FROM trusted_store_time", [], |row| row.get::<_, i64>(0),
-    ).unwrap(), 1_500, "authoritative claim did not persist its raw time sample");
-    assert_eq!(connection.query_row(
-        "SELECT status FROM messages WHERE message_id='expires-after-scan'", [],
-        |row| row.get::<_, String>(0),
-    ).unwrap(), "expired");
+    assert!(
+        relay
+            .claim_delivery(&recipient, candidate.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "authoritative claim returned an expired body"
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT floor_ms FROM trusted_store_time", [], |row| row
+                .get::<_, i64>(0),)
+            .unwrap(),
+        1_500,
+        "authoritative claim did not persist its raw time sample"
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT status FROM messages WHERE message_id='expires-after-scan'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "expired"
+    );
 
     clock.resume_at(1_000);
-    assert!(relay.delivery_candidates(&recipient, None, &[]).await.unwrap().is_empty(),
-        "rollback revived an expired candidate");
-    assert!(relay.claim_delivery(&recipient, candidate).await.unwrap().is_none(),
-        "rollback revived an expired exact claim");
+    assert!(
+        relay
+            .delivery_candidates(&recipient, None, &[])
+            .await
+            .unwrap()
+            .is_empty(),
+        "rollback revived an expired candidate"
+    );
+    assert!(
+        relay
+            .claim_delivery(&recipient, candidate)
+            .await
+            .unwrap()
+            .is_none(),
+        "rollback revived an expired exact claim"
+    );
 }
 
 #[tokio::test]
 async fn relay_claim_delivery_rejects_future_lease_without_mutating_claim_or_attempts() {
     let path = TestPath::new("future-lease-claim");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default()).await.unwrap();
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
     let sender = connect(&store, "tenant", "sender", "sender").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    publish(&store, &recipient, vec![session("pi/recipient")]).await.unwrap();
-    let outcome = store.submit(&sender, message("future-lease", "pi/recipient", b"opaque"))
-        .await.unwrap();
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let outcome = store
+        .submit(&sender, message("future-lease", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
     confirm_submit(&store, &sender, &outcome).await;
     let relay = RelayStore::new(store, std::sync::Arc::new(Faults::default()));
-    let candidate = relay.delivery_candidates(&recipient, None, &[]).await.unwrap().pop().unwrap();
+    let candidate = relay
+        .delivery_candidates(&recipient, None, &[])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
     let mut future = recipient.clone();
     future.credential.not_before_ms = 1_001;
 
-    assert_eq!(relay.claim_delivery(&future, candidate).await, Err(StoreError::CredentialExpired));
+    assert_eq!(
+        relay.claim_delivery(&future, candidate).await,
+        Err(StoreError::CredentialExpired)
+    );
     let connection = rusqlite::Connection::open(&path.0).unwrap();
-    assert_eq!(connection.query_row(
-        "SELECT attempts, delivery_claim_generation IS NULL, delivery_claim_nonce IS NULL
-         FROM messages WHERE message_id='future-lease'", [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)),
-    ).unwrap(), (0, true, true));
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT attempts, delivery_claim_generation IS NULL, delivery_claim_nonce IS NULL
+         FROM messages WHERE message_id='future-lease'",
+                [],
+                |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?
+                )),
+            )
+            .unwrap(),
+        (0, true, true)
+    );
 }
 
 #[tokio::test]
 async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicates() {
     let path = TestPath::new("candidate-keysets");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default()).await.unwrap();
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
     let sender_a = connect(&store, "tenant", "sender-a", "sender-a").await;
     let sender_b = connect(&store, "tenant", "sender-b", "sender-b").await;
     let recipient = connect(&store, "tenant", "recipient", "recipient").await;
-    publish(&store, &recipient, vec![session("pi/recipient")]).await.unwrap();
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
 
-    for index in 0..65 {
-        for sender in [&sender_a, &sender_b] {
-            let id = format!("message-{index:03}");
-            let mut request = message(&id, "pi/recipient", b"opaque");
+    // Admitted against the order the ids and the origins sort in.
+    let ids = (0..65)
+        .rev()
+        .map(|index| format!("message-{index:03}"))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        for sender in [&sender_b, &sender_a] {
+            let mut request = message(id, "pi/recipient", b"opaque");
             request.signed_sender_device_id = sender.device_id().into();
             request.envelope_sender = envelope_sender_fixture(sender);
             let outcome = store.submit(sender, request).await.unwrap();
             confirm_submit(&store, sender, &outcome).await;
-            rusqlite::Connection::open(&path.0).unwrap().execute(
-                "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id,
+            rusqlite::Connection::open(&path.0)
+                .unwrap()
+                .execute(
+                    "INSERT INTO message_events(tenant_id, message_id, status, actor_device_id,
                     detail_json, at_ms, origin_device_id, recipient_proof)
                  VALUES ('tenant', ?1, 'held', NULL, '{}', 1000, ?2, NULL)",
-                rusqlite::params![id, sender.device_id()],
-            ).unwrap();
+                    rusqlite::params![id, sender.device_id()],
+                )
+                .unwrap();
         }
     }
 
@@ -563,29 +705,39 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
     let mut delivery_after = None;
     let mut deliveries = Vec::new();
     loop {
-        let page = relay.delivery_candidates(&recipient, delivery_after.clone(), &[]).await.unwrap();
-        if page.is_empty() { break; }
+        let page = relay
+            .delivery_candidates(&recipient, delivery_after.clone(), &[])
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
         delivery_after = page.last().cloned();
         deliveries.extend(page.into_iter().map(|c| (c.message_id, c.origin_device_id)));
     }
-    let expected = (0..65).flat_map(|index| ["sender-a", "sender-b"].map(move |origin| {
-        (format!("message-{index:03}"), origin.to_owned())
-    })).collect::<Vec<_>>();
+    let expected = ids
+        .iter()
+        .flat_map(|id| ["sender-b", "sender-a"].map(|origin| (id.clone(), origin.to_owned())))
+        .collect::<Vec<_>>();
     assert_eq!(deliveries, expected);
 
     let mut receipt_after = None;
     let mut receipt_ids = Vec::new();
     let mut receipt_messages = Vec::new();
     loop {
-        let page = relay.receipt_candidates(&sender_a, receipt_after).await.unwrap();
-        if page.is_empty() { break; }
+        let page = relay
+            .receipt_candidates(&sender_a, receipt_after)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
         receipt_after = page.last().map(|candidate| candidate.event_id);
         receipt_ids.extend(page.iter().map(|candidate| candidate.event_id));
         receipt_messages.extend(page.into_iter().map(|candidate| candidate.message_id));
     }
     assert!(receipt_ids.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(receipt_messages,
-        (0..65).map(|index| format!("message-{index:03}")).collect::<Vec<_>>());
+    assert_eq!(receipt_messages, ids);
 
     let mut connection = rusqlite::Connection::open(&path.0).unwrap();
     let tx = connection.transaction().unwrap();
@@ -594,8 +746,10 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
         tx.execute(
             "INSERT INTO endpoint_directory(tenant_id, owner_device_id, endpoint_id,
                 endpoint_generation, expires_at_ms)
-             VALUES ('tenant', 'recipient', ?1, 'generation', 5000)", [&endpoint],
-        ).unwrap();
+             VALUES ('tenant', 'recipient', ?1, 'generation', 5000)",
+            [&endpoint],
+        )
+        .unwrap();
         tx.execute(
             "INSERT INTO endpoint_inbox(position, tenant_id, owner_device_id, endpoint_id,
                 endpoint_generation, origin_device_id, message_id, commitment, submission, expires_at_ms)
@@ -610,8 +764,13 @@ async fn relay_candidate_keysets_cross_page_boundaries_without_gaps_or_duplicate
     let mut endpoint_after = None;
     let mut positions = Vec::new();
     loop {
-        let page = store.endpoint_candidates(&recipient, endpoint_after).await.unwrap();
-        if page.is_empty() { break; }
+        let page = store
+            .endpoint_candidates(&recipient, endpoint_after)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
         endpoint_after = page.last().map(|candidate| candidate.position);
         positions.extend(page.into_iter().map(|candidate| candidate.position));
     }
@@ -803,7 +962,7 @@ async fn sqlite_store_rejects_1001st_without_evicting_oldest() {
 }
 
 #[tokio::test]
-async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
+async fn sqlite_store_replays_fifo_by_admission_order_not_message_id() {
     let path = TestPath::new("fifo");
     let clock = clock_at(1_000);
     let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
@@ -820,7 +979,7 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
         .await
         .unwrap();
     clock.manual().unwrap().advance(1);
-    // Same creation time: message ID, not insertion order, breaks the tie.
+    // Same store time: the order of admission, not the message ID, decides.
     store
         .submit(
             &sender,
@@ -842,25 +1001,186 @@ async fn sqlite_store_replays_fifo_by_creation_time_then_message_id() {
         )
         .await
         .unwrap();
+    let same_store_time: i64 = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(DISTINCT created_at_ms) FROM messages WHERE message_id != 'zz-older'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(same_store_time, 1);
     let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
     publish(&store, &recipient, vec![session("pi/recipient")])
         .await
         .unwrap();
     let claimed = store.claim_outbound(&recipient, 4).await.unwrap();
     assert_eq!(
-        claimed
-            .into_iter()
-            .map(|outbound| match outbound {
-                Outbound::Delivery(delivery) => delivery.message_id,
-                Outbound::Receipt(_) => panic!("unexpected receipt"),
-            })
-            .collect::<Vec<_>>(),
-        vec![
+        delivery_ids(claimed),
+        [
             "zz-older",
-            "a-inserted-third",
             "m-inserted-first",
             "z-inserted-second",
+            "a-inserted-third",
         ]
+    );
+}
+
+/// After the wall clock steps back, every message is stored at the floor
+/// until real time passes it again.
+#[tokio::test]
+async fn sqlite_store_delivers_in_admission_order_while_the_clock_is_behind_its_floor() {
+    let path = TestPath::new("clock-behind-floor");
+    let clock = clock_at(10_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient-1").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    store.disconnect(&recipient).await.unwrap();
+
+    let admitted = ["run-e", "run-b", "run-d", "run-a", "run-c"];
+    for (step, id) in (0..).zip(admitted) {
+        // Real time goes on, still behind the floor.
+        clock.resume_at(4_000 + step * 100);
+        store
+            .submit(&sender, message(id, "pi/recipient", b"opaque"))
+            .await
+            .unwrap();
+    }
+    let store_times = rusqlite::Connection::open(&path.0)
+        .unwrap()
+        .prepare("SELECT DISTINCT created_at_ms FROM messages")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        store_times,
+        [10_000],
+        "the floor did not pin the store time"
+    );
+
+    let recipient = connect(&store, "tenant", "recipient", "recipient-2").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_ids(store.claim_outbound(&recipient, 10).await.unwrap()),
+        admitted
+    );
+}
+
+/// The sequence of a message that is gone is not given to a later one.
+#[tokio::test]
+async fn sqlite_store_never_hands_out_an_admission_sequence_twice() {
+    let path = TestPath::new("admission-sequence-reuse");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .unwrap();
+    let sequence = |id: &str| -> i64 {
+        connection
+            .query_row(
+                "SELECT admission_seq FROM messages WHERE message_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for id in ["first", "second"] {
+        store
+            .submit(&sender, message(id, "pi/recipient", b"opaque"))
+            .await
+            .unwrap();
+    }
+    assert_eq!((sequence("first"), sequence("second")), (1, 2));
+
+    // The newest message is collected, so no row holds the highest sequence.
+    assert_eq!(
+        connection
+            .execute("DELETE FROM messages WHERE message_id = 'second'", [])
+            .unwrap(),
+        1
+    );
+    store
+        .submit(&sender, message("third", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert_eq!(sequence("third"), 3);
+}
+
+/// The relay holds no message back for an earlier one that is unsettled. A
+/// writer may pass over a candidate, and a claim that is released is offered
+/// again, by then behind a later message that was already handed out.
+#[tokio::test]
+async fn relay_delivery_does_not_wait_for_an_earlier_unsettled_message() {
+    let path = TestPath::new("no-session-blocking");
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    for id in ["1-first", "2-second", "3-third"] {
+        let outcome = store
+            .submit(&sender, message(id, "pi/recipient", b"opaque"))
+            .await
+            .unwrap();
+        confirm_submit(&store, &sender, &outcome).await;
+    }
+    let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
+    let offered = relay
+        .delivery_candidates(&recipient, None, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        offered
+            .iter()
+            .map(|candidate| candidate.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["1-first", "2-second", "3-third"]
+    );
+
+    // Passed over, as after a policy denial: "1-first" stays unclaimed.
+    let second = relay
+        .claim_delivery(&recipient, offered[1].clone())
+        .await
+        .unwrap()
+        .map(|outbound| delivery_ids(vec![outbound]));
+    assert_eq!(
+        second,
+        Some(vec!["2-second".to_owned()]),
+        "an earlier unsettled message held the next one back"
+    );
+
+    // Claimed but never written, so released: offered again after "2-second".
+    let first = store.claim_outbound(&recipient, 1).await.unwrap();
+    let [Outbound::Delivery(first)] = first.as_slice() else {
+        panic!("expected the message that was passed over")
+    };
+    assert_eq!(first.message_id, "1-first");
+    relay
+        .release_claim(&recipient, first.token.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_ids(store.claim_outbound(&recipient, 10).await.unwrap()),
+        ["1-first", "3-third"]
     );
 }
 
@@ -1271,7 +1591,7 @@ async fn sqlite_store_retries_busy_startup_migration() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[tokio::test]
@@ -1407,33 +1727,68 @@ async fn sqlite_store_global_maintenance_queries_use_global_indexes() {
 #[tokio::test]
 async fn sqlite_store_candidate_continuations_use_index_seek_bounds() {
     let path = TestPath::new("candidate-seek-bounds");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default()).await.unwrap();
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
     drop(store);
     let connection = rusqlite::Connection::open(&path.0).unwrap();
 
     let delivery_sql = super::sqlite::relay_connect::delivery_candidates_sql(true);
     assert!(!delivery_sql.contains("(?4 IS NULL OR"), "{delivery_sql}");
-    let delivery = explain_query_plan(&connection, delivery_sql,
-        rusqlite::params!["tenant", "device", 1_000_i64, 1_000_i64, "message", "origin", 64_i64, "[]"]);
+    let delivery = explain_query_plan(
+        &connection,
+        delivery_sql,
+        rusqlite::params!["tenant", "device", 1_000_i64, 1_i64, 64_i64, "[]"],
+    );
     // The paused list is read once, not for every message.
     assert!(!delivery.contains("CORRELATED"), "{delivery}");
     assert!(!delivery.contains("TEMP B-TREE"), "{delivery}");
     assert!(delivery.contains("messages_replay_device"), "{delivery}");
-    assert!(delivery.contains("(created_at_ms,message_id,origin_device_id)>(?,?,?)"), "{delivery}");
+    assert!(delivery.contains("admission_seq>?"), "{delivery}");
+    let first_page = explain_query_plan(
+        &connection,
+        super::sqlite::relay_connect::delivery_candidates_sql(false),
+        rusqlite::params!["tenant", "device", 1_000_i64, 64_i64, "[]"],
+    );
+    assert!(!first_page.contains("TEMP B-TREE"), "{first_page}");
+    assert!(
+        first_page.contains("messages_replay_device"),
+        "{first_page}"
+    );
 
     let receipt_sql = super::sqlite::relay_connect::receipt_candidates_sql(true);
     assert!(!receipt_sql.contains("(?4 IS NULL OR"), "{receipt_sql}");
-    let receipt = explain_query_plan(&connection, receipt_sql,
-        rusqlite::params!["tenant", "origin", 1_000_i64, 1_i64, 64_i64]);
-    assert!(receipt.contains("message_events_unclaimed_receipt"), "{receipt}");
+    let receipt = explain_query_plan(
+        &connection,
+        receipt_sql,
+        rusqlite::params!["tenant", "origin", 1_000_i64, 1_i64, 64_i64],
+    );
+    assert!(
+        receipt.contains("message_events_unclaimed_receipt"),
+        "{receipt}"
+    );
     assert!(receipt.contains("id>?"), "{receipt}");
 
     let endpoint_sql = super::sqlite::endpoints::endpoint_candidates_sql(true);
     assert!(!endpoint_sql.contains("(?7 IS NULL OR"), "{endpoint_sql}");
-    let endpoint = explain_query_plan(&connection, endpoint_sql, rusqlite::params![
-        "tenant", "owner", 1_000_i64, 1_i64, &[0_u8; 16], b"credential", 1_i64, 64_i64,
-    ]);
-    assert!(endpoint.contains("endpoint_inbox_replay_owner"), "{endpoint}");
+    let endpoint = explain_query_plan(
+        &connection,
+        endpoint_sql,
+        rusqlite::params![
+            "tenant",
+            "owner",
+            1_000_i64,
+            1_i64,
+            &[0_u8; 16],
+            b"credential",
+            1_i64,
+            64_i64,
+        ],
+    );
+    assert!(
+        endpoint.contains("endpoint_inbox_replay_owner"),
+        "{endpoint}"
+    );
     assert!(endpoint.contains("position>?"), "{endpoint}");
 }
 
@@ -1648,10 +2003,16 @@ async fn sqlite_store_v5_migrates_a_real_v4_schema() {
     drop(store);
 
     let connection = rusqlite::Connection::open(&path.0).unwrap();
-    assert_eq!(connection.query_row(
-        "SELECT COUNT(*) FROM endpoint_inbox WHERE message_id='endpoint-message'", [],
-        |row| row.get::<_, i64>(0),
-    ).unwrap(), 1);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM endpoint_inbox WHERE message_id='endpoint-message'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
     assert!(connection
         .query_row(
             "SELECT recipient_proof IS NULL FROM message_events
@@ -1706,7 +2067,10 @@ async fn sqlite_store_v5_migrates_a_real_v4_schema() {
             "wheredelivery_claim_generationisnotnull",
         ),
         ("endpoint_inbox_expiry_live", "wheresubmissionisnotnull"),
-        ("endpoint_inbox_replay_owner", "endpoint_inbox(tenant_id,owner_device_id,position)"),
+        (
+            "endpoint_inbox_replay_owner",
+            "endpoint_inbox(tenant_id,owner_device_id,position)",
+        ),
     ] {
         let sql: String = connection
             .query_row(
@@ -1724,26 +2088,21 @@ async fn sqlite_store_v5_migrates_a_real_v4_schema() {
                 row.get::<_, i64>(0)
             })
             .unwrap(),
-        7
+        8
     );
 }
 
 #[tokio::test]
 async fn sqlite_store_v6_migration_materializes_live_explicit_endpoint_unknown() {
     let path = TestPath::new("v6-endpoint-unknown-migration");
-    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
-        .await
-        .unwrap();
-    drop(store);
-    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let connection = deployed_schema_fixture(&path, 5);
     connection
-        .execute_batch("DROP INDEX endpoint_inbox_replay_owner;
-            ALTER TABLE endpoint_inbox DROP COLUMN unknown;
-            DELETE FROM schema_migrations WHERE version>=6;
-            INSERT INTO endpoint_inbox(tenant_id,owner_device_id,endpoint_id,endpoint_generation,
+        .execute_batch(
+            "INSERT INTO endpoint_inbox(tenant_id,owner_device_id,endpoint_id,endpoint_generation,
                 origin_device_id,message_id,commitment,submission,expires_at_ms,receipt)
             VALUES ('tenant','owner','webhook/hook','00000000-0000-0000-0000-000000000001',
-                'origin','legacy-unknown',zeroblob(32),NULL,2000,NULL);")
+                'origin','legacy-unknown',zeroblob(32),NULL,2000,NULL);",
+        )
         .unwrap();
     drop(connection);
 
@@ -1759,6 +2118,173 @@ async fn sqlite_store_v6_migration_materializes_live_explicit_endpoint_unknown()
             |row| row.get::<_, bool>(0),
         )
         .unwrap());
+}
+
+/// The schema a relay at `version` had deployed, built from the migration
+/// files rather than by undoing later migrations on a current database.
+fn deployed_schema_fixture(path: &TestPath, version: usize) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations(
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    let migrations = [
+        include_str!("migrations/001_initial.sql"),
+        include_str!("migrations/002_global_maintenance_indexes.sql"),
+        include_str!("migrations/003_origin_scoped_messages.sql"),
+        include_str!("migrations/004_endpoint_inbox.sql"),
+        include_str!("migrations/005_store_hardening.sql"),
+        include_str!("migrations/006_endpoint_unknown.sql"),
+        include_str!("migrations/007_candidate_seek_indexes.sql"),
+    ];
+    for (applied, migration) in (1_i64..).zip(migrations.into_iter().take(version)) {
+        connection.execute_batch(migration).unwrap();
+        connection
+            .execute("INSERT INTO schema_migrations VALUES (?1, 0)", [applied])
+            .unwrap();
+    }
+    connection
+}
+
+// migration safety: a relay that upgrades with messages waiting offers them in
+// the order it would have before, and everything admitted later comes after.
+#[tokio::test]
+async fn sqlite_store_v8_migration_keeps_the_queued_order_and_continues_the_sequence() {
+    let path = TestPath::new("v8-admission-order-migration");
+    let connection = deployed_schema_fixture(&path, 7);
+    connection
+        .execute_batch(
+            "INSERT INTO tenants VALUES ('tenant', 0);
+             INSERT INTO devices(
+                tenant_id, device_id, credential_not_after_ms, last_seen_at_ms
+             ) VALUES
+                ('tenant', 'sender', 10000000000, 0),
+                ('tenant', 'recipient', 10000000000, 0);
+             INSERT INTO sessions(
+                tenant_id, session_id, owner_device_id, name, harness,
+                metadata_json, online, last_seen_at_ms
+             ) VALUES ('tenant', 'pi/recipient', 'recipient', NULL, 'pi', '{}', 0, 0);
+             UPDATE trusted_store_time SET floor_ms = 2000;",
+        )
+        .unwrap();
+    // Not written in the order they were offered in.
+    for (id, status, created_at_ms) in [
+        ("c-late", "queued", 2_000),
+        ("b-tie", "queued", 1_000),
+        ("a-tie", "queued", 1_000),
+        ("d-settled", "expired", 500),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO messages(
+                    tenant_id, message_id, origin_device_id, to_session_id,
+                    to_device_id, from_mode, payload, status, sender_not_after_ms,
+                    sender_not_before_ms, sender_credential, signed_created_at_ms,
+                    signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
+                    created_at_ms, updated_at_ms, expires_at_ms
+                 ) VALUES (
+                    'tenant', ?1, 'sender', 'pi/recipient', 'recipient', 'session',
+                    X'41', ?2, 10000000000, 0, X'01', 1000, 9000000, 9000000,
+                    zeroblob(32), ?3, ?3, 9000000
+                 )",
+                rusqlite::params![id, status, created_at_ms],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_events(
+                    tenant_id, message_id, status, actor_device_id, detail_json,
+                    at_ms, origin_device_id
+                 ) VALUES ('tenant', ?1, ?2, NULL, '{\"before\":8}', ?3, 'sender')",
+                rusqlite::params![id, status, created_at_ms],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let store = SqliteStore::open(&path.0, clock_at(1_000), Policy::default())
+        .await
+        .unwrap();
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    publish(&store, &recipient, vec![session("pi/recipient")])
+        .await
+        .unwrap();
+    // Stored at the floor, the store time of "c-late", under an id that sorts
+    // before every queued one.
+    store
+        .submit(&sender, message("0-new", "pi/recipient", b"opaque"))
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_ids(store.claim_outbound(&recipient, 10).await.unwrap()),
+        ["a-tie", "b-tie", "c-late", "0-new"]
+    );
+    drop(store);
+
+    let connection = rusqlite::Connection::open(&path.0).unwrap();
+    let sequences = connection
+        .prepare("SELECT message_id, admission_seq FROM messages ORDER BY admission_seq")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sequences,
+        [
+            ("d-settled".to_owned(), 1),
+            ("a-tie".to_owned(), 2),
+            ("b-tie".to_owned(), 3),
+            ("c-late".to_owned(), 4),
+            ("0-new".to_owned(), 5),
+        ]
+    );
+    let (last_seq, version, legacy_events): (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT last_seq FROM message_admission),
+                    (SELECT MAX(version) FROM schema_migrations),
+                    (SELECT COUNT(*) FROM message_events WHERE detail_json = '{\"before\":8}')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((last_seq, version, legacy_events), (5, 8, 4));
+    let indexes = connection
+        .prepare(
+            "SELECT name, lower(replace(replace(sql, char(10), ''), ' ', ''))
+             FROM sqlite_master WHERE type = 'index' AND name IN
+                ('messages_admission_seq', 'messages_replay_device', 'messages_fifo_session')
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    let [(unique, unique_sql), (replay, replay_sql)] = indexes.as_slice() else {
+        panic!("unexpected indexes: {indexes:?}")
+    };
+    assert_eq!(
+        (unique.as_str(), replay.as_str()),
+        ("messages_admission_seq", "messages_replay_device")
+    );
+    assert!(
+        unique_sql.starts_with("createuniqueindex"),
+        "unexpected {unique}: {unique_sql}"
+    );
+    assert!(
+        replay_sql.contains("messages(tenant_id,to_device_id,admission_seq)where"),
+        "unexpected {replay}: {replay_sql}"
+    );
 }
 
 #[tokio::test]
@@ -1800,7 +2326,7 @@ async fn sqlite_store_migration_is_idempotent_and_rejects_newer_schema() {
     let connection = rusqlite::Connection::open(&path.0).unwrap();
     connection
         .execute(
-            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (8, 0)",
+            "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (9, 0)",
             [],
         )
         .unwrap();
@@ -1907,13 +2433,8 @@ async fn sqlite_store_dedup_does_not_borrow_same_lease_backfill_token() {
         .confirm_outbound(&sender, backfill.token)
         .await
         .unwrap();
-    assert!(matches!(
-        store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
-        [Outbound::Receipt(ReceiptAttempt {
-            status: MessageStatus::Accepted,
-            ..
-        })]
-    ));
+    // The acceptance is not pushed: the reply to the retry carried it.
+    assert!(store.claim_outbound(&sender, 1).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2352,6 +2873,188 @@ async fn sqlite_store_rejects_creation_at_envelope_credential_exclusive_upper_bo
     );
 }
 
+/// Every pair of the message status machine: the statuses `permits` lets
+/// each status change to. It also permits a status to repeat, and refuses
+/// every other pair.
+#[test]
+fn message_status_permits_only_the_listed_transitions() {
+    use MessageStatus::*;
+    const STATUSES: [MessageStatus; 10] = [
+        Queued, Accepted, Held, Unknown, Delivered, Read, Refused, Denied, Dropped, Expired,
+    ];
+    const CHANGES: [(MessageStatus, &[MessageStatus]); 10] = [
+        // Never dispatched, so there is nothing a recipient delivered or read.
+        (Queued, &[Refused, Denied, Dropped]),
+        (
+            Accepted,
+            &[Held, Unknown, Delivered, Read, Refused, Denied, Dropped],
+        ),
+        (Held, &[Delivered, Read, Refused, Denied, Dropped]),
+        (Unknown, &[Delivered, Read, Refused, Denied, Dropped]),
+        (Delivered, &[Read]),
+        (Read, &[]),
+        (Refused, &[]),
+        (Denied, &[]),
+        (Dropped, &[]),
+        // A late delivered or read proof leaves it, by a rule of its own.
+        (Expired, &[]),
+    ];
+    assert_eq!(CHANGES.map(|(from, _)| from), STATUSES);
+    for status in STATUSES {
+        // Exhaustive on purpose: a new status needs a row of its own above.
+        match status {
+            Queued | Accepted | Held | Unknown | Delivered | Read | Refused | Denied | Dropped
+            | Expired => {}
+        }
+    }
+    let mut wrong = Vec::new();
+    for (from, changes) in CHANGES {
+        for to in STATUSES {
+            if from.permits(to) != (from == to || changes.contains(&to)) {
+                let answer = if from.permits(to) {
+                    "permitted"
+                } else {
+                    "refused"
+                };
+                wrong.push(format!("{from:?} -> {to:?} is {answer}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a verified receipt does to a message in each status. A `true` is a
+/// receipt the Store records, or has already; a `false` is one it refuses
+/// with `InvalidTransition`, which leaves the message as it was.
+#[tokio::test]
+async fn sqlite_store_answers_each_receipt_by_the_status_of_its_message() {
+    use MessageStatus::*;
+    const RECEIPTS: [MessageStatus; 3] = [Delivered, Read, Refused];
+    const RECORDED: [(MessageStatus, [bool; 3]); 10] = [
+        (Queued, [false, false, true]),
+        (Accepted, [true, true, true]),
+        (Held, [true, true, true]),
+        (Unknown, [true, true, true]),
+        (Delivered, [true, true, false]),
+        (Read, [false, true, false]),
+        (Refused, [false, false, true]),
+        (Denied, [false, false, false]),
+        (Dropped, [false, false, false]),
+        // Until its receipt deadline.
+        (Expired, [true, true, false]),
+    ];
+    let path = TestPath::new("receipt-answers");
+    let clock = clock_at(1_000);
+    let store = SqliteStore::open(&path.0, clock.clone(), Policy::default())
+        .await
+        .unwrap();
+    let relay = RelayStore::new(store.clone(), std::sync::Arc::new(Faults::default()));
+    let sender = connect(&store, "tenant", "sender", "sender").await;
+    let recipient = connect(&store, "tenant", "recipient", "recipient").await;
+    let cases: Vec<(MessageStatus, MessageStatus, bool)> = RECORDED
+        .iter()
+        .flat_map(|(from, recorded)| {
+            RECEIPTS
+                .iter()
+                .zip(recorded)
+                .map(move |(receipt, recorded)| (*from, *receipt, *recorded))
+        })
+        .collect();
+    let name = |from: MessageStatus, receipt: MessageStatus| {
+        format!("{}-then-{}", from.as_str(), receipt.as_str())
+    };
+    // A session for each case: a message with nothing ahead of it is accepted.
+    let sessions = cases
+        .iter()
+        .map(|(from, receipt, _)| session(&format!("pi/{}", name(*from, *receipt))))
+        .collect();
+    publish(&store, &recipient, sessions).await.unwrap();
+    let rows = rusqlite::Connection::open(&path.0).unwrap();
+    let mut wrong = Vec::new();
+    for (from, receipt, recorded) in cases {
+        let id = name(from, receipt);
+        let target = format!("pi/{id}");
+        let proof = |status| {
+            let mut proof = receipt_fixture(&recipient, id.as_str(), status, b"opaque");
+            proof.proof.to_session.clone_from(&target);
+            proof
+        };
+        if from == Queued {
+            let ahead = message(&format!("{id}-ahead"), &target, b"opaque");
+            store.submit(&sender, ahead).await.unwrap();
+        }
+        let mut request = message(&id, &target, b"opaque");
+        if from == Expired {
+            request.signed_expires_at_ms = clock.now_ms() + 1;
+        }
+        let submitted = store.submit(&sender, request).await.unwrap().status;
+        assert_eq!(submitted, if from == Queued { Queued } else { Accepted });
+        match from {
+            Queued => {}
+            Accepted | Delivered | Read | Refused => {
+                let dispatched = relay
+                    .delivery_candidates(&recipient, None, &[])
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|candidate| candidate.message_id == id)
+                    .unwrap();
+                let claimed = relay.claim_delivery(&recipient, dispatched).await;
+                assert!(matches!(claimed, Ok(Some(Outbound::Delivery(_)))), "{id}");
+                if from == Read {
+                    store
+                        .acknowledge(&recipient, proof(Delivered))
+                        .await
+                        .unwrap();
+                }
+                if from != Accepted {
+                    store.acknowledge(&recipient, proof(from)).await.unwrap();
+                }
+            }
+            Expired => {
+                clock.manual().unwrap().advance(1);
+                assert_eq!(store.maintain().await.unwrap().expired, 1, "{id}");
+            }
+            // The schema has these statuses and nothing writes them yet.
+            Held | Unknown | Denied | Dropped => {
+                let changed = rows
+                    .execute(
+                        "UPDATE messages SET status = ?1 WHERE message_id = ?2",
+                        [from.as_str(), id.as_str()],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1, "{id}");
+            }
+        }
+        let stored = || -> (String, i64) {
+            rows.query_row(
+                "SELECT status, (SELECT COUNT(*) FROM message_events events
+                   WHERE events.message_id = messages.message_id
+                     AND events.recipient_proof IS NOT NULL)
+                 FROM messages WHERE message_id = ?1",
+                [id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (before, proofs) = stored();
+        assert_eq!(before, from.as_str(), "{id}");
+        let expected = if recorded {
+            let added = i64::from(from != receipt);
+            (Ok(()), receipt.as_str().to_owned(), proofs + added)
+        } else {
+            (Err(StoreError::InvalidTransition), before, proofs)
+        };
+        let answer = store.acknowledge(&recipient, proof(receipt)).await;
+        let (after, proofs) = stored();
+        let observed = (answer, after, proofs);
+        if observed != expected {
+            wrong.push(format!("{id}: {observed:?}, expected {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test]
 async fn sqlite_store_rejected_late_proof_closes_window_across_rollback_and_reopen() {
     let path = TestPath::new("proof-watermark");
@@ -2481,17 +3184,8 @@ async fn sqlite_store_late_proof_supersedes_unclaimed_expiry_through_skew_equali
         confirm_submit(&store, &sender, &outcome).await;
     }
     let deliveries = store.claim_outbound(&recipient, 3).await.unwrap();
-    // Claiming the queued rows added Accepted events; clear them before testing expiry.
-    for outbound in store.claim_outbound(&sender, 3).await.unwrap() {
-        let Outbound::Receipt(receipt) = outbound else {
-            panic!("expected receipt")
-        };
-        assert_eq!(receipt.status, MessageStatus::Accepted);
-        store
-            .confirm_outbound(&sender, receipt.token)
-            .await
-            .unwrap();
-    }
+    // Claiming the queued rows recorded acceptances. Those are not pushed.
+    assert!(store.claim_outbound(&sender, 3).await.unwrap().is_empty());
     assert_eq!(deliveries.len(), 3);
     for attempt in &deliveries {
         let Outbound::Delivery(attempt) = attempt else {
@@ -2689,19 +3383,21 @@ async fn sqlite_store_two_origins_can_send_same_id_to_same_target() {
     assert!(
         matches!(for_a.as_slice(), [Outbound::Receipt(a)] if a.proof.as_ref() == Some(&stored_proof_fixture(&proof_a)))
     );
-    // B was queued by A's older row. It must receive its own Accepted before Delivered.
-    let [Outbound::Receipt(accepted)] = for_b.as_slice() else {
-        panic!("expected origin B's acceptance")
+    // B was queued by A's older row. The acceptance that followed is not
+    // pushed: B's first push is its own proof, and confirming that steps
+    // over the acceptance.
+    let [Outbound::Receipt(delivered)] = for_b.as_slice() else {
+        panic!("expected origin B's proof")
     };
-    assert_eq!(accepted.status, MessageStatus::Accepted);
+    assert_eq!(
+        delivered.proof.as_ref(),
+        Some(&stored_proof_fixture(&proof_b))
+    );
     store
-        .confirm_outbound(&second, accepted.token.clone())
+        .confirm_outbound(&second, delivered.token.clone())
         .await
         .unwrap();
-    let for_b = store.claim_outbound(&second, 1).await.unwrap();
-    assert!(
-        matches!(for_b.as_slice(), [Outbound::Receipt(b)] if b.proof.as_ref() == Some(&stored_proof_fixture(&proof_b)))
-    );
+    assert!(store.claim_outbound(&second, 1).await.unwrap().is_empty());
 }
 
 fn legacy_schema_fixture(path: &TestPath, version: i64, populated: bool) {
@@ -2785,7 +3481,7 @@ async fn sqlite_store_upgrades_empty_legacy_schema() {
         db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
 }
 
@@ -3313,6 +4009,8 @@ async fn sqlite_store_terminal_ack_and_expiry_are_first_commit_wins() {
             .await,
         Err(StoreError::InvalidTransition)
     );
+    // The refused proof changed nothing. The sweep records that expiry won.
+    assert_eq!(store.maintain().await.unwrap().expired, 1);
     assert!(matches!(
         store.claim_outbound(&sender, 1).await.unwrap().as_slice(),
         [Outbound::Receipt(ReceiptAttempt {
@@ -3403,10 +4101,7 @@ async fn sqlite_store_manifest_credential_epochs_allow_renewal_and_reject_downgr
         .await
         .unwrap();
     let old = store
-        .connect(
-            device("tenant", "owner", 5_000),
-            ConnectionId("old".into()),
-        )
+        .connect(device("tenant", "owner", 5_000), ConnectionId("old".into()))
         .await
         .unwrap();
     store

@@ -411,7 +411,13 @@ struct DenyReceiptScan(Arc<AtomicU64>);
 
 impl Authorizer for DenyReceiptScan {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
-        if matches!(action, Action::Deliver { kind: DeliveryKind::DeviceReceipt, .. }) {
+        if matches!(
+            action,
+            Action::Deliver {
+                kind: DeliveryKind::DeviceReceipt,
+                ..
+            }
+        ) {
             self.0.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
@@ -427,35 +433,68 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
         let mut tenants = EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
         let checks = Arc::new(AtomicU64::new(0));
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()], RelayPolicy::new(
-            MemberAuthenticator, DenyReceiptScan(checks.clone()), tenants,
-        )).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(
+                MemberAuthenticator,
+                DenyReceiptScan(checks.clone()),
+                tenants,
+            ),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-receipt-scan");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
-        assert!(matches!(origin.call(device_send(
-            &root, &sender.device, credential.as_bytes(), &f.device(), "receipt-scan-seed",
-        )).await.unwrap(), Outcome::Accepted { .. }));
-        let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
-        else { panic!("expected seed delivery") };
+        assert!(matches!(
+            origin
+                .call(device_send(
+                    &root,
+                    &sender.device,
+                    credential.as_bytes(),
+                    &f.device(),
+                    "receipt-scan-seed",
+                ))
+                .await
+                .unwrap(),
+            Outcome::Accepted { .. }
+        ));
+        let Push::Deliver(delivery) = recipient.next_push().await.unwrap() else {
+            panic!("expected seed delivery")
+        };
         let delivery = crate::relay::client::ValidatedDelivery::verify(
-            delivery, &root, &f.mesh.device, TARGET, NOW,
-        ).unwrap();
+            delivery,
+            &root,
+            &f.mesh.device,
+            TARGET,
+            NOW,
+        )
+        .unwrap();
         drop(origin);
         while f.events.recv().await != Some(Phase::ConnectionEnded) {}
-        let proof = delivery.binding(&root).sign(
-            &f.mesh.device,
-            crate::relay::store::recipient_receipt::Status::Delivered,
-        ).unwrap();
-        assert!(matches!(recipient.call(Request::Receipt {
-            v: VERSION,
-            id: id(),
-            message_id: "receipt-scan-seed".into(),
-            origin_device_id: identity::fingerprint(sender.device.spki()),
-            status: "delivered".into(),
-            proof: base64_encode(&proof),
-        }).await.unwrap(), Outcome::ReceiptAck { .. }));
+        let proof = delivery
+            .binding(&root)
+            .sign(
+                &f.mesh.device,
+                crate::relay::store::recipient_receipt::Status::Delivered,
+            )
+            .unwrap();
+        assert!(matches!(
+            recipient
+                .call(Request::Receipt {
+                    v: VERSION,
+                    id: id(),
+                    message_id: "receipt-scan-seed".into(),
+                    origin_device_id: identity::fingerprint(sender.device.spki()),
+                    status: "delivered".into(),
+                    proof: base64_encode(&proof),
+                })
+                .await
+                .unwrap(),
+            Outcome::ReceiptAck { .. }
+        ));
         drop(recipient);
         while f.events.recv().await != Some(Phase::ConnectionEnded) {}
 
@@ -466,6 +505,8 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
             .unwrap();
         for index in 0..64 {
             let message_id = format!("receipt-scan-{index:03}");
+            // A copy is admitted as it is written, like a message that was sent.
+            let admission_seq = crate::relay::store::sqlite::next_admission_seq(&tx).unwrap();
             tx.execute(
                 "INSERT INTO messages(
                     tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
@@ -474,17 +515,18 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, admission_seq
                  ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
                     sender_not_before_ms, sender_credential, signed_created_at_ms,
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, ?2
                  FROM messages WHERE message_id = 'receipt-scan-seed'",
-                [&message_id],
-            ).unwrap();
+                rusqlite::params![message_id, admission_seq],
+            )
+            .unwrap();
             tx.execute(
                 "INSERT INTO message_events(
                     tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
@@ -494,7 +536,8 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
                  FROM message_events
                  WHERE message_id = 'receipt-scan-seed' AND status = 'delivered'",
                 [&message_id],
-            ).unwrap();
+            )
+            .unwrap();
         }
         tx.commit().unwrap();
         drop(db);
@@ -504,7 +547,9 @@ async fn policy_denied_receipts_scan_one_page_per_poll() {
         let origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
         arrived.await.unwrap();
         (f, checks, baseline, release, origin)
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 
     // Keep tokio::time::timeout outside the paused-clock section so auto-advance
     // while spawn_blocking SQLite queries run cannot trip TEST_LIMIT.
@@ -554,9 +599,14 @@ struct DenyFirstReceipt;
 
 impl Authorizer for DenyFirstReceipt {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
-        Ok(!matches!(action, Action::Deliver {
-            message_id: "first-denied", kind: DeliveryKind::DeviceReceipt, ..
-        }))
+        Ok(!matches!(
+            action,
+            Action::Deliver {
+                message_id: "first-denied",
+                kind: DeliveryKind::DeviceReceipt,
+                ..
+            }
+        ))
     }
 }
 
@@ -567,59 +617,100 @@ async fn policy_denied_receipt_head_does_not_block_allowed_receipt_or_claim_head
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
-            RelayPolicy::new(MemberAuthenticator, DenyFirstReceipt, tenants)).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, DenyFirstReceipt, tenants),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-receipt-sender");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
 
         for message_id in ["first-denied", "second-allowed"] {
-            assert!(matches!(origin.call(device_send(
-                &root, &sender.device, credential.as_bytes(), &f.device(), message_id,
-            )).await.unwrap(), Outcome::Accepted { .. }));
-            let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
-            else { panic!("expected device delivery") };
+            assert!(matches!(
+                origin
+                    .call(device_send(
+                        &root,
+                        &sender.device,
+                        credential.as_bytes(),
+                        &f.device(),
+                        message_id,
+                    ))
+                    .await
+                    .unwrap(),
+                Outcome::Accepted { .. }
+            ));
+            let Push::Deliver(delivery) = recipient.next_push().await.unwrap() else {
+                panic!("expected device delivery")
+            };
             let delivery = crate::relay::client::ValidatedDelivery::verify(
-                delivery, &root, &f.mesh.device, TARGET, NOW,
-            ).unwrap();
-            assert_eq!(delivery.routing.message_id, message_id);
-            let proof = delivery.binding(&root).sign(
+                delivery,
+                &root,
                 &f.mesh.device,
-                crate::relay::store::recipient_receipt::Status::Delivered,
-            ).unwrap();
-            assert!(matches!(recipient.call(Request::Receipt {
-                v: VERSION,
-                id: id(),
-                message_id: message_id.into(),
-                origin_device_id: identity::fingerprint(sender.device.spki()),
-                status: "delivered".into(),
-                proof: base64_encode(&proof),
-            }).await.unwrap(), Outcome::ReceiptAck { .. }));
+                TARGET,
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(delivery.routing.message_id, message_id);
+            let proof = delivery
+                .binding(&root)
+                .sign(
+                    &f.mesh.device,
+                    crate::relay::store::recipient_receipt::Status::Delivered,
+                )
+                .unwrap();
+            assert!(matches!(
+                recipient
+                    .call(Request::Receipt {
+                        v: VERSION,
+                        id: id(),
+                        message_id: message_id.into(),
+                        origin_device_id: identity::fingerprint(sender.device.spki()),
+                        status: "delivered".into(),
+                        proof: base64_encode(&proof),
+                    })
+                    .await
+                    .unwrap(),
+                Outcome::ReceiptAck { .. }
+            ));
         }
 
-        let Push::Receipt(receipt) = origin.next_push().await.unwrap()
-        else { panic!("expected allowed receipt") };
+        let Push::Receipt(receipt) = origin.next_push().await.unwrap() else {
+            panic!("expected allowed receipt")
+        };
         assert_eq!(receipt.message_id, "second-allowed");
         let db = rusqlite::Connection::open(&f.db).unwrap();
-        let claimed: bool = db.query_row(
-            "SELECT receipt_claim_generation IS NOT NULL FROM message_events
+        let claimed: bool = db
+            .query_row(
+                "SELECT receipt_claim_generation IS NOT NULL FROM message_events
              WHERE message_id='first-denied' AND status='delivered'",
-            [], |row| row.get(0),
-        ).unwrap();
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(!claimed, "policy-denied receipt was claimed");
         drop(db);
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 struct DenyFirstEndpoint;
 
 impl Authorizer for DenyFirstEndpoint {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
-        Ok(!matches!(action, Action::Deliver {
-            message_id: "first-denied", kind: DeliveryKind::Endpoint, ..
-        }))
+        Ok(!matches!(
+            action,
+            Action::Deliver {
+                message_id: "first-denied",
+                kind: DeliveryKind::Endpoint,
+                ..
+            }
+        ))
     }
 }
 
@@ -686,8 +777,13 @@ async fn policy_empty_delivery_page_does_not_back_off_new_work() {
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
-            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants)).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-idle-sender");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
@@ -701,9 +797,19 @@ async fn policy_empty_delivery_page_does_not_back_off_new_work() {
         let (next_arrived, next_release) = f.faults.delivery_candidates.arm();
         release.send(true).unwrap();
 
-        assert!(matches!(origin.call(device_send(
-            &root, &sender.device, credential.as_bytes(), &f.device(), "after-empty-page",
-        )).await.unwrap(), Outcome::Accepted { .. }));
+        assert!(matches!(
+            origin
+                .call(device_send(
+                    &root,
+                    &sender.device,
+                    credential.as_bytes(),
+                    &f.device(),
+                    "after-empty-page",
+                ))
+                .await
+                .unwrap(),
+            Outcome::Accepted { .. }
+        ));
         timeout(Duration::from_millis(575), next_arrived)
             .await
             .expect("empty delivery page waited for denied-scan backoff")
@@ -712,10 +818,15 @@ async fn policy_empty_delivery_page_does_not_back_off_new_work() {
         let Push::Deliver(delivery) = timeout(TEST_LIMIT, recipient.next_push())
             .await
             .unwrap()
-            .unwrap() else { panic!("expected promptly polled delivery") };
+            .unwrap()
+        else {
+            panic!("expected promptly polled delivery")
+        };
         assert_eq!(delivery.routing.message_id, "after-empty-page");
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -724,8 +835,13 @@ async fn policy_inactive_delivery_candidate_disconnects() {
         let (temp, mesh) = Fixture::mesh();
         let root = mesh.authority.root_spki().to_vec();
         let control = AdmissionControl(Arc::new(SyncMutex::new((AdmissionMode::Allow, None))));
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
-            RelayPolicy::new(control.clone(), InNetwork, control.clone())).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(control.clone(), InNetwork, control.clone()),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-inactive-delivery");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
@@ -743,10 +859,17 @@ async fn policy_inactive_delivery_candidate_disconnects() {
         control.set(AdmissionMode::Inactive);
         release.send(true).unwrap();
 
-        assert!(timeout(Duration::from_millis(575), recipient.next_push())
-            .await.unwrap().is_err(), "inactive delivery connection stayed online");
+        assert!(
+            timeout(Duration::from_millis(575), recipient.next_push())
+                .await
+                .unwrap()
+                .is_err(),
+            "inactive delivery connection stayed online"
+        );
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -755,34 +878,64 @@ async fn policy_inactive_receipt_candidate_disconnects() {
         let (temp, mesh) = Fixture::mesh();
         let root = mesh.authority.root_spki().to_vec();
         let control = AdmissionControl(Arc::new(SyncMutex::new((AdmissionMode::Allow, None))));
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
-            RelayPolicy::new(control.clone(), InNetwork, control.clone())).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(control.clone(), InNetwork, control.clone()),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-inactive-receipt");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
-        assert!(matches!(origin.call(device_send(
-            &root, &sender.device, credential.as_bytes(), &f.device(), "inactive-receipt",
-        )).await.unwrap(), Outcome::Accepted { .. }));
-        let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
-        else { panic!("expected delivery before receipt") };
+        assert!(matches!(
+            origin
+                .call(device_send(
+                    &root,
+                    &sender.device,
+                    credential.as_bytes(),
+                    &f.device(),
+                    "inactive-receipt",
+                ))
+                .await
+                .unwrap(),
+            Outcome::Accepted { .. }
+        ));
+        let Push::Deliver(delivery) = recipient.next_push().await.unwrap() else {
+            panic!("expected delivery before receipt")
+        };
         let delivery = crate::relay::client::ValidatedDelivery::verify(
-            delivery, &root, &f.mesh.device, TARGET, NOW,
-        ).unwrap();
+            delivery,
+            &root,
+            &f.mesh.device,
+            TARGET,
+            NOW,
+        )
+        .unwrap();
         drop(origin);
         while f.events.recv().await != Some(Phase::ConnectionEnded) {}
-        let proof = delivery.binding(&root).sign(
-            &f.mesh.device,
-            crate::relay::store::recipient_receipt::Status::Delivered,
-        ).unwrap();
-        assert!(matches!(recipient.call(Request::Receipt {
-            v: VERSION,
-            id: id(),
-            message_id: "inactive-receipt".into(),
-            origin_device_id: identity::fingerprint(sender.device.spki()),
-            status: "delivered".into(),
-            proof: base64_encode(&proof),
-        }).await.unwrap(), Outcome::ReceiptAck { .. }));
+        let proof = delivery
+            .binding(&root)
+            .sign(
+                &f.mesh.device,
+                crate::relay::store::recipient_receipt::Status::Delivered,
+            )
+            .unwrap();
+        assert!(matches!(
+            recipient
+                .call(Request::Receipt {
+                    v: VERSION,
+                    id: id(),
+                    message_id: "inactive-receipt".into(),
+                    origin_device_id: identity::fingerprint(sender.device.spki()),
+                    status: "delivered".into(),
+                    proof: base64_encode(&proof),
+                })
+                .await
+                .unwrap(),
+            Outcome::ReceiptAck { .. }
+        ));
         drop(recipient);
         while f.events.recv().await != Some(Phase::ConnectionEnded) {}
 
@@ -792,10 +945,17 @@ async fn policy_inactive_receipt_candidate_disconnects() {
         control.set(AdmissionMode::Inactive);
         release.send(true).unwrap();
 
-        assert!(timeout(Duration::from_millis(575), origin.next_push())
-            .await.unwrap().is_err(), "inactive receipt connection stayed online");
+        assert!(
+            timeout(Duration::from_millis(575), origin.next_push())
+                .await
+                .unwrap()
+                .is_err(),
+            "inactive receipt connection stayed online"
+        );
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -805,8 +965,13 @@ async fn policy_busy_delivery_claim_retries_fifo_head() {
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
-            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants)).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, InNetwork, tenants),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-busy-sender");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
@@ -825,20 +990,28 @@ async fn policy_busy_delivery_claim_retries_fifo_head() {
         arrived.await.unwrap();
         release.send(false).unwrap();
 
-        let Push::Deliver(delivery) = recipient.next_push().await.unwrap()
-        else { panic!("expected FIFO delivery after transient busy") };
+        let Push::Deliver(delivery) = recipient.next_push().await.unwrap() else {
+            panic!("expected FIFO delivery after transient busy")
+        };
         assert_eq!(delivery.routing.message_id, "busy-first");
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 struct DenyFirstDelivery;
 
 impl Authorizer for DenyFirstDelivery {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
-        Ok(!matches!(action, Action::Deliver {
-            message_id: "first-denied", kind: DeliveryKind::Device, ..
-        }))
+        Ok(!matches!(
+            action,
+            Action::Deliver {
+                message_id: "first-denied",
+                kind: DeliveryKind::Device,
+                ..
+            }
+        ))
     }
 }
 
@@ -849,21 +1022,35 @@ async fn policy_denied_queue_head_does_not_block_the_next_message_or_accept_the_
         let root = mesh.authority.root_spki().to_vec();
         let mut tenants = EnrolledTenants::default();
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()],
-            RelayPolicy::new(MemberAuthenticator, DenyFirstDelivery, tenants)).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(MemberAuthenticator, DenyFirstDelivery, tenants),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-queue-sender");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         drop(recipient);
         timeout(TEST_LIMIT, async {
             loop {
-                let online: i64 = rusqlite::Connection::open(&f.db).unwrap().query_row(
-                    "SELECT online FROM sessions WHERE session_id = ?1", [TARGET], |row| row.get(0),
-                ).unwrap();
-                if online == 0 { break }
+                let online: i64 = rusqlite::Connection::open(&f.db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT online FROM sessions WHERE session_id = ?1",
+                        [TARGET],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if online == 0 {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
 
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
         for message_id in ["first-denied", "second-allowed"] {
@@ -874,25 +1061,40 @@ async fn policy_denied_queue_head_does_not_block_the_next_message_or_accept_the_
 
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
-        let Push::Deliver(delivery) = timeout(TEST_LIMIT, recipient.next_push()).await.unwrap().unwrap()
-        else { panic!("expected allowed delivery") };
+        let Push::Deliver(delivery) = timeout(TEST_LIMIT, recipient.next_push())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected allowed delivery")
+        };
         assert_eq!(delivery.routing.message_id, "second-allowed");
 
         let db = rusqlite::Connection::open(&f.db).unwrap();
-        let states: Vec<(String, String, bool)> = db.prepare(
-            "SELECT message_id, status, delivery_claim_generation IS NOT NULL
+        let states: Vec<(String, String, bool)> = db
+            .prepare(
+                "SELECT message_id, status, delivery_claim_generation IS NOT NULL
              FROM messages ORDER BY created_at_ms, message_id",
-        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap()
-            .map(Result::unwrap).collect();
-        assert_eq!(states, [
-            ("first-denied".into(), "queued".into(), false),
-            ("second-allowed".into(), "accepted".into(), true),
-        ]);
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("first-denied".into(), "queued".into(), false),
+                ("second-allowed".into(), "accepted".into(), true),
+            ]
+        );
         drop(db);
         drop(origin);
         drop(recipient);
         f.stop().await;
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 struct DynamicDeliveryGate {
@@ -902,7 +1104,13 @@ struct DynamicDeliveryGate {
 
 impl Authorizer for DynamicDeliveryGate {
     fn allows(&self, _: &Principal, action: Action<'_>) -> Result<bool, PolicyError> {
-        if matches!(action, Action::Deliver { kind: DeliveryKind::Device, .. }) {
+        if matches!(
+            action,
+            Action::Deliver {
+                kind: DeliveryKind::Device,
+                ..
+            }
+        ) {
             self.checks.fetch_add(1, Ordering::Relaxed);
             return Ok(self.allow.load(Ordering::Relaxed));
         }
@@ -919,24 +1127,42 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
         tenants.enroll(&root, identity::fingerprint(&root)).unwrap();
         let allow = Arc::new(AtomicBool::new(false));
         let checks = Arc::new(AtomicU64::new(0));
-        let mut f = Fixture::start_with(temp, mesh, vec![root.clone()], RelayPolicy::new(
-            MemberAuthenticator,
-            DynamicDeliveryGate { allow: allow.clone(), checks: checks.clone() },
-            tenants,
-        )).await;
+        let mut f = Fixture::start_with(
+            temp,
+            mesh,
+            vec![root.clone()],
+            RelayPolicy::new(
+                MemberAuthenticator,
+                DynamicDeliveryGate {
+                    allow: allow.clone(),
+                    checks: checks.clone(),
+                },
+                tenants,
+            ),
+        )
+        .await;
         let (sender, credential) = delivery_wire::add_member(&mut f, "policy-backoff-sender");
         let mut recipient = connect(&f, &root, &f.mesh.device, f.mesh.credential.as_bytes()).await;
         publish(&f, &f.mesh, &mut recipient).await;
         drop(recipient);
         timeout(TEST_LIMIT, async {
             loop {
-                let online: i64 = rusqlite::Connection::open(&f.db).unwrap().query_row(
-                    "SELECT online FROM sessions WHERE session_id = ?1", [TARGET], |row| row.get(0),
-                ).unwrap();
-                if online == 0 { break }
+                let online: i64 = rusqlite::Connection::open(&f.db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT online FROM sessions WHERE session_id = ?1",
+                        [TARGET],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if online == 0 {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let mut origin = connect(&f, &root, &sender.device, credential.as_bytes()).await;
         assert!(matches!(origin.call(device_send(
             &root, &sender.device, credential.as_bytes(), &f.device(), "denied-000",
@@ -948,6 +1174,8 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
             .unwrap();
         for index in 1..64 {
             let message_id = format!("denied-{index:03}");
+            // A copy is admitted as it is written, like a message that was sent.
+            let admission_seq = crate::relay::store::sqlite::next_admission_seq(&tx).unwrap();
             tx.execute(
                 "INSERT INTO messages(
                     tenant_id, message_id, origin_device_id, to_session_id, to_device_id,
@@ -956,17 +1184,18 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, admission_seq
                  ) SELECT tenant_id, ?1, origin_device_id, to_session_id, to_device_id,
                     from_session, reply_to, from_mode, payload, status, sender_not_after_ms,
                     sender_not_before_ms, sender_credential, signed_created_at_ms,
                     signed_expires_at_ms, receipt_deadline_ms, envelope_commitment,
                     created_at_ms, updated_at_ms, expires_at_ms, attempts,
                     delivery_claim_generation, delivery_claim_nonce, delivery_written_at_ms,
-                    receipt_cursor_event_id
+                    receipt_cursor_event_id, ?2
                  FROM messages WHERE message_id = 'denied-000'",
-                [&message_id],
-            ).unwrap();
+                rusqlite::params![message_id, admission_seq],
+            )
+            .unwrap();
             tx.execute(
                 "INSERT INTO message_events(
                     tenant_id, message_id, status, actor_device_id, detail_json, at_ms,
@@ -976,7 +1205,8 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
                  FROM message_events
                  WHERE message_id = 'denied-000' AND status = 'queued'",
                 [&message_id],
-            ).unwrap();
+            )
+            .unwrap();
         }
         tx.commit().unwrap();
         drop(db);
@@ -986,9 +1216,13 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
             while checks.load(Ordering::Relaxed) < 64 {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         (f, allow, checks, origin, recipient)
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 
     // Keep tokio::time::timeout outside the paused-clock section so auto-advance
     // while spawn_blocking SQLite queries run cannot trip TEST_LIMIT.
@@ -997,14 +1231,22 @@ async fn policy_all_denied_delivery_scan_backs_off_and_rechecks_dynamic_policy()
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(750)).await;
     tokio::task::yield_now().await;
-    assert_eq!(checks.load(Ordering::Relaxed), 64,
-        "all-denied queue was rescanned before continuation backoff elapsed");
+    assert_eq!(
+        checks.load(Ordering::Relaxed),
+        64,
+        "all-denied queue was rescanned before continuation backoff elapsed"
+    );
 
     allow.store(true, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(250)).await;
     tokio::time::resume();
-    let Push::Deliver(delivery) = timeout(Duration::from_secs(3), recipient.next_push()).await.unwrap().unwrap()
-    else { panic!("expected delivery after dynamic policy allowance") };
+    let Push::Deliver(delivery) = timeout(Duration::from_secs(3), recipient.next_push())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected delivery after dynamic policy allowance")
+    };
     assert_eq!(delivery.routing.message_id, "denied-000");
     timeout(TEST_LIMIT, f.stop()).await.unwrap();
 }
@@ -1021,9 +1263,10 @@ impl Authorizer for GateDeliveries {
                 kind: DeliveryKind::EndpointReceipt,
                 ..
             } if self.decision.load(Ordering::Relaxed) < 3 => Err(PolicyError),
-            Action::Deliver { kind: DeliveryKind::Device, .. }
-                if self.decision.load(Ordering::Relaxed) == 1 =>
-            {
+            Action::Deliver {
+                kind: DeliveryKind::Device,
+                ..
+            } if self.decision.load(Ordering::Relaxed) == 1 => {
                 self.device_errors.fetch_add(1, Ordering::Relaxed);
                 Err(PolicyError)
             }

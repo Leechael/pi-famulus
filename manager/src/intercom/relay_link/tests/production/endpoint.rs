@@ -182,19 +182,31 @@ async fn root_revocation_preserves_endpoint_post_evidence_and_rejects_receipts()
     std::fs::rename(&registry_backup, &registry).unwrap();
 
     let polled_binding = protocol::Binding {
-        root: identity::fingerprint(&sender.root), endpoint: sender_endpoint,
+        root: identity::fingerprint(&sender.root),
+        endpoint: sender_endpoint,
         origin: identity::fingerprint(root.device.spki()),
-        message_id: "revoked-endpoint-receipt".into(), commitment: [6; 32],
+        message_id: "revoked-endpoint-receipt".into(),
+        commitment: [6; 32],
     };
     let recipient_binding = crate::relay::store::recipient_receipt::Binding {
         root: identity::fingerprint(&sender.root),
         origin_device_id: identity::fingerprint(root.device.spki()),
-        recipient_device_id: sender_fp.clone(), to_session: TARGET.into(),
-        message_id: "revoked-recipient-receipt".into(), envelope_commitment: [7; 32],
+        recipient_device_id: sender_fp.clone(),
+        to_session: TARGET.into(),
+        message_id: "revoked-recipient-receipt".into(),
+        envelope_commitment: [7; 32],
     };
-    rt.with_ingress(|db| db.submit(
-        &handle.scope, &recipient_binding, sender.device.spki(), NOW + 1_000, b"ciphertext",
-    )).unwrap().unwrap();
+    rt.with_ingress(|db| {
+        db.submit(
+            &handle.scope,
+            &recipient_binding,
+            sender.device.spki(),
+            NOW + 1_000,
+            b"ciphertext",
+        )
+    })
+    .unwrap()
+    .unwrap();
 
     f.mesh.authority.revoke(sender.device.spki()).unwrap();
     let mut revoked = handle.clone();
@@ -203,26 +215,43 @@ async fn root_revocation_preserves_endpoint_post_evidence_and_rejects_receipts()
     assert!(!revoked.permits_peer(&rt, sender.device.spki()));
 
     let endpoint_receipt = protocol::Receipt::sign(
-        polled_binding.clone(), protocol::Status::Delivered,
-        &sender.device, &sender.credential,
-    ).unwrap();
+        polled_binding.clone(),
+        protocol::Status::Delivered,
+        &sender.device,
+        &sender.credential,
+    )
+    .unwrap();
     assert_eq!(
         crate::intercom::relay_link::endpoint::verified_receipt_status(
-            &rt, &revoked, &polled_binding, &endpoint_receipt, NOW,
+            &rt,
+            &revoked,
+            &polled_binding,
+            &endpoint_receipt,
+            NOW,
         ),
         None,
         "a revoked endpoint owner receipt was accepted"
     );
 
-    let recipient_proof = base64_encode(&recipient_binding.sign(
-        &sender.device,
-        crate::relay::store::recipient_receipt::Status::Delivered,
-    ).unwrap());
-    project(&rt, &revoked, crate::relay::wire::ReceiptPush {
-        message_id: recipient_binding.message_id.clone(),
-        status: "delivered".into(), authority: Authority::Recipient,
-        proof: Some(recipient_proof),
-    }).await;
+    let recipient_proof = base64_encode(
+        &recipient_binding
+            .sign(
+                &sender.device,
+                crate::relay::store::recipient_receipt::Status::Delivered,
+            )
+            .unwrap(),
+    );
+    project(
+        &rt,
+        &revoked,
+        crate::relay::wire::ReceiptPush {
+            message_id: recipient_binding.message_id.clone(),
+            status: "delivered".into(),
+            authority: Authority::Recipient,
+            proof: Some(recipient_proof),
+        },
+    )
+    .await;
     assert_eq!(
         settled_proof(&cfg, &recipient_binding.message_id),
         0,
@@ -803,9 +832,10 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
         .unwrap();
     assert_eq!(accepted["unverified_source"], true, "{accepted}");
     let hosted = tx
-        .until("the signed reply of the webhook on the other machine", |v| {
-            v["type"] == "deliver"
-        })
+        .until(
+            "the signed reply of the webhook on the other machine",
+            |v| v["type"] == "deliver",
+        )
         .await;
     assert_eq!(hosted["body"], "hosted reply");
     assert_eq!(hosted["unverified_source"], true);
@@ -860,22 +890,36 @@ async fn production_endpoint_inbox_posts_once_and_proves_unencrypted_result() {
     );
     // Receiving an HTTP rejection proves that the request reached a server,
     // not that the webhook avoided its side effect. Do not sign "dropped".
-    let failed = tx.request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"ambiguous"})).await;
+    let failed = tx
+        .request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"ambiguous"}))
+        .await;
     let failed_mid = failed["message_id"].as_str().unwrap();
     assert_eq!(failed["status"], "queued", "{failed}");
     let (_, _, mut webhook) = post(&listener, "the POST of the message it then answers 503").await;
-    webhook.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+    webhook
+        .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
     let unknown = wait_status(&sender_cfg, failed_mid, "unknown").await;
     assert_eq!(unknown["authority"], "relay");
-    assert!(row(&f, "SELECT receipt IS NULL AND submission IS NULL FROM endpoint_inbox WHERE message_id=?1", failed_mid));
+    assert!(row(
+        &f,
+        "SELECT receipt IS NULL AND submission IS NULL FROM endpoint_inbox WHERE message_id=?1",
+        failed_mid
+    ));
 
     // A subsequent item for the same endpoint must not be blocked by the
     // unsigned completion. Refusal to connect is proven pre-transmission.
     drop(listener);
-    let refused = tx.request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"no connection"})).await;
+    let refused = tx
+        .request(json!({"op":"send","to":format!("{HOOK}@{owner}"),"body":"no connection"}))
+        .await;
     let refused_mid = refused["message_id"].as_str().unwrap();
     assert_eq!(refused["status"], "queued", "{refused}");
-    assert_eq!(wait_status(&sender_cfg, refused_mid, "dropped").await["authority"], "relay");
+    assert_eq!(
+        wait_status(&sender_cfg, refused_mid, "dropped").await["authority"],
+        "relay"
+    );
 
     drop(rx);
     hosting.shutdown().await;

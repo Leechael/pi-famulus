@@ -60,11 +60,7 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn sign(
-        &self,
-        device: &DeviceIdentity,
-        status: Status,
-    ) -> Result<Vec<u8>, Invalid> {
+    pub(crate) fn sign(&self, device: &DeviceIdentity, status: Status) -> Result<Vec<u8>, Invalid> {
         if identity::fingerprint(device.spki()) != self.recipient_device_id {
             return Err(Invalid);
         }

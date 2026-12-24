@@ -288,8 +288,7 @@ impl super::Native {
             if let Some(connection) = connection {
                 if let Ok(listing) = connection.call("hooks/list", json!({"cwds":[]})).await {
                     if untrusted_plugin_hooks(&listing) {
-                        report["codex_hooks"] =
-                            json!("untrusted; run pi-famulus codex setup");
+                        report["codex_hooks"] = json!("untrusted; run pi-famulus codex setup");
                     }
                 }
             }
@@ -589,8 +588,14 @@ impl Client {
             tasks.retain(|task| !task.is_finished());
             tasks.push(task);
         }
-        connection.call("initialize", json!({"clientInfo":{"name":"pi-famulus","title":"pi-famulus","version":"0.1.0"},
-            "capabilities":{"optOutNotificationMethods":OPT_OUT}})).await.map_err(|e| format!("codex initialize: {}", e.message))?;
+        connection
+            .call(
+                "initialize",
+                json!({"clientInfo":{"name":"pi-famulus","title":"pi-famulus","version":"0.1.0"},
+            "capabilities":{"optOutNotificationMethods":OPT_OUT}}),
+            )
+            .await
+            .map_err(|e| format!("codex initialize: {}", e.message))?;
         connection
             .tx
             .send(Wire::Notify {
@@ -1470,6 +1475,131 @@ mod tests {
                 .as_deref(),
             Some("delivered")
         );
+    }
+
+    /// A turn that is over before `turn/start` is answered has read its
+    /// message when the send returns. A message that came through the relay
+    /// then gets a read receipt and never a delivered one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relayed_message_read_at_injection_is_read_at_the_relay_and_the_sender() {
+        use crate::intercom::{config::Config, engine, mesh::identity, relay_link};
+        use crate::relay::tests::{delivery_wire::add_member, Fixture as Relay, NOW};
+
+        let turns = Arc::new(AtomicU64::new(0));
+        let started = turns.clone();
+        let host = fixture(move |req| {
+            let result = match str_field(req, "method") {
+                "thread/loaded/list" => json!({"data":["t"]}),
+                "thread/read" => json!({"thread":{"id":"t","status":"idle"}}),
+                "turn/start" => {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    let turn = json!({"id":"turn","status":"completed"});
+                    return vec![
+                        json!({"method":"turn/completed","params":{"threadId":"t","turn":turn}}),
+                        json!({"id":req["id"],"result":{"turn":{"id":"turn"}}}),
+                    ];
+                }
+                method => panic!("unexpected method {method}"),
+            };
+            vec![json!({"id":req["id"],"result":result})]
+        })
+        .await;
+        host.client.inner.data.cache.lock().unwrap().rows =
+            vec![row(&json!({"id":"t","status":"idle"})).unwrap()];
+
+        let mut relay = Relay::start().await;
+        let (a, am) = add_member(&mut relay, "codex-sender");
+        let (b, bm) = add_member(&mut relay, "codex-recipient");
+        let root = relay.mesh.authority.root_spki().to_vec();
+        let route = format!("codex/t@{}", identity::fingerprint(b.device.spki()));
+        let manager = |name: &str| {
+            let state_dir = relay.temp.0.join(name);
+            std::fs::create_dir_all(state_dir.join("mesh")).unwrap();
+            let clock = crate::clock::Clock::manual_for_test();
+            clock.resume_at(NOW);
+            engine::transport_runtime_on(
+                Config {
+                    state_dir,
+                    ..Config::default()
+                },
+                clock,
+            )
+        };
+        let tx_mgr = manager("tx");
+        let rx_mgr = manager("rx");
+        *rx_mgr.native.codex.lock().unwrap() = Some(host.client.clone());
+        let peer = |device, credential| {
+            Arc::new(relay_link::Peer {
+                addr: relay.addr,
+                pin: relay.pin,
+                root: root.clone(),
+                device: Arc::new(device),
+                credential,
+                fixture_key: [29; 32],
+                ohttp: None,
+            })
+        };
+        let receiver = relay_link::attach(&rx_mgr, peer(b.device, bm.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let sender = relay_link::attach(&tx_mgr, peer(a.device, am.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        sender.refresh().await.unwrap();
+        // Sent as the CLI sends: no session of the sender's is pushed a receipt.
+        let sent = tx_mgr.send("", &route, "body", "", "bypass").await.unwrap();
+        assert_eq!(sent["authority"], "relay", "{sent}");
+        let mid = str_field(&sent, "message_id");
+
+        // The relay's status and recipient proofs, the proof the sender
+        // stored (2 is read), and the receipts the recipient has yet to send.
+        let standing = || -> (String, String, i64, i64) {
+            let ledger = |rt: &Shared| {
+                rusqlite::Connection::open(rt.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+                    .unwrap()
+            };
+            let (status, proofs) = rusqlite::Connection::open(&relay.db)
+                .unwrap()
+                .query_row(
+                    "SELECT status, (SELECT COALESCE(group_concat(status), '') FROM (
+                       SELECT status FROM message_events events
+                       WHERE events.message_id = messages.message_id
+                         AND events.recipient_proof IS NOT NULL ORDER BY events.id))
+                     FROM messages WHERE message_id = ?1",
+                    [mid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let proof = ledger(&tx_mgr)
+                .query_row(
+                    "SELECT COALESCE(MAX(proof_state),0) FROM relay_submission WHERE id=?1",
+                    [mid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let unsent = ledger(&rx_mgr)
+                .query_row(
+                    "SELECT COUNT(*) FROM receipt_outbox WHERE id=?1",
+                    [mid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (status, proofs, proof, unsent)
+        };
+        let read = ("read".to_owned(), "read".to_owned(), 2, 0);
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let mut now = standing();
+        while now != read && Instant::now() < give_up {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            now = standing();
+        }
+        assert_eq!(now, read);
+        assert_eq!(tx_mgr.state.lock().unwrap().messages[mid].status, "read");
+        assert_eq!(turns.load(Ordering::Relaxed), 1, "started twice");
+        receiver.stop().await;
+        sender.stop().await;
+        relay.stop().await;
     }
 
     #[cfg(unix)]

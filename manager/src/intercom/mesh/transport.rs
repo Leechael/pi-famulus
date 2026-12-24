@@ -45,6 +45,13 @@ const RECEIPT_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// on. Its peer writes all it held for this device when the connection
 /// starts, `RECEIPTS_HELD` at most, and others as they are made.
 const RECEIPT_LANE: usize = 64 + crate::intercom::link::RECEIPTS_HELD;
+/// The sends that all connections together have read and not answered yet.
+/// Each connection keeps its own in the order it read them, for the worker
+/// that queues them for their targets one at a time; all of them count
+/// here. A send is read as a frame of at most `MAX_FRAME`, so what waits in
+/// front of the delivery queues is 64 frames, 64 MiB as read, however many
+/// connections there are. One more is refused: the sender is told to retry.
+const SENDS_PENDING: usize = engine::REMOTE_OP_TASKS;
 const REFUSAL_LOG_MS: u64 = 10_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
@@ -109,6 +116,79 @@ pub(in crate::intercom) struct MeshLive {
     /// What became of the messages other devices sent, for the devices that
     /// have not been told yet.
     pub(in crate::intercom) receipts: crate::intercom::link::Receipts,
+    /// The receipts of other devices that this one read and did not pass
+    /// on, since the daemon started.
+    receipts_dropped: ReceiptsDropped,
+}
+
+/// Receipts that this device read off a connection and did not pass on, for
+/// a cause that is not in the receipt, by that cause. Its peer takes a
+/// receipt for read once a ping it wrote after it is answered, and does not
+/// write it again: one counted here is lost unless the connection ended
+/// before that answer.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReceiptsDropped {
+    /// The receipt lane of the connection was full.
+    overflow: u64,
+    /// The connection ended, or was no longer served, with the receipt in
+    /// its lane or being passed on.
+    connection_ended: u64,
+    /// The session of a Claude sender did not take it in time. The receipt
+    /// path of that session keeps its own record of the message, and passes
+    /// a final status on again.
+    native_timeout: u64,
+    /// The write to the session of a Pi sender failed or was not confirmed
+    /// in time, and the status of the message stays as it was.
+    local_write_failed: u64,
+}
+
+impl ReceiptsDropped {
+    fn report(&self) -> Value {
+        json!({
+            "overflow": self.overflow,
+            "connectionEnded": self.connection_ended,
+            "nativeTimeout": self.native_timeout,
+            "localWriteFailed": self.local_write_failed,
+        })
+    }
+}
+
+/// Count a receipt that this device read and does not pass on.
+fn count_dropped_receipts(rt: &Shared, count: impl FnOnce(&mut ReceiptsDropped)) {
+    // Another thread may have panicked with the state locked. The count is
+    // taken all the same, also where a connection is being dropped.
+    let mut state = rt
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    count(&mut state.mesh.receipts_dropped);
+}
+
+/// The receipts a connection has read and not passed on yet. Those still
+/// here when the connection goes are counted as dropped.
+struct ReceiptLane {
+    rt: Shared,
+    read: mpsc::Receiver<Value>,
+    /// One was taken from the lane and is not passed on yet.
+    in_hand: bool,
+}
+
+impl Drop for ReceiptLane {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        // One that the connection reads from now on is counted where it is
+        // refused.
+        self.read.close();
+        let mut left = u64::from(self.in_hand);
+        while self.read.try_recv().is_ok() {
+            left += 1;
+        }
+        if left > 0 {
+            count_dropped_receipts(&self.rt, |dropped| dropped.connection_ended += left);
+        }
+    }
 }
 
 impl Default for MeshLive {
@@ -146,6 +226,7 @@ impl Default for MeshLive {
             identity_gate: Arc::new(std::sync::Mutex::new(())),
             bundle: HashMap::new(),
             receipts: Default::default(),
+            receipts_dropped: Default::default(),
         }
     }
 }
@@ -224,6 +305,7 @@ impl MeshLive {
             "credentialKind": self.local_kind,
             "credentialNotAfter": self.local_not_after,
             "renewalDueAt": self.renewal_due_at,
+            "receiptsDropped": self.receipts_dropped.report(),
             "peers": self.peers.iter().map(|peer| json!({
                 "address": peer.address,
                 "pinned": peer.pinned,
@@ -321,15 +403,26 @@ async fn wait_admit_gate() {
 struct MeshWork {
     deliveries: Arc<engine::Lanes<engine::MeshDelivery>>,
     ops: std::sync::Mutex<JoinSet<()>>,
+    /// Room for `SENDS_PENDING` sends. A send has its place from when its
+    /// connection reads it until the worker has answered it, or until the
+    /// connection ends with it not yet answered.
+    sends: Arc<Semaphore>,
+}
+
+impl MeshWork {
+    fn new(rt: &Shared) -> Self {
+        Self {
+            deliveries: Arc::new(engine::delivery_lanes(rt)),
+            ops: std::sync::Mutex::new(JoinSet::new()),
+            sends: Arc::new(Semaphore::new(SENDS_PENDING)),
+        }
+    }
 }
 
 pub async fn supervise(rt: Shared) {
     // Accepted work belongs to the daemon, not to any socket generation or
     // identity reload. Dropping this pool on shutdown cancels outstanding work.
-    let work = Arc::new(MeshWork {
-        deliveries: Arc::new(engine::delivery_lanes(&rt)),
-        ops: std::sync::Mutex::new(JoinSet::new()),
-    });
+    let work = Arc::new(MeshWork::new(&rt));
     let mut stop = rt.stop.subscribe();
     loop {
         if *stop.borrow() {
@@ -3335,16 +3428,26 @@ async fn drive_session(
     });
     // Receipts have no RPC id to reject when the remote-op pool is full.
     // Keep them ordered and independent of slow requests from any peer.
-    let (receipt_tx, mut receipt_rx) = mpsc::channel::<Value>(RECEIPT_LANE);
+    let (receipt_tx, receipt_rx) = mpsc::channel::<Value>(RECEIPT_LANE);
     let mut receipt_overflow_logged = false;
     control_worker.spawn({
-        let rt = rt.clone();
+        // Made here, so that it counts what the lane holds also when the
+        // connection goes before the worker has run.
+        let mut lane = ReceiptLane {
+            rt: rt.clone(),
+            read: receipt_rx,
+            in_hand: false,
+        };
         async move {
-            while let Some(frame) = receipt_rx.recv().await {
-                if !serves(&rt, id, peer_id, generation) {
+            while let Some(frame) = lane.read.recv().await {
+                lane.in_hand = true;
+                #[cfg(test)]
+                held::pass("receipt").await;
+                if !serves(&lane.rt, id, peer_id, generation) {
                     break;
                 }
-                handle_mesh_receipt(&rt, id, &frame).await;
+                handle_mesh_receipt(&lane.rt, id, &frame).await;
+                lane.in_hand = false;
             }
         }
     });
@@ -3409,6 +3512,44 @@ async fn drive_session(
     // Slow work can outlive its socket. This notification belongs to this
     // session only; a late failure must never close a replacement generation.
     let (dispatch_failed, mut dispatch_error) = mpsc::channel(1);
+    // A send is queued for its target in the order this connection read it:
+    // one worker takes the sends one at a time, up to the reply to each. As
+    // a task of its own, a send could be overtaken on its way to that queue
+    // by one read after it. That orders the sends of this connection among
+    // themselves, and not against those of another connection of the same
+    // device. The worker is dropped with the connection, at a point where
+    // it waits, and a send is refused if its connection had ended when it
+    // was last looked at. That look comes before the push to the queue and
+    // is not one step with it: a send whose connection ends between the two
+    // is still queued, and may then come after sends of the next connection.
+    //
+    // Each send comes with its place among the `SENDS_PENDING` of all
+    // connections, which is free again once the worker has answered the
+    // send, or once the worker is dropped with the send still waiting.
+    let (send_tx, mut send_rx) =
+        mpsc::channel::<(Value, tokio::sync::OwnedSemaphorePermit)>(SENDS_PENDING);
+    control_worker.spawn({
+        let rt = rt.clone();
+        let out_tx = out_tx.clone();
+        let deliveries = work.deliveries.clone();
+        let dispatch_failed = dispatch_failed.clone();
+        async move {
+            while let Some((frame, _place)) = send_rx.recv().await {
+                let sent = dispatch_frame(&rt, &out_tx, id, generation, &deliveries, frame);
+                if let Err(error) = sent.await {
+                    let _ = dispatch_failed.try_send(error);
+                    // The connection closes for this error, and no send it
+                    // read after the one that failed is queued: the worker
+                    // takes no more, and is dropped with the connection and
+                    // with what is left in its lane. It does not end here.
+                    // The session would be told of that as well, and could
+                    // act on it first: it would then go without the close
+                    // frame that tells the peer why.
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    });
     let mut ping_deadline = rt
         .clock
         .now_ms()
@@ -3688,9 +3829,21 @@ async fn drive_session(
                             continue;
                         }
                         if kind == "receipt" {
-                            if receipt_tx.try_send(v).is_err() && !receipt_overflow_logged {
-                                mesh_log("receipt queue full; dropping receipt and keeping link up");
-                                receipt_overflow_logged = true;
+                            if let Err(refused) = receipt_tx.try_send(v) {
+                                // The peer takes it for read all the same,
+                                // once its next ping is answered.
+                                let full = matches!(refused, mpsc::error::TrySendError::Full(_));
+                                count_dropped_receipts(&rt, |dropped| {
+                                    if full {
+                                        dropped.overflow += 1;
+                                    } else {
+                                        dropped.connection_ended += 1;
+                                    }
+                                });
+                                if !receipt_overflow_logged {
+                                    mesh_log("receipt queue full; dropping receipt and keeping link up");
+                                    receipt_overflow_logged = true;
+                                }
                             }
                             continue;
                         }
@@ -3735,18 +3888,28 @@ async fn drive_session(
                         );
                         if slow {
                             let rpc_id = v["id"].clone();
-                            let spawned = engine::spawn_remote_op(&mut work.ops.lock().unwrap(), {
-                                let rt = rt.clone();
-                                let out_tx = out_tx.clone();
-                                let deliveries = work.deliveries.clone();
-                                let dispatch_failed = dispatch_failed.clone();
-                                async move {
-                                    if let Err(error) = dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
-                                        let _ = dispatch_failed.try_send(error);
+                            let taken = if kind == "send" {
+                                // In the order read, behind the sends before
+                                // it, if the sends of all connections leave
+                                // it a place.
+                                work.sends
+                                    .clone()
+                                    .try_acquire_owned()
+                                    .is_ok_and(|place| send_tx.try_send((v, place)).is_ok())
+                            } else {
+                                engine::spawn_remote_op(&mut work.ops.lock().unwrap(), {
+                                    let rt = rt.clone();
+                                    let out_tx = out_tx.clone();
+                                    let deliveries = work.deliveries.clone();
+                                    let dispatch_failed = dispatch_failed.clone();
+                                    async move {
+                                        if let Err(error) = dispatch_frame(&rt, &out_tx, id, generation, &deliveries, v).await {
+                                            let _ = dispatch_failed.try_send(error);
+                                        }
                                     }
-                                }
-                            });
-                            if !spawned && !rpc_id.is_null() && rpc_id.as_str() != Some("") {
+                                })
+                            };
+                            if !taken && !rpc_id.is_null() && rpc_id.as_str() != Some("") {
                                 let reply = json!({
                                     "type": "error",
                                     "id": rpc_id,
@@ -4825,6 +4988,88 @@ fn restamp_mesh_labels(state: &mut State) {
     }
 }
 
+/// Where a test stops the work of a connection until it lets it go on: a
+/// send before it is queued for its target, the worker of the receipt lane
+/// with a receipt in hand. A test has its own thread, and so its own points.
+#[cfg(test)]
+mod held {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use tokio::sync::oneshot;
+
+    type Waiting = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    thread_local! {
+        static POINTS: RefCell<HashMap<String, Waiting>> = RefCell::default();
+    }
+
+    /// What a test keeps of a point it holds.
+    pub(super) struct Held {
+        reached: oneshot::Receiver<()>,
+        go_on: oneshot::Sender<()>,
+    }
+
+    impl Held {
+        /// Wait until the work has got to the point, where it stays.
+        pub(super) async fn reached(&mut self) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut self.reached)
+                .await
+                .expect("the work never got to the point a test holds")
+                .unwrap();
+        }
+
+        /// Whether the work has got to the point once all that can run has
+        /// run. Tokio's clock is stopped for the wait, so the wait ends as
+        /// soon as the work is there, or else when nothing is left to run,
+        /// and not after a time: work that can get to the point is seen
+        /// there in whatever order the tasks ran. Not for a test that
+        /// stops that clock itself, and not before `reached`, which a
+        /// point seen here has no more to tell.
+        pub(super) async fn reached_once_all_else_has_run(&mut self) -> bool {
+            tokio::time::pause();
+            let wait = std::time::Duration::from_millis(1);
+            let reached = tokio::time::timeout(wait, &mut self.reached).await;
+            tokio::time::resume();
+            reached.is_ok()
+        }
+
+        /// Wait until the work that stays at the point is dropped there, as
+        /// the worker of a connection is some time after the connection
+        /// ended. What the work held is dropped with it, before this
+        /// returns to a test on one thread.
+        pub(super) async fn dropped(&mut self) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.go_on.closed())
+                .await
+                .expect("the work that a test holds at a point was never dropped");
+        }
+
+        pub(super) fn release(self) {
+            let _ = self.go_on.send(());
+        }
+    }
+
+    /// Hold the work that gets to `point` next.
+    pub(super) fn hold(point: &str) -> Held {
+        let (arrived, reached) = oneshot::channel();
+        let (go_on, released) = oneshot::channel();
+        POINTS.with(|points| {
+            points
+                .borrow_mut()
+                .insert(point.into(), (arrived, released))
+        });
+        Held { reached, go_on }
+    }
+
+    /// The work is at `point`: it waits here while a test holds the point.
+    pub(super) async fn pass(point: &str) {
+        let waiting = POINTS.with(|points| points.borrow_mut().remove(point));
+        if let Some((arrived, released)) = waiting {
+            let _ = arrived.send(());
+            let _ = released.await;
+        }
+    }
+}
+
 pub(in crate::intercom) async fn handle_mesh_send(
     rt: &Shared,
     id: LinkId,
@@ -4911,6 +5156,8 @@ pub(in crate::intercom) async fn handle_mesh_send(
     if let Err(message) = crate::intercom::check_from_mode(str_field(v, "from_mode")) {
         return error("protocol", &message);
     }
+    #[cfg(test)]
+    held::pass(&format!("send {mid}")).await;
     // MD4 device frames never enter the legacy id-only cache. A partial
     // lifetime is passed to the strict parser so it is rejected uniformly.
     if v.get("created_at_ms").is_some() || v.get("expires_at_ms").is_some() {
@@ -4994,6 +5241,7 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         .await
         .is_err()
         {
+            count_dropped_receipts(rt, |dropped| dropped.native_timeout += 1);
             log_refusal(rt, &format!("{id:?}"), "native receipt forward timed out");
         }
         return;
@@ -5008,6 +5256,7 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
+            count_dropped_receipts(rt, |dropped| dropped.local_write_failed += 1);
             log_refusal(
                 rt,
                 &format!("{id:?}"),
@@ -6858,7 +7107,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_send_ack_timeout_tears_down_its_link() {
-        use super::{drive_session, engine, json, CredentialKind, Direction, MeshWork, Message};
+        use super::{drive_session, json, CredentialKind, Direction, MeshWork, Message};
         use tokio::sync::mpsc;
         let (rt, local, temp) = root_runtime();
         let peer_id = [3; 32];
@@ -6880,10 +7129,7 @@ mod tests {
             presented: vec![],
             tls_kx: String::new(),
         };
-        let work = MeshWork {
-            deliveries: Arc::new(engine::delivery_lanes(&rt)),
-            ops: Mutex::default(),
-        };
+        let work = MeshWork::new(&rt);
         // The initial snapshot fills the writer channel. Keep it full while a
         // slow send produces an RPC reply, and leave the incoming socket open.
         let (out, mut blocked_writer) = mpsc::channel(1);
@@ -6970,10 +7216,7 @@ mod tests {
     }
 
     fn new_work(rt: &Shared) -> Arc<super::MeshWork> {
-        Arc::new(super::MeshWork {
-            deliveries: Arc::new(super::engine::delivery_lanes(rt)),
-            ops: Mutex::default(),
-        })
+        Arc::new(super::MeshWork::new(rt))
     }
 
     fn drive_test_socket(
@@ -7026,7 +7269,31 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<super::Message>,
     ) {
-        let (out, outgoing) = tokio::sync::mpsc::channel(64);
+        drive_test_device(rt, local, work, TEST_PEER, generation, 64, pushes, incoming)
+    }
+
+    /// Run a session on the link of the device `peer` as its connection
+    /// `generation`. Its socket takes `room` frames ahead of the test that
+    /// reads them.
+    #[allow(clippy::too_many_arguments)] // What `drive_session` is given, as a test sets it.
+    fn drive_test_device(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        peer: [u8; 32],
+        generation: u64,
+        room: usize,
+        pushes: super::Pushes,
+        incoming: impl futures_util::Stream<
+                Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>,
+            > + Unpin
+            + Send
+            + 'static,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::Receiver<super::Message>,
+    ) {
+        let (out, outgoing) = tokio::sync::mpsc::channel(room);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
             let admitted = super::super::handshake::Admitted {
@@ -7041,8 +7308,8 @@ mod tests {
             };
             super::drive_session(
                 rt,
-                TEST_LINK,
-                TEST_PEER,
+                LinkId::Mesh(peer),
+                peer,
                 "trusted".into(),
                 generation,
                 local,
@@ -7330,7 +7597,9 @@ mod tests {
         assert!(super::str_field(&delivery.value, "message_id").starts_with("remote-"));
         assert_eq!(delivery.value["body"], "accepted while blocked");
         delivery.written.unwrap().send(Ok(())).unwrap();
-        let super::MeshWork { deliveries, ops } = Arc::try_unwrap(work)
+        let super::MeshWork {
+            deliveries, ops, ..
+        } = Arc::try_unwrap(work)
             .unwrap_or_else(|_| panic!("socket task retained mesh work after teardown"));
         let mut ops = ops.into_inner().unwrap();
         while let Some(result) = ops.join_next().await {
@@ -7348,6 +7617,588 @@ mod tests {
             "accepted delivery work still retains the runtime at fixture cleanup"
         );
         drop(rt);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A runtime whose clock only the test moves: no timer of a connection
+    /// comes due. The test device is linked, as `device_up_as` shows it.
+    fn device_runtime() -> (Shared, Arc<super::LocalIdentity>, std::path::PathBuf) {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock;
+        device_up_as(&rt, 1);
+        (rt, local, temp)
+    }
+
+    /// The test device's link with its connection `generation` in use, as
+    /// that of a device whose messages for local sessions are taken.
+    fn device_up_as(rt: &Shared, generation: u64) {
+        up_as(rt, generation);
+        let mut state = rt.state.lock().unwrap();
+        let link = state.links.get_mut(TEST_LINK);
+        link.mesh_fingerprint = "authenticated-peer".into();
+        link.connection.mesh_root = "authenticated-root".into();
+    }
+
+    /// A message of the test device for the local session `to`. `name` is
+    /// its id, the id of its request, and its body.
+    fn device_send(rt: &Shared, name: &str, to: &str) -> super::Message {
+        let now = rt.clock.now_ms();
+        text(super::json!({
+            "type": "send", "id": name, "message_id": name, "to": to, "body": name,
+            "created_at_ms": now, "expires_at_ms": now + 60_000
+        }))
+    }
+
+    /// The bodies of the next `count` messages a local session is given, in
+    /// the order it is given them.
+    async fn given(
+        session: &mut tokio::sync::mpsc::Receiver<crate::intercom::Push>,
+        count: usize,
+    ) -> Vec<String> {
+        let mut bodies = Vec::new();
+        while bodies.len() < count {
+            let message = tokio::time::timeout(Duration::from_secs(2), session.recv())
+                .await
+                .expect("the session was not given a message")
+                .unwrap();
+            assert_eq!(message.value["type"], "deliver", "{}", message.value);
+            bodies.push(message.value["body"].as_str().unwrap().to_string());
+            message.written.unwrap().send(Ok(())).unwrap();
+        }
+        bodies
+    }
+
+    /// Wait until the connection has read all it was fed so far: it answers
+    /// this ping after that. What it does with a frame as it reads it is
+    /// done by then, such as putting a send or a receipt in its lane. Work
+    /// it left to a worker or a task of its own may not have run.
+    async fn read_so_far(
+        feed: &tokio::sync::mpsc::UnboundedSender<super::Message>,
+        out: &mut tokio::sync::mpsc::Receiver<super::Message>,
+        mark: &str,
+    ) {
+        feed.send(super::Message::Ping(mark.as_bytes().to_vec().into()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = out.recv().await.expect("the connection ended");
+                if matches!(&frame, super::Message::Pong(payload) if payload.as_ref() == mark.as_bytes())
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the connection answered no ping");
+    }
+
+    // Regression: each send was a task of its own up to the queue of its
+    // target, so one that was slower on the way was overtaken by the next.
+    #[tokio::test]
+    async fn sends_for_one_session_are_queued_in_the_order_their_connection_read_them() {
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        // The first send stops short of the queue of its target. So would
+        // the second, if it got that far.
+        let mut first = super::held::hold("send first");
+        let mut second = super::held::hold("send second");
+        feed.send(device_send(&rt, "first", "pi/target")).unwrap();
+        first.reached().await;
+        feed.send(device_send(&rt, "second", "pi/target")).unwrap();
+        read_so_far(&feed, &mut out, "after second").await;
+        // The second is read, and goes no further while the first is on
+        // its way.
+        assert!(
+            !second.reached_once_all_else_has_run().await,
+            "a send got as far as the queue of its target ahead of one read before it"
+        );
+        first.release();
+        second.reached().await;
+        second.release();
+        assert_eq!(given(&mut session, 2).await, ["first", "second"]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_for_two_sessions_on_one_connection_each_keep_their_order() {
+        let (rt, local, temp) = device_runtime();
+        let mut one = add_session(&rt, "pi/one");
+        let mut two = add_session(&rt, "pi/two");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        let mut first = super::held::hold("send one-a");
+        let mut later = super::held::hold("send one-b");
+        feed.send(device_send(&rt, "one-a", "pi/one")).unwrap();
+        first.reached().await;
+        for (name, to) in [
+            ("two-a", "pi/two"),
+            ("one-b", "pi/one"),
+            ("two-b", "pi/two"),
+        ] {
+            feed.send(device_send(&rt, name, to)).unwrap();
+        }
+        read_so_far(&feed, &mut out, "after two-b").await;
+        // The session's second send is read, and goes no further while its
+        // first is on its way.
+        assert!(
+            !later.reached_once_all_else_has_run().await,
+            "a send got as far as the queue of its target ahead of one read before it"
+        );
+        first.release();
+        later.reached().await;
+        later.release();
+        assert_eq!(given(&mut one, 2).await, ["one-a", "one-b"]);
+        assert_eq!(given(&mut two, 2).await, ["two-a", "two-b"]);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_send_that_finds_the_send_lane_full_is_refused_and_the_others_keep_their_order() {
+        use super::{json, SENDS_PENDING};
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        // The worker stops at the first send, and the lane fills behind it.
+        // The send with the worker has a place as those in the lane have.
+        let mut first = super::held::hold("send first");
+        feed.send(device_send(&rt, "first", "pi/target")).unwrap();
+        first.reached().await;
+        let queued: Vec<String> = (1..SENDS_PENDING).map(|n| format!("queued-{n}")).collect();
+        for name in &queued {
+            feed.send(device_send(&rt, name, "pi/target")).unwrap();
+        }
+        feed.send(device_send(&rt, "one-too-many", "pi/target"))
+            .unwrap();
+        // The connection is still read, and its other requests are served.
+        feed.send(text(json!({"type":"status","id":"asked"})))
+            .unwrap();
+        let refused = socket_text_until(&mut out, |v| v["id"] == "one-too-many").await;
+        assert_eq!(
+            (refused["type"].as_str(), refused["code"].as_str()),
+            (Some("error"), Some("unavailable")),
+            "{refused}"
+        );
+        let status = socket_text_until(&mut out, |v| v["id"] == "asked").await;
+        assert_eq!(status["type"], "status", "{status}");
+        first.release();
+        // The lane has room again once the last send in it is answered.
+        let last = queued.last().unwrap().clone();
+        let answered = socket_text_until(&mut out, |v| v["id"] == last.as_str()).await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        feed.send(device_send(&rt, "after", "pi/target")).unwrap();
+        // What the connection writes meanwhile is read: it stops at a
+        // socket that takes no more.
+        let bodies = tokio::select! {
+            bodies = given(&mut session, SENDS_PENDING + 1) => bodies,
+            _ = async { while out.recv().await.is_some() {} } => panic!("the connection ended"),
+        };
+        let mut expected = vec!["first".to_string()];
+        expected.extend(queued);
+        expected.push("after".into());
+        assert_eq!(bodies, expected);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    const OTHER_PEER: [u8; 32] = [8; 32];
+    const OTHER_LINK: LinkId = LinkId::Mesh(OTHER_PEER);
+
+    /// A second device, linked as `device_up_as` links the test device.
+    fn other_device_up(rt: &Shared) {
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.force_up(OTHER_PEER, OTHER_LINK);
+        let link = state.links.insert(OTHER_LINK);
+        link.connection.generation = 1;
+        link.connection.peer_not_after = u64::MAX;
+        link.mesh_raw_name = "other".into();
+        link.mesh_label = "other".into();
+        link.mesh_fingerprint = "other-peer".into();
+        link.connection.mesh_root = "authenticated-root".into();
+    }
+
+    /// The test device and a second one, each on a connection of its own,
+    /// with the work of one daemon. The test device has sent all the sends
+    /// there is room for: its worker stops at `first`, and the others, whose
+    /// names are returned, wait behind it.
+    #[allow(clippy::type_complexity)] // Two test sockets, as `drive_test_socket` gives each.
+    async fn two_devices_and_no_room_for_a_send(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: &Arc<super::MeshWork>,
+    ) -> (
+        super::held::Held,
+        Vec<String>,
+        [(
+            tokio::sync::mpsc::UnboundedSender<super::Message>,
+            tokio::task::JoinHandle<()>,
+            tokio::sync::mpsc::Receiver<super::Message>,
+        ); 2],
+    ) {
+        other_device_up(rt);
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(rt, local.clone(), work.clone(), incoming);
+        let (other_feed, incoming) = frame_feed();
+        let (other, other_out) = drive_test_device(
+            rt,
+            local,
+            work.clone(),
+            OTHER_PEER,
+            1,
+            64,
+            super::pushes(),
+            incoming,
+        );
+        let mut first = super::held::hold("send first");
+        feed.send(device_send(rt, "first", "pi/target")).unwrap();
+        first.reached().await;
+        let queued: Vec<String> = (1..super::SENDS_PENDING)
+            .map(|n| format!("queued-{n}"))
+            .collect();
+        for name in &queued {
+            feed.send(device_send(rt, name, "pi/target")).unwrap();
+        }
+        read_so_far(&feed, &mut out, "all read").await;
+        (
+            first,
+            queued,
+            [(feed, task, out), (other_feed, other, other_out)],
+        )
+    }
+
+    /// The answer to a send that found no room.
+    fn assert_no_room(refused: &super::Value) {
+        assert_eq!(
+            (refused["type"].as_str(), refused["code"].as_str()),
+            (Some("error"), Some("unavailable")),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["message"], "mesh operation capacity reached; retry later",
+            "{refused}"
+        );
+    }
+
+    // Regression: each connection had room of its own for the sends it read,
+    // so what waited was bounded per connection and not for the daemon.
+    #[tokio::test]
+    async fn the_sends_waiting_on_all_connections_share_one_bound() {
+        use super::{json, SENDS_PENDING};
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (first, queued, [(_feed, task, mut out), (other_feed, other, mut other_out)]) =
+            two_devices_and_no_room_for_a_send(&rt, local, &work).await;
+        other_feed
+            .send(device_send(&rt, "refused", "pi/target"))
+            .unwrap();
+        // The connection is still read, and its other requests are served.
+        other_feed
+            .send(text(json!({"type":"status","id":"asked"})))
+            .unwrap();
+        let refused = socket_text_until(&mut other_out, |v| v["id"] == "refused").await;
+        assert_no_room(&refused);
+        let status = socket_text_until(&mut other_out, |v| v["id"] == "asked").await;
+        assert_eq!(status["type"], "status", "{status}");
+        first.release();
+        // There is room again once the sends that had it are answered.
+        let last = queued.last().unwrap().clone();
+        let answered = socket_text_until(&mut out, |v| v["id"] == last.as_str()).await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        other_feed
+            .send(device_send(&rt, "admitted", "pi/target"))
+            .unwrap();
+        let answered = socket_text_until(&mut other_out, |v| v["id"] == "admitted").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        // What the first connection writes meanwhile is read: it stops at a
+        // socket that takes no more.
+        let bodies = tokio::select! {
+            bodies = given(&mut session, SENDS_PENDING + 1) => bodies,
+            _ = async { while out.recv().await.is_some() {} } => panic!("the connection ended"),
+        };
+        let mut expected = vec!["first".to_string()];
+        expected.extend(queued);
+        expected.push("admitted".into());
+        assert_eq!(bodies, expected);
+        for task in [task, other] {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sends_a_connection_ends_with_leave_their_room_to_the_other_connections() {
+        use super::SENDS_PENDING;
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (_first, _queued, [(feed, task, _out), (other_feed, other, mut other_out)]) =
+            two_devices_and_no_room_for_a_send(&rt, local, &work).await;
+        other_feed
+            .send(device_send(&rt, "refused", "pi/target"))
+            .unwrap();
+        let refused = socket_text_until(&mut other_out, |v| v["id"] == "refused").await;
+        assert_no_room(&refused);
+        // The first connection ends with none of its sends answered.
+        feed.send(super::Message::Close(None)).unwrap();
+        task.await.unwrap();
+        // Its worker is dropped after it, and the sends it had with it.
+        let all = tokio::time::timeout(
+            Duration::from_secs(2),
+            work.sends.acquire_many(SENDS_PENDING as u32),
+        )
+        .await
+        .expect("a connection that ended kept the room of its sends")
+        .unwrap();
+        drop(all);
+        other_feed
+            .send(device_send(&rt, "admitted", "pi/target"))
+            .unwrap();
+        let answered = socket_text_until(&mut other_out, |v| v["id"] == "admitted").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        assert_eq!(given(&mut session, 1).await, ["admitted"]);
+        other.abort();
+        assert!(other.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The device connects again as `generation`, after the connection it
+    /// had ended, and sends `after` to `pi/target`. What that session is
+    /// given next is returned: `after`, unless a send of the ended
+    /// connection was queued for the session and not given to it yet.
+    async fn next_given_after_reconnect(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        session: &mut tokio::sync::mpsc::Receiver<crate::intercom::Push>,
+    ) -> Vec<String> {
+        device_up_as(rt, generation);
+        let (feed, incoming) = frame_feed();
+        let (next, mut out) = drive_test_generation(rt, local, work, generation, incoming);
+        feed.send(device_send(rt, "after", "pi/target")).unwrap();
+        let answered = socket_text_until(&mut out, |v| v["id"] == "after").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        let bodies = given(session, 1).await;
+        next.abort();
+        assert!(next.await.unwrap_err().is_cancelled());
+        bodies
+    }
+
+    // Regression: the worker told the connection of the send that failed and
+    // took the next from its lane. That one was queued for its target and
+    // answered before the connection closed.
+    #[tokio::test]
+    async fn a_send_read_after_one_that_closes_the_connection_is_not_queued() {
+        use super::json;
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local.clone(), work.clone(), incoming);
+        // The worker stops at a first send. Two wait behind it in the lane
+        // before it goes on: one with no message id, then a valid one.
+        let mut first = super::held::hold("send first");
+        feed.send(device_send(&rt, "first", "pi/target")).unwrap();
+        first.reached().await;
+        feed.send(text(
+            json!({"type":"send","id":"bad","to":"pi/target","body":"bad"}),
+        ))
+        .unwrap();
+        feed.send(device_send(&rt, "good", "pi/target")).unwrap();
+        read_so_far(&feed, &mut out, "both read").await;
+        first.release();
+        // All the connection writes from here on, up to the frame it closes
+        // with.
+        let mut written = Vec::new();
+        let close = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match out.recv().await {
+                    Some(super::Message::Text(payload)) => {
+                        written.push(serde_json::from_str::<super::Value>(&payload).unwrap())
+                    }
+                    Some(super::Message::Close(close)) => break close,
+                    Some(_) => {}
+                    None => panic!("the connection ended with no close frame"),
+                }
+            }
+        })
+        .await
+        .expect("the send that failed left the connection open");
+        assert!(
+            matches!(&close, Some(frame) if u16::from(frame.code) == 1002),
+            "a protocol error must close with 1002, got {close:?}"
+        );
+        let failed = written.iter().find(|v| v["id"] == "bad");
+        assert_eq!(
+            failed.map(|v| v["code"].as_str()),
+            Some(Some("protocol")),
+            "{written:?}"
+        );
+        task.await.unwrap();
+        assert!(!rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        assert_eq!(given(&mut session, 1).await, ["first"]);
+        // The send read after the one that failed got no answer, and was
+        // not queued for the session: a later one is what the session is
+        // given next.
+        let answers: Vec<&super::Value> = written.iter().filter(|v| v["id"] == "good").collect();
+        let next = next_given_after_reconnect(&rt, local, work, 2, &mut session).await;
+        assert_eq!(
+            (answers, next),
+            (Vec::new(), vec!["after".to_string()]),
+            "a send was taken up after the one that closed its connection"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    // The same when the answer to a send is not written in time: the
+    // connection closes for that too.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_read_after_one_whose_answer_was_not_written_is_not_queued() {
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (feed, incoming) = frame_feed();
+        // The socket takes the first snapshot, and nothing while that is
+        // not read: no answer is written.
+        let (task, mut out) = drive_test_device(
+            &rt,
+            local.clone(),
+            work.clone(),
+            TEST_PEER,
+            1,
+            1,
+            super::pushes(),
+            incoming,
+        );
+        feed.send(device_send(&rt, "unanswered", "pi/target"))
+            .unwrap();
+        feed.send(device_send(&rt, "good", "pi/target")).unwrap();
+        assert_eq!(given(&mut session, 1).await, ["unanswered"]);
+        // The time to write the answer in passes, as time does on a paused
+        // clock: once nothing else is left to do, and so with the second
+        // send read. Then the socket has room for the frame that closes it.
+        tokio::time::sleep(super::WRITE_TIMEOUT + Duration::from_millis(20)).await;
+        let snapshot = out.try_recv().unwrap();
+        assert!(snapshot.to_text().unwrap().contains("snapshot"));
+        let close = tokio::time::timeout(Duration::from_millis(500), out.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            matches!(&close, Some(super::Message::Close(Some(frame))) if u16::from(frame.code) == 1011),
+            "an answer not written in time must close with 1011, got {close:?}"
+        );
+        task.await.unwrap();
+        tokio::time::resume();
+        assert_eq!(
+            next_given_after_reconnect(&rt, local, work, 2, &mut session).await,
+            ["after"],
+            "a send was taken up after the one that closed its connection"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Nothing orders the sends of a replaced connection against those of
+    /// the one in use: each is queued when it gets to the queue. The send of
+    /// the replaced connection waits here before the last look at its
+    /// connection, which is still read then, so it is taken.
+    #[tokio::test]
+    async fn sends_of_a_replaced_connection_and_of_the_one_in_use_are_queued_as_each_gets_to_the_queue(
+    ) {
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (old_feed, incoming) = frame_feed();
+        let (old, mut old_out) = drive_test_socket(&rt, local.clone(), work.clone(), incoming);
+        let mut pending = super::held::hold("send old");
+        old_feed.send(device_send(&rt, "old", "pi/target")).unwrap();
+        pending.reached().await;
+        // What admission does when the device's next connection wins: that
+        // one is in use, and the first is read until it closes.
+        {
+            let mut state = rt.state.lock().unwrap();
+            super::supersede(&mut state, TEST_LINK);
+            state.links.get_mut(TEST_LINK).connection.generation = 2;
+            state.mesh.arbitration.insert(
+                TEST_PEER,
+                super::Arbitration {
+                    generation: 2,
+                    direction: super::Direction::Inbound,
+                    started_ms: 0,
+                    id: TEST_LINK,
+                },
+            );
+        }
+        let (feed, incoming) = frame_feed();
+        let (new, mut out) = drive_test_generation(&rt, local, work, 2, incoming);
+        feed.send(device_send(&rt, "new", "pi/target")).unwrap();
+        let answered = socket_text_until(&mut out, |v| v["id"] == "new").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        assert_eq!(
+            given(&mut session, 1).await,
+            ["new"],
+            "a send of the connection in use waited for one of the replaced connection"
+        );
+        // The replaced connection is still read, so its send is taken once
+        // it gets to the queue: behind the one that got there before it.
+        pending.release();
+        let answered = socket_text_until(&mut old_out, |v| v["id"] == "old").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        assert_eq!(given(&mut session, 1).await, ["old"]);
+        for task in [old, new] {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The send waits before the last look at its connection, and its worker
+    /// is dropped there when the connection ends: on the one thread of this
+    /// test, nothing runs between the two. A connection that ends after that
+    /// look and before the push is not what this shows; such a send is
+    /// still queued.
+    #[tokio::test]
+    async fn a_send_whose_connection_ended_before_it_was_last_looked_at_is_not_queued() {
+        let (rt, local, temp) = device_runtime();
+        let mut session = add_session(&rt, "pi/target");
+        let work = new_work(&rt);
+        let (old_feed, incoming) = frame_feed();
+        let (old, _old_out) = drive_test_socket(&rt, local.clone(), work.clone(), incoming);
+        let mut pending = super::held::hold("send old");
+        old_feed.send(device_send(&rt, "old", "pi/target")).unwrap();
+        pending.reached().await;
+        // The connection ends, and the device connects again.
+        old_feed.send(super::Message::Close(None)).unwrap();
+        old.await.unwrap();
+        device_up_as(&rt, 2);
+        let (feed, incoming) = frame_feed();
+        let (new, mut out) = drive_test_generation(&rt, local, work, 2, incoming);
+        feed.send(device_send(&rt, "new", "pi/target")).unwrap();
+        let answered = socket_text_until(&mut out, |v| v["id"] == "new").await;
+        assert_eq!(answered["status"], "accepted", "{answered}");
+        assert_eq!(
+            given(&mut session, 1).await,
+            ["new"],
+            "a send of the next connection waited for one of the connection that ended"
+        );
+        // The send that the ended connection had not queued is let go. It
+        // is the session's next message if it is queued at all.
+        pending.release();
+        feed.send(device_send(&rt, "newer", "pi/target")).unwrap();
+        assert_eq!(given(&mut session, 1).await, ["newer"]);
+        new.abort();
+        assert!(new.await.unwrap_err().is_cancelled());
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -7443,8 +8294,260 @@ mod tests {
                     pushed.written.unwrap().send(result).unwrap();
                 }
             );
-            assert_eq!(rt.state.lock().unwrap().messages["mid"].status, expected);
+            let state = rt.state.lock().unwrap();
+            assert_eq!(state.messages["mid"].status, expected);
+            // The write that failed is counted, and the one that did not is not.
+            assert_eq!(
+                state.mesh.report()["receiptsDropped"],
+                dropped_receipts(&[("localWriteFailed", 1)])
+            );
         }
+    }
+
+    /// What the status report says of the receipts this machine read off a
+    /// mesh connection and did not pass on: none, but `counted` by cause.
+    fn dropped_receipts(counted: &[(&str, u64)]) -> super::Value {
+        let mut dropped = super::json!({
+            "overflow": 0, "connectionEnded": 0, "nativeTimeout": 0, "localWriteFailed": 0
+        });
+        for (cause, count) in counted {
+            dropped[*cause] = super::json!(count);
+        }
+        dropped
+    }
+
+    /// That part of the status report of `rt`.
+    async fn reported_dropped_receipts(rt: &Shared) -> super::Value {
+        rt.status_report().await["mesh"]["receiptsDropped"].clone()
+    }
+
+    /// A message `origin` sent to `pi/target` on the test device.
+    fn sent_to_device(rt: &Shared, origin: &str) {
+        let mut state = rt.state.lock().unwrap();
+        state
+            .admit("mid", origin, "pi/target", true, rt.clock.now_ms())
+            .unwrap();
+        state.messages.get_mut("mid").unwrap().outbound_link = Some(TEST_LINK);
+    }
+
+    /// What the test device tells of that message.
+    fn receipt_of_device(status: &str) -> super::Message {
+        text(super::json!({
+            "type": "receipt", "message_id": "mid", "from": "pi/target", "status": status
+        }))
+    }
+
+    #[tokio::test]
+    async fn receipts_that_find_the_receipt_lane_full_are_counted_in_the_status_report() {
+        let (rt, local, temp) = device_runtime();
+        sent_to_device(&rt, "codex/sender");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        // The worker stops with the first receipt in hand, and the lane
+        // fills behind it. Three more find it full.
+        let mut first = super::held::hold("receipt");
+        feed.send(receipt_of_device("delivered")).unwrap();
+        first.reached().await;
+        for _ in 0..super::RECEIPT_LANE + 3 {
+            feed.send(receipt_of_device("delivered")).unwrap();
+        }
+        // The device is told that all of them were read.
+        read_so_far(&feed, &mut out, "after the burst").await;
+        assert_eq!(
+            reported_dropped_receipts(&rt).await,
+            dropped_receipts(&[("overflow", 3)])
+        );
+        assert!(rt.state.lock().unwrap().mesh.peer_up(&TEST_PEER));
+        first.release();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipts_that_are_passed_on_are_not_counted_as_dropped() {
+        let (rt, local, temp) = device_runtime();
+        let mut sender = add_session(&rt, "pi/sender");
+        sent_to_device(&rt, "pi/sender");
+        let (feed, incoming) = frame_feed();
+        let (task, _out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        for status in ["delivered", "read"] {
+            feed.send(receipt_of_device(status)).unwrap();
+            let passed_on = tokio::time::timeout(Duration::from_secs(2), sender.recv())
+                .await
+                .expect("the sender's session was not given the receipt")
+                .unwrap();
+            assert_eq!(passed_on.value["status"], status);
+            passed_on.written.unwrap().send(Ok(())).unwrap();
+        }
+        // The connection ends with nothing left in its lane.
+        feed.send(super::Message::Close(None)).unwrap();
+        task.await.unwrap();
+        assert_eq!(rt.state.lock().unwrap().messages["mid"].status, "read");
+        assert_eq!(reported_dropped_receipts(&rt).await, dropped_receipts(&[]));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipts_left_in_the_lane_of_a_connection_that_ends_are_counted_in_the_status_report()
+    {
+        let (rt, local, temp) = device_runtime();
+        sent_to_device(&rt, "codex/sender");
+        let (feed, incoming) = frame_feed();
+        let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
+        // The worker stops with the first receipt in hand, and four wait
+        // in the lane behind it.
+        let mut first = super::held::hold("receipt");
+        for _ in 0..5 {
+            feed.send(receipt_of_device("delivered")).unwrap();
+        }
+        first.reached().await;
+        // The device is told that they were read, and its connection ends.
+        read_so_far(&feed, &mut out, "after the receipts").await;
+        feed.send(super::Message::Close(None)).unwrap();
+        task.await.unwrap();
+        // The worker is dropped after its connection, and what it held is
+        // counted then.
+        first.dropped().await;
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+            dropped_receipts(&[("connectionEnded", 5)])
+        );
+        assert_eq!(
+            reported_dropped_receipts(&rt).await,
+            dropped_receipts(&[("connectionEnded", 5)])
+        );
+        assert_eq!(
+            rt.state.lock().unwrap().messages["mid"].status,
+            "accepted",
+            "a receipt of the ended connection was passed on"
+        );
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    // The wait for the sender's session is on tokio's clock: paused, it
+    // moves on only when nothing else is left to do.
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_that_a_pi_senders_session_does_not_confirm_in_time_is_counted() {
+        use super::json;
+        let rt = runtime();
+        // A Pi session that takes the receipt and never says it wrote it.
+        let _stalled = add_session(&rt, "pi/sender");
+        {
+            let mut state = rt.state.lock().unwrap();
+            state
+                .admit("to-pi", "pi/sender", "pi/target", true, rt.clock.now_ms())
+                .unwrap();
+            state.messages.get_mut("to-pi").unwrap().outbound_link = Some(TEST_LINK);
+        }
+        let receipt = json!({"message_id":"to-pi","from":"pi/target","status":"read"});
+        super::handle_mesh_receipt(&rt, TEST_LINK, &receipt).await;
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+            dropped_receipts(&[("localWriteFailed", 1)])
+        );
+    }
+
+    /// What is kept of the message `to-claude` for passing its status on:
+    /// the status, whether the session of its sender is still owed it,
+    /// whether it is being passed on now, and when it is next due.
+    #[cfg(unix)]
+    fn owed_to_claude(rt: &Shared) -> (String, bool, bool, u64) {
+        let state = rt.state.lock().unwrap();
+        let delivery = &state.messages["to-claude"];
+        (
+            delivery.status.clone(),
+            state.active("to-claude"),
+            delivery.forwarding,
+            delivery.retry_at,
+        )
+    }
+
+    // A receipt for a Claude sender goes the way it does outside tests. The
+    // message is recorded as a send of the session's own to another device
+    // is: no link to answer on, and no reply address, which a send through
+    // the MCP tool or the CLI does not bring. `delivered` is a status the
+    // adapter writes to the session. For that it needs the reply alias of
+    // the target, and it waits up to 2 s for the aliases to come up: here
+    // they never do, and the wait outlasts the second a receipt is given.
+    // The write to the session's socket is not reached. A stall of that
+    // write is not staged: the adapter opens a connection for each frame,
+    // and a local socket takes a frame this small whether it is read or
+    // not.
+    //
+    // The waits of the adapter are on tokio's clock: paused, it moves on
+    // only when nothing else is left to do. The retry is due on the clock
+    // of the runtime, which only the test moves.
+    //
+    // The adapter exists on Unix only. Elsewhere it refuses the receipt at
+    // once, which is not a wait that runs out, so nothing is counted.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_that_the_adapter_of_a_claude_sender_does_not_write_in_time_is_counted_and_passed_on_again(
+    ) {
+        use super::json;
+        // What the paused clock of tokio does with a wait: it ends once all
+        // that can run has run.
+        async fn all_else_has_run() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut rt = runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock;
+        let sent_at = rt.clock.now_ms();
+        {
+            let mut state = rt.state.lock().unwrap();
+            state
+                .admit("to-claude", "claude/sender", "pi/target", true, sent_at)
+                .unwrap();
+            let delivery = state.messages.get_mut("to-claude").unwrap();
+            delivery.outbound_link = Some(TEST_LINK);
+            delivery.origin_endpoint = Some(json!({"id":"claude/sender","harness":"claude"}));
+            assert!(
+                delivery.remote_native && delivery.reply_link.is_none(),
+                "not what a send of a Claude session to another device is recorded as"
+            );
+        }
+        let receipt = json!({"message_id":"to-claude","from":"pi/target","status":"delivered"});
+        super::handle_mesh_receipt(&rt, TEST_LINK, &receipt).await;
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+            dropped_receipts(&[("nativeTimeout", 1)])
+        );
+        // The session is still owed the status, and it is due again in a
+        // second.
+        assert_eq!(
+            owed_to_claude(&rt),
+            ("delivered".to_string(), true, false, sent_at + 1_000)
+        );
+        let maintenance = tokio::spawn({
+            let rt = rt.clone();
+            async move { rt.maintenance().await }
+        });
+        all_else_has_run().await;
+        assert!(
+            !owed_to_claude(&rt).2,
+            "the status was passed on again before it was due"
+        );
+        // That second passes. Maintenance hands the status to the adapter
+        // again, which waits for the reply alias as before.
+        rt.clock.manual().unwrap().advance(1_000);
+        all_else_has_run().await;
+        assert_eq!(
+            owed_to_claude(&rt),
+            ("delivered".to_string(), true, true, sent_at + 1_000),
+            "maintenance did not pass on again a status the adapter was late with"
+        );
+        // The adapter gives up its wait, and the status is due once more,
+        // later than the first time.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            owed_to_claude(&rt),
+            ("delivered".to_string(), true, false, sent_at + 3_000)
+        );
+        rt.closing.send_replace(true);
+        maintenance.await.unwrap();
     }
 
     #[tokio::test]

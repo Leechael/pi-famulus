@@ -10,7 +10,7 @@ pi-famulus reads `~/.pi/agent/pi-famulus/config.json`. The directory can be move
                 "hardTimeoutMs": 0, "stallMs": 300000,
                 "stallRetries": 1, "stallRetryDelayMs": 5000,
                 "decisionTimeoutMs": 600000,
-                
+
                 "piCommand": null, "idleMinMs": 120000, "idleGraceMs": 15000, "idleMaxMs": 3600000 },
   "maxWarmAgents": 4
 }
@@ -89,6 +89,10 @@ See the [two-step LAN walkthrough](cli.md#two-step-lan-walkthrough) for mesh enr
 A webhook is a separate plaintext exception. A manager advertises it to the relay only if that endpoint sets `relayPlaintext = true`, and the relay server must also allow plaintext endpoints (`plaintext_endpoints`). Use the exact `webhook/<name>@<owner-device-fingerprint>` to send through the relay. The relay can read the body and hold it in an inbox until the owner claims it or the item expires; the webhook URL and secret stay with the owner. `queued` with `authority: "relay"` means the relay accepted the item into its inbox, not that the webhook received a POST. A timeout or uncertain HTTP outcome remains unsigned `unknown`; it is not proof that nothing was sent. `last_hop: "unencrypted"` identifies the hop outside end-to-end protection, even when the POST uses HTTPS. The opt-in does not change local or direct mesh webhook behavior.
 
 `pi-famulus mesh status --json` and `pi-famulus status --tools --json` report the relay connection state, failure reason, and retry time separately from mesh. A malformed relay setting, a missing Member, or a pin mismatch does not disable the local bridge. If the persisted ingress clock advanced by more than five minutes in one step, status reports the largest observed delta as `ingress_floor_forward_jump_ms`.
+
+Message order is kept only in two narrow places. The sends that one mesh connection reads are queued for their target in the order that connection read them; nothing orders them against sends read from another connection of the same device, such as the one that replaces it after a reconnect. The relay scans the messages it may deliver to a device at that moment in the order it admitted them; a message for a paused session, or one that policy holds back, is passed over, and later ones go out first. Nothing orders a message that went through the relay against one that went over a direct mesh link: each message picks its route when it is sent, so one that waited at the relay while its target was unreachable can arrive after a later one that was sent directly. A message that the relay delivers again after a dropped connection can also arrive after newer ones; the recipient drops the copy if it already has the message. A sender that needs two messages taken in a fixed order should wait until the first is reported `delivered` or `read` before it sends the second.
+
+On a machine that is in a mesh, `pi-famulus status --tools --json` counts under `mesh.receiptsDropped` the receipts that this machine read from a mesh connection and did not pass on to the session that sent the message, since the daemon started. `overflow`: the connection had more than 320 receipts waiting. `connectionEnded`: the connection ended with the receipt still waiting. `nativeTimeout`: the Claude session that sent the message did not take the receipt within a second; a final status is passed on again later. `localWriteFailed`: the write to the Pi session that sent the message failed or was not confirmed within a second, which includes a session that has exited. The device that wrote such a receipt does not write it again once its connection has confirmed reading it, so a count above zero means that a sender may never be shown that status of its message.
 
 ## Environment variables
 
