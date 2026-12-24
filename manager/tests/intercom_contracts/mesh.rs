@@ -6925,6 +6925,60 @@ fn offline_device_name(fixture: &Fixture) -> String {
     status["name"].as_str().unwrap_or_default().to_string()
 }
 
+/// Names that no device may have, each with what the command says about it.
+fn unusable_names() -> [(String, &'static str); 4] {
+    let breaks = "device name must not contain control characters or line breaks";
+    [
+        ("n".repeat(256), "device name must be at most 255 bytes long"),
+        ("two\nlines".into(), breaks),
+        ("clear\u{1b}[2K".into(), breaks),
+        ("next\u{2028}line".into(), breaks),
+    ]
+}
+
+#[test]
+fn mesh_init_and_join_refuse_a_name_no_device_may_have() {
+    let root = Fixture::new();
+    fs::create_dir_all(root.root.join("state")).unwrap();
+    for (name, refusal) in unusable_names() {
+        let (ok, stdout, stderr) = run_cli(&root, &["mesh", "init", "--name", &name]);
+        assert!(!ok && stdout.is_empty(), "{name:?}: stdout {stdout:?} stderr {stderr}");
+        assert!(stderr.contains(refusal), "{name:?}: {stderr}");
+        assert!(!root.root.join("state/mesh").exists(), "{name:?} left a mesh identity behind");
+    }
+    // The longest name is taken as it is written.
+    let longest = "n".repeat(255);
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "init", "--name", &longest]);
+    assert!(ok, "{stderr}");
+    assert_eq!(ready_mesh(&root).name, longest);
+
+    let (ok, token, stderr) = run_cli(&root, &["mesh", "invite"]);
+    assert!(ok, "{stderr}");
+    let member = Fixture::new();
+    fs::create_dir_all(member.root.join("state")).unwrap();
+    for (name, refusal) in unusable_names() {
+        let (ok, stdout, stderr) =
+            run_cli(&member, &["mesh", "join", token.trim(), "--name", &name]);
+        assert!(!ok && stdout.is_empty(), "{name:?}: stdout {stdout:?} stderr {stderr}");
+        assert!(stderr.contains(refusal), "{name:?}: {stderr}");
+        assert!(!member.root.join("state/mesh").exists(), "{name:?} left a mesh identity behind");
+    }
+    let (ok, _, stderr) = run_cli(&member, &["mesh", "join", token.trim(), "--name", &longest]);
+    assert!(ok, "{stderr}");
+    assert_eq!(ready_mesh(&member).name, longest);
+
+    // `messaging.name` is held to the same when it is the name.
+    let configured = Fixture::new();
+    let path = configured.root.join("client.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(path, text.replace("name = 'fixture-host'", &format!("name = '{}'", "c".repeat(256)))).unwrap();
+    fs::create_dir_all(configured.root.join("state")).unwrap();
+    let (ok, stdout, stderr) = run_cli(&configured, &["mesh", "init"]);
+    assert!(!ok && stdout.is_empty(), "stdout {stdout:?} stderr {stderr}");
+    assert!(stderr.contains("device name must be at most 255 bytes long"), "{stderr}");
+    assert!(!configured.root.join("state/mesh").exists());
+}
+
 #[test]
 fn a_device_named_after_its_host_drops_a_trailing_dot_local() {
     let host = |name: &'static str| [("PI_FAMULUS_TEST_HOSTNAME", name)];
@@ -7017,6 +7071,58 @@ fn a_listed_device_name_cannot_forge_or_hide_a_line() {
     let listed = format!("ghost[1A[2Kpi-famulus: nothing fits ({})", &forger.1[..12]);
     assert!(stderr.contains(&listed), "{stderr:?}");
     assert!(stderr.contains(&format!("({})", &other[..12])), "{stderr:?}");
+}
+
+/// A device the root turns away after its `mesh join` has reported success
+/// is told nothing. The root's log says which device it was and why.
+#[test]
+fn the_root_logs_which_device_it_did_not_admit_and_why() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let gate = root.root.join("admit.gate");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_ADMIT_GATE", &gate.to_string_lossy())]);
+    let addr = wait_listening(&root);
+    // The invite is good for an hour, and for the five minutes by which two
+    // clocks may differ. It runs out after the handshake and before the root
+    // admits the device.
+    let rt = mesh_rt();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let later = json!({"type":"clock_advance","ms":3_900_000});
+    super::common::clock_request(&root.root.join("manager"), later);
+    fs::write(&gate, b"go").unwrap();
+    assert!(closed(&rt, &mut link), "the root kept the connection");
+    let line = format!("root refused mesh admission of {}: invite has expired", device_fp(&leaf));
+    assert!(root.manager_log().contains(&line), "{}", root.manager_log());
+}
+
+/// A device the root has not admitted can leave and join again with the
+/// invite it used, under another name.
+#[test]
+fn a_device_not_yet_admitted_joins_again_with_the_same_invite() {
+    use pi_famulus::intercom::mesh::identity::RootAuthority;
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    fs::create_dir_all(leaf.root.join("state")).unwrap();
+    let token = invite(&mesh_home(&root), Some("1h"), false, 0).unwrap().stdout;
+    join(&mesh_home(&leaf), &token, Some("leaf"), 0).unwrap();
+    leave(&mesh_home(&leaf), true, false, false).unwrap();
+    join(&mesh_home(&leaf), &token, Some("twig"), 0).unwrap();
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    leaf.start();
+    wait_member(&leaf);
+    let members = RootAuthority::load(&root.root.join("state/mesh")).unwrap().list();
+    let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
+    assert_eq!(names, ["atlas", "twig"]);
 }
 
 #[test]

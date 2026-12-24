@@ -1397,7 +1397,11 @@ async fn admit(
         match authorize_at_root(rt, local, &admitted).await {
             Ok(first_member) => first_member,
             Err(error) => {
-                mesh_log(&format!("root refused mesh admission: {error}"));
+                // The device is told nothing, and one that joined with an
+                // invite has reported success by now: this line is where the
+                // reason can be found.
+                let refused = fingerprint(&admitted.peer_spki);
+                mesh_log(&format!("root refused mesh admission of {refused}: {error}"));
                 close_replaced(&mut stream).await;
                 return AdmitEnd::Lost(format!("refused by this root: {error}").into());
             }

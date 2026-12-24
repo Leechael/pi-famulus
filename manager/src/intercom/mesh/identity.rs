@@ -36,6 +36,27 @@ const TRUST_FILE: &str = "mesh-trust.json";
 const REGISTRY_LOCK_KIND: &str = "registry";
 const TRANSFER_LOCK_KIND: &str = "root-transfer";
 
+/// The longest device name, in bytes. A hostname, which is the default name,
+/// is at most 255 bytes long. A handshake hello carries the name twice, as
+/// text and inside the credential, and may be 16 KiB long: a name of this
+/// length takes under a tenth of that, however JSON escapes it.
+pub const MAX_DEVICE_NAME_BYTES: usize = 255;
+
+/// What keeps `name` from being a device name, if anything does. A name is 1
+/// to [`MAX_DEVICE_NAME_BYTES`] bytes of text without control characters or
+/// line breaks: every machine of the mesh prints it on terminals and in logs.
+pub fn device_name_fault(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("device name must not be empty")
+    } else if name.len() > MAX_DEVICE_NAME_BYTES {
+        Some("device name must be at most 255 bytes long")
+    } else if name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+        Some("device name must not contain control characters or line breaks")
+    } else {
+        None
+    }
+}
+
 /// Path of an advisory lock file for the identity directory `dir`.
 ///
 /// The lock lives next to the directory, never inside it: `forget_mesh` and
@@ -166,6 +187,8 @@ pub enum IdentityError {
     CorruptLocalIdentity,
     NotRoot,
     TransferInProgress,
+    /// The device name cannot be used; see [`device_name_fault`].
+    InvalidName(&'static str),
 }
 
 impl std::fmt::Display for IdentityError {
@@ -189,6 +212,7 @@ impl std::fmt::Display for IdentityError {
             Self::TransferInProgress => {
                 "mesh root transfer is already in progress; registry is read-only until transfer completes"
             }
+            Self::InvalidName(fault) => *fault,
         };
         f.write_str(text)
     }
@@ -688,8 +712,8 @@ impl RootAuthority {
         if validity_ms == 0 || now_ms.checked_add(validity_ms).is_none() {
             return Err(IdentityError::InvalidValidity);
         }
-        if device_name.is_empty() || device_name.len() > u16::MAX as usize {
-            return Err(IdentityError::Malformed);
+        if let Some(fault) = device_name_fault(device_name) {
+            return Err(IdentityError::InvalidName(fault));
         }
         if dir.try_exists().map_err(|_| IdentityError::Io)?
             && std::fs::read_dir(dir)
@@ -882,6 +906,10 @@ impl RootAuthority {
             .check_first_redemption(&self.spki, &verified, now_ms)?
         {
             return Ok(credential);
+        }
+        // The name is the one the device wrote into its invite credential.
+        if let Some(fault) = device_name_fault(&verified.name) {
+            return Err(IdentityError::InvalidName(fault));
         }
         let spki = hex_encode(&verified.spki);
         if let Some(member) = self
@@ -1261,8 +1289,8 @@ pub fn join_local(
     if dir.join(DEVICE_KEY_FILE).exists() || dir.join(MEMBERSHIP_FILE).exists() {
         return Err(IdentityError::AlreadyInitialized);
     }
-    if device_name.is_empty() || device_name.len() > u16::MAX as usize {
-        return Err(IdentityError::Malformed);
+    if let Some(fault) = device_name_fault(device_name) {
+        return Err(IdentityError::InvalidName(fault));
     }
     let invite = parse_invite(token)?;
     let delegation =
@@ -1646,6 +1674,11 @@ pub fn restore_root(
             Ok(authority)
         }
         MeshIdentity::Absent => {
+            // The device is new to the mesh and is named here. One that is a
+            // member already keeps its name, whatever version gave it.
+            if let Some(fault) = device_name_fault(device_name) {
+                return Err(IdentityError::InvalidName(fault));
+            }
             let mut authority = RootAuthority {
                 dir: dir.to_path_buf(),
                 pkcs8: pkcs8.clone(),
@@ -3806,6 +3839,118 @@ mod tests {
         std::fs::remove_dir_all(first_dir).unwrap();
         std::fs::remove_dir_all(second_dir).unwrap();
         std::fs::remove_dir_all(expiring_dir).unwrap();
+    }
+
+    #[test]
+    fn a_device_name_is_bounded_text_without_control_characters() {
+        let longest = "n".repeat(MAX_DEVICE_NAME_BYTES);
+        let wide = "漢".repeat(MAX_DEVICE_NAME_BYTES / 3);
+        for name in ["leaf", "Cube.local", "my laptop", "büro \"quoted\"", &longest, &wide] {
+            assert_eq!(device_name_fault(name), None, "{name:?}");
+        }
+        let too_long = "device name must be at most 255 bytes long";
+        let breaks = "device name must not contain control characters or line breaks";
+        for (name, fault) in [
+            ("", "device name must not be empty"),
+            (&*format!("{longest}n"), too_long),
+            (&*format!("{wide}漢"), too_long),
+            ("two\nlines", breaks),
+            ("carriage\rreturn", breaks),
+            ("tab\tstop", breaks),
+            ("clear\u{1b}[2K", breaks),
+            ("delete\u{7f}", breaks),
+            ("csi\u{9b}2K", breaks),
+            ("next\u{2028}line", breaks),
+            ("next\u{2029}paragraph", breaks),
+        ] {
+            assert_eq!(device_name_fault(name), Some(fault), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_no_device_may_have_enters_no_registry() {
+        let now = 40_000_000;
+        let bad = "two\nlines";
+        let fault = IdentityError::InvalidName(
+            "device name must not contain control characters or line breaks",
+        );
+        let root_dir = temp_dir("names-root");
+        assert_eq!(RootAuthority::init(&root_dir, bad, now, 100_000).err(), Some(fault));
+        assert!(!root_dir.exists());
+        let mut mesh = RootAuthority::init(&root_dir, "founder", now, 100_000).unwrap();
+        let token = mesh.authority.create_invite(now, 50_000, Vec::new()).unwrap();
+        let joiner_dir = temp_dir("names-joiner");
+        assert_eq!(join_local(&joiner_dir, token.expose_secret(), bad, now).err(), Some(fault));
+        assert!(!joiner_dir.exists());
+
+        // A device that wrote such a name into its invite credential by
+        // other means is not admitted, and its invite is not used up.
+        let invite = parse_invite(token.expose_secret()).unwrap();
+        let delegation = verify_delegation(&invite.root_spki, &invite.delegation, now).unwrap();
+        let delegate = Ed25519KeyPair::from_pkcs8(&invite.delegate_pkcs8).unwrap();
+        let device = DeviceIdentity::generate().unwrap();
+        let first = FirstPayload {
+            mesh_id: delegation.mesh_id,
+            device_spki: device.spki().to_vec(),
+            device_name: bad.into(),
+            not_before: now,
+            not_after: delegation.not_after,
+            invite_id: delegation.invite_id,
+        };
+        let statement =
+            sign_statement(&delegate, FIRST_DOMAIN, encode_first(&first).unwrap()).unwrap();
+        let presented = encode_first_bundle(&delegation.mesh_id, &invite.delegation, &statement);
+        let refused = mesh.authority.admit_first(&presented, device.spki(), now, 100_000);
+        assert_eq!(refused.err(), Some(fault));
+        assert_eq!(RootAuthority::load(&root_dir).unwrap().list().len(), 1);
+        let joined = join_local(&joiner_dir, token.expose_secret(), "member", now).unwrap();
+        let admitted = mesh.authority.admit_first(
+            joined.credential.as_bytes(),
+            joined.device.spki(),
+            now,
+            100_000,
+        );
+        assert!(admitted.is_ok());
+
+        // A root restored into a clean home names its new device the same way.
+        let backup = mesh.authority.export_root("backup passphrase").unwrap();
+        let restored_dir = temp_dir("names-restored");
+        let restored = restore_root(&restored_dir, &backup, "backup passphrase", bad, now, 100_000);
+        assert_eq!(restored.err(), Some(fault));
+        assert!(!restored_dir.exists());
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(joiner_dir).unwrap();
+    }
+
+    #[test]
+    fn a_device_named_by_an_earlier_version_can_still_import_the_root() {
+        let now = 50_000_000;
+        let root_dir = temp_dir("old-name-root");
+        let mut mesh = RootAuthority::init(&root_dir, "founder", now, 100_000).unwrap();
+        // The backup is from before the device joined: it does not list it.
+        let backup = mesh.authority.export_root("backup passphrase").unwrap();
+        let token = mesh.authority.create_invite(now, 50_000, Vec::new()).unwrap();
+        let member_dir = temp_dir("old-name-member");
+        let joined = join_local(&member_dir, token.expose_secret(), "member", now).unwrap();
+        // An earlier version issued a credential under any name.
+        let old_name = format!("tab\tstop {}", "n".repeat(MAX_DEVICE_NAME_BYTES));
+        let spki = joined.device.spki();
+        let credential = mesh.authority.issue_member(spki, &old_name, now, 100_000).unwrap();
+        let root_spki = mesh.authority.root_spki();
+        install_own_member(&member_dir, root_spki, spki, credential.as_bytes(), now, 0).unwrap();
+
+        let restored =
+            restore_root(&member_dir, &backup, "backup passphrase", "ignored", now + 1, 100_000);
+        let restored = restored.unwrap_or_else(|error| panic!("the import was refused: {error}"));
+        let listed = restored.list().into_iter().find(|member| member.spki == spki);
+        assert_eq!(listed.map(|member| member.name), Some(old_name.clone()));
+        let MeshIdentity::Ready(loaded) = load_mesh(&member_dir) else {
+            panic!("the device lost its identity");
+        };
+        assert!(loaded.root.is_some());
+        assert_eq!(loaded.name, old_name);
+        std::fs::remove_dir_all(root_dir).unwrap();
+        std::fs::remove_dir_all(member_dir).unwrap();
     }
 
     #[test]
