@@ -5,11 +5,11 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
+/// An address for a daemon's MCP listener. Reserved, not bound and released:
+/// a released port can be another test's listener by the time the daemon
+/// binds it, and the test then talks to that one.
 pub(super) fn vacant_address() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    reserve_addr().local_addr().unwrap()
 }
 
 /// Tests here run a daemon; give each one a private copy of the binary so
