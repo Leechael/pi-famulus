@@ -646,7 +646,7 @@ fn a_config_with_every_leftover_key_loads_runs_the_bridge_and_is_reported() {
 /// owner only, before anything is written into it.
 #[test]
 fn a_fresh_home_gets_an_owner_only_messaging_state_directory() {
-    let home = empty_home("statedir");
+    let home = empty_home("stdir");
     let state = home.path.join("messaging");
     assert!(!state.exists());
     let runtime = runtime_dir(&home);
