@@ -139,10 +139,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
     let peers = targets
         .into_iter()
         .map(|t| {
-            let recorded = book.peers.iter().find(|r| {
-                (!t.peer.key.is_empty() && r.fingerprint.eq_ignore_ascii_case(&t.peer.key))
-                    || r.addresses.iter().any(|a| a.addr == t.peer.address)
-            });
+            let recorded = book.record_for(&t.fingerprint, &t.peer.address);
             let all_addrs = recorded
                 .map(|r| {
                     r.addresses
@@ -157,7 +154,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 .unwrap_or_default();
             crate::proto::PeerDetailStatus {
                 name: t.name,
-                fingerprint: t.peer.key.clone(),
+                fingerprint: t.fingerprint,
                 address: t.peer.address,
                 all_addrs,
                 source: t.source,
@@ -170,6 +167,7 @@ pub fn offline_network_status(home: &std::path::Path, bridge_error: &str) -> cra
                 remote_sessions: 0,
                 tls_kx: String::new(),
                 rtt_ms: None,
+                remote_ip: String::new(),
             }
         })
         .collect();
@@ -666,10 +664,7 @@ impl Runtime {
         }
         let mut peers = Vec::new();
         for p in &peers_live {
-            let recorded = book.peers.iter().find(|r| {
-                (!p.fingerprint.is_empty() && r.fingerprint.eq_ignore_ascii_case(&p.fingerprint))
-                    || r.addresses.iter().any(|a| a.addr == p.address)
-            });
+            let recorded = book.record_for(&p.fingerprint, &p.address);
             let all_addrs = recorded
                 .map(|r| {
                     r.addresses
@@ -708,6 +703,11 @@ impl Runtime {
                 remote_sessions: remote_count,
                 tls_kx: p.tls_kx.clone(),
                 rtt_ms: p.rtt_ms,
+                // Only the record of the linked device itself knows this.
+                remote_ip: recorded
+                    .filter(|r| p.state.starts_with("connected") && r.fingerprint.eq_ignore_ascii_case(&p.fingerprint))
+                    .and_then(|r| r.last_ip.clone())
+                    .unwrap_or_default(),
             });
         }
         let relay = match &self.cfg.relay {
@@ -776,7 +776,7 @@ impl Runtime {
             state.mesh.reconnect_epoch = state.mesh.reconnect_epoch.wrapping_add(1);
             (state.mesh.wake.clone(), state.mesh.peers_wake.clone())
         };
-        peers_wake.notify_waiters();
+        peers_wake.notify_one();
         wake.notify_waiters();
     }
 

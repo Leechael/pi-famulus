@@ -1058,11 +1058,12 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
         }
         KeyCode::Char('c') if state.tab == Tab::Network => {
             if let Some(net) = &state.network {
-                let text = if let Some(peer) = net.peers.get(state.network_sel) {
-                    if !peer.address.is_empty() {
-                        peer.address.clone()
+                let devices = crate::intercom::mesh::devices::devices(&net.peers);
+                let text = if let Some(device) = devices.get(state.network_sel) {
+                    if !device.address().is_empty() {
+                        device.address().to_string()
                     } else {
-                        peer.fingerprint.clone()
+                        device.row.fingerprint.clone()
                     }
                 } else if let Some(m) = &net.mesh {
                     m.advertised_addrs

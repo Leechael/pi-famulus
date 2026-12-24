@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod devices;
 pub mod handshake;
 pub mod identity;
 pub mod net;

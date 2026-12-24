@@ -980,7 +980,7 @@ impl TopState {
             Tab::Events => self.visible = self.flatten_events(),
             Tab::Network => {
                 self.visible.clear();
-                let n = self.network.as_ref().map(|net| net.peers.len()).unwrap_or(0);
+                let n = self.peer_rows();
                 if n == 0 {
                     self.network_sel = 0;
                 } else {
@@ -1476,18 +1476,24 @@ impl TopState {
                 })
                 .count(),
             Tab::Events => self.events.len(),
+            // Connected devices, as the PEERS header counts them.
             Tab::Network => self
                 .network
                 .as_ref()
-                .map(|n| n.peers.iter().filter(|p| p.state.starts_with("connected")).count())
+                .map(|n| crate::intercom::mesh::devices::devices(&n.peers).iter().filter(|d| d.connected()).count())
                 .unwrap_or(0),
         }
     }
 
+    /// The rows PEERS lists: one for each device or unidentified address.
+    fn peer_rows(&self) -> usize {
+        self.network.as_ref().map_or(0, |net| crate::intercom::mesh::devices::devices(&net.peers).len())
+    }
+
     pub fn apply_network(&mut self, net: Option<crate::proto::NetworkStatusOk>) {
         if let Some(net) = net {
-            let n = net.peers.len();
             self.network = Some(net);
+            let n = self.peer_rows();
             if n == 0 {
                 self.network_sel = 0;
             } else {
@@ -1497,7 +1503,7 @@ impl TopState {
     }
 
     pub fn move_network_sel(&mut self, delta: isize) {
-        let n = self.network.as_ref().map(|net| net.peers.len()).unwrap_or(0);
+        let n = self.peer_rows();
         if n == 0 {
             self.network_sel = 0;
             return;

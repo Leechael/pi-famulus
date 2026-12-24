@@ -599,11 +599,7 @@ fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
             ERR,
         ),
         Some(m) => {
-            let peers = state
-                .network
-                .as_ref()
-                .map(|n| n.peers.iter().filter(|p| p.state.starts_with("connected")).count())
-                .unwrap_or(0);
+            let peers = state.count_tab(Tab::Network);
             let listen = if m.listen.is_empty() { "-" } else { &m.listen };
             let c = if m.state == "active" { OK } else { MUTED };
             (format!(" mesh  {} ({peers} peers · {listen})", m.state), c)
@@ -1123,14 +1119,18 @@ fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
         )));
     }
     lines.push(Line::from(sp(fg(RULE), "─".repeat(w.min(120)))));
+    // One row for each device; the header counts what the tab's badge counts.
+    let devices = crate::intercom::mesh::devices::devices(&net.peers);
+    let counts = crate::intercom::mesh::devices::headline(&devices);
     lines.push(Line::from(fit_spans(
-        vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  PEERS ({})", net.peers.len()))],
+        vec![sp(fg(MUTED).add_modifier(Modifier::BOLD), format!("  PEERS ({counts})"))],
         w,
     )));
-    if net.peers.is_empty() {
+    if devices.is_empty() {
         lines.push(Line::from(sp(fg(DIM), "    (no peers)")));
     } else {
-        for (i, p) in net.peers.iter().enumerate() {
+        for (i, device) in devices.iter().enumerate() {
+            let p = device.row;
             let sel = i == state.network_sel;
             let pc = if p.state.starts_with("connected") {
                 OK
@@ -1139,13 +1139,13 @@ fn network_lines(state: &mut TopState, area: Rect) -> Vec<Line<'static>> {
             } else {
                 MUTED
             };
-            let name = if p.name.is_empty() { "-" } else { &p.name };
-            let addr = if p.address.is_empty() { "-" } else { &p.address };
+            let name = if device.name.is_empty() { "-" } else { device.name };
+            let addr = device.address_cell();
             let (rtt_text, rtt_color) = format_rtt(p.rtt_ms);
             let mut row = vec![
                 marker(sel),
                 sp(fg(if sel { ACCENT } else { TEXT }), format!(" {name:<16} ")),
-                sp(fg(pc), format!("{:<16} ", p.state)),
+                sp(fg(pc), format!("{:<18} ", p.state)),
                 sp(fg(TEXT), format!("{addr:<22} ")),
                 sp(fg(rtt_color), format!("{rtt_text:<7} ")),
                 sp(fg(DIM), format!("src={} ", if p.source.is_empty() { "-" } else { &p.source })),
@@ -4191,6 +4191,7 @@ mod tests {
                 remote_sessions: 1,
                 tls_kx: "X25519MLKEM768".into(),
                 rtt_ms: None,
+                remote_ip: String::new(),
             }],
             remote_sessions: vec![],
         });
@@ -4230,6 +4231,7 @@ mod tests {
             remote_sessions: 0,
             tls_kx: String::new(),
             rtt_ms,
+            remote_ip: String::new(),
         };
 
         let mut state = TopState::new(1000, None, None);
@@ -4287,6 +4289,116 @@ mod tests {
                 "expected {expected_rtt:?} on {peer_name} line: {line}"
             );
         }
+    }
+
+    // ── Network tab: PEERS ─────────────────────────────────────────────────
+
+    /// The per-address rows on one machine of a four-machine mesh: cube and
+    /// minis are linked, castle is down with four addresses on record.
+    fn four_machine_peers() -> Vec<crate::proto::PeerDetailStatus> {
+        let row = |name: &str, address: &str, state: &str| crate::proto::PeerDetailStatus {
+            name: name.into(),
+            fingerprint: format!("fp-{name}"),
+            address: address.into(),
+            source: "handshake".into(),
+            state: state.into(),
+            pinned: true,
+            ..Default::default()
+        };
+        let castle = |address: &str, reason: &str, retry_at_ms: u64| crate::proto::PeerDetailStatus {
+            reason: reason.into(),
+            retry_at_ms: Some(retry_at_ms),
+            all_addrs: ["192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447"]
+                .iter()
+                .map(|addr| crate::proto::PeerAddrInfo { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
+                .collect(),
+            ..row("castle", address, "backoff")
+        };
+        vec![
+            row("cube", "192.168.50.175:7447", "connected-outbound"),
+            row("minis", "192.168.50.197:7447", "connected-outbound"),
+            castle("192.168.50.5:7447", "connect timed out", 9_000),
+            castle("100.86.59.51:7447", "connect timed out", 4_000),
+            castle("192.168.50.248:7447", "No route to host (os error 113)", 2_000),
+            castle("[fd7a::3b33]:7447", "connect timed out", 7_000),
+        ]
+    }
+
+    /// The Network tab of that machine.
+    fn four_machine_state() -> TopState {
+        let mut state = mesh_state(vec![]);
+        state.network.as_mut().unwrap().peers = four_machine_peers();
+        state
+    }
+
+    /// The PEERS header as drawn, and the rows under it.
+    fn peers_section(text: &str) -> (String, Vec<String>) {
+        let mut lines = text.lines().skip_while(|l| !l.contains("PEERS"));
+        let head = lines.next().unwrap_or_else(|| panic!("no PEERS header:\n{text}"));
+        let row = |l: &str| boxed(l).trim_start_matches('▌').trim().to_string();
+        (boxed(head), lines.take_while(|l| l.starts_with('│') && !l.contains("───")).map(row).filter(|r| !r.is_empty()).collect())
+    }
+
+    #[test]
+    fn the_network_tab_lists_each_device_once_and_its_badge_counts_what_the_header_counts() {
+        let mut state = four_machine_state();
+        let text = render(140, 24, &mut state);
+        let (head, rows) = peers_section(&text);
+        assert_eq!(head, "PEERS (3 devices, 2 connected)", "{text}");
+        assert!(text.contains("⁵network 2"), "the tab counts connected devices, as the header does:\n{text}");
+        assert!(text.contains("mesh  active (2 peers"), "and so does the header box:\n{text}");
+        assert_eq!(lead_cells(&rows), ["cube connected-outbound", "minis connected-outbound", "castle backoff"], "{text}");
+        assert!(
+            rows[2].contains("192.168.50.248:7447 (+3 more)") && rows[2].contains("No route to host"),
+            "castle shows the address retried next, the count of its other addresses and the reason:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_network_tab_counts_addresses_no_device_answered_at_apart() {
+        let mut state = four_machine_state();
+        state.network.as_mut().unwrap().peers.insert(0, crate::proto::PeerDetailStatus {
+            address: "192.168.50.9:7447".into(),
+            source: "lan".into(),
+            state: "backoff".into(),
+            reason: "Connection refused (os error 111)".into(),
+            ..Default::default()
+        });
+        let text = render(140, 24, &mut state);
+        let (head, rows) = peers_section(&text);
+        assert_eq!(head, "PEERS (3 devices, 2 connected, 1 unidentified address)", "{text}");
+        assert!(text.contains("⁵network 2"), "{text}");
+        assert_eq!(lead_cells(&rows)[3], "- backoff", "after the devices:\n{text}");
+        assert!(rows[3].contains("192.168.50.9:7447") && rows[3].contains("Connection refused"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_cursor_moves_by_device_and_enter_lists_every_address_recorded_for_it() {
+        let mut state = four_machine_state();
+        for _ in 0..5 {
+            press(&mut state, KeyCode::Down).await;
+        }
+        let text = render(140, 24, &mut state);
+        assert!(
+            text.lines().any(|l| l.contains('▌') && l.contains("castle")),
+            "three devices: the cursor stops on the third:\n{text}"
+        );
+        let detail = open_detail(&state).expect("a device opens");
+        assert_eq!(detail.title, "peer · castle");
+        let DetailBody::Log { lines, .. } = &detail.body else { panic!("a peer detail is a list of lines") };
+        let text = lines.join("\n");
+        assert!(text.contains("active address:  192.168.50.248:7447"), "{text}");
+        let recorded: Vec<&str> = lines.iter().skip_while(|l| *l != "recorded addresses:").skip(1).map(|l| l.trim()).collect();
+        assert_eq!(
+            recorded,
+            [
+                "192.168.50.5:7447  (handshake)  backoff: connect timed out",
+                "100.86.59.51:7447  (handshake)  backoff: connect timed out",
+                "192.168.50.248:7447  (handshake)  backoff: No route to host (os error 113)",
+                "[fd7a::3b33]:7447  (handshake)  backoff: connect timed out",
+            ],
+            "every recorded address, with what its dialer says"
+        );
     }
 
     // ── Network tab: REMOTE AGENTS ─────────────────────────────────────────

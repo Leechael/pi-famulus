@@ -71,6 +71,11 @@ pub(in crate::intercom) struct MeshLive {
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
     admitted_members: std::collections::HashSet<[u8; 32]>,
+    /// Dial addresses the peer book lists for a device, address to
+    /// fingerprint. A dialer started for the bare address waits while that
+    /// device is linked. An address that only answered as a device is known
+    /// by the row of that device, and only while its link runs through it.
+    address_owner: HashMap<String, String>,
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
     pub(in crate::intercom) peers_wake: Arc<Notify>,
@@ -102,6 +107,7 @@ impl Default for MeshLive {
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
             admitted_members: std::collections::HashSet::new(),
+            address_owner: HashMap::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
             peers_wake: Arc::new(Notify::new()),
@@ -322,11 +328,7 @@ fn set_inactive(rt: &Shared, reason: &str) {
     state.mesh.reason = reason.into();
     state.mesh.listener = "unbound".into();
     state.mesh.live_sockets = 0;
-    for peer in &mut state.mesh.peers {
-        if peer.state.starts_with("connected") {
-            peer.state = "disconnected".into();
-        }
-    }
+    links_ended(&mut state.mesh.peers, None);
 }
 
 async fn wait_stamp_or_stop(
@@ -390,11 +392,16 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 address: target.peer.address.clone(),
                 pinned: !target.peer.key.is_empty(),
                 configured: target.configured,
-                fingerprint: target.peer.key.clone(),
+                fingerprint: target.fingerprint.clone(),
                 name: target.name.clone(),
                 state: "connecting".into(),
                 ..PeerLive::default()
             })
+            .collect();
+        state.mesh.address_owner = initial_targets
+            .iter()
+            .filter(|target| !target.fingerprint.is_empty())
+            .map(|target| (target.peer.address.clone(), target.fingerprint.clone()))
             .collect();
         state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
     }
@@ -499,23 +506,39 @@ fn sync_dynamic_dialers(
     });
     {
         let mut state = rt.state.lock().unwrap();
+        state.mesh.address_owner.retain(|addr, _| wanted.contains_key(addr));
         for (addr, target) in &wanted {
+            if !target.configured && !target.fingerprint.is_empty() {
+                // The peer book names the device at this address. A row that
+                // held the bare address becomes one of that device's rows.
+                state.mesh.address_owner.insert(addr.clone(), target.fingerprint.clone());
+                if let Some(row) = state
+                    .mesh
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.address == *addr && p.fingerprint.is_empty() && !p.configured)
+                {
+                    row.fingerprint = target.fingerprint.clone();
+                    row.name = target.name.clone();
+                }
+            }
             if !target.configured
-                && !target.peer.key.is_empty()
+                && !target.fingerprint.is_empty()
                 && state
                     .mesh
                     .peers
                     .iter()
-                    .any(|p| p.fingerprint == target.peer.key && p.state.starts_with("connected"))
+                    .any(|p| p.fingerprint == target.fingerprint && p.state.starts_with("connected"))
             {
                 continue;
             }
-            if !state.mesh.peers.iter().any(|p| p.address == *addr) {
+            // A dialer that already runs lists its address when it dials.
+            if !dialers.contains_key(addr) && !state.mesh.peers.iter().any(|p| p.address == *addr) {
                 state.mesh.peers.push(PeerLive {
                     address: addr.clone(),
                     pinned: !target.peer.key.is_empty(),
                     configured: target.configured,
-                    fingerprint: target.peer.key.clone(),
+                    fingerprint: target.fingerprint.clone(),
                     name: target.name.clone(),
                     state: "connecting".into(),
                     ..PeerLive::default()
@@ -580,7 +603,7 @@ async fn lan_discovery_loop(rt: Shared, local: Arc<LocalIdentity>) {
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = super::peers::upsert_runtime_peer_addr(&state_dir, "", "", &peer_addr, "lan", now_ms);
                             }).await;
-                            peers_wake.notify_waiters();
+                            peers_wake.notify_one();
                         }
                     }
                 }
@@ -610,11 +633,7 @@ fn reset_aborted_links(rt: &Shared) {
     state.mesh.live_sockets = 0;
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
-    for peer in &mut state.mesh.peers {
-        if peer.state.starts_with("connected") {
-            peer.state = "disconnected".into();
-        }
-    }
+    links_ended(&mut state.mesh.peers, None);
     state.mesh.wake.notify_waiters();
 }
 
@@ -1089,6 +1108,7 @@ fn active_peer_id(rt: &Shared, peer: &MeshPeer) -> Option<[u8; 32]> {
             .iter()
             .find(|p| p.address == peer.address && !p.fingerprint.is_empty())
             .map(|p| p.fingerprint.as_str())
+            .or_else(|| state.mesh.address_owner.get(&peer.address).map(String::as_str))
             .unwrap_or("")
     };
     if fp.is_empty() {
@@ -1111,6 +1131,9 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
             return;
         }
         if let Some(peer_id) = active_peer_id(&rt, &peer) {
+            // The device is linked through another address. This one is not
+            // dialled until that link ends, and its row says so.
+            stand_by(&rt, &peer.address, peer_id);
             wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
             continue;
         }
@@ -1120,15 +1143,8 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 row.reason = "credential expired, waiting for the root machine".into();
             });
         }
-        set_peer(&rt, &peer.address, |row| {
-            if row.state.starts_with("connected") {
-                return;
-            }
-            row.state = "connecting".into();
-            row.reason.clear();
-            row.retry_at_ms = None;
-            row.rtt_ms = None;
-        });
+        ensure_row(&rt, &peer);
+        dialling(&rt, &peer.address);
         let outcome = dial_once(&rt, current_local(&rt, &local), &peer, &work).await;
         match outcome {
             DialOutcome::Up { lived_ms, peer_id } => {
@@ -1137,7 +1153,18 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 }
                 wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
             }
-            DialOutcome::Lost { peer_id } => {
+            DialOutcome::Lost { peer_id, reason } => {
+                // The peer answered and no link was kept. The row says why,
+                // and when the address is dialled again, unless it shows the
+                // link the device already has.
+                let retry_at = rt.clock.now_ms().saturating_add(delay.max(BACKOFF_MIN).as_millis() as u64);
+                set_peer(&rt, &peer.address, |row| {
+                    if row.state == "connecting" {
+                        row.state = "backoff".into();
+                        row.reason = reason;
+                        row.retry_at_ms = Some(retry_at);
+                    }
+                });
                 wait_before_redial(&rt, &mut stop, peer_id, &mut delay).await;
             }
             DialOutcome::Renewed => {
@@ -1146,6 +1173,9 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
             DialOutcome::SelfConnection => {
                 mesh_log("self-connection; not retrying this peer until restart");
                 set_peer(&rt, &peer.address, |row| {
+                    if row.state.starts_with("connected") {
+                        return;
+                    }
                     row.state = "self".into();
                     row.reason = "self-connection".into();
                     row.rtt_ms = None;
@@ -1157,12 +1187,7 @@ async fn dialer_loop(rt: Shared, local: Arc<LocalIdentity>, peer: MeshPeer, work
                 mesh_log(&format!("{}: {reason}", peer.address));
                 let (wait, next) = engine::next_backoff(delay);
                 let retry_at = rt.clock.now_ms().saturating_add(wait.as_millis() as u64);
-                set_peer(&rt, &peer.address, |row| {
-                    row.state = "backoff".into();
-                    row.reason = reason;
-                    row.retry_at_ms = Some(retry_at);
-                    row.rtt_ms = None;
-                });
+                dial_failed(&rt, &peer.address, reason, retry_at);
                 delay = next;
                 let (wake, epoch) = {
                     let state = rt.state.lock().unwrap();
@@ -1239,7 +1264,8 @@ fn local_expired(rt: &Shared) -> bool {
 
 enum DialOutcome {
     Up { lived_ms: u64, peer_id: [u8; 32] },
-    Lost { peer_id: [u8; 32] },
+    /// The peer answered and no link was kept, for `reason`.
+    Lost { peer_id: [u8; 32], reason: String },
     Renewed,
     SelfConnection,
     Failed(String),
@@ -1275,11 +1301,12 @@ async fn dial_once(rt: &Shared, local: Arc<LocalIdentity>, peer: &MeshPeer, work
                 if !local_expired(rt) {
                     return DialOutcome::Renewed;
                 }
-                return DialOutcome::Lost { peer_id };
+                let reason = "this device's credential has expired and the peer could not renew it; connect to the root machine";
+                return DialOutcome::Lost { peer_id, reason: reason.into() };
             }
             match admit(rt, &local, established, Some(peer.address.clone()), remote_ip, false, work).await {
                 AdmitEnd::Kept { lived_ms } => DialOutcome::Up { lived_ms, peer_id },
-                AdmitEnd::Lost => DialOutcome::Lost { peer_id },
+                AdmitEnd::Lost(reason) => DialOutcome::Lost { peer_id, reason: reason.into() },
             }
         }
         Err(HandshakeError::SelfConnection) => DialOutcome::SelfConnection,
@@ -1315,7 +1342,8 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, ()> {
 
 enum AdmitEnd {
     Kept { lived_ms: u64 },
-    Lost,
+    /// No link was kept; why, in words for the row of a dialled address.
+    Lost(std::borrow::Cow<'static, str>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1333,7 +1361,7 @@ async fn admit(
     let mut stream = established.stream;
     if *rt.stop.subscribe().borrow() {
         close_replaced(&mut stream).await;
-        return AdmitEnd::Lost;
+        return AdmitEnd::Lost("the daemon is stopping".into());
     }
     if admitted.renewal_only {
         if let Some(address) = configured_address {
@@ -1356,8 +1384,11 @@ async fn admit(
             });
             attach_status(&mut state.mesh, Some(address), fp, name, false, live, None);
         }
-        send_renewal_credential(rt, local, &admitted, &mut stream).await;
-        return AdmitEnd::Lost;
+        let reason = match send_renewal_credential(rt, local, &admitted, &mut stream).await {
+            Ok(()) => "its credential had expired and was renewed over this dial; it has to connect again".into(),
+            Err(cause) => format!("its credential has expired and could not be renewed: {cause}").into(),
+        };
+        return AdmitEnd::Lost(reason);
     }
     let is_root = rt.state.lock().unwrap().mesh.is_root;
     // The handshake authenticates the credential, but the registry is the
@@ -1369,7 +1400,7 @@ async fn admit(
             Err(error) => {
                 mesh_log(&format!("root refused mesh admission: {error}"));
                 close_replaced(&mut stream).await;
-                return AdmitEnd::Lost;
+                return AdmitEnd::Lost(format!("refused by this root: {error}").into());
             }
         }
     } else {
@@ -1384,11 +1415,11 @@ async fn admit(
             local.root_spki(), Some(credential.as_bytes()), &admitted.peer_spki, rt.clock.now_ms(),
         ) else {
             close_replaced(&mut stream).await;
-            return AdmitEnd::Lost;
+            return AdmitEnd::Lost("the member credential issued for it could not be verified".into());
         };
         if member.kind != CredentialKind::Member {
             close_replaced(&mut stream).await;
-            return AdmitEnd::Lost;
+            return AdmitEnd::Lost("the member credential issued for it could not be verified".into());
         }
         not_after = member.not_after;
         // Send the upgrade on the exact socket that redeemed the invite,
@@ -1400,12 +1431,14 @@ async fn admit(
         });
         if !matches!(tokio::time::timeout(WRITE_TIMEOUT,
             stream.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) {
-            return AdmitEnd::Lost;
+            return AdmitEnd::Lost("it did not take its member credential in time".into());
         }
     }
     let initial_frame = if !is_root && own_first && admitted.kind == CredentialKind::Member {
         match tokio::time::timeout(WRITE_TIMEOUT, stream.next()).await {
-            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => return AdmitEnd::Lost,
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+                return AdmitEnd::Lost("it closed the link before this device had its member credential".into());
+            }
             Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<Value>(&text) {
                 Ok(frame) if str_field(&frame, "type") == "credential" => {
                     handle_own_credential(rt, &frame).await;
@@ -1563,7 +1596,7 @@ async fn admit(
     )
     .await;
     if reject {
-        return AdmitEnd::Lost;
+        return AdmitEnd::Lost("the device is already linked".into());
     }
     let lived_ms = rt.clock.now_ms().saturating_sub(started);
     AdmitEnd::Kept { lived_ms }
@@ -1581,6 +1614,12 @@ fn claim_configured_address(state: &mut State, id: LinkId, address: String) {
         let LinkId::Mesh(peer_id) = old else { unreachable!("only mesh links claim addresses") };
         if state.mesh.arbitration.remove(&peer_id).is_some() {
             state.mesh.admitted_members.remove(&peer_id);
+            // The address leads to another device now. The link of the one
+            // that had it ends here, and not when its session does.
+            let fp = state.links.try_get(old).map(|link| link.mesh_fingerprint.clone()).unwrap_or_default();
+            if !fp.is_empty() {
+                links_ended(&mut state.mesh.peers, Some(&fp));
+            }
             settle_superseded(state, old);
         }
         if state.retains_mesh_link(old) {
@@ -1647,15 +1686,25 @@ fn attach_status(
     connected: Option<&str>,
     tls_kx: Option<&str>,
 ) {
+    if let Some(address) = &configured_address {
+        // A dial to this address authenticated the device: a row that held
+        // the address bare is folded into the row of the device.
+        live.peers
+            .retain(|peer| peer.configured || !peer.fingerprint.is_empty() || &peer.address != address);
+    }
     let addr_idx = configured_address.as_ref().and_then(|address| {
         live.peers
             .iter()
             .position(|peer| peer.configured && &peer.address == address)
     });
+    // The row of the device: the one that shows its link, when it has one.
+    // A row that took its name later can stand ahead of that one.
+    let of_device = |peer: &PeerLive| !fp.is_empty() && peer.fingerprint == fp;
     let fp_idx = live
         .peers
         .iter()
-        .position(|peer| !fp.is_empty() && peer.fingerprint == fp);
+        .position(|peer| of_device(peer) && peer.state.starts_with("connected"))
+        .or_else(|| live.peers.iter().position(of_device));
     let idx = match (addr_idx, fp_idx) {
         (Some(addr), Some(other)) if addr != other => {
             live.peers.remove(other);
@@ -1707,18 +1756,114 @@ fn attach_status(
         live.peers
             .retain(|peer| peer.configured || peer.fingerprint != fp);
     }
+    if connected.is_some() {
+        // The device is linked: its other addresses are not dialled until
+        // the link ends, so their rows stop saying that they are.
+        for peer in &mut live.peers {
+            if peer.fingerprint == fp && !peer.state.starts_with("connected") && peer.state != "self" {
+                peer.state = "standby".into();
+                peer.reason.clear();
+                peer.retry_at_ms = None;
+            }
+        }
+    }
 }
 
+/// Update the row of the dialer for `address`, whatever the address came
+/// from: the configuration, the peer book, gossip or a LAN beacon.
 fn set_peer(rt: &Shared, address: &str, update: impl FnOnce(&mut PeerLive)) {
     let mut state = rt.state.lock().unwrap();
-    if let Some(peer) = state
+    if let Some(row) = row_at(&mut state.mesh.peers, address) {
+        update(row);
+    }
+}
+
+/// The row of an address that is about to be dialled. Its device may have
+/// linked since the dialer looked: a row that shows that link, or stands by
+/// for it, goes on saying so.
+fn dialling(rt: &Shared, address: &str) {
+    set_peer(rt, address, |row| {
+        if row.state.starts_with("connected") || row.state == "standby" {
+            return;
+        }
+        row.state = "connecting".into();
+        row.reason.clear();
+        row.retry_at_ms = None;
+        row.rtt_ms = None;
+    });
+}
+
+/// The row of an address whose dial failed. The device may have linked from
+/// its side during the dial: the row then says so, and is not dialled.
+fn dial_failed(rt: &Shared, address: &str, reason: String, retry_at: u64) {
+    set_peer(rt, address, |row| {
+        if row.state.starts_with("connected") || row.state == "standby" {
+            return;
+        }
+        row.state = "backoff".into();
+        row.reason = reason;
+        row.retry_at_ms = Some(retry_at);
+        row.rtt_ms = None;
+    });
+}
+
+/// The row a dialer of `address` writes to: the configured one where two
+/// rows have the address.
+fn row_at<'a>(rows: &'a mut [PeerLive], address: &str) -> Option<&'a mut PeerLive> {
+    let idx = rows
+        .iter()
+        .position(|peer| peer.configured && peer.address == address)
+        .or_else(|| rows.iter().position(|peer| peer.address == address))?;
+    rows.get_mut(idx)
+}
+
+/// Put the row of an address on standby for the link of `peer_id`. That link
+/// may have ended since the dialer looked: the row then stays as the end of
+/// the link left it.
+fn stand_by(rt: &Shared, address: &str, peer_id: [u8; 32]) {
+    let mut state = rt.state.lock().unwrap();
+    if !state.mesh.arbitration.contains_key(&peer_id) {
+        return;
+    }
+    if let Some(row) = row_at(&mut state.mesh.peers, address) {
+        if !row.state.starts_with("connected") {
+            row.state = "standby".into();
+            row.reason.clear();
+            row.retry_at_ms = None;
+        }
+    }
+}
+
+/// Give the dialer of `peer` a row when it has none: the row was folded into
+/// the row of its device while that was linked through another address.
+fn ensure_row(rt: &Shared, peer: &MeshPeer) {
+    let mut state = rt.state.lock().unwrap();
+    if state.mesh.peers.iter().any(|row| row.address == peer.address) {
+        return;
+    }
+    let fingerprint = if peer.key.is_empty() {
+        state.mesh.address_owner.get(&peer.address).cloned().unwrap_or_default()
+    } else {
+        peer.key.clone()
+    };
+    let name = state
         .mesh
         .peers
-        .iter_mut()
-        .find(|peer| peer.configured && peer.address == address)
-    {
-        update(peer);
-    }
+        .iter()
+        .find(|row| !fingerprint.is_empty() && row.fingerprint == fingerprint)
+        .map(|row| row.name.clone())
+        .unwrap_or_default();
+    let configured =
+        rt.cfg.mesh.as_ref().is_some_and(|mesh| mesh.peers.iter().any(|p| p.address == peer.address));
+    state.mesh.peers.push(PeerLive {
+        address: peer.address.clone(),
+        pinned: !peer.key.is_empty(),
+        configured,
+        fingerprint,
+        name,
+        state: "connecting".into(),
+        ..PeerLive::default()
+    });
 }
 
 async fn send_renewal_credential(
@@ -1727,7 +1872,7 @@ async fn send_renewal_credential(
     admitted: &super::handshake::Admitted,
     stream: &mut (impl Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
                   + Sink<Message> + Unpin),
-) {
+) -> Result<(), String> {
     let now = rt.clock.now_ms();
     let issued = tokio::task::spawn_blocking({
         let rt = rt.clone();
@@ -1742,9 +1887,16 @@ async fn send_renewal_credential(
         }
     })
     .await;
-    let Ok(Ok(credential)) = issued else {
-        close_replaced(stream).await;
-        return;
+    let credential = match issued {
+        Ok(Ok(credential)) => credential,
+        failed => {
+            let cause = match failed {
+                Ok(Err(refused)) => refused.to_string(),
+                _ => "the renewal did not finish".into(),
+            };
+            close_replaced(stream).await;
+            return Err(cause);
+        }
     };
     let dir = local.identity_dir().to_path_buf();
     let fp = fingerprint(&admitted.peer_spki);
@@ -1755,11 +1907,12 @@ async fn send_renewal_credential(
         "v": 1,
         "credential": base64_encode(credential.as_bytes())
     });
-    let _ = tokio::time::timeout(
+    let sent = tokio::time::timeout(
         WRITE_TIMEOUT,
         futures_util::SinkExt::send(stream, Message::Text(frame.to_string().into())),
     )
     .await;
+    let sent = matches!(sent, Ok(Ok(())));
     let protocol_error = match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text)
             .ok()
@@ -1771,6 +1924,11 @@ async fn send_renewal_credential(
         close_stream(stream, CloseCode::Protocol, "protocol error").await;
     } else {
         close_replaced(stream).await;
+    }
+    if sent {
+        Ok(())
+    } else {
+        Err("the new credential could not be sent to it".into())
     }
 }
 
@@ -2282,17 +2440,7 @@ async fn drive_session(
                 );
                 let addrs = super::net::advertised_addrs(&listen, bound_port);
                 let book = super::peers::load_peers(&state_dir);
-                let known = book
-                    .peers
-                    .into_iter()
-                    .take(32)
-                    .map(|p| {
-                        let p_addrs: Vec<String> =
-                            p.addresses.into_iter().take(4).map(|a| a.addr).collect();
-                        json!({"fp": p.fingerprint, "name": p.name, "addrs": p_addrs})
-                    })
-                    .collect();
-                (addrs, known)
+                (addrs, gossip(book))
             })
             .await
             .unwrap_or_default();
@@ -2534,7 +2682,7 @@ async fn drive_session(
                                         .mesh
                                         .peers
                                         .iter_mut()
-                                        .find(|peer| peer.fingerprint == fp)
+                                        .find(|peer| peer.fingerprint == fp && peer.state.starts_with("connected"))
                                     {
                                         peer.rtt_ms = Some(rtt);
                                     }
@@ -2836,6 +2984,17 @@ async fn publish_snapshot(
     true
 }
 
+/// What this device passes on about the others it knows: up to four
+/// addresses each, without those that no other machine can use.
+fn gossip(book: super::peers::PeerBook) -> Vec<Value> {
+    let told = |p: super::peers::RecordedPeer| {
+        let addrs: Vec<String> =
+            p.addresses.into_iter().map(|a| a.addr).filter(|addr| super::net::usable_by_peers(addr)).take(4).collect();
+        json!({"fp": p.fingerprint, "name": p.name, "addrs": addrs})
+    };
+    book.peers.into_iter().take(32).map(told).collect()
+}
+
 fn valid_endpoint_addr(addr: &str, allow_loopback: bool) -> bool {
     if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
         return sock.port() != 0 && (allow_loopback || !sock.ip().is_loopback());
@@ -2900,7 +3059,11 @@ async fn handle_mesh_endpoints(
     let fp = peer_fp.to_string();
     let name = peer_name.to_string();
     let remote_ip_str = remote_ip.map(|ip| ip.to_string());
-    let changed = tokio::task::spawn_blocking(move || {
+    let peers_wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+    // The link can end while this is written, and this task ends with it.
+    // The write is finished all the same, so it is the write that tells the
+    // mesh loop: dialers are started for the addresses that are in the book.
+    let _ = tokio::task::spawn_blocking(move || {
         let mut any = false;
         if !peer_addrs.is_empty() {
             let _ = super::peers::record_connected(
@@ -2920,13 +3083,11 @@ async fn handle_mesh_endpoints(
                 any = true;
             }
         }
-        any
+        if any {
+            peers_wake.notify_one();
+        }
     })
-    .await
-    .unwrap_or(false);
-    if changed {
-        rt.state.lock().unwrap().mesh.peers_wake.notify_waiters();
-    }
+    .await;
 }
 
 fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
@@ -3730,18 +3891,21 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     }
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
-    if let Some(peer) = state
-        .mesh
-        .peers
-        .iter_mut()
-        .find(|peer| peer.fingerprint == fp)
-    {
-        if peer.state.starts_with("connected") {
+    links_ended(&mut state.mesh.peers, Some(fp));
+    state.mesh.wake.notify_waiters();
+}
+
+/// The link of the device `fp` has ended, or every link has when no device is
+/// named. The device may have several rows, and the linked one need not be
+/// the first: a row that took its name later can stand ahead of it. Its other
+/// addresses were on standby for this link, and are dialled again.
+fn links_ended(peers: &mut [PeerLive], fp: Option<&str>) {
+    for peer in peers.iter_mut().filter(|peer| fp.is_none_or(|fp| peer.fingerprint == fp)) {
+        if peer.state.starts_with("connected") || peer.state == "standby" {
             peer.state = "disconnected".into();
         }
         peer.rtt_ms = None;
     }
-    state.mesh.wake.notify_waiters();
 }
 
 async fn close_replaced(stream: &mut (impl Sink<Message> + Unpin)) {
@@ -3823,6 +3987,594 @@ mod tests {
         assert_eq!(sanitise_label("a b"), "a-b");
     }
 
+    // ── Peer rows ──────────────────────────────────────────────────────────
+
+    fn row(address: &str, fingerprint: &str, state: &str) -> super::PeerLive {
+        super::PeerLive {
+            address: address.into(),
+            fingerprint: fingerprint.into(),
+            state: state.into(),
+            ..super::PeerLive::default()
+        }
+    }
+
+    /// `name state address` of every row, in the order `mesh status --json` lists them.
+    fn rows(live: &super::MeshLive) -> Vec<String> {
+        let name = |p: &super::PeerLive| if p.name.is_empty() { "-".to_string() } else { p.name.clone() };
+        live.peers.iter().map(|p| format!("{} {} {}", name(p), p.state, p.address)).collect()
+    }
+
+    fn bare(address: &str) -> crate::intercom::config::MeshPeer {
+        crate::intercom::config::MeshPeer { address: address.into(), key: String::new() }
+    }
+
+    #[test]
+    fn a_dial_that_reaches_a_device_folds_the_bare_row_of_that_address() {
+        // Two LAN beacons made bare rows; one of the addresses answers as minis.
+        let mut live = super::MeshLive {
+            peers: vec![row("192.168.50.197:7447", "", "connecting"), row("192.168.50.9:7447", "", "connecting")],
+            ..Default::default()
+        };
+        super::attach_status(
+            &mut live,
+            Some("192.168.50.197:7447".into()),
+            "f".repeat(64),
+            "minis".into(),
+            false,
+            Some("connected-outbound"),
+            Some("X25519"),
+        );
+        assert_eq!(
+            rows(&live),
+            ["- connecting 192.168.50.9:7447", "minis connected-outbound 192.168.50.197:7447"],
+            "the address that answered is minis' row; the one that never answered keeps its own"
+        );
+    }
+
+    #[test]
+    fn an_address_is_left_alone_only_while_the_link_of_its_device_runs_through_it() {
+        let rt = runtime();
+        let fp = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
+            state.mesh.peers = vec![row("192.168.50.197:7447", "", "connecting"), row("192.168.50.9:7447", "", "connecting")];
+            // minis answers at its LAN address.
+            super::attach_status(&mut state.mesh, Some("192.168.50.197:7447".into()), fp.clone(), "minis".into(), false, Some("connected-outbound"), None);
+        }
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
+            Some(TEST_PEER),
+            "minis is linked through this address: it is not dialled a second time"
+        );
+        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.9:7447")), None, "no device answered here: it is dialled");
+        // Later the link of minis is one dialled at its Tailscale address.
+        {
+            let mut state = rt.state.lock().unwrap();
+            super::attach_status(&mut state.mesh, Some("100.108.191.102:7447".into()), fp.clone(), "minis".into(), false, Some("connected-outbound"), None);
+            assert_eq!(rows(&state.mesh), ["- connecting 192.168.50.9:7447", "minis connected-outbound 100.108.191.102:7447"]);
+        }
+        assert_eq!(
+            super::active_peer_id(&rt, &bare("192.168.50.197:7447")),
+            None,
+            "the LAN address may have gone to another machine by now: it is dialled again"
+        );
+    }
+
+    #[test]
+    fn an_address_the_peer_book_lists_for_a_linked_device_is_not_dialled() {
+        let rt = runtime();
+        let fp = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
+            state.mesh.peers = vec![row("100.108.191.102:7447", &fp, "connected-outbound")];
+            // What the dial targets say: minis reported this address as its own.
+            state.mesh.address_owner.insert("192.168.50.197:7447".into(), fp.clone());
+        }
+        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.197:7447")), Some(TEST_PEER));
+        rt.state.lock().unwrap().mesh.arbitration.clear();
+        assert_eq!(super::active_peer_id(&rt, &bare("192.168.50.197:7447")), None, "minis is gone: its address is dialled again");
+    }
+
+    #[test]
+    fn a_link_that_ends_leaves_no_row_of_its_device_connected() {
+        let rt = runtime();
+        let fp = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = fp.clone();
+            // A row that took the name of minis later stands ahead of the one its link is on.
+            state.mesh.peers = vec![
+                super::PeerLive { rtt_ms: Some(3), ..row("192.168.50.197:7447", &fp, "backoff") },
+                super::PeerLive { rtt_ms: Some(3), ..row("100.108.191.102:7447", &fp, "connected-inbound") },
+                row("192.168.50.175:7447", &"e".repeat(64), "connected-outbound"),
+            ];
+        }
+        super::end_session(&rt, TEST_LINK, TEST_PEER, &fp, 1);
+        let state = rt.state.lock().unwrap();
+        assert_eq!(
+            rows(&state.mesh),
+            [
+                "- backoff 192.168.50.197:7447",
+                "- disconnected 100.108.191.102:7447",
+                "- connected-outbound 192.168.50.175:7447",
+            ],
+            "the row the link was on says so; another device's link is untouched"
+        );
+        assert!(state.mesh.peers[..2].iter().all(|peer| peer.rtt_ms.is_none()), "{:?}", state.mesh.peers);
+    }
+
+    #[test]
+    fn rows_follow_the_link_in_use_not_a_replaced_connection_that_is_still_read() {
+        // The device of the test link has two rows, and the one its link is
+        // on is not the first.
+        let replaced = || {
+            let rt = runtime();
+            let _open_request = replaced_link(&rt);
+            rt.state.lock().unwrap().mesh.peers =
+                vec![row("192.168.50.197:7447", "trusted", "standby"), row("100.108.191.102:7447", "trusted", "connected-inbound")];
+            rt
+        };
+        let shown = |rt: &Shared| rows(&rt.state.lock().unwrap().mesh);
+        let linked = ["- standby 192.168.50.197:7447", "- connected-inbound 100.108.191.102:7447"];
+        // No address is on standby for a link that has ended.
+        let gone = ["- disconnected 192.168.50.197:7447", "- disconnected 100.108.191.102:7447"];
+
+        // The replaced connection ends first: the device is still linked.
+        let rt = replaced();
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(shown(&rt), linked, "the end of a replaced connection is not the end of the link");
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(shown(&rt), gone);
+
+        // The link in use ends first: the device is gone from then on.
+        let rt = replaced();
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(shown(&rt), gone);
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(shown(&rt), gone);
+    }
+
+    #[test]
+    fn a_device_whose_configured_address_went_to_another_is_shown_as_unlinked() {
+        let rt = runtime();
+        let (minis, cube) = ("f".repeat(64), "e".repeat(64));
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = minis.clone();
+            // minis was reached at a configured name, and is linked from its side now.
+            super::claim_configured_address(&mut state, TEST_LINK, "minis.example:7447".into());
+            state.mesh.peers = vec![
+                super::PeerLive { configured: true, name: "minis".into(), ..row("minis.example:7447", &minis, "connected-inbound") },
+                row("100.108.191.102:7447", &minis, "standby"),
+            ];
+            // A dial to the name is answered by cube: the link of minis ends with that.
+            super::claim_configured_address(&mut state, LinkId::Mesh([8; 32]), "minis.example:7447".into());
+            assert!(!state.mesh.arbitration.contains_key(&TEST_PEER), "the name leads to cube: minis is not linked");
+            assert_eq!(
+                rows(&state.mesh),
+                ["minis disconnected minis.example:7447", "- disconnected 100.108.191.102:7447"],
+                "no row shows a link to minis or stands by for one"
+            );
+            super::attach_status(&mut state.mesh, Some("minis.example:7447".into()), cube, "cube".into(), false, Some("connected-outbound"), None);
+        }
+        // The other address of minis is dialled again, and nothing answers.
+        super::dialling(&rt, "100.108.191.102:7447");
+        super::dial_failed(&rt, "100.108.191.102:7447", "connect timed out".into(), 30_000);
+        assert_eq!(
+            rows(&rt.state.lock().unwrap().mesh),
+            ["cube connected-outbound minis.example:7447", "- backoff 100.108.191.102:7447"]
+        );
+    }
+
+    #[test]
+    fn no_row_shows_a_link_or_stands_by_for_one_once_the_mesh_has_stopped() {
+        let shown_after = |stop: &dyn Fn(&Shared)| {
+            let rt = runtime();
+            up(&rt);
+            rt.state.lock().unwrap().mesh.peers = vec![
+                row("192.168.50.197:7447", "trusted", "connected-inbound"),
+                row("100.108.191.102:7447", "trusted", "standby"),
+                row("192.168.50.175:7447", &"e".repeat(64), "backoff"),
+            ];
+            stop(&rt);
+            let shown = rows(&rt.state.lock().unwrap().mesh);
+            shown
+        };
+        let unlinked = ["- disconnected 192.168.50.197:7447", "- disconnected 100.108.191.102:7447", "- backoff 192.168.50.175:7447"];
+        assert_eq!(shown_after(&super::reset_aborted_links), unlinked, "the mesh loop has ended");
+        assert_eq!(shown_after(&|rt| super::set_inactive(rt, "no mesh identity")), unlinked, "the mesh is inactive");
+    }
+
+    #[test]
+    fn a_dial_begun_as_the_device_links_does_not_turn_its_row_into_a_failure() {
+        let rt = runtime();
+        up(&rt);
+        let failing = |address: &str| super::PeerLive {
+            reason: "connect timed out".into(),
+            retry_at_ms: Some(30_000),
+            ..row(address, "trusted", "backoff")
+        };
+        // The dialers of three addresses of one device have looked: it is not linked.
+        rt.state.lock().unwrap().mesh.peers =
+            vec![failing("192.168.50.197:7447"), failing("100.108.191.102:7447"), failing("10.0.0.9:7447")];
+        // The device links from its side before two of them have written anything.
+        super::dialling(&rt, "10.0.0.9:7447");
+        super::attach_status(&mut rt.state.lock().unwrap().mesh, None, "trusted".into(), "minis".into(), false, Some("connected-inbound"), None);
+        // All three dial, and nothing answers.
+        for address in ["192.168.50.197:7447", "100.108.191.102:7447", "10.0.0.9:7447"] {
+            super::dialling(&rt, address);
+            super::dial_failed(&rt, address, "Connection refused".into(), 1_188);
+        }
+        let state = rt.state.lock().unwrap();
+        assert_eq!(
+            rows(&state.mesh),
+            ["minis connected-inbound 192.168.50.197:7447", "- standby 100.108.191.102:7447", "- standby 10.0.0.9:7447"],
+            "the device is linked: none of its addresses has failed or is waiting for a retry"
+        );
+        assert!(state.mesh.peers.iter().all(|peer| peer.reason.is_empty() && peer.retry_at_ms.is_none()), "{:?}", state.mesh.peers);
+    }
+
+    #[test]
+    fn an_address_goes_on_standby_only_while_its_device_is_linked() {
+        let rt = runtime();
+        let failing = || super::PeerLive {
+            reason: "connect timed out".into(),
+            retry_at_ms: Some(30_000),
+            ..row("192.168.50.197:7447", "trusted", "backoff")
+        };
+        let shown = |rt: &Shared| {
+            let state = rt.state.lock().unwrap();
+            let row = &state.mesh.peers[0];
+            (row.state.clone(), row.reason.clone(), row.retry_at_ms)
+        };
+        up(&rt);
+        rt.state.lock().unwrap().mesh.peers = vec![failing()];
+        super::stand_by(&rt, "192.168.50.197:7447", TEST_PEER);
+        assert_eq!(shown(&rt), ("standby".to_string(), String::new(), None));
+
+        // The link ended between the dialer's look and its write.
+        rt.state.lock().unwrap().mesh.peers = vec![failing()];
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        super::stand_by(&rt, "192.168.50.197:7447", TEST_PEER);
+        assert_eq!(shown(&rt), ("backoff".to_string(), "connect timed out".to_string(), Some(30_000)));
+    }
+
+    // A connection that is closed already: nothing can be written to it.
+    struct ClosedSocket;
+
+    impl futures_util::Stream for ClosedSocket {
+        type Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>;
+        fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(None)
+        }
+    }
+
+    impl futures_util::Sink<super::Message> for ClosedSocket {
+        type Error = tokio_tungstenite::tungstenite::Error;
+        fn poll_ready(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _: super::Message) -> Result<(), Self::Error> {
+            Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_ready(cx)
+        }
+        fn poll_close(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_ready(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_says_whether_the_member_got_its_new_credential() {
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let spki = peer.device.spki();
+        let credential = super::RootAuthority::load(local.identity_dir()).unwrap()
+            .admit_first(peer.presentation.as_bytes(), spki, rt.clock.now_ms(), 60_000).unwrap();
+        let admitted = super::super::handshake::Admitted {
+            peer_spki: spki.to_vec(), peer_name: "peer".into(), kind: super::CredentialKind::Member,
+            credential_not_after: u64::MAX, direction: super::Direction::Inbound,
+            renewal_only: true, presented: credential.as_bytes().to_vec(), tls_kx: String::new(),
+        };
+        let credentials = |socket: &RenewalSocket| {
+            socket.sent.iter().filter(|frame| frame.to_text().is_ok_and(|text| text.contains("credential"))).count()
+        };
+
+        let mut socket = RenewalSocket::default();
+        assert_eq!(super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await, Ok(()));
+        assert_eq!(credentials(&socket), 1);
+
+        // The connection is gone before the credential can be written to it.
+        let sent = super::send_renewal_credential(&rt, &local, &admitted, &mut ClosedSocket).await;
+        assert_eq!(sent, Err("the new credential could not be sent to it".to_string()));
+
+        // A root transfer is in progress: the registry is read-only.
+        let transfer = super::identity::begin_root_transfer(local.identity_dir()).unwrap();
+        let mut socket = RenewalSocket::default();
+        let refused = super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await;
+        assert_eq!(refused, Err(super::identity::IdentityError::TransferInProgress.to_string()));
+        assert_eq!(credentials(&socket), 0, "nothing was issued, so nothing is sent: {:?}", socket.sent);
+        drop(transfer);
+
+        // Once the transfer is over the member is renewed again.
+        let mut socket = RenewalSocket::default();
+        assert_eq!(super::send_renewal_credential(&rt, &local, &admitted, &mut socket).await, Ok(()));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn a_new_connection_of_a_device_is_shown_on_the_row_its_link_was_on() {
+        let minis = "f".repeat(64);
+        // A row that took the name of minis later stands ahead of the one
+        // its link is on.
+        let before = |linked: &str| super::MeshLive {
+            peers: vec![
+                row("192.168.50.197:7447", &minis, "backoff"),
+                super::PeerLive { tls_kx: "X25519".into(), ..row("100.108.191.102:7447", &minis, linked) },
+            ],
+            ..Default::default()
+        };
+        let connected = |live: &super::MeshLive| -> Vec<String> {
+            let shown = |p: &super::PeerLive| format!("{} {} kx={}", p.state, p.address, p.tls_kx);
+            live.peers.iter().filter(|p| p.state.starts_with("connected")).map(shown).collect()
+        };
+
+        // minis connects from its side, and that connection replaces the link.
+        let mut live = before("connected-outbound");
+        super::attach_status(&mut live, None, minis.clone(), "minis".into(), false, Some("connected-inbound"), Some("X25519MLKEM768"));
+        assert_eq!(
+            connected(&live),
+            ["connected-inbound 100.108.191.102:7447 kx=X25519MLKEM768"],
+            "one row shows the link of minis: {:?}",
+            rows(&live)
+        );
+
+        // This machine dials minis and the tie-break refuses the dial: the
+        // link in use stays, and what its row says of it.
+        let mut live = before("connected-inbound");
+        super::attach_status(&mut live, Some("192.168.50.197:7447".into()), minis.clone(), "minis".into(), false, Some("connected-inbound"), None);
+        assert_eq!(connected(&live), ["connected-inbound 192.168.50.197:7447 kx=X25519"], "{:?}", rows(&live));
+        assert_eq!(live.peers.len(), 1, "{:?}", rows(&live));
+    }
+
+    #[tokio::test]
+    async fn a_ping_time_goes_to_the_row_the_link_is_on() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        // The fixture link's device is "trusted"; a row named for it later
+        // stands ahead of the one its link is on.
+        rt.state.lock().unwrap().mesh.peers = vec![row("192.168.50.197:7447", "trusted", "standby"), row("100.108.191.102:7447", "trusted", "connected-inbound")];
+        let work = new_work(&rt);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(8);
+        let incoming = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let (driver, mut outgoing) = drive_test_socket(&rt, local, work, incoming);
+        let ping = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let super::Message::Ping(payload) = outgoing.recv().await.expect("socket closed before ping") {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("no ping was sent");
+        in_tx.send(Ok(super::Message::Pong(ping))).await.unwrap();
+        let measured = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let rtt: Vec<bool> = rt.state.lock().unwrap().mesh.peers.iter().map(|peer| peer.rtt_ms.is_some()).collect();
+                if rtt.contains(&true) {
+                    return rtt;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no ping time was recorded");
+        assert_eq!(measured, [false, true], "the linked row has the ping time, the standby row has none");
+        driver.abort();
+        let _ = driver.await;
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bare_row_joins_the_device_the_peer_book_names_for_its_address() {
+        let (rt, local, temp) = root_runtime();
+        let work = new_work(&rt);
+        let mut dialers = std::collections::HashMap::new();
+        let castle = "c".repeat(64);
+        let named = |rt: &Shared| -> Vec<String> {
+            let state = rt.state.lock().unwrap();
+            state.mesh.peers.iter().map(|p| format!("{} {}", if p.name.is_empty() { "-" } else { &p.name }, p.address)).collect()
+        };
+        // A LAN beacon: an address, and no word of whose it is.
+        super::super::peers::upsert_peer_addr(&temp, "", "", "127.0.0.1:1", "lan", 1).unwrap();
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        assert_eq!(named(&rt), ["- 127.0.0.1:1"]);
+        // castle is then heard of at that address and at one more.
+        for address in ["127.0.0.1:2", "127.0.0.1:1"] {
+            super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2).unwrap();
+        }
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        let mut listed = named(&rt);
+        listed.sort();
+        assert_eq!(listed, ["castle 127.0.0.1:1", "castle 127.0.0.1:2"], "both addresses are castle's rows now");
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.peers.iter().filter(|p| p.fingerprint == castle).count(),
+            2,
+            "and carry its fingerprint"
+        );
+        for (_, task) in dialers {
+            task.abort();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn a_link_puts_the_other_addresses_of_its_device_on_standby_at_once() {
+        let (minis, cube) = ("f".repeat(64), "e".repeat(64));
+        let failing = |address: &str, fp: &str| super::PeerLive {
+            reason: "connect timed out".into(),
+            retry_at_ms: Some(30_000),
+            ..row(address, fp, "backoff")
+        };
+        let mut live = super::MeshLive {
+            peers: vec![
+                failing("192.168.50.197:7447", &minis),
+                row("100.108.191.102:7447", &minis, "connecting"),
+                // Reached this machine itself: its dialer has stopped for good.
+                row("172.17.0.1:7447", &minis, "self"),
+                failing("192.168.50.175:7447", &cube),
+            ],
+            ..Default::default()
+        };
+        // minis connects from its side.
+        super::attach_status(&mut live, None, minis, "minis".into(), false, Some("connected-inbound"), Some("X25519"));
+        assert_eq!(
+            rows(&live),
+            [
+                "minis connected-inbound 192.168.50.197:7447",
+                "- standby 100.108.191.102:7447",
+                "- self 172.17.0.1:7447",
+                "- backoff 192.168.50.175:7447",
+            ]
+        );
+        assert!(live.peers[..2].iter().all(|p| p.reason.is_empty() && p.retry_at_ms.is_none()), "{:?}", live.peers);
+    }
+
+    #[test]
+    fn gossip_leaves_out_addresses_no_other_machine_can_use() {
+        // castle runs an older version and still advertises its proxy TUN.
+        let addresses = ["198.18.0.1:7447", "192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447", "10.0.0.9:7447"]
+            .iter()
+            .map(|addr| super::super::peers::PeerAddressRecord { addr: (*addr).into(), source: "handshake".into(), last_seen_ms: 1 })
+            .collect();
+        let castle = super::super::peers::RecordedPeer {
+            fingerprint: "c".repeat(64),
+            name: "castle".into(),
+            addresses,
+            last_connected_ms: None,
+            last_ip: None,
+        };
+        let told = super::gossip(super::super::peers::PeerBook { version: 1, peers: vec![castle] });
+        assert_eq!(
+            told[0]["addrs"],
+            super::json!(["192.168.50.5:7447", "100.86.59.51:7447", "192.168.50.248:7447", "[fd7a::3b33]:7447"]),
+            "the next four addresses, without the one in 198.18.0.0/15"
+        );
+    }
+
+    /// Run the dialer of `address`, pinned to `key`, until `settled` accepts
+    /// the row of that address, and return that row.
+    async fn dialled_row(
+        rt: &Shared,
+        local: &Arc<super::LocalIdentity>,
+        address: &str,
+        key: &str,
+        settled: impl Fn(&super::PeerLive) -> bool,
+    ) -> super::PeerLive {
+        let peer = crate::intercom::config::MeshPeer { address: address.into(), key: key.into() };
+        let dialer = tokio::spawn(super::dialer_loop(rt.clone(), local.clone(), peer, new_work(rt)));
+        // Windows takes about two seconds to report a refused connection.
+        let found = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let row = rt.state.lock().unwrap().mesh.peers.iter().find(|p| p.address == address).cloned();
+                if row.as_ref().is_some_and(&settled) {
+                    return row.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        dialer.abort();
+        found.unwrap_or_else(|_| panic!("the row of {address} never settled: {:?}", rows(&rt.state.lock().unwrap().mesh)))
+    }
+
+    #[tokio::test]
+    async fn a_failing_dial_shows_backoff_and_its_reason_whatever_the_source_of_the_address() {
+        let (rt, local, temp) = root_runtime();
+        let castle = "c".repeat(64);
+        // Not from the configuration: one recorded for castle, one heard in a beacon.
+        rt.state.lock().unwrap().mesh.peers = vec![row("127.0.0.1:1", &castle, "connecting"), row("127.0.0.1:2", "", "connecting")];
+        for (address, key) in [("127.0.0.1:1", castle.as_str()), ("127.0.0.1:2", "")] {
+            let shown = dialled_row(&rt, &local, address, key, |row| row.state != "connecting").await;
+            assert_eq!(shown.state, "backoff", "{shown:?}");
+            assert!(shown.reason.contains("refused"), "the row says why the dial failed: {shown:?}");
+            assert!(shown.retry_at_ms.is_some(), "and when it is tried again: {shown:?}");
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_address_that_lost_its_row_is_listed_again_when_it_is_dialled() {
+        let (rt, local, temp) = root_runtime();
+        let castle = "c".repeat(64);
+        // castle was linked through its first address, so the row of its
+        // second one was folded away; now the link is gone.
+        rt.state.lock().unwrap().mesh.peers = vec![super::PeerLive { name: "castle".into(), ..row("127.0.0.1:1", &castle, "disconnected") }];
+        let shown = dialled_row(&rt, &local, "127.0.0.1:2", &castle, |row| row.state == "backoff").await;
+        assert_eq!((shown.name.as_str(), shown.fingerprint.as_str()), ("castle", castle.as_str()), "{shown:?}");
+        assert!(shown.reason.contains("refused") && shown.pinned && !shown.configured, "{shown:?}");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_address_of_a_device_linked_elsewhere_is_on_standby_not_connecting() {
+        let (rt, local, temp) = root_runtime();
+        let minis = "f".repeat(64);
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.links.insert(TEST_LINK).mesh_fingerprint = minis.clone();
+            state.mesh.peers = vec![
+                row("100.108.191.102:7447", &minis, "connected-inbound"),
+                super::PeerLive { reason: "connect timed out".into(), retry_at_ms: Some(1), ..row("192.168.50.197:7447", &minis, "backoff") },
+            ];
+        }
+        let shown = dialled_row(&rt, &local, "192.168.50.197:7447", &minis, |row| row.state != "backoff").await;
+        assert_eq!(shown.state, "standby", "minis is linked through another address: this one is not dialled");
+        assert!(shown.reason.is_empty() && shown.retry_at_ms.is_none(), "{shown:?}");
+        // The row that carries the link is left as it is.
+        let peer = crate::intercom::config::MeshPeer { address: "100.108.191.102:7447".into(), key: minis };
+        let dialer = tokio::spawn(super::dialer_loop(rt.clone(), local.clone(), peer, new_work(&rt)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        dialer.abort();
+        assert_eq!(rows(&rt.state.lock().unwrap().mesh)[0], "- connected-inbound 100.108.191.102:7447");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_ip_of_a_link_comes_from_the_record_of_its_device() {
+        use super::super::peers::{record_connected, upsert_peer_addr};
+        let (rt, _local, temp) = root_runtime();
+        let (minis, cube) = ("f".repeat(64), "e".repeat(64));
+        // A beacon was heard from the address minis has now; cube had that
+        // address before. The beacon's record and cube's come first.
+        upsert_peer_addr(&temp, "", "", "192.168.50.20:7447", "lan", 1).unwrap();
+        for (fp, name, own, ip) in [(&cube, "cube", "10.0.0.2:7447", "10.0.0.2"), (&minis, "minis", "192.168.50.197:7447", "192.168.50.197")] {
+            upsert_peer_addr(&temp, fp, name, own, "gossip", 1).unwrap();
+            record_connected(&temp, fp, name, Some(ip), &["192.168.50.20:7447".into()], "handshake", 2).unwrap();
+        }
+        rt.state.lock().unwrap().mesh.peers = vec![
+            super::PeerLive { name: "minis".into(), ..row("192.168.50.20:7447", &minis, "connected-inbound") },
+            super::PeerLive { name: "cube".into(), ..row("10.0.0.2:7447", &cube, "connected-outbound") },
+        ];
+        let net = rt.network_status().await;
+        let shown: Vec<(&str, &str)> = net.peers.iter().map(|p| (p.name.as_str(), p.remote_ip.as_str())).collect();
+        assert_eq!(shown, [("minis", "192.168.50.197"), ("cube", "10.0.0.2")], "each link has the IP of its own device");
+        assert!(net.peers[0].all_addrs.iter().any(|a| a.addr == "192.168.50.197:7447"), "and that device's addresses: {:?}", net.peers[0]);
+        let devices = crate::intercom::mesh::devices::devices(&net.peers);
+        assert_eq!(devices[0].address_cell(), "192.168.50.197:7447", "`mesh status` shows where the inbound link comes from");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     fn runtime() -> Shared {
         use std::collections::{HashMap, HashSet};
         Arc::new(Runtime {
@@ -3869,6 +4621,123 @@ mod tests {
         super::super::commands::create(&rt.cfg, Some("root"), rt.clock.now_ms()).unwrap();
         let local = super::load_snapshot(&rt.cfg).local.unwrap();
         (rt, local, temp)
+    }
+
+    /// A link can end while the addresses its peer reported are being written
+    /// to the peer book, and the task that handles the frame ends with it.
+    /// The write is finished all the same, so the addresses have to be dialled.
+    #[tokio::test]
+    async fn addresses_recorded_while_their_link_ends_are_still_dialled() {
+        let (rt, local, temp) = root_runtime();
+        let work = new_work(&rt);
+        let castle = "c".repeat(64);
+        let frame = super::json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": ["127.0.0.1:1"], "known": []});
+        // The mesh loop waits to be told that the peer book has changed.
+        let wake = rt.state.lock().unwrap().mesh.peers_wake.clone();
+        let told = wake.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        // Every writer of the peer book takes this lock first. Held here, it
+        // keeps the frame's addresses from being written until the link has
+        // ended, however the threads of this test are scheduled.
+        let book_lock = super::identity::sibling_lock_path(&temp.join("mesh"), "peers").unwrap();
+        let book_lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(book_lock).unwrap();
+        book_lock.lock().unwrap();
+        {
+            let from = Some(std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+            let handling = super::handle_mesh_endpoints(&rt, &castle, "castle", from, frame);
+            tokio::pin!(handling);
+            assert!(futures_util::poll!(handling.as_mut()).is_pending(), "the frame is handled up to the write");
+            // The link ends here: nothing waits for the write any more.
+        }
+        book_lock.unlock().unwrap();
+        let recorded = || super::super::peers::load_peers(&temp).peers.iter().any(|peer| peer.fingerprint == castle);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !recorded() {
+            assert!(std::time::Instant::now() < deadline, "the address was never written to the peer book");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), told).await.is_ok(),
+            "the address is in the peer book, and the mesh loop was never told"
+        );
+        // Told, the loop starts a dialer for every address in the book.
+        let mut dialers = std::collections::HashMap::new();
+        super::sync_dynamic_dialers(&rt, &local, &[], "", &work, &mut dialers);
+        assert!(dialers.contains_key("127.0.0.1:1"), "{:?}", dialers.keys());
+        for (_, task) in dialers {
+            task.abort();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Word of a change in the peer book reaches the mesh loop while it is
+    /// busy with something else, here its check of the identity files. The
+    /// loop has to start the dialers for the new addresses when it is done
+    /// with that: nothing tells it a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_book_change_is_not_missed_while_the_mesh_loop_is_busy() {
+        let (mut rt, local, temp) = root_runtime();
+        let clock = crate::clock::Clock::manual_for_test();
+        clock.resume_at(1_000_000);
+        Arc::get_mut(&mut rt).unwrap().clock = clock.clone();
+        Arc::get_mut(&mut rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()), ..Default::default()
+        });
+        rt.state.lock().unwrap().mesh.stamp = super::mesh_dir_stamp(local.identity_dir());
+        let work = new_work(&rt);
+        let runner = tokio::spawn({
+            let (rt, local, work) = (rt.clone(), local.clone(), work.clone());
+            async move { super::run(rt, local, &work).await }
+        });
+        let manual = clock.manual().unwrap();
+        let waiting = || manual.status().pending.iter().any(|timer| timer.label == "intercom-mesh-stamp");
+        let dialled = |address: &str| rt.state.lock().unwrap().mesh.peers.iter().any(|peer| peer.address == address);
+        let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+        let castle = "c".repeat(64);
+        // Once told by a link that reports an address, once by a request to reconnect.
+        for address in ["127.0.0.1:1", "127.0.0.1:2"] {
+            wait_for(|| waiting().then_some(())).await;
+            // The loop checks the identity files under this lock. Another
+            // thread takes it, and the loop is let out of its wait: it stands
+            // at the lock, with its own handle on it, and waits for nothing.
+            let handles = Arc::strong_count(&gate);
+            let (let_go, held) = std::sync::mpsc::channel::<()>();
+            let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn({
+                let gate = gate.clone();
+                move || {
+                    let _gate = gate.lock().unwrap();
+                    locked.send(()).unwrap();
+                    let _ = held.recv();
+                }
+            });
+            wait_for(|| is_locked.try_recv().ok()).await;
+            manual.advance(250);
+            wait_for(|| (Arc::strong_count(&gate) == handles + 2).then_some(())).await;
+
+            if address.ends_with(":1") {
+                let from = Some(std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+                let frame = super::json!({"type": "mesh_endpoints", "v": 1, "listen_port": 0, "addrs": [address], "known": []});
+                super::handle_mesh_endpoints(&rt, &castle, "castle", from, frame).await;
+            } else {
+                super::super::peers::upsert_peer_addr(&temp, &castle, "castle", address, "gossip", 2).unwrap();
+                rt.mesh_reconnect_now();
+            }
+            assert!(!dialled(address), "the loop is busy: it cannot have started a dialer yet");
+
+            let_go.send(()).unwrap();
+            holder.join().unwrap();
+            let started = tokio::time::timeout(Duration::from_secs(5), async {
+                while !dialled(address) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(started.await.is_ok(), "{address} is in the peer book, and the mesh loop never started a dialer for it");
+        }
+        rt.stop.send(true).unwrap();
+        runner.await.unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
