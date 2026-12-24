@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { PLATFORMS, validateMetadata, validateTag, validateGitTag } from './validate-release.mjs';
-import { assertBinaryArch, npmSync, prepareNative } from './prepare-native.mjs';
+import { assertBinaryArch, npmSync, packedEntry, prepareNative } from './prepare-native.mjs';
 import { publishPackages } from './publish-packages.mjs';
 import { bumpRelease } from './bump-release.mjs';
 import { compareSemver, writebackDecision, writebackRelease } from './writeback-release.mjs';
@@ -318,7 +318,7 @@ test('all packed packages include the approved MIT license', t => {
       put(`${p.directory}/${p.binary}`, '#!/bin/sh\necho license-pack-fixture\n');
       chmodSync(join(root, p.directory, p.binary), 0o755);
     }
-    const [pack] = JSON.parse(npmSync(['pack', '--json', '--pack-destination', destination], { cwd: join(root, p.directory), encoding: 'utf8', stdio: 'pipe' }));
+    const pack = packedEntry(npmSync(['pack', '--json', '--pack-destination', destination], { cwd: join(root, p.directory), encoding: 'utf8', stdio: 'pipe' }));
     const packedLicense = execFileSync('tar', ['-xOzf', join(destination, pack.filename), 'package/LICENSE'], { encoding: 'utf8', stdio: 'pipe' });
     assert.equal(packedLicense, license, `license included despite files whitelist: ${p.name}`);
   }
@@ -394,6 +394,35 @@ test('tag must be the checked-out commit and an ancestor of main (real git)', t 
   assert.throws(() => validateGitTag(root, 'v0.2.0'), /ancestor/);
   git('update-ref', '-d', 'refs/remotes/origin/main');
   assert.throws(() => validateGitTag(root, 'v0.2.0'), /origin\/main.*missing|fetch.*origin\/main/);
+});
+
+// What `npm pack --json` printed for one fixture package: npm 8.19.4, 9.8.1,
+// 10.2.3 and 11.19.0 as an array of entries, npm 12.2.0 as an object that maps
+// the package name to the same entry.
+test('the packed entry is read from the array npm up to 11 prints and the object npm 12 prints', () => {
+  const entry = {
+    id: 'pi-famulus-linux-x64@0.1.0', name: 'pi-famulus-linux-x64', version: '0.1.0', size: 208, unpackedSize: 94,
+    shasum: '7ddc4359d77f2eb041c08048730fec6d17ccb5cf',
+    integrity: 'sha512-8vMhOkBKIJXAmJbv43FbBiRW11Mr1ocMqqk16Vah/4ALdiIO0pBsVlAOcHLpPDz+P9FplJ/MLo9Dp0WneXMMHQ==',
+    filename: 'pi-famulus-linux-x64-0.1.0.tgz',
+    files: [{ path: 'bin/pi-famulus', size: 18, mode: 493 }, { path: 'package.json', size: 76, mode: 420 }],
+    entryCount: 2, bundled: [],
+  };
+  const printed = value => `${JSON.stringify(value, null, 2)}\n`;
+  assert.deepEqual(packedEntry(printed([entry])), entry, 'npm up to 11');
+  assert.deepEqual(packedEntry(printed({ [entry.name]: entry })), entry, 'npm 12');
+  // Anything else is refused, and the error shows what npm printed.
+  const other = { ...entry, name: 'pi-famulus', filename: 'pi-famulus-0.1.0.tgz' };
+  for (const output of [
+    '', '\n', 'npm warn unexpected text\n', 'null', '5', '"pi-famulus-linux-x64-0.1.0.tgz"', '[]', '{}', '[null]',
+    printed([entry, other]), printed({ [entry.name]: entry, [other.name]: other }),
+    printed(entry), printed([{ ...entry, filename: undefined }]), printed({ [entry.name]: { ...entry, files: undefined } }),
+  ]) {
+    assert.throws(() => packedEntry(output), error => {
+      assert.ok(error.message.includes(`got: ${JSON.stringify(output.slice(0, 300))}`), `${JSON.stringify(output.slice(0, 40))} gave: ${error.message}`);
+      return true;
+    });
+  }
 });
 
 // These two tests exercise Unix executable bits/inodes with real sh fixtures.
