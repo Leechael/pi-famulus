@@ -854,6 +854,10 @@ fn reset_aborted_links(rt: &Shared) {
     restamp_mesh_labels(&mut state);
     state.mesh.mesh_links = state.links.mesh_count();
     links_ended(&mut state.mesh.peers, None);
+    // Every dialer has been stopped: no dial is under way any more.
+    for row in state.mesh.peers.iter_mut().filter(|row| row.state == "connecting") {
+        row.state = "disconnected".into();
+    }
     state.mesh.wake.notify_waiters();
 }
 
@@ -1919,6 +1923,7 @@ async fn admit(
     };
     // The session starts in the step that shows the link, with nothing
     // waited for in between: a link that shows has a session to answer on.
+    let mut end = SessionEnd { rt: rt.clone(), id, peer_id, fp: fp.clone(), generation, ended: false };
     let started = rt.clock.now_ms();
     session(
         rt.clone(),
@@ -1936,6 +1941,7 @@ async fn admit(
         initial_frame,
     )
     .await;
+    end.ended = true;
     if reject {
         return AdmitEnd::Lost("the device is already linked".into());
     }
@@ -1953,6 +1959,36 @@ fn pinned_by_configuration(peers: &[MeshPeer], dialled: Option<&str>, own_fp: &s
     match dialled.and_then(|address| peers.iter().find(|peer| peer.address == address && !own(peer))) {
         Some(entry) => !entry.key.is_empty(),
         None => peers.iter().any(|peer| matches!(pin_bytes(&peer.key), Ok(Some(key)) if pinned_equals(&key, peer_spki))),
+    }
+}
+
+/// Ends the session of a connection whose task is dropped before the
+/// session has ended by itself. The mesh loop stops the dialer of an
+/// address that is no longer one to dial, and the connection that dialer
+/// made is closed with it. The link would otherwise stay listed as up with
+/// nothing reading or writing it, and a request written to it would have
+/// its 15 seconds to wait.
+struct SessionEnd {
+    rt: Shared,
+    id: LinkId,
+    peer_id: [u8; 32],
+    fp: String,
+    generation: u64,
+    ended: bool,
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        if self.ended || std::thread::panicking() {
+            return;
+        }
+        // Another thread may have panicked with the state locked. This task
+        // has not, and ends its session all the same.
+        let mut state = self.rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        end_session_in(&mut state, self.id, self.peer_id, &self.fp, self.generation);
+        // The mesh loop left the row of the address in place while it
+        // showed a link, and goes over its rows once more.
+        state.mesh.peers_wake.notify_one();
     }
 }
 
@@ -4454,8 +4490,11 @@ fn release_inbox(
 }
 
 fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
-    let mut state = rt.state.lock().unwrap();
-    settle_generation(&mut state, id, generation);
+    end_session_in(&mut rt.state.lock().unwrap(), id, peer_id, fp, generation);
+}
+
+fn end_session_in(state: &mut State, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
+    settle_generation(state, id, generation);
     let current = state
         .mesh
         .arbitration
@@ -4473,7 +4512,7 @@ fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation:
     if !keep {
         state.links.remove(id);
     }
-    restamp_mesh_labels(&mut state);
+    restamp_mesh_labels(state);
     state.mesh.mesh_links = state.links.mesh_count();
     links_ended(&mut state.mesh.peers, Some(fp));
     state.mesh.wake.notify_waiters();
@@ -7905,5 +7944,210 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(temp_a).unwrap();
+    }
+
+    /// A session that is dropped ends its link also when another thread has
+    /// panicked with the state locked: that thread is the one to fail, not
+    /// the task that is dropped.
+    #[test]
+    fn a_dropped_session_ends_its_link_after_another_thread_panicked_with_the_state_locked() {
+        let rt = runtime();
+        up(&rt);
+        let panicking = std::thread::spawn({
+            let rt = rt.clone();
+            move || {
+                let _state = rt.state.lock().unwrap();
+                panic!("this thread fails with the state locked");
+            }
+        });
+        assert!(panicking.join().is_err() && rt.state.is_poisoned());
+        drop(super::SessionEnd { rt: rt.clone(), id: TEST_LINK, peer_id: TEST_PEER, fp: "trusted".into(), generation: 1, ended: false });
+        let state = rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!state.mesh.peer_up(&TEST_PEER), "the link is still listed");
+    }
+
+    // What a dialer leaves behind when the mesh loop stops it.
+
+    /// A root that listens and a member, each with the loop that runs its
+    /// mesh. The member dials `peers`, where `ROOT` stands for the root, and
+    /// the address it dials the root at is returned: the root's port under
+    /// a name, which is not what the root reports of itself.
+    async fn supervised_pair(peers: &[&str]) -> (Shared, Shared, String, std::path::PathBuf, [tokio::task::JoinHandle<()>; 2]) {
+        let (mut root_rt, _, temp) = root_runtime();
+        Arc::get_mut(&mut root_rt).unwrap().cfg.mesh = Some(crate::intercom::config::MeshConfig {
+            listen: Some("127.0.0.1:0".into()), ..Default::default()
+        });
+        first_member(&root_rt, &temp);
+        let mut peer_rt = runtime();
+        let peer_cfg = &mut Arc::get_mut(&mut peer_rt).unwrap().cfg;
+        peer_cfg.state_dir = temp.join("peer");
+        peer_cfg.mesh = Some(crate::intercom::config::MeshConfig { listen: Some(String::new()), ..Default::default() });
+        let root_task = tokio::spawn(super::supervise(root_rt.clone()));
+        let bound: std::net::SocketAddr = bound_address(&root_rt).await.parse().unwrap();
+        let addr = format!("localhost:{}", bound.port());
+        for peer in peers {
+            let at = if *peer == "ROOT" { addr.as_str() } else { peer };
+            super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", at, "lan", 1).unwrap();
+        }
+        let peer_task = tokio::spawn(super::supervise(peer_rt.clone()));
+        (root_rt, peer_rt, addr, temp, [root_task, peer_task])
+    }
+
+    /// Wait until the two are linked and the member's peer book holds all
+    /// that their link puts there. That is the address the member dialled,
+    /// which its dialer records when the session starts, and the root's port
+    /// at the address the link goes to, which is what the root reports of
+    /// itself. Each is written once, by a task of its own, in either order,
+    /// and nothing more comes into the book.
+    async fn linked(root_rt: &Shared, peer_rt: &Shared, dialled: &str) {
+        for rt in [root_rt, peer_rt] {
+            wait_for(|| (rt.state.lock().unwrap().mesh.mesh_links == 1).then_some(())).await;
+        }
+        let reported = bound_address(root_rt).await;
+        let on_record = || {
+            let book = super::super::peers::load_peers(&peer_rt.cfg.state_dir);
+            let from_link = |addr: &str| {
+                book.peers.iter().flat_map(|peer| &peer.addresses).any(|at| at.addr == addr && at.source == "handshake")
+            };
+            (from_link(dialled) && from_link(&reported)).then_some(())
+        };
+        wait_for(on_record).await;
+    }
+
+    async fn stop_pair(rts: [&Shared; 2], tasks: [tokio::task::JoinHandle<()>; 2], temp: std::path::PathBuf) {
+        for rt in rts {
+            rt.stop.send(true).unwrap();
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("the mesh loop did not stop").unwrap();
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The one link of `rt`, and a request written to its connection in use
+    /// that waits for its reply.
+    fn written_request(rt: &Shared) -> ([u8; 32], super::Arbitration, tokio::sync::oneshot::Receiver<super::Value>) {
+        let mut state = rt.state.lock().unwrap();
+        let (peer_id, row) = state.mesh.arbitration.iter().next().map(|(peer_id, row)| (*peer_id, row.clone())).unwrap();
+        let (reply, waiter) = tokio::sync::oneshot::channel();
+        let connection = &mut state.links.get_mut(row.id).connection;
+        connection.pending.insert((row.generation, "written".into()), reply);
+        connection.written.insert((row.generation, "written".into()));
+        (peer_id, row, waiter)
+    }
+
+    /// Take `addr` out of the peer book of `rt` and tell its mesh loop,
+    /// which stops the dialer of that address.
+    fn forget_address(rt: &Shared, addr: &str) {
+        assert!(super::super::peers::remove_peer(&rt.cfg.state_dir, addr).unwrap());
+        rt.state.lock().unwrap().mesh.peers_wake.notify_one();
+    }
+
+    /// The mesh loop stops the dialer of an address that has left the peer
+    /// book. The link that dialer made ends with it: its connection is
+    /// closed, so the machine may not go on listing the link as up, and a
+    /// request written to it has no reply to wait for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_ends_with_the_dialer_that_made_it() {
+        let (root_rt, peer_rt, addr, temp, tasks) = supervised_pair(&["ROOT"]).await;
+        linked(&root_rt, &peer_rt, &addr).await;
+        let (_, _, mut waiter) = written_request(&peer_rt);
+
+        forget_address(&peer_rt, &addr);
+        let ended = || {
+            let state = peer_rt.state.lock().unwrap();
+            let mesh = &state.mesh;
+            (mesh.arbitration.is_empty() && mesh.live_sockets == 0 && mesh.mesh_links == 0 && mesh.peers.is_empty())
+                .then_some(())
+        };
+        if tokio::time::timeout(Duration::from_secs(2), wait_for(ended)).await.is_err() {
+            let state = peer_rt.state.lock().unwrap();
+            let rows: Vec<_> = state.mesh.peers.iter().map(|row| format!("{} {}", row.address, row.state)).collect();
+            panic!(
+                "the link outlived its dialer: {} links, {} sockets, rows {rows:?}",
+                state.mesh.arbitration.len(), state.mesh.live_sockets
+            );
+        }
+        assert_eq!(waiter.try_recv().expect("the request was left waiting")["code"], "unknown");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// The same for a connection that a newer one of the device has
+    /// replaced and that is still read: when its dialer is stopped, nothing
+    /// reads it any more, and the connection in use stays as it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replaced_connection_is_no_longer_read_once_its_dialer_is_stopped() {
+        let (root_rt, peer_rt, addr, temp, tasks) = supervised_pair(&["ROOT"]).await;
+        linked(&root_rt, &peer_rt, &addr).await;
+        let (peer_id, dialled, mut waiter) = written_request(&peer_rt);
+        // A newer connection of the root takes the link over, as one that
+        // wins the tie-break does.
+        let (in_use, _inlet) = tokio::sync::mpsc::channel(1);
+        let newer = {
+            let mut state = peer_rt.state.lock().unwrap();
+            super::supersede(&mut state, dialled.id);
+            let generation = state.mesh.allocate_generation();
+            let direction = super::Direction::Inbound;
+            state.mesh.arbitration.insert(peer_id, super::Arbitration { generation, direction, ..dialled.clone() });
+            let connection = &mut state.links.get_mut(dialled.id).connection;
+            connection.generation = generation;
+            connection.writer = Some(in_use);
+            state.mesh.live_sockets += 1;
+            generation
+        };
+        let standing = || {
+            let state = peer_rt.state.lock().unwrap();
+            let connection = &state.links.get(dialled.id).connection;
+            (connection.draining, state.mesh.arbitration[&peer_id].generation, state.mesh.live_sockets)
+        };
+        assert_eq!(standing(), (Some(dialled.generation), newer, 1));
+
+        forget_address(&peer_rt, &addr);
+        let unread = || standing().0.is_none().then_some(());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), wait_for(unread)).await.is_ok(),
+            "the replaced connection is still listed as read, with its dialer stopped"
+        );
+        assert_eq!(standing(), (None, newer, 1), "the connection in use was touched");
+        assert_eq!(waiter.try_recv().expect("the request was left waiting")["code"], "unknown");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
+    }
+
+    /// A dial that is under way when its dialer is stopped leaves nothing
+    /// behind when its address left the peer book. When the mesh went
+    /// inactive, the row of the address may not go on saying `connecting`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dial_under_way_leaves_no_row_that_says_connecting() {
+        // An address that takes a connection and then says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at_silent = silent.local_addr().unwrap().to_string();
+        let (taken, dials) = std::sync::mpsc::channel();
+        std::thread::spawn(move || silent.incoming().flatten().try_for_each(|dial| taken.send(dial)));
+        let closed = |mut dial: std::net::TcpStream| {
+            dial.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut hello = Vec::new();
+            std::io::Read::read_to_end(&mut dial, &mut hello).is_ok()
+        };
+        let (root_rt, peer_rt, _, temp, tasks) = supervised_pair(&[&at_silent]).await;
+        let rows = || -> Vec<String> {
+            peer_rt.state.lock().unwrap().mesh.peers.iter().map(|row| format!("{} {}", row.address, row.state)).collect()
+        };
+        let connecting = [format!("{at_silent} connecting")];
+
+        let dial = dials.recv_timeout(Duration::from_secs(5)).expect("the address was never dialled");
+        assert_eq!(rows(), connecting);
+        forget_address(&peer_rt, &at_silent);
+        wait_for(|| rows().is_empty().then_some(())).await;
+        assert!(closed(dial), "the dial was left open");
+
+        super::super::peers::upsert_peer_addr(&peer_rt.cfg.state_dir, "", "", &at_silent, "lan", 2).unwrap();
+        peer_rt.state.lock().unwrap().mesh.peers_wake.notify_one();
+        let dial = dials.recv_timeout(Duration::from_secs(5)).expect("the address was never dialled again");
+        assert_eq!(rows(), connecting);
+        std::fs::remove_dir_all(peer_rt.cfg.state_dir.join("mesh")).unwrap();
+        wait_for(|| (peer_rt.state.lock().unwrap().mesh.state == "inactive").then_some(())).await;
+        assert!(closed(dial), "the dial was left open");
+        assert_eq!(rows(), [format!("{at_silent} disconnected")], "nothing is dialled while the mesh is inactive");
+        stop_pair([&root_rt, &peer_rt], tasks, temp).await;
     }
 }
