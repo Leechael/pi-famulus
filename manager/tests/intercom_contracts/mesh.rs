@@ -8430,3 +8430,31 @@ fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
     });
     assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
 }
+
+/// The root goes by its registry for a member it has no link to as well: a
+/// device that is renamed while it is away is listed under its new name.
+#[test]
+fn the_root_lists_a_renamed_member_it_has_no_link_to_under_its_new_name() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    // The root has an address on record for the leaf, where nothing answers.
+    recorded_for(&root, &device_fp(&leaf), "leaf", "127.0.0.1:1");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let tried = |rows: &[Value]| rows.len() == 1 && rows[0]["state"] == "backoff";
+    let rows = wait_status_rows(&root, "the root never dialled the address of the leaf", tried);
+    assert_eq!(rows[0]["name"], "leaf", "{rows:?}");
+
+    mesh_rename(&root, &["leaf", "twig"]);
+    root.let_pass(500);
+    let rows = wait_status_rows(&root, "the root never dialled the address of the leaf again", tried);
+    assert_eq!(rows[0]["name"], "twig", "{rows:?}");
+    let text = mesh_status_text(&root);
+    let section = peers_section(&text);
+    assert_eq!(section[0], "peers:    1 device, 0 connected", "{text}");
+    assert_eq!(section[1].split_whitespace().next(), Some("twig"), "{text}");
+    assert!(!text.contains("leaf"), "{text}");
+}

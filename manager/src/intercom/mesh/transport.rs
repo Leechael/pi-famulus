@@ -360,6 +360,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     let own_fp = fingerprint(local.device_spki());
     let book = super::peers::load_peers(&rt.cfg.state_dir);
     let initial_targets = super::peers::merged_dial_targets(&static_peers, &book, &own_fp);
+    let registered = registered_names(local.identity_dir());
     {
         let mut state = rt.state.lock().unwrap();
         state.mesh.state = "active".into();
@@ -392,7 +393,7 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
                 pinned: !target.peer.key.is_empty(),
                 configured: target.configured,
                 fingerprint: target.fingerprint.clone(),
-                name: target.name.clone(),
+                name: registered.get(&target.fingerprint).unwrap_or(&target.name).clone(),
                 state: "connecting".into(),
                 ..PeerLive::default()
             })
@@ -497,6 +498,7 @@ fn sync_dynamic_dialers(
 ) {
     let book = super::peers::load_peers(&rt.cfg.state_dir);
     let targets = super::peers::merged_dial_targets(static_peers, &book, own_fp);
+    let registered = registered_names(&rt.cfg.state_dir.join("mesh"));
     let wanted: HashMap<String, super::peers::DialTarget> = targets
         .into_iter()
         .map(|t| (t.peer.address.clone(), t))
@@ -513,10 +515,14 @@ fn sync_dynamic_dialers(
         let mut state = rt.state.lock().unwrap();
         state.mesh.address_owner.retain(|addr, _| wanted.contains_key(addr));
         for (addr, target) in &wanted {
-            // A device that has a row goes by the name on it, which is that
-            // of its link while it has one. The peer book has the name of an
-            // earlier link, or one that another machine passed on.
-            let name = row_name(&state.mesh.peers, &target.fingerprint)
+            // The root goes by its registry. Elsewhere a device that has a
+            // row goes by the name on it, which is that of its link while it
+            // has one. The peer book has the name of an earlier link, or one
+            // that another machine passed on.
+            let name = registered
+                .get(&target.fingerprint)
+                .cloned()
+                .or_else(|| row_name(&state.mesh.peers, &target.fingerprint))
                 .unwrap_or_else(|| target.name.clone());
             if !target.configured && !target.fingerprint.is_empty() {
                 // The peer book names the device at this address. A row that
@@ -871,18 +877,37 @@ fn write_registry_under_gate<T, E>(
     Ok(value)
 }
 
-/// On the root, call every linked device what the registry calls it. The
-/// root names a device when it opens a link to it. A name that the registry
-/// gets while the link is up is taken from here, in each place where the
-/// root reads its registry and does not open its links again.
+/// On the root, call every device what the registry calls it, on its link
+/// and on its rows. The root names a device when it opens a link to it or
+/// lists its addresses. A name that the registry gets afterwards is taken
+/// from here, in each place where the root reads its registry and does not
+/// open its links again.
 fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) {
     if !state.mesh.is_root {
         return;
     }
     for member in members {
         let fp = fingerprint(&member.spki);
-        relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, shown_name(&fp, &member.name));
+        let name = shown_name(&fp, &member.name);
+        relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
+        name_rows(&mut state.mesh.peers, &fp, &name);
     }
+}
+
+/// On the root, the name its registry has for each member, by fingerprint.
+/// Empty on any other machine. The root lists the addresses of a member it
+/// has no link to under this name, not under the one in its peer book.
+fn registered_names(dir: &Path) -> HashMap<String, String> {
+    if !root_key_present(dir) {
+        return HashMap::new();
+    }
+    let members = RootAuthority::load(dir).map(|root| root.list()).unwrap_or_default();
+    let named = members.into_iter().map(|member| {
+        let fp = fingerprint(&member.spki);
+        let name = shown_name(&fp, &member.name);
+        (fp, name)
+    });
+    named.collect()
 }
 
 fn write_membership_under_gate<T, E>(
