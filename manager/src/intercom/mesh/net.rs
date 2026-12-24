@@ -171,14 +171,22 @@ pub fn format_host_port(ip: IpAddr, port: u16) -> String {
     }
 }
 
-/// The addresses this device tells its peers and puts into invites: what
-/// `mesh.listen` names, then every local address a peer can be expected to
-/// reach (see `usable_ips`).
+/// The addresses this device tells its peers and puts into invites: those
+/// its listener takes connections on. One address that `mesh.listen` names
+/// is told alone, whatever it is, and a name as it is written: each peer
+/// resolves it. A wildcard is told as the local addresses of its family
+/// that a peer can be expected to reach (see `usable_ips`), and the IPv6
+/// wildcard as those of both families where it takes IPv4 connections too.
 pub fn advertised_addrs(listen: &str, bound_port: Option<u16>) -> Vec<String> {
-    advertised_from(listen, bound_port, detect_local_ips)
+    advertised_from(listen, bound_port, detect_local_ips, v6_wildcard_takes_v4)
 }
 
-fn advertised_from(listen: &str, bound_port: Option<u16>, local_ips: impl FnOnce() -> Vec<IpAddr>) -> Vec<String> {
+fn advertised_from(
+    listen: &str,
+    bound_port: Option<u16>,
+    local_ips: impl FnOnce() -> Vec<IpAddr>,
+    v6_takes_v4: impl FnOnce() -> bool,
+) -> Vec<String> {
     if listen.is_empty() || listen == "off" {
         return Vec::new();
     }
@@ -190,25 +198,45 @@ fn advertised_from(listen: &str, bound_port: Option<u16>, local_ips: impl FnOnce
     if port == 0 {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    if let Some(addr) = parsed {
-        if addr.ip().is_loopback() {
-            out.push(format_host_port(addr.ip(), port));
-            return out;
-        }
-        if !addr.ip().is_unspecified() {
-            out.push(format_host_port(addr.ip(), port));
-        }
-    } else if let Some((host, _)) = listen.rsplit_once(':') {
-        out.push(format!("{host}:{port}"));
+    let Some(addr) = parsed else {
+        return listen.rsplit_once(':').map(|(host, _)| format!("{host}:{port}")).into_iter().collect();
+    };
+    if !addr.ip().is_unspecified() {
+        return vec![format_host_port(addr.ip(), port)];
     }
-    for ip in local_ips() {
-        let candidate = format_host_port(ip, port);
-        if !out.contains(&candidate) {
-            out.push(candidate);
-        }
-    }
-    out
+    let v4 = addr.is_ipv4() || v6_takes_v4();
+    let taken = |ip: &IpAddr| if ip.is_ipv4() { v4 } else { addr.is_ipv6() };
+    local_ips().into_iter().filter(taken).map(|ip| format_host_port(ip, port)).collect()
+}
+
+/// Whether the IPv6 socket `socket` takes IPv4 connections as well. The
+/// system decides that for a socket which was not told otherwise, as the
+/// daemon's listener is not (`net.ipv6.bindv6only` on Linux and
+/// `net.inet6.ip6.v6only` on macOS, which both let it by default).
+#[cfg(unix)]
+fn takes_v4(socket: &impl std::os::fd::AsRawFd) -> bool {
+    let mut only: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the descriptor is open while `socket` is borrowed, and `only`
+    // is as long as `len` says.
+    let read = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, (&raw mut only).cast(), &raw mut len)
+    };
+    read != 0 || only == 0
+}
+
+/// Whether a listener on the IPv6 wildcard takes IPv4 connections as well:
+/// one that the standard library opens there, close-on-exec as all of its
+/// sockets are, is asked what it does.
+#[cfg(unix)]
+fn v6_wildcard_takes_v4() -> bool {
+    std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok_and(|probe| takes_v4(&probe))
+}
+
+/// A Windows socket takes IPv6 connections only, unless it is told otherwise.
+#[cfg(not(unix))]
+fn v6_wildcard_takes_v4() -> bool {
+    false
 }
 
 #[derive(Serialize, Deserialize)]
@@ -402,7 +430,7 @@ mod tests {
     fn peers_are_told_only_addresses_they_can_reach() {
         let sysfs = sysfs();
         let primary: Option<IpAddr> = Some("198.18.0.1".parse().unwrap());
-        let told = |listen: &str| advertised_from(listen, None, || usable_ips(&sysfs.0, &interfaces(), primary));
+        let told = |listen: &str| advertised_from(listen, None, || usable_ips(&sysfs.0, &interfaces(), primary), || true);
         let reachable = [
             "192.168.50.5:7447",
             "192.168.60.1:7447",
@@ -410,17 +438,63 @@ mod tests {
             "[fd12:3456:789a::5]:7447",
             "[fd7a:115c:a1e0:ab12:4843:cd96:6256:3b33]:7447",
         ];
+        // A listener on the IPv6 wildcard that takes IPv4 connections too.
         assert_eq!(
-            told("0.0.0.0:7447"),
+            told("[::]:7447"),
             reachable,
             "the LAN, a LAN bridge, Tailscale and ULAs stay; the proxy TUN, the container bridges and the veth go"
         );
-        // An address `mesh.listen` names is advertised whatever it is.
+        assert_eq!(told("0.0.0.0:7447"), reachable[..3]);
+        // An address `mesh.listen` names is advertised whatever it is, and
+        // alone: nothing listens at the others.
         for named in ["198.18.0.1:7447", "172.17.0.1:7447"] {
-            let mut expected = vec![named.to_string()];
-            expected.extend(reachable.iter().map(|addr| addr.to_string()));
-            assert_eq!(told(named), expected);
+            assert_eq!(told(named), [named]);
         }
+    }
+
+    /// Each form `mesh.listen` takes, on a machine with a LAN address, a
+    /// Tailscale address and a ULA.
+    #[test]
+    fn peers_are_told_only_where_the_listener_takes_connections() {
+        let local = || ["192.168.50.5", "100.86.59.51", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
+        let told = |listen: &str, bound: Option<u16>, v6_takes_v4: bool| {
+            advertised_from(listen, bound, local, || v6_takes_v4)
+        };
+        // One address: that one alone, at the port the listener has.
+        for named in ["192.168.50.5:7447", "10.9.9.9:7447", "127.0.0.1:7447", "[fd12:3456:789a::5]:7447", "[::1]:7447"] {
+            assert_eq!(told(named, None, true), [named]);
+        }
+        assert_eq!(told("192.168.50.5:0", Some(40123), true), ["192.168.50.5:40123"]);
+        // The IPv4 wildcard takes IPv4 connections and no others.
+        let v4 = ["192.168.50.5:7447", "100.86.59.51:7447"];
+        assert_eq!(told("0.0.0.0:7447", None, true), v4);
+        assert_eq!(told("0.0.0.0:7447", None, false), v4);
+        // The IPv6 wildcard takes IPv4 ones too where the system lets it.
+        assert_eq!(told("[::]:7447", None, true), ["192.168.50.5:7447", "100.86.59.51:7447", "[fd12:3456:789a::5]:7447"]);
+        assert_eq!(told("[::]:7447", None, false), ["[fd12:3456:789a::5]:7447"]);
+        assert_eq!(told("[::]:0", Some(40123), false), ["[fd12:3456:789a::5]:40123"]);
+        // A name is told as it is written: every peer resolves it itself.
+        assert_eq!(told("castle.local:7447", None, true), ["castle.local:7447"]);
+        assert_eq!(told("castle.local:0", Some(40123), true), ["castle.local:40123"]);
+        // No listener, or no port yet.
+        for listen in ["", "off", "0.0.0.0:0", "192.168.50.5:0", "castle.local"] {
+            assert!(told(listen, None, true).is_empty(), "{listen}");
+        }
+    }
+
+    /// The daemon leaves it to the system whether its listener on the IPv6
+    /// wildcard takes IPv4 connections, and tells its peers what the system
+    /// then does.
+    #[cfg(unix)]
+    #[test]
+    fn the_ipv6_wildcard_is_told_as_the_system_binds_it() {
+        // A machine without IPv6 has no such listener.
+        let Ok(listener) = std::net::TcpListener::bind("[::]:0") else {
+            return;
+        };
+        let over_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
+        let taken = std::net::TcpStream::connect_timeout(&over_v4, std::time::Duration::from_secs(5)).is_ok();
+        assert_eq!(v6_wildcard_takes_v4(), taken);
     }
 
     #[test]

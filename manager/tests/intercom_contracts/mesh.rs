@@ -9981,3 +9981,55 @@ fn a_root_that_joins_another_mesh_behind_its_daemon_keeps_no_link() {
     assert_eq!(known_machines(&root), ["atlas"]);
     assert!(no_connected_link(&root), "{}", daemon_status(&root));
 }
+
+/// A daemon whose `mesh.listen` is a name tells its peers that name, as it
+/// is written, and nothing else: its listener is bound where the name
+/// leads, and nothing listens on that port at the other addresses of the
+/// machine. One address in the place of the name is told alone in the same
+/// way; a fixture cannot show that, as its daemons stay on loopback, and a
+/// loopback address was always told alone.
+#[test]
+fn a_listener_at_a_name_is_told_as_that_name_alone() {
+    let port = reserve_addr().local_addr().unwrap().port();
+    let listen = format!("localhost:{port}");
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{listen}'\n"));
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{listen}'\n"),
+    );
+    root.start();
+    let bound: std::net::SocketAddr = wait_listening(&root).parse().unwrap();
+    assert!(bound.ip().is_loopback() && bound.port() == port, "the root listens on {bound}");
+    leaf.start();
+    wait_member(&leaf);
+
+    let status = mesh_status_json(&root);
+    assert_eq!(status["mesh"]["advertised_addrs"], json!([listen]), "{status}");
+
+    // What the leaf has on record for the root. The root tells it the port
+    // it listens on and the addresses it advertises in one frame, and the
+    // leaf records the port with the address its link goes to: once that
+    // one is on record, so is everything else the frame held.
+    let fp = device_fp(&root);
+    let recorded = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["fingerprint"] == fp.as_str())
+            .flat_map(|row| row["all_addrs"].as_array().cloned().unwrap_or_default())
+            .map(|at| at["addr"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let socket = |addr: &str| addr.parse::<std::net::SocketAddr>().ok();
+    let rows = wait_status_rows(&leaf, "the leaf never recorded where the root listens", |rows| {
+        recorded(rows).iter().any(|addr| socket(addr).is_some_and(|at| at.port() == port))
+    });
+    for addr in recorded(&rows) {
+        assert!(
+            addr == listen || socket(&addr).is_some_and(|at| at.ip().is_loopback()),
+            "the leaf was told of {addr}, where nothing listens: {rows:?}"
+        );
+    }
+}
