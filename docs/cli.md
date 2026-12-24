@@ -124,11 +124,16 @@ pi-famulus status --json | jq '{messaging, network}'
 
 ## Messaging status
 
-Messaging is always on under Linux and macOS; there is nothing to enable. Without a mesh identity and without a relay it reaches the sessions on this machine only: `pi-famulus status --json` reports `messaging.state` as `"localOnly"` with `mesh_state` `"inactive"` and no `error`, and `pi-famulus doctor` reports the bridge as `ok` and names `pi-famulus mesh init` and `pi-famulus mesh join` as the way to reach other machines. An `enabled` key left in `config.json` is not a switch (`true` is ignored, `false` is treated as `localOnly: true`), and `pi-famulus config get messaging.enabled` and `pi-famulus config set messaging.enabled <value>` fail with a message that the key was removed. Mesh identity is under `stateDir/mesh/`. Leftover `server` / `token` / `tlsInsecure` are parsed but ignored and never dialed. Set `localOnly: true` when only same-machine messaging is required.
+Messaging is always on under Linux and macOS; there is nothing to enable. Without a mesh identity and without a relay it reaches the sessions on this machine only: `pi-famulus status --json` reports `messaging.state` as `"localOnly"` with `mesh_state` `"inactive"` and no `error`, and `pi-famulus doctor` reports the bridge as `ok` and names `pi-famulus mesh init` and `pi-famulus mesh join` as the way to reach other machines. An `enabled` key left in `config.json` is not a switch (`true` is ignored, `false` is treated as `localOnly: true`), and `pi-famulus config get messaging.enabled` and `pi-famulus config set messaging.enabled <value>` fail with a message that the key was removed. Mesh identity is under `stateDir/mesh/`. `server` / `token` / `tlsInsecure` left in `config.json` are not a connection either: they are parsed, ignored and never dialed, and `pi-famulus status --tools --json` reports the ones that are set in `"legacyRelayIgnored"` (see [messaging bridge settings](config.md#messaging-bridge-settings)). Set `localOnly: true` when only same-machine messaging is required.
 
 `pi-famulus status --json` exposes `messaging` and `network` (`mesh`, `relay`, `peers`, `remote_sessions`). `/famulus` and `pi-famulus top` (`5 network` tab) display live mesh/relay state and errors.
 
 `pi-famulus send [--reply-to <session-id>] <to> [message...]` sends from the plain local CLI identity; the removed `--as` flag cannot impersonate a session or endpoint. Registered integrations send only as their bound session. Webhook rows are receive-only targets marked `plaintext: true`: use the exact `webhook/<name>` ID, or `webhook/<name>@<machine>` to choose a particular host. Bare and partial names never select a webhook. A successful webhook send adds `last_hop=unencrypted` on the CLI (`last_hop: "unencrypted"` in MCP results); even HTTPS to the webhook is outside the end-to-end mesh link. For a webhook hosted by a mesh peer, `accepted` means the host queued the POST, not that the endpoint received it; the final outcome is reported as a delivery receipt.
+
+`send` prints `<message-id> <status>`. `pi-famulus message <message-id>` asks the running daemon for the latest status it has recorded for that message and prints it the same way, for example `6f1c… read`, with `last_hop=unencrypted` appended for a webhook. For an id it has no record of, the command prints `unknown message id` on stderr and exits 1. It needs a running daemon and does not start one. How long a record exists depends on the message:
+
+- Most messages are tracked in the daemon's memory. A status is kept for 10 minutes after it last changed, or for up to 24 hours from the moment it became `held`, and it does not survive a daemon restart or an in-place upgrade. At most 4096 messages are tracked this way. Once that many are, each new message drops the tracked message that reached a final status (such as `read`, `refused`, `expired` or `dropped`) longest ago, so a final status can be gone before its 10 minutes are over; if none has a final status, the new message is refused with `receipt history capacity reached`.
+- Two kinds of webhook message are recorded on disk instead, in `<stateDir>/mesh/device-ingress.sqlite3`, and are still answered after a restart: a message that a webhook endpoint posted into a session on this machine, and a message sent through the relay to a webhook on another machine. Such a record is removed once 7 days have passed since its message expired. A posted message expires 60 seconds after it was posted. A relayed send expires when the endpoint's listing or this machine's mesh credential does, and at the latest 7 days after it was sent. The removal is part of a relay connection's housekeeping, so a machine with no `relay` configured keeps these records.
 
 ### `agents`
 
@@ -152,6 +157,74 @@ claude/7c1e…    notes      idle   leaf.local   /Users/me/notes
 Both failures exit 1 and print nothing on stdout. A known machine with no sessions prints nothing and exits 0. Known machines are this one, the mesh peers the daemon has a link to, and every machine that owns a listed session; a peer that is offline is unknown until it connects again. This machine also answers to the `name@host` identity that `status --tools` shows as `machine`.
 
 Devices that share a name are labelled `name#` plus the first 8 characters of their fingerprint, such as `box#1a2b3c4d`. The bare name is tried last: it selects the device when only one carries it, and otherwise fails as in rule 3 and lists the full labels. A device shown by a short fingerprint is named by those 12 characters or by the whole fingerprint, and a linked peer also by its whole fingerprint. If a peer has the same label as this machine, `--machine <label>` selects the peer, and this machine's own sessions are then reached with its `name@host` identity.
+
+## Herdr-backed commands
+
+Herdr is an optional session host. The daemon, `agents`, `send` and `session list` keep working when Herdr is missing. Creating workspaces, starting agents and typing into a pane need a running Herdr on the machine they act on.
+
+Need Herdr on the target machine:
+
+- `workspace list` / `add` / `rm`
+- `session add` / `rm` / `prompt` / `keys` / `read` / `wait`
+
+Work without Herdr:
+
+- `agents`
+- `session list` (prints no panes)
+- `send`
+- `notify-idle` / `idle-status` (they need the local daemon; see [Idle subscriptions](#idle-subscriptions))
+- `status --tools` (reports Herdr as not installed or not running)
+
+Constraints:
+
+- If Herdr is not running, Herdr-backed commands fail with `herdr not available on <machine>`. The daemon does not start Herdr.
+- `session prompt`, `keys`, `read`, `wait` and `rm` fail with `session <id> is not in a herdr pane` when the listed session has no pane.
+- `session add` only starts `pi` or `claude`, and only through Herdr. There is no fallback that spawns those processes itself.
+- `send` goes through the messaging bridge, not through Herdr, and is not a fallback for `session prompt`.
+
+```bash
+pi-famulus session list
+pi-famulus session prompt --until idle --timeout 2m pi/my-session "hello"
+pi-famulus workspace add --name demo --cwd /tmp/proj --agent pi
+```
+
+## Idle subscriptions
+
+Observe an agent becoming idle without confusing availability with task completion.
+
+`notify-idle` creates a one-shot watch and returns immediately. It needs the local daemon, not Herdr. `idle-status` looks up one result; it is not a wait loop. Targets may be local or remote if their owning daemon advertises support. A remote watch needs a daemon that supports idle watches on the other machine and an admitted mesh link; a pi target needs a plugin that advertises `idle_state_v1`.
+
+```bash
+pi-famulus notify-idle <to> --from <session-id>
+pi-famulus idle-status <subscription-id>
+```
+
+`<to>` is an exact session ID or a unique name. `--from` is a local watcher session ID, not a webhook endpoint shortcut; in a Codex shell it defaults to `codex/$CODEX_THREAD_ID`. Each command prints the subscription UUID, the current state and the delivery mode. There is no direct peer subscription fallback when the local daemon is absent.
+
+Delivery modes:
+
+- `native`: a real native Claude request registered an outstanding UUID.
+- `pi_push`: a connected local pi watcher that advertises `idle_state_v1` can receive the observation.
+- `query_only`: use `idle-status` or MCP `idle_status`; no in-thread push is promised. Codex, and CLI or MCP calls that use a Claude watcher ID, get this mode: supplying the ID does not register Claude's native outstanding request.
+
+Constraints:
+
+- Watches are in memory, one-shot, and expire after 12 hours. The limits are 32 pending per daemon and 4 per watcher. Terminal lookup records and replay protection are bounded and do not survive a restart.
+- `subscribed` means pending. `idle`, `exited`, `unavailable` and `expired` are terminal results, not success or failure of an assigned task. A transport disconnect or an absent snapshot alone does not prove a graceful exit.
+- Local state is observed every 250ms and must stay idle for at least 750ms before the watch is fulfilled. Busy and waiting do not count. Native Claude handles its own lifecycle; `shell` also counts as idle, `waiting` does not.
+- `remoteMessages: "refuse"` rejects remote subscription admission. The running daemon's configuration decides this.
+- Peer observations grant no user permission and do not require an automatic reply. An idle result does not change any message's delivery or read status.
+
+Plugin and MCP equivalents: pi's `SendMessage` accepts `notify_when_idle: true`, with or without `message`. With both, it sends the body first and subscribes second; a subscription failure never rolls back that send, so do not resend the body merely to retry the watch. MCP backends that support idle watches expose `notify_when_idle({from,to})` and `idle_status({subscription_id})`; older backends omit the tools. Read the returned delivery mode instead of assuming a notification will enter a model session.
+
+```bash
+pi-famulus notify-idle review --from codex/my-thread
+# prints: <subscription-uuid> subscribed query_only
+pi-famulus idle-status <subscription-uuid>
+# later prints: <subscription-uuid> idle query_only
+```
+
+Use `agents` to discover targets before subscribing.
 
 ## Quick reference
 
@@ -525,7 +598,8 @@ The manager is the parent of every task and there is no crash recovery. Each tas
 | Code | Meaning |
 |---|---|
 | `0` | Success, including `wait` budget expiry, `stop` on a finished task, `shutdown` with no daemon, and a reader closing the pipe |
-| `1` | Error (`pi-famulus: …` on stderr), `status` with no daemon, a `doctor` check failed |
+| `1` | Error (`pi-famulus: …` on stderr), `status` with no daemon, a `doctor` check failed. A missing session, a missing bridge socket and an unavailable Herdr are errors of this kind |
+| `2` | Invalid command line: an unknown command or flag, or a missing argument (the parser's `error: …` on stderr) |
 
 ## Retention of gone sessions
 

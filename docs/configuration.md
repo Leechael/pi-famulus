@@ -69,7 +69,7 @@ The messaging bridge reads only the `messaging` object in this same file. Messag
 |---|---|---|
 | `enabled` | leftover | Parsed; not a switch, messaging is always on. `true` is ignored, `false` is treated as `localOnly: true`. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true` or `"legacyEnabledFalseAsLocalOnly": true`. |
 | `name` | `""` | Device name shown by messaging status surfaces; the hostname when empty. |
-| `server` / `token` / `tlsInsecure` | leftover | Parsed and ignored. Never dialed. Names that were set appear in the top-level `legacyRelayIgnored` array from `pi-famulus status --tools --json`. |
+| `server` / `token` / `tlsInsecure` | leftover | Parsed; the hosted relay they configured is gone, so they are ignored and never dialed. `pi-famulus status --tools --json` reports the names that are set in `"legacyRelayIgnored"`. |
 | `sock` | `$XDG_RUNTIME_DIR/pi-famulus/client.sock`, or `pi-famulus-<uid>/client.sock` under the temporary directory | Local bridge socket. |
 | `stateDir` | `"~/.pi/agent/pi-famulus/messaging"` | Device identity and bridge state directory. |
 | `mcpListen` | `""` | MCP listener address; empty disables it. |
@@ -77,7 +77,7 @@ The messaging bridge reads only the `messaging` object in this same file. Messag
 | `mcpAllowNonLoopback` | `false` | Permit a non-loopback MCP listener. Also requires a non-empty `mcpToken`. |
 | `remoteMessages` | `"allow"` | Remote message policy: `allow` or `refuse`. |
 | `localOnly` | `false` | Local sessions only; no mesh or relay. |
-| `eventLogSize` | `4096` | Maximum retained bridge events. |
+| `eventLogSize` | leftover | Parsed and ignored: the bridge keeps no event log. `pi-famulus doctor` warns when it is set, and `pi-famulus status --tools --json` reports `"legacyEventLogSizeIgnored": true`. |
 | `endpoints` | `[]` | Webhook objects with required `name` and `url`, optional `secret` (default empty), `auth` (default `"hmac"`), and `relayPlaintext` (default `false`). Secret-bearing webhooks require HTTPS or a loopback URL. |
 | `mesh.listen` | `0.0.0.0:7447` | Reachable `host:port` on which this machine accepts mesh connections; use brackets around IPv6 addresses. Empty means dial only. |
 | `mesh.lanDiscovery` | `true` | Broadcast and listen for LAN peers on UDP `239.255.74.47:7447`. |

@@ -246,7 +246,6 @@ pub(super) async fn poll_receipt(
     persistence_io(rt, move |db, _| db.update_endpoint(&scope, &mid_owned, projected, now)).await?;
     if let Some(status) = status {
         let id = &pending.binding.endpoint.id;
-        rt.record("endpoint_receipt", mid, id, status.as_str());
         let tx = rt
             .state
             .lock()

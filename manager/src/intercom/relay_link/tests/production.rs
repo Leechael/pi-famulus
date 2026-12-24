@@ -220,11 +220,29 @@ async fn wait_row(f: &Fixture, sql: &str, id: &str) {
     .unwrap();
 }
 
-async fn wait_projection(rt: &Runtime, mid: &str, status: &str) {
+/// The receipt the sender has verified and stored for the message it
+/// submitted as `mid`: 0 none, 1 delivered, 2 read. A recipient's receipt
+/// reaches the sender's sessions and its message status only after it is
+/// stored here, and a stored proof is never replaced by a lesser one.
+fn settled_proof(cfg: &Config, mid: &str) -> i64 {
+    Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT COALESCE(MAX(proof_state),0) FROM relay_submission WHERE id=?1",
+            [mid],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+async fn wait_projection(cfg: &Config, mid: &str, status: &str) {
+    let proof = match status {
+        "delivered" => 1,
+        "read" => 2,
+        other => panic!("{other} is not a receipt status"),
+    };
     tokio::time::timeout(LIMIT, async {
-        while !rt.state.lock().unwrap().events.iter().any(|e| {
-            e["kind"] == "relay_receipt" && e["message_id"] == mid && e["status"] == status
-        }) {
+        while settled_proof(cfg, mid) < proof {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -343,13 +361,15 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     assert_eq!(reply["reply_to"], qualified);
 
     wait_status(&f, mid, "delivered").await;
-    wait_projection(&sender.runtime, mid, "delivered").await;
+    wait_projection(&sender_cfg, mid, "delivered").await;
+    // Nothing has been read yet: the stored proof is the delivery.
+    assert_eq!(settled_proof(&sender_cfg, mid), 1);
     let r = rx
         .request(json!({"op":"receipt","status":"read","message_id":delivery["message_id"]}))
         .await;
     assert_eq!(r["ok"], true);
     wait_status(&f, mid, "read").await;
-    wait_projection(&sender.runtime, mid, "read").await;
+    wait_projection(&sender_cfg, mid, "read").await;
     let read = tx
         .until(|v| v["type"] == "receipt" && v["message_id"] == mid && v["status"] == "read")
         .await;
@@ -360,17 +380,8 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     )
     .await
     .is_err());
-    let receipts = sender
-        .runtime
-        .state
-        .lock()
-        .unwrap()
-        .events
-        .iter()
-        .filter(|e| e["kind"] == "relay_receipt" && e["message_id"] == mid)
-        .map(|e| e["status"].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(receipts, vec![json!("delivered"), json!("read")]);
+    // Delivered, then read, and nothing after it.
+    assert_eq!(settled_proof(&sender_cfg, mid), 2);
 
     // A CLI send has no live origin session. Force it through the relay so
     // verified recipient receipts, rather than the direct mesh path, own its
@@ -395,7 +406,7 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     let cli_delivery = rx
         .until(|v| v["type"] == "deliver" && v["body"] == "ledger-only CLI")
         .await;
-    wait_projection(&sender.runtime, cli_mid, "delivered").await;
+    wait_projection(&sender_cfg, cli_mid, "delivered").await;
     tokio::time::timeout(LIMIT, async {
         loop {
             if tx
@@ -414,7 +425,7 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
         .request(json!({"op":"receipt","status":"read","message_id":cli_delivery["message_id"]}))
         .await;
     assert_eq!(read["ok"], true, "{read}");
-    wait_projection(&sender.runtime, cli_mid, "read").await;
+    wait_projection(&sender_cfg, cli_mid, "read").await;
     tokio::time::timeout(LIMIT, async {
         loop {
             if tx
@@ -429,18 +440,6 @@ async fn two_production_managers_open_queued_e2ee_after_restart_and_return_signe
     })
     .await
     .expect("CLI relay status stayed delivered after a verified read receipt");
-    assert!(sender
-        .runtime
-        .state
-        .lock()
-        .unwrap()
-        .events
-        .iter()
-        .any(|event| {
-            event["kind"] == "receipt"
-                && event["message_id"] == cli_mid
-                && event["status"] == "read"
-        }));
     recipient.shutdown().await;
     sender.shutdown().await;
     std::fs::remove_dir(recv_cfg.sock.parent().unwrap()).unwrap();

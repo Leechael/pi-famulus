@@ -1,5 +1,4 @@
 use super::*;
-use super::super::config::Identity;
 use super::super::frame::MAX_FRAME;
 use super::super::link::LinkId;
 use crate::intercom::Runtime;
@@ -14,16 +13,13 @@ fn transport_runtime(cfg: Config) -> Shared {
 }
 pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock::Clock) -> Shared {
     use std::{
-        collections::{HashMap, HashSet, VecDeque},
+        collections::{HashMap, HashSet},
         sync::Mutex,
     };
     let rt = Arc::new(Runtime {
             persistence: Default::default(),
         cfg,
         clock,
-        identity: Identity {
-            device_id: uuid::Uuid::new_v4().to_string(),
-        },
         machine: "transport-fixture".into(),
         stop: tokio::sync::watch::channel(false).0,
         closing: tokio::sync::watch::channel(false).0,
@@ -47,8 +43,6 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
             idle_stable: HashMap::new(),
             next_epoch: 0,
             next_conn: 0,
-            events: VecDeque::new(),
-            seq: 0,
             links: Default::default(),
             port_conns: std::collections::HashSet::new(),
             aliases: HashMap::new(),

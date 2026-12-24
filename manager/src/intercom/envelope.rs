@@ -1,5 +1,3 @@
-#![allow(dead_code)] // The relay-path adapter is M2 slice 4b.
-
 use super::{
     frame::MAX_FRAME,
     mesh::identity::{self, DeviceIdentity},
@@ -142,10 +140,6 @@ impl VerifiedDevice {
             credential_not_before_ms: verified.not_before(),
             credential_not_after_ms: verified.not_after(),
         })
-    }
-
-    pub(crate) fn device_id(&self) -> [u8; ID_LEN] {
-        self.device_id
     }
 
     pub(crate) fn not_after_ms(&self) -> u64 {
@@ -730,7 +724,7 @@ mod tests {
         fn seal_without_prekey_time_check(&self, routing: Routing) -> EnvelopeBytes {
             let aad = encode_routing(
                 self.prekey.suite(),
-                &self.sender_device.device_id(),
+                &self.sender_device.device_id,
                 &self.prekey.device_id(),
                 &self.prekey.prekey_id(),
                 &routing,

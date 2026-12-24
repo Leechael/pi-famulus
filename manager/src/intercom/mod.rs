@@ -30,9 +30,9 @@ mod service;
 mod tls;
 mod webhook;
 
-use config::{Config, Identity};
+use config::Config;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -321,8 +321,6 @@ pub struct State {
     pub idle_stable: HashMap<String, u64>,
     pub next_epoch: u64,
     pub next_conn: u64,
-    pub events: VecDeque<Value>,
-    pub seq: u64,
     links: link::Links,
     /// Bridge-runtime connection ids owned by famulus manager-connection
     /// ports (protocol 7 `intercom`): a legacy client socket refuses to
@@ -369,7 +367,6 @@ pub struct Runtime {
     pub cfg: Config,
     pub clock: crate::clock::Clock,
     persistence: replay::Persistence,
-    pub identity: Identity,
     pub machine: String,
     pub state: Mutex<State>,
     pub stop: watch::Sender<bool>,
@@ -431,7 +428,6 @@ impl Running {
                 }
                 Err(error) => {
                     runtime.state.lock().unwrap().mcp_status = format!("error: {error}");
-                    runtime.record("error", "", "mcp", &error);
                     eprintln!("intercom MCP: {error}");
                 }
             }
@@ -810,7 +806,10 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
     }
     let config = cfg.clone();
     let mesh_snapshot = mesh::transport::load_snapshot(&cfg);
-    let identity = Identity::load(&cfg.state_dir)?;
+    // The state directory holds the MCP token and the mesh keys. It is made
+    // owner-only here, before anything is written below it: the mesh
+    // commands create a missing parent with the process umask.
+    config::private_dir(&cfg.state_dir)?;
     let mut mcp_token_error = None;
     if !cfg.mcp_listen.is_empty() && cfg.mcp_token.trim().is_empty() {
         match config::generated_mcp_token(&cfg.state_dir) {
@@ -836,6 +835,9 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         ),
         None => {}
     }
+    if cfg.leftover_event_log_size() {
+        eprintln!("intercom: messaging.eventLogSize ignored: the bridge keeps no event log");
+    }
     let host = config::hostname();
     let name = if cfg.name.is_empty() {
         std::env::var("USER").unwrap_or_else(|_| "user".into())
@@ -848,7 +850,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         persistence: Default::default(),
         cfg,
         clock,
-        identity,
         machine: format!("{name}@{host}"),
         stop,
         closing,
@@ -874,8 +875,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
             idle_stable: HashMap::new(),
             next_epoch: 0,
             next_conn: 0,
-            events: VecDeque::new(),
-            seq: 0,
             links: Default::default(),
             port_conns: HashSet::new(),
             aliases: HashMap::new(),
@@ -918,7 +917,6 @@ pub async fn start(mut cfg: Config, clock: crate::clock::Clock) -> Result<Runnin
         Ok(()) => runtime.state.lock().unwrap().native_status = "running".into(),
         Err(error) => {
             runtime.state.lock().unwrap().native_status = format!("degraded: {error}");
-            runtime.record("error", "", "native", &error);
             eprintln!("intercom native: {error}");
         }
     }
@@ -960,15 +958,6 @@ impl Runtime {
         match std::fs::read_to_string(&path) {
             Ok(token) if token.trim() == self.cfg.mcp_token => path.to_string_lossy().into_owned(),
             _ => String::new(),
-        }
-    }
-    pub fn record(&self, kind: &str, mid: &str, session: &str, status: &str) {
-        let mut s = self.state.lock().unwrap();
-        s.seq += 1;
-        let seq = s.seq;
-        s.events.push_back(json!({"seq":seq,"ts":crate::proto::now_ms(),"kind":kind,"message_id":mid,"session_id":session,"status":status}));
-        while s.events.len() > self.cfg.event_log_size.max(1) {
-            s.events.pop_front();
         }
     }
     async fn directory_with_routes(&self) -> (Vec<Value>, HashMap<(String, String), link::LinkId>) {
@@ -1302,7 +1291,9 @@ impl Runtime {
                     )
                     .await
                 {
-                    self.record("error", native_mid, &to, &error);
+                    eprintln!(
+                        "intercom native: {status} receipt for {native_mid} not returned to {origin}: {error}"
+                    );
                 }
             }
         }
@@ -1330,7 +1321,9 @@ impl Runtime {
                 )
                 .await
             {
-                self.record("error", native_mid, &to, &callback);
+                eprintln!(
+                    "intercom native: {status} receipt for {native_mid} not returned to {origin}: {callback}"
+                );
             }
         }
         result
@@ -1613,6 +1606,9 @@ impl Runtime {
             Some(false) => report["legacyEnabledFalseAsLocalOnly"] = json!(true),
             None => {}
         }
+        if self.cfg.leftover_event_log_size() {
+            report["legacyEventLogSizeIgnored"] = json!(true);
+        }
         report
     }
     pub async fn receipt(&self, mid: &str, reporter: &str, status: &str) {
@@ -1662,7 +1658,6 @@ impl Runtime {
             }
             d.clone()
         };
-        self.record("receipt", mid, reporter, &delivery.status);
         if delivery.route_terminal() {
             self.retry_receipt(mid, delivery).await;
         } else {

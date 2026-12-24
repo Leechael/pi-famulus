@@ -402,11 +402,12 @@ pub(super) async fn direct(
         state.incoming.replay.direct_only_fallback = true;
         false
     };
-    let (key, epoch, label) = {
+    // Receipts for a message that a replaced connection still delivered go
+    // to the connection in use.
+    let (key, epoch, label, generation) = {
         let state = rt.state.lock().unwrap();
         let Some(link) = state.links.try_get(id).filter(|link| {
-            link.connection.generation == generation
-                && link.connection.writer.is_some()
+            link.connection.serves(generation)
                 && !link.mesh_fingerprint.is_empty()
                 && !link.connection.mesh_root.is_empty()
         }) else {
@@ -420,6 +421,7 @@ pub(super) async fn direct(
             },
             rt.persistence.epoch.to_string(),
             link.mesh_label.clone(),
+            link.connection.generation,
         )
     };
     let origin = str_field(frame, "reply_to");

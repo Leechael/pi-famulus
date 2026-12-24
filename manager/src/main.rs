@@ -477,32 +477,16 @@ async fn async_main() {
             session,
             id,
             since,
-            messaging,
             json,
         } => {
-            if messaging {
-                let since_ms = since
-                    .as_deref()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                run_client(intercom::cli::run_command(
-                    home,
-                    intercom::cli::Command::Events {
-                        since: since_ms,
-                        follow,
-                    },
-                ))
-                .await
-            } else {
-                let opts = inspect::EventsOpts {
-                    follow,
-                    session,
-                    id,
-                    since,
-                    json,
-                };
-                run_client(inspect::cmd_events(&home, opts)).await
-            }
+            let opts = inspect::EventsOpts {
+                follow,
+                session,
+                id,
+                since,
+                json,
+            };
+            run_client(inspect::cmd_events(&home, opts)).await
         }
         Sub::Output {
             task_id,

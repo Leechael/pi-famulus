@@ -42,6 +42,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTHY_SESSION_MS: u64 = 30_000;
 const SNAPSHOT_DEBOUNCE_MS: u64 = 250;
 const SNAPSHOT_REFRESH_MS: u64 = 3_000;
+/// How long a connection is still read after a newer one of the same device
+/// replaced it. It matches WRITE_TIMEOUT: a frame the peer queued before it
+/// learned of the replacement reaches the wire within that time, or its
+/// writer gives the socket up.
+pub const DRAIN_GRACE_MS: u64 = 5_000;
 
 #[derive(Clone, Debug)]
 struct Arbitration {
@@ -1453,13 +1458,13 @@ async fn admit(
                 {
                     reject = true;
                 } else {
-                    settle_superseded(&mut state, existing.id);
+                    supersede(&mut state, existing.id);
                 }
             } else if inbound {
                 reject = false;
-                settle_superseded(&mut state, existing.id);
+                supersede(&mut state, existing.id);
             } else {
-                settle_superseded(&mut state, existing.id);
+                supersede(&mut state, existing.id);
             }
         }
         if let Some(address) = &configured_address {
@@ -1482,7 +1487,19 @@ async fn admit(
                 live,
                 None,
             );
-            0
+            // The connection in use stays. The peer may have admitted this
+            // one first and written to it, so read it until it closes. One
+            // connection is read besides the one in use, so a replaced one
+            // that is still read ends here, and a request still open on it
+            // reports `unknown`. Closing this dial unread instead would drop
+            // a notice the peer has already written to it, and unlike the
+            // request, nobody would learn of that.
+            let generation = state.mesh.allocate_generation();
+            if let Some(link) = state.links.try_get_mut(id) {
+                link.connection.drain(generation);
+            }
+            state.mesh.wake.notify_waiters();
+            generation
         } else {
             let generation = state.mesh.allocate_generation();
             {
@@ -1528,10 +1545,6 @@ async fn admit(
             generation
         }
     };
-    if reject {
-        close_replaced(&mut stream).await;
-        return AdmitEnd::Lost;
-    }
     let started = rt.clock.now_ms();
     session(
         rt.clone(),
@@ -1549,6 +1562,9 @@ async fn admit(
         initial_frame,
     )
     .await;
+    if reject {
+        return AdmitEnd::Lost;
+    }
     let lived_ms = rt.clock.now_ms().saturating_sub(started);
     AdmitEnd::Kept { lived_ms }
 }
@@ -1589,6 +1605,31 @@ fn settle_superseded(state: &mut State, id: LinkId) {
         state.links.clear_connection(id);
     }
     state.mesh.wake.notify_waiters();
+}
+
+/// A newer connection of the same device takes the link over. The one in use
+/// is no longer written, and is read until it closes.
+fn supersede(state: &mut State, id: LinkId) {
+    if let Some(link) = state.links.try_get_mut(id) {
+        link.connection.supersede();
+        state.mesh.live_sockets = state.mesh.live_sockets.saturating_sub(1);
+    }
+    state.mesh.wake.notify_waiters();
+}
+
+/// Whether `generation` is a replaced connection that is still being read.
+fn drains(rt: &Shared, id: LinkId, generation: u64) -> bool {
+    rt.state
+        .lock()
+        .unwrap()
+        .links
+        .try_get(id)
+        .is_some_and(|link| link.connection.draining == Some(generation))
+}
+
+/// Whether frames read from `generation` are still handled.
+fn serves(rt: &Shared, id: LinkId, peer_id: [u8; 32], generation: u64) -> bool {
+    !stale_generation(rt, peer_id, generation) || drains(rt, id, generation)
 }
 
 fn settle_generation(state: &mut State, id: LinkId, generation: u64) {
@@ -1930,7 +1971,7 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
             .and_then(|slot| slot.read().ok().map(|local| local.clone()))
         else { return };
         let Some(link) = state.links.try_get(id) else { return };
-        if link.connection.generation != generation || link.connection.writer.is_none() {
+        if !link.connection.serves(generation) {
             return;
         }
         (local, state.mesh.is_root, link.mesh_peer_spki.clone())
@@ -1958,9 +1999,7 @@ async fn handle_presentation(rt: &Shared, id: LinkId, generation: u64, v: &Value
     }
     let Some(link) = state.links.try_get_mut(id) else { return };
     let connection = &mut link.connection;
-    if connection.generation == generation && connection.writer.is_some()
-        && verified.not_after > connection.peer_not_after
-    {
+    if connection.serves(generation) && verified.not_after > connection.peer_not_after {
         connection.peer_not_after = verified.not_after;
         state.mesh.wake.notify_waiters();
     }
@@ -2110,6 +2149,7 @@ async fn drive_session(
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     let writer = SocketWriter { rt: &rt, peer_id, generation, out: out_tx, wake: &wake };
+    let superseded = || drains(&rt, id, generation);
     loop {
         {
             let mut state = rt.state.lock().unwrap();
@@ -2118,6 +2158,9 @@ async fn drive_session(
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             };
+            if link.connection.draining == Some(generation) {
+                break;
+            }
             if link.connection.generation != generation {
                 drop(state);
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
@@ -2130,6 +2173,9 @@ async fn drive_session(
             }
         }
         let Ok(permit) = writer.reserve().await else {
+            if superseded() {
+                continue;
+            }
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         };
@@ -2142,7 +2188,10 @@ async fn drive_session(
             }
         }
     }
-    if redeemed_first {
+    // False when this connection is only read from the start: the tie-break
+    // kept the one in use, or a newer one arrived while this one started.
+    let live = !superseded();
+    if redeemed_first && live {
         broadcast_bundle(&rt);
     }
     let (control_tx, mut control_rx) = mpsc::channel::<Value>(64);
@@ -2152,7 +2201,7 @@ async fn drive_session(
         let out_tx = out_tx.clone();
         async move {
             while let Some(frame) = control_rx.recv().await {
-                if stale_generation(&rt, peer_id, generation) {
+                if !serves(&rt, id, peer_id, generation) {
                     break;
                 }
                 if frame["rpc_reply"] == true {
@@ -2183,7 +2232,7 @@ async fn drive_session(
         let rt = rt.clone();
         async move {
             while let Some(frame) = receipt_rx.recv().await {
-                if stale_generation(&rt, peer_id, generation) {
+                if !serves(&rt, id, peer_id, generation) {
                     break;
                 }
                 handle_mesh_receipt(&rt, id, &frame).await;
@@ -2193,20 +2242,22 @@ async fn drive_session(
     let mut last_snapshot = String::new();
     let mut last_publish_ms = 0;
     let mut snapshot_oversize_logged = false;
-    if !publish_snapshot(
-        &rt,
-        &writer,
-        &mut last_snapshot,
-        &mut last_publish_ms,
-        &mut snapshot_oversize_logged,
-    )
-    .await
+    if live
+        && !publish_snapshot(
+            &rt,
+            &writer,
+            &mut last_snapshot,
+            &mut last_publish_ms,
+            &mut snapshot_oversize_logged,
+        )
+        .await
+        && !superseded()
     {
         teardown(&rt, id, peer_id, &fp, generation, &mut rx);
         return;
     }
     let mut endpoint_tasks = JoinSet::new();
-    if remote_ip.is_some() || configured_address.is_some() {
+    if live && (remote_ip.is_some() || configured_address.is_some()) {
         let rt_ep = rt.clone();
         let out_ep = out_tx.clone();
         let fp_ep = fp.clone();
@@ -2258,7 +2309,8 @@ async fn drive_session(
             }
         });
     }
-    if admitted.kind == CredentialKind::Member
+    if live
+        && admitted.kind == CredentialKind::Member
         && root_key_present(local.identity_dir())
         && renewal_due(&admitted.presented, rt.clock.now_ms()).unwrap_or(true)
     {
@@ -2286,14 +2338,27 @@ async fn drive_session(
         .clock
         .now_ms()
         .saturating_add(SNAPSHOT_DEBOUNCE_MS);
+    // Set once a newer connection of this device has the link. This one is
+    // then only read, until its peer closes it or the grace period ends.
+    let mut drain_until: Option<u64> = None;
     loop {
-        if stale_generation(&rt, peer_id, generation) {
+        let now = rt.clock.now_ms();
+        if drain_until.is_none() && stale_generation(&rt, peer_id, generation) {
+            if !superseded() {
+                let _ = out_tx.try_send(Message::Close(None));
+                teardown(&rt, id, peer_id, &fp, generation, &mut rx);
+                return;
+            }
+            // What this connection has not written goes to the one in use.
+            release_inbox(&rt, id, generation, &mut rx, None);
+            drain_until = Some(now.saturating_add(DRAIN_GRACE_MS));
+        }
+        if drain_until.is_some_and(|until| now >= until || !superseded()) {
             let _ = out_tx.try_send(Message::Close(None));
             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
             return;
         }
-        let now = rt.clock.now_ms();
-        if now >= snap_deadline {
+        if drain_until.is_none() && now >= snap_deadline {
             if !publish_snapshot(
                 &rt,
                 &writer,
@@ -2303,6 +2368,9 @@ async fn drive_session(
             )
             .await
             {
+                if superseded() {
+                    continue;
+                }
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
@@ -2326,6 +2394,8 @@ async fn drive_session(
         let until_rtt_probe =
             rtt_probe_deadline.map(|at| Duration::from_millis(at.saturating_sub(now).max(1)));
         let until_snap = Duration::from_millis(snap_deadline.saturating_sub(now).max(1));
+        let until_drained =
+            Duration::from_millis(drain_until.map_or(0, |until| until.saturating_sub(now)).max(1));
         tokio::select! {
             Some(error) = dispatch_error.recv() => {
                 close_after_dispatch_error(out_tx, error).await;
@@ -2354,18 +2424,22 @@ async fn drive_session(
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
-            _ = rt.clock.sleep("intercom-mesh-snapshot", until_snap) => {
+            _ = rt.clock.sleep("intercom-mesh-snapshot", until_snap), if drain_until.is_none() => {
                 snap_deadline = rt.clock.now_ms();
                 continue;
             }
+            _ = rt.clock.sleep("intercom-mesh-drain", until_drained), if drain_until.is_some() => {}
             _ = rt.clock.sleep("intercom-mesh-pong", until_pong.unwrap_or(Duration::from_secs(365 * 86400))), if pong_deadline.is_some() => {
                 teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                 return;
             }
-            _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() => {
+            _ = rt.clock.sleep("intercom-mesh-ping", until_ping), if pong_deadline.is_none() && drain_until.is_none() => {
                 ping_seq = ping_seq.wrapping_add(1);
                 let seq = ping_seq;
                 if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
+                    if superseded() {
+                        continue;
+                    }
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
@@ -2373,10 +2447,13 @@ async fn drive_session(
                 inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
                 pong_deadline = Some(sent_ms.saturating_add(PONG_WAIT.as_millis() as u64));
             }
-            _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() => {
+            _ = rt.clock.sleep("intercom-mesh-rtt-probe", until_rtt_probe.unwrap_or(Duration::from_secs(365 * 86400))), if rtt_probe_deadline.is_some() && pong_deadline.is_none() && drain_until.is_none() => {
                 ping_seq = ping_seq.wrapping_add(1);
                 let seq = ping_seq;
                 if writer.send(Message::Ping(seq.to_be_bytes().to_vec().into())).await.is_err() {
+                    if superseded() {
+                        continue;
+                    }
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
@@ -2384,7 +2461,7 @@ async fn drive_session(
                 inflight_ping = Some((seq, std::time::Instant::now(), sent_ms));
                 rtt_probe_deadline = Some(sent_ms.saturating_add(10_000));
             }
-            packet = rx.recv() => {
+            packet = rx.recv(), if drain_until.is_none() => {
                 let Some(packet) = packet else {
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
@@ -2402,23 +2479,33 @@ async fn drive_session(
                     )
                     .await
                 {
+                    // The send has not been written; a replaced connection
+                    // has already answered its caller.
+                    if superseded() {
+                        continue;
+                    }
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
                 if let Err(packet) = queue_packet(&writer, id, packet).await {
-                    teardown_with_packet(&rt, id, peer_id, &fp, generation, &mut rx, Some(packet));
-                    return;
+                    if !superseded() {
+                        teardown_with_packet(&rt, id, peer_id, &fp, generation, &mut rx, Some(packet));
+                        return;
+                    }
+                    release_inbox(&rt, id, generation, &mut rx, Some(packet));
                 }
             }
             incoming = incoming.next() => {
-                if stale_generation(&rt, peer_id, generation) {
+                if stale_generation(&rt, peer_id, generation) && !superseded() {
                     let _ = out_tx.try_send(Message::Close(None));
                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                     return;
                 }
                 match incoming {
                     Some(Ok(Message::Ping(payload))) => {
-                        if writer.send(Message::Pong(payload)).await.is_err() {
+                        // A replaced connection is not written; the socket
+                        // layer has already queued the pong.
+                        if writer.send(Message::Pong(payload)).await.is_err() && !superseded() {
                             teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                             return;
                         }
@@ -2548,7 +2635,7 @@ async fn drive_session(
                                     "code": "unavailable",
                                     "message": "mesh operation capacity reached; retry later"
                                 });
-                                if writer.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                if enqueue_write(out_tx, Message::Text(reply.to_string().into())).await.is_err() {
                                     teardown(&rt, id, peer_id, &fp, generation, &mut rx);
                                     return;
                                 }
@@ -3279,7 +3366,10 @@ async fn handle_mesh_remote_op(
 fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
     let mut state = rt.state.lock().unwrap();
     let Some(link) = state.links.try_get(id) else { return };
-    if link.connection.generation != generation || link.connection.writer.is_none() {
+    let in_use = link.connection.generation == generation && link.connection.writer.is_some();
+    // The peer publishes on the connection it admits first. If that one was
+    // replaced, its snapshot stands until the one in use has published.
+    if !in_use && (link.connection.draining != Some(generation) || link.connection.published) {
         return;
     }
     let label = link.mesh_label.clone();
@@ -3341,6 +3431,7 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
             }));
         }
         link.connection.directory = filtered;
+        link.connection.published |= in_use;
     }
     restamp_mesh_labels(&mut state);
 }
@@ -3397,7 +3488,7 @@ pub(in crate::intercom) async fn handle_mesh_send(
         let Some(link) = state.links.try_get(id) else {
             return error("unavailable", "originating link is unavailable");
         };
-        if link.connection.generation != generation || link.connection.writer.is_none() {
+        if !link.connection.serves(generation) {
             return error("unavailable", "originating link changed");
         }
         link.mesh_label.clone()
@@ -3513,7 +3604,6 @@ async fn handle_mesh_receipt(rt: &Shared, id: LinkId, v: &Value) {
     {
         delivery.consider(status, true, rt.clock.now_ms());
     }
-    rt.record("receipt", mid, reporter, status);
 }
 
 fn sanitise_label(name: &str) -> String {
@@ -3566,6 +3656,25 @@ fn teardown_with_packet(
     rx: &mut mpsc::Receiver<crate::intercom::Push>,
     packet: Option<crate::intercom::Push>,
 ) {
+    release_inbox(rt, id, generation, rx, packet);
+    #[cfg(test)]
+    AFTER_CONTROL_HANDOFF.with(|hook| {
+        if let Some(run) = hook.take() {
+            run();
+        }
+    });
+    end_session(rt, id, peer_id, fp, generation);
+}
+
+/// Stop taking writes for this connection. The idle controls it has not
+/// written go to the link's writer, or wait for the next one.
+fn release_inbox(
+    rt: &Shared,
+    id: LinkId,
+    generation: u64,
+    rx: &mut mpsc::Receiver<crate::intercom::Push>,
+    packet: Option<crate::intercom::Push>,
+) {
     rx.close();
     let mut unsent = std::collections::VecDeque::new();
     if let Some(packet) = packet.filter(|packet| engine::is_control(&packet.value)) {
@@ -3597,13 +3706,6 @@ fn teardown_with_packet(
             }
         }
     }
-    #[cfg(test)]
-    AFTER_CONTROL_HANDOFF.with(|hook| {
-        if let Some(run) = hook.take() {
-            run();
-        }
-    });
-    end_session(rt, id, peer_id, fp, generation);
 }
 
 fn end_session(rt: &Shared, id: LinkId, peer_id: [u8; 32], fp: &str, generation: u64) {
@@ -3702,7 +3804,7 @@ fn mesh_log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::{sanitise_label, sanitise_peer_name, teardown, Shared};
-    use crate::intercom::config::{Config, Identity};
+    use crate::intercom::config::Config;
     use crate::intercom::link::LinkId;
     use crate::intercom::{Runtime, State};
     use std::sync::{Arc, Mutex};
@@ -3722,14 +3824,11 @@ mod tests {
     }
 
     fn runtime() -> Shared {
-        use std::collections::{HashMap, HashSet, VecDeque};
+        use std::collections::{HashMap, HashSet};
         Arc::new(Runtime {
             persistence: Default::default(),
             cfg: Config::default(),
             clock: crate::clock::Clock::default(),
-            identity: Identity {
-                device_id: uuid::Uuid::new_v4().to_string(),
-            },
             machine: "deadlock-fixture".into(),
             stop: tokio::sync::watch::channel(false).0,
             closing: tokio::sync::watch::channel(false).0,
@@ -3753,8 +3852,6 @@ mod tests {
                 idle_stable: HashMap::new(),
                 next_epoch: 0,
                 next_conn: 0,
-                events: VecDeque::new(),
-                seq: 0,
                 links: Default::default(),
                 port_conns: HashSet::new(),
                 aliases: HashMap::new(),
@@ -3980,6 +4077,17 @@ mod tests {
         work: Arc<super::MeshWork>,
         incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
     ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
+        drive_test_generation(rt, local, work, 1, incoming)
+    }
+
+    /// Run a session on the test link as its connection `generation`.
+    fn drive_test_generation(
+        rt: &Shared,
+        local: Arc<super::LocalIdentity>,
+        work: Arc<super::MeshWork>,
+        generation: u64,
+        incoming: impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::Receiver<super::Message>) {
         let (out, outgoing) = tokio::sync::mpsc::channel(64);
         let rt = rt.clone();
         let task = tokio::spawn(async move {
@@ -3988,7 +4096,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false, None, None, &work, &out, incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, &work, &out, incoming).await;
         });
         (task, outgoing)
     }
@@ -4244,10 +4352,6 @@ mod tests {
                 })).await;
                 let state = rt.state.lock().unwrap();
                 assert_eq!(state.messages["mid"].status, status, "origin={origin:?}");
-                let event = state.events.back().expect("receipt event missing");
-                assert_eq!(event["kind"], "receipt");
-                assert_eq!(event["message_id"], "mid");
-                assert_eq!(event["status"], status);
             }
         }
     }
@@ -4673,6 +4777,201 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    /// Frames handed to a test session one at a time.
+    fn frame_feed() -> (
+        tokio::sync::mpsc::UnboundedSender<super::Message>,
+        impl futures_util::Stream<Item = Result<super::Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static,
+    ) {
+        let (feed, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        (feed, futures_util::stream::poll_fn(move |cx| frames.poll_recv(cx).map(|frame| frame.map(Ok))))
+    }
+
+    /// Wait until the session has handled every credential and idle frame fed
+    /// so far: they share one ordered lane, which answers this request last.
+    async fn handled(
+        feed: &tokio::sync::mpsc::UnboundedSender<super::Message>,
+        outgoing: &mut tokio::sync::mpsc::Receiver<super::Message>,
+        step: &str,
+    ) {
+        feed.send(text(super::json!({
+            "type":"idle_subscribe", "id":step, "session_id":"pi/none", "watcher":"pi/nobody",
+            "subscription_id":"not-a-subscription"
+        }))).unwrap();
+        socket_text_until(outgoing, |frame| frame["id"] == step).await;
+    }
+
+    #[tokio::test]
+    async fn presentation_on_a_replaced_connection_can_only_raise_the_expiry_of_the_link() {
+        use super::{base64_encode, json, RootAuthority};
+        let (rt, local, temp) = root_runtime();
+        let peer = first_member(&rt, &temp);
+        let spki = peer.device.spki().to_vec();
+        let now = rt.clock.now_ms();
+        let mut root = RootAuthority::load(local.identity_dir()).unwrap();
+        let member = root.admit_first(peer.presentation.as_bytes(), &spki, now, 60_000).unwrap();
+        let longer = root.issue_for(&spki, now, 120_000).unwrap();
+        let longest = root.issue_for(&spki, now, 180_000).unwrap();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+            state.mesh.is_root = true;
+            let link = state.links.insert(TEST_LINK);
+            link.mesh_peer_spki = spki.clone();
+            link.connection.peer_not_after = now;
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            // Connection 1 is in use. Connection 2 was replaced and is still read.
+            link.connection.drain(2);
+        }
+        let (feed, incoming) = frame_feed();
+        let (session, mut outgoing) = drive_test_generation(&rt, local, new_work(&rt), 2, incoming);
+        let present = |bytes: &[u8]| text(json!({"type":"presentation","v":1,"presentation":base64_encode(bytes)}));
+        let expiry = || rt.state.lock().unwrap().links.get(TEST_LINK).connection.peer_not_after;
+
+        feed.send(present(longer.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "longer").await;
+        assert_eq!(expiry(), now + 120_000, "a renewed credential did not extend the link in use");
+
+        feed.send(present(member.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "shorter").await;
+        assert_eq!(expiry(), now + 120_000, "an older credential shortened the link in use");
+
+        feed.send(present(peer.presentation.as_bytes())).unwrap();
+        feed.send(present(b"not a credential")).unwrap();
+        handled(&feed, &mut outgoing, "unverified").await;
+        assert_eq!(expiry(), now + 120_000, "a First or unverifiable presentation changed the link in use");
+
+        root.revoke(&spki).unwrap();
+        feed.send(present(longest.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "revoked").await;
+        assert_eq!(expiry(), now + 120_000, "a revoked member extended the link in use");
+
+        session.abort();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_on_a_replaced_connection_is_installed_only_if_newer() {
+        use super::{base64_encode, json, RootAuthority};
+        let (root_rt, root, temp) = root_runtime();
+        let peer = first_member(&root_rt, &temp);
+        let dir = peer.dir.clone();
+        let now = root_rt.clock.now_ms();
+        let mut authority = RootAuthority::load(root.identity_dir()).unwrap();
+        let member = authority.admit_first(peer.presentation.as_bytes(), peer.device.spki(), now, 60_000).unwrap();
+        let newer = authority.issue_for(peer.device.spki(), now, 120_000).unwrap();
+        // This daemon is the member. Connection 1 to the root is in use;
+        // connection 2 was replaced and is still read.
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt).unwrap().cfg.state_dir = temp.join("peer");
+        let first = super::load_snapshot(&rt.cfg);
+        let local = first.local.unwrap();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.local_kind = Some("first".into());
+            state.mesh.local_not_after = first.not_after;
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+            let link = state.links.insert(TEST_LINK);
+            link.mesh_peer_spki = root.device_spki().to_vec();
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            link.connection.drain(2);
+        }
+        let (feed, incoming) = frame_feed();
+        let (session, mut outgoing) = drive_test_generation(&rt, local, new_work(&rt), 2, incoming);
+        let credential = |bytes: &[u8]| text(json!({"type":"credential","v":1,"credential":base64_encode(bytes)}));
+        let installed = || {
+            let super::MeshIdentity::Ready(stored) = super::load_mesh(&dir) else {
+                panic!("member identity disappeared");
+            };
+            stored.presentation.as_bytes().to_vec()
+        };
+
+        feed.send(credential(newer.as_bytes())).unwrap();
+        handled(&feed, &mut outgoing, "newer").await;
+        assert!(installed() == newer.as_bytes(), "a renewed credential was not installed");
+        assert_eq!(rt.state.lock().unwrap().mesh.local_kind.as_deref(), Some("member"));
+
+        feed.send(credential(member.as_bytes())).unwrap();
+        feed.send(credential(b"not a credential")).unwrap();
+        handled(&feed, &mut outgoing, "older").await;
+        assert!(installed() == newer.as_bytes(), "an older or unverifiable credential replaced a newer one");
+
+        session.abort();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// The test link after a newer connection replaced its first one, which
+    /// has a written request open: connection 2 is in use, 1 is still read.
+    fn replaced_link(rt: &Shared) -> tokio::sync::oneshot::Receiver<super::Value> {
+        let (reply, waiter) = tokio::sync::oneshot::channel();
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.force_up(TEST_PEER, TEST_LINK);
+        state.mesh.live_sockets = 1;
+        let link = state.links.insert(TEST_LINK);
+        link.mesh_raw_name = "trusted".into();
+        link.mesh_label = "trusted".into();
+        // The peer's address is configured, so its link outlives a connection.
+        link.mesh_configured.insert("peer.example:1".into());
+        link.connection.generation = 1;
+        link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        link.connection.directory = vec![super::json!({"id":"pi/peer"})];
+        link.connection.pending.insert((1, "written".into()), reply);
+        link.connection.written.insert((1, "written".into()));
+        // What admission does when the device's next connection wins.
+        super::supersede(&mut state, TEST_LINK);
+        let link = state.links.insert(TEST_LINK);
+        link.connection.generation = 2;
+        link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+        state.mesh.arbitration.insert(TEST_PEER, super::Arbitration {
+            generation: 2, direction: super::Direction::Inbound, started_ms: 0, id: TEST_LINK,
+        });
+        state.mesh.live_sockets += 1;
+        state.mesh.mesh_links = state.links.mesh_count();
+        waiter
+    }
+
+    /// Whether connection 1 and connection 2 of the test link are served,
+    /// the peer's sessions are listed, and the link's counters.
+    fn link_standing(rt: &Shared) -> ([bool; 2], bool, (u64, usize, bool)) {
+        let served = [1, 2].map(|generation| super::serves(rt, TEST_LINK, TEST_PEER, generation));
+        let state = rt.state.lock().unwrap();
+        (
+            served,
+            !state.links.directory_rows().is_empty(),
+            (state.mesh.live_sockets, state.mesh.mesh_links, state.mesh.peer_up(&TEST_PEER)),
+        )
+    }
+
+    #[test]
+    fn link_ending_first_leaves_no_connection_served() {
+        let rt = runtime();
+        let mut waiter = replaced_link(&rt);
+        assert_eq!(link_standing(&rt), ([true, true], true, (1, 1, true)));
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)),
+            "the replaced connection is still read after its link ended");
+        assert!(
+            matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+            "a request on the replaced connection was left open"
+        );
+        // The replaced connection's own session ends next and changes nothing.
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)));
+    }
+
+    #[test]
+    fn replaced_connection_ending_first_leaves_the_link_served() {
+        let rt = runtime();
+        let mut waiter = replaced_link(&rt);
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 1);
+        assert_eq!(link_standing(&rt), ([false, true], true, (1, 1, true)),
+            "the end of the replaced connection disturbed the link in use");
+        assert_eq!(waiter.try_recv().unwrap()["code"], "unknown");
+        super::end_session(&rt, TEST_LINK, TEST_PEER, "trusted", 2);
+        assert_eq!(link_standing(&rt), ([false, false], false, (0, 0, false)));
+    }
+
     async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -4814,6 +5113,30 @@ mod tests {
         assert_eq!(row["id"], "pi/remote");
         assert_eq!(row["machine_id"], "trusted");
         assert_eq!(row["machine_name"], "trusted");
+    }
+
+    #[test]
+    fn replaced_connection_snapshot_stands_until_the_one_in_use_publishes() {
+        use super::json;
+        let rt = runtime();
+        up(&rt);
+        {
+            let mut state = rt.state.lock().unwrap();
+            let link = state.links.insert(TEST_LINK);
+            link.connection.writer = Some(tokio::sync::mpsc::channel(1).0);
+            // The peer admitted this one first; here the tie-break refused it.
+            link.connection.drain(2);
+        }
+        let listed = || {
+            let state = rt.state.lock().unwrap();
+            state.links.get(TEST_LINK).connection.directory.iter()
+                .map(|row| row["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        super::apply_snapshot(&rt, TEST_LINK, 2, json!({"sessions":[{"id":"pi/first"}]}));
+        assert_eq!(listed(), ["pi/first"], "the peer's sessions were not listed");
+        super::apply_snapshot(&rt, TEST_LINK, 1, json!({"sessions":[{"id":"pi/current"}]}));
+        super::apply_snapshot(&rt, TEST_LINK, 2, json!({"sessions":[{"id":"pi/stale"}]}));
+        assert_eq!(listed(), ["pi/current"], "a replaced connection overwrote the one in use");
     }
 
     #[tokio::test]
