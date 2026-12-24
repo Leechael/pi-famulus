@@ -75,6 +75,9 @@ pub(in crate::intercom) struct MeshLive {
     pending_by_ip: HashMap<IpAddr, usize>,
     arbitration: HashMap<[u8; 32], Arbitration>,
     admitted_members: std::collections::HashSet<[u8; 32]>,
+    /// The devices on their way in, each under the number of its admission.
+    arriving: HashMap<u64, Arriving>,
+    next_arrival: u64,
     /// Dial addresses the peer book lists for a device, address to
     /// fingerprint. A dialer started for the bare address waits while that
     /// device is linked. An address that only answered as a device is known
@@ -83,6 +86,8 @@ pub(in crate::intercom) struct MeshLive {
     next_generation: u64,
     pub(in crate::intercom) wake: Arc<Notify>,
     pub(in crate::intercom) peers_wake: Arc<Notify>,
+    /// Starts the root's renewal round before its minute is over.
+    renew_wake: Arc<Notify>,
     pub(in crate::intercom) reconnect_epoch: u64,
     pub bound_port: Option<u16>,
     pub lan_discovery: String,
@@ -114,10 +119,13 @@ impl Default for MeshLive {
             pending_by_ip: HashMap::new(),
             arbitration: HashMap::new(),
             admitted_members: std::collections::HashSet::new(),
+            arriving: HashMap::new(),
+            next_arrival: 0,
             address_owner: HashMap::new(),
             next_generation: 0,
             wake: Arc::new(Notify::new()),
             peers_wake: Arc::new(Notify::new()),
+            renew_wake: Arc::new(Notify::new()),
             reconnect_epoch: 0,
             bound_port: None,
             lan_discovery: String::new(),
@@ -492,13 +500,17 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         if *stop.borrow() {
             break;
         }
-        {
+        let changed = {
             let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
             let _gate = gate.lock().unwrap();
             let state = rt.state.lock().unwrap();
-            if identity::mesh_stamp(&rt.cfg.state_dir) != state.mesh.stamp {
-                break;
-            }
+            identity::mesh_stamp(&rt.cfg.state_dir) != state.mesh.stamp
+        };
+        // A registry that another process wrote is taken as it is now, and
+        // the links and the listener stay. Any other change of the identity
+        // files starts the mesh anew.
+        if changed && !take_registry_change(&rt).await {
+            break;
         }
         tokio::select! {
             _ = stop.changed() => break,
@@ -520,6 +532,164 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
     inbound.abort_all();
     while inbound.join_next().await.is_some() {}
     reset_aborted_links(&rt);
+}
+
+/// Take a change of the mesh directory that is one of the root's registry
+/// alone, as `mesh invite`, `mesh rename` and `mesh revoke` make it: this
+/// machine is the root it was, under the device key and the root key it
+/// runs with. The links and the listener stay. A device that is revoked now
+/// loses its link, every device goes by the name the registry has for it
+/// now, and the renewal round starts at once, which issues a renamed device
+/// its credential. False when anything else changed or the registry cannot
+/// be read: the mesh then starts anew, which reads everything again.
+async fn take_registry_change(rt: &Shared) -> bool {
+    let rt = rt.clone();
+    let taken = tokio::task::spawn_blocking(move || {
+        let dir = rt.cfg.state_dir.join("mesh");
+        let gate = rt.state.lock().unwrap().mesh.identity_gate.clone();
+        let _gate = gate.lock().unwrap();
+        let (previous, local) = {
+            let state = rt.state.lock().unwrap();
+            let local = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
+            (state.mesh.stamp.clone(), local)
+        };
+        // The stamp is read first, and the registry, the links and the
+        // devices on their way in after it. What is written later than that
+        // is seen by the next check, and a device whose admission begins
+        // later asks the registry itself, as it is by then.
+        let current = mesh_dir_stamp(&dir);
+        if current == previous {
+            return true;
+        }
+        if !own_registry_write(&previous, &current) {
+            return false;
+        }
+        // A stamp holds times and lengths: the keys themselves are compared.
+        let (Some(local), MeshIdentity::Ready(loaded)) = (local, load_mesh(&dir)) else {
+            return false;
+        };
+        let same_keys = loaded.device.spki() == local.device_spki() && loaded.root_spki == local.root_spki();
+        let Some(root) = loaded.root.as_ref().filter(|_| same_keys) else {
+            return false;
+        };
+        let linked = linked_devices(&rt.state.lock().unwrap());
+        let mut revoked = Vec::new();
+        for (peer_id, spki) in linked {
+            match root.is_revoked(&spki) {
+                Ok(false) => {}
+                Ok(true) => revoked.push((peer_id, spki)),
+                Err(_) => return false,
+            }
+        }
+        end_revoked(&rt, revoked);
+        let mut state = rt.state.lock().unwrap();
+        state.mesh.stamp = current;
+        name_devices_from_registry(&mut state, &root.list());
+        state.mesh.renew_wake.notify_one();
+        true
+    });
+    taken.await.unwrap_or(false)
+}
+
+/// The devices this machine is linked to and those on their way in, each
+/// with its key. One on its way in that the registry was found to revoke
+/// is dealt with, and is left out: the daemon's own writes of the registry
+/// go on being taken as its own while that device's admission ends.
+fn linked_devices(state: &State) -> Vec<([u8; 32], Vec<u8>)> {
+    let spki = |row: &Arbitration| state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone());
+    let linked = state.mesh.arbitration.iter().filter_map(|(peer_id, row)| Some((*peer_id, spki(row)?)));
+    let arriving = state.mesh.arriving.values().filter(|device| !device.revoked);
+    linked.chain(arriving.map(|device| (device.peer_id, device.spki.clone()))).collect()
+}
+
+/// End the links of devices that the root's registry revokes, and log each
+/// link that was still there to end. A device on its way in is marked, and
+/// its admission shows no link.
+fn end_revoked(rt: &Shared, revoked: Vec<([u8; 32], Vec<u8>)>) {
+    for (peer_id, spki) in revoked {
+        let ended = {
+            let mut state = rt.state.lock().unwrap();
+            for device in state.mesh.arriving.values_mut().filter(|device| device.peer_id == peer_id) {
+                device.revoked = true;
+            }
+            end_link(&mut state, peer_id)
+        };
+        if ended {
+            let closed = fingerprint(&spki);
+            mesh_log(&format!("root closed the mesh link of {closed}: {}", identity::IdentityError::Revoked));
+        }
+    }
+}
+
+/// A device on its way in: authenticated, with its admission under way and
+/// no link yet. The root asks its registry about a device once, before its
+/// link shows. A revocation that the root takes after that finds no link to
+/// close, and a machine that becomes the root meanwhile has not asked a
+/// registry at all. Both ask about the devices on their way in as they ask
+/// about the linked ones (`linked_devices`), and mark those the registry
+/// revokes (`end_revoked`): the link of a marked device does not show.
+/// Nothing is read between showing a link and starting its session, so a
+/// link that shows answers.
+#[derive(Debug)]
+struct Arriving {
+    peer_id: [u8; 32],
+    spki: Vec<u8>,
+    revoked: bool,
+}
+
+/// Lists a device as one on its way in, until its link shows or its
+/// admission ends without one.
+struct Arrival {
+    rt: Shared,
+    number: u64,
+}
+
+impl Arrival {
+    /// Returns whether this machine is the root as well, read under the lock
+    /// that lists the device: a root asks its registry about the device
+    /// next, and a machine that becomes the root later finds it listed.
+    fn begin(rt: &Shared, spki: &[u8]) -> (Self, bool) {
+        let mut state = rt.state.lock().unwrap();
+        let number = state.mesh.next_arrival;
+        state.mesh.next_arrival += 1;
+        let device = Arriving { peer_id: mesh_id(spki), spki: spki.to_vec(), revoked: false };
+        state.mesh.arriving.insert(number, device);
+        (Self { rt: rt.clone(), number }, state.mesh.is_root)
+    }
+
+    /// The link of the device is about to show: whether the registry was
+    /// found to revoke the device while it was on its way in.
+    fn revoked(&self, state: &mut State) -> bool {
+        state.mesh.arriving.remove(&self.number).is_some_and(|device| device.revoked)
+    }
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        let mut state = self.rt.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.mesh.arriving.remove(&self.number);
+    }
+}
+
+/// End the link of a device whose socket is healthy: the root has revoked
+/// it. The session of the link finds its connection gone and closes it.
+/// Returns whether the device had a link.
+fn end_link(state: &mut State, peer_id: [u8; 32]) -> bool {
+    let Some(row) = state.mesh.arbitration.remove(&peer_id) else {
+        return false;
+    };
+    state.mesh.admitted_members.remove(&peer_id);
+    let fp = state.links.try_get(row.id).map(|link| link.mesh_fingerprint.clone()).unwrap_or_default();
+    settle_superseded(state, row.id);
+    if !state.retains_mesh_link(row.id) {
+        state.links.remove(row.id);
+    }
+    restamp_mesh_labels(state);
+    state.mesh.mesh_links = state.links.mesh_count();
+    if !fp.is_empty() {
+        links_ended(&mut state.mesh.peers, Some(&fp));
+    }
+    true
 }
 
 fn sync_dynamic_dialers(
@@ -886,25 +1056,25 @@ fn write_registry_under_gate<T, E>(
     let value = write()?;
     let after = mesh_dir_stamp(dir);
     if before == previous && own_registry_write(&before, &after) {
-        // The CLI uses a separate registry lock. If it revoked an active peer
-        // while we waited for that lock, don't mask the change with our stamp.
-        let peers: Vec<_> = {
-            let state = rt.state.lock().unwrap();
-            state.mesh.arbitration.values().filter_map(|row| {
-                state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone())
-            }).collect()
-        };
+        // The CLI uses a separate registry lock. If it revoked an active peer,
+        // or a device on its way in, while we waited for that lock, don't
+        // mask the change with our stamp.
+        let peers = linked_devices(&rt.state.lock().unwrap());
         let registry = RootAuthority::load(dir);
         if registry.as_ref().is_ok_and(|root| {
-            peers.iter().all(|spki| matches!(root.is_revoked(spki), Ok(false)))
+            peers.iter().all(|(_, spki)| matches!(root.is_revoked(spki), Ok(false)))
         }) {
             advance_own_stamp(rt, &previous, after);
             // The stamp now covers whatever the CLI wrote while this write
             // waited for the registry lock, so the links are not opened
             // again for it. A revocation was ruled out above. A rename is
-            // taken from the registry here.
+            // taken from the registry here, and the renewal round, which
+            // issues the renamed device its credential, starts at once.
             if let Ok(root) = registry {
-                name_devices_from_registry(&mut rt.state.lock().unwrap(), &root.list());
+                let mut state = rt.state.lock().unwrap();
+                if name_devices_from_registry(&mut state, &root.list()) {
+                    state.mesh.renew_wake.notify_one();
+                }
             }
         }
     }
@@ -915,17 +1085,23 @@ fn write_registry_under_gate<T, E>(
 /// and on its rows. The root names a device when it opens a link to it or
 /// lists its addresses. A name that the registry gets afterwards is taken
 /// from here, in each place where the root reads its registry and does not
-/// open its links again.
-fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) {
+/// open its links again. Returns whether a device went by another name: one
+/// the root is linked to or lists an address of, or the root itself, which
+/// has neither and runs under the name in its credential.
+fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) -> bool {
     if !state.mesh.is_root {
-        return;
+        return false;
     }
+    let own = state.mesh.live_identity.as_ref().and_then(|slot| slot.read().ok().map(|local| local.clone()));
+    let mut renamed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
         let name = shown_name(&fp, &member.name);
-        relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
-        name_rows(&mut state.mesh.peers, &fp, &name);
+        renamed |= relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, name.clone());
+        renamed |= name_rows(&mut state.mesh.peers, &fp, &name);
+        renamed |= own.as_ref().is_some_and(|local| local.device_spki() == member.spki && local.name() != member.name);
     }
+    renamed
 }
 
 /// On the root, the name its registry has for each member, by fingerprint.
@@ -968,18 +1144,21 @@ fn advance_own_stamp(rt: &Shared, previous: &MeshStamp, after: MeshStamp) {
     }
 }
 
+/// The root's renewal round: once a minute, and at once when the root has
+/// taken a registry that another process wrote.
 async fn renew_loop(rt: Shared) {
     let mut stop = rt.stop.subscribe();
+    let wake = rt.state.lock().unwrap().mesh.renew_wake.clone();
     loop {
         if *stop.borrow() {
             return;
         }
         tokio::select! {
             _ = stop.changed() => return,
-            _ = rt.clock.sleep("intercom-mesh-renew", Duration::from_secs(60)) => {
-                tick_renewal(&rt).await;
-            }
+            _ = wake.notified() => {}
+            _ = rt.clock.sleep("intercom-mesh-renew", Duration::from_secs(60)) => {}
         }
+        tick_renewal(&rt).await;
     }
 }
 
@@ -1528,7 +1707,9 @@ async fn admit(
         };
         return AdmitEnd::Lost(reason);
     }
-    let is_root = rt.state.lock().unwrap().mesh.is_root;
+    // The device is on its way in from here on, before the registry is asked
+    // about it: a revocation the root takes from now on reaches it.
+    let (arrival, is_root) = Arrival::begin(rt, &admitted.peer_spki);
     // The handshake authenticates the credential, but the registry is the
     // authority on revocation and invitation redemption. No link or writer may
     // become visible until the root has authorized this specific presentation.
@@ -1548,6 +1729,8 @@ async fn admit(
     } else {
         None
     };
+    #[cfg(feature = "test-clock")]
+    let _ = tokio::task::spawn_blocking(|| test_hold("PI_FAMULUS_MESH_HOLD_ADMISSION")).await;
     // The root is the authority on names: it goes by its registry, not by a
     // credential. It reads the name here and not further down: once a device
     // that joins has been sent its credential, nothing is waited for until
@@ -1611,8 +1794,15 @@ async fn admit(
         &peer_spki,
     );
     let mut reject = false;
-    let generation = {
+    let listed = 'listed: {
         let mut state = rt.state.lock().unwrap();
+        // The registry has revoked the device since it was asked about it,
+        // or this machine has become the root and its registry revokes it.
+        // Its link does not show. From here on the device is a linked one,
+        // and a revocation ends its link.
+        if arrival.revoked(&mut state) {
+            break 'listed None;
+        }
         // The device is named under the lock that makes its link visible. A
         // credential that a bundle brought before this is found here, and
         // one that a bundle brings afterwards relabels the link.
@@ -1644,7 +1834,7 @@ async fn admit(
         if let Some(address) = &configured_address {
             claim_configured_address(&mut state, id, address.clone());
         }
-        if reject {
+        Some(if reject {
             let live = state.mesh.arbitration.get(&peer_id).map(|row| {
                 if row.direction == Direction::Inbound {
                     "connected-inbound"
@@ -1718,8 +1908,17 @@ async fn admit(
                 Some(&admitted.tls_kx),
             );
             generation
-        }
+        })
     };
+    drop(arrival);
+    let Some(generation) = listed else {
+        let error = identity::IdentityError::Revoked;
+        mesh_log(&format!("root refused mesh admission of {fp}: {error}"));
+        close_replaced(&mut stream).await;
+        return AdmitEnd::Lost(format!("refused by this root: {error}").into());
+    };
+    // The session starts in the step that shows the link, with nothing
+    // waited for in between: a link that shows has a session to answer on.
     let started = rt.clock.now_ms();
     session(
         rt.clone(),
@@ -1928,25 +2127,30 @@ fn attach_status(
 }
 
 /// Call the device of a link by `name` from now on, in its label and on its
-/// rows.
-fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) {
+/// rows. Returns whether the link went by another name.
+fn relabel(state: &mut State, id: LinkId, fp: &str, name: String) -> bool {
     let label = sanitise_label(&name);
     let Some(link) = state.links.try_get_mut(id).filter(|link| link.mesh_raw_name != label) else {
-        return;
+        return false;
     };
     link.mesh_raw_name = label;
     restamp_mesh_labels(state);
     name_rows(&mut state.mesh.peers, fp, &name);
+    true
 }
 
 /// Give the rows of the device `fp` that carry a name the one it goes by
 /// now. `mesh status` lists a device once, under the first name its rows
-/// have. A row without a name stays without one.
-fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) {
+/// have. A row without a name stays without one. Returns whether a row went
+/// by another name.
+fn name_rows(rows: &mut [PeerLive], fp: &str, name: &str) -> bool {
     let named = |row: &&mut PeerLive| !fp.is_empty() && row.fingerprint == fp && !row.name.is_empty();
-    for row in rows.iter_mut().filter(named) {
+    let mut renamed = false;
+    for row in rows.iter_mut().filter(named).filter(|row| row.name != name) {
         row.name = name.to_string();
+        renamed = true;
     }
+    renamed
 }
 
 /// The name the rows of the device `fp` go by: the one on the row of its
@@ -2310,7 +2514,9 @@ async fn wait_install_gate() {
 /// waits there, a file of that name with `.held` added exists too.
 /// PI_FAMULUS_MESH_HOLD_PRESENT stops a device between storing a credential
 /// and presenting it, PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE the root between
-/// reading the state of its mesh directory and writing its registry.
+/// reading the state of its mesh directory and writing its registry, and
+/// PI_FAMULUS_MESH_HOLD_ADMISSION a machine between authorizing a device
+/// and showing its link.
 #[cfg(feature = "test-clock")]
 fn test_hold(var: &str) {
     let Ok(path) = std::env::var(var) else {
@@ -5986,6 +6192,56 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    /// A link is ended once, and whoever ends it is told whether it was
+    /// there: the root logs the links it closed, and no others.
+    #[test]
+    fn ending_a_link_says_whether_the_device_had_one() {
+        let rt = runtime();
+        up(&rt);
+        let mut state = rt.state.lock().unwrap();
+        assert!(!super::end_link(&mut state, [9; 32]), "a device without a link had one ended");
+        assert!(super::end_link(&mut state, TEST_PEER) && !state.mesh.peer_up(&TEST_PEER));
+        assert!(!super::end_link(&mut state, TEST_PEER), "a link was ended twice");
+    }
+
+    /// The root takes a registry that another process wrote, and keeps its
+    /// mesh running. It does not take another identity for one: a mesh
+    /// directory that holds other keys, and whose credential and root key
+    /// files have the times and lengths of the ones it replaced.
+    #[tokio::test]
+    async fn only_a_change_of_the_registry_alone_is_taken_without_a_new_start() {
+        let (rt, local, temp) = root_runtime();
+        let dir = local.identity_dir();
+        {
+            let mut state = rt.state.lock().unwrap();
+            state.mesh.stamp = super::mesh_dir_stamp(dir);
+            state.mesh.is_root = true;
+            state.mesh.live_identity = Some(Arc::new(std::sync::RwLock::new(local.clone())));
+        }
+        let before = super::mesh_dir_stamp(dir);
+        super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+        assert_ne!(super::mesh_dir_stamp(dir), before);
+        assert!(super::take_registry_change(&rt).await, "an invite was not taken as a change of the registry");
+        assert_eq!(rt.state.lock().unwrap().mesh.stamp, super::mesh_dir_stamp(dir));
+
+        // Another root of the same name: its files are as long as these.
+        let other = Config { state_dir: temp.join("other"), ..Config::default() };
+        std::fs::create_dir(&other.state_dir).unwrap();
+        super::super::commands::create(&other, Some("root"), rt.clock.now_ms()).unwrap();
+        let taken = rt.state.lock().unwrap().mesh.stamp.clone();
+        for name in ["mesh-device.pk8", "mesh-membership.bin", "mesh-root.pk8", "mesh-registry.json"] {
+            let modified = std::fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+            std::fs::copy(other.state_dir.join("mesh").join(name), dir.join(name)).unwrap();
+            let kept = if name == "mesh-registry.json" { modified + Duration::from_millis(5) } else { modified };
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(kept).unwrap();
+        }
+        let replaced = super::mesh_dir_stamp(dir);
+        assert!(replaced != taken && super::own_registry_write(&taken, &replaced), "the stamp tells the two identities apart");
+        assert!(!super::take_registry_change(&rt).await, "another identity was taken for a change of the registry");
+        assert_eq!(rt.state.lock().unwrap().mesh.stamp, taken);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn mesh_reload_notices_late_root_key_after_membership() {
         let (root_rt, root, temp) = root_runtime();
@@ -6364,7 +6620,10 @@ mod tests {
             }
             let tcp = super::TcpStream::connect(&addr).await.unwrap();
             wait_for(|| (rt.state.lock().unwrap().mesh.pending_by_ip.get(&ip) == Some(&1)).then_some(())).await;
-            super::super::commands::invite(&rt.cfg, Some("1h"), false, rt.clock.now_ms()).unwrap();
+            // The credential file is written anew, which is more than a
+            // change of the registry: the mesh starts anew for it.
+            let credential = dir.join("mesh-membership.bin");
+            std::fs::write(&credential, std::fs::read(&credential).unwrap()).unwrap();
             tokio::time::timeout(Duration::from_secs(2), runner).await.unwrap().unwrap();
             assert!(rt.state.lock().unwrap().mesh.pending_by_ip.is_empty(), "reload kept a pending source reservation");
             drop(tcp);

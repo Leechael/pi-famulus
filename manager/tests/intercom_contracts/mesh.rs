@@ -6095,6 +6095,34 @@ fn accept_dial(
     })
 }
 
+/// Answer as `leaf` the dial the root makes once it has waited out the end
+/// of its last link to that device. The listener has a port the system
+/// chose, which the daemon of another test may still be dialling from the
+/// time it was another listener's: a connection that does not get through
+/// the handshake is not the root's, and is left.
+fn accept_next_dial(
+    rt: &tokio::runtime::Runtime,
+    listener: &tokio::net::TcpListener,
+    leaf: &Fixture,
+    root: &Fixture,
+) -> RawPeer {
+    let deadline = root.deadline(TIMEOUT);
+    loop {
+        let dialled = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
+        });
+        if let Ok(accepted) = dialled {
+            let (tcp, _) = accepted.unwrap();
+            let _ = tcp.set_nodelay(true);
+            if let Ok(link) = rt.block_on(accept(tcp, local_identity(leaf), 0)) {
+                return link;
+            }
+        }
+        assert!(deadline.alive(), "the root never dialled its peer again");
+        root.tick_within(&deadline);
+    }
+}
+
 /// Dial the root again as the same device. The root replaces the connection
 /// it was using, and starts its session on the new one with a snapshot.
 fn redial(rt: &tokio::runtime::Runtime, leaf: &Fixture, addr: &str) -> RawPeer {
@@ -6416,12 +6444,9 @@ fn revoking_a_device_closes_its_replaced_connection_without_waiting() {
     assert!(closed(&rt, &mut first), "a revoked device kept its replaced connection");
     assert!(closed(&rt, &mut second), "a revoked device kept its link");
     wait_established_tcp(&root, 0);
-    let deadline = root.deadline(TIMEOUT);
-    while wait_listening(&root) == addr {
-        assert!(deadline.alive(), "the root never listened again after the revocation");
-        root.tick_within(&deadline);
-    }
-    assert!(dial_on(&rt, leaf_id, &wait_listening(&root), 0).is_err());
+    // The root keeps its listener, and refuses the device there.
+    assert_eq!(wait_listening(&root), addr, "the root bound its listener again for the revocation");
+    assert!(dial_on(&rt, leaf_id, &addr, 0).is_err());
 }
 
 #[test]
@@ -8719,37 +8744,22 @@ fn root_hub_and_leaf() -> [Fixture; 3] {
 fn a_member_with_no_link_to_the_root_is_renamed_through_another_member() {
     let [root, hub, leaf] = root_hub_and_leaf();
     let mesh = [&root, &hub, &leaf];
-    let linked = |leaf_name: &str| {
-        known_machines(&root) == sorted(&["atlas", "hub"])
-            && known_machines(&hub) == sorted(&["atlas", "hub", leaf_name])
-            && known_machines(&leaf) == sorted(&["hub", leaf_name])
-    };
+    let before = handshakes(&mesh);
 
     mesh_rename(&root, &["leaf", "twig"]);
-    // The root renews credentials once a minute, counted from when it read
-    // the registry again. The round after the rename issues the leaf a
-    // credential under its new name, and the hub passes it on. Two minutes
-    // cover a root that had not read the registry yet at the first.
-    for _ in 0..2 {
-        root.let_pass(500);
-        settle(&mesh, "the root and the hub never linked up again", || {
-            known_machines(&root) == sorted(&["atlas", "hub"])
-                && known_machines(&hub).contains(&"atlas".to_string())
-        });
-        // Past the time a connection that another replaced is still read:
-        // the link between the two is the one the round will be sent on.
-        for fixture in [&root, &hub] {
-            fixture.let_pass(DRAIN_GRACE_MS + 1_000);
-        }
-        for fixture in [&leaf, &hub, &root] {
-            advance_clock(fixture, 60_000);
-        }
-    }
-    settle(&mesh, "the new name never reached the leaf through the hub", || {
-        linked("twig")
+    // The root reads its registry again within a moment, keeps its link to
+    // the hub and issues the leaf a credential under its new name at once,
+    // not in the renewal round that comes once a minute. It has no link to
+    // the leaf: it sends the credential to the hub, which passes it on, and
+    // the leaf shows it to the hub.
+    within(&mesh, 5_000, "the new name never reached the leaf through the hub", || {
+        known_machines(&root) == sorted(&["atlas", "hub"])
+            && known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
+            && known_machines(&leaf) == sorted(&["hub", "twig"])
             && identity_line(&leaf).starts_with("twig (member, fp=")
             && peer_names(&hub) == sorted(&["atlas", "twig"])
     });
+    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
 }
 
 #[test]
@@ -8869,17 +8879,16 @@ fn a_refused_dial_does_not_bring_back_a_former_name() {
     root.start();
     wait_listening(&root);
     let former = local_identity(&leaf);
-    let _first = accept_dial(&rt, &listener, &leaf);
+    let mut link = accept_dial(&rt, &listener, &leaf);
     settle(&[&root], "the root never linked to the leaf", || peer_names(&root) == ["leaf"]);
     root.let_pass(1_000);
 
-    // The root reads its registry again, dials anew and issues the leaf,
-    // played by the test, a credential under its new name. The root goes by
-    // its registry from then on, although the leaf keeps to the credential
-    // it presented.
+    // The root reads its registry again and issues the leaf, played by the
+    // test, a credential under its new name on the link it has. The root
+    // goes by its registry from then on, although the leaf keeps to the
+    // credential it presented.
     mesh_rename(&root, &[&device_fp(&leaf)[..12], "twig"]);
     root.let_pass(500);
-    let mut link = accept_dial(&rt, &listener, &leaf);
     rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
     let renamed = || {
         peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"])
@@ -9032,7 +9041,8 @@ fn the_root_names_a_device_as_its_registry_does() {
         &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_leaf}'\n"),
     );
     root.start();
-    let _first = accept_dial(&rt, &listener, &leaf);
+    let listening = wait_listening(&root);
+    let mut first = accept_dial(&rt, &listener, &leaf);
     settle(&[&root], "the root never linked to the leaf", || peer_names(&root) == ["leaf"]);
     root.let_pass(1_000);
 
@@ -9041,9 +9051,16 @@ fn the_root_names_a_device_as_its_registry_does() {
     let renamed = || {
         peer_names(&root) == ["twig"] && known_machines(&root) == sorted(&["atlas", "twig"])
     };
-    // The root dials anew, and the leaf, played by the test, presents the
-    // credential it holds. The root starts its session under the new name.
-    let mut link = accept_dial(&rt, &listener, &leaf);
+    // The root keeps the link it has and issues the leaf a credential on
+    // it. The leaf, played by the test, keeps to the one it holds and
+    // closes the link, once the root's clock has moved on: a credential the
+    // root issues later is then a later one. The root dials anew, and the
+    // leaf presents the credential it holds. The root starts its session
+    // under the new name.
+    rt.block_on(read_frame(&mut first, |frame| frame["type"] == "credential"));
+    root.let_pass(250);
+    drop(first);
+    let mut link = accept_next_dial(&rt, &listener, &leaf, &root);
     assert_eq!(link.admitted.peer_name, "atlas");
     rt.block_on(read_frame(&mut link, |frame| frame["type"] == "snapshot"));
     assert!(renamed(), "{:?} {:?}", peer_names(&root), known_machines(&root));
@@ -9066,6 +9083,9 @@ fn the_root_names_a_device_as_its_registry_does() {
         let sent = &frame["type"];
         assert!(renamed(), "{sent} {:?} {:?}", peer_names(&root), known_machines(&root));
     }
+    // The root dialled anew because its link was closed, and for nothing
+    // else: its mesh, and so its listener, are the ones it started with.
+    assert_eq!(wait_listening(&root), listening, "the root started its mesh anew");
 }
 
 #[test]
@@ -9359,21 +9379,71 @@ fn a_rename_made_during_a_registry_write_of_the_daemon_shows_on_the_root() {
     root.let_pass(1_000);
     assert_eq!(peer_names(&root), ["late", "twig"]);
     assert_eq!(known_machines(&root), sorted(&["atlas", "late", "twig"]));
+    // It issues the leaf a credential under the new name on the link the
+    // leaf has, in a renewal round it starts for the rename: the round that
+    // comes once a minute is not due yet.
+    let issued = rt.block_on(read_frame(&mut link, |frame| frame["type"] == "credential"));
+    let on_record = load_issued(&root.root.join("state/mesh"));
+    let on_record = on_record.get(&device_fp(&leaf)).expect("the root has no credential on record for the leaf");
+    assert_eq!(issued["credential"], test_b64(on_record), "{issued}");
+    let names = pi_famulus::intercom::mesh::identity::verify_member_anywhere(&ready_mesh(&root).root_spki, on_record, 0);
+    assert_eq!(names.unwrap().name, "twig");
     // The leaf is still on the connection it had.
     send_and_wait(&rt, &mut link, &json!({"type":"credential_bundle","v":1,"credentials":[]}));
+}
+
+/// The same for a rename of the root itself: it has no link and no row to
+/// go by another name on, and runs under the name in its credential.
+#[test]
+fn a_rename_of_the_root_during_a_registry_write_takes_effect_at_once() {
+    let mut root = Fixture::new();
+    let late = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &late, "late");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let hold = root.root.join("hold-registry-write");
+    let held = root.root.join("hold-registry-write.held");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &hold.to_string_lossy())]);
+    let addr = wait_listening(&root);
+    // A credential only replaces an earlier one: let the root's clock move
+    // past the moment its own was made.
+    root.let_pass(1_000);
+
+    // A device redeems its invite. The daemon has read the state of its
+    // mesh directory and is about to write the registry.
+    let rt = mesh_rt();
+    fs::write(&hold, b"").unwrap();
+    let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the daemon never began its registry write");
+        thread::sleep(Duration::from_millis(10));
+    }
+    mesh_rename(&root, &["omega"]);
+    fs::remove_file(&hold).unwrap();
+    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+
+    // The daemon takes the rename with its own write and issues itself a
+    // credential under the new name in a renewal round it starts for that:
+    // the round that comes once a minute is not due yet.
+    within(&[&root], 1_000, "the root kept its former name", || {
+        identity_line(&root).starts_with("omega (root, fp=")
+    });
 }
 
 /// A machine that becomes the root while its links are up calls the devices
 /// it is linked to what the registry it was handed calls them.
 #[test]
 fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
-    let [root, hub, leaf] = root_hub_and_leaf();
-    let mesh = [&root, &hub, &leaf];
+    let [mut root, hub, leaf] = root_hub_and_leaf();
+    // The leaf is renamed while the root's daemon is stopped. The root
+    // issues the leaf's credential in its first renewal round, a minute
+    // after it starts, which has not come yet: the hub, which the leaf is
+    // linked to, has it under its former name.
+    root.stop();
     mesh_rename(&root, &["leaf", "twig"]);
-    // The root reads its registry and opens its links again. It issues the
-    // leaf's credential in its next renewal round, which has not come yet:
-    // the hub, which the leaf is linked to, has it under its former name.
-    root.let_pass(500);
+    root.start();
+    let mesh = [&root, &hub, &leaf];
     let before = sorted(&["atlas", "hub", "leaf"]);
     settle(&mesh, "the root and the hub never linked up again", || {
         known_machines(&root) == sorted(&["atlas", "hub"]) && known_machines(&hub) == before
@@ -9481,4 +9551,443 @@ fn a_joining_machine_records_only_addresses_it_can_dial() {
     let refused = refused.expect_err("an invite was made for text that is no address");
     assert!(refused.contains("invalid invite address") && refused.contains("host:port"), "{refused}");
     invite_with_options(&home, Some("1h"), Some("fd7a::1:7447"), true, false, 0).unwrap();
+}
+
+// A change of the root's registry alone. `mesh invite`, `mesh rename` and
+// `mesh revoke` write the registry behind the root's daemon, which looks at
+// its identity files every 250 ms. It takes a registry that changed as it is
+// now and keeps its links and its listener; any other change of those files
+// starts its mesh anew.
+
+/// A root and two members, named as given and each linked to the other two,
+/// with the address the root listens on and the time their clocks started
+/// at. That is the time of day, which `mesh invite` and `mesh join` stamp
+/// what they write with. The root listens on a port the system chose: a
+/// listener that is bound again is at another port.
+fn trio_on_a_system_port(names: [&str; 3]) -> ([Fixture; 3], String, u64) {
+    trio_with_the_root_at(names, "127.0.0.1:0")
+}
+
+/// The same, with the root's `mesh.listen` as given.
+fn trio_with_the_root_at(names: [&str; 3], root_listen: &str) -> ([Fixture; 3], String, u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let start = now.to_string();
+    let clock = [("PI_FAMULUS_TEST_CLOCK_START_MS", start.as_str())];
+    let mut root = Fixture::new();
+    let mut second = Fixture::new();
+    let mut third = Fixture::new();
+    provision_root_at(&root, names[0], now);
+    join_from_at(&root, &second, names[1], now);
+    join_from_at(&root, &third, names[2], now);
+    configure_mesh(&root, &format!("[mesh]\nlisten = '{root_listen}'\n"));
+    root.start_with(&[], &clock);
+    let addr_root = wait_listening(&root);
+    configure_mesh(
+        &second,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_root}'\n"),
+    );
+    second.start_with(&[], &clock);
+    wait_member(&second);
+    let addr_second = wait_listening(&second);
+    configure_mesh(
+        &third,
+        &format!(
+            "[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr_root}'\n[[mesh.peers]]\naddress = '{addr_second}'\n"
+        ),
+    );
+    third.start_with(&[], &clock);
+    wait_member(&third);
+    let all = sorted(&names);
+    settle(&[&root, &second, &third], "the three machines never linked up", || {
+        [&root, &second, &third].iter().all(|fixture| known_machines(fixture) == all)
+    });
+    // A credential only replaces an earlier one: let the root's clock move
+    // past the moment it admitted the members.
+    root.let_pass(1_000);
+    ([root, second, third], addr_root, now)
+}
+
+/// The handshakes each daemon of `mesh` has begun since it started. Every
+/// link a daemon opens, and every one it is asked for, begins with one.
+fn handshakes(mesh: &[&Fixture]) -> Vec<u64> {
+    mesh.iter()
+        .map(|fixture| daemon_status(fixture)["mesh"]["handshakes"].as_u64().unwrap())
+        .collect()
+}
+
+/// Wait until no daemon of `mesh` opens a link any more: the links they
+/// have are the ones they keep. Returns their handshake counts.
+fn at_rest(mesh: &[&Fixture]) -> Vec<u64> {
+    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+    let mut seen = handshakes(mesh);
+    loop {
+        // Longer than a connection that another replaced is still read.
+        for fixture in mesh {
+            fixture.let_pass(DRAIN_GRACE_MS + 1_000);
+        }
+        let now = handshakes(mesh);
+        if now == seen {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "the mesh never came to rest: {seen:?}, then {now:?}");
+        seen = now;
+    }
+}
+
+/// Step the clock of every daemon in `mesh` until `done` holds, for at most
+/// `budget_ms` of daemon time. What one daemon has sent another arrives in
+/// time of day, which is waited for once the budget is spent.
+fn within(mesh: &[&Fixture], budget_ms: u64, waiting_for: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..budget_ms / 250 {
+        if done() {
+            return;
+        }
+        for fixture in mesh {
+            fixture.let_pass(250);
+        }
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{waiting_for} within {budget_ms} ms of daemon time");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `mesh invite` on a running root: the root and its two members keep the
+/// links they have, the root keeps its listener, and a fourth machine joins
+/// with the invite.
+#[test]
+fn an_invite_made_on_a_running_root_opens_no_link_again() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh);
+
+    let (ok, token, stderr) = run_cli(&root, &["mesh", "invite", "--ttl", "1h"]);
+    assert!(ok, "mesh invite failed: {stderr}");
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&mesh), before, "a link was opened again after `mesh invite`");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again after `mesh invite`");
+
+    let mut delta = Fixture::new();
+    configure_mesh(
+        &delta,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{listening}'\n"),
+    );
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .to_string();
+    delta.start_with(&[], &[("PI_FAMULUS_TEST_CLOCK_START_MS", start.as_str())]);
+    let (ok, _, stderr) = run_cli(&delta, &["mesh", "join", token.trim(), "--name", "delta"]);
+    assert!(ok, "mesh join failed: {stderr}");
+    wait_member(&delta);
+    settle(&[&root, &beta, &gamma, &delta], "the machine that joined never linked to the root", || {
+        known_machines(&root).contains(&"delta".to_string())
+            && known_machines(&delta).contains(&"atlas".to_string())
+    });
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again");
+}
+
+/// `mesh rename` of a linked member: every machine shows the new name within
+/// a few seconds, over the links they have.
+#[test]
+fn renaming_a_linked_member_opens_no_link_again() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh);
+
+    mesh_rename(&root, &["beta", "delta"]);
+    within(&mesh, 5_000, "a machine kept the former name of the device", || {
+        beta_is_delta(&root, &beta, &gamma)
+    });
+    assert_eq!(ready_mesh(&beta).name, "delta");
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
+    assert!(beta_is_delta(&root, &beta, &gamma), "the new name did not last");
+}
+
+/// `mesh rename` of the root itself, with its links up.
+#[test]
+fn renaming_the_root_opens_no_link_again() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh);
+
+    mesh_rename(&root, &["omega"]);
+    let machines = sorted(&["beta", "gamma", "omega"]);
+    let renamed = || {
+        mesh.iter().all(|fixture| known_machines(fixture) == machines)
+            && peer_names(&beta) == sorted(&["gamma", "omega"])
+            && peer_names(&gamma) == sorted(&["beta", "omega"])
+            && identity_line(&root).starts_with("omega (root, fp=")
+    };
+    within(&mesh, 5_000, "a machine kept the former name of the root", renamed);
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&mesh), before, "a link was opened again for the rename");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the rename");
+    assert!(renamed(), "the new name did not last");
+}
+
+/// `mesh revoke` of a linked member closes the root's link to it. The root
+/// keeps its listener and its link to the other member.
+#[test]
+fn revoking_a_linked_member_closes_its_link_and_no_other() {
+    let ([root, beta, gamma], listening, _) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    let before = at_rest(&mesh);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "beta"]);
+    assert!(ok, "mesh revoke failed: {stderr}");
+    let left = sorted(&["atlas", "gamma"]);
+    within(&[&root], 1_000, "the root kept its link to the device it revoked", || {
+        known_machines(&root) == left && daemon_status(&root)["mesh"]["liveSockets"] == 1
+    });
+    // The root's log says which link it closed, and why.
+    let closed = format!("root closed the mesh link of {}: member is revoked", device_fp(&beta));
+    wait_root_handshake_log(&root, &closed);
+    // The root and the revoked device dial each other again, and the root
+    // refuses each time.
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(known_machines(&root), left, "the root linked to the device it revoked");
+    assert_eq!(daemon_status(&root)["mesh"]["liveSockets"], 1);
+    // The third machine dialled the root when it started, and not since.
+    assert_eq!(handshakes(&[&gamma]), before[2..], "the link of another member was opened again");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
+}
+
+/// `mesh revoke` of a device the root has no link to closes none.
+#[test]
+fn revoking_a_device_that_is_not_linked_opens_no_link_again() {
+    let ([root, beta, gamma], listening, now) = trio_on_a_system_port(["atlas", "beta", "gamma"]);
+    let mesh = [&root, &beta, &gamma];
+    // A fourth machine holds an invite and has not connected.
+    let outsider = Fixture::new();
+    join_from_at(&root, &outsider, "delta", now);
+    let before = at_rest(&mesh);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", &device_fp(&outsider)]);
+    assert!(ok, "mesh revoke failed: {stderr}");
+    for fixture in mesh {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(handshakes(&mesh), before, "a link was opened again for the revocation");
+    assert_eq!(wait_listening(&root), listening, "the root bound its listener again for the revocation");
+    assert!(
+        dial_on(&mesh_rt(), local_identity(&outsider), &listening, now).is_err(),
+        "the root admitted a device it had revoked"
+    );
+}
+
+/// The root authorizes a device and then shows its link. A revocation it
+/// takes in between finds no link to close, so the root asks its registry
+/// about the devices on their way in as it asks about the linked ones, and
+/// the link of one that the registry revokes does not show.
+#[test]
+fn a_device_revoked_while_the_root_admits_it_gets_no_link() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // While the hold file exists, the root stops between authorizing a
+    // device and showing its link.
+    let hold = root.root.join("hold-admission");
+    let held = root.root.join("hold-admission.held");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    fs::write(&hold, b"").unwrap();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the root never authorized the device");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    revoke(&mesh_home(&root), Some(&device_fp(&leaf)), None).unwrap();
+    // The root takes the registry as it is now. The device has no link yet.
+    root.let_pass(500);
+    assert_eq!(wait_listening(&root), addr, "the root bound its listener again for the revocation");
+    fs::remove_file(&hold).unwrap();
+
+    assert!(closed(&rt, &mut link), "a device revoked during its admission kept its connection");
+    root.let_pass(500);
+    let status = daemon_status(&root);
+    assert!(no_connected_link(&root) && status["mesh"]["liveSockets"] == 0, "{status}");
+    // The renewal round that the root starts for the change writes the
+    // registry and the root's own credential. The root takes both as its
+    // own, with the revoked device still on its way in.
+    assert_eq!(wait_listening(&root), addr, "the root started its mesh anew after the revocation");
+}
+
+/// A revocation can reach the registry while the root's daemon is about to
+/// write the registry itself, to admit another device, and the daemon then
+/// takes it with its own write. It asks the registry about the devices on
+/// their way in there as well: one that it authorized before the
+/// revocation, and whose link does not show yet, gets no link.
+#[test]
+fn a_device_on_its_way_in_revoked_during_a_registry_write_gets_no_link() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let late = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    join_from(&root, &late, "late");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    // While these files exist, the root stops between authorizing a device
+    // and showing its link, and between reading the state of its mesh
+    // directory and writing its registry.
+    let admission = root.root.join("hold-admission");
+    let write = root.root.join("hold-registry-write");
+    root.start_with(
+        &[],
+        &[
+            ("PI_FAMULUS_MESH_HOLD_ADMISSION", &admission.to_string_lossy()),
+            ("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &write.to_string_lossy()),
+        ],
+    );
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    let reached = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // The leaf is authorized, and its link does not show yet.
+    fs::write(&admission, b"").unwrap();
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    reached("the root never authorized the leaf", &|| root.root.join("hold-admission.held").exists());
+    // Another device redeems its invite, and the daemon is about to write
+    // the registry for it.
+    fs::write(&write, b"").unwrap();
+    let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
+    reached("the daemon never began its registry write", &|| root.root.join("hold-registry-write.held").exists());
+    revoke(&mesh_home(&root), Some(&device_fp(&leaf)), None).unwrap();
+    fs::remove_file(&write).unwrap();
+    let registry = root.root.join("state/mesh");
+    let late_spki = ready_mesh(&late).device.spki().to_vec();
+    reached("the daemon never wrote its registry", &|| {
+        pi_famulus::intercom::mesh::identity::RootAuthority::load(&registry)
+            .is_ok_and(|root| root.member_name(&late_spki).is_some())
+    });
+    // The root looks at its mesh directory again.
+    root.let_pass(500);
+    fs::remove_file(&admission).unwrap();
+
+    // The root refuses the device. If the device came in before the root
+    // had looked, the root shows its link and closes it when it has.
+    assert!(closed(&rt, &mut link), "a device revoked during its admission kept its connection");
+    // The device that joined is sent its credential, and its link shows
+    // after that: it is linked, and it alone.
+    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+    within(&[&root], 2_000, "the device that joined is not the one device linked", || {
+        daemon_status(&root)["mesh"]["liveSockets"] == 1
+    });
+    assert_eq!(wait_listening(&root), addr, "the root started its mesh anew for the revocation");
+}
+
+/// Holds the lock on the root's registry, as a command that writes the
+/// registry does while it writes: `mesh invite`, `mesh rename`, `mesh
+/// revoke`. The lock is released when the file is closed.
+fn lock_registry(root: &Fixture) -> fs::File {
+    use std::os::fd::AsRawFd;
+    // The file is there once the registry has been written under its lock.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.root.join("state/.mesh-registry.lock"))
+        .expect("the registry of the root has no lock file where its commands take the lock");
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0, "the lock on the registry was not taken");
+    file
+}
+
+/// A link that the root shows as connected answers a request. The root has
+/// asked its registry about the device by the time the link shows, and
+/// does not ask it between showing the link and starting its session: a
+/// read of the registry waits for as long as another process holds the
+/// lock on it, and the link would have no session to answer on meanwhile.
+#[test]
+fn a_link_the_root_shows_answers_while_the_registry_is_locked() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = reserve_addr();
+    let addr = bind.local_addr().unwrap().to_string();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr);
+    // While the hold file exists, the root stops between authorizing a
+    // device and showing its link.
+    let hold = root.root.join("hold-admission");
+    let held = root.root.join("hold-admission.held");
+    fs::write(&hold, b"").unwrap();
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    let deadline = root.deadline(TIMEOUT);
+    while !held.exists() {
+        assert!(deadline.alive(), "the root never authorized the device");
+        root.tick_within(&deadline);
+    }
+
+    // Another process holds the lock on the registry from here on.
+    let lock = lock_registry(&root);
+    fs::remove_file(&hold).unwrap();
+    wait_peer_state(&root, "connected-outbound");
+    let reply = root.connect().call(json!({"op":"status","machine":"leaf"}));
+    assert!(reply["ok"] == true, "the link shows as connected and does not answer: {reply}");
+    drop(lock);
+}
+
+/// A root that leaves its mesh and joins another one behind its daemon:
+/// more than its registry changed, and the daemon starts its mesh anew
+/// under the identity it finds. The members go on dialling the root's
+/// address, so it is one that stays the root's: on a port the system chose
+/// they would dial whichever listener was given that port next.
+#[test]
+fn a_root_that_joins_another_mesh_behind_its_daemon_keeps_no_link() {
+    let reserved = reserve_addr().local_addr().unwrap().to_string();
+    let ([root, beta, gamma], listening, now) =
+        trio_with_the_root_at(["atlas", "beta", "gamma"], &reserved);
+    let other = Fixture::new();
+    provision_root_at(&other, "elsewhere", now);
+    let token = invite(&mesh_home(&other), Some("1h"), false, now).unwrap().stdout;
+    let own_mesh = mesh_status_json(&root)["mesh"]["mesh_id"].clone();
+
+    leave(&mesh_home(&root), true, true, false).unwrap();
+    join(&mesh_home(&root), &token, Some("atlas"), now).unwrap();
+    within(&[&root, &beta, &gamma], 2_000, "the root kept the mesh it had left", || {
+        let status = mesh_status_json(&root);
+        status["mesh"]["is_root"] == false
+            && status["mesh"]["mesh_id"] != own_mesh
+            && daemon_status(&root)["mesh"]["liveSockets"] == 0
+            && no_connected_link(&root)
+    });
+    // It listens where it did, for the mesh it is in now: the members of
+    // the one it left dial it there and are not admitted.
+    assert_eq!(wait_listening(&root), listening);
+    for fixture in [&root, &beta, &gamma] {
+        fixture.let_pass(2_000);
+    }
+    assert_eq!(known_machines(&root), ["atlas"]);
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
 }
