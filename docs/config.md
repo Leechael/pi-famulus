@@ -89,7 +89,7 @@ The daemon runs no messaging bridge on Windows, and the plugin registers no mess
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | leftover | Accepted on parse and ignored, whether `true` or `false`: not a switch, messaging is always on. `pi-famulus doctor` warns when it is set and `pi-famulus status --tools --json` reports `"legacyEnabledIgnored": true`. |
-| `name` | `""` | Device name shown by `/famulus` and `pi-famulus top`; the hostname when empty. |
+| `name` | `""` | Name of this machine while it takes part in no mesh (it has no mesh identity, or `localOnly` is set), shown by `/famulus` and `pi-famulus top`; the hostname when empty. `mesh init` and `mesh join` take it as the device name when `--name` is not passed (when it is empty, the hostname without one trailing `.local`), and a machine that takes part in a mesh is shown under that [device name](cli.md#device-names), which is held to the rules given there. |
 | `server` / `token` / `tlsInsecure` | leftover | Accepted on parse; the hosted relay they configured is gone, so they are ignored and never dialed. `pi-famulus status --tools --json` reports the names that are set in `"legacyRelayIgnored"`. |
 | `sock` | See below | Local bridge socket path. |
 | `stateDir` | `~/.pi/agent/pi-famulus/messaging` | Device identity and bridge state directory. |
