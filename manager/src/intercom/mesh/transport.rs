@@ -841,6 +841,8 @@ fn write_registry_under_gate<T, E>(
     let _gate = gate.lock().unwrap();
     let previous = rt.state.lock().unwrap().mesh.stamp.clone();
     let before = mesh_dir_stamp(dir);
+    #[cfg(feature = "test-clock")]
+    test_hold("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE");
     let value = write()?;
     let after = mesh_dir_stamp(dir);
     if before == previous && own_registry_write(&before, &after) {
@@ -852,13 +854,35 @@ fn write_registry_under_gate<T, E>(
                 state.links.try_get(row.id).map(|link| link.mesh_peer_spki.clone())
             }).collect()
         };
-        if RootAuthority::load(dir).is_ok_and(|root| {
+        let registry = RootAuthority::load(dir);
+        if registry.as_ref().is_ok_and(|root| {
             peers.iter().all(|spki| matches!(root.is_revoked(spki), Ok(false)))
         }) {
             advance_own_stamp(rt, &previous, after);
+            // The stamp now covers whatever the CLI wrote while this write
+            // waited for the registry lock, so the links are not opened
+            // again for it. A revocation was ruled out above. A rename is
+            // taken from the registry here.
+            if let Ok(root) = registry {
+                name_devices_from_registry(&mut rt.state.lock().unwrap(), &root.list());
+            }
         }
     }
     Ok(value)
+}
+
+/// On the root, call every linked device what the registry calls it. The
+/// root names a device when it opens a link to it. A name that the registry
+/// gets while the link is up is taken from here, in each place where the
+/// root reads its registry and does not open its links again.
+fn name_devices_from_registry(state: &mut State, members: &[identity::MemberInfo]) {
+    if !state.mesh.is_root {
+        return;
+    }
+    for member in members {
+        let fp = fingerprint(&member.spki);
+        relabel(state, LinkId::Mesh(mesh_id(&member.spki)), &fp, shown_name(&fp, &member.name));
+    }
 }
 
 fn write_membership_under_gate<T, E>(
@@ -915,6 +939,7 @@ async fn tick_renewal(rt: &Shared) {
         return;
     };
     let issued = load_issued(&dir);
+    name_devices_from_registry(&mut rt.state.lock().unwrap(), &members);
     let mut changed = false;
     for member in members {
         let fp = fingerprint(&member.spki);
@@ -2188,14 +2213,19 @@ async fn wait_install_gate() {
     }
 }
 
-/// Black-box tests stop a device between storing a credential and presenting
-/// it, for as long as the file that PI_FAMULUS_MESH_HOLD_PRESENT names exists.
+/// Black-box tests stop the daemon at a point of its work for as long as
+/// the file that the environment variable `var` names exists. While it
+/// waits there, a file of that name with `.held` added exists too.
+/// PI_FAMULUS_MESH_HOLD_PRESENT stops a device between storing a credential
+/// and presenting it, PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE the root between
+/// reading the state of its mesh directory and writing its registry.
 #[cfg(feature = "test-clock")]
-fn hold_presentation() {
-    let Ok(path) = std::env::var("PI_FAMULUS_MESH_HOLD_PRESENT") else {
+fn test_hold(var: &str) {
+    let Ok(path) = std::env::var(var) else {
         return;
     };
     while Path::new(&path).exists() {
+        let _ = std::fs::write(format!("{path}.held"), b"");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -2249,7 +2279,7 @@ async fn handle_own_credential(rt: &Shared, v: &Value) {
                 state.mesh.wake.notify_waiters();
             }
             #[cfg(feature = "test-clock")]
-            hold_presentation();
+            test_hold("PI_FAMULUS_MESH_HOLD_PRESENT");
             // Presented here and not after the await: the link that brought
             // the credential may close meanwhile, which drops the caller, and
             // the other peers are still owed what was installed.
@@ -3293,6 +3323,7 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     let renewal = renewal_due_at(loaded.presentation.as_bytes()).ok();
     let new_local = LocalIdentity::from_loaded(loaded);
     let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
+    let registry = is_root.then(|| RootAuthority::load(dir).ok()).flatten();
     let mut state = rt.state.lock().unwrap();
     if let Some(slot) = state.mesh.live_identity.as_ref() {
         if let Ok(mut guard) = slot.write() {
@@ -3307,6 +3338,12 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     state.mesh.renewal_due_at = renewal;
     state.mesh.stamp = stamp;
     state.mesh.wake.notify_waiters();
+    // The links stay as they are. A machine that has just become the root
+    // has named them after the newest credentials it holds, and goes by
+    // the registry it was handed from here on.
+    if let Some(root) = registry {
+        name_devices_from_registry(&mut state, &root.list());
+    }
     Ok(())
 }
 

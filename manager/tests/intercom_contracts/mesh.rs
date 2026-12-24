@@ -7710,8 +7710,9 @@ fn a_member_renamed_while_offline_takes_the_new_name_when_it_returns() {
     });
 }
 
-#[test]
-fn a_member_with_no_link_to_the_root_is_renamed_through_another_member() {
+/// A root `atlas` and members `hub` and `leaf`. The hub is linked to both
+/// of the others, and the leaf to the hub alone.
+fn root_hub_and_leaf() -> [Fixture; 3] {
     let mut root = Fixture::new();
     let mut hub = Fixture::new();
     let mut leaf = Fixture::new();
@@ -7744,14 +7745,24 @@ fn a_member_with_no_link_to_the_root_is_renamed_through_another_member() {
     let (ok, _, stderr) = run_cli(&leaf, &["mesh", "peers", "rm", &addr_root]);
     assert!(ok, "{stderr}");
     leaf.start();
+    settle(&[&root, &hub, &leaf], "the leaf never linked to the hub alone", || {
+        known_machines(&root) == sorted(&["atlas", "hub"])
+            && known_machines(&hub) == sorted(&["atlas", "hub", "leaf"])
+            && known_machines(&leaf) == sorted(&["hub", "leaf"])
+    });
+    root.let_pass(1_000);
+    [root, hub, leaf]
+}
+
+#[test]
+fn a_member_with_no_link_to_the_root_is_renamed_through_another_member() {
+    let [root, hub, leaf] = root_hub_and_leaf();
     let mesh = [&root, &hub, &leaf];
     let linked = |leaf_name: &str| {
         known_machines(&root) == sorted(&["atlas", "hub"])
             && known_machines(&hub) == sorted(&["atlas", "hub", leaf_name])
             && known_machines(&leaf) == sorted(&["hub", leaf_name])
     };
-    settle(&mesh, "the leaf never linked to the hub alone", || linked("leaf"));
-    root.let_pass(1_000);
 
     mesh_rename(&root, &["leaf", "twig"]);
     // The root renews credentials once a minute, counted from when it read
@@ -8344,4 +8355,78 @@ fn the_root_names_a_member_it_renews_over_a_dial_as_its_registry_does() {
     assert!(row["reason"].as_str().unwrap_or_default().contains("was renewed over this dial"), "{row}");
     assert_eq!(row["name"], "twig", "{row}");
     assert_eq!(line.split_whitespace().next(), Some("twig"), "{line}");
+}
+
+/// The daemon of the root writes its registry itself when it admits a
+/// device or renews one. A rename that the CLI makes while such a write is
+/// under way shows on the root without the renamed device reconnecting.
+#[test]
+fn a_rename_made_during_a_registry_write_of_the_daemon_shows_on_the_root() {
+    let mut root = Fixture::new();
+    let leaf = Fixture::new();
+    let late = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    join_from(&root, &late, "late");
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    let hold = root.root.join("hold-registry-write");
+    let held = root.root.join("hold-registry-write.held");
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE", &hold.to_string_lossy())]);
+    let addr = wait_listening(&root);
+    let rt = mesh_rt();
+    // The leaf, played by the test, is linked to the root.
+    let mut link = dial_on(&rt, local_identity(&leaf), &addr, 0).unwrap();
+    rt.block_on(read_frame(&mut link, |frame| frame["type"] == "snapshot"));
+    assert_eq!(peer_names(&root), ["leaf"]);
+
+    // A second device redeems its invite. The daemon has read the state of
+    // its mesh directory and is about to write the registry.
+    fs::write(&hold, b"").unwrap();
+    let mut joining = dial_on(&rt, local_identity(&late), &addr, 0).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the daemon never began its registry write");
+        thread::sleep(Duration::from_millis(10));
+    }
+    mesh_rename(&root, &["leaf", "twig"]);
+    fs::remove_file(&hold).unwrap();
+    rt.block_on(read_frame(&mut joining, |frame| frame["type"] == "credential"));
+
+    // The daemon takes what the registry holds now for its own write, and
+    // does not open its links again.
+    root.let_pass(1_000);
+    assert_eq!(peer_names(&root), ["late", "twig"]);
+    assert_eq!(known_machines(&root), sorted(&["atlas", "late", "twig"]));
+    // The leaf is still on the connection it had.
+    send_and_wait(&rt, &mut link, &json!({"type":"credential_bundle","v":1,"credentials":[]}));
+}
+
+/// A machine that becomes the root while its links are up calls the devices
+/// it is linked to what the registry it was handed calls them.
+#[test]
+fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
+    let [root, hub, leaf] = root_hub_and_leaf();
+    let mesh = [&root, &hub, &leaf];
+    mesh_rename(&root, &["leaf", "twig"]);
+    // The root reads its registry and opens its links again. It issues the
+    // leaf's credential in its next renewal round, which has not come yet:
+    // the hub, which the leaf is linked to, has it under its former name.
+    root.let_pass(500);
+    let before = sorted(&["atlas", "hub", "leaf"]);
+    settle(&mesh, "the root and the hub never linked up again", || {
+        known_machines(&root) == sorted(&["atlas", "hub"]) && known_machines(&hub) == before
+    });
+    for fixture in [&root, &hub] {
+        fixture.let_pass(DRAIN_GRACE_MS + 1_000);
+    }
+    assert_eq!(known_machines(&hub), before);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "{stderr}");
+    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    settle(&mesh, "the new root kept the former name of the device", || {
+        known_machines(&hub) == sorted(&["atlas", "hub", "twig"])
+    });
+    assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
 }
