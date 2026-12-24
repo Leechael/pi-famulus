@@ -1118,6 +1118,131 @@ fn mesh_reconnect_in_a_home_without_the_bridge_says_another_home_runs_it() {
 }
 
 // ---------------------------------------------------------------------------
+// `mesh reconnect` counts the devices that `mesh status` lists
+// ---------------------------------------------------------------------------
+
+/// One row of a daemon's network status: the address `address` of the device
+/// `fingerprint`, which the peer book calls `name` and has at `recorded`.
+fn peer_row(name: &str, fingerprint: &str, address: &str, state: &str, recorded: &[&str]) -> Value {
+    let recorded: Vec<Value> = recorded
+        .iter()
+        .map(|addr| json!({"addr": addr, "source": "handshake", "last_seen_ms": 1}))
+        .collect();
+    json!({
+        "name": name, "fingerprint": fingerprint, "address": address, "all_addrs": recorded,
+        "source": "config", "state": state, "pinned": !fingerprint.is_empty(), "configured": true,
+    })
+}
+
+/// What `mesh status` says of its peers and what `mesh reconnect` prints for
+/// a daemon that lists `peers`. The daemon is a manager socket that answers
+/// the two commands and nothing else: these rows are states that real links
+/// pass through only by chance.
+fn listed_and_asked(name: &str, peers: Value) -> (String, String) {
+    let home = bridge_home(name, json!({}));
+    let listener = bind_private_unix(&home.sock());
+    let manager = std::thread::spawn(move || {
+        for _command in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = Conn::new(stream);
+            loop {
+                let request = match conn.recv(std::time::Instant::now() + FRAME_WAIT) {
+                    Recv::Frame(request) => request,
+                    Recv::Closed => break,
+                    Recv::Timeout => panic!("a command neither asked nor hung up"),
+                };
+                let mut answer = match request["type"].as_str() {
+                    Some("hello") => json!({"version": "fixture", "pid": 1, "started_at": 0}),
+                    Some("network_status") => json!({
+                        "enabled": true, "state": "active", "local_only": false,
+                        "name": "here", "machine": "here@fixture", "peers": peers,
+                    }),
+                    Some("messaging_reconnect") => json!({}),
+                    other => panic!("a command sent {other:?}"),
+                };
+                answer["v"] = json!(1);
+                answer["id"] = request["id"].clone();
+                answer["ok"] = json!(true);
+                conn.send(&answer);
+            }
+        }
+    });
+    let (dir, runtime) = (home.path.to_string_lossy().into_owned(), runtime_dir(&home));
+    let status = run_cli_env(
+        &home.path,
+        &["mesh", "status"],
+        Duration::from_secs(15),
+        &[("HOME", &dir), ("XDG_RUNTIME_DIR", &runtime)],
+    );
+    assert_eq!(status.status.code(), Some(0), "{}", status.stderr);
+    let listed = status
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("peers:"))
+        .unwrap_or_else(|| panic!("mesh status printed no peers line:\n{}", status.stdout))
+        .trim()
+        .to_string();
+    let asked = mesh_reconnect(&home, &runtime);
+    assert_eq!((asked.status.code(), asked.stderr.as_str()), (Some(0), ""), "{}", asked.stdout);
+    manager.join().unwrap();
+    (listed, asked.stdout)
+}
+
+/// `mesh status` lists one entry for each device, and `mesh reconnect`
+/// counts the same entries. They used to differ for a device none of whose
+/// rows has a fingerprint (its two addresses were "2 mesh peers" of "1
+/// device") and for a key typed in capitals (one peer of "2 devices").
+#[test]
+fn mesh_reconnect_counts_the_devices_that_mesh_status_lists() {
+    let key = "ab".repeat(32);
+    let capitals = key.to_uppercase();
+    let at = ["10.0.0.1:7447", "10.0.0.2:7447"];
+    let cases = [
+        (
+            // Two addresses of cube, both added without a key.
+            "rc-nokey",
+            json!([peer_row("cube", "", at[0], "backoff", &at), peer_row("cube", "", at[1], "connecting", &at)]),
+            "1 device, 0 connected",
+            "1 mesh peer (0 connected)",
+        ),
+        (
+            "rc-capitals",
+            json!([
+                peer_row("cube", &capitals, at[0], "backoff", &at),
+                peer_row("cube", &key, at[1], "connected-outbound", &at),
+            ]),
+            "1 device, 1 connected",
+            "1 mesh peer (1 connected)",
+        ),
+        (
+            // A linked device: its other address is not dialled meanwhile.
+            "rc-standby",
+            json!([peer_row("cube", &key, at[0], "standby", &at), peer_row("cube", &key, at[1], "connected-inbound", &at)]),
+            "1 device, 1 connected",
+            "1 mesh peer (1 connected)",
+        ),
+        (
+            // Addresses where no device has answered are dialled like the rest.
+            "rc-unknown",
+            json!([
+                peer_row("cube", &key, at[1], "connected-outbound", &at),
+                peer_row("", "", "10.0.0.8:7447", "backoff", &[]),
+                peer_row("", "", "10.0.0.9:7447", "backoff", &[]),
+            ]),
+            "1 device, 1 connected, 2 unidentified addresses",
+            "3 mesh peers (1 connected)",
+        ),
+    ];
+    for (name, peers, listed, asked) in cases {
+        assert_eq!(
+            listed_and_asked(name, peers),
+            (listed.to_string(), format!("reconnect requested for {asked}\n")),
+            "{name}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A leftover `enabled: false`
 // ---------------------------------------------------------------------------
 
