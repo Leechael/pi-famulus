@@ -194,15 +194,72 @@ async fn manual_clock_collects_endpoint_tables_and_reports_only_the_persisted_ju
         INSERT INTO endpoint_submission VALUES ('scope','two','session','binding',1000001,'delivered',1000000);
         INSERT INTO endpoint_ingress VALUES ('three','source',1000001,'delivered',1000000,'pi/target');").unwrap();
     let delta = 2 * crate::intercom::prekey::QUEUE_TTL_MS;
+    const JUMP: &str = "ingress_floor_forward_jump_ms";
+    // No jump is reported before the clock moves: the one read below is
+    // this step's.
+    assert!(bridge.runtime.status_report().await.get(JUMP).is_none());
     clock.manual().unwrap().advance(delta);
     bridge.runtime.collect_ingress_for_test_clock().await.unwrap();
     for table in ["endpoint_post", "endpoint_submission", "endpoint_ingress"] {
         let rows: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "{table}");
     }
-    let status = bridge.runtime.status_report().await;
-    assert_eq!(status["ingress_floor_forward_jump_ms"], delta);
+    // A status read leaves the jump out while the ledger is in use, and
+    // the bridge's hourly collection uses it when the clock moves. Status
+    // is asked until it reports a jump: none, or a wrong one, still fails.
+    let asked = std::time::Instant::now();
+    let mut status = bridge.runtime.status_report().await;
+    while status.get(JUMP).is_none() && asked.elapsed() < LIMIT {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        status = bridge.runtime.status_report().await;
+    }
+    assert_eq!(status[JUMP], delta);
     assert!(!status.to_string().contains("scope"));
+    bridge.shutdown().await;
+    std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn a_relay_bridge_keeps_endpoint_records_for_the_same_seven_days() {
+    let mut f = Fixture::start().await;
+    let pin = f.pin;
+    let (cfg, _) = manager_config(&mut f, "retention", pin);
+    let clock = clock();
+    let bridge = intercom::start(cfg.clone(), clock.clone()).await.unwrap();
+    relay_status(&cfg, |s| s["status"] == "connected").await;
+    let db = Database::open(cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    let expiry = NOW + crate::relay::endpoint::ingress::LIFETIME_MS;
+    db.execute(
+        "INSERT INTO endpoint_ingress VALUES
+            ('due','source',?1,'delivered',?2,'pi/target'),
+            ('kept','source',?1+1,'delivered',?2,'pi/target')",
+        [expiry as i64, NOW as i64],
+    )
+    .unwrap();
+    let recorded = |id: &str| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM endpoint_ingress WHERE id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    // Seven days after the first record expired, to the millisecond. The
+    // link and the bridge's own collection both remove it, whichever comes
+    // first, and neither touches the record that expired a millisecond later.
+    clock
+        .manual()
+        .unwrap()
+        .advance(expiry - NOW + crate::intercom::prekey::QUEUE_TTL_MS);
+    tokio::time::timeout(LIMIT, async {
+        while recorded("due") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a bridge with a relay left a record past its retention on disk");
+    assert!(recorded("kept"), "a record inside its retention was removed");
     bridge.shutdown().await;
     std::fs::remove_dir(cfg.sock.parent().unwrap()).unwrap();
     f.stop().await;

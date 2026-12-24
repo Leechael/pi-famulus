@@ -9,6 +9,12 @@ use serde_json::{json, Value};
 
 pub(super) const LOCAL_PREFIX: &str = "remote-";
 
+// How often the bridge looks for ledger records past their retention. The
+// retention is days long, so an hour between passes adds under one percent
+// to it, and a pass with nothing to remove reads the floor and probes three
+// indexes.
+const COLLECT_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 #[derive(Default)]
 pub(super) struct Ingress {
     pub(super) unavailable: bool,
@@ -68,6 +74,45 @@ impl Runtime {
             self.persistence.receipts.notify_one();
         }
         Ok(())
+    }
+
+    /// Removes ledger records that have outlived their retention: once when
+    /// the bridge starts, then every `COLLECT_EVERY` of the daemon's clock.
+    /// A relay link removes them only as a side effect of its own work, and
+    /// without a link nothing else does: the ledger of a machine that takes
+    /// webhook posts would grow for as long as they arrive.
+    pub(super) async fn collect_ingress_periodically(self: &Shared) {
+        let mut closing = self.closing.subscribe();
+        while !*closing.borrow() {
+            let rt = self.clone();
+            // The ledger is blocking I/O behind a mutex: a pass runs on a
+            // blocking thread, and the lock is never held across an await.
+            let pass = tokio::task::spawn_blocking(move || {
+                // Don't create a mesh/ledger directory for a local-only manager.
+                if !rt.has_ingress_store() {
+                    return Ok(false);
+                }
+                rt.with_ingress(|db| db.collect(rt.clock.now_ms()))
+                    .and_then(|more| more)
+            });
+            let pass = tokio::select! {
+                _ = closing.changed() => break,
+                pass = pass => pass,
+            };
+            match pass {
+                // A backlog goes one bounded pass at a time, with the ledger
+                // free for messages in between.
+                Ok(Ok(true)) => continue,
+                Ok(Ok(false)) => {}
+                _ => eprintln!(
+                    "intercom: expired ingress ledger records not removed; trying again in an hour"
+                ),
+            }
+            tokio::select! {
+                _ = closing.changed() => break,
+                _ = self.clock.sleep("intercom_ledger_collect", COLLECT_EVERY) => {}
+            }
+        }
     }
 
     pub(super) fn ingress_forward_jump(&self) -> Option<u64> {
