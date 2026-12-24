@@ -239,7 +239,7 @@ def rows_named(name):
 
 
 def prompt(sid, text, pane_id=None):
-    r = subprocess.run([BIN, "--home", PFH, "intercom", "session", "prompt", sid, text], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([BIN, "--home", PFH, "session", "prompt", sid, text], capture_output=True, text=True, timeout=60)
     out = "cli: rc=%s out=%s err=%s" % (r.returncode, r.stdout.strip()[:200], r.stderr.strip()[:200])
     if r.returncode != 0 and pane_id:
         lib.herdr("pane.send_text", {"pane_id": pane_id, "text": text})
@@ -690,7 +690,7 @@ def s9():
     rows, raw = rows_named("intruder")
     if rows:
         t = time.time()
-        r = subprocess.run([BIN, "--home", PFH, "intercom", "session", "rm", rows[0]["id"]], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([BIN, "--home", PFH, "session", "rm", rows[0]["id"]], capture_output=True, text=True, timeout=60)
         ev("session rm intruder", "rc=%s %s %s %.2fs" % (r.returncode, r.stdout.strip(), r.stderr.strip(), time.time() - t))
     wait_until(lambda: not any(lib.alive(x) for x in other), 5)
     ev("intruder alive after rm / pane", [lib.alive(x) for x in other], )
@@ -728,7 +728,7 @@ def s10():
 def s11():
     sc = "S11 session not created by start_session"
     d = mkcwd("s11")
-    r = subprocess.run([BIN, "--home", PFH, "intercom", "session", "add", "--name", "s11", "--cwd", d, "--agent", "pi", "--", "--model", MODEL],
+    r = subprocess.run([BIN, "--home", PFH, "session", "add", "--name", "s11", "--cwd", d, "--agent", "pi", "--", "--model", MODEL],
                        capture_output=True, text=True, timeout=60)
     ev("session add", "rc=%s out=%s err=%s" % (r.returncode, r.stdout.strip().replace("\n", " | "), r.stderr.strip()))
     rows, raw = wait_until(lambda: (lambda x: x if x[0] else None)(rows_named("s11")), 10, 0.5) or rows_named("s11")
@@ -747,7 +747,7 @@ def s11():
           "refused by id, pane, name; nothing sent", "errs=%s pid alive=%s pane rev %s->%s" % ([e for e, _, _ in res], lib.alive(pid), rev0, rev1))
     others = snapshot(exclude=(pane_id,))
     t = time.time()
-    r = subprocess.run([BIN, "--home", PFH, "intercom", "session", "rm", sid], capture_output=True, text=True, timeout=90)
+    r = subprocess.run([BIN, "--home", PFH, "session", "rm", sid], capture_output=True, text=True, timeout=90)
     dt = time.time() - t
     ev("session rm", "rc=%s out=%s err=%s %.2fs" % (r.returncode, r.stdout.strip(), r.stderr.strip(), dt))
     p = lib.pane(pane_id)
@@ -1002,7 +1002,7 @@ def sRM():
     for i in range(5):
         nm = "rm%d" % i
         d = mkcwd(nm)
-        r = subprocess.run([BIN, "--home", PFH, "intercom", "session", "add", "--name", nm, "--cwd", d, "--agent", "pi", "--", "--model", MODEL],
+        r = subprocess.run([BIN, "--home", PFH, "session", "add", "--name", nm, "--cwd", d, "--agent", "pi", "--", "--model", MODEL],
                            capture_output=True, text=True, timeout=60)
         kv = dict(l.split("\t", 1) for l in r.stdout.strip().splitlines() if "\t" in l)
         sid, pane_id = kv.get("session_id"), kv.get("pane_id")
@@ -1014,7 +1014,7 @@ def sRM():
             continue
         others = snapshot(exclude=(pane_id,))
         t = time.time()
-        r = subprocess.run([BIN, "--home", PFH, "intercom", "session", "rm", sid], capture_output=True, text=True, timeout=90)
+        r = subprocess.run([BIN, "--home", PFH, "session", "rm", sid], capture_output=True, text=True, timeout=90)
         dt = time.time() - t
         p = lib.pane(pane_id)
         diff = snap_diff(others, snapshot(exclude=(pane_id,)))

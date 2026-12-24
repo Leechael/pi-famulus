@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { matchesGlob } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
@@ -188,6 +188,112 @@ test('docs-only changes still validate README synchronization and links', () => 
   }
 });
 
+// One manager test reads text outside manager/: the docs, the extension,
+// the evals and the scripts. `cli_text` selects it as a job of its own where
+// that text changed and the manager tests, which include it, do not run.
+// The decisions below come from the action's own filters and expressions.
+test('text the CLI command scan reads runs the scan on its own, unless the manager tests run', () => {
+  const action = read(actionPath);
+  const negated = name => {
+    const patterns = filterPatterns(action, name);
+    return files => String(files.some(file => patterns.every(pattern => !matchesGlob(file, pattern.slice(1)))));
+  };
+  const listed = name => {
+    const patterns = filterPatterns(action, name);
+    return files => String(files.some(file => patterns.some(pattern => matchesGlob(file, pattern))));
+  };
+  const filters = { code: negated('code'), unmapped: negated('unmapped'), rust: listed('rust'), cli_text: listed('cli_text'), ci_core: listed('ci_core') };
+  const value = name => expression(action.slice(action.indexOf(`  ${name}:\n    description:`)), 'value');
+  const decide = (files, event = 'pull_request', force = 'false') => {
+    const filtered = force === 'false' && ['push', 'pull_request'].includes(event);
+    const result = name => (filtered ? filters[name](files) : undefined);
+    const context = {
+      inputs: { force },
+      github: { event_name: event },
+      steps: {
+        changes: { outputs: { code: result('code'), unmapped: result('unmapped') } },
+        areas: { outputs: { rust: result('rust'), cli_text: result('cli_text'), ci_core: result('ci_core') } },
+      },
+    };
+    return { rust: evaluate(value('rust'), context), cli_text: evaluate(value('cli_text'), context) };
+  };
+  const alone = { rust: 'false', cli_text: 'true' };
+  const inManagerTests = { rust: 'true', cli_text: 'false' };
+  const neither = { rust: 'false', cli_text: 'false' };
+  const both = { rust: 'true', cli_text: 'true' };
+  const cases = [
+    [['docs/cli.md'], alone],
+    [['docs/nested/guide.md'], alone],
+    [['README.md'], alone],
+    [['README_CN.md'], alone],
+    [['manager/TESTING.md'], alone],
+    [['extension/src/index.ts'], alone],
+    [['extension/prompts/default.md'], alone],
+    [['eval/README.md'], alone],
+    [['eval/e2e/faux.test.ts'], alone],
+    [['scripts/release.test.mjs'], alone],
+    [['scripts/install-pi-compat.sh'], alone],
+    [['docs/cli.md', 'extension/src/index.ts', 'npm/CONTEXT.md'], alone],
+    // The scan lists docs/plans and skips it; a filter that adds paths cannot.
+    [['docs/plans/2026-12-05-hosted-mcp-plan.md'], alone],
+    [['manager/src/cli.rs'], inManagerTests],
+    [['manager/tests/cli.rs'], inManagerTests],
+    [['manager/Cargo.lock'], inManagerTests],
+    [['scripts/cargo-test-parallel.mjs'], inManagerTests],
+    [['docs/cli.md', 'manager/tests/cli.rs'], inManagerTests],
+    [['manager/TESTING.md', 'scripts/release.test.mjs'], inManagerTests],
+    [['manager/MONITOR_OUTPUT.md'], neither],
+    [['extension/README.md'], neither],
+    [['extension/package.json'], neither],
+    [['npm/CONTEXT.md'], neither],
+    [['npm/linux-x64/package.json'], neither],
+    [['.github/workflows/publish.yml'], neither],
+    [['.github/pi-compat.json'], neither],
+    [['assets/logo.png'], neither],
+    [['LICENSE'], neither],
+    [[], neither],
+    // A change to the CI itself, or to a path nobody mapped, runs everything.
+    [['.github/workflows/ci.yml'], both],
+    [['.github/actions/ci-scope/action.yml'], both],
+    [['unknown-new-dir/file.ts'], both],
+  ];
+  for (const [files, expected] of cases) assert.deepEqual(decide(files), expected, files.join(', '));
+  for (const event of ['push', 'pull_request']) assert.deepEqual(decide(['LICENSE'], event, 'true'), both, `${event}, forced`);
+  for (const event of ['workflow_dispatch', 'workflow_call', 'schedule']) assert.deepEqual(decide(['LICENSE'], event), both, event);
+});
+
+test('the CLI text scan job follows the list the Rust test reads and runs that test', () => {
+  const source = read('manager/tests/cli.rs');
+  const roots = [...(source.match(/^    const ROOTS: \[&str; \d+\] = \[\n([\s\S]*?)^    \];/m)?.[1] ?? '').matchAll(/"([^"]+)"/g)].map(match => match[1]);
+  assert.ok(roots.includes('docs') && roots.includes('manager/src'), 'ROOTS of text_files in manager/tests/cli.rs');
+  const pattern = root => (statSync(new URL(`../${root}`, import.meta.url)).isDirectory() ? `${root}/**` : root);
+  assert.deepEqual(filterPatterns(read(actionPath), 'cli_text'), roots.map(pattern));
+
+  const workflow = read('.github/workflows/ci.yml');
+  const block = job(workflow, 'cli-text');
+  // `--exact` with a name that no test has runs nothing and passes.
+  const name = block.match(/^      - run: cargo test --locked --features test-clock --test cli -- --exact (\w+)$/m)?.[1];
+  assert.ok(name, 'the job runs one test of manager/tests/cli.rs');
+  const body = source.match(new RegExp(`^#\\[test\\]\\nfn ${name}\\(\\) \\{\\n([\\s\\S]*?)^\\}`, 'm'))?.[1];
+  assert.ok(body?.includes('text_files(repo)'), `${name} is the test that reads ROOTS`);
+
+  // The toolchain, profile and dependency cache of the manager tests. The
+  // job restores that cache and never saves it: it builds less than they do,
+  // and after an exact hit on a cache saved from here they would not save
+  // theirs.
+  const manager = job(workflow, 'manager-tests');
+  for (const lines of [
+    '      CARGO_PROFILE_DEV_DEBUG: line-tables-only\n',
+    '        working-directory: manager\n',
+    '      - uses: dtolnay/rust-toolchain@stable\n',
+    '          workspaces: manager\n          shared-key: manager-tests-linux-x64\n          cache-on-failure: true\n          cache-bin: false\n',
+  ]) {
+    assert.ok(manager.includes(lines), `manager-tests: ${lines}`);
+    assert.ok(block.includes(lines), `cli-text: ${lines}`);
+  }
+  assert.match(block, /^          save-if: false$/m, 'the scan job never saves the cache of the manager tests');
+});
+
 test('ci.yml only coalesces PR runs and never triggers on push to main', () => {
   const workflow = read('.github/workflows/ci.yml');
   assert.doesNotMatch(workflow, /^  push:/m, 'PR CI must not re-run on push to main');
@@ -211,13 +317,14 @@ test('CI shares scope, forces explicit build inputs, and gates all Linux PR fami
   const workflow = read('.github/workflows/ci.yml');
   assert.match(workflow, /pull-requests: read/);
   const matrix = job(workflow, 'pi-matrix');
-  for (const field of ['code', 'scripts', 'rust', 'rust_src', 'extension', 'eval']) {
+  for (const field of ['code', 'scripts', 'rust', 'rust_src', 'extension', 'eval', 'cli_text']) {
     assert.match(matrix, new RegExp(`${field}: \\$\\{\\{ steps\\.scope\\.outputs\\.${field} \\}\\}`));
   }
   const wants = {
     scripts: o => o.scripts,
     clippy: o => o.rust,
     'manager-tests': o => o.rust,
+    'cli-text': o => o.cli_text,
     'extension-compat': o => o.extension,
     'extension-node26': o => o.extension,
     'build-manager': o => o.rust_src || o.extension || o.eval,
@@ -231,7 +338,8 @@ test('CI shares scope, forces explicit build inputs, and gates all Linux PR fami
         for (const extension of [false, true]) {
           for (const evalArea of [false, true]) {
             if (!code && (rust || extension || evalArea)) continue;
-            combos.push({ code, scripts: code, rust, rust_src, extension, eval: evalArea });
+            // Docs are text the scan reads, so `cli_text` does not follow `code`.
+            for (const cli_text of [false, true]) combos.push({ code, scripts: code, rust, rust_src, extension, eval: evalArea, cli_text });
           }
         }
       }
@@ -252,7 +360,7 @@ test('CI shares scope, forces explicit build inputs, and gates all Linux PR fami
 
 test('required extension check gates every Linux PR CI family and does not prolong cancelled runs', () => {
   const block = job(read('.github/workflows/ci.yml'), 'extension');
-  const families = ['scripts', 'clippy', 'manager-tests', 'extension-compat', 'extension-node26', 'build-manager', 'e2e'];
+  const families = ['scripts', 'clippy', 'manager-tests', 'cli-text', 'extension-compat', 'extension-node26', 'build-manager', 'e2e'];
   const dependencies = block.match(/^    needs: \[([^\]]+)\]/m)?.[1].split(/,\s*/);
   assert.deepEqual(dependencies, ['pi-matrix', ...families]);
   const gate = expression(block, 'if');
@@ -265,6 +373,7 @@ test('required extension check gates every Linux PR CI family and does not prolo
     scripts: o.scripts,
     clippy: o.rust,
     'manager-tests': o.rust,
+    'cli-text': o.cli_text,
     'extension-compat': o.extension,
     'extension-node26': o.extension,
     'build-manager': o.rust_src || o.extension || o.eval,
@@ -274,14 +383,17 @@ test('required extension check gates every Linux PR CI family and does not prolo
     'pi-matrix': { result: 'success', outputs: Object.fromEntries(Object.entries(scope).map(([k, v]) => [k, String(v)])) },
     ...Object.fromEntries(Object.entries(want(scope)).map(([name, run]) => [name, { result: run ? 'success' : 'skipped' }])),
   });
+  const docsWithScan = { code: false, scripts: false, rust: false, rust_src: false, extension: false, eval: false, cli_text: true };
   const testScopes = [
-    { code: false, scripts: false, rust: false, rust_src: false, extension: false, eval: false },
-    { code: true, scripts: true, rust: false, rust_src: false, extension: false, eval: false },
-    { code: true, scripts: true, rust: true, rust_src: false, extension: false, eval: false },
-    { code: true, scripts: true, rust: true, rust_src: true, extension: false, eval: false },
-    { code: true, scripts: true, rust: false, rust_src: false, extension: true, eval: false },
-    { code: true, scripts: true, rust: false, rust_src: false, extension: false, eval: true },
-    { code: true, scripts: true, rust: true, rust_src: true, extension: true, eval: true },
+    { code: false, scripts: false, rust: false, rust_src: false, extension: false, eval: false, cli_text: false },
+    docsWithScan,
+    { code: true, scripts: true, rust: false, rust_src: false, extension: false, eval: false, cli_text: false },
+    { code: true, scripts: true, rust: false, rust_src: false, extension: false, eval: false, cli_text: true },
+    { code: true, scripts: true, rust: true, rust_src: false, extension: false, eval: false, cli_text: false },
+    { code: true, scripts: true, rust: true, rust_src: true, extension: false, eval: false, cli_text: false },
+    { code: true, scripts: true, rust: false, rust_src: false, extension: true, eval: false, cli_text: true },
+    { code: true, scripts: true, rust: false, rust_src: false, extension: false, eval: true, cli_text: true },
+    { code: true, scripts: true, rust: true, rust_src: true, extension: true, eval: true, cli_text: true },
   ];
   for (const scope of testScopes) {
     const okRes = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
@@ -297,6 +409,25 @@ test('required extension check gates every Linux PR CI family and does not prolo
     });
     assert.notEqual(badRes.status, 0);
   }
+  // On a docs-only change the scan is the one job that runs: it has to pass,
+  // and the scope has to say whether it was selected.
+  const check = results => spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
+    env: { ...process.env, RESULTS: JSON.stringify(results) },
+    encoding: 'utf8',
+  });
+  for (const result of ['failure', 'skipped', 'cancelled']) {
+    const res = check({ ...fixture(docsWithScan), 'cli-text': { result } });
+    assert.notEqual(res.status, 0, `cli-text ${result}`);
+    assert.match(res.stderr, /cli-text must be success/, `cli-text ${result}`);
+  }
+  const unselected = check({ ...fixture({ ...docsWithScan, cli_text: false }), 'cli-text': { result: 'success' } });
+  assert.notEqual(unselected.status, 0);
+  assert.match(unselected.stderr, /cli-text must be skipped/);
+  const undecided = fixture(docsWithScan);
+  delete undecided['pi-matrix'].outputs.cli_text;
+  const missing = check(undecided);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /scope decision cli_text must be explicit/);
 });
 
 test('upstream-drift.yml runs only on schedule and workflow_dispatch, never on PR or push', () => {

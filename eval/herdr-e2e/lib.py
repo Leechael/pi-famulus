@@ -8,7 +8,7 @@ PROTO = "2025-06-18"
 
 
 def intercom_status():
-    out = subprocess.run([BIN, "--home", PFH, "intercom", "status"], capture_output=True, text=True, timeout=20).stdout
+    out = subprocess.run([BIN, "--home", PFH, "status", "--tools"], capture_output=True, text=True, timeout=20).stdout
     d = {}
     for line in out.splitlines():
         k, _, v = line.partition("\t")

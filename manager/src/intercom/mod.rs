@@ -612,7 +612,10 @@ impl Runtime {
 
     pub async fn network_status(&self) -> crate::proto::NetworkStatusOk {
         let summary = self.messaging_status();
-        let rows = self.directory().await;
+        // The directory as `directory()` builds it, with the mesh routes kept:
+        // a remote session no mesh link carries is one the relay listed.
+        let (mut rows, mesh_routes) = self.directory_with_routes().await;
+        relay_link::merge(self, &mut rows);
         let book = mesh::peers::load_peers(&self.cfg.state_dir);
         let mesh_dir = self.cfg.state_dir.join("mesh");
         let (mesh_id_hex, device_fp, is_root, cred_kind, not_after, renewal_due, lan_discovery, peers_live) = {
@@ -645,10 +648,11 @@ impl Runtime {
                 continue;
             }
             let machine_name = str_field(row, "machine_name");
-            let via = if row["via_relay"].as_bool().unwrap_or(false) {
-                "relay"
-            } else {
+            let route = (str_field(row, "id").to_string(), machine_id.to_string());
+            let via = if mesh_routes.contains_key(&route) {
                 "mesh"
+            } else {
+                "relay"
             };
             *remote_counts.entry(machine_name.to_string()).or_default() += 1;
             remote_sessions.push(crate::proto::RemoteSessionStatus {

@@ -289,7 +289,7 @@ impl super::Native {
                 if let Ok(listing) = connection.call("hooks/list", json!({"cwds":[]})).await {
                     if untrusted_plugin_hooks(&listing) {
                         report["codex_hooks"] =
-                            json!("untrusted; run pi-famulus intercom codex setup");
+                            json!("untrusted; run pi-famulus codex setup");
                     }
                 }
             }

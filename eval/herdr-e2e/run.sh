@@ -150,9 +150,9 @@ say "herdr pid $(cat "$RUN/herdr.pid"): $(ps -o args= -p "$(cat "$RUN/herdr.pid"
 # Supervised daemon.
 nohup "$BIN" --home "$PFH" serve > "$RUN/serve.out" 2>&1 < /dev/null &
 echo $! > "$RUN/serve.pid"
-for _ in $(seq 1 100); do "$BIN" --home "$PFH" intercom status 2>/dev/null | grep -q '^mcp_status	running' && break; sleep 0.1; done
+for _ in $(seq 1 100); do "$BIN" --home "$PFH" status --tools 2>/dev/null | grep -q '^mcp_status	running' && break; sleep 0.1; done
 say "serve pid $(cat "$RUN/serve.pid"): $(ps -o args= -p "$(cat "$RUN/serve.pid")")"
-"$BIN" --home "$PFH" intercom status | grep -E '^(daemon_version|herdr_socket|mcp_status|mcp_url|mcp_token_file|pid|relay|supervised)	' | sed 's/^/  /'
+"$BIN" --home "$PFH" status --tools | grep -E '^(daemon_version|herdr_socket|mcp_status|mcp_url|mcp_token_file|pid|relay|supervised)	' | sed 's/^/  /'
 
 cd "$HERE" && python3 -u run.py "$@"
 rc=$?

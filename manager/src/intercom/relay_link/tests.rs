@@ -569,6 +569,72 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
     fixture.stop().await;
 }
 
+/// The network report says how each remote session is reached: over the
+/// mesh wherever a link carries it, and through the relay only when the
+/// relay's listing is all that knows the session.
+#[tokio::test]
+async fn network_status_reports_a_relay_only_session_as_relay_and_a_mesh_linked_one_as_mesh() {
+    let mut fixture = Fixture::start().await;
+    let (here, here_member) = add_member(&mut fixture, "via-here");
+    let (both, both_member) = add_member(&mut fixture, "via-both");
+    let (far, far_member) = add_member(&mut fixture, "via-far");
+    let root = fixture.mesh.authority.root_spki().to_vec();
+    let far_device = identity::fingerprint(far.device.spki());
+    let (local, _local_plugin) = manager(&fixture.temp.0.join("here"), SOURCE);
+    let (both_mgr, _both_plugin) = manager(&fixture.temp.0.join("both"), "pi/both");
+    let (far_mgr, _far_plugin) = manager(&fixture.temp.0.join("far"), "pi/relayed");
+    // This machine is linked to `both`, which is on the relay too, and to
+    // `direct`, which the relay has never seen. `far` is on the relay only.
+    let (_both_link, _both_writer) =
+        install_mesh(&local, both.device.spki(), &root, "both", "pi/both");
+    let (_direct_link, _direct_writer) = install_mesh(&local, &[21; 32], &root, "direct", "pi/direct");
+    let peer = |device, credential| {
+        Arc::new(Peer {
+            addr: fixture.addr,
+            pin: fixture.pin,
+            root: root.clone(),
+            device: Arc::new(device),
+            credential,
+            fixture_key: FIXTURE_KEY,
+            ohttp: None,
+        })
+    };
+    let both_relay = attach(&both_mgr, peer(both.device, both_member.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    let far_relay = attach(&far_mgr, peer(far.device, far_member.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    let local_relay = attach(&local, peer(here.device, here_member.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    local_relay.refresh().await.unwrap();
+
+    let network = local.network_status().await;
+    let mut reached: Vec<(&str, &str, &str)> = network
+        .remote_sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.machine_id.as_str(), session.via.as_str()))
+        .collect();
+    reached.sort();
+    assert_eq!(
+        reached,
+        [
+            // Listed by the relay as well: the link is how it is reached.
+            ("pi/both", "both", "mesh"),
+            ("pi/direct", "direct", "mesh"),
+            ("pi/relayed", far_device.as_str(), "relay"),
+        ]
+    );
+    // The directory rows themselves say nothing about the route.
+    assert!(local.directory().await.iter().all(|row| row.get("via_relay").is_none()));
+
+    local_relay.stop().await;
+    far_relay.stop().await;
+    both_relay.stop().await;
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn direct_only_mesh_without_durable_ingress_uses_m1_dedup_and_reports_error() {
     let tmp = crate::relay::tests::TempDir::new();

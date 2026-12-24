@@ -674,7 +674,7 @@ fn online_status_uses_live_codex_reachability_and_readonly_hook_trust() {
     assert_eq!(first["codex_app_server"], "external listener");
     assert_eq!(
         first["codex_hooks"],
-        "untrusted; run pi-famulus intercom codex setup"
+        "untrusted; run pi-famulus codex setup"
     );
     *host.hooks.lock().unwrap() = json!([
         hook("duplicate", "intercom@pi-famulus", "hash-A", "trusted"),
@@ -966,4 +966,213 @@ fn agents_outside_a_mesh_shows_a_dash_and_knows_only_this_machine() {
         String::from_utf8_lossy(&unknown.stderr),
         format!("pi-famulus: no machine named 'typo'; known machines: {this}\n")
     );
+}
+
+// ---------------------------------------------------------------------------
+// `--sock`
+// ---------------------------------------------------------------------------
+
+/// What a command prints when no daemon listens on the bridge socket it
+/// asked.
+fn no_daemon_on(sock: &std::path::Path) -> String {
+    format!("client daemon is not running ({})", sock.display())
+}
+
+/// `--sock` names the bridge socket a command talks to. A second home's
+/// config names a socket nothing listens on; with `--sock` naming the first
+/// home's bridge, each of its messaging commands reaches that bridge.
+#[test]
+fn sock_flag_points_agents_send_message_idle_session_workspace_and_status_at_a_live_bridge() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let _target = fixture.plugin("target", "idle");
+    let _watcher = fixture.plugin("watcher", "busy");
+    let other = Fixture::new();
+    let live = fixture.sock.to_str().unwrap();
+    let asked = |args: &[&str]| {
+        let mut all = vec!["--sock", live];
+        all.extend(args);
+        other.run(&all)
+    };
+    let answered = |args: &[&str]| {
+        let output = asked(args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    // Without the flag the second home asks the socket of its own config.
+    let alone = other.run(&["agents"]);
+    assert!(!alone.status.success());
+    let error = String::from_utf8_lossy(&alone.stderr);
+    assert!(error.contains(&no_daemon_on(&other.sock)), "{error}");
+
+    let agents = answered(&["agents"]);
+    assert!(agents.lines().any(|line| line.starts_with("pi/target\t")), "{agents}");
+
+    let sent = answered(&["send", "pi/target", "hello", "--reply-to", "pi/watcher"]);
+    let (id, status) = sent
+        .trim_end()
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("send printed {sent:?}"));
+    assert_eq!(status, "delivered", "{sent}");
+    assert_eq!(answered(&["message", id]), format!("{id} delivered\n"));
+
+    let watch = answered(&["notify-idle", "pi/target", "--from", "pi/watcher"]);
+    let subscription = watch.split_whitespace().next().expect("a subscription id");
+    let watched = answered(&["idle-status", subscription]);
+    assert!(watched.starts_with(&format!("{subscription} ")), "{watched}");
+
+    let registrations: Value =
+        serde_json::from_str(&answered(&["session", "registrations", "--json"])).unwrap();
+    assert!(
+        registrations.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == "pi/target")),
+        "{registrations}"
+    );
+    answered(&["session", "ls"]);
+
+    let report: Value = serde_json::from_str(&answered(&["status", "--tools", "--json"])).unwrap();
+    assert_eq!(report["daemon"], "running", "{report}");
+    assert_eq!(report["socket"], live, "{report}");
+    let machine = report["machine"].as_str().expect("this machine's identity");
+    let report: Value =
+        serde_json::from_str(&answered(&["status", "--machine", machine, "--json"])).unwrap();
+    assert_eq!(report["daemon"], "running", "{report}");
+
+    // No herdr runs here, so the bridge has no workspaces to list. That it
+    // says so shows the command asked it.
+    let workspaces = asked(&["workspace", "ls"]);
+    let error = String::from_utf8_lossy(&workspaces.stderr);
+    assert!(!workspaces.status.success(), "{error}");
+    assert!(error.contains("herdr") && !error.contains("client daemon is not running"), "{error}");
+
+    assert!(!other.sock.exists(), "a command started a bridge in the second home");
+}
+
+/// The other way round: a bridge runs on the socket the config names, and
+/// `--sock` names one nothing listens on. Every command says that no daemon
+/// answers there, and names that socket.
+#[test]
+fn sock_flag_naming_a_dead_socket_is_what_agents_send_message_idle_session_workspace_and_status_report() {
+    let mut fixture = Fixture::new();
+    fixture.start();
+    let _target = fixture.plugin("target", "idle");
+    let _watcher = fixture.plugin("watcher", "busy");
+    let dead = fixture.root.join("nobody.sock");
+    let flag = dead.to_str().unwrap();
+    for command in [
+        &["agents"][..],
+        &["send", "pi/target", "hello", "--reply-to", "pi/watcher"],
+        &["notify-idle", "pi/target", "--from", "pi/watcher"],
+        &["idle-status", "no-such-subscription"],
+        &["session", "registrations"],
+        &["session", "ls"],
+        &["workspace", "ls"],
+        &["message", "no-such-message"],
+        &["status", "--machine", "elsewhere"],
+    ] {
+        let mut args = vec!["--sock", flag];
+        args.extend(command);
+        let output = fixture.run(&args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command:?}: {error}");
+        assert!(
+            output.stdout.is_empty(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(error.contains(&no_daemon_on(&dead)), "{command:?}: {error}");
+    }
+    // With no daemon to ask, the bridge's report describes the machine from
+    // disk, and says which socket it asked.
+    let output = fixture.run(&["--sock", flag, "status", "--tools"]);
+    assert_cli_ok(&output);
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.lines().any(|line| line == "daemon\tnot running"), "{report}");
+    assert!(report.lines().any(|line| line == format!("socket\t{flag}")), "{report}");
+    assert!(!dead.exists(), "a command bound the socket it was pointed at");
+}
+
+/// What a command that has no use for `--sock` answers.
+const SOCK_REFUSED: &str = "error: --sock has no effect on this command; the commands that talk \
+    to the messaging bridge take it: agents, send, notify-idle, idle-status, session, workspace, \
+    message, service status, service install, status --tools, status --machine\n";
+
+/// A command that never talks to the bridge has no use for the flag. It is
+/// refused there, like any argument a command does not take, and nothing
+/// runs.
+#[test]
+fn sock_flag_is_refused_by_status_mesh_codex_and_the_other_commands_that_never_talk_to_the_bridge() {
+    let fixture = Fixture::new();
+    let flag = fixture.sock.to_str().unwrap();
+    for command in [
+        &["status"][..],
+        &["status", "--json"],
+        &["sessions"],
+        &["ls"],
+        &["doctor"],
+        &["mesh", "status"],
+        &["codex", "hook"],
+        &["config", "get", "max-load"],
+        &["reload"],
+        &["shutdown"],
+    ] {
+        let mut args = vec!["--sock", flag];
+        args.extend(command);
+        let output = fixture.run(&args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{command:?}: {error}");
+        assert!(
+            output.stdout.is_empty(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(error, SOCK_REFUSED, "{command:?}");
+    }
+    assert!(!fixture.sock.exists());
+    assert!(!fixture.root.join("manager/manager.sock").exists(), "a refused command started a manager");
+}
+
+/// Of `service`, two actions read the bridge socket: `status` asks the
+/// bridge, and `install` refuses a socket other than the one the launch
+/// agent will bind. They take the flag. The other actions never ask the
+/// bridge (`start` and `restart` only check that no foreign daemon holds
+/// the socket the agent will bind, which is the configured one), so they
+/// refuse the flag like any command that has no use for it.
+///
+/// Off macOS `service` stops at its platform check, which comes after the
+/// refusal. On macOS these actions act on the user's launch agent, so the
+/// test does not run them there.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn service_takes_the_sock_flag_for_status_and_install_only() {
+    let fixture = Fixture::new();
+    let flag = fixture.sock.to_str().unwrap();
+    for action in ["status", "install"] {
+        let output = fixture.run(&["--sock", flag, "service", action]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{action}: {error}");
+        assert!(error.contains("macOS") && !error.contains("--sock"), "{action}: {error}");
+    }
+    for action in ["print", "start", "restart", "stop", "uninstall", "logs"] {
+        let output = fixture.run(&["--sock", flag, "service", action]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{action}: {error}");
+        assert!(
+            output.stdout.is_empty(),
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(error, SOCK_REFUSED, "{action}");
+        // Without the flag the action gets as far as it did before.
+        let output = fixture.run(&["service", action]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{action}: {error}");
+        assert!(error.contains("macOS"), "{action}: {error}");
+    }
+    assert!(!fixture.sock.exists());
 }
