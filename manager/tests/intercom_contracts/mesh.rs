@@ -10102,6 +10102,52 @@ fn a_link_the_root_shows_answers_while_the_registry_is_locked() {
     drop(lock);
 }
 
+/// A link takes a request from the step that shows it. Its session starts
+/// right after that step, but not within it: another thread can see the
+/// link and ask for its machine first. Such a request waits for the session
+/// and is answered. It was refused as `not connected to peer`, by a machine
+/// that had just shown the link as connected.
+#[test]
+fn a_link_takes_a_request_before_its_session_has_started() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let bind = reserve_addr();
+    let addr = bind.local_addr().unwrap().to_string();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '{addr}'\n"));
+    configure_mesh(&root, &format!("[mesh]\n[[mesh.peers]]\naddress = '{addr}'\n"));
+    leaf.start();
+    assert_eq!(wait_listening(&leaf), addr);
+    // While the hold file exists, the root stops between showing a link and
+    // starting its session.
+    let hold = root.root.join("hold-session");
+    let held = root.root.join("hold-session.held");
+    fs::write(&hold, b"").unwrap();
+    root.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_SESSION", &hold.to_string_lossy())]);
+    wait_peer_state(&root, "connected-outbound");
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the root never stopped before the session of the link");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut caller = root.connect();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let asking = thread::spawn(move || {
+        let _ = answer.send(caller.call(json!({"op":"status","machine":"leaf"})));
+    });
+    // No answer comes while the session has not started: the request waits.
+    if let Ok(reply) = answered.recv_timeout(Duration::from_millis(500)) {
+        panic!("the link shows as connected and its session has not started: {reply}");
+    }
+    fs::remove_file(&hold).unwrap();
+    let reply = answered.recv_timeout(TIMEOUT).expect("no answer once the session had started");
+    assert!(reply["ok"] == true, "the request that waited for the session was not answered: {reply}");
+    asking.join().unwrap();
+}
+
 /// A root that leaves its mesh and joins another one behind its daemon:
 /// more than its registry changed, and the daemon starts its mesh anew
 /// under the identity it finds. The members go on dialling the root's

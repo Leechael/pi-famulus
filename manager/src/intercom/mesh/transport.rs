@@ -1805,6 +1805,7 @@ async fn admit(
         &peer_spki,
     );
     let mut reject = false;
+    let pushes = pushes();
     let listed = 'listed: {
         let mut state = rt.state.lock().unwrap();
         // The registry has revoked the device since it was asked about it,
@@ -1886,6 +1887,15 @@ async fn admit(
                 link.mesh_raw_name = sanitise_label(&name);
                 link.mesh_fingerprint = fp.clone();
                 link.mesh_peer_spki = peer_spki.clone();
+                // The link takes what is pushed to it from the step that
+                // shows it. Its session starts right after this step, and
+                // another thread can ask for the machine before it has: that
+                // request waits in the channel for the session. A link with
+                // controls left from an earlier connection takes pushes once
+                // its session has written those.
+                if link.control_outbox.is_empty() {
+                    link.connection.writer = Some(pushes.0.clone());
+                }
             }
             restamp_mesh_labels(&mut state);
             state.mesh.arbitration.insert(
@@ -1928,9 +1938,12 @@ async fn admit(
         close_replaced(&mut stream).await;
         return AdmitEnd::Lost(format!("refused by this root: {error}").into());
     };
-    // The session starts in the step that shows the link, with nothing
-    // waited for in between: a link that shows has a session to answer on.
+    // The session starts next, with nothing waited for in between.
     let mut end = SessionEnd { rt: rt.clone(), id, peer_id, fp: fp.clone(), generation, ended: false };
+    #[cfg(feature = "test-clock")]
+    if std::env::var_os("PI_FAMULUS_MESH_HOLD_SESSION").is_some() {
+        let _ = tokio::task::spawn_blocking(|| test_hold("PI_FAMULUS_MESH_HOLD_SESSION")).await;
+    }
     let started = rt.clock.now_ms();
     session(
         rt.clone(),
@@ -1946,6 +1959,7 @@ async fn admit(
         remote_ip,
         local_ip,
         work,
+        pushes,
         initial_frame,
     )
     .await;
@@ -2560,7 +2574,8 @@ async fn wait_install_gate() {
 /// and presenting it, PI_FAMULUS_MESH_HOLD_REGISTRY_WRITE the root between
 /// reading the state of its mesh directory and writing its registry, and
 /// PI_FAMULUS_MESH_HOLD_ADMISSION a machine between authorizing a device
-/// and showing its link.
+/// and showing its link, and PI_FAMULUS_MESH_HOLD_SESSION a machine between
+/// showing a link and starting its session.
 #[cfg(feature = "test-clock")]
 fn test_hold(var: &str) {
     let Ok(path) = std::env::var(var) else {
@@ -2787,6 +2802,14 @@ fn broadcast_presentation(rt: &Shared, presentation: &[u8]) {
     rt.state.lock().unwrap().links.try_send_all_mesh(frame);
 }
 
+/// The channel a link is written through. What is pushed to the writer of
+/// the link waits in it until the session of the link writes it.
+type Pushes = (mpsc::Sender<crate::intercom::Push>, mpsc::Receiver<crate::intercom::Push>);
+
+fn pushes() -> Pushes {
+    mpsc::channel(128)
+}
+
 #[allow(clippy::too_many_arguments)] // Keep authenticated peer/session provenance explicit at this transport seam.
 async fn session(
     rt: Shared,
@@ -2804,6 +2827,7 @@ async fn session(
     remote_ip: Option<IpAddr>,
     local_ip: Option<IpAddr>,
     work: &MeshWork,
+    pushes: Pushes,
     initial_frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
 ) {
     if *rt.stop.subscribe().borrow() {
@@ -2825,7 +2849,7 @@ async fn session(
     });
     drive_session(
         rt, id, peer_id, fp, generation, local, admitted, redeemed_first,
-        configured_address, remote_ip, local_ip, work, &out_tx,
+        configured_address, remote_ip, local_ip, work, &out_tx, pushes,
         futures_util::stream::iter(initial_frame).chain(incoming),
     ).await;
     drop(out_tx);
@@ -2849,9 +2873,9 @@ async fn drive_session(
     local_ip: Option<IpAddr>,
     work: &MeshWork,
     out_tx: &mpsc::Sender<Message>,
+    (tx, mut rx): Pushes,
     mut incoming: impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 ) {
-    let (tx, mut rx) = mpsc::channel::<crate::intercom::Push>(128);
     let wake = rt.state.lock().unwrap().mesh.wake.clone();
     let mut stop = rt.stop.subscribe();
     let writer = SocketWriter { rt: &rt, peer_id, generation, out: out_tx, wake: &wake };
@@ -5627,7 +5651,7 @@ mod tests {
         let incoming = futures_util::stream::iter([Ok(send)]).chain(futures_util::stream::pending());
         let driver = async {
             tokio::time::timeout(super::WRITE_TIMEOUT + Duration::from_secs(1), drive_session(
-                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, None, &work, &out, incoming,
+                rt.clone(), id, peer_id, "peer".into(), 1, local, admitted, false, None, None, None, &work, &out, super::pushes(), incoming,
             )).await
         };
         let observe = async {
@@ -5698,7 +5722,7 @@ mod tests {
                 credential_not_after: u64::MAX, direction: super::Direction::Inbound,
                 renewal_only: false, presented: vec![], tls_kx: String::new(),
             };
-            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, incoming).await;
+            super::drive_session(rt, TEST_LINK, TEST_PEER, "trusted".into(), generation, local, admitted, false, None, None, None, &work, &out, super::pushes(), incoming).await;
         });
         (task, outgoing)
     }
@@ -6161,7 +6185,7 @@ mod tests {
         };
         let session = super::session(
             rt.clone(), TEST_LINK, socket, TEST_PEER, "trusted".into(), 1, local,
-            admitted, false, None, None, None, &work, None,
+            admitted, false, None, None, None, &work, super::pushes(), None,
         );
         tokio::pin!(session);
         assert!(futures_util::poll!(&mut session).is_pending());
@@ -6993,7 +7017,7 @@ mod tests {
                     async move {
                         super::drive_session(
                             rt, TEST_LINK, TEST_PEER, "trusted".into(), 1, local, admitted, false,
-                            None, None, None, &work, &out, futures_util::stream::pending(),
+                            None, None, None, &work, &out, super::pushes(), futures_util::stream::pending(),
                         ).await;
                     }
                 });
