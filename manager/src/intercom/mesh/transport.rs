@@ -3454,7 +3454,7 @@ async fn drive_session(
             return;
         }
         if drain_until.is_none()
-            && write_receipts(&writer, id, ping_seq.wrapping_add(1))
+            && write_receipts(&writer, id, &rx, ping_seq.wrapping_add(1))
                 .await
                 .is_err()
         {
@@ -3912,16 +3912,23 @@ async fn queue_packet(
 /// earlier connection was handed without an answer from its peer
 /// afterwards. Each is taken only once the socket has room for it. `ping`
 /// is the next one this connection sends.
-async fn write_receipts(writer: &SocketWriter<'_>, id: LinkId, ping: u64) -> Result<(), ()> {
+async fn write_receipts(
+    writer: &SocketWriter<'_>,
+    id: LinkId,
+    inbox: &mpsc::Receiver<crate::intercom::Push>,
+    ping: u64,
+) -> Result<(), ()> {
     while writer.rt.state.lock().unwrap().receipt_waits(id) {
         let room = writer.reserve().await?;
-        match writer
-            .rt
-            .state
-            .lock()
-            .unwrap()
-            .take_receipt(id, writer.generation, Some(ping))
-        {
+        let mut state = writer.rt.state.lock().unwrap();
+        // A receipt may have entered the inbox even while we waited for
+        // socket space. Check under the same lock as handoff. Queue behind
+        // it as slots open rather than overtaking it on the direct path.
+        if !inbox.is_empty() {
+            crate::intercom::link_rpc::hand_over_receipts(&mut state, id);
+            break;
+        }
+        match state.take_receipt(id, writer.generation, Some(ping)) {
             Some(receipt) => room.send(Message::Text(receipt.to_string().into())),
             None => break,
         }
@@ -9652,6 +9659,40 @@ mod tests {
             passed_on.push(frame.value["status"].as_str().unwrap().to_string());
         }
         assert_eq!(passed_on, ["held", "read"]);
+    }
+
+    // Regression: a receipt that missed the last inbox slot must not
+    // overtake the one already in it when the session starts writing.
+    #[tokio::test]
+    async fn receipts_stay_in_order_when_the_inbox_fills() {
+        let (rt, local, temp) = root_runtime();
+        up(&rt);
+        let pushes = tokio::sync::mpsc::channel(1);
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get_mut(TEST_LINK)
+            .connection
+            .writer = Some(pushes.0.clone());
+        owe(&rt, "first", "read").await;
+        owe(&rt, "second", "read").await;
+        let (task, mut out) = drive_test_pushes(
+            &rt,
+            local,
+            new_work(&rt),
+            1,
+            pushes,
+            futures_util::stream::pending(),
+        );
+        let written = written_receipts(&mut out, "second").await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(temp).unwrap();
+        assert_eq!(
+            written,
+            ["first", "second"].map(|id| (id.to_string(), "read".to_string()))
+        );
     }
 
     #[tokio::test]

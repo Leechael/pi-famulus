@@ -174,7 +174,7 @@ pub(super) fn owe_receipt(rt: &Runtime, id: LinkId, root: Option<&str>, receipt:
 
 /// Hands the receipts that wait for a device to the connection its link
 /// uses, as far as the inbox of that connection has room now.
-fn hand_over_receipts(state: &mut State, id: LinkId) {
+pub(super) fn hand_over_receipts(state: &mut State, id: LinkId) {
     let Some(connection) = state.links.try_get(id).map(|link| &link.connection) else {
         return;
     };
