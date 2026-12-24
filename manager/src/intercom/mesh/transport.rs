@@ -7511,6 +7511,30 @@ mod tests {
         std::fs::remove_dir_all(temp).unwrap();
     }
 
+    #[test]
+    fn a_full_store_of_final_receipts_gives_up_a_new_one_that_is_not_final() {
+        use crate::intercom::link::{Receipts, RECEIPTS_HELD};
+        let mut receipts = Receipts::default();
+        let mut hold = |message: &str, status: &str| {
+            let receipt = super::json!({"message_id":message,"from":"pi/target","status":status});
+            let lost = receipts.hold(TEST_LINK, receipt, "root".into(), 0, None)?;
+            Some(format!("{} {}", lost["message_id"].as_str().unwrap(), lost["status"].as_str().unwrap()))
+        };
+        for n in 0..RECEIPTS_HELD {
+            assert_eq!(hold(&format!("final-{n}"), "read"), None);
+        }
+        // Another status follows "delivered", and none follows "read".
+        assert_eq!(hold("late", "delivered").as_deref(), Some("late delivered"));
+        // One that is final still takes the place of the oldest.
+        assert_eq!(hold("late", "read").as_deref(), Some("final-0 read"));
+        let written: Vec<String> = std::iter::from_fn(|| receipts.take(TEST_LINK, "root", 1, None))
+            .map(|receipt| receipt["message_id"].as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<String> =
+            (1..RECEIPTS_HELD).map(|n| format!("final-{n}")).chain(["late".to_string()]).collect();
+        assert_eq!(written, expected);
+    }
+
     #[tokio::test]
     async fn a_repeated_status_below_delivered_is_passed_to_a_claude_session_once() {
         use super::json;

@@ -149,7 +149,7 @@ pub(super) fn owe_receipt(rt: &Runtime, id: LinkId, root: Option<&str>, receipt:
         lost
     };
     if let Some(receipt) = lost {
-        log_lost_receipt(id, &receipt, &format!("{RECEIPTS_HELD} later ones wait for the device"));
+        log_lost_receipt(id, &receipt, &format!("{RECEIPTS_HELD} others wait for the device"));
     }
 }
 

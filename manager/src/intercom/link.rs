@@ -86,8 +86,8 @@ impl Receipt {
 
 impl Receipts {
     /// Holds a receipt for the device `id`, whose link uses the connection
-    /// `in_use`, if it has one. Returns the one that a full store gave up
-    /// for it, when that one is lost.
+    /// `in_use`, if it has one. Returns the one that a full store gave up,
+    /// when that one is lost: one it held, or the new one.
     pub(super) fn hold(
         &mut self,
         id: LinkId,
@@ -109,14 +109,18 @@ impl Receipts {
         }
         // One that the connection in use was handed goes first: it is on
         // its way, and only its repeat is given up. Then one that is not
-        // final, which is followed by another for its message.
+        // final, which is followed by another for its message: the new one,
+        // when all that are held are final.
         let on_its_way = |r: &Receipt| in_use.is_some() && r.sent.map(|(on, _)| on) == in_use;
-        let lost = (held.len() >= RECEIPTS_HELD)
-            .then(|| {
-                let handed = held.iter().position(&on_its_way);
-                handed.or_else(|| held.iter().position(|r| !r.is_final())).unwrap_or(0)
-            })
-            .and_then(|at| held.remove(at));
+        let mut lost = None;
+        if held.len() >= RECEIPTS_HELD {
+            let handed = held.iter().position(&on_its_way);
+            let gives_way = handed.or_else(|| held.iter().position(|r| !r.is_final()));
+            if gives_way.is_none() && !made.is_final() {
+                return Some(made.frame);
+            }
+            lost = held.remove(gives_way.unwrap_or(0));
+        }
         held.push_back(made);
         lost.filter(|receipt| !on_its_way(receipt)).map(|receipt| receipt.frame)
     }
