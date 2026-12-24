@@ -76,6 +76,49 @@ impl Drop for CopyJob {
     }
 }
 
+/// What the Network tab says while a reconnect is with the daemon.
+const RECONNECTING: &str = "reconnecting…";
+
+/// How long `r` waits for the daemon. A daemon that works answers at once:
+/// it only wakes its dialers. The client alone would wait 30s for each of
+/// its three answers.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The request `r` on the Network tab sends, off the loop that draws and
+/// reads keys. Leaving the frontend drops it, which gives the request up.
+struct ReconnectJob {
+    task: tokio::task::JoinHandle<String>,
+}
+
+impl ReconnectJob {
+    fn start(home: &Path) -> Self {
+        let home = home.to_path_buf();
+        let task = tokio::spawn(async move {
+            match tokio::time::timeout(RECONNECT_TIMEOUT, client::reconnect_messaging(&home)).await {
+                // Ok or Err, it is the line to show: what was asked, or why not.
+                Ok(Ok(line)) | Ok(Err(line)) => line,
+                Err(_) => format!(
+                    "reconnect timed out: the daemon did not answer within {}s",
+                    RECONNECT_TIMEOUT.as_secs()
+                ),
+            }
+        });
+        Self { task }
+    }
+
+    /// The request ended: the tab shows what came of it.
+    fn finish(state: &mut TopState, line: Result<String, tokio::task::JoinError>) {
+        state.reconnecting = false;
+        state.message = Some(line.unwrap_or_else(|e| format!("reconnect failed: {e}")));
+    }
+}
+
+impl Drop for ReconnectJob {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub fn wants_interactive(json: bool, once: bool) -> bool {
     !json && !once && crate::sys::stdio_interactive()
 }
@@ -1004,7 +1047,8 @@ fn handle_live_keys(state: &mut TopState, key: KeyEvent) -> bool {
 
 async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result<bool, String> {
     // A status message lasts until the next key; the key may set a new one.
-    state.message = None;
+    // A reconnect that is still with the daemon says so until it ends.
+    state.message = state.reconnecting.then(|| RECONNECTING.to_string());
     if (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X')))
         || key.code == KeyCode::F(9)
     {
@@ -1041,10 +1085,10 @@ async fn handle_main(state: &mut TopState, key: KeyEvent, home: &Path) -> Result
             }
         }
         KeyCode::Char('r') if state.tab == Tab::Network => {
-            // Ok or Err, it is the line to show: what was asked, or why not.
-            let msg = client::reconnect_messaging(home).await.unwrap_or_else(|why| why);
-            state.message = Some(msg);
-            state.want_refresh = true;
+            // The controller sends the request (`ReconnectJob`), one at a
+            // time: while one is out, another `r` changes nothing.
+            state.reconnecting = true;
+            state.message = Some(RECONNECTING.into());
         }
         KeyCode::Char('R') if state.tab == Tab::Network => {
             let msg = match client::reload_messaging(home).await {
@@ -1423,11 +1467,253 @@ mod tests {
         let mut state = TopState::new(1_000, None, None);
         state.set_tab(Tab::Network);
         assert!(!handle_key(&mut state, key(KeyCode::Char('r')), &home).await.unwrap());
+        // The controller sends what the key asked for and shows the answer
+        // (`settle`, `wait`). Its collector and lease are left out here:
+        // they have their own reasons to look at the home.
+        assert!(state.reconnecting);
+        let mut job = ReconnectJob::start(&home);
+        let line = (&mut job.task).await;
+        ReconnectJob::finish(&mut state, line);
         assert_eq!(
             state.message.as_deref(),
             Some("pi-famulus daemon is not running; start it with 'pi-famulus serve'")
         );
         assert!(!home.exists(), "the key created a home or started a daemon");
+    }
+
+    /// `r` on the Network tab against a manager on the home's socket, driven
+    /// as a frontend drives the controller. Unix: the tests bind that socket
+    /// the way a manager does there.
+    #[cfg(unix)]
+    mod reconnect_key {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const ALL: &[&str] = &["hello", "network_status", "messaging_reconnect"];
+
+        /// A manager that answers the requests whose type is in `answers` (a
+        /// reconnect with `refusal`, if there is one) and reads every other
+        /// request without answering it, as one that has stopped working does.
+        struct Manager {
+            home: std::path::PathBuf,
+            /// Reconnect requests read so far.
+            asked: Arc<AtomicUsize>,
+            /// Connections that asked for a reconnect and have closed since.
+            hung_up: Arc<AtomicUsize>,
+            serving: tokio::task::JoinHandle<()>,
+        }
+
+        /// One peer waiting to be dialled again and a relay link that retries.
+        fn network() -> crate::proto::NetworkStatusOk {
+            crate::proto::NetworkStatusOk {
+                peers: vec![crate::proto::PeerDetailStatus {
+                    fingerprint: "aa".into(),
+                    address: "10.0.0.2:7447".into(),
+                    state: "backoff".into(),
+                    ..Default::default()
+                }],
+                relay: Some(crate::proto::RelayDetailStatus {
+                    url: "wss://relay.example/relay/v1".into(),
+                    state: "retrying".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
+
+        impl Manager {
+            async fn start(tag: &str, answers: &'static [&'static str], refusal: Option<&'static str>) -> Manager {
+                let home = std::env::temp_dir().join(format!("pft-{tag}-{}-{}", std::process::id(), crate::proto::now_ms()));
+                std::fs::create_dir_all(&home).unwrap();
+                let listener = crate::ipc::bind(&home).await.unwrap();
+                let (asked, hung_up) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+                let counters = (asked.clone(), hung_up.clone());
+                let serving = tokio::spawn(async move {
+                    while let Ok(stream) = listener.accept().await {
+                        let (asked, hung_up) = counters.clone();
+                        tokio::spawn(async move {
+                            let (mut rd, mut wr) = tokio::io::split(stream);
+                            let mut reconnect = false;
+                            while let Ok(Some(frame)) = crate::proto::read_frame(&mut rd).await {
+                                let request: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                                let kind = request["type"].as_str().unwrap_or_default();
+                                if kind == "messaging_reconnect" {
+                                    reconnect = true;
+                                    asked.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if !answers.contains(&kind) {
+                                    continue;
+                                }
+                                let mut answer = match (kind, refusal) {
+                                    ("hello", _) => serde_json::json!({
+                                        "version": "test", "pid": 1, "started_at": 0, "protocol": crate::proto::PROTOCOL,
+                                    }),
+                                    ("network_status", _) => serde_json::to_value(network()).unwrap(),
+                                    ("messaging_reconnect", Some(why)) => serde_json::json!({
+                                        "error": {"code": "E_INTERCOM_DISABLED", "message": why},
+                                    }),
+                                    _ => serde_json::json!({}),
+                                };
+                                let ok = answer.get("error").is_none();
+                                answer["v"] = crate::proto::PROTO_VERSION.into();
+                                answer["id"] = request["id"].clone();
+                                answer["ok"] = ok.into();
+                                if crate::proto::write_frame(&mut wr, &crate::proto::encode(&answer)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            if reconnect {
+                                hung_up.fetch_add(1, Ordering::SeqCst);
+                            }
+                        });
+                    }
+                });
+                Manager { home, asked, hung_up, serving }
+            }
+
+            fn asked(&self) -> usize {
+                self.asked.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Drop for Manager {
+            fn drop(&mut self) {
+                self.serving.abort();
+                let _ = std::fs::remove_dir_all(&self.home);
+            }
+        }
+
+        /// A frontend on the Network tab of `manager`'s home.
+        async fn on_network_tab(manager: &Manager) -> Controller {
+            let mut ctl = Controller::start(&manager.home, 1_000, None, None, None);
+            assert!(!key_now(&mut ctl, KeyCode::Char('5')).await);
+            assert_eq!(ctl.state().tab, Tab::Network);
+            ctl
+        }
+
+        /// Hands the key to the controller, which must take it without
+        /// waiting for the daemon. True when the key quits.
+        async fn key_now(ctl: &mut Controller, code: KeyCode) -> bool {
+            tokio::time::timeout(Duration::from_secs(2), ctl.input(Input::Key(key(code))))
+                .await
+                .unwrap_or_else(|_| panic!("{code:?} waited for the daemon"))
+                .unwrap()
+        }
+
+        /// What a frontend does between two frames, until `done` or `limit`:
+        /// start what the keys asked for, then wait for the next change.
+        async fn frames(ctl: &mut Controller, limit: Duration, done: impl Fn(&TopState) -> bool) -> bool {
+            let end = tokio::time::Instant::now() + limit;
+            loop {
+                ctl.settle();
+                if done(ctl.state()) {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= end {
+                    return false;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(20), ctl.wait()).await;
+            }
+        }
+
+        /// The bottom line of the frame a 100x24 frontend draws now.
+        fn footer(ctl: &mut Controller) -> String {
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+            term.draw(|f| ui::draw(f, ctl.state_mut())).unwrap();
+            let buf = term.backend().buffer();
+            (0..100).map(|x| buf[(x, 23)].symbol()).collect()
+        }
+
+        /// The key used to wait for the daemon's answers on the loop that
+        /// draws and reads keys, up to 30s for each of three requests. Until
+        /// then nothing was drawn, and every key pressed meanwhile, `q` and
+        /// ctrl-c included, waited behind it. Here the manager takes the
+        /// request and never answers it.
+        #[tokio::test]
+        async fn a_reconnect_the_daemon_sits_on_leaves_the_screen_drawing_and_taking_keys() {
+            let manager = Manager::start("held", &["hello", "network_status"], None).await;
+            let mut ctl = on_network_tab(&manager).await;
+            assert!(!key_now(&mut ctl, KeyCode::Char('r')).await);
+            assert!(
+                frames(&mut ctl, Duration::from_secs(10), |_| manager.asked() == 1).await,
+                "the request was not sent"
+            );
+            assert!(footer(&mut ctl).contains("reconnecting…"), "{}", footer(&mut ctl));
+            // Other keys are taken while the request is out, and the tab goes
+            // on saying that it is.
+            assert!(!key_now(&mut ctl, KeyCode::Char('1')).await);
+            assert_eq!(ctl.state().tab, Tab::Tree);
+            assert!(!key_now(&mut ctl, KeyCode::Char('5')).await);
+            assert!(footer(&mut ctl).contains("reconnecting…"), "{}", footer(&mut ctl));
+            // A second `r` does not ask again while the first is out.
+            assert!(!key_now(&mut ctl, KeyCode::Char('r')).await);
+            assert!(
+                !frames(&mut ctl, Duration::from_millis(300), |_| manager.asked() > 1).await,
+                "a second request was sent while the first was out"
+            );
+            // `q` quits at once, and the request is given up with the
+            // frontend: the manager sees its connection close.
+            assert!(key_now(&mut ctl, KeyCode::Char('q')).await);
+            drop(ctl);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while manager.hung_up.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the request outlived the frontend that sent it");
+        }
+
+        /// The request ends with the line `mesh reconnect` prints, or with
+        /// why nothing was reconnected. After that `r` asks again.
+        #[tokio::test]
+        async fn a_reconnect_ends_with_the_line_mesh_reconnect_prints() {
+            let manager = Manager::start("ok", ALL, None).await;
+            let mut ctl = on_network_tab(&manager).await;
+            let line = "reconnect requested for 1 mesh peer (0 connected) and the relay (retrying)";
+            for asked in 1..=2 {
+                assert!(!key_now(&mut ctl, KeyCode::Char('r')).await);
+                assert!(
+                    frames(&mut ctl, Duration::from_secs(10), |state| state.message.as_deref() == Some(line)).await,
+                    "{:?}",
+                    ctl.state().message
+                );
+                assert_eq!(manager.asked(), asked);
+                // The line lasts until the next key, as every message does.
+                assert!(!key_now(&mut ctl, KeyCode::Down).await);
+                assert_eq!(ctl.state().message, None);
+            }
+            drop(ctl);
+
+            let refusing = Manager::start("no", ALL, Some("mesh is inactive; there is nothing to reconnect")).await;
+            let mut ctl = on_network_tab(&refusing).await;
+            assert!(!key_now(&mut ctl, KeyCode::Char('r')).await);
+            let why = "cannot reconnect: mesh is inactive; there is nothing to reconnect";
+            assert!(
+                frames(&mut ctl, Duration::from_secs(10), |state| state.message.as_deref() == Some(why)).await,
+                "{:?}",
+                ctl.state().message
+            );
+        }
+
+        /// A manager that answers nothing at all, not even the hello: the
+        /// request is given up, and the line says after how long.
+        #[tokio::test(start_paused = true)]
+        async fn a_reconnect_gives_up_on_a_daemon_that_never_answers_and_says_after_how_long() {
+            let manager = Manager::start("mute", &[], None).await;
+            let mut ctl = on_network_tab(&manager).await;
+            assert!(!key_now(&mut ctl, KeyCode::Char('r')).await);
+            let began = tokio::time::Instant::now();
+            let ended = |state: &TopState| state.message.as_deref().is_some_and(|line| line != "reconnecting…");
+            assert!(frames(&mut ctl, Duration::from_secs(60), ended).await, "still waiting after 60s");
+            assert_eq!(
+                ctl.state().message.as_deref(),
+                Some("reconnect timed out: the daemon did not answer within 10s")
+            );
+            let waited = began.elapsed();
+            assert!(waited >= Duration::from_secs(10) && waited < Duration::from_secs(11), "{waited:?}");
+        }
     }
 
     #[tokio::test]

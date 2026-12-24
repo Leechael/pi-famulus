@@ -708,6 +708,9 @@ pub struct TopState {
     pub header: Header,
     pub network: Option<crate::proto::NetworkStatusOk>,
     pub network_sel: usize,
+    /// `r` on the Network tab asked the daemon to reconnect and the answer
+    /// is not in yet. The controller sends the request, one at a time.
+    pub reconnecting: bool,
     /// First REMOTE AGENTS row on screen, counted in the order it lists them.
     pub remote_scroll: usize,
     /// REMOTE AGENTS rows the last frame had room for; 0 before the first.
@@ -807,6 +810,7 @@ impl TopState {
             header: Header::default(),
             network: None,
             network_sel: 0,
+            reconnecting: false,
             remote_scroll: 0,
             remote_page: 0,
             visible: Vec::new(),

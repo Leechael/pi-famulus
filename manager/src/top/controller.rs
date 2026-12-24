@@ -9,7 +9,7 @@
 use super::collector::{CollectView, Collector, Tick};
 use super::live::{LiveCmd, LiveMsg};
 use super::model::TopState;
-use super::{apply_latest, apply_live, dispatch, sync_live, CollectorCmd, CopyJob, Input, Lease};
+use super::{apply_latest, apply_live, dispatch, sync_live, CollectorCmd, CopyJob, Input, Lease, ReconnectJob};
 use crate::client;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,6 +25,7 @@ pub struct Controller {
     live_rx: mpsc::UnboundedReceiver<LiveMsg>,
     live_slot: Option<(String, mpsc::UnboundedSender<LiveCmd>)>,
     copy_job: Option<CopyJob>,
+    reconnect_job: Option<ReconnectJob>,
     collector: tokio::task::JoinHandle<()>,
     _lease: Lease,
 }
@@ -101,6 +102,7 @@ impl Controller {
             live_rx,
             live_slot: None,
             copy_job: None,
+            reconnect_job: None,
             collector,
             _lease: lease,
         }
@@ -126,8 +128,9 @@ impl Controller {
     }
 
     /// Waits for the next thing that changes the screen without input: a
-    /// collector tick, a live agent message, a finished copy, or (while
-    /// something visible animates) the next spinner frame.
+    /// collector tick, a live agent message, a finished copy, the answer to
+    /// a reconnect, or (while something visible animates) the next spinner
+    /// frame.
     pub async fn wait(&mut self) {
         let anim = self.state.wants_anim();
         tokio::select! {
@@ -138,12 +141,19 @@ impl Controller {
                 let notice = result.unwrap_or_else(|e| format!("copy failed: {e}"));
                 job.apply(&mut self.state, notice);
             }
+            line = async { (&mut self.reconnect_job.as_mut().unwrap().task).await }, if self.reconnect_job.is_some() => {
+                self.reconnect_job = None;
+                ReconnectJob::finish(&mut self.state, line);
+                // The tab shows the links as the request left them.
+                let _ = self.cmd_tx.send(CollectorCmd::Refresh);
+            }
             _ = tokio::time::sleep(Duration::from_millis(80)), if anim => {}
         }
     }
 
     /// Applies whatever else arrived and starts the work inputs asked for
-    /// (copies, the live agent link, messages to it). Call before drawing.
+    /// (copies, a reconnect, the live agent link, messages to it). Call
+    /// before drawing.
     pub fn settle(&mut self) {
         while let Ok(res) = self.tick_rx.try_recv() {
             apply_latest(&mut self.state, &mut self.tick_rx, res);
@@ -153,6 +163,9 @@ impl Controller {
         }
         if let Some(request) = self.state.pending_copy.take() {
             self.copy_job = Some(CopyJob::start(request));
+        }
+        if self.state.reconnecting && self.reconnect_job.is_none() {
+            self.reconnect_job = Some(ReconnectJob::start(&self.home));
         }
         sync_live(&mut self.state, &self.home, &mut self.live_slot, &self.live_tx);
         for (op, text) in std::mem::take(&mut self.state.pending_live) {
