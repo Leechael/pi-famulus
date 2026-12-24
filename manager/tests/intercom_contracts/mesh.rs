@@ -6054,9 +6054,9 @@ fn mesh_status_says_when_the_root_could_not_renew_an_expired_peer() {
     );
     root.let_pass(61_000);
     let renewed = Instant::now() + TIMEOUT;
-    while !daemon_status(&root)["mesh"]["credentialNotAfter"]
+    while daemon_status(&root)["mesh"]["credentialNotAfter"]
         .as_u64()
-        .is_some_and(|until| until > late_ms)
+        .is_none_or(|until| until <= late_ms)
     {
         assert!(
             Instant::now() < renewed,
