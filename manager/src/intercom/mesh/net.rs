@@ -203,7 +203,8 @@ fn advertised_from(listen: &str, bound: Option<Bound>, local_ips: impl FnOnce() 
         return Vec::new();
     };
     let at = |ip: IpAddr| format_host_port(ip, addr.port());
-    if addr.ip().is_unspecified() {
+    // In its IPv6-mapped form too, 0.0.0.0 is the IPv4 wildcard.
+    if addr.ip().to_canonical().is_unspecified() {
         let taken = |ip: &IpAddr| Bound { addr, takes_v4 }.takes(*ip);
         return local_ips().into_iter().filter(taken).map(at).collect();
     }
@@ -574,6 +575,19 @@ mod tests {
         assert_eq!(told("[fe80::1%3]:7447", "[fe80::1%3]:7447", true), ["[fe80::1]:7447"]);
         // A listener without a port.
         assert!(told("192.168.50.5:0", "192.168.50.5:0", true).is_empty());
+    }
+
+    /// `[::ffff:0.0.0.0]` is the IPv4 wildcard in its IPv6-mapped form. Its
+    /// listener takes IPv4 connections at every address of the machine, and
+    /// is told as one on 0.0.0.0 is.
+    #[test]
+    fn the_mapped_ipv4_wildcard_is_told_as_the_addresses_of_the_machine() {
+        let local = || ["192.168.50.5", "100.86.59.51", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
+        for takes_v4 in [true, false] {
+            let listen = "[::ffff:0.0.0.0]:7447";
+            let told = advertised_from(listen, bound_at(listen, takes_v4), local);
+            assert_eq!(told, ["192.168.50.5:7447", "100.86.59.51:7447"]);
+        }
     }
 
     /// A machine tells the port of its listener for an address of its own
