@@ -9452,6 +9452,160 @@ fn a_machine_that_becomes_the_root_names_its_links_as_the_registry_does() {
     assert_eq!(peer_names(&hub), sorted(&["atlas", "twig"]));
 }
 
+/// A machine that becomes the root while its links are up closes the link
+/// to a device that the registry it was handed revokes. Only the root
+/// knows of a revocation: the machine was linked to the device as one
+/// member is to another.
+#[test]
+fn a_machine_that_becomes_the_root_closes_its_link_to_a_device_the_registry_revokes() {
+    let [root, hub, leaf] = root_hub_and_leaf();
+    let mesh = [&root, &hub, &leaf];
+    // The root has no link to the leaf, and tells no machine of the
+    // revocation: the hub keeps its link to the leaf.
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "leaf"]);
+    assert!(ok, "{stderr}");
+    for fixture in mesh {
+        fixture.let_pass(1_000);
+    }
+    assert_eq!(known_machines(&hub), sorted(&["atlas", "hub", "leaf"]));
+    let before = handshakes(&[&root]);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "{stderr}");
+    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    let left = sorted(&["atlas", "hub"]);
+    within(&mesh, 2_000, "the new root kept its link to a device that its registry revokes", || {
+        known_machines(&hub) == left
+    });
+    let closed = format!("root closed the mesh link of {}: member is revoked", device_fp(&leaf));
+    wait_root_handshake_log(&hub, &closed);
+    // The leaf dials the hub again, and the hub, which is the root now,
+    // refuses it.
+    for fixture in mesh {
+        fixture.let_pass(3_000);
+    }
+    wait_root_handshake_log(&hub, "inbound handshake: Revoked");
+    assert_eq!(known_machines(&hub), left);
+    let status = daemon_status(&leaf);
+    assert!(no_connected_link(&leaf) && status["mesh"]["liveSockets"] == 0, "{status}");
+    // The hub did not start its mesh anew: its link to the machine that
+    // was the root is the one it had.
+    assert_eq!(handshakes(&[&root]), before, "the link between the two was opened again");
+}
+
+/// A machine that becomes the root may be unable to read the registry it
+/// was handed at that moment. It keeps its links then, the one the root
+/// handed its key over among them: the transfer completes and one machine
+/// holds the root key. Its log says that it could not ask the registry,
+/// and calls no device revoked.
+#[test]
+fn a_new_root_that_cannot_read_its_registry_keeps_its_links() {
+    let [root, mut hub, leaf] = root_hub_and_leaf();
+    // While this file exists, the hub fails to read a registry it is handed.
+    let fault = hub.root.join("fail-registry-read");
+    hub.stop();
+    hub.start_with(&[], &[("PI_FAMULUS_MESH_FAIL_REGISTRY_READ", &fault.to_string_lossy())]);
+    let mesh = [&root, &hub, &leaf];
+    let linked = sorted(&["atlas", "hub", "leaf"]);
+    settle(&mesh, "the hub never linked to the other two again", || {
+        known_machines(&hub) == linked && known_machines(&root) == sorted(&["atlas", "hub"])
+    });
+
+    fs::write(&fault, b"").unwrap();
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "the transfer failed: {stderr}");
+    assert!(
+        ready_mesh(&hub).root.is_some() && ready_mesh(&root).root.is_none(),
+        "the root key is not held by the hub alone"
+    );
+    fs::remove_file(&fault).unwrap();
+    for fixture in mesh {
+        fixture.let_pass(1_000);
+    }
+    assert_eq!(known_machines(&hub), linked, "the new root closed a link");
+    wait_root_handshake_log(&hub, "could not ask its registry about the devices it is linked to");
+    let logs = ["serve.log", "manager/manager.log", "manager/daemon.stderr"]
+        .map(|path| fs::read_to_string(hub.root.join(path)).unwrap_or_default())
+        .join("\n");
+    assert!(!logs.contains("root closed the mesh link"), "{logs}");
+}
+
+/// The registry a root hands over calls the root's own device revoked only
+/// when it was written by hand: `mesh revoke` refuses the machine it runs
+/// on. The machine that takes the root over keeps the link the registry
+/// came over all the same, and answers the root on it. It says so in its
+/// log, and closes that link when its registry next changes.
+#[test]
+fn a_new_root_answers_the_root_that_its_registry_revokes() {
+    let [root, hub, leaf] = root_hub_and_leaf();
+    let path = root.root.join("state/mesh/mesh-registry.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    registry["revoked"].as_array_mut().unwrap().push(json!(device_fp(&root)));
+    fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+    root.let_pass(500);
+
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "the transfer failed: {stderr}");
+    assert!(
+        ready_mesh(&hub).root.is_some() && ready_mesh(&root).root.is_none(),
+        "the root key is not held by the hub alone"
+    );
+    let former = device_fp(&root);
+    wait_root_handshake_log(&hub, &format!("the registry revokes {former}, which handed it over with the root key"));
+    assert_eq!(known_machines(&hub), sorted(&["atlas", "hub", "leaf"]));
+
+    let (ok, _, stderr) = run_cli(&hub, &["mesh", "invite"]);
+    assert!(ok, "{stderr}");
+    wait_root_handshake_log(&hub, &format!("root closed the mesh link of {former}: member is revoked"));
+    let mesh = [&root, &hub, &leaf];
+    within(&mesh, 2_000, "the new root kept its link to the device its registry revokes", || no_connected_link(&root));
+    // The two dial each other again, and the hub admits no revoked device.
+    for fixture in mesh {
+        fixture.let_pass(3_000);
+    }
+    assert!(no_connected_link(&root), "{}", daemon_status(&root));
+}
+
+/// A device may be on its way in while the machine becomes the root. The
+/// machine admitted it as one member admits another, without a registry,
+/// and asks the registry it was handed about it as about the devices it is
+/// linked to: the link of the device does not show.
+#[test]
+fn a_device_on_its_way_in_while_a_machine_becomes_the_root_is_held_to_the_registry() {
+    let [root, mut hub, mut leaf] = root_hub_and_leaf();
+    // While the hold file exists, the hub stops between authorizing a
+    // device and showing its link.
+    let hold = hub.root.join("hold-admission");
+    let held = hub.root.join("hold-admission.held");
+    leaf.stop();
+    hub.stop();
+    hub.start_with(&[], &[("PI_FAMULUS_MESH_HOLD_ADMISSION", &hold.to_string_lossy())]);
+    let linked = sorted(&["atlas", "hub"]);
+    settle(&[&root, &hub], "the hub never linked to the root again", || {
+        known_machines(&hub) == linked && known_machines(&root) == linked
+    });
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "revoke", "leaf"]);
+    assert!(ok, "{stderr}");
+    root.let_pass(500);
+
+    // The leaf dials the hub, which is a member and admits it.
+    fs::write(&hold, b"").unwrap();
+    leaf.start();
+    let deadline = Instant::now() + TIMEOUT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "the hub never admitted the leaf");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (ok, _, stderr) = run_cli(&root, &["mesh", "transfer-root", &device_fp(&hub)]);
+    assert!(ok, "{stderr}");
+    assert!(ready_mesh(&hub).root.is_some(), "the hub did not become the root");
+    fs::remove_file(&hold).unwrap();
+
+    let refused = format!("root refused mesh admission of {}: member is revoked", device_fp(&leaf));
+    wait_root_handshake_log(&hub, &refused);
+    assert_eq!(known_machines(&hub), linked);
+}
+
 /// The root goes by its registry for a member it has no link to as well: a
 /// device that is renamed while it is away is listed under its new name.
 #[test]

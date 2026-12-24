@@ -2565,6 +2565,15 @@ fn test_hold(var: &str) {
     }
 }
 
+/// Black-box tests make the daemon fail at a point of its work for as long
+/// as the file that the environment variable `var` names exists.
+/// PI_FAMULUS_MESH_FAIL_REGISTRY_READ fails the reading of the registry that
+/// a machine was handed with the root key.
+#[cfg(feature = "test-clock")]
+fn test_fault(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|path| Path::new(&path).exists())
+}
+
 async fn handle_own_credential(rt: &Shared, v: &Value) {
     if v["v"] != 1 {
         return;
@@ -3296,7 +3305,7 @@ async fn drive_session(
                             let rt_rt = rt.clone();
                             let out_rt = out_tx.clone();
                             endpoint_tasks.spawn(async move {
-                                handle_root_transfer(&rt_rt, &out_rt, v).await;
+                                handle_root_transfer(&rt_rt, &out_rt, peer_id, v).await;
                             });
                             continue;
                         }
@@ -3672,7 +3681,10 @@ fn handle_rpc_reply(rt: &Shared, id: LinkId, generation: u64, reply: Value) {
     }
 }
 
-fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String> {
+/// Take the identity on disk for the one this mesh runs under, with its
+/// links as they are. `asked_by` is the device that handed this machine the
+/// root key, when it became the root that way.
+fn reload_live_identity_from_disk(rt: &Shared, dir: &Path, asked_by: Option<[u8; 32]>) -> Result<(), String> {
     let loaded = match load_mesh(dir) {
         MeshIdentity::Ready(loaded) => *loaded,
         MeshIdentity::Absent => return Err("mesh identity absent after update".into()),
@@ -3687,8 +3699,13 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     let renewal = renewal_due_at(loaded.presentation.as_bytes()).ok();
     let new_local = LocalIdentity::from_loaded(loaded);
     let stamp = identity::mesh_stamp(&rt.cfg.state_dir);
-    let registry = is_root.then(|| RootAuthority::load(dir).ok()).flatten();
+    let registry = is_root.then(|| RootAuthority::load(dir));
+    #[cfg(feature = "test-clock")]
+    let registry = registry.map(|read| {
+        if test_fault("PI_FAMULUS_MESH_FAIL_REGISTRY_READ") { Err(identity::IdentityError::Io) } else { read }
+    });
     let mut state = rt.state.lock().unwrap();
+    let linked = if is_root { linked_devices(&state) } else { Vec::new() };
     if let Some(slot) = state.mesh.live_identity.as_ref() {
         if let Ok(mut guard) = slot.write() {
             *guard = new_local;
@@ -3705,9 +3722,36 @@ fn reload_live_identity_from_disk(rt: &Shared, dir: &Path) -> Result<(), String>
     // The links stay as they are. A machine that has just become the root
     // has named them after the newest credentials it holds, and goes by
     // the registry it was handed from here on.
-    if let Some(root) = registry {
+    if let Some(Ok(root)) = &registry {
         name_devices_from_registry(&mut state, &root.list());
     }
+    drop(state);
+    // That registry may revoke a device this machine is linked to: only the
+    // root knows of a revocation. The link of a device it revokes ends here,
+    // as it does when a root takes a revocation. The link the registry came
+    // over stays whatever the registry says: the answer to the root that
+    // handed it over is still to be written on it. When the registry cannot
+    // be read or asked, every link stays. A revocation that is not acted on
+    // here is acted on when this root next takes a change of its registry.
+    // A device that links from now on is admitted by a root.
+    let mut revoked = Vec::new();
+    let mut unasked = None;
+    for (peer_id, spki) in linked {
+        let asked = registry.as_ref().map(|read| read.as_ref().map_err(|error| *error).and_then(|root| root.is_revoked(&spki)));
+        match asked {
+            Some(Ok(true)) if Some(peer_id) == asked_by => mesh_log(&format!(
+                "the registry revokes {}, which handed it over with the root key: its link stays until the registry next changes",
+                fingerprint(&spki)
+            )),
+            Some(Ok(true)) => revoked.push((peer_id, spki)),
+            Some(Err(error)) => unasked = Some(error),
+            _ => {}
+        }
+    }
+    if let Some(error) = unasked {
+        mesh_log(&format!("the new root could not ask its registry about the devices it is linked to, and keeps their links: {error}"));
+    }
+    end_revoked(rt, revoked);
     Ok(())
 }
 
@@ -3881,7 +3925,7 @@ pub(in crate::intercom) async fn transfer_root(
             let _gate = gate.lock().unwrap();
             identity::demote_root_with_guard(&dir, &transfer_guard, now_ms, DEFAULT_MEMBER_VALIDITY_MS)
                 .map_err(|e| e.to_string())?;
-            reload_live_identity_from_disk(&rt, &dir)
+            reload_live_identity_from_disk(&rt, &dir, None)
         }
     })
     .await
@@ -3910,7 +3954,7 @@ async fn send_root_transfer_ack(
     let _ = enqueue_write(out, Message::Text(ack.to_string().into())).await;
 }
 
-async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, v: Value) {
+async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, from: [u8; 32], v: Value) {
     let rpc_id = v["id"].clone();
     if v["v"] != 1 {
         send_root_transfer_ack(out, rpc_id, false, Some("unsupported root_transfer version")).await;
@@ -3951,7 +3995,7 @@ async fn handle_root_transfer(rt: &Shared, out: &mpsc::Sender<Message>, v: Value
                 DEFAULT_MEMBER_VALIDITY_MS,
             )
             .map_err(|e| e.to_string())?;
-            reload_live_identity_from_disk(&rt, &dir)
+            reload_live_identity_from_disk(&rt, &dir, Some(from))
         }
     })
     .await;
