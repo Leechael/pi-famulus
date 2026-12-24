@@ -4429,6 +4429,324 @@ fn mesh_status_puts_the_unused_addresses_of_a_linked_peer_on_standby() {
     }
 }
 
+/// Where nothing answers.
+const UNANSWERED: &str = "127.0.0.1:1";
+
+/// How often `fixture` has logged a dial of `address` that failed.
+fn failed_dials(fixture: &Fixture, address: &str) -> usize {
+    fixture.manager_log().matches(&format!("intercom mesh: {address}: ")).count()
+}
+
+/// Wait on the wall clock until a mesh dialer of `fixture` sleeps between
+/// two dials: after one that failed, or while its address stands by for a
+/// link. A dial that failed is in the log by then.
+fn wait_dialer_asleep(fixture: &Fixture) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = super::common::clock_request(&fixture.root.join("manager"), json!({"type":"clock_status"}));
+        let asleep = |timer: &Value| timer["label"] == "intercom-mesh-dial";
+        if status["pending"].as_array().is_some_and(|pending| pending.iter().any(asleep)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no mesh dialer went to sleep: {status}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A root and a leaf of its mesh. The leaf lists two addresses for the root
+/// in `mesh.peers`, each with the root's key as `written` gives it: the one
+/// the root answers at, and `UNANSWERED`, which an earlier link went through
+/// and which comes first when `unanswered_first`. The leaf is linked through
+/// the address that answers; the other was dialled when the leaf started,
+/// and its dialer has gone to sleep. Returns the root, the leaf and the
+/// address that answers.
+fn leaf_with_two_pinned_addresses_of_the_root(written: fn(&[u8]) -> String, unanswered_first: bool) -> (Fixture, Fixture, String) {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    // The leaf is a member before it starts. With the credential of its
+    // invite it would get its member credential before its link is up, and
+    // dial every address that is waiting to be retried once more for it.
+    redeem_member(&root, &leaf);
+    let spki = ready_mesh(&root).device.spki().to_vec();
+    recorded_for(&leaf, &fingerprint(&spki), "atlas", UNANSWERED);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let answered = wait_listening(&root);
+    let key = written(&spki);
+    let listed = if unanswered_first { [UNANSWERED, answered.as_str()] } else { [answered.as_str(), UNANSWERED] };
+    let peers: String = listed.iter().map(|address| format!("[[mesh.peers]]\naddress = '{address}'\nkey = '{key}'\n")).collect();
+    configure_mesh(&leaf, &format!("[mesh]\nlisten = '127.0.0.1:0'\n{peers}"));
+    leaf.start();
+    wait_status_rows(&leaf, "the leaf never linked to the root", |rows| {
+        rows.iter().any(|row| row["address"] == answered.as_str() && row["state"] == "connected-outbound")
+    });
+    wait_dialer_asleep(&leaf);
+    (root, leaf, answered)
+}
+
+/// A key in `mesh.peers` names one device, however it is written. While the
+/// leaf is linked to the root through one of the two addresses it lists for
+/// it, the other stands by: it is not dialled. `mesh status` lists the root
+/// once, under the name it goes by, also after it has been renamed.
+fn a_pinned_address_stands_by_while_its_device_is_linked(written: fn(&[u8]) -> String) {
+    let (root, leaf, answered) = leaf_with_two_pinned_addresses_of_the_root(written, false);
+    let state_of = |rows: &[Value], address: &str| {
+        let row = rows.iter().find(|row| row["address"] == address);
+        row.and_then(|row| row["state"].as_str()).unwrap_or("-").to_string()
+    };
+    // The dial that failed when the leaf started is in the log. One that
+    // fails is tried again after about a second, then two, then four.
+    let dialled = failed_dials(&leaf, UNANSWERED);
+    assert!(dialled > 0, "the log does not show the dial that failed before the link was up:\n{}", leaf.manager_log());
+    leaf.let_pass(10_000);
+    let rows = mesh_status_rows(&leaf);
+    let again = failed_dials(&leaf, UNANSWERED) - dialled;
+    assert!(
+        state_of(&rows, UNANSWERED) == "standby" && again == 0,
+        "the root is linked, and its other address was dialled {again} more times: {rows:?}"
+    );
+    assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+    let one_device = |name: &str| {
+        let text = mesh_status_text(&leaf);
+        let section = peers_section(&text);
+        assert_eq!(section[0], "peers:    1 device, 1 connected", "{text}");
+        assert!(section.len() == 2 && section[1].split_whitespace().next() == Some(name), "{text}");
+    };
+    one_device("atlas");
+
+    // A credential only replaces an earlier one: let the root's clock move
+    // past the moment it was given its own.
+    root.let_pass(1_000);
+    mesh_rename(&root, &["omega"]);
+    // The two link again after the rename, and either may be the one that
+    // dials: the link is on the row of the first address all the same.
+    let standing_by = |rows: &[Value]| {
+        rows.len() == 2 && state_of(rows, &answered).starts_with("connected") && state_of(rows, UNANSWERED) == "standby"
+    };
+    settle(&[&root, &leaf], "the leaf kept the former name of the root", || {
+        known_machines(&leaf) == sorted(&["leaf", "omega"]) && standing_by(&mesh_status_rows(&leaf))
+    });
+    let rows = mesh_status_rows(&leaf);
+    assert!(rows.iter().all(|row| row["name"] == "omega"), "a row kept the former name: {rows:?}");
+    one_device("omega");
+}
+
+#[test]
+fn a_pinned_address_stands_by_for_a_key_written_as_a_fingerprint() {
+    a_pinned_address_stands_by_while_its_device_is_linked(fingerprint);
+}
+
+#[test]
+fn a_pinned_address_stands_by_for_a_key_written_as_a_fingerprint_in_capitals() {
+    a_pinned_address_stands_by_while_its_device_is_linked(|spki| fingerprint(spki).to_uppercase());
+}
+
+#[test]
+fn a_pinned_address_stands_by_for_a_key_written_as_the_public_key() {
+    a_pinned_address_stands_by_while_its_device_is_linked(hex);
+}
+
+/// How it is today, and not how it should be. A pinned address that is
+/// listed before the one its device is linked through has no row while that
+/// link is up, where it should have one that says `standby`: its row is
+/// folded into the row of the link. It is not dialled either way. Change
+/// this test when the address keeps its row.
+#[test]
+fn today_a_pinned_address_listed_before_the_one_in_use_is_not_dialled_and_has_no_row() {
+    let (_root, leaf, answered) = leaf_with_two_pinned_addresses_of_the_root(|spki| fingerprint(spki).to_uppercase(), true);
+    let dialled = failed_dials(&leaf, UNANSWERED);
+    assert!(dialled > 0, "the log does not show the dial that failed before the link was up:\n{}", leaf.manager_log());
+    leaf.let_pass(10_000);
+    let rows = mesh_status_rows(&leaf);
+    let again = failed_dials(&leaf, UNANSWERED) - dialled;
+    assert_eq!(again, 0, "the root is linked, and its other address was dialled again: {rows:?}");
+    assert!(
+        rows.len() == 1 && rows[0]["address"] == answered.as_str() && rows[0]["state"] == "connected-outbound",
+        "{rows:?}"
+    );
+    assert_eq!(peers_section(&mesh_status_text(&leaf))[0], "peers:    1 device, 1 connected");
+}
+
+/// Every version has written a fingerprint to the peer book in small
+/// letters. A file that was edited by hand may hold it in capitals: the
+/// addresses it lists are those of the same device all the same, and are not
+/// dialled while that device is linked. The file is read as it is, and not
+/// written for it.
+#[test]
+fn a_fingerprint_in_capitals_in_a_peer_book_edited_by_hand_names_the_same_device() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "rooty");
+    join_from(&root, &leaf, "leaf");
+    let root_fp = fingerprint(ready_mesh(&root).device.spki());
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:1");
+    recorded_for(&leaf, &root_fp, "rooty", "127.0.0.1:2");
+    let book = leaf.root.join("state/mesh/mesh-peers.json");
+    let edited = fs::read_to_string(&book).unwrap().replace(&root_fp, &root_fp.to_uppercase());
+    assert!(edited.contains(&root_fp.to_uppercase()), "{edited}");
+    fs::write(&book, &edited).unwrap();
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let addr = wait_listening(&leaf);
+    wait_status_rows(&leaf, "the addresses in the peer book were not dialled", |rows| {
+        rows.len() == 2 && rows.iter().all(|row| row["state"] == "backoff")
+    });
+    assert_eq!(fs::read_to_string(&book).unwrap(), edited, "the peer book was written when it was read");
+    // The root dials the leaf, so the link is not one the leaf made.
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\n"),
+    );
+    root.start();
+    wait_peer_state(&leaf, "connected");
+    let rows = wait_status_rows(&leaf, "an address the peer book lists for the linked device is still dialled", |rows| {
+        let states: Vec<&str> = rows.iter().filter_map(|row| row["state"].as_str()).collect();
+        states.iter().filter(|state| state.starts_with("connected")).count() == 1
+            && states.iter().all(|state| state.starts_with("connected") || *state == "standby")
+    });
+    assert!(rows.len() >= 2 && rows.iter().all(|row| row["fingerprint"] == root_fp.as_str()), "{rows:?}");
+    assert!(rows.iter().all(|row| row.get("reason").is_none() && row.get("retry_at_ms").is_none()), "{rows:?}");
+    let text = mesh_status_text(&leaf);
+    assert_eq!(peers_section(&text)[0], "peers:    1 device, 1 connected", "{text}");
+}
+
+/// An entry of `mesh.peers` whose key is this machine's own is left out,
+/// however the key is written, and the log says so. Its address is then not
+/// dialled without a pin: here the peer book has it from a LAN beacon, for
+/// no device, and another device answers there.
+#[test]
+fn an_address_with_this_machines_own_key_is_not_dialled_without_a_pin() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    seen_on_lan(&leaf, &addr);
+    let spki = ready_mesh(&leaf).device.spki().to_vec();
+    let fp = fingerprint(&spki);
+    for key in [fp.clone(), fp.to_uppercase(), hex(&spki), hex(&spki).to_uppercase()] {
+        configure_mesh(
+            &leaf,
+            &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{key}'\n"),
+        );
+        leaf.start();
+        wait_listening(&leaf);
+        // A dial starts with the mesh: one that was made is over by now.
+        leaf.let_pass(3_000);
+        let rows = mesh_status_rows(&leaf);
+        assert!(rows.is_empty(), "{key}: {rows:?}");
+        for fixture in [&root, &leaf] {
+            let mesh = &daemon_status(fixture)["mesh"];
+            assert!(mesh["meshLinks"] == 0 && mesh["handshakes"] == 0, "{key}: {mesh}");
+        }
+        leaf.stop();
+    }
+    let said = format!("intercom mesh: {addr}: its key in mesh.peers is this machine's own");
+    assert_eq!(leaf.manager_log().matches(&said).count(), 4, "once for each start:\n{}", leaf.manager_log());
+}
+
+/// The same entry where the peer book records a device at the address, as
+/// the invite of that device leaves it: the address is dialled for that
+/// device and pinned to it, and the entry of the configuration has no part
+/// in it. The log says that the entry is left out.
+#[test]
+fn an_address_with_this_machines_own_key_is_dialled_for_the_device_recorded_there() {
+    use pi_famulus::intercom::mesh::handshake::HandshakeError;
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    let other = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    join_from(&root, &other, "other");
+    redeem_member(&root, &leaf);
+    configure_mesh(&root, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    root.start();
+    let addr = wait_listening(&root);
+    let own = hex(ready_mesh(&leaf).device.spki());
+    configure_mesh(
+        &leaf,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{addr}'\nkey = '{own}'\n"),
+    );
+    let book = leaf.root.join("state/mesh/mesh-peers.json");
+    let said = format!("intercom mesh: {addr}: its key in mesh.peers is this machine's own");
+
+    // The peer book has another member at the address: the root answers
+    // there, and the dial is refused.
+    recorded_for(&leaf, &device_fp(&other), "other", &addr);
+    leaf.start();
+    let rows = wait_status_rows(&leaf, "the address was not dialled for the device recorded there", |rows| {
+        rows.len() == 1 && rows[0]["state"] == "backoff"
+    });
+    assert_eq!(rows[0]["reason"], format!("{:?}", HandshakeError::UnexpectedPeer).as_str(), "{}", rows[0]);
+    assert_eq!(rows[0]["fingerprint"], device_fp(&other).as_str(), "{}", rows[0]);
+    assert!(no_connected_link(&root) && no_connected_link(&leaf));
+    assert_eq!(leaf.manager_log().matches(&said).count(), 1, "{}", leaf.manager_log());
+    leaf.stop();
+
+    // The peer book has the root at the address: the leaf links to it.
+    fs::remove_file(&book).unwrap();
+    recorded_for(&leaf, &device_fp(&root), "atlas", &addr);
+    leaf.start();
+    let rows = wait_status_rows(&leaf, "the leaf never linked to the device recorded at the address", |rows| {
+        rows.len() == 1 && rows[0]["state"] == "connected-outbound"
+    });
+    assert!(rows[0]["fingerprint"] == device_fp(&root).as_str() && rows[0]["name"] == "atlas", "{}", rows[0]);
+    assert_eq!(leaf.manager_log().matches(&said).count(), 2, "{}", leaf.manager_log());
+}
+
+/// A peer book that was edited by hand holds the public key of a device
+/// where its fingerprint belongs. When the device links, what is recorded of
+/// it goes into that record: it has one record, and `mesh status` shows the
+/// address its link comes from.
+#[test]
+fn a_device_recorded_by_its_public_key_has_one_record_after_it_links() {
+    let mut root = Fixture::new();
+    let mut leaf = Fixture::new();
+    provision_root(&root, "atlas");
+    join_from(&root, &leaf, "leaf");
+    redeem_member(&root, &leaf);
+    let spki = ready_mesh(&root).device.spki().to_vec();
+    let path = leaf.root.join("state/mesh/mesh-peers.json");
+    let edited = json!({"version":1,"peers":[{
+        "fingerprint":hex(&spki),
+        "name":"atlas",
+        "addresses":[{"addr":"127.0.0.1:1","source":"handshake","lastSeenMs":1}],
+    }]});
+    fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+    configure_mesh(&leaf, "[mesh]\nlisten = '127.0.0.1:0'\n");
+    leaf.start();
+    let at_leaf = wait_listening(&leaf);
+    // Time passes: what is recorded from now on is newer than what the
+    // file held.
+    leaf.let_pass(1_000);
+    // The root dials the leaf, and tells it where it listens.
+    configure_mesh(
+        &root,
+        &format!("[mesh]\nlisten = '127.0.0.1:0'\n[[mesh.peers]]\naddress = '{at_leaf}'\n"),
+    );
+    root.start();
+    let at_root = wait_listening(&root);
+    let linked = |row: &&Value| row["state"] == "connected-inbound";
+    let rows = wait_status_rows(&leaf, "the link does not show the address it comes from", |rows| {
+        rows.iter().find(linked).is_some_and(|row| row["remote_ip"] == "127.0.0.1")
+            && rows.iter().any(|row| row["all_addrs"].as_array().is_some_and(|all| all.iter().any(|a| a["addr"] == at_root.as_str())))
+    });
+    let book: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let records = book["peers"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{book}");
+    assert_eq!(records[0]["fingerprint"], fingerprint(&spki).as_str(), "{book}");
+    assert_eq!(records[0]["lastIp"], "127.0.0.1", "{book}");
+    let text = mesh_status_text(&leaf);
+    let section = peers_section(&text);
+    assert_eq!(section[0], "peers:    1 device, 1 connected", "{text}");
+    assert!(section[1].contains("connected-inbound") && section[1].split_whitespace().any(|word| word == at_root), "{text}\n{rows:?}");
+}
+
 /// What the root's `mesh status` shows for the one address it dials, once
 /// that row has stopped saying `connecting`: the JSON row and the text line.
 fn settled_row(root: &Fixture, addr: &str) -> (Value, String) {

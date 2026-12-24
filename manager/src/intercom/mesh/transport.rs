@@ -358,6 +358,14 @@ async fn run(rt: Shared, local: Arc<LocalIdentity>, work: &Arc<MeshWork>) {
         .map(|mesh| mesh.peers.clone())
         .unwrap_or_default();
     let own_fp = fingerprint(local.device_spki());
+    // An entry whose key is this machine's own is left out. Nothing else
+    // tells the user why its address has no row, or one of another device.
+    for peer in static_peers.iter().filter(|peer| super::peers::device_fingerprint(&peer.key) == own_fp) {
+        mesh_log(&format!(
+            "{}: its key in mesh.peers is this machine's own, so the entry is left out; the address is dialled only for a device that the peer book records there",
+            peer.address
+        ));
+    }
     let book = super::peers::load_peers(&rt.cfg.state_dir);
     let initial_targets = super::peers::merged_dial_targets(&static_peers, &book, &own_fp);
     let registered = registered_names(local.identity_dir());
@@ -1539,23 +1547,12 @@ async fn admit(
     let id = LinkId::Mesh(peer_id);
     let fp = fingerprint(&peer_spki);
     let direction = admitted.direction;
-    let pinned = configured_address
-        .as_ref()
-        .and_then(|address| {
-            rt.cfg.mesh.as_ref().and_then(|mesh| {
-                mesh.peers
-                    .iter()
-                    .find(|peer| &peer.address == address)
-                    .map(|peer| !peer.key.is_empty())
-            })
-        })
-        .unwrap_or_else(|| {
-            rt.cfg.mesh.as_ref().is_some_and(|mesh| {
-                mesh.peers.iter().any(|peer| {
-                    pin_bytes(&peer.key).is_some_and(|key| pinned_equals(&key, &peer_spki))
-                })
-            })
-        });
+    let pinned = pinned_by_configuration(
+        rt.cfg.mesh.as_ref().map_or(&[], |mesh| mesh.peers.as_slice()),
+        configured_address.as_deref(),
+        &fingerprint(local.device_spki()),
+        &peer_spki,
+    );
     let mut reject = false;
     let generation = {
         let mut state = rt.state.lock().unwrap();
@@ -1688,6 +1685,19 @@ async fn admit(
     }
     let lived_ms = rt.clock.now_ms().saturating_sub(started);
     AdmitEnd::Kept { lived_ms }
+}
+
+/// Whether the configuration pins the device of a link: by the key of the
+/// entry for the address that was dialled, or else by the key of any entry
+/// that names the device. An entry whose key is this machine's own is left
+/// out when the addresses to dial are put together. It is not what its
+/// address was dialled for, and pins nothing.
+fn pinned_by_configuration(peers: &[MeshPeer], dialled: Option<&str>, own_fp: &str, peer_spki: &[u8]) -> bool {
+    let own = |peer: &MeshPeer| super::peers::device_fingerprint(&peer.key) == own_fp;
+    match dialled.and_then(|address| peers.iter().find(|peer| peer.address == address && !own(peer))) {
+        Some(entry) => !entry.key.is_empty(),
+        None => peers.iter().any(|peer| pin_bytes(&peer.key).is_some_and(|key| pinned_equals(&key, peer_spki))),
+    }
 }
 
 fn pinned_equals(expected: &[u8], peer_spki: &[u8]) -> bool {
@@ -4773,6 +4783,29 @@ mod tests {
             assert!(shown.retry_at_ms.is_some(), "and when it is tried again: {shown:?}");
         }
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// An entry of `mesh.peers` whose key is this machine's own is left out,
+    /// and its address may be dialled for a device that the peer book
+    /// records there. The entry does not make that link a pinned one.
+    #[test]
+    fn an_entry_with_this_machines_own_key_pins_no_link_to_its_address() {
+        let spki = |byte: &str| format!("302a300506032b6570032100{}", byte.repeat(32));
+        let (own, castle) = (spki("6b"), spki("5a"));
+        let fp = |spki: &str| super::fingerprint(&super::decode_hex(spki).unwrap());
+        let at = |key: &str| vec![crate::intercom::config::MeshPeer { address: "10.0.0.1:7447".into(), key: key.into() }];
+        let pinned = |key: &str, dialled: Option<&str>| {
+            super::pinned_by_configuration(&at(key), dialled, &fp(&own), &super::decode_hex(&castle).unwrap())
+        };
+        for key in [fp(&own), fp(&own).to_uppercase(), own.clone(), own.to_uppercase()] {
+            assert!(!pinned(&key, Some("10.0.0.1:7447")), "{key}");
+        }
+        // The key of the device that answered pins the link, to the address
+        // of its entry and to any other; an entry without a key pins none.
+        for key in [fp(&castle), castle.to_uppercase()] {
+            assert!(pinned(&key, Some("10.0.0.1:7447")) && pinned(&key, Some("10.0.0.2:7447")) && pinned(&key, None), "{key}");
+        }
+        assert!(!pinned("", Some("10.0.0.1:7447")) && !pinned("", None));
     }
 
     #[tokio::test]
