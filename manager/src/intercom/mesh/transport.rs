@@ -5018,6 +5018,31 @@ mod held {
                 .unwrap();
         }
 
+        /// Whether the work has got to the point once all that can run has
+        /// run. Tokio's clock is stopped for the wait, so the wait ends as
+        /// soon as the work is there, or else when nothing is left to run,
+        /// and not after a time: work that can get to the point is seen
+        /// there in whatever order the tasks ran. Not for a test that
+        /// stops that clock itself, and not before `reached`, which a
+        /// point seen here has no more to tell.
+        pub(super) async fn reached_once_all_else_has_run(&mut self) -> bool {
+            tokio::time::pause();
+            let wait = std::time::Duration::from_millis(1);
+            let reached = tokio::time::timeout(wait, &mut self.reached).await;
+            tokio::time::resume();
+            reached.is_ok()
+        }
+
+        /// Wait until the work that stays at the point is dropped there, as
+        /// the worker of a connection is some time after the connection
+        /// ended. What the work held is dropped with it, before this
+        /// returns to a test on one thread.
+        pub(super) async fn dropped(&mut self) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.go_on.closed())
+                .await
+                .expect("the work that a test holds at a point was never dropped");
+        }
+
         pub(super) fn release(self) {
             let _ = self.go_on.send(());
         }
@@ -7645,9 +7670,10 @@ mod tests {
         bodies
     }
 
-    /// Wait until the connection has read all it was fed so far. It answers
-    /// this ping after that, and the test runs again only after the work the
-    /// connection started for what it read has run as far as it goes.
+    /// Wait until the connection has read all it was fed so far: it answers
+    /// this ping after that. What it does with a frame as it reads it is
+    /// done by then, such as putting a send or a receipt in its lane. Work
+    /// it left to a worker or a task of its own may not have run.
     async fn read_so_far(
         feed: &tokio::sync::mpsc::UnboundedSender<super::Message>,
         out: &mut tokio::sync::mpsc::Receiver<super::Message>,
@@ -7676,13 +7702,23 @@ mod tests {
         let mut session = add_session(&rt, "pi/target");
         let (feed, incoming) = frame_feed();
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
-        // The first send stops short of the queue of its target.
+        // The first send stops short of the queue of its target. So would
+        // the second, if it got that far.
         let mut first = super::held::hold("send first");
+        let mut second = super::held::hold("send second");
         feed.send(device_send(&rt, "first", "pi/target")).unwrap();
         first.reached().await;
         feed.send(device_send(&rt, "second", "pi/target")).unwrap();
         read_so_far(&feed, &mut out, "after second").await;
+        // The second is read, and goes no further while the first is on
+        // its way.
+        assert!(
+            !second.reached_once_all_else_has_run().await,
+            "a send got as far as the queue of its target ahead of one read before it"
+        );
         first.release();
+        second.reached().await;
+        second.release();
         assert_eq!(given(&mut session, 2).await, ["first", "second"]);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
@@ -7697,6 +7733,7 @@ mod tests {
         let (feed, incoming) = frame_feed();
         let (task, mut out) = drive_test_socket(&rt, local, new_work(&rt), incoming);
         let mut first = super::held::hold("send one-a");
+        let mut later = super::held::hold("send one-b");
         feed.send(device_send(&rt, "one-a", "pi/one")).unwrap();
         first.reached().await;
         for (name, to) in [
@@ -7707,7 +7744,15 @@ mod tests {
             feed.send(device_send(&rt, name, to)).unwrap();
         }
         read_so_far(&feed, &mut out, "after two-b").await;
+        // The session's second send is read, and goes no further while its
+        // first is on its way.
+        assert!(
+            !later.reached_once_all_else_has_run().await,
+            "a send got as far as the queue of its target ahead of one read before it"
+        );
         first.release();
+        later.reached().await;
+        later.release();
         assert_eq!(given(&mut one, 2).await, ["one-a", "one-b"]);
         assert_eq!(given(&mut two, 2).await, ["two-a", "two-b"]);
         task.abort();
@@ -8361,6 +8406,13 @@ mod tests {
         read_so_far(&feed, &mut out, "after the receipts").await;
         feed.send(super::Message::Close(None)).unwrap();
         task.await.unwrap();
+        // The worker is dropped after its connection, and what it held is
+        // counted then.
+        first.dropped().await;
+        assert_eq!(
+            rt.state.lock().unwrap().mesh.report()["receiptsDropped"],
+            dropped_receipts(&[("connectionEnded", 5)])
+        );
         assert_eq!(
             reported_dropped_receipts(&rt).await,
             dropped_receipts(&[("connectionEnded", 5)])
@@ -8370,7 +8422,6 @@ mod tests {
             "accepted",
             "a receipt of the ended connection was passed on"
         );
-        first.release();
         std::fs::remove_dir_all(temp).unwrap();
     }
 
