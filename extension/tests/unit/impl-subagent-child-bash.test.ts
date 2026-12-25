@@ -167,4 +167,46 @@ describe("child bash, command killed", () => {
     const tool = createChildBashTool(makeDeps(killed({ signal: "SIGKILL" })));
     await expect(tool.execute("tc", { command: "./slow.sh" }, undefined, undefined, ctx)).rejects.toThrow(/killed \(SIGKILL\)/);
   });
+
+  it("does not charge load-queue time against the execution timeout", async () => {
+    let now = 0;
+    const clock = {
+      now: () => now,
+      sleep: async () => {},
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+    };
+    let waits = 0;
+    const client = fakeClient({
+      start: vi.fn(async () => ({ task_id: "sh_queued1", pid: 0 })),
+      wait: vi.fn(async () => {
+        waits++;
+        if (waits <= 2) {
+          // 10s spent queued exceeds the 5s execution timeout, but must NOT time out.
+          now += 5_000;
+          return { done: false, queued: true };
+        }
+        if (waits === 3) {
+          // Admitted and running now: timeout clock starts here.
+          now += 1_000;
+          return { done: false, queued: false };
+        }
+        now += 2_000;
+        return { done: true, exit_code: 0 };
+      }),
+      output: vi.fn(async () => ({
+        chunk: "done\n",
+        next_cursor: 5,
+        status: "completed",
+        exit_code: 0,
+        total_size: 5,
+      })),
+    });
+    const tool = createChildBashTool({ ...makeDeps(client), clock });
+    const res = await tool.execute("tc", { command: "echo done", timeout: 5 }, undefined, undefined, ctx);
+    expect(res.content[0]).toMatchObject({ text: "done\n" });
+    expect(client.stop).not.toHaveBeenCalled();
+  });
 });

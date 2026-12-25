@@ -71,6 +71,7 @@ export interface StartResponse {
 export interface WaitResponse {
   done: boolean;
   exit_code?: number | null;
+  queued?: boolean;
 }
 
 export interface OutputResponse {

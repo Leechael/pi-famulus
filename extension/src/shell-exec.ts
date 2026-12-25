@@ -63,7 +63,7 @@ export async function waitForShell(client: ManagerClient, taskId: string, budget
   if (!result.done || result.exit_code != null) return result;
 
   const probe = await client.output(taskId, 0, 1);
-  if (probe.status === "running") return { done: false };
+  if (probe.status === "running") return { done: false, ...(result.queued ? { queued: true } : {}) };
   // The process may have exited between the premature wait and this probe.
   return { done: true, exit_code: probe.exit_code };
 }

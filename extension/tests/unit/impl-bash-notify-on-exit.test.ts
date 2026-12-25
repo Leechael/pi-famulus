@@ -91,4 +91,27 @@ describe("parent bash markNotifyOnExit", () => {
     await tool.execute("tc", { command: "make long-build" }, undefined, undefined, ctx);
     expect(deps.markNotifyOnExit).toHaveBeenCalledWith("sh_parent01");
   });
+
+  it("emits a queued(load) progress update and notice when a foreground command is load-queued", async () => {
+    const client = fakeClient({
+      start: vi.fn(async () => ({ task_id: "sh_parent01", pid: 0 })),
+      wait: vi.fn(async () => ({ done: false, queued: true })),
+    });
+    const deps = makeDeps(client);
+    const onUpdate = vi.fn();
+    const tool = createBashOverride(deps);
+    const result = await tool.execute("tc", { command: "cargo test" }, undefined, onUpdate, ctx);
+    expect(onUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: [expect.objectContaining({ text: expect.stringContaining("queued(load)") })],
+      }),
+    );
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining("queued(load)"),
+    });
+    expect(deps.trackTask).toHaveBeenLastCalledWith(
+      "sh_parent01",
+      expect.objectContaining({ queued: true }),
+    );
+  });
 });

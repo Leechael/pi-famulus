@@ -382,10 +382,22 @@ export function createBashOverride(
         deps.markNotifyOnExit(start.task_id);
         return {
           content: [
-            { type: "text", text: formatBackgroundNotice(start.task_id, input.command, outputPath) },
+            {
+              type: "text",
+              text: formatBackgroundNotice(start.task_id, input.command, outputPath, {
+                queued: start.pid === 0,
+              }),
+            },
           ],
           details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
         };
+      }
+
+      if (start.pid === 0) {
+        onUpdate?.({
+          content: [{ type: "text", text: `Task ${start.task_id} is queued(load) — waiting for load to drop…` }],
+          details: { fullOutputPath: outputPath, task_id: start.task_id },
+        });
       }
 
       // Foreground: wait up to the budget, then move to background.
@@ -415,10 +427,23 @@ export function createBashOverride(
       }
 
       if (!waitResult.done) {
+        const stillQueued = waitResult.queued === true;
+        deps.trackTask(start.task_id, {
+          kind: "shell",
+          command: input.command,
+          cwd: ctx.cwd,
+          queued: stillQueued,
+          nice: start.nice,
+        });
         deps.markNotifyOnExit(start.task_id);
         return {
           content: [
-            { type: "text", text: formatBackgroundNotice(start.task_id, input.command, outputPath) },
+            {
+              type: "text",
+              text: formatBackgroundNotice(start.task_id, input.command, outputPath, {
+                queued: stillQueued,
+              }),
+            },
           ],
           details: { fullOutputPath: outputPath, backgrounded: true, task_id: start.task_id },
         };

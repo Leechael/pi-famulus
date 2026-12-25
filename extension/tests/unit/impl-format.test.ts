@@ -145,6 +145,11 @@ describe("formatBackgroundNotice", () => {
     // Missing from a live index: pruned or not yet re-listed — claim neither state.
     expect(backgroundRowText("sh_1", undefined, 0, true)).toEqual({ glyph: "·", color: "dim", text: "sh_1 · status in /tasks" });
     expect(backgroundRowText("sh_1", { status: "running", startedAt: 0 }, 5_000).glyph).toBe("●");
+    expect(backgroundRowText("sh_1", { status: "running", startedAt: 0, queued: true }, 5_000)).toMatchObject({
+      glyph: "●",
+      text: "sh_1 queued(load) · /tasks",
+    });
+    expect(formatBackgroundNotice("sh_1", "npm run build", "/tmp/out.log", { queued: true })).toContain("queued(load)");
     expect(backgroundRowText("sh_1", { status: "completed", exitCode: 0, startedAt: 0, endedAt: 14_000 }, 20_000)).toEqual({
       glyph: "✓",
       color: "success",

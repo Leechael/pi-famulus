@@ -195,15 +195,18 @@ export function formatBackgroundNotice(
   taskId: string,
   command: string,
   outputPath: string,
+  opts?: { queued?: boolean },
 ): string {
   // Model-facing. The transcript row is drawn by the bash tool's renderResult.
-  return fill("tools.bash.result.backgrounded", { command: displayCommand(command), taskId, outputPath });
+  const base = fill("tools.bash.result.backgrounded", { command: displayCommand(command), taskId, outputPath });
+  if (!opts?.queued) return base;
+  return `${base}\n\nStatus: queued(load) — waiting for load to drop before starting.`;
 }
 
 /** Transcript row for a backgrounded command (UI only; never sent to the model). */
 export function backgroundRowText(
   taskId: string,
-  item: { status: string; exitCode?: number | null; startedAt: number; endedAt?: number } | undefined,
+  item: { status: string; exitCode?: number | null; startedAt: number; endedAt?: number; queued?: boolean } | undefined,
   now: number,
   indexed = false,
 ): { glyph: string; color: string; text: string } {
@@ -212,7 +215,8 @@ export function backgroundRowText(
   if (!item && indexed) return { glyph: "·", color: "dim", text: `${taskId} · status in /tasks` };
   if (!item || item.status === "running" || item.status === "pending") {
     const { glyph, color } = statusGlyph(item?.status ?? "running");
-    return { glyph, color, text: `${taskId} running in background · /tasks` };
+    const label = item?.queued ? "queued(load)" : "running in background";
+    return { glyph, color, text: `${taskId} ${label} · /tasks` };
   }
   const dur = formatDuration((item.endedAt ?? now) - item.startedAt);
   const exit = item.exitCode === null || item.exitCode === undefined ? "" : ` · exit ${item.exitCode}`;
