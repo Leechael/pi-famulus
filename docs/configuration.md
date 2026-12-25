@@ -55,7 +55,8 @@ The daemon reads these keys from the same file:
 | `hosted.parentDisconnectGraceMs` | `0` | How long a crashed parent may stay gone before running hosted children are aborted (ms). `0` aborts immediately. A same-session Hello cancels the abort. |
 | `logMaxBytes` | `16777216` (16 MiB) | Rotate `manager.log` and daemon `events.jsonl` when a file reaches this many bytes. `0` disables rotation. |
 | `logMaxFiles` | `4` | How many log files to keep, including the current one (`manager.log`, `manager.log.1`, …). |
-| `maxLoad` | auto (CPU count) | Host load cap for shell queueing. Change with `pi-famulus config set max-load`; see [global capacity](global-capacity.md). |
+| `maxLoad` | auto (CPU count) | Host/managed load cap for shell queueing. Change with `pi-famulus config set max-load`; see [global capacity](global-capacity.md). |
+| `loadPolicy` | `"hybrid"` | Shell load scheduling policy (`"hybrid"`, `"managed"`, `"host"`). Change with `pi-famulus config set load-policy`; see [global capacity](global-capacity.md). |
 
 The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to 24h and is reported by `pi-famulus doctor`.
 

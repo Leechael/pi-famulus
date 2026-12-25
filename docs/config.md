@@ -23,7 +23,8 @@ Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to th
 | `maxWarmAgents` | `4` | Daemon | Maximum number of warm hosted agents. |
 | `goneSessionRetention` | `"24h"` | Daemon | Retention for files belonging to disconnected sessions. |
 | `finishedTaskRetention` | `"24h"` | Daemon | Retention for finished task records and output. |
-| `maxLoad` | `auto` (CPU count) | Daemon | Host load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |
+| `maxLoad` | `auto` (CPU count) | Daemon | Host/managed load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |
+| `loadPolicy` | `"hybrid"` | Daemon | Shell load scheduling policy: `"hybrid"` (managed + host with floor), `"managed"` (managed tasks only), or `"host"`. |
 
 Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`.
 
