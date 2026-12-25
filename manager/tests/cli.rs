@@ -135,6 +135,27 @@ fn max_load_round_trips_auto_off_and_float() {
     assert_eq!(config["unrelated"], true);
     let bad = run_with_home(&home, &["config", "set", "max-load", "-1"]);
     assert!(!bad.status.success());
+
+    let get_policy = run_with_home(&home, &["config", "get", "load-policy"]);
+    assert!(
+        get_policy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&get_policy.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&get_policy.stdout).trim(), "hybrid");
+    for policy in ["managed", "host", "hybrid"] {
+        let set = run_with_home(&home, &["config", "set", "load-policy", policy]);
+        assert!(
+            set.status.success(),
+            "{policy}: {}",
+            String::from_utf8_lossy(&set.stderr)
+        );
+        let get = run_with_home(&home, &["config", "get", "load-policy"]);
+        assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), policy);
+    }
+    let bad_policy = run_with_home(&home, &["config", "set", "load-policy", "invalid"]);
+    assert!(!bad_policy.status.success());
+
     let unknown = run_with_home(&home, &["config", "get", "max-does-not-exist"]);
     assert!(!unknown.status.success());
     let _ = std::fs::remove_dir_all(home);

@@ -83,7 +83,8 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: "Manager daemon",
     applies: LIVE,
     specs: [
-      { path: ["maxLoad"], kind: "text", default: "auto", description: "Host load cap for shell queueing: positive number, auto (CPU count), or off.", applies: LIVE },
+      { path: ["maxLoad"], kind: "text", default: "auto", description: "Host/managed load cap for shell queueing: positive number, auto (CPU count), or off.", applies: LIVE },
+      { path: ["loadPolicy"], kind: "enum", values: ["hybrid", "managed", "host"], default: "hybrid", description: "Shell load scheduling policy: hybrid (managed + host with floor), managed (own tasks only), or host.", applies: LIVE },
       int(["maxWarmAgents"], "4", "Maximum warm hosted agents."),
       { path: ["goneSessionRetention"], kind: "duration", default: "24h", description: "How long files of disconnected sessions are kept (30m, 24h, 7d, 0s).", applies: RESTART },
       { path: ["finishedTaskRetention"], kind: "duration", default: "24h", description: "How long finished task records and output are kept.", applies: RESTART },

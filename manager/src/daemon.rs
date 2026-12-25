@@ -184,11 +184,12 @@ pub struct DaemonState {
     /// Recent `start` request keys ("<session>\0<key>", task id), oldest
     /// first: a retried start returns the task it already started.
     pub start_keys: std::collections::VecDeque<(String, String)>,
-    /// Shells waiting for host load to drop below maxLoad.
+    /// Shells waiting for load to drop below maxLoad.
     pub load_queue: std::collections::VecDeque<QueuedShell>,
-    /// Spawn timestamps contributing decaying virtual load.
-    pub load_virtual: Vec<u64>,
-    /// Wakes the load-scheduler loop when a shell exits or maxLoad changes.
+    /// Latest smoothed real host CPU busy cores from OS counters.
+    pub host_cpu_cores: Option<f64>,
+    /// Wakes the load-scheduler loop when a shell exits, CPU samples refresh,
+    /// or load config changes.
     pub load_notify: Arc<Notify>,
     /// Hosted `pi --mode rpc` subagents.
     pub hosted: crate::hosted::Hosted,
@@ -261,7 +262,7 @@ impl DaemonState {
             upgrade_ready: None,
             start_keys: std::collections::VecDeque::new(),
             load_queue: std::collections::VecDeque::new(),
-            load_virtual: Vec::new(),
+            host_cpu_cores: None,
             load_notify: Arc::new(Notify::new()),
             hosted: crate::hosted::Hosted::new(hosted_home, notice_tx),
             agent_notices: Some(notice_rx),
@@ -709,14 +710,30 @@ fn spawn_live_cpu_sampler(state: &Shared) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {
         let mut tracker = task::LiveCpuTracker::default();
+        let mut host_cpu = crate::load::HostCpuTracker::default();
+        // Prime the host CPU baseline immediately, then take an early sample
+        // after 250ms so calibrated host CPU load is ready right after boot.
+        let _ = host_cpu.update(crate::sys::host_cpu_ticks(), crate::load::ncpu());
+        let mut first_tick = true;
         loop {
-            tokio::time::sleep(LIVE_CPU_POLL).await;
+            let sleep_for = if first_tick {
+                first_tick = false;
+                Duration::from_millis(250)
+            } else {
+                LIVE_CPU_POLL
+            };
+            tokio::time::sleep(sleep_for).await;
+            let host_cores = host_cpu.update(crate::sys::host_cpu_ticks(), crate::load::ncpu());
             let running: Vec<(String, u32)> = {
                 let st = state.lock().unwrap();
                 st.registry
                     .tasks
                     .values()
-                    .filter(|entry| entry.record.status == TaskStatus::Running)
+                    .filter(|entry| {
+                        entry.record.status == TaskStatus::Running
+                            && !entry.record.queued
+                            && entry.record.pid != 0
+                    })
                     .map(|entry| (entry.record.task_id.clone(), entry.record.pid))
                     .collect()
             };
@@ -740,10 +757,8 @@ fn spawn_live_cpu_sampler(state: &Shared) -> tokio::task::JoinHandle<()> {
                     (id, reading, usage.map(|u| u.rss_kb))
                 })
                 .collect();
-            if readings.is_empty() {
-                continue;
-            }
             let mut st = state.lock().unwrap();
+            st.host_cpu_cores = host_cores;
             for (id, reading, rss_kb) in readings {
                 let Some(entry) = st.registry.tasks.get_mut(&id) else {
                     continue;
@@ -753,6 +768,9 @@ fn spawn_live_cpu_sampler(state: &Shared) -> tokio::task::JoinHandle<()> {
                 }
                 apply_live_cpu_sample(&mut entry.record, reading, sampled_at);
                 entry.record.live_rss_kb = rss_kb;
+            }
+            if !st.load_queue.is_empty() {
+                st.load_notify.notify_one();
             }
         }
     })
@@ -2435,9 +2453,10 @@ fn handle_start(state: &Shared, conn_id: u64, spec: StartSpec) -> Result<StartOk
         out_path: out_path.clone(),
         queued_at_ms: now_ms(),
     };
-    match load_decision(state, kind) {
+    match load_decision(state, kind, &command) {
         crate::load::Admit::Queue => {
             maybe_auto_renice(state);
+            escalate_running_shells_nice(state);
             enqueue_shell(state, queued)?;
             Ok(StartOk { task_id, pid: 0 })
         }
@@ -2458,7 +2477,7 @@ fn remember_start_key(state: &Shared, session_id: &str, key: Option<&str>, task_
     }
 }
 
-fn running_managed_shells(st: &DaemonState) -> usize {
+fn running_managed_shell_samples(st: &DaemonState) -> Vec<crate::load::ManagedShellSample> {
     st.registry
         .tasks
         .values()
@@ -2468,37 +2487,64 @@ fn running_managed_shells(st: &DaemonState) -> usize {
                 && !e.record.queued
                 && e.record.pid != 0
         })
-        .count()
+        .map(|e| crate::load::ManagedShellSample {
+            started_at: e.record.started_at,
+            live_cpu_percent: e.record.live_cpu_percent,
+            live_cpu_stale: e.record.live_cpu_stale,
+            lightweight: crate::workkind::is_lightweight_shell(&e.record.command),
+        })
+        .collect()
 }
 
-fn prune_virtual(st: &mut DaemonState, now: u64) {
-    st.load_virtual
-        .retain(|t| crate::load::virtual_remaining(*t, now) > 0.0);
-}
-
-fn load_decision(state: &Shared, kind: TaskKind) -> crate::load::Admit {
-    let st = state.lock().unwrap();
+fn load_snapshot_locked(
+    st: &DaemonState,
+) -> (
+    crate::load::LoadSnapshot,
+    f64,
+    Option<f64>,
+    crate::load::MaxLoadSetting,
+    usize,
+) {
     let now = now_ms();
-    let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
+    let (setting, policy) = crate::load::load_config(&st.home);
     let ncpu = crate::load::ncpu();
-    let max = setting.effective(ncpu);
-    let virtual_load = crate::load::virtual_load(&st.load_virtual, now);
-    let effective = crate::load::effective_load(virtual_load);
-    crate::load::admit(
-        effective,
-        max,
-        running_managed_shells(&st),
-        kind == TaskKind::Monitor,
-    )
+    let pinned_host = crate::load::test_load_pinned();
+    let load_1m = crate::load::loadavg_1m();
+    let host_cpu_load = if pinned_host.is_some() {
+        None
+    } else {
+        st.host_cpu_cores
+    };
+    let host_load =
+        pinned_host.unwrap_or_else(|| crate::load::calibrated_host_load(load_1m, host_cpu_load, ncpu));
+    let samples = running_managed_shell_samples(st);
+    // Hermetic tests pin PI_FAMULUS_TEST_LOAD=0 to signal an idle host without
+    // letting bursts of rapid test shells trip startup virtual load.
+    let suppress_virtual =
+        pinned_host == Some(0.0) && crate::load::test_managed_load_pinned().is_none();
+    let managed = crate::load::compute_managed_load(&samples, now, suppress_virtual);
+    let snapshot = crate::load::LoadSnapshot {
+        policy,
+        host_load,
+        managed_load: managed.total(),
+        virtual_load: managed.virtual_cores,
+        max_load: setting.effective(ncpu),
+        running_managed_shells: samples.len(),
+        host_pinned: pinned_host.is_some(),
+    };
+    (snapshot, load_1m, host_cpu_load, setting, ncpu)
+}
+
+fn load_decision(state: &Shared, kind: TaskKind, command: &str) -> crate::load::Admit {
+    let st = state.lock().unwrap();
+    let (snapshot, _, _, _, _) = load_snapshot_locked(&st);
+    let is_monitor = kind == TaskKind::Monitor;
+    let is_lightweight = !is_monitor && crate::workkind::is_lightweight_shell(command);
+    snapshot.admit(is_monitor, is_lightweight)
 }
 
 fn load_status_locked(st: &DaemonState) -> LoadSchedulerStatus {
-    let now = now_ms();
-    let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
-    let ncpu = crate::load::ncpu();
-    let load_1m = crate::load::loadavg_1m();
-    let virtual_load = crate::load::virtual_load(&st.load_virtual, now);
-    let running = running_managed_shells(st);
+    let (snapshot, load_1m, host_cpu_load, setting, ncpu) = load_snapshot_locked(st);
     let queued = st.load_queue.len();
     let reniced = st
         .registry
@@ -2508,12 +2554,15 @@ fn load_status_locked(st: &DaemonState) -> LoadSchedulerStatus {
         .count();
     LoadSchedulerStatus {
         load_1m,
-        virtual_load,
-        effective_load: crate::load::effective_load(virtual_load),
-        max_load: setting.effective(ncpu),
+        host_cpu_load,
+        managed_load: snapshot.managed_load,
+        virtual_load: snapshot.virtual_load,
+        effective_load: snapshot.effective_load(),
+        policy: snapshot.policy.display(),
+        max_load: snapshot.max_load,
         max_load_configured: setting.display(),
         ncpu,
-        running_shells: running,
+        running_shells: snapshot.running_managed_shells,
         queued_shells: queued,
         reniced_shells: reniced,
     }
@@ -2654,8 +2703,6 @@ fn spawn_queued_shell(state: &Shared, q: QueuedShell, nice: i32) -> Result<Start
             }
         }
         st.registry.tasks.insert(q.task_id.clone(), entry);
-        prune_virtual(&mut st, now);
-        st.load_virtual.push(now);
     }
     start_task_io(state, &q.task_id);
     spawn_exit_watch(state, &q.task_id);
@@ -2686,7 +2733,6 @@ fn drain_load_queue(state: &Shared) {
     loop {
         let next = {
             let mut st = state.lock().unwrap();
-            prune_virtual(&mut st, now_ms());
             if st.load_queue.is_empty() {
                 None
             } else {
@@ -2694,7 +2740,7 @@ fn drain_load_queue(state: &Shared) {
             }
         };
         let Some(q) = next else { return };
-        match load_decision(state, q.kind) {
+        match load_decision(state, q.kind, &q.command) {
             crate::load::Admit::Queue => {
                 let mut st = state.lock().unwrap();
                 st.load_queue.push_front(q);
@@ -2775,13 +2821,8 @@ fn finalize_queued_shells_for_session(st: &mut DaemonState, sid: &str, end_reaso
 fn maybe_auto_renice(state: &Shared) {
     let (home, targets) = {
         let st = state.lock().unwrap();
-        let now = now_ms();
-        let setting = crate::load::max_load(&st.home).unwrap_or(crate::load::MaxLoadSetting::Auto);
-        let ncpu = crate::load::ncpu();
-        let max = setting.effective(ncpu);
-        let effective =
-            crate::load::effective_load(crate::load::virtual_load(&st.load_virtual, now));
-        if !crate::load::load_is_elevated(effective, max) {
+        let (snapshot, _, _, _, _) = load_snapshot_locked(&st);
+        if !snapshot.is_elevated() {
             return;
         }
         let home = st.home.clone();
@@ -2807,6 +2848,41 @@ fn maybe_auto_renice(state: &Shared) {
         let mut st = state.lock().unwrap();
         if let Some(e) = st.registry.tasks.get_mut(&task_id) {
             e.record.nice = crate::load::ELEVATED_NICE;
+            let _ = registry::persist_record(&home, &e.record);
+        }
+    }
+}
+
+/// When load pressure actually forces a shell to queue, push already-running
+/// non-lightweight shells down to [`crate::load::LOWEST_NICE`] (19) so CPU-hungry
+/// background tasks yield first.
+fn escalate_running_shells_nice(state: &Shared) {
+    let (home, targets) = {
+        let st = state.lock().unwrap();
+        let home = st.home.clone();
+        let targets: Vec<(String, u32)> = st
+            .registry
+            .tasks
+            .values()
+            .filter(|e| {
+                e.record.kind == TaskKind::Shell
+                    && e.record.status == TaskStatus::Running
+                    && !e.record.queued
+                    && e.record.pid != 0
+                    && e.record.nice < crate::load::LOWEST_NICE
+                    && !crate::workkind::is_lightweight_shell(&e.record.command)
+            })
+            .map(|e| (e.record.task_id.clone(), e.record.pid))
+            .collect();
+        (home, targets)
+    };
+    for (task_id, pid) in targets {
+        if crate::sys::set_group_nice(pid, crate::load::LOWEST_NICE).is_err() {
+            continue;
+        }
+        let mut st = state.lock().unwrap();
+        if let Some(e) = st.registry.tasks.get_mut(&task_id) {
+            e.record.nice = crate::load::LOWEST_NICE;
             let _ = registry::persist_record(&home, &e.record);
         }
     }
@@ -2934,13 +3010,27 @@ async fn handle_wait(
                 return Ok(WaitOk {
                     done: true,
                     exit_code: e.record.exit_code,
+                    queued: false,
                 });
             }
             e.status_tx.subscribe()
         };
         tokio::select! {
             _ = rx.changed() => {}
-            _ = &mut deadline => return Ok(WaitOk { done: false, exit_code: None }),
+            _ = &mut deadline => {
+                let queued = {
+                    let st = state.lock().unwrap();
+                    st.registry
+                        .tasks
+                        .get(task_id)
+                        .is_some_and(|e| e.record.queued)
+                };
+                return Ok(WaitOk {
+                    done: false,
+                    exit_code: None,
+                    queued,
+                });
+            }
         }
     }
 }
@@ -4939,7 +5029,6 @@ fn usage_ms(us: u64) -> u64 {
 /// Map an observed exit to a terminal status, persist the record, wake
 /// `wait`ers, and push `task_exited` to the owning session (§3.3/§3.4).
 fn finalize_exit(state: &Shared, task_id: &str, outcome: Outcome, leftover: Leftover) {
-    state.lock().unwrap().load_notify.notify_one();
     let mut lingering: Option<(u32, u64)> = None;
     let (sid, event) = {
         let mut st = state.lock().unwrap();
@@ -5040,6 +5129,9 @@ fn finalize_exit(state: &Shared, task_id: &str, outcome: Outcome, leftover: Left
         let sid = entry.record.session_id.clone();
         log_task_exit(&home, &sid, &event, &entry.record);
         let _ = entry.status_tx.send(entry.record.status);
+        // Notify the load scheduler AFTER the task is terminal so
+        // drain_load_queue immediately sees the freed shell slot.
+        st.load_notify.notify_one();
         (sid, event)
     };
     if let Some((pgid, generation)) = lingering {

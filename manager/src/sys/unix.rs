@@ -457,6 +457,100 @@ pub fn clock_ticks_per_second() -> Option<u64> {
     None
 }
 
+/// Cumulative host-wide CPU counters from `/proc/stat`.
+///
+/// `iowait` is grouped into `idle` so disk/network I/O wait does not inflate
+/// reported CPU saturation.
+#[cfg(target_os = "linux")]
+pub fn host_cpu_ticks() -> Option<super::HostCpuTicks> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    parse_linux_proc_stat_cpu(&text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_cpu(text: &str) -> Option<super::HostCpuTicks> {
+    let line = text.lines().find(|l| l.starts_with("cpu "))?;
+    let mut fields = line.split_whitespace().skip(1);
+    let user: u64 = fields.next()?.parse().ok()?;
+    let nice: u64 = fields.next()?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    let idle: u64 = fields.next()?.parse().ok()?;
+    let iowait: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let irq: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let softirq: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let steal: u64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some(super::HostCpuTicks {
+        user,
+        nice,
+        system: system
+            .saturating_add(irq)
+            .saturating_add(softirq)
+            .saturating_add(steal),
+        idle: idle.saturating_add(iowait),
+        wraps_u32: false,
+    })
+}
+
+/// Cumulative host-wide CPU counters from Mach `host_statistics(HOST_CPU_LOAD_INFO)`.
+///
+/// Unlike `getloadavg(1m)`, this counts actual CPU ticks (user + system + nice
+/// vs idle) without uninterruptible I/O wait thread inflation.
+#[cfg(target_os = "macos")]
+pub fn host_cpu_ticks() -> Option<super::HostCpuTicks> {
+    const HOST_CPU_LOAD_INFO: libc::c_int = 3;
+    const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+    const CPU_STATE_USER: usize = 0;
+    const CPU_STATE_SYSTEM: usize = 1;
+    const CPU_STATE_IDLE: usize = 2;
+    const CPU_STATE_NICE: usize = 3;
+
+    #[repr(C)]
+    struct HostCpuLoadInfo {
+        cpu_ticks: [u32; 4],
+    }
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(
+            host_priv: u32,
+            flavor: libc::c_int,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> libc::kern_return_t;
+    }
+
+    // Cache the host send right once so repeated polls do not leak Mach port refs.
+    static HOST_PORT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let host = *HOST_PORT.get_or_init(|| unsafe { mach_host_self() });
+
+    let mut info = HostCpuLoadInfo { cpu_ticks: [0; 4] };
+    let mut count = HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` has 4 `u32` (== 4 `integer_t`) slots matching `count`.
+    let kr = unsafe {
+        host_statistics(
+            host,
+            HOST_CPU_LOAD_INFO,
+            info.cpu_ticks.as_mut_ptr().cast::<i32>(),
+            &mut count,
+        )
+    };
+    if kr != 0 || count < HOST_CPU_LOAD_INFO_COUNT {
+        return None;
+    }
+    Some(super::HostCpuTicks {
+        user: info.cpu_ticks[CPU_STATE_USER] as u64,
+        system: info.cpu_ticks[CPU_STATE_SYSTEM] as u64,
+        nice: info.cpu_ticks[CPU_STATE_NICE] as u64,
+        idle: info.cpu_ticks[CPU_STATE_IDLE] as u64,
+        wraps_u32: true,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn host_cpu_ticks() -> Option<super::HostCpuTicks> {
+    None
+}
+
 /// Is `sig` pending (blocked and delivered) for this process?
 pub fn signal_pending(sig: i32) -> bool {
     // SAFETY: fills a signal set we own.
@@ -896,5 +990,35 @@ mod tests {
         signal_group(pgid, SIGKILL).unwrap();
         let _ = child.wait();
         assert!(rss > 0, "resident size should be positive");
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_cpu_groups_iowait_into_idle() {
+        let sample = "cpu  100 10 40 500 50 5 5 10 0 0\ncpu0 50 5 20 250 25 2 3 5 0 0\n";
+        let ticks = parse_linux_proc_stat_cpu(sample).expect("parsed");
+        assert_eq!(ticks.user, 100);
+        assert_eq!(ticks.nice, 10);
+        assert_eq!(ticks.system, 60); // 40 + 5 + 5 + 10
+        assert_eq!(ticks.idle, 550); // 500 + 50
+        assert!(!ticks.wraps_u32);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn host_cpu_ticks_advances_on_live_host() {
+        let first = host_cpu_ticks().expect("first host cpu sample");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let frac = loop {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let second = host_cpu_ticks().expect("second host cpu sample");
+            if let Some(f) = second.busy_fraction_since(first) {
+                break f;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "host_cpu_ticks did not advance within 3s: {first:?}"
+            );
+        };
+        assert!((0.0..=1.0).contains(&frac), "fraction out of range: {frac}");
     }
 }

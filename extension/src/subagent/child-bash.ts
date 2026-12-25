@@ -139,8 +139,11 @@ export function createChildBashTool(
         });
       }
       try {
-        const deadline = timeoutMs !== null ? clock.now() + timeoutMs : null;
-        let waitResult: { done: boolean; exit_code?: number | null } | null = null;
+        // Time spent load-queued before admission does not count against the
+        // command's execution timeout (matching the daemon's own timeout clock).
+        let startedRunning = start.pid !== 0;
+        let deadline = startedRunning && timeoutMs !== null ? clock.now() + timeoutMs : null;
+        let waitResult: { done: boolean; exit_code?: number | null; queued?: boolean } | null = null;
         for (;;) {
           const budget =
             deadline === null
@@ -160,6 +163,10 @@ export function createChildBashTool(
             );
           }
           if (waitResult.done) break;
+          if (!startedRunning && !waitResult.queued) {
+            startedRunning = true;
+            if (timeoutMs !== null) deadline = clock.now() + timeoutMs;
+          }
           if (deadline !== null && clock.now() >= deadline) {
             await client.stop(start.task_id, "timeout").catch(() => {});
             const collected = await collectOutput(client, start.task_id).catch(() => null);

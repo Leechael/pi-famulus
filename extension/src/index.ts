@@ -309,6 +309,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         command: task.command ?? "",
         cwd: task.cwd,
         startedAt,
+        queued: task.queued === true,
+        ...(typeof task.nice === "number" ? { nice: task.nice } : {}),
       });
       if (task.status === "running") {
         upsertBackgroundTask(task.task_id, startedAt);
@@ -537,6 +539,23 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const noticed = collectNoticedWakeIds(noticeSessionFile);
     monitorRegistry?.reconcile(tasks);
     adoptParentShells(tasks, noticed);
+    for (const task of tasks) {
+      if (task.status !== "running") continue;
+      const existing = workIndex.get(task.task_id);
+      if (!existing) continue;
+      const queued = task.queued === true;
+      const nice = typeof task.nice === "number" ? task.nice : existing.nice;
+      if (existing.queued !== queued || existing.nice !== nice) {
+        workIndex.patch(task.task_id, {
+          queued,
+          ...(typeof nice === "number" ? { nice } : {}),
+        });
+      }
+      const meta = taskMeta.get(task.task_id);
+      if (meta && (meta.queued !== queued || meta.nice !== nice)) {
+        taskMeta.set(task.task_id, { ...meta, queued, ...(typeof nice === "number" ? { nice } : {}) });
+      }
+    }
     for (const task of workIndex.staleLive(tasks)) {
       const event = exitEventFromRecord(task);
       // Route through the gate: if the real task_exited is processed after
@@ -1267,6 +1286,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         taskMeta.set(event.task_id, {
           kind: prior?.kind ?? event.kind ?? "shell",
           command: prior?.command ?? event.command ?? "",
+          ...(prior?.cwd !== undefined ? { cwd: prior.cwd } : {}),
+          ...(typeof prior?.nice === "number" ? { nice: prior.nice } : {}),
+          queued: false,
           ...(typeof event.ts === "number"
             ? { startedAt: event.ts }
             : prior?.startedAt !== undefined
@@ -1283,6 +1305,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         }
         if (notifyOnExit.has(event.task_id) && typeof event.ts === "number") {
           upsertBackgroundTask(event.task_id, event.ts);
+          workIndex.patch(event.task_id, { queued: false });
+        } else if (workIndex.get(event.task_id)?.queued) {
           workIndex.patch(event.task_id, { queued: false });
         }
         if (event.kind === "monitor" && !workIndex.get(event.task_id)) {

@@ -641,6 +641,9 @@ pub struct WaitOk {
     /// §3.3: present on done:true; omitted when the budget expired (done:false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// True when the wait timed out while the shell is still load-queued.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,8 +709,17 @@ pub struct AgentKindCapacity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadSchedulerStatus {
     pub load_1m: f64,
+    /// Calibrated real host CPU utilization in logical cores, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_load: Option<f64>,
+    /// Total load of running managed shells in logical cores (measured + startup).
+    #[serde(default)]
+    pub managed_load: f64,
     pub virtual_load: f64,
     pub effective_load: f64,
+    /// Active scheduling policy (`hybrid`, `managed`, `host`).
+    #[serde(default = "default_load_policy_name")]
+    pub policy: String,
     /// `None` when maxLoad is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_load: Option<f64>,
@@ -717,6 +729,10 @@ pub struct LoadSchedulerStatus {
     pub running_shells: usize,
     pub queued_shells: usize,
     pub reniced_shells: usize,
+}
+
+fn default_load_policy_name() -> String {
+    "hybrid".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1351,6 +1367,7 @@ mod tests {
             body: WaitOk {
                 done: false,
                 exit_code: None,
+                queued: false,
             },
         };
         let v: serde_json::Value = serde_json::from_slice(&encode(&resp)).unwrap();

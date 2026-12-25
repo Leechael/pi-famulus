@@ -583,10 +583,12 @@ fn draw_kinds(frame: &mut Frame, area: Rect, state: &TopState) {
     let h = &state.header;
     let max = h.max_load.map(crate::load::format_load).unwrap_or_else(|| "off".into());
     let line1 = format!(
-        " load {} / max {} ({})  ncpu {}",
+        " load {} / max {} ({}, {})  tasks {}  ncpu {}",
         crate::load::format_load(h.effective_load),
         max,
         h.max_load_configured,
+        h.load_policy,
+        crate::load::format_load(h.managed_load),
         h.ncpu,
     );
     let line2 = format!(

@@ -1105,12 +1105,130 @@ fn p7_high_load_queues_later_shells_but_admits_the_first() {
     assert!(compact(&second).contains("\"ok\":true"), "{second}");
     let pid2 = extract_num(&second, "pid").unwrap_or(0);
     assert_eq!(pid2, 0, "second shell queues behind maxLoad: {second}");
+    let light = c.request(&start_req("s3", "ls -la", false), "s3");
+    assert!(compact(&light).contains("\"ok\":true"), "{light}");
+    let pid3 = extract_num(&light, "pid").unwrap_or(0);
+    assert!(
+        pid3 > 0,
+        "lightweight inspection commands (ls/cat/ps) must never queue: {light}"
+    );
+    let tid2 = extract_str(&second, "task_id")
+        .expect("task_id")
+        .to_string();
+    let waited = c.request(&wait_req("w2", &tid2, 30), "w2");
+    assert!(
+        compact(&waited).contains("\"done\":false") && compact(&waited).contains("\"queued\":true"),
+        "wait on queued shell should report queued=true: {waited}"
+    );
     let status = c.request(r#"{"id":"st","type":"status"}"#, "st");
     assert!(
         compact(&status).contains("\"queued_shells\":1")
-            || compact(&status).contains("queued_shells"),
+            && compact(&status).contains("\"policy\":\"hybrid\""),
         "{status}"
     );
+}
+
+#[test]
+fn p7_hybrid_and_managed_policies_consider_spawned_task_load() {
+    // 1. Hybrid: high host load with idle managed shells (< floor) still admits!
+    {
+        let home = test_home("p7-h1");
+        fs::write(
+            home.join("config.json"),
+            r#"{"maxLoad":10,"loadPolicy":"hybrid"}"#,
+        )
+        .unwrap();
+        let _daemon = ReapedChild(Some(
+            famulus_command(BIN)
+                .arg("daemon")
+                .env("PI_FAMULUS_HOME", &home)
+                .env("PI_FAMULUS_TEST_LOAD", "16")
+                .env("PI_FAMULUS_TEST_MANAGED_LOAD", "0.1")
+                .env("PI_FAMULUS_TEST_NCPU", "10")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn daemon"),
+        ));
+        wait_for_socket(&home, CONNECT_TIMEOUT);
+        let mut c = connect(&home, CONNECT_TIMEOUT);
+        hello_ext(&mut c, "sess");
+        let first = c.request(&start_req("s1", "sleep 30", false), "s1");
+        assert!(extract_num(&first, "pid").unwrap_or(0) > 0, "{first}");
+        let second = c.request(&start_req("s2", "sleep 30", false), "s2");
+        assert!(
+            extract_num(&second, "pid").unwrap_or(0) > 0,
+            "hybrid must admit when managed_load < floor even if host is busy: {second}"
+        );
+    }
+
+    // 2. Hybrid: idle host, but spawned managed tasks already hit maxLoad -> queues!
+    {
+        let home = test_home("p7-h2");
+        fs::write(
+            home.join("config.json"),
+            r#"{"maxLoad":4,"loadPolicy":"hybrid"}"#,
+        )
+        .unwrap();
+        let _daemon = ReapedChild(Some(
+            famulus_command(BIN)
+                .arg("daemon")
+                .env("PI_FAMULUS_HOME", &home)
+                .env("PI_FAMULUS_TEST_LOAD", "0")
+                .env("PI_FAMULUS_TEST_MANAGED_LOAD", "4")
+                .env("PI_FAMULUS_TEST_NCPU", "8")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn daemon"),
+        ));
+        wait_for_socket(&home, CONNECT_TIMEOUT);
+        let mut c = connect(&home, CONNECT_TIMEOUT);
+        hello_ext(&mut c, "sess");
+        let first = c.request(&start_req("s1", "sleep 30", false), "s1");
+        assert!(extract_num(&first, "pid").unwrap_or(0) > 0, "{first}");
+        let second = c.request(&start_req("s2", "sleep 30", false), "s2");
+        assert_eq!(
+            extract_num(&second, "pid").unwrap_or(0),
+            0,
+            "hybrid must queue when managed_load >= maxLoad even if host is idle: {second}"
+        );
+    }
+
+    // 3. Managed: ignores external host overload when managed_load < maxLoad.
+    {
+        let home = test_home("p7-m1");
+        fs::write(
+            home.join("config.json"),
+            r#"{"maxLoad":4,"loadPolicy":"managed"}"#,
+        )
+        .unwrap();
+        let _daemon = ReapedChild(Some(
+            famulus_command(BIN)
+                .arg("daemon")
+                .env("PI_FAMULUS_HOME", &home)
+                .env("PI_FAMULUS_TEST_LOAD", "20")
+                .env("PI_FAMULUS_TEST_MANAGED_LOAD", "3")
+                .env("PI_FAMULUS_TEST_NCPU", "8")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn daemon"),
+        ));
+        wait_for_socket(&home, CONNECT_TIMEOUT);
+        let mut c = connect(&home, CONNECT_TIMEOUT);
+        hello_ext(&mut c, "sess");
+        let first = c.request(&start_req("s1", "sleep 30", false), "s1");
+        assert!(extract_num(&first, "pid").unwrap_or(0) > 0, "{first}");
+        let second = c.request(&start_req("s2", "sleep 30", false), "s2");
+        assert!(
+            extract_num(&second, "pid").unwrap_or(0) > 0,
+            "managed policy must not queue while managed_load < maxLoad: {second}"
+        );
+    }
 }
 
 #[test]

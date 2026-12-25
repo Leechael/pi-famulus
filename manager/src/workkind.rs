@@ -69,6 +69,110 @@ pub fn classify(command: &str) -> WorkKind {
     classify_depth(command, 0, false).unwrap_or(WorkKind::Other)
 }
 
+/// System/process inspection utilities that are lightweight (exempt from load
+/// queueing) even though [`classify`] keeps them in [`WorkKind::Other`] for
+/// historical `stats --by kind` compatibility.
+const LIGHTWEIGHT_INSPECT: &[&str] = &[
+    "ps", "pgrep", "lsof", "uptime", "uname", "whoami", "id", "hostname", "printenv", "sysctl",
+    "vm_stat", "sw_vers", "free", "nproc", "getconf", "lsblk",
+];
+
+/// Git subcommands that can be CPU-intensive (pack/GC/history rewrites).
+const HEAVY_GIT_SUBCOMMANDS: &[&str] = &["gc", "fsck", "repack", "filter-branch", "filter-repo"];
+
+/// Whether `command` consists solely of lightweight inspection, file, git, or
+/// shell-builtin operations (`ls`, `cat`, `ps`, `rg`, `git status`, `echo`, …)
+/// that should never be load-queued.
+///
+/// Any compound command containing a build, test, lint, interpreter, script,
+/// `sleep`/`wait`, or unknown program returns `false`.
+pub fn is_lightweight_shell(command: &str) -> bool {
+    let cmds = split_simple_commands(command);
+    if cmds.is_empty() {
+        return false;
+    }
+    cmds.iter().all(|words| simple_is_lightweight(words, 0))
+}
+
+fn simple_is_lightweight(words: &[String], depth: usize) -> bool {
+    let mut w: Vec<&str> = words.iter().map(String::as_str).collect();
+    loop {
+        while let Some(first) = w.first() {
+            if is_assignment(first) || LEADERS.contains(first) {
+                w.remove(0);
+            } else {
+                break;
+            }
+        }
+        let Some(&prog) = w.first() else {
+            // Pure variable assignment (e.g. `FOO=1`)
+            return true;
+        };
+        let prog = base(prog);
+        let rest = &w[1..];
+        match prog {
+            "env" => {
+                let next: Vec<&str> = rest
+                    .iter()
+                    .copied()
+                    .skip_while(|a| a.starts_with('-') || is_assignment(a))
+                    .collect();
+                if next.is_empty() {
+                    return true; // bare `env` prints environment variables
+                }
+                w = next;
+            }
+            "nohup" | "exec" | "command" | "builtin" | "stdbuf" => {
+                w = rest.iter().copied().skip_while(|a| a.starts_with('-')).collect();
+            }
+            "nice" | "ionice" => w = skip_flags_with_values(rest, &["-n", "-c"]),
+            "timeout" | "gtimeout" => {
+                let r = skip_flags_with_values(rest, &["-s", "-k", "--signal", "--kill-after"]);
+                w = r.into_iter().skip(1).collect();
+            }
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                let mut i = 0;
+                while i < rest.len() {
+                    let a = rest[i];
+                    if a == "-o" || a == "+o" {
+                        i += 2;
+                        continue;
+                    }
+                    if a.starts_with('-') && a.contains('c') && !a.starts_with("--") {
+                        return match rest.get(i + 1) {
+                            Some(script) if depth < 8 => {
+                                let sub = split_simple_commands(script);
+                                !sub.is_empty()
+                                    && sub.iter().all(|sw| simple_is_lightweight(sw, depth + 1))
+                            }
+                            _ => false,
+                        };
+                    }
+                    if !a.starts_with('-') && !a.starts_with('+') {
+                        break;
+                    }
+                    i += 1;
+                }
+                return false;
+            }
+            _ => {
+                if READ.contains(&prog) || LIGHTWEIGHT_INSPECT.contains(&prog) {
+                    return true;
+                }
+                if matches!(prog, "git" | "gh" | "tig") {
+                    let sub = rest.iter().copied().find(|a| !a.starts_with('-'));
+                    return !sub.is_some_and(|s| HEAVY_GIT_SUBCOMMANDS.contains(&s));
+                }
+                if NOISE.contains(&prog) {
+                    // Long sleeps/waits are not instant commands.
+                    return !matches!(prog, "sleep" | "wait" | "eval");
+                }
+                return false;
+            }
+        }
+    }
+}
+
 /// `None` when every simple command is setup noise.
 fn classify_depth(command: &str, depth: usize, fed_by_xargs: bool) -> Option<WorkKind> {
     split_simple_commands(command)
@@ -910,5 +1014,35 @@ mod tests {
         assert_eq!(words, vec![vec!["echo", "a; b"], vec!["grep", "x|y", "f"], vec!["wc", "-l"]]);
         let cmds = split_simple_commands("cat <<-EOF\n\tls; rm -rf /\n\tEOF\npwd");
         assert_eq!(cmds, vec![vec!["cat".to_string()], vec!["pwd".to_string()]]);
+    }
+
+    #[test]
+    fn lightweight_shell_exempts_simple_inspection_not_heavy_work() {
+        for cmd in [
+            "ls -la",
+            "cat Cargo.toml",
+            "ps -eo pid,args",
+            "git status --short && ps -eo pid,args | rg pytest",
+            "rg -n 'foo' src | head -20",
+            "echo hello && date && pwd",
+            "env",
+            "uptime",
+            "bash -c 'ls -la | wc -l'",
+        ] {
+            assert!(is_lightweight_shell(cmd), "expected lightweight: {cmd}");
+        }
+        for cmd in [
+            "",
+            "sleep 30",
+            "cargo test",
+            "ls -la && cargo build",
+            "cargo test | tail -n 50",
+            "git gc --aggressive",
+            "python -c 'print(1)'",
+            "./run.sh",
+            "bash -c 'ls && pytest'",
+        ] {
+            assert!(!is_lightweight_shell(cmd), "expected non-lightweight: {cmd}");
+        }
     }
 }

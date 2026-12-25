@@ -1684,11 +1684,22 @@ pub async fn cmd_status(home: &Path, json_out: bool) -> Result<(), String> {
             .max_load
             .map(crate::load::format_load)
             .unwrap_or_else(|| "off".into());
+        let host_part = match load.host_cpu_load {
+            Some(cpu) => format!(
+                "cpu {} (1m {})",
+                crate::load::format_load(cpu),
+                crate::load::format_load(load.load_1m)
+            ),
+            None => format!("1m {}", crate::load::format_load(load.load_1m)),
+        };
         outln!(
-            "load:     {} / max {} ({})  ncpu {}  shells {} running, {} queued, {} reniced",
+            "load:     {} / max {} ({}, {})  host {}  managed {}  ncpu {}  shells {} running, {} queued, {} reniced",
             crate::load::format_load(load.effective_load),
             max,
             load.max_load_configured,
+            load.policy,
+            host_part,
+            crate::load::format_load(load.managed_load),
             load.ncpu,
             load.running_shells,
             load.queued_shells,

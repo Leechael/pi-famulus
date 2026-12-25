@@ -629,6 +629,33 @@ pub fn group_usage_by_pgid(_pgids: &[u32]) -> io::Result<std::collections::HashM
     Ok(std::collections::HashMap::new())
 }
 
+/// Cumulative host-wide CPU counters from `GetSystemTimes`.
+///
+/// On Windows `kernel` includes `idle`, so active kernel time is `kernel - idle`.
+pub fn host_cpu_ticks() -> Option<super::HostCpuTicks> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+    let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let idle_t = to_u64(idle);
+    let kernel_t = to_u64(kernel);
+    let user_t = to_u64(user);
+    Some(super::HostCpuTicks {
+        user: user_t,
+        system: kernel_t.saturating_sub(idle_t),
+        nice: 0,
+        idle: idle_t,
+        wraps_u32: false,
+    })
+}
+
 pub fn set_group_nice(pid: u32, nice: i32) -> io::Result<()> {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,

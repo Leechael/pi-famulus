@@ -26,6 +26,43 @@ pub struct LocalTime {
     pub sec: u32,
 }
 
+/// Cumulative host-wide CPU time counters (OS ticks).
+///
+/// Only the delta between two snapshots is meaningful. `user`, `system`, and
+/// `nice` count active CPU execution (excluding idle and I/O wait), while
+/// `idle` counts idle/wait ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCpuTicks {
+    pub user: u64,
+    pub system: u64,
+    pub nice: u64,
+    pub idle: u64,
+    /// Underlying counters wrap at 32 bits (Darwin `natural_t`).
+    pub wraps_u32: bool,
+}
+
+impl HostCpuTicks {
+    /// Fraction of total host CPU capacity busy between `prev` and `self`, in `[0.0, 1.0]`.
+    pub fn busy_fraction_since(self, prev: Self) -> Option<f64> {
+        let delta = |curr: u64, old: u64| -> u64 {
+            if self.wraps_u32 {
+                (curr as u32).wrapping_sub(old as u32) as u64
+            } else {
+                curr.saturating_sub(old)
+            }
+        };
+        let busy = delta(self.user, prev.user)
+            .saturating_add(delta(self.system, prev.system))
+            .saturating_add(delta(self.nice, prev.nice));
+        let idle = delta(self.idle, prev.idle);
+        let total = busy.saturating_add(idle);
+        if total == 0 {
+            return None;
+        }
+        Some((busy as f64 / total as f64).clamp(0.0, 1.0))
+    }
+}
+
 /// FNV-1a 64-bit, shared with the extension so named-pipe identities match.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
