@@ -280,6 +280,16 @@ async fn async_main() {
                         1
                     }
                 },
+                "load-policy" => match load::load_policy(&home) {
+                    Ok(policy) => {
+                        out::line(&policy.display());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("pi-famulus: invalid config: {e}");
+                        1
+                    }
+                },
                 "messaging.enabled" => {
                     eprintln!("pi-famulus: {}", intercom::config::ENABLED_KEY_REMOVED);
                     1
@@ -326,7 +336,7 @@ async fn async_main() {
                 }
                 _ => {
                     eprintln!(
-                        "unknown config key: {key} (supported: max-load, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
+                        "unknown config key: {key} (supported: max-load, mesh.listen, mesh.lan-discovery, relay.url, relay.key, load-policy)"
                     );
                     1
                 }
@@ -334,6 +344,27 @@ async fn async_main() {
             cli::ConfigAction::Set { key, value } => match key.as_str() {
                 "max-load" => match load::MaxLoadSetting::parse(&value) {
                     Ok(setting) => match load::set_max_load(&home, setting) {
+                        Ok(_previous) => {
+                            if let Ok(mut conn) =
+                                client::connect_existing(&home, &client::HelloMode::Cli).await
+                            {
+                                let _: Result<proto::UnitOk, String> =
+                                    conn.roundtrip(proto::RequestKind::CapacityChanged).await;
+                            }
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("pi-famulus: {e}");
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("{e}");
+                        1
+                    }
+                },
+                "load-policy" => match load::LoadPolicy::parse(&value) {
+                    Ok(policy) => match load::set_load_policy(&home, policy) {
                         Ok(_previous) => {
                             if let Ok(mut conn) =
                                 client::connect_existing(&home, &client::HelloMode::Cli).await
@@ -414,7 +445,7 @@ async fn async_main() {
                 }
                 _ => {
                     eprintln!(
-                        "unknown config key: {key} (supported: max-load, mesh.listen, mesh.lan-discovery, relay.url, relay.key)"
+                        "unknown config key: {key} (supported: max-load, mesh.listen, mesh.lan-discovery, relay.url, relay.key, load-policy)"
                     );
                     1
                 }

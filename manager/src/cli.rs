@@ -243,7 +243,7 @@ pub enum Sub {
     /// Latest delivery status of a message sent from this machine, by id.
     #[usage(display_order = 157, help_heading = "Agents")]
     Message { id: String },
-    /// Read or update runtime daemon configuration (`max-load`, `mesh.listen`, `relay.url`, ...).
+    /// Read or update runtime daemon configuration (`max-load`, `load-policy`, `mesh.listen`, `relay.url`, ...).
     #[usage(display_order = 165, help_heading = "Daemon")]
     Config {
         #[usage(subcommand)]
