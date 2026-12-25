@@ -28,8 +28,15 @@ function setup(items: { id: string; status: string }[], enabled = true) {
   const wake = (kind: string, details: Record<string, unknown>) =>
     emit("message_end", { message: { role: "custom", customType: "pi-famulus-wake", content: "wake", details: { kind, ...details } } });
   const user = () => emit("message_end", { message: { role: "user", content: "status?" } });
+  const assistantCalls = (names: string[]) =>
+    emit("message_end", {
+      message: {
+        role: "assistant",
+        content: names.map((name, i) => ({ type: "toolCall", id: `c${i}`, name, arguments: {} })),
+      },
+    });
   const started = (toolName: string, text: string) => emit("message_end", { message: { role: "toolResult", toolName, content: [{ type: "text", text }] } });
-  return { call, wake, user, started, blocks, items };
+  return { call, wake, user, assistantCalls, started, blocks, items };
 }
 
 describe("installPollGuard", () => {
@@ -103,6 +110,35 @@ describe("installPollGuard", () => {
     const busy = setup([{ id: "sh_1", status: "running" }]);
     expect(await busy.call("bash", { command: "ls" })).toBeUndefined();
     expect(await setup([{ id: "sh_1", status: "running" }], false).call("task_output", { task_id: "sh_1" })).toBeUndefined();
+  });
+
+  it("terminates the run when the model keeps polling on consecutive turns, but resets after a productive tool call", async () => {
+    const g = setup([{ id: "sh_1", status: "running" }, { id: "sh_2", status: "running" }]);
+    // Turn 1: two parallel polls in one turn count as a single refused turn (no terminate yet).
+    await g.assistantCalls(["task_output", "task_output"]);
+    const first = await g.call("task_output", { task_id: "sh_1", max_bytes: 10000 });
+    const firstBatchSecond = await g.call("task_output", { task_id: "sh_2", max_bytes: 10000 });
+    expect(first?.block).toBe(true);
+    expect(first?.terminate).toBeUndefined();
+    expect(firstBatchSecond?.block).toBe(true);
+    expect(firstBatchSecond?.terminate).toBeUndefined();
+
+    // A productive tool call (e.g. starting a monitor) resets the streak.
+    await g.assistantCalls(["monitor"]);
+    expect(await g.call("monitor", { command: "tail -f log" })).toBeUndefined();
+
+    // Next refused turn starts back at 1 (no terminate).
+    await g.assistantCalls(["task_output"]);
+    const again = await g.call("task_output", { task_id: "sh_1", max_bytes: 10000 });
+    expect(again?.block).toBe(true);
+    expect(again?.terminate).toBeUndefined();
+
+    // Consecutive 2nd refused turn terminates the run so the model stops looping.
+    await g.assistantCalls(["task_output"]);
+    const loop = await g.call("task_output", { task_id: "sh_1", max_bytes: 10000 });
+    expect(loop?.block).toBe(true);
+    expect(loop?.terminate).toBe(true);
+    expect(g.blocks.at(-1)).toEqual({ tool: "task_output", taskId: "sh_1", terminated: true });
   });
 
   it("is on by default in config and can be turned off", () => {
