@@ -25,6 +25,7 @@ import type {
 import { taskOutputPath } from "../config";
 import { realClock, type Clock } from "../clock";
 import type { ManagerClient } from "../manager-client";
+import { resolveSessionShell, safeShellDialect } from "../shell-dialect";
 import type { ChildShellTracker } from "./overrun";
 import { fill, PROMPTS } from "../prompts.generated";
 import {
@@ -46,10 +47,13 @@ const MAX_BYTES = SHELL_MAX_BYTES;
 /** Wait granularity when no explicit timeout is given (abort responsiveness). */
 const WAIT_SLICE_MS = 60_000;
 
-const childBashParameters = Type.Object({
-  command: Type.String({ description: PROMPTS["tools.child.bash.param.command"] }),
-  timeout: Type.Optional(Type.Number({ description: PROMPTS["tools.child.bash.param.timeout"] })),
-});
+const childBashParameters = Type.Object(
+  {
+    command: Type.String({ description: PROMPTS["tools.child.bash.param.command"] }),
+    timeout: Type.Optional(Type.Number({ description: PROMPTS["tools.child.bash.param.timeout"] })),
+  },
+  { additionalProperties: false },
+);
 
 type ChildBashParams = { command: string; timeout?: number };
 
@@ -70,6 +74,12 @@ export interface ChildBashDeps {
   clock?: Clock;
   /** Records the shell this child is blocked on, for its overrun wake. */
   shells?: Pick<ChildShellTracker, "start" | "end">;
+  /** Optional explicit shellPath from Pi session settings. */
+  getShellPath?: () => string | undefined;
+  /** Fixed shell dialect override for deterministic cross-OS rendering in tests. */
+  shellDialect?: string;
+  /** Optional active Codemode script lease ID (never replaces origin.via="child-bash"). */
+  getScriptLease?: (toolCallId: string) => string | undefined;
 }
 
 function rejectBareSleep(command: string): string | null {
@@ -99,10 +109,10 @@ export function createChildBashTool(
   return {
     name: "bash",
     label: "Bash",
-    description: fill("tools.child.bash.description", { maxLines: MAX_LINES, maxKb: MAX_BYTES / 1024 }),
+    description: `${fill("tools.child.bash.description", { maxLines: MAX_LINES, maxKb: MAX_BYTES / 1024 })} Shell: ${deps.shellDialect ?? safeShellDialect(deps.getShellPath?.())}.`,
     promptSnippet: PROMPTS["tools.child.bash.snippet"],
     parameters: childBashParameters,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
+    async execute(toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
       const input = params as ChildBashParams;
 
       const sleepError = rejectBareSleep(input.command);
@@ -113,7 +123,9 @@ export function createChildBashTool(
         throw new Error("pi-famulus is not available; bash is disabled inside this subagent");
       }
 
+      const shell = resolveSessionShell(deps.getShellPath?.());
       const timeoutMs = resolveTimeoutMs(input.timeout);
+      const scriptLease = deps.getScriptLease?.(toolCallId);
       const start = await client.start({
         kind: "shell",
         command: input.command,
@@ -121,6 +133,8 @@ export function createChildBashTool(
         env: fullEnv(deps),
         run_in_background: false,
         timeout_ms: timeoutMs,
+        shell: shell.spec,
+        ...(scriptLease ? { script_lease: scriptLease } : {}),
         ...(deps.childId && deps.runId
           ? { origin: { via: "child-bash" as const, child_id: deps.childId, run_id: deps.runId } }
           : {}),

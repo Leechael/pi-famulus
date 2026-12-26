@@ -54,10 +54,12 @@ export async function waitManagerReady(sb: Sandbox, timeoutMs = 10_000): Promise
 }
 
 /** Any running shell/monitor task or in-process subagent in this PI_FAMULUS_HOME? */
-export function hasRunningWork(sb: Sandbox): boolean {
-  const r = spawnSync(sb.env.PI_FAMULUS_MANAGER_PATH, ["--home", sb.famulusHome, "ls"], { encoding: "utf8", timeout: 3000 });
+export function hasRunningWork(sb: Pick<Sandbox, "famulusHome" | "env">): boolean {
+  const r = spawnSync(sb.env.PI_FAMULUS_MANAGER_PATH, ["--home", sb.famulusHome, "ls", "--json"], { encoding: "utf8", timeout: 3000 });
   if (r.status !== 0) return false; // manager gone: nothing can wake the agent any more
-  return !/no running tasks/.test(r.stdout);
+  const rows: unknown = JSON.parse(r.stdout);
+  if (!Array.isArray(rows)) throw new Error("expected a list from pi-famulus ls --json");
+  return rows.length > 0;
 }
 
 export function createSandbox(opts: SandboxOptions = {}): Sandbox {

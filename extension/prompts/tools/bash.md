@@ -2,35 +2,63 @@
 
 # description
 
-Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last {{maxLines}} lines or {{maxKb}}KB (whichever is hit first). <!--seg:tooldesc.bash-autobg-->Foreground commands that exceed the foreground budget are automatically moved to the background; you will be notified when they complete. <!--/seg-->Optionally provide a timeout in seconds (hard kill limit), or run_in_background to background immediately.
+<!--seg:tooldesc.bash-autobg-->Run a quick command in {{shell}}. If still pending after {{foregroundBudget}}, the same task continues in the background and this session receives its result.<!--/seg-->
+
+# description: foreground
+
+Run a command in {{shell}} and wait for it to exit, time out or be cancelled. No automatic handoff.
+
+# description: codemode
+
+Run a finite command in {{shell}}. timeout is in seconds from process start.
+A non-zero exit resolves with exit_code. Timeout or cancellation rejects.
+The script's timeout_ms covers the whole script, including queue time.
 
 # snippet
 
-Execute bash commands (ls, grep, find, etc.)
+Run a quick foreground command.
+
+# snippet: foreground
+
+Run a foreground command to completion.
 
 # rules (list)
 
-- <!--seg:rules.pi-env-->You can inspect PI_* environment variables for current model and session details.<!--/seg-->
-- <!--seg:rules.bash-no-poll-->Long-running bash commands are moved to the background automatically; do not poll or sleep to wait for them.<!--/seg--> End your turn (a reply with no tool call) and resume from the task wake when it arrives.
-
-- Use bash only to perform concrete work or obtain needed information, never to occupy time while awaiting an event. No-op commands such as `true` or `:` do not wait for background work or yield control. If no actionable work remains, end your response without a tool call; the notification will resume you.
+- <!--seg:rules.task-id-bash-->Use the task ID to refer to existing work. A pending task is not a failed start.<!--/seg-->
 
 # param: command
 
-The bash command to execute
+Command to run in the current working directory.
 
 # param: timeout
 
-Hard kill timeout in seconds (optional, no default timeout)
+Execution limit in seconds, excluding queue time. Expiry stops the command.
 
 # param: run_in_background
 
-Start the command in the background and return immediately. You will be notified when it exits; a command that keeps running (a server, a watcher) never notifies, so to act once it is ready, run it as a monitor command instead.
+Legacy compatibility flag. Prefer task_start for explicit background execution.
+
 # result: backgrounded
 
-Command "{{command}}" moved to background (task_id: {{taskId}}). Output: {{outputPath}}.<!--seg:result.bash-bg-instruction-->
-You will be notified when it completes, even if other commands are still running. Do not poll or sleep: reply to the user now with no tool call, and continue from the <pi-famulus-wake kind="task"> when it arrives.<!--/seg--><!--seg:result.bash-bg-exit-only--> That wake comes only when the command exits. If it keeps running (a server, a watcher) and you need to know when it is ready or prints something, start a monitor for that before you end your turn.<!--/seg-->
+Task {{taskId}} continues in the background after {{elapsed}}. {{outputSoFar}}
+<!--seg:result.bash-bg-instruction-->Do not start another copy or call task_output/task_list to check progress; if no independent work remains, end this turn now with no tool call and wait for the exit wake.<!--/seg--><!--seg:result.bash-bg-exit-only--> That wake comes only when the command exits.<!--/seg-->
+
+# result: backgrounded-queued
+
+Task {{taskId}} is still queued after {{elapsed}}. It will start when capacity is available. Do not resubmit or call task_output/task_list to wait; notification arrives on termination. If no independent work remains, end this turn with no tool call.
+
+# result: timed-out
+
+Command stopped after {{timeout}}s of execution. Queue time: {{queueSeconds}}s.
+
+# result: unconfirmed
+
+Start unconfirmed. Execution status unknown. Do not submit a duplicate.
 
 # error: bare-sleep
 
-Refusing to run a bare sleep/idle-loop command: {{command}}.<!--seg:result.sleep-block-advice--> Do not sleep to wait for background work; completion is delivered via notification. Use the monitor tool to watch for a condition, or run_in_background for long commands.<!--/seg-->
+Refusing to run a bare sleep/idle-loop command: {{command}}.<!--seg:result.sleep-block-advice--> Do not sleep to wait for background work. Use monitor to watch for a condition, or task_start for finite commands.<!--/seg-->
+
+# error: bare-sleep-foreground
+
+Refusing to run a bare sleep/idle-loop command: {{command}}. Do not sleep to wait; run finite commands directly in the foreground.

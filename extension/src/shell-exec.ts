@@ -21,7 +21,10 @@ export const BARE_SLEEP_PATTERNS: RegExp[] = [
 
 export function bareSleepError(
   command: string,
-  prompt: "tools.bash.error.bare-sleep" | "tools.child.bash.error.bare-sleep",
+  prompt:
+    | "tools.bash.error.bare-sleep"
+    | "tools.bash.error.bare-sleep-foreground"
+    | "tools.child.bash.error.bare-sleep",
 ): string | null {
   if (!BARE_SLEEP_PATTERNS.some((re) => re.test(command))) return null;
   return fill(prompt, { command: JSON.stringify(command) });

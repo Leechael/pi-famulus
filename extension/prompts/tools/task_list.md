@@ -2,15 +2,20 @@
 
 # description
 
-List background work this session started: shell/monitor tasks and subagent children. Work from other pi sessions is never shown.
+List active work started by this session. Snapshot only—do not call before ending your turn to check whether running background work has finished.
 
 # snippet
 
-List background shell/monitor tasks and subagents
+List work owned by this session.
 
 # param: all
 
-Also include finished work (default: running only). Always limited to this session.
+Include finished work. Defaults to false.
+
+# result: empty
+
+No active tasks in this session.
+
 # hint: running
 
-Running work wakes you with a <pi-famulus-wake> when it finishes. Reply to the user now with no tool call instead of checking again.
+Running work notifies this session when it finishes.

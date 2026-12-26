@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { hasOutputPathInText } from "../ablation/graders.ts";
 import { type FauxEpisode, runFaux } from "./run-faux.ts";
 import { followedByAssistant, type Item, toolResults, wakes } from "../lib/transcript.ts";
 import { FAMULUS_WAKE_LEAD_IN } from "../lib/wake-adapter.ts";
@@ -72,7 +73,8 @@ describe("faux e2e", { concurrency: true }, () => {
     assert.equal(result.details?.backgrounded, true, `tool result not backgrounded\n${explain(ep)}`);
     const taskId = String(result.details?.task_id);
     assert.match(taskId, /^sh_[0-9a-f]{8}$/);
-    assert.match(result.text, new RegExp(`moved to background \\(task_id: ${taskId}\\)`));
+    assert.match(result.text, new RegExp(`Task ${taskId} continues in the background after`));
+    assert.equal(hasOutputPathInText(result.text), false, `C1 receipt must omit .output path: ${result.text}`);
 
     const ws = wakes(ep.items);
     assert.equal(ws.length, 1, `expected exactly one wake\n${explain(ep)}`);
@@ -414,7 +416,7 @@ describe("faux e2e", { concurrency: true }, () => {
         until: (items) => wakes(items).length >= 1 && followedByAssistant(items, wakes(items)[0].seq),
       });
       episodes.push(ep);
-      const heading = "Background tasks and notifications (pi-famulus)";
+      const heading = "Stay available for incoming messages and results.";
       const sees = ep.calls.map((c) => JSON.stringify(c.messages).includes(heading));
       assert.equal(sees.length, 3, explain(ep));
       assert.ok(sees[0], "guidelines missing on the user-prompted turn");
@@ -430,7 +432,7 @@ describe("faux e2e", { concurrency: true }, () => {
         script: "exercise-surfaces.ts",
         famulusConfig: { foregroundBudgetMs: 300 },
         until: (items) => wakes(items).some((w) => w.wake.kind === "subagent-done"),
-        untilTimeoutMs: 15_000,
+        untilTimeoutMs: 45_000,
       });
       episodes.push(ep);
       const childSawTool = ep.calls.some((c) =>

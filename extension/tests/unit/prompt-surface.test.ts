@@ -26,6 +26,7 @@ import { createTaskListTool, createTaskOutputTool, createTaskStopTool } from "..
 import { FAMULUS_WAKE_LEAD_IN, formatFamulusWake } from "../../src/wake";
 
 const stub = {} as never;
+const fixedShellStub = { shellDialect: "Bash (non-interactive)" } as never;
 
 function declaration(tool: { name: string; description: string; promptSnippet?: string; promptGuidelines?: string[]; parameters: unknown }) {
   return {
@@ -40,7 +41,7 @@ function declaration(tool: { name: string; description: string; promptSnippet?: 
 describe("model-visible prompt surface", () => {
   it("tool declarations", () => {
     const tools = [
-      createBashOverride(stub),
+      createBashOverride(fixedShellStub),
       createTaskListTool(stub),
       createTaskOutputTool(stub),
       createTaskStopTool(stub),
@@ -49,7 +50,7 @@ describe("model-visible prompt surface", () => {
       createAgentMessageTool(stub, { kind: "parent" }, stub),
       createAgentMessageTool(stub, { kind: "child", childId: "ch_1" } as never, stub),
       createContactSupervisorTool(stub, "ch_1"),
-      createChildBashTool(stub),
+      createChildBashTool(fixedShellStub),
     ];
     expect(tools.map(declaration)).toMatchSnapshot();
   });

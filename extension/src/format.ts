@@ -190,17 +190,23 @@ export function formatTaskNotification(
   );
 }
 
-/** Tool-result text returned when a foreground command is moved to the background (§4.2). */
+/**
+ * Tool-result text returned when a foreground command is moved to the background (§1.4 C1).
+ * Intentionally omits the `.output` file path while queued or running; it is only
+ * revealed in the terminal completion wake (C4).
+ */
 export function formatBackgroundNotice(
   taskId: string,
-  command: string,
-  outputPath: string,
-  opts?: { queued?: boolean },
+  _command: string,
+  _outputPath: string,
+  opts?: { queued?: boolean; elapsedMs?: number; outputSoFar?: string },
 ): string {
-  // Model-facing. The transcript row is drawn by the bash tool's renderResult.
-  const base = fill("tools.bash.result.backgrounded", { command: displayCommand(command), taskId, outputPath });
-  if (!opts?.queued) return base;
-  return `${base}\n\nStatus: queued(load) — waiting for load to drop before starting.`;
+  const elapsed = opts?.elapsedMs !== undefined ? `${Math.round(opts.elapsedMs / 1000)}s` : "20s";
+  if (opts?.queued) {
+    return fill("tools.bash.result.backgrounded-queued", { taskId, elapsed });
+  }
+  const outputSoFar = opts?.outputSoFar ?? "No output captured yet.";
+  return fill("tools.bash.result.backgrounded", { taskId, elapsed, outputSoFar });
 }
 
 /** Transcript row for a backgrounded command (UI only; never sent to the model). */

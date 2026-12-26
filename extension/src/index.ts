@@ -6,6 +6,16 @@
  * M3: subagent tool (InProcessRunner + tasks/chain + budget-to-async) + fleet widget.
  */
 import { registerBehaviorGuidelines } from "./behavior-guidelines";
+import { registerCodemodeAdapter } from "./codemode-adapter";
+import {
+  detectCanContinue,
+  POLICY_ENTRY_TYPE,
+  resolveEffectiveWorkMode,
+  resolveSessionPolicy,
+  ScriptCallTracker,
+  type WorkMode,
+} from "./session-policy";
+import { createTaskStartTool } from "./task-start-tool";
 import { realClock } from "./clock";
 import { ExitNotifyGate } from "./exit-notify-gate";
 import { ExitWatchdog } from "./exit-watchdog";
@@ -18,7 +28,7 @@ import { join } from "node:path";
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { resolveAgent as resolveAgentDef } from "./agents/definition";
 import { createAgentLoader, type AgentLoader } from "./agents/loader";
-import { createBashOverride } from "./bash-override";
+import { createBashOverride, describeBashTool } from "./bash-override";
 import { cleanupSessionSpillFiles } from "./bounded-output";
 import { createComms, type CommsWithOrigin } from "./comms/comms";
 import { createRegistryCommsHost } from "./comms/registry-host";
@@ -27,7 +37,7 @@ import { registerReplyCommand } from "./comms/reply-command";
 import { installIdleTurnGuard } from "./idle-turn-guard";
 import { installWaitGuard } from "./wait-guard";
 import { installPollGuard } from "./poll-guard";
-import { describeManagerSearch, famulusPaths, getFamulusHome, loadConfig, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
+import { describeManagerSearch, famulusPaths, getFamulusHome, loadConfig, resolveCodemodeMode, resolveManagerPath, resolveSubagentConfig, shouldDetachOnShutdown, taskOutputPath } from "./config";
 import { ensureNativeManagerInstalled } from "./native-manager.js";
 import { formatDuration, formatExitFacts, formatMonitorTerminal, formatSubagentNotification, type TaskExitInfo } from "./format";
 import { EXTENSION_VERSION, ManagerClient, type ListTasksOptions, type ManagerEvent, type TaskRecord } from "./manager-client";
@@ -162,9 +172,46 @@ export default function (pi: ExtensionAPI): void {
 function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   const binding = createPiBinding();
   const pi = binding.api;
-  registerBehaviorGuidelines(pi);
   const home = getFamulusHome();
   const config = loadConfig(home);
+  const codemodeMode = resolveCodemodeMode(config);
+  const scriptTracker = new ScriptCallTracker();
+  /** Maps nested toolCallId -> active Codemode script leaseId for the current turn. */
+  const nestedCallLeases = new Map<string, string>();
+  let activeWorkMode: WorkMode = resolveEffectiveWorkMode({
+    home,
+    configWorkMode: config.workMode,
+  });
+  let ctx: ExtensionContext | null = null;
+  const getShellPath = () => {
+    try {
+      return pi.getSettings?.().shellPath;
+    } catch {
+      return undefined;
+    }
+  };
+  const getPolicy = () =>
+    resolveSessionPolicy({
+      identity: "parent",
+      workMode: activeWorkMode,
+      codemodeMode,
+      canContinue: detectCanContinue(ctx?.mode),
+    });
+  registerBehaviorGuidelines(pi, () => getPolicy().promptBody);
+  pi.on("tool_call", async (event) => {
+    const parentId = (event as { parentToolCallId?: string }).parentToolCallId;
+    if (!parentId) return undefined;
+    const sessionKey = ctx?.sessionManager.getSessionId() ?? "";
+    const lease = scriptTracker.lookup(sessionKey, parentId) ?? scriptTracker.lookupAny(parentId);
+    if (lease) {
+      nestedCallLeases.set(event.toolCallId, lease.leaseId);
+    }
+    return undefined;
+  });
+  pi.on("tool_result", async (event) => {
+    nestedCallLeases.delete(event.toolCallId);
+    return undefined;
+  });
   // pi update reinstalls extensions with npm. omit=optional drops the platform
   // package during that install. Fetch it in the background so a slow or
   // unreachable registry cannot stall extension startup.
@@ -194,7 +241,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   // Claude-style transcript pills for notifications (TUI only; no-ops elsewhere).
   registerFamulusMessageRenderers(pi);
 
-  let ctx: ExtensionContext | null = null;
   let client: ManagerClient | null = null;
   let notifyCenter: NotifyCenter | null = null;
   let monitorRegistry: MonitorRegistry | null = null;
@@ -301,6 +347,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     for (const task of tasks) {
       if (task.kind !== "shell") continue;
       if (task.origin?.via === "child-bash") continue;
+      if (task.script_lease) continue;
       if (sid && task.session_id && task.session_id !== sid) continue;
       if (workIndex.get(task.task_id) || taskMeta.has(task.task_id)) continue;
       const startedAt = task.started_at ?? now;
@@ -732,6 +779,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     getRegistry: () => subagentRegistry,
     getIndex: () => workIndex,
     syncWithManager: () => syncWithManager(),
+    getPolicy,
+    getShellPath,
+    getScriptLease: (toolCallId: string) => nestedCallLeases.get(toolCallId),
   };
 
   monitorRegistry = new MonitorRegistry({
@@ -741,6 +791,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     trackTask,
     clock,
     logEvent,
+    getShellPath,
     toast: (message, type) => {
       if (ctx?.hasUI) ctx.ui.notify(message, type);
     },
@@ -760,7 +811,42 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       })),
   });
 
-  pi.registerTool(createBashOverride(deps));
+  const initialPolicy = getPolicy();
+  const bashTool = createBashOverride(deps);
+  const syncPolicyTools = () => {
+    const policy = getPolicy();
+    const meta = describeBashTool(deps);
+    bashTool.description = meta.description;
+    bashTool.promptSnippet = meta.promptSnippet;
+    if (!policy.hostCanWake) {
+      try {
+        const active = pi.getActiveTools?.();
+        if (Array.isArray(active)) {
+          const filtered = active.filter((name) => name !== "task_start" && name !== "monitor");
+          if (filtered.length !== active.length) {
+            pi.setActiveTools?.(filtered);
+          }
+        }
+      } catch {
+        // Detached or minimal test host.
+      }
+    }
+  };
+  pi.registerTool(bashTool);
+  if (initialPolicy.exposeTaskStart) {
+    pi.registerTool(createTaskStartTool({
+      getClient: () => client,
+      home,
+      sessionId: () => ctx?.sessionManager.getSessionId() ?? "",
+      sessionEnv,
+      trackTask,
+      markNotifyOnExit,
+      getShellPath,
+      clock,
+      getIndex: () => workIndex,
+      getPolicy,
+    }));
+  }
   pi.registerTool(createTaskListTool({
     ...deps,
     getIndex: () => workIndex,
@@ -774,7 +860,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       noteStopRequested: (id) => monitorRegistry?.noteStopRequested(id),
     }),
   );
-  pi.registerTool(createMonitorTool(monitorRegistry, () => workIndex));
+  if (initialPolicy.exposeMonitor) {
+    pi.registerTool(createMonitorTool(monitorRegistry, () => workIndex, getPolicy));
+  }
+  if (codemodeMode !== "off") {
+    registerCodemodeAdapter(pi, {
+      mode: codemodeMode,
+      tracker: scriptTracker,
+      getSessionKey: () => ctx?.sessionManager.getSessionId() ?? "",
+      getClient: () => client,
+      getShellPath,
+      exposeTaskStart: initialPolicy.exposeTaskStart,
+    });
+  }
   registerTasksCommand(pi, {
     getRegistry: () => subagentRegistry,
     getIndex: () => workIndex,
@@ -1178,6 +1276,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     }
     await retiring;
     ctx = startCtx;
+    activeWorkMode = resolveEffectiveWorkMode({
+      home,
+      configWorkMode: config.workMode,
+      branch: startCtx.sessionManager.getBranch?.(),
+    });
+    syncPolicyTools();
+    // Persist effective work_mode on the session branch so continuation, wake
+    // resume, compaction, and crash recovery keep the exact same preference.
+    try {
+      pi.appendEntry?.(POLICY_ENTRY_TYPE, { workMode: activeWorkMode });
+    } catch {
+      // Non-persistent test host.
+    }
     noticeSessionId = startCtx.sessionManager.getSessionId();
     noticeSessionFile = startFile;
     binding.ready();
@@ -1750,6 +1861,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         enabled,
         getClient: () => client,
         getPeerApproval: () => loadConfig(home).peerApproval === true,
+        getSessionPolicy: () => {
+          const p = getPolicy();
+          return { workMode: p.workMode, backgroundCapable: p.hostCanWake };
+        },
       });
     },
   };
@@ -1813,6 +1928,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     await teardown(mapped ? { reason: mapped, dest: "live" } : undefined);
   });
 
+  pi.on("before_agent_start", async () => {
+    syncPolicyTools();
+  });
+
   pi.on("agent_start", async () => {
     herdrStatus?.mainStarted();
     osc7501?.mainStarted();
@@ -1833,6 +1952,19 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   installWaitGuard(pi, {
     enabled: config.waitGuard !== false,
     onBlock: (info) => logEvent("guard.wait", info),
+    getContext: ({ parentToolCallId }) => {
+      const policy = getPolicy();
+      const sessionKey = ctx?.sessionManager.getSessionId() ?? "";
+      const isScriptCall = Boolean(
+        parentToolCallId &&
+          (scriptTracker.lookup(sessionKey, parentToolCallId) ?? scriptTracker.lookupAny(parentToolCallId)),
+      );
+      return {
+        hostCanWake: policy.hostCanWake,
+        autoBackgroundBash: policy.autoBackgroundBash,
+        isScriptCall,
+      };
+    },
   });
   installPollGuard(pi, {
     enabled: config.pollGuard !== false,

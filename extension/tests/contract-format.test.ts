@@ -185,15 +185,13 @@ describe("formatTaskNotification (contract: Appendix A + §4.5 XML template)", (
   });
 });
 
-describe("formatBackgroundNotice (contract: Appendix A + §4.2 template)", () => {
-  it("tells the model the task id, output path, and to end its turn", () => {
-    // Model-facing tool result. The one-line transcript row is a renderer concern.
+describe("formatBackgroundNotice (contract: §1.4 C1)", () => {
+  it("tells the model the task id without exposing .output path while running", () => {
     const msg = formatBackgroundNotice("sh_a1b2c3d4", "npm run build", "/tmp/x.output");
     expect(msg).toContain("sh_a1b2c3d4");
-    expect(msg).toContain("/tmp/x.output");
-    expect(msg).toContain("npm run build");
-    expect(msg).toMatch(/do not poll/i);
-    expect(msg).toContain('<pi-famulus-wake kind="task">');
+    expect(msg).not.toContain("/tmp/x.output");
+    expect(msg).toMatch(/continues in the background/i);
+    expect(msg).toMatch(/wait for the exit wake/i);
   });
 });
 

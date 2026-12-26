@@ -15,6 +15,7 @@ import { MONITOR_IDLE_INSTRUCTION } from "./behavior-guidelines";
 import { realClock, type Clock, type ClockTimer } from "./clock";
 
 import type { ManagerClient, ManagerEvent, MonitorOutputRecord, TaskRecord } from "./manager-client";
+import { resolveSessionShell } from "./shell-dialect";
 import { DEFAULT_DEDUP_WINDOW_MS, MonitorOutputBuffer, mergeOutputInfo, type FingerprintMode } from "./monitor-output";
 import type { MonitorOutputInfo } from "./wake";
 import {
@@ -32,7 +33,7 @@ import {
   type OverloadSummaryOutput,
 } from "./monitor-batching";
 import type { NotifyCenter } from "./notify";
-import { fill, fillList, PROMPTS } from "./prompts.generated";
+import { fill, PROMPTS } from "./prompts.generated";
 import { statusGlyph, toolComponent } from "./tui/tool-component";
 import type { WorkIndex } from "./work-index";
 
@@ -58,7 +59,7 @@ const EXIT_AFTER_EVENT_MS = 2_000;
  * 2026-09-30c: 5 of the 6 FAILs outside grok). Its "Keep working" was tried
  * and dropped: gpt-6-luna started duplicate monitors (eval 2026-09-30d).
  */
-export const MONITOR_STARTED_INSTRUCTION = fill("tools.monitor.result.started", { monitorIdle: MONITOR_IDLE_INSTRUCTION });
+export const MONITOR_STARTED_INSTRUCTION = PROMPTS["tools.monitor.result.started"];
 /**
  * Events for ids the registry does not know yet. The manager streams a monitor
  * from spawn, so output and even the exit can arrive before `start()` has the
@@ -86,6 +87,8 @@ export interface MonitorDeps {
   afterStop?: () => void;
   /** Optional overload-policy overrides for tests. Production uses draft constants. */
   overload?: Partial<OverloadControllerOptions>;
+  /** Optional explicit shellPath from Pi session settings. */
+  getShellPath?: () => string | undefined;
 }
 
 interface MonitorEntry {
@@ -229,6 +232,7 @@ export class MonitorRegistry {
       timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.round(requested)));
     }
 
+    const shell = resolveSessionShell(this.deps.getShellPath?.());
     const { task_id } = await client.start({
       kind: "monitor",
       command: params.command,
@@ -238,6 +242,7 @@ export class MonitorRegistry {
       timeout_ms: null, // timeout is enforced extension-side to control the notice
       origin: { via: "monitor" },
       label: params.description,
+      shell: shell.spec,
     });
     this.deps.trackTask(task_id, { kind: "monitor", command: params.command, cwd: ctx.cwd });
     this.deps.logEvent?.("monitor.start", { id: task_id, description: params.description });
@@ -815,15 +820,21 @@ const monitorParameters = Type.Object({
 export function createMonitorTool(
   registry: MonitorRegistry,
   getIndex?: () => WorkIndex | null,
+  getPolicy?: () => { hostCanWake: boolean },
 ): ToolDefinition<typeof monitorParameters, { task_id: string; timeout_ms: number | null }> {
   return {
     name: "monitor",
     label: "Monitor",
-    description: fill("tools.monitor.description", { monitorIdle: MONITOR_IDLE_INSTRUCTION }),
+    description: PROMPTS["tools.monitor.description"],
     promptSnippet: PROMPTS["tools.monitor.snippet"],
-    promptGuidelines: fillList("tools.monitor.rules", { monitorIdle: MONITOR_IDLE_INSTRUCTION }),
+    promptGuidelines: [...PROMPTS["tools.monitor.rules"]],
     parameters: monitorParameters,
+    // Strictly Direct parent only: never projected into Codemode scripts.
+    exposure: "model-only",
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (getPolicy && !getPolicy().hostCanWake) {
+        throw new Error("monitor is unavailable in print mode (session cannot receive completion wakes)");
+      }
       const { taskId, timeoutMs } = await registry.start(params, ctx);
       const timeoutText =
         timeoutMs === null ? "persistent" : `timeout ${Math.round(timeoutMs / 1000)}s`;
@@ -831,7 +842,7 @@ export function createMonitorTool(
         content: [
           {
             type: "text",
-            text: `Monitor started · task ${taskId} · ${timeoutText}\n${MONITOR_STARTED_INSTRUCTION}`,
+            text: `Monitor ${taskId} started (${timeoutText}). ${MONITOR_STARTED_INSTRUCTION}`,
           },
         ],
         details: { task_id: taskId, timeout_ms: timeoutMs },

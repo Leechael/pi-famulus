@@ -133,11 +133,11 @@ describe("formatTaskNotification", () => {
 });
 
 describe("formatBackgroundNotice", () => {
-  it("keeps the model-facing notice actionable", () => {
+  it("keeps the model-facing notice actionable without exposing output path", () => {
     const text = formatBackgroundNotice("sh_a1b2c3d4", "npm run build", "/tmp/out.log");
-    expect(text).toContain("task_id: sh_a1b2c3d4");
-    expect(text).toContain("Output: /tmp/out.log");
-    expect(text).toContain("Do not poll");
+    expect(text).toContain("sh_a1b2c3d4");
+    expect(text).not.toContain("/tmp/out.log");
+    expect(text).toContain("Do not start another copy");
   });
 
   it("draws the transcript row from live task state, not from the model text", () => {
@@ -149,7 +149,7 @@ describe("formatBackgroundNotice", () => {
       glyph: "●",
       text: "sh_1 queued(load) · /tasks",
     });
-    expect(formatBackgroundNotice("sh_1", "npm run build", "/tmp/out.log", { queued: true })).toContain("queued(load)");
+    expect(formatBackgroundNotice("sh_1", "npm run build", "/tmp/out.log", { queued: true })).toContain("still queued");
     expect(backgroundRowText("sh_1", { status: "completed", exitCode: 0, startedAt: 0, endedAt: 14_000 }, 20_000)).toEqual({
       glyph: "✓",
       color: "success",

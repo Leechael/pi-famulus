@@ -47,8 +47,8 @@ export interface PollGuardOptions {
 
 const isActive = (status: string) => status === "pending" || status === "running";
 
-/** A tool result that started background work (bash backgrounded, monitor started). */
-const STARTED = /moved to background \(task_id: |Monitor started · task /;
+/** A tool result that started background work (bash backgrounded, task_start, monitor started). */
+const STARTED = /moved to background \(task_id: |Monitor started · task |^Task \S+ (?:continues in the background|is still queued|accepted; queued|started in the background)|^Monitor \S+ started/;
 
 function resultText(content: unknown): string {
   if (typeof content === "string") return content;

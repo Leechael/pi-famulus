@@ -166,7 +166,7 @@ describe("results that finish while the parent is gone", () => {
       await settleAsync();
       for (let i = 0; i < 2; i++) {
         const listed = await ext.pi.tool("task_list").execute(`list-${i}`, { all: true }, undefined, undefined, ext.ctx);
-        expect(textOf(listed)).toBe("No tasks.");
+        expect(textOf(listed)).toBe("No active tasks in this session.");
       }
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(ext.pi.sent).toHaveLength(0);

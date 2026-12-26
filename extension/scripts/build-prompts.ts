@@ -129,7 +129,7 @@ export function renderModule({ prompts, segments }: ReturnType<typeof parsePromp
     "",
     "/** Fill every item of a list prompt (rules) that has placeholders. */",
     "export function fillList<K extends keyof PromptVars>(id: K, vars: Record<PromptVars[K], string | number>): string[] {",
-    "  return (PROMPTS[id] as readonly string[]).map((item) =>",
+    "  return (PROMPTS[id] as unknown as readonly string[]).map((item) =>",
     "    item.replace(/\\{\\{(\\w+)\\}\\}/g, (_, name: string) => {",
     "      const v = (vars as Record<string, string | number>)[name];",
     "      if (v === undefined) throw new Error(`prompt ${id}: missing {{${name}}}`);",

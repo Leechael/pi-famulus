@@ -54,17 +54,44 @@ export default function replay(pi: ExtensionAPI): void {
   };
   if (sections) {
     const recorded = sections;
+    let resolvedPromise: Promise<{ sections: Record<string, string>; systemPrompt: string }> | undefined;
+    const resolvePrompt = () => {
+      resolvedPromise ??= (async () => {
+        let use = recorded;
+        const from = process.env.REPLAY_PROMPTS_FROM;
+        const to = process.env.REPLAY_PROMPTS_TO;
+        if (from || to) {
+          if (!from || !to) throw new Error("REPLAY_PROMPTS_FROM and REPLAY_PROMPTS_TO go together");
+          use = spliceSections(recorded, await import(from), await import(to));
+        }
+        const systemPrompt = Object.values(use).join("\n\n");
+        record({ systemPrompt });
+        return { sections: use, systemPrompt };
+      })();
+      return resolvedPromise;
+    };
+    // Pi skips before_agent_start on slash-command custom turns like /eval-replay,
+    // so apply the recorded/spliced sections in context_with_system as well.
     pi.on("before_agent_start", async () => {
-      let use = recorded;
-      const from = process.env.REPLAY_PROMPTS_FROM;
-      const to = process.env.REPLAY_PROMPTS_TO;
-      if (from || to) {
-        if (!from || !to) throw new Error("REPLAY_PROMPTS_FROM and REPLAY_PROMPTS_TO go together");
-        use = spliceSections(recorded, await import(from), await import(to));
-      }
-      const systemPrompt = Object.values(use).join("\n\n");
-      record({ systemPrompt });
+      const { systemPrompt } = await resolvePrompt();
       return { systemPrompt };
+    });
+    pi.on("context_with_system", async (event) => {
+      const { sections: use, systemPrompt } = await resolvePrompt();
+      const idx = event.messages.findIndex((m) => m.role === "system");
+      if (idx === 0) {
+        const current = event.messages[0];
+        if (current.role === "system" && current.content === systemPrompt) return undefined;
+        const next = event.messages.slice();
+        next[0] = { role: "system" as const, content: systemPrompt, sections: use, timestamp: current.timestamp };
+        return { messages: next };
+      }
+      return {
+        messages: [
+          { role: "system" as const, content: systemPrompt, sections: use, timestamp: Date.now() },
+          ...event.messages,
+        ],
+      };
     });
   }
   if (dump) {

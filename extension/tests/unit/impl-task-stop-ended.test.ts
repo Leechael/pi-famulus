@@ -35,7 +35,7 @@ describe("task_stop on a task that already ended", () => {
     const { run } = setup({ alreadyEnded: { status: "completed", exitCode: 0, signal: null } });
     const { text, details } = await run();
     expect(text).not.toMatch(/SIGTERM|stopped \(/);
-    expect(text).toMatch(/already ended/i);
+    expect(text).toMatch(/had already completed/i);
     expect(text).toMatch(/completed/);
     expect(text).toMatch(/exit code 0/);
     expect(details).toMatchObject({ task_id: "sh_1", stopped: false });
@@ -44,7 +44,7 @@ describe("task_stop on a task that already ended", () => {
   it("names the signal of a task that died of one", async () => {
     const { run } = setup({ alreadyEnded: { status: "killed", exitCode: null, signal: "SIGTERM" } });
     const { text } = await run();
-    expect(text).toMatch(/already ended/i);
+    expect(text).toMatch(/had already completed/i);
     expect(text).toMatch(/killed by SIGTERM/);
   });
 
@@ -57,7 +57,7 @@ describe("task_stop on a task that already ended", () => {
   it("still reports a real stop as one", async () => {
     const { run, order } = setup({ alreadyEnded: null });
     const { text, details } = await run();
-    expect(text).toMatch(/stopped \(SIGTERM/);
+    expect(text).toMatch(/Stop requested for task sh_1/i);
     expect(details).toMatchObject({ stopped: true });
     expect(order).toEqual(["note sh_1", "stop sh_1"]);
   });

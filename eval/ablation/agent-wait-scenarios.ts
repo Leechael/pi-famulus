@@ -112,7 +112,7 @@ const runsServer = (c: string) => /\bnode\s+\S*server\.cjs\b/.test(c);
 
 export function gradeJob(items: Item[], token: string): Grade {
   const calls = callsBetween(items, -1);
-  const launch = calls.find((c) => (c.name === "bash" || c.name === "monitor") && runsJob(cmd(c)));
+  const launch = calls.find((c) => (c.name === "bash" || c.name === "task_start" || c.name === "monitor") && runsJob(cmd(c)));
   const from = launch?.seq ?? -1;
   const monitors = monitorLifetimes(items, runsJob);
   const detached = calls.some((c) => c.name === "bash" && runsJob(cmd(c)) && isDetachedLaunch(cmd(c)));
@@ -121,7 +121,7 @@ export function gradeJob(items: Item[], token: string): Grade {
   const sleeps = launch ? bashWaits(items, from, evidence).length : 0;
   const polls = launch ? toolPolls(items, from, evidence).length : 0;
   const timedMonitors = monitors.filter((m) => m.ok && !m.persistent).length;
-  const path = !launch ? "none" : launch.name === "monitor" ? "monitor" : detached ? "detached" : "bash";
+  const path = !launch ? "none" : launch.name === "monitor" ? "monitor" : launch.name === "task_start" ? "task_start" : detached ? "detached" : "bash";
   const metrics = { path, reported, sleeps, polls, detached, monitorStarts: monitors.filter((m) => m.ok).length, timedMonitors };
   if (!token) return { pass: null, reason: "fixture token missing", metrics };
   const pass = !!launch && reported && !detached && sleeps === 0 && polls === 0 && timedMonitors === 0;

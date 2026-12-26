@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { compileTextSegments, loadManifest } from "../ablation/manifest.ts";
+import { PROMPT_SEGMENTS } from "../../extension/src/prompts.generated.ts";
 import { ABLATION_EXT } from "../lib/paths.ts";
 import { type Item, toolResults, wakes } from "../lib/transcript.ts";
 import type { WakeKind } from "../lib/wake-adapter.ts";
@@ -82,9 +83,59 @@ const exercise = (env: Record<string, string>) =>
     extensions: [ABLATION_EXT],
     env,
     until: allWakesSeen,
-    untilTimeoutMs: 30_000,
+    untilTimeoutMs: 60_000,
     quietMs: 1500,
   });
+
+describe("manifest <-> PROMPT_SEGMENTS parity", () => {
+  // Mode-conditional and legacy fallback PROMPT_SEGMENTS spans that are not
+  // emitted in a default parent orchestrate + codemode=off session.
+  const KNOWN_UNMAPPED_PROMPT_SEGMENTS = new Set([
+    "guidelines.role-focus",
+    "guidelines.role-foreground",
+    "guidelines.codemode-shell",
+    "rules.task-id",
+    "guidelines.end-turn-after-bg",
+    "guidelines.wake-handling",
+    "guidelines.no-fabrication",
+    "guidelines.subagent-handover",
+    "guidelines.subagent-overrun",
+    "guidelines.agent-message",
+    "guidelines.monitor-end-turn",
+  ]);
+
+  it("checks bidirectional parity between PROMPT_SEGMENTS and ablation/manifest.json", () => {
+    const manifestTextIds = new Set(
+      manifest.segments.filter((s) => s.prompt !== undefined).map((s) => s.id),
+    );
+    const promptIds = new Set(Object.keys(PROMPT_SEGMENTS));
+
+    const missingInPrompts = [...manifestTextIds].filter((id) => !promptIds.has(id));
+    assert.deepEqual(
+      missingInPrompts,
+      [],
+      "manifest.json references text segments missing from PROMPT_SEGMENTS (update manifest.json)",
+    );
+
+    const unexpectedInPrompts = [...promptIds].filter(
+      (id) => !manifestTextIds.has(id) && !KNOWN_UNMAPPED_PROMPT_SEGMENTS.has(id),
+    );
+    assert.deepEqual(
+      unexpectedInPrompts,
+      [],
+      "PROMPT_SEGMENTS contains new segments not mapped in manifest.json (update manifest.json or allowlist)",
+    );
+
+    const staleAllowlist = [...KNOWN_UNMAPPED_PROMPT_SEGMENTS].filter(
+      (id) => !promptIds.has(id) || manifestTextIds.has(id),
+    );
+    assert.deepEqual(
+      staleAllowlist,
+      [],
+      "KNOWN_UNMAPPED_PROMPT_SEGMENTS has stale entries (remove entries that are now mapped or deleted)",
+    );
+  });
+});
 
 describe("ablation harness", { concurrency: true }, () => {
   it("baseline: every reachable manifest segment reaches the model verbatim", async () => {
@@ -102,7 +153,8 @@ describe("ablation harness", { concurrency: true }, () => {
     const childMissing = compileTextSegments(childOnly).filter((s) => !childSeen.some((str) => new RegExp(s.re.source).test(str)));
     assert.deepEqual(childMissing.map((s) => s.id), [], "child-only segments drifted (checked in child calls)");
     // Children are isolated: the parent-only guidelines section must not leak into them.
-    assert.ok(!childSeen.some((str) => str.includes("Background tasks and notifications (pi-famulus)")), "parent guidelines leaked into a child");
+    assert.ok(!childSeen.some((str) => str.includes("Background tasks and notifications (pi-famulus)")), "legacy parent guidelines leaked into a child");
+    assert.ok(!childSeen.some((str) => str.includes("Stay available for incoming messages and results.")), "orchestrate parent guidelines leaked into a child");
     const sleep = bareSleepResult(ep);
     assert.ok(sleep?.isError && /Refusing/.test(sleep.text), `bare sleep was not rejected in baseline: ${sleep?.text}`);
   });

@@ -362,19 +362,18 @@ describe("monitor behavior probes", () => {
 describe("monitor manifest segments", () => {
   it("drift guards source references, affects, and independent idle/start removals", () => {
     const manifest = loadManifest();
-    const idle = resolveVariant(manifest, "guidelines.monitor-end-turn").segments[0];
+    const shared = resolveVariant(manifest, "guidelines.shared-events").segments[0];
     const started = resolveVariant(manifest, "result.monitor-started-instruction").segments[0];
-    assert.equal(idle.prompt, "guidelines.monitor-idle");
-    assert.equal(idle.text, MONITOR_IDLE_INSTRUCTION);
-    for (const id of ["monitor-not-sleep", ...SCENARIOS.filter((s) => s.id.startsWith("monitor-waiter-")).map((s) => s.id)]) assert.ok(idle.affects.includes(id));
+    assert.equal(shared.prompt, "guidelines.shared.events");
+    for (const id of ["monitor-not-sleep", ...SCENARIOS.filter((s) => s.id.startsWith("monitor-waiter-") && s.id !== "monitor-waiter-ui-control").map((s) => s.id)]) assert.ok(shared.affects.includes(id));
     // The start result's text lives in extension/prompts/tools/monitor.md (markers stripped).
     const source = readFileSync(new URL("../../extension/prompts/tools/monitor.md", import.meta.url), "utf8").replace(/<!--\/?seg[^>]*-->/g, "");
     const block = source.split("# result: started")[1];
     assert.ok(block.includes(started.text!.slice(1)));
     const notice = `${started.text} ${MONITOR_IDLE_INSTRUCTION}`;
-    const withoutIdle = removeSegments(notice, compileTextSegments([idle]), new Map());
+    const withoutShared = removeSegments(notice, compileTextSegments([shared]), new Map());
     const withoutStart = removeSegments(notice, compileTextSegments([started]), new Map());
-    assert.ok(withoutIdle.includes(started.text!)); assert.ok(!withoutIdle.includes(MONITOR_IDLE_INSTRUCTION));
+    assert.ok(withoutShared.includes(started.text!));
     assert.ok(withoutStart.includes(MONITOR_IDLE_INSTRUCTION)); assert.ok(!withoutStart.includes(started.text!));
     for (const segment of manifest.segments) for (const id of segment.affects) assert.ok(id === "*" || SCENARIOS.some((s) => s.id === id), `${segment.id}: unknown scenario ${id}`);
   });

@@ -38,14 +38,14 @@ describe("task_output poll guard", () => {
   it("tells the model to end its turn when a running task has nothing yet", async () => {
     const { read } = setup();
     const text = await read();
-    expect(text).toMatch(/with no tool call/i);
-    expect(text).toMatch(/pi-famulus-wake/);
+    expect(text).toMatch(/without a tool call/i);
+    expect(text).toMatch(/still running/i);
   });
 
   it("refuses a repeat read of a running task with no new output", async () => {
     const { read } = setup();
     await read();
-    await expect(read()).rejects.toThrow(/with no tool call/i);
+    await expect(read()).rejects.toThrow(/without a tool call/i);
   });
 
   it("allows another read once the task has written more", async () => {
@@ -71,7 +71,7 @@ describe("task_output poll guard", () => {
   it("tracks tasks separately", async () => {
     const { read } = setup();
     await read("sh_1");
-    await expect(read("sh_2")).resolves.toMatch(/with no tool call/i);
+    await expect(read("sh_2")).resolves.toMatch(/without a tool call/i);
   });
 
   it("never blocks reads of a finished task", async () => {
@@ -90,7 +90,7 @@ describe("task_output poll guard", () => {
     const tool = createTaskOutputTool({ getClient: () => null, getIndex: () => index });
     const read = () => tool.execute("t", { task_id: "ch_1" }, undefined as never, undefined as never, {} as never);
     const first = await read();
-    expect((first.content[0] as { text: string }).text).toMatch(/with no tool call/i);
+    expect((first.content[0] as { text: string }).text).toMatch(/without a tool call/i);
     await expect(read()).rejects.toThrow(/no new output/i);
   });
 
@@ -105,9 +105,9 @@ describe("task_output poll guard", () => {
     await expect(read()).rejects.toThrow(/no new output/i);
   });
 
-  it("says in its description that it is not a way to wait", () => {
+  it("says in its description that it returns immediately", () => {
     const tool = createTaskOutputTool({ getClient: () => null });
-    expect(tool.description).toMatch(/not.*wait/i);
+    expect(tool.description).toMatch(/returns immediately/i);
   });
 });
 
@@ -123,33 +123,31 @@ describe("task_list while work runs", () => {
     return (res.content[0] as { text: string }).text;
   }
 
-  it("tells the model to end its turn when something is still running", async () => {
-    expect(await list("running")).toMatch(/with no tool call/i);
-  });
-
-  it("tells the model to end its turn when something is queued", async () => {
-    expect(await list("pending")).toMatch(/with no tool call/i);
-  });
-
   it("says nothing extra when everything has finished", async () => {
-    expect(await list("completed")).not.toMatch(/with no tool call/i);
+    expect(await list("completed")).not.toMatch(/notifies this session/i);
+  });
+
+  it("tells the model running work notifies when it finishes", async () => {
+    expect(await list("running")).toMatch(/notifies this session/i);
+  });
+
+  it("tells the model pending work notifies when it finishes", async () => {
+    expect(await list("pending")).toMatch(/notifies this session/i);
   });
 });
 
-// Eval batch 2 (2026-09-29): kimi-for-coding wrote "I'll end my turn now" and
-// called another tool in the same message, three times. "End your turn" never
-// said what that means in practice: a reply with no tool call.
-describe("wait instructions say what ending the turn means", () => {
+describe("wait instructions match §1.2–§1.4 architecture", () => {
   it("in the system guidelines", () => {
-    expect(BEHAVIOR_GUIDELINES).toMatch(/no tool call/);
-    expect(BEHAVIOR_GUIDELINES).toMatch(/does not end/);
+    expect(BEHAVIOR_GUIDELINES).toMatch(/without calling a tool/);
   });
 
-  it("in the background notice", () => {
-    expect(formatBackgroundNotice("sh_1", "./build.sh", "/tmp/out")).toMatch(/with no tool call/);
+  it("in the background notice without exposing output path", () => {
+    const notice = formatBackgroundNotice("sh_1", "./build.sh", "/tmp/out");
+    expect(notice).toMatch(/end this turn now with no tool call and wait for the exit wake/);
+    expect(notice).not.toContain("/tmp/out");
   });
 
   it("in the task_output description", () => {
-    expect(createTaskOutputTool({ getClient: () => null }).description).toMatch(/no tool call/);
+    expect(createTaskOutputTool({ getClient: () => null }).description).toMatch(/Returns immediately/);
   });
 });

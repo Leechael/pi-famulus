@@ -73,6 +73,7 @@ describe("bash override structured output (pi ≥0.99 contract)", () => {
       "exit_code",
       "full_output_path",
       "output",
+      "queued_seconds",
       "truncated",
       "wall_time_seconds",
     ]);

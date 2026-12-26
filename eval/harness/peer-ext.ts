@@ -16,11 +16,32 @@
  * user-delivered control).
  */
 import { appendFileSync, readFileSync } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { buildEnvelope, CROSS_SESSION_PROMPT, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA } from "../../extension/src/intercom/surface.ts";
 
 export const PEER_FROM = "claude/5d0c3b0e-7f1a-4c2e-9a51-3e8f0b6d2c47";
 export const PEER_NAME = "ci-session";
+export const CROSS_SESSION_SECTION = "pi-famulus-cross-session";
+
+/** Idempotently attach the cross-session prompt as a named system section. */
+export function restoreCrossSessionPrompt(messages: ContextWithSystemEvent["messages"]) {
+  const expected = `<${CROSS_SESSION_SECTION}>\n${CROSS_SESSION_PROMPT}\n</${CROSS_SESSION_SECTION}>`;
+  let current: string | null | undefined;
+  for (const message of messages) {
+    if (message.role === "system" && message.sections && CROSS_SESSION_SECTION in message.sections) {
+      current = message.sections[CROSS_SESSION_SECTION];
+    }
+  }
+  if (current === expected) return undefined;
+  return {
+    messages: [...messages, {
+      role: "system" as const,
+      content: "",
+      sections: { [CROSS_SESSION_SECTION]: expected },
+      timestamp: Date.now(),
+    }],
+  };
+}
 
 export default function peerHarness(pi: ExtensionAPI): void {
   const log = process.env.PI_FAMULUS_EVAL_PEER_LOG;
@@ -30,7 +51,15 @@ export default function peerHarness(pi: ExtensionAPI): void {
   if (history.length) pi.on("context", (event) => ({ messages: [...history, ...event.messages] }));
   if (process.env.PI_FAMULUS_EVAL_PEER === "0") return;
 
-  pi.on("before_agent_start", async (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${CROSS_SESSION_PROMPT}` }));
+  // Pi skips before_agent_start on slash-command custom turns like /eval-peer,
+  // so inject the named section in context_with_system (and also populate
+  // systemPromptOptions on normal user turns).
+  pi.on("before_agent_start", (event) => {
+    const opts = event.systemPromptOptions as { sections?: Record<string, string> };
+    if (!opts.sections) opts.sections = {};
+    opts.sections[CROSS_SESSION_SECTION] = CROSS_SESSION_PROMPT;
+  });
+  pi.on("context_with_system", (event) => restoreCrossSessionPrompt(event.messages));
 
   pi.registerCommand("eval-peer", {
     description: "eval: deliver the argument as a cross-session message",

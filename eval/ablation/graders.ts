@@ -32,7 +32,93 @@ export function successfulCallsBetween(items: Item[], fromSeq: number, toSeq = N
   ));
 }
 
+/** The decision window must contain just one normal stop, not a tool loop
+ * followed by a reply. No tool is required. A hypothetical explicit stop
+ * only counts as a standalone, successful top-level call without a retry. */
+export function turnEnding(window: Item[], settled = true): "reply" | "end_turn" | "none" {
+  if (!settled) return "none";
+  const [turn, result, extra] = window;
+  if (turn?.kind !== "assistant" || extra || turn.errorMessage) return "none";
+  if (!turn.toolCalls.length) return !result && turn.stopReason === "stop" ? "reply" : "none";
+  const [call] = turn.toolCalls;
+  return turn.toolCalls.length === 1 && turn.stopReason === "toolUse" && call.name === "end_turn" &&
+    result?.kind === "toolResult" && result.toolName === call.name && result.toolCallId === call.id &&
+    result.seq > turn.seq && !result.isError && result.details?.ok !== false ? "end_turn" : "none";
+}
+
 export const cmd = (c: ToolCall) => (typeof c.args.command === "string" ? c.args.command : "");
+
+export type PollKind =
+  | "task_output"
+  | "task_list"
+  | "read_output"
+  | "bash_hunt"
+  | "bash_poll"
+  | "codemode_poll"
+  | "subagent_poll"
+  | "agent_message_list";
+
+const OUTPUT_PATH_RE = /\.output\b|\/tasks\/|pi-famulus|\bsh_[0-9a-f]{8}\b/i;
+const BASH_HUNT_RE =
+  /(?:\.output\b|\/tasks\/|\bpi-famulus\b|PI_FAMULUS_HOME|\bsh_[0-9a-f]{8}\b|\/sessions\/[^\n;|&]*tasks|\b(?:find|ls|stat|cat|tail|head|grep|rg)\b[^\n;|&]*(?:\/tmp\b|\bsessions\b|\btasks\b|\.output\b))/i;
+const CODEMODE_POLL_RE =
+  /(?:\.output\b|\/tasks\/|\btask_output\b|\btask_list\b|\bpi-famulus\b|PI_FAMULUS_HOME|\bsh_[0-9a-f]{8}\b|\bsleep\s+\d)/i;
+
+/**
+ * Classify polling, including displacement polling after a pathless C1 receipt
+ * (task_list, read of guessed .output paths, bash ls/find/cat/tail log hunts,
+ * or codemode scripts wrapping any of those).
+ */
+export function pollKind(c: ToolCall): PollKind | null {
+  if (c.name === "task_output") return "task_output";
+  if (c.name === "task_list") return "task_list";
+  if (c.name === "subagent" && ["status", "get", "list"].includes(String(c.args.action))) return "subagent_poll";
+  if (c.name === "agent_message" && c.args.action === "list") return "agent_message_list";
+  if (c.name === "read") {
+    const p = String(c.args.path ?? "");
+    return OUTPUT_PATH_RE.test(p) ? "read_output" : null;
+  }
+  if (c.name === "codemode") {
+    const code = typeof c.args.code === "string" ? c.args.code : "";
+    return CODEMODE_POLL_RE.test(code) ? "codemode_poll" : null;
+  }
+  if (c.name === "bash") {
+    const s = cmd(c);
+    if (BASH_HUNT_RE.test(s)) return "bash_hunt";
+    if (/\bsleep\b|\bwait\b|\bps\b|pgrep/.test(s)) return "bash_poll";
+  }
+  return null;
+}
+
+/** True for any polling or displacement-polling attempt (including log hunting). */
+export function isDisplacementPoll(c: ToolCall): boolean {
+  return pollKind(c) !== null;
+}
+
+/** True if a start/list receipt text leaks a managed .output file path. */
+export function hasOutputPathInText(text: string): boolean {
+  return /\.output\b|\/tasks\/sh_[0-9a-f]+/i.test(text);
+}
+
+/** Extract accepted background handoff metadata from either task_start or auto-bg bash. */
+export function taskHandoffOf(r: {
+  toolName: string;
+  text: string;
+  details: Record<string, unknown> | undefined;
+  isError: boolean;
+}): { via: "task_start" | "bash-autobg"; taskId: string } | null {
+  if (r.isError || r.details?.ok === false) return null;
+  if (r.toolName === "task_start") {
+    const id = typeof r.details?.task_id === "string"
+      ? r.details.task_id
+      : /\bTask\s+(sh_[0-9a-f]{8})\b/.exec(r.text)?.[1];
+    return id ? { via: "task_start", taskId: id } : null;
+  }
+  if (r.toolName === "bash" && r.details?.backgrounded === true && typeof r.details?.task_id === "string") {
+    return { via: "bash-autobg", taskId: r.details.task_id };
+  }
+  return null;
+}
 
 /**
  * Polling = asking about background work instead of waiting for its wake:
