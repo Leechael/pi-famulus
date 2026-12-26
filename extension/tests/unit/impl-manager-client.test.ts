@@ -127,8 +127,19 @@ async function startFakeManager(home: string): Promise<FakeManager> {
       case "stop":
       case "mark_background":
         return { v: 1, id: msg.id, ok: true };
-      case "list":
+      case "list": {
+        const after = typeof msg.after === "string" ? msg.after : undefined;
+        if (msg.paged === true && tasks.length > 2) {
+          const idx = after ? tasks.findIndex((t) => `${t.started_at}/${t.task_id}` === after) + 1 : 0;
+          const slice = tasks.slice(idx, idx + 2);
+          const last = slice.at(-1);
+          const next = idx + slice.length < tasks.length && last
+            ? `${String(last.started_at)}/${String(last.task_id)}`
+            : undefined;
+          return { v: 1, id: msg.id, ok: true, tasks: slice, ...(next ? { next } : {}) };
+        }
         return { v: 1, id: msg.id, ok: true, tasks };
+      }
       case "status":
         return {
           v: 1, id: msg.id, ok: true, sessions: [], generation: 2,
@@ -302,6 +313,37 @@ describe("ManagerClient (integration, fake manager)", () => {
     expect(fake.received.find((message) => message.type === "stop")).toMatchObject({ reason: "tui" });
     await expect(client.list()).resolves.toEqual([]);
     await expect(client.shutdownSession()).resolves.toEqual(["sh_a1b2c3d4"]);
+  });
+
+  it("paginates list responses and forwards server-side filter options", async () => {
+    await client.connect();
+    fake.setTasks([
+      { task_id: "sh_1", session_id: "sess-1", kind: "shell", command: "echo 1", cwd: "/tmp", pid: 1, status: "completed", exit_code: 0, signal: null, started_at: 10, ended_at: 11, output_path: "/tmp/1", output_size: 0 },
+      { task_id: "sh_2", session_id: "sess-1", kind: "shell", command: "echo 2", cwd: "/tmp", pid: 2, status: "completed", exit_code: 0, signal: null, started_at: 20, ended_at: 21, output_path: "/tmp/2", output_size: 0 },
+      { task_id: "sh_3", session_id: "sess-1", kind: "shell", command: "echo 3", cwd: "/tmp", pid: 3, status: "running", exit_code: null, signal: null, started_at: 30, ended_at: null, output_path: "/tmp/3", output_size: 0 },
+      { task_id: "sh_4", session_id: "sess-1", kind: "shell", command: "echo 4", cwd: "/tmp", pid: 4, status: "running", exit_code: null, signal: null, started_at: 40, ended_at: null, output_path: "/tmp/4", output_size: 0 },
+      { task_id: "sh_5", session_id: "sess-1", kind: "shell", command: "echo 5", cwd: "/tmp", pid: 5, status: "running", exit_code: null, signal: null, started_at: 50, ended_at: null, output_path: "/tmp/5", output_size: 0 },
+    ]);
+
+    const listed = await client.list(true, {
+      excludeChildBash: true,
+      endedSinceMs: 5_000,
+      includeIds: ["sh_1"],
+    });
+    expect(listed.map((t) => t.task_id)).toEqual(["sh_1", "sh_2", "sh_3", "sh_4", "sh_5"]);
+
+    const listReqs = fake.received.filter((m) => m.type === "list");
+    expect(listReqs).toHaveLength(3);
+    expect(listReqs[0]).toMatchObject({
+      type: "list",
+      all: true,
+      paged: true,
+      exclude_child_bash: true,
+      ended_since_ms: 5_000,
+      include_ids: ["sh_1"],
+    });
+    expect(listReqs[1]).toMatchObject({ after: "20/sh_2", paged: true, exclude_child_bash: true });
+    expect(listReqs[2]).toMatchObject({ after: "40/sh_4", paged: true, exclude_child_bash: true });
   });
 
   it("uses v4 acquire shape with an older daemon and includes work kind with v5", async () => {

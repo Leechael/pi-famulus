@@ -146,6 +146,11 @@ export class MonitorRegistry {
     return () => this.changeListeners.delete(cb);
   }
 
+  /** Every monitor id still awaiting a terminal exit (including stop-requested ones). */
+  trackedIds(): string[] {
+    return [...this.entries.keys()];
+  }
+
   /** Active monitors for the fleet status surface and task_list extras. */
   listActive(): { taskId: string; description: string; startedAt: number; remainingMs: number | null; persistent: boolean; lastEventAt?: number; lastOutputAt?: number; wakeOn?: string; stallAfterMs?: number }[] {
     const now = this.clock.now();

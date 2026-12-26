@@ -232,7 +232,8 @@ The `signal` field (`task_exited` event and TaskRecord) is a signal-name string,
 ← {"ok":true, "tasks":[...], "next":"<started_at>/<task_id>"}  // no next = last page
 ```
 - Extension connection: own session only; CLI connection: `all:true` or an explicit `session_id` can inspect all
-- Sorted by `(started_at, task_id)`. Without `paged`, return the whole table in one frame, or `E_INTERNAL` if it exceeds 4 MiB; with `paged:true`, fill each page to the frame budget (at least one record), include `next` if more remain, and use it as `after` for the next page. The cursor is the last record's `started_at/task_id`, so deletion between pages does not shift subsequent records. CLI `sessions` / `ls` / `show` / `kill-session` all fetch pages; older daemons unaware of `paged` ignore it and return no `next`, so the CLI still fetches only once
+- Optional server-side filters (all additive; omitted fields preserve the full session view): `task_ids` (exact id lookup), `exclude_child_bash` (drop `origin.via == "child-bash"`), `running_only` (drop terminal tasks), `ended_since_ms` (drop terminal tasks whose `ended_at < cutoff`), and `include_ids` (always retain specific tracked ids across `exclude_child_bash` / `running_only` / `ended_since_ms`)
+- Sorted by `(started_at, task_id)`. Without `paged`, return the whole table in one frame, or `E_INTERNAL` if it exceeds 4 MiB; with `paged:true`, fill each page to the frame budget (at least one record), include `next` if more remain, and use it as `after` for the next page. The cursor is the last record's `started_at/task_id`, so deletion between pages does not shift subsequent records. Both the extension and CLI `sessions` / `ls` / `show` / `kill-session` fetch pages; older daemons unaware of `paged` or the filter fields ignore them and return no `next`, so callers still fetch once
 
 **watch / unwatch** — Subscribe to a task's output-stream events:
 ```json

@@ -379,6 +379,25 @@ pub enum RequestKind {
         paged: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+        /// Exact task-id lookup filter (still scoped by connection access).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_ids: Option<Vec<String>>,
+        /// Exclude subagent `child-bash` shells (`origin.via == "child-bash"`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclude_child_bash: bool,
+        /// Exclude finished tasks unless named in `include_ids`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        running_only: bool,
+        /// Exclude finished tasks whose `ended_at` precedes this epoch-ms
+        /// cutoff (unless named in `include_ids`). Running tasks and tasks
+        /// without `ended_at` are kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended_since_ms: Option<u64>,
+        /// Task ids always retained across `exclude_child_bash`,
+        /// `running_only`, and `ended_since_ms` (e.g. live tracked ids being
+        /// reconciled for a missed exit).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        include_ids: Vec<String>,
     },
     Watch {
         task_id: String,

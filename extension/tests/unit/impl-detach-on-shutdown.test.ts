@@ -80,6 +80,24 @@ describe("detach on shutdown", () => {
         reconcile_code: WARN_CODE.RECONCILE_TASKS,
         reconcile_error: "list exploded",
       });
+      expect(ext.manager.listCalls.at(-1)?.options).toMatchObject({
+        excludeChildBash: true,
+      });
+      expect(typeof ext.manager.listCalls.at(-1)?.options?.endedSinceMs).toBe("number");
+    } finally {
+      hostedFakeState().listError = null;
+      await ext.shutdown().catch(() => {});
+    }
+  });
+
+  it("suppresses RECONCILE_TASKS when a rebound connection rejects list", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-reconcile-rebound", cwd: home });
+    try {
+      ext.manager.reboundState = true;
+      hostedFakeState().listError = new Error("E_INTERNAL: connection gone");
+      ext.manager.fireReconnect();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(readSessionHealth(home, "sess-reconcile-rebound")).toBeUndefined();
     } finally {
       hostedFakeState().listError = null;
       await ext.shutdown().catch(() => {});

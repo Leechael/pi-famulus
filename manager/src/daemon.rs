@@ -1374,7 +1374,10 @@ fn register_conn(
 fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
     if let Some(h) = st.conns.remove(&conn_id) {
         if h.supervisor {
-            let _ = st.supervision.send(SupervisionRequest { reload: false, reply: None });
+            let _ = st.supervision.send(SupervisionRequest {
+                reload: false,
+                reply: None,
+            });
         }
         st.hosted.drop_conn(conn_id);
         if h.role != ConnRole::Child {
@@ -1395,7 +1398,10 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         }
         if let Some(sid) = &h.session_id {
             let home = st.home.clone();
-            let owns = st.sessions.get(sid).is_some_and(|s| s.conn_id == Some(conn_id));
+            let owns = st
+                .sessions
+                .get(sid)
+                .is_some_and(|s| s.conn_id == Some(conn_id));
             if owns && why == "closed" {
                 finalize_queued_shells_for_session(st, sid, "session-closed");
             }
@@ -1855,11 +1861,30 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
             session_id,
             paged,
             after,
+            task_ids,
+            exclude_child_bash,
+            running_only,
+            ended_since_ms,
+            include_ids,
         } => {
             respond(
                 &tx,
                 &id,
-                handle_list(&state, conn_id, all, session_id, paged, after),
+                handle_list(
+                    &state,
+                    conn_id,
+                    ListFilter {
+                        _all: all,
+                        session_id,
+                        paged,
+                        after,
+                        task_ids,
+                        exclude_child_bash,
+                        running_only,
+                        ended_since_ms,
+                        include_ids,
+                    },
+                ),
             )
             .await
         }
@@ -2136,9 +2161,7 @@ async fn dispatch(state: Shared, conn_id: u64, req: Request, tx: OutTx) {
         RequestKind::ReloadMessaging => {
             respond(&tx, &id, handle_reload_messaging(&state).await).await
         }
-        RequestKind::NetworkStatus => {
-            respond(&tx, &id, handle_network_status(&state).await).await
-        }
+        RequestKind::NetworkStatus => respond(&tx, &id, handle_network_status(&state).await).await,
         RequestKind::MeshTransferRoot { target } => {
             respond(&tx, &id, handle_mesh_transfer_root(&state, &target).await).await
         }
@@ -2193,11 +2216,12 @@ async fn handle_clock(
         RequestKind::ClockAdvance { ms } => {
             let status = m.advance(*ms);
             if let Some(rt) = current_intercom_rt(state) {
-                rt.collect_ingress_for_test_clock().await
+                rt.collect_ingress_for_test_clock()
+                    .await
                     .map_err(|message| ProtoError::new(E_INTERNAL, message))?;
             }
             status
-        },
+        }
         _ => m.status(),
     };
     status.dropped_oversized_frames = OVERSIZED_DROPPED.load(std::sync::atomic::Ordering::SeqCst);
@@ -2315,13 +2339,20 @@ fn encode_event_bytes(kind: &EventKind) -> Arc<Vec<u8>> {
     Arc::new(encode(&Event::new(kind.clone())))
 }
 
-fn access_for(st: &DaemonState, conn_id: u64) -> Access {
-    match st.conns.get(&conn_id) {
-        Some(h) if h.kind == ClientKind::Extension => match &h.session_id {
-            Some(sid) => Access::Extension(sid.clone()),
-            None => Access::Cli,
+fn access_for(st: &DaemonState, conn_id: u64) -> Result<Access, ProtoError> {
+    let h = st
+        .conns
+        .get(&conn_id)
+        .ok_or_else(|| ProtoError::new(E_INTERNAL, "connection gone"))?;
+    match h.kind {
+        ClientKind::Extension => match &h.session_id {
+            Some(sid) => Ok(Access::Extension(sid.clone())),
+            None => Err(ProtoError::new(
+                E_SESSION_REQUIRED,
+                "extension connection has no session",
+            )),
         },
-        _ => Access::Cli,
+        ClientKind::Cli => Ok(Access::Cli),
     }
 }
 
@@ -2515,8 +2546,8 @@ fn load_snapshot_locked(
     } else {
         st.host_cpu_cores
     };
-    let host_load =
-        pinned_host.unwrap_or_else(|| crate::load::calibrated_host_load(load_1m, host_cpu_load, ncpu));
+    let host_load = pinned_host
+        .unwrap_or_else(|| crate::load::calibrated_host_load(load_1m, host_cpu_load, ncpu));
     let samples = running_managed_shell_samples(st);
     // Hermetic tests pin PI_FAMULUS_TEST_LOAD=0 to signal an idle host without
     // letting bursts of rapid test shells trip startup virtual load.
@@ -2932,7 +2963,7 @@ fn fail_queued_shell(state: &Shared, task_id: &str, session_id: &str, error: &st
 
 fn handle_renice_task(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk, ProtoError> {
     let mut st = state.lock().unwrap();
-    let acc = access_for(&st, conn_id);
+    let acc = access_for(&st, conn_id)?;
     let e = st.registry.visible_mut(task_id, &acc)?;
     if e.record.status != TaskStatus::Running || e.record.queued || e.record.pid == 0 {
         return Err(ProtoError::new(
@@ -2957,7 +2988,7 @@ fn handle_renice_task(state: &Shared, conn_id: u64, task_id: &str) -> Result<Uni
 fn handle_admit_queued(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk, ProtoError> {
     let q = {
         let mut st = state.lock().unwrap();
-        let acc = access_for(&st, conn_id);
+        let acc = access_for(&st, conn_id)?;
         let e = st.registry.visible(task_id, &acc)?;
         if !e.record.queued {
             return Err(ProtoError::new(E_BAD_REQUEST, "task is not load-queued"));
@@ -3004,7 +3035,7 @@ async fn handle_wait(
     loop {
         let mut rx = {
             let st = state.lock().unwrap();
-            let acc = access_for(&st, conn_id);
+            let acc = access_for(&st, conn_id)?;
             let e = st.registry.visible(task_id, &acc)?;
             if e.record.status.is_terminal() {
                 return Ok(WaitOk {
@@ -3051,7 +3082,7 @@ fn handle_output(
     }
     let (src, status, exit_code, total_size) = {
         let st = state.lock().unwrap();
-        let acc = access_for(&st, conn_id);
+        let acc = access_for(&st, conn_id)?;
         let e = st.registry.visible(task_id, &acc)?;
         let out = e.output.lock().unwrap();
         let total = out.total_size;
@@ -3116,7 +3147,7 @@ fn handle_stop(
     let (pid, home, sid, queued) = {
         let mut st = state.lock().unwrap();
         let home = st.home.clone();
-        let acc = access_for(&st, conn_id);
+        let acc = access_for(&st, conn_id)?;
         let (pid, sid, queued) = {
             let e = st.registry.visible_mut(task_id, &acc)?;
             if !e.owns_live_group() {
@@ -3229,7 +3260,7 @@ fn handle_mark_background(
     let (home, rec) = {
         let mut st = state.lock().unwrap();
         let home = st.home.clone();
-        let acc = access_for(&st, conn_id);
+        let acc = access_for(&st, conn_id)?;
         let e = st.registry.visible_mut(task_id, &acc)?;
         if e.record.status != TaskStatus::Running || e.record.backgrounded_at.is_some() {
             return Ok(UnitOk {});
@@ -3343,21 +3374,63 @@ pub fn spawn_group_watcher(state: &Shared, task_id: &str, pgid: u32, job_generat
     });
 }
 
-fn handle_list(
-    state: &Shared,
-    conn_id: u64,
+struct ListFilter {
     _all: bool,
     session_id: Option<String>,
     paged: bool,
     after: Option<String>,
-) -> Result<ListOk, ProtoError> {
-    let after = match after.as_deref().map(parse_list_cursor) {
+    task_ids: Option<Vec<String>>,
+    exclude_child_bash: bool,
+    running_only: bool,
+    ended_since_ms: Option<u64>,
+    include_ids: Vec<String>,
+}
+
+impl ListFilter {
+    fn matches(
+        &self,
+        r: &TaskRecord,
+        pinned: &HashSet<&str>,
+        only: Option<&HashSet<&str>>,
+    ) -> bool {
+        if let Some(only) = only {
+            if !only.contains(r.task_id.as_str()) {
+                return false;
+            }
+        }
+        if pinned.contains(r.task_id.as_str()) {
+            return true;
+        }
+        if self.exclude_child_bash && r.origin.as_ref().is_some_and(|o| o.via == "child-bash") {
+            return false;
+        }
+        if r.status != TaskStatus::Running {
+            if self.running_only {
+                return false;
+            }
+            if let Some(cutoff) = self.ended_since_ms {
+                if r.ended_at.is_some_and(|ended| ended < cutoff) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn handle_list(state: &Shared, conn_id: u64, filter: ListFilter) -> Result<ListOk, ProtoError> {
+    let after = match filter.after.as_deref().map(parse_list_cursor) {
         None => None,
         Some(Some(c)) => Some(c),
         Some(None) => return Err(ProtoError::new(E_BAD_REQUEST, "list: bad `after` cursor")),
     };
+    let only: Option<HashSet<&str>> = filter
+        .task_ids
+        .as_ref()
+        .map(|ids| ids.iter().map(String::as_str).collect());
+    let pinned: HashSet<&str> = filter.include_ids.iter().map(String::as_str).collect();
     let st = state.lock().unwrap();
-    let acc = access_for(&st, conn_id);
+    let acc = access_for(&st, conn_id)?;
     let mut tasks: Vec<TaskRecord> = st
         .registry
         .tasks
@@ -3366,16 +3439,17 @@ fn handle_list(
             // §3.3: extension connections only ever see their own session.
             Access::Extension(sid) => e.record.session_id == *sid,
             // cli is admin: explicit session filter, otherwise everything.
-            Access::Cli => match &session_id {
+            Access::Cli => match &filter.session_id {
                 Some(s) => e.record.session_id == *s,
                 None => true,
             },
         })
+        .filter(|e| filter.matches(&e.record, &pinned, only.as_ref()))
         .map(|e| e.record.clone())
         .collect();
     // task_id breaks started_at ties, so pages have a total order.
     tasks.sort_by(|a, b| (a.started_at, &a.task_id).cmp(&(b.started_at, &b.task_id)));
-    if !paged && after.is_none() {
+    if !filter.paged && after.is_none() {
         return Ok(ListOk { tasks, next: None });
     }
     if let Some((at, tid)) = &after {
@@ -3419,7 +3493,7 @@ fn handle_watch_on(
     req_id: &str,
 ) -> Result<(), ProtoError> {
     let mut st = state.lock().unwrap();
-    let acc = access_for(&st, conn_id);
+    let acc = access_for(&st, conn_id)?;
     let e = st.registry.visible_mut(task_id, &acc)?;
     e.watchers.insert(conn_id);
     let path = e.record.output_path.clone();
@@ -3449,7 +3523,7 @@ fn handle_watch_on(
 
 fn handle_unwatch(state: &Shared, conn_id: u64, task_id: &str) -> Result<UnitOk, ProtoError> {
     let mut st = state.lock().unwrap();
-    let acc = access_for(&st, conn_id);
+    let acc = access_for(&st, conn_id)?;
     let e = st.registry.visible_mut(task_id, &acc)?;
     e.watchers.remove(&conn_id);
     Ok(UnitOk {})
@@ -3657,7 +3731,11 @@ fn messaging_status(state: &Shared) -> MessagingStatus {
 async fn handle_network_status(state: &Shared) -> Result<NetworkStatusOk, ProtoError> {
     let (rt_slot, error_slot, home) = {
         let st = state.lock().unwrap();
-        (st.intercom_rt.clone(), st.intercom_error.clone(), st.home.clone())
+        (
+            st.intercom_rt.clone(),
+            st.intercom_error.clone(),
+            st.home.clone(),
+        )
     };
     let runtime = rt_slot.lock().unwrap().clone();
     if let Some(rt) = runtime {
@@ -3775,7 +3853,10 @@ async fn handle_supervise(state: &Shared, conn_id: u64) -> Result<SuperviseOk, P
     };
     let (reply, response) = tokio::sync::oneshot::channel();
     sender
-        .send(SupervisionRequest { reload: false, reply: Some(reply) })
+        .send(SupervisionRequest {
+            reload: false,
+            reply: Some(reply),
+        })
         .map_err(|_| ProtoError::new(E_INTERNAL, "manager stopped before supervising"))?;
     let intercom = response
         .await
@@ -3870,11 +3951,14 @@ async fn reset_intercom_ports(state: &Shared) {
         // order survives the reset.
         let st = state.lock().unwrap();
         let guard = st.intercom_ports.lock().unwrap();
-        guard.values().map(|e| IntercomEntry {
-            tx: e.tx.clone(),
-            shutdown: e.shutdown.clone(),
-            reset: e.reset.clone(),
-        }).collect()
+        guard
+            .values()
+            .map(|e| IntercomEntry {
+                tx: e.tx.clone(),
+                shutdown: e.shutdown.clone(),
+                reset: e.reset.clone(),
+            })
+            .collect()
     };
     for entry in entries {
         entry.reset.send_modify(|generation| *generation += 1);
@@ -4320,7 +4404,10 @@ fn encode_bridge_down(state: &Shared, id: &str) -> OutFrame {
     if message == crate::intercom::BRIDGE_ELSEWHERE {
         // The home that had the bridge may be gone. Sessions ask every few
         // seconds while they have no messaging, so asking is the retry.
-        let _ = supervision.send(SupervisionRequest { reload: false, reply: None });
+        let _ = supervision.send(SupervisionRequest {
+            reload: false,
+            reply: None,
+        });
     }
     let disabled = crate::intercom::bridge_off_on_purpose(&message);
     encode_error(
@@ -4347,10 +4434,7 @@ fn bridge_stale(
     mesh_identity_changed(current, &fresh.state_dir)
 }
 
-fn mesh_identity_changed(
-    current: &crate::intercom::Running,
-    state_dir: &std::path::Path,
-) -> bool {
+fn mesh_identity_changed(current: &crate::intercom::Running, state_dir: &std::path::Path) -> bool {
     current.runtime.mesh_identity_changed(state_dir)
 }
 /// Makes the bridge's Supervised-only capabilities match the leases held
@@ -5518,11 +5602,7 @@ mod tests {
         }
     }
 
-    fn install_test_session(
-        state: &Shared,
-        tx: OutTx,
-        writer: tokio::task::AbortHandle,
-    ) {
+    fn install_test_session(state: &Shared, tx: OutTx, writer: tokio::task::AbortHandle) {
         let mut st = state.lock().unwrap();
         st.conns.insert(
             1,
@@ -5561,12 +5641,20 @@ mod tests {
             Registry::new(home.clone()),
             false,
         )));
+        let (tx, _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
         let id = "sh_qbudget";
         let replace_entry = |pid| {
             let record = sample_shell(&home, id, pid, pid == 0);
             let output = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
             let entry = TaskEntry::bare(record, output);
-            state.lock().unwrap().registry.tasks.insert(id.into(), entry);
+            state
+                .lock()
+                .unwrap()
+                .registry
+                .tasks
+                .insert(id.into(), entry);
         };
         replace_entry(0);
         let start = tokio::time::Instant::now();
@@ -5581,6 +5669,7 @@ mod tests {
         );
         assert!(!wait.unwrap().done);
         assert_eq!(start.elapsed(), Duration::from_millis(100));
+        writer.abort();
     }
 
     #[cfg(unix)]
@@ -5596,6 +5685,9 @@ mod tests {
             Registry::new(home.clone()),
             false,
         )));
+        let (tx, _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
         for code in [0, 7] {
             let id = format!("sh_qwait_{code}");
             let out_path = registry::task_output_path(&home, "sess", &id);
@@ -5628,8 +5720,12 @@ mod tests {
             let result = wait.await.unwrap();
             assert!(result.done);
             assert_eq!(result.exit_code, Some(code));
-            assert_eq!(handle_output(&state, 1, &id, 0, 100).unwrap().chunk, "hello");
+            assert_eq!(
+                handle_output(&state, 1, &id, 0, 100).unwrap().chunk,
+                "hello"
+            );
         }
+        writer.abort();
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -5759,6 +5855,217 @@ mod tests {
         assert_eq!(e.record.status, TaskStatus::Failed);
         assert!(!e.record.queued);
         assert_eq!(e.record.end_reason.as_deref(), Some("spawn-failed"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn insert_record(state: &Shared, rec: TaskRecord) {
+        let mut st = state.lock().unwrap();
+        let output = std::sync::Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+        st.registry
+            .tasks
+            .insert(rec.task_id.clone(), TaskEntry::bare(rec, output));
+    }
+
+    #[tokio::test]
+    async fn gone_or_sessionless_connection_fails_closed_instead_of_cli_access() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-acc-closed-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let (tx, _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx.clone(), writer.abort_handle());
+
+        let mut other = sample_shell(&home, "sh_other", 0, false);
+        other.session_id = "sess-other".into();
+        insert_record(&state, other);
+        insert_record(&state, sample_shell(&home, "sh_mine", 0, false));
+
+        let default_filter = || ListFilter {
+            _all: true,
+            session_id: None,
+            paged: false,
+            after: None,
+            task_ids: None,
+            exclude_child_bash: false,
+            running_only: false,
+            ended_since_ms: None,
+            include_ids: Vec::new(),
+        };
+
+        // Live extension connection sees only its own session.
+        let ok = handle_list(&state, 1, default_filter()).unwrap();
+        assert_eq!(ok.tasks.len(), 1);
+        assert_eq!(ok.tasks[0].task_id, "sh_mine");
+
+        // Once removed (e.g. rebound while an async request is in flight),
+        // `conn_id` must fail closed instead of degrading to `Access::Cli`.
+        {
+            let mut st = state.lock().unwrap();
+            remove_conn(&mut st, 1, "rebound");
+        }
+        let err = handle_list(&state, 1, default_filter()).unwrap_err();
+        assert_eq!(err.code, E_INTERNAL);
+        assert_eq!(err.message, "connection gone");
+
+        let out_err = handle_output(&state, 1, "sh_other", 0, 64).unwrap_err();
+        assert_eq!(out_err.code, E_INTERNAL);
+
+        // An extension connection without a session_id also fails closed.
+        {
+            let mut st = state.lock().unwrap();
+            st.conns.insert(
+                2,
+                ConnHandle {
+                    kind: crate::proto::ClientKind::Extension,
+                    role: ConnRole::Parent,
+                    child_id: None,
+                    session_id: None,
+                    tx,
+                    die: std::sync::Arc::new(Notify::new()),
+                    written: std::sync::Arc::new(Mutex::new(HashMap::new())),
+                    writer: writer.abort_handle(),
+                    supervisor: false,
+                },
+            );
+        }
+        let no_sess = handle_list(&state, 2, default_filter()).unwrap_err();
+        assert_eq!(no_sess.code, E_SESSION_REQUIRED);
+
+        writer.abort();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn handle_list_server_filters_respect_session_scope_and_pinned_ids() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-list-filter-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&home);
+        let state = std::sync::Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let (tx, _rx) = mpsc::channel(8);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        install_test_session(&state, tx, writer.abort_handle());
+
+        let mut run_parent = sample_shell(&home, "sh_run", 0, false);
+        run_parent.started_at = 10;
+
+        let mut run_child = sample_shell(&home, "sh_child_run", 0, false);
+        run_child.started_at = 20;
+        run_child.origin = Some(crate::proto::Origin {
+            via: "child-bash".into(),
+            child_id: Some("ch_1".into()),
+            run_id: Some("run_1".into()),
+        });
+
+        let mut old_fg = sample_shell(&home, "sh_old_fg", 0, false);
+        old_fg.started_at = 30;
+        old_fg.status = TaskStatus::Completed;
+        old_fg.ended_at = Some(1_000);
+
+        let mut recent_fg = sample_shell(&home, "sh_recent_fg", 0, false);
+        recent_fg.started_at = 40;
+        recent_fg.status = TaskStatus::Completed;
+        recent_fg.ended_at = Some(9_500);
+
+        let mut tracked_old = sample_shell(&home, "sh_tracked_old", 0, false);
+        tracked_old.started_at = 50;
+        tracked_old.status = TaskStatus::Completed;
+        tracked_old.ended_at = Some(500);
+
+        let mut foreign = sample_shell(&home, "sh_foreign", 0, false);
+        foreign.started_at = 60;
+        foreign.session_id = "sess-other".into();
+
+        for rec in [
+            run_parent,
+            run_child,
+            old_fg,
+            recent_fg,
+            tracked_old,
+            foreign,
+        ] {
+            insert_record(&state, rec);
+        }
+
+        let ids_of =
+            |res: ListOk| -> Vec<String> { res.tasks.into_iter().map(|t| t.task_id).collect() };
+
+        // Reconcile-style filter: exclude child-bash, keep ended >= 9_000 plus
+        // pinned tracked ids, and never cross session boundaries.
+        let reconciled = handle_list(
+            &state,
+            1,
+            ListFilter {
+                _all: true,
+                session_id: None,
+                paged: true,
+                after: None,
+                task_ids: None,
+                exclude_child_bash: true,
+                running_only: false,
+                ended_since_ms: Some(9_000),
+                include_ids: vec!["sh_tracked_old".into(), "sh_foreign".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ids_of(reconciled),
+            vec!["sh_run", "sh_recent_fg", "sh_tracked_old"]
+        );
+
+        // Reload-reconcile / task_list(all=false) style: running_only + pinned ids.
+        let running = handle_list(
+            &state,
+            1,
+            ListFilter {
+                _all: false,
+                session_id: None,
+                paged: true,
+                after: None,
+                task_ids: None,
+                exclude_child_bash: true,
+                running_only: true,
+                ended_since_ms: None,
+                include_ids: vec!["sh_tracked_old".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(ids_of(running), vec!["sh_run", "sh_tracked_old"]);
+
+        // Exact task_ids lookup stays scoped to the caller's session.
+        let lookup = handle_list(
+            &state,
+            1,
+            ListFilter {
+                _all: true,
+                session_id: None,
+                paged: true,
+                after: None,
+                task_ids: Some(vec!["sh_old_fg".into(), "sh_foreign".into()]),
+                exclude_child_bash: false,
+                running_only: false,
+                ended_since_ms: None,
+                include_ids: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ids_of(lookup), vec!["sh_old_fg"]);
+
+        writer.abort();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

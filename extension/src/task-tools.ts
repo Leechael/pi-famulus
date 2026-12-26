@@ -128,7 +128,10 @@ export function createTaskListTool(
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       const client = await requireClient(deps);
       await deps.syncWithManager?.();
-      const tasks = await client.list(params.all === true);
+      const tasks = await client.list(
+        params.all === true,
+        params.all ? { excludeChildBash: true } : { runningOnly: true, excludeChildBash: true },
+      );
       const index = deps.getIndex?.() ?? null;
       const now = (deps.clock ?? realClock).now();
       const lines: string[] = [];

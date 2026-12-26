@@ -171,7 +171,7 @@ export async function exitedStatus(
 
 async function taskRecord(client: ManagerClient, taskId: string) {
   try {
-    return (await client.list(true)).find((t) => t.task_id === taskId);
+    return (await client.list(true, { taskIds: [taskId] })).find((t) => t.task_id === taskId);
   } catch {
     return undefined;
   }

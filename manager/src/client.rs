@@ -26,7 +26,9 @@ use tokio::io::{ReadHalf, WriteHalf};
 pub enum HelloMode {
     Cli,
     /// CLI `start` needs a session to own the task (start is session-bound).
-    Extension { session_id: String },
+    Extension {
+        session_id: String,
+    },
 }
 
 pub struct Conn {
@@ -75,13 +77,16 @@ impl Conn {
                 continue; // event or unrelated frame
             }
             if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                let resp: Response<T> = serde_json::from_value(v)
-                    .map_err(|e| format!("bad response payload: {e}"))?;
+                let resp: Response<T> =
+                    serde_json::from_value(v).map_err(|e| format!("bad response payload: {e}"))?;
                 return Ok(resp.body);
             }
             let err: Response<ErrorBody> =
                 serde_json::from_value(v).map_err(|e| format!("bad error payload: {e}"))?;
-            return Err(format!("{}: {}", err.body.error.code, err.body.error.message));
+            return Err(format!(
+                "{}: {}",
+                err.body.error.code, err.body.error.message
+            ));
         }
     }
 }
@@ -89,7 +94,10 @@ impl Conn {
 /// Every task record the daemon holds (for `session_id`, or all), fetched
 /// in frame-sized pages. A daemon without paging answers in one frame and
 /// sends no `next`, so this also works against it.
-pub async fn list_tasks(conn: &mut Conn, session_id: Option<String>) -> Result<Vec<TaskRecord>, String> {
+pub async fn list_tasks(
+    conn: &mut Conn,
+    session_id: Option<String>,
+) -> Result<Vec<TaskRecord>, String> {
     let mut tasks = Vec::new();
     let mut after = None;
     loop {
@@ -99,6 +107,11 @@ pub async fn list_tasks(conn: &mut Conn, session_id: Option<String>) -> Result<V
                 session_id: session_id.clone(),
                 paged: true,
                 after: after.take(),
+                task_ids: None,
+                exclude_child_bash: false,
+                running_only: false,
+                ended_since_ms: None,
+                include_ids: Vec::new(),
             })
             .await?;
         tasks.extend(page.tasks);
@@ -125,13 +138,18 @@ impl Resilient {
             Err(e) if is_disconnect(&e) => reconnect(home).await?,
             r => r?,
         };
-        Ok(Resilient { home: home.to_path_buf(), conn })
+        Ok(Resilient {
+            home: home.to_path_buf(),
+            conn,
+        })
     }
 
     pub async fn call<T: DeserializeOwned>(&mut self, kind: RequestKind) -> Result<T, String> {
         match self.conn.roundtrip(kind.clone()).await {
             Err(e) if is_disconnect(&e) => {
-                self.conn = reconnect(&self.home).await.map_err(|re| format!("{e}; reconnect: {re}"))?;
+                self.conn = reconnect(&self.home)
+                    .await
+                    .map_err(|re| format!("{e}; reconnect: {re}"))?;
                 self.conn.roundtrip(kind).await
             }
             r => r,
@@ -241,7 +259,10 @@ async fn termination() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
             return std::future::pending().await;
         };
         tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
@@ -269,14 +290,19 @@ pub async fn reload_messaging(home: &Path) -> Result<Option<ReloadMessagingOk>, 
 /// starts dials at once. "Not running" is said only when nothing listens on
 /// the manager socket; any other failure to reach the manager is passed on.
 pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
-    let stream = crate::ipc::connect(home).await.map_err(|error| match error.kind() {
-        // Nothing listens: there is no socket, or a manager that is gone
-        // left its socket behind.
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-            "pi-famulus daemon is not running; start it with 'pi-famulus serve'".to_string()
-        }
-        _ => format!("cannot reconnect: connect {}: {error}", lifecycle::socket_path(home).display()),
-    })?;
+    let stream = crate::ipc::connect(home)
+        .await
+        .map_err(|error| match error.kind() {
+            // Nothing listens: there is no socket, or a manager that is gone
+            // left its socket behind.
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                "pi-famulus daemon is not running; start it with 'pi-famulus serve'".to_string()
+            }
+            _ => format!(
+                "cannot reconnect: connect {}: {error}",
+                lifecycle::socket_path(home).display()
+            ),
+        })?;
     // A manager that answers, if only to refuse, is running: what it said
     // is the reason, and starting another would not help.
     let mut conn = say_hello(stream, &HelloMode::Cli)
@@ -284,15 +310,20 @@ pub async fn reconnect_messaging(home: &Path) -> Result<String, String> {
         .map_err(|error| format!("cannot reconnect: {error}"))?;
     // Read before asking: the request changes these states at once. A
     // daemon that predates `network_status` still reconnects.
-    let before = conn.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await.ok();
-    conn.roundtrip::<UnitOk>(RequestKind::MessagingReconnect).await.map_err(|error| {
-        // The daemon's sentence says why; its code adds nothing for a reader.
-        let reason = ["E_INTERCOM_DISABLED: ", "E_INTERCOM_UNAVAILABLE: "]
-            .iter()
-            .find_map(|code| error.strip_prefix(code))
-            .unwrap_or(&error);
-        format!("cannot reconnect: {reason}")
-    })?;
+    let before = conn
+        .roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus)
+        .await
+        .ok();
+    conn.roundtrip::<UnitOk>(RequestKind::MessagingReconnect)
+        .await
+        .map_err(|error| {
+            // The daemon's sentence says why; its code adds nothing for a reader.
+            let reason = ["E_INTERCOM_DISABLED: ", "E_INTERCOM_UNAVAILABLE: "]
+                .iter()
+                .find_map(|code| error.strip_prefix(code))
+                .unwrap_or(&error);
+            format!("cannot reconnect: {reason}")
+        })?;
     reconnect_summary(before.as_ref())
 }
 
@@ -315,14 +346,19 @@ fn reconnect_summary(before: Option<&NetworkStatusOk>) -> Result<String, String>
     let mut unreadable = None;
     match &net.relay {
         Some(relay) if relay.url.is_empty() => {
-            unreadable = Some(format!("the relay is not configured correctly ({})", relay.reason));
+            unreadable = Some(format!(
+                "the relay is not configured correctly ({})",
+                relay.reason
+            ));
         }
         Some(relay) => targets.push(format!("the relay ({})", relay.state)),
         None => {}
     }
     if targets.is_empty() {
         let relay = unreadable.unwrap_or_else(|| "no relay is configured".into());
-        return Err(format!("nothing to reconnect: no mesh peer to dial and {relay}"));
+        return Err(format!(
+            "nothing to reconnect: no mesh peer to dial and {relay}"
+        ));
     }
     let asked = format!("reconnect requested for {}", targets.join(" and "));
     Ok(match unreadable {
@@ -349,7 +385,10 @@ fn peers_to_reconnect(rows: &[PeerDetailStatus]) -> (usize, usize) {
         .into_iter()
         .filter(|device| device.rows.iter().any(dialled))
         .collect();
-    (peers.len(), peers.iter().filter(|device| device.connected()).count())
+    (
+        peers.len(),
+        peers.iter().filter(|device| device.connected()).count(),
+    )
 }
 
 /// Connect to a running daemon and say hello; never spawns one.
@@ -383,7 +422,9 @@ async fn say_hello(stream: Stream, mode: &HelloMode) -> Result<Conn, String> {
             client_kind: ClientKind::Extension,
             session_id: Some(session_id.clone()),
             pi_pid: Some(std::process::id()),
-            cwd: std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()),
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
             extension_version: Some(format!("pi-famulus-cli/{}", crate::VERSION)),
             protocol: Some(PROTOCOL),
             role: Some(HelloRole::Parent),
@@ -411,7 +452,8 @@ async fn wait_for_manager_exit(home: &Path, mode: &HelloMode) -> Result<Option<C
         // 30s, while connect() still bounds the overall startup flow at 60s.
         match tokio::time::timeout(Duration::from_secs(2), connect_existing(home, mode)).await {
             Ok(Ok(conn)) => return Ok(Some(conn)),
-            Ok(Err(e)) if is_shutting_down(&e) || is_disconnect(&e) || e.starts_with("connect ") => {}
+            Ok(Err(e))
+                if is_shutting_down(&e) || is_disconnect(&e) || e.starts_with("connect ") => {}
             Ok(Err(e)) => return Err(e),
             Err(_) => {} // Recheck the lifetime lock after a stalled probe.
         }
@@ -484,7 +526,9 @@ fn spawn_daemon(home: &Path, exe: &Path) -> Result<(), String> {
 pub async fn connect(home: &Path, mode: &HelloMode) -> Result<Conn, String> {
     tokio::time::timeout(Duration::from_secs(60), connect_with_retry(home, mode))
         .await
-        .map_err(|_| "cannot reach pi-famulus: manager did not become ready within 60s".to_string())?
+        .map_err(|_| {
+            "cannot reach pi-famulus: manager did not become ready within 60s".to_string()
+        })?
 }
 
 async fn connect_with_retry(home: &Path, mode: &HelloMode) -> Result<Conn, String> {
@@ -534,7 +578,10 @@ async fn connect_with_retry(home: &Path, mode: &HelloMode) -> Result<Conn, Strin
                 let ok = wait_for_socket(home, SPAWN_SOCKET_WAIT).await;
                 drop(guard); // release the spawn lock (§3.1 step 3)
                 if !ok {
-                    return Err("cannot reach pi-famulus: spawned daemon did not create its socket in time".into());
+                    return Err(
+                        "cannot reach pi-famulus: spawned daemon did not create its socket in time"
+                            .into(),
+                    );
                 }
             }
             Ok(None) => {
@@ -555,7 +602,12 @@ async fn connect_with_retry(home: &Path, mode: &HelloMode) -> Result<Conn, Strin
 /// `output`: task bytes through the protocol cursor. `max_bytes` caps the
 /// total printed (never more; a character that would cross it is left out).
 /// For an agent id, prints the agent's result tail.
-pub async fn cmd_output(home: &Path, typed: &str, follow: bool, max_bytes: Option<u64>) -> Result<(), String> {
+pub async fn cmd_output(
+    home: &Path,
+    typed: &str,
+    follow: bool,
+    max_bytes: Option<u64>,
+) -> Result<(), String> {
     let snap = snapshot_resilient(home).await?;
     let task_id = match inspect::resolve(&snap, typed)? {
         Target::Task(t) => t.task_id,
@@ -568,7 +620,11 @@ pub async fn cmd_output(home: &Path, typed: &str, follow: bool, max_bytes: Optio
             crate::out::bytes(text.as_bytes());
             return Ok(());
         }
-        Target::Run(r, _) => return Err(format!("{r} is a run; pick one of its children (`show {r}`)")),
+        Target::Run(r, _) => {
+            return Err(format!(
+                "{r} is a run; pick one of its children (`show {r}`)"
+            ))
+        }
     };
     let mut conn = Resilient::connect(home).await?;
     let mut cursor = 0u64;
@@ -647,7 +703,10 @@ pub async fn cmd_stop(home: &Path, typed: &str) -> Result<(), String> {
     // between the two.
     if r.already_ended.is_some() || t.status.is_terminal() {
         let why = t.end_reason.clone().unwrap_or_else(|| {
-            serde_json::to_value(t.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+            serde_json::to_value(t.status)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default()
         });
         outln!("{} already finished ({why})", t.task_id);
     } else {
@@ -743,8 +802,12 @@ pub async fn cmd_upgrade(home: &Path) -> Result<(), String> {
                 before.pid
             ));
         }
-        let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await else { continue };
-        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::Status).await else { continue };
+        let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await else {
+            continue;
+        };
+        let Ok(st) = c.roundtrip::<StatusOk>(RequestKind::Status).await else {
+            continue;
+        };
         if st.pid != before.pid {
             return Err(format!(
                 "the manager was replaced by a new process (pid {} -> {}): the upgrade did not carry over",
@@ -866,7 +929,9 @@ pub async fn cmd_log(
     match task_id {
         None => {
             if stderr {
-                return Err("--stderr requires a TASK_ID (manager.log has no stderr stream)".into());
+                return Err(
+                    "--stderr requires a TASK_ID (manager.log has no stderr stream)".into(),
+                );
             }
             let path = lifecycle::log_path(home);
             tail_file(&path, follow, lines, true).await
@@ -887,11 +952,17 @@ async fn cmd_log_task(
         Target::Task(t) => t,
         Target::Agent(a) => {
             if stderr {
-                return Err("--stderr applies to shell/monitor tasks; agents have a transcript only".into());
+                return Err(
+                    "--stderr applies to shell/monitor tasks; agents have a transcript only".into(),
+                );
             }
             return inspect::print_transcript(home, &a, false, follow, lines).await;
         }
-        Target::Run(r, _) => return Err(format!("{r} is a run; pick one of its children (`show {r}`)")),
+        Target::Run(r, _) => {
+            return Err(format!(
+                "{r} is a run; pick one of its children (`show {r}`)"
+            ))
+        }
     };
     let task_id = task.task_id.clone();
     let path = if stderr {
@@ -934,10 +1005,20 @@ pub fn resolve_task_id(typed: &str, known: &[String]) -> Result<String, String> 
     }
     if hits.len() > 1 {
         let shown: Vec<&str> = hits.iter().take(5).map(|s| s.as_str()).collect();
-        let more = if hits.len() > 5 { format!(" and {} more", hits.len() - 5) } else { String::new() };
-        return Err(format!("ambiguous id '{typed}' (matches {}{more})", shown.join(", ")));
+        let more = if hits.len() > 5 {
+            format!(" and {} more", hits.len() - 5)
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "ambiguous id '{typed}' (matches {}{more})",
+            shown.join(", ")
+        ));
     }
-    let near: Vec<&String> = known.iter().filter(|k| edit_distance(typed, k) <= 2).collect();
+    let near: Vec<&String> = known
+        .iter()
+        .filter(|k| edit_distance(typed, k) <= 2)
+        .collect();
     if near.len() == 1 {
         eprintln!("note: resolved '{typed}' → '{}'", near[0]);
         return Ok(near[0].clone());
@@ -979,7 +1060,13 @@ pub fn humanize_log_line(line: &str) -> String {
 }
 
 async fn tail_file(path: &Path, follow: bool, lines: usize, humanize: bool) -> Result<(), String> {
-    let render = |l: &str| if humanize { humanize_log_line(l) } else { l.to_string() };
+    let render = |l: &str| {
+        if humanize {
+            humanize_log_line(l)
+        } else {
+            l.to_string()
+        }
+    };
     let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&data);
     let all: Vec<&str> = text.lines().collect();
@@ -1050,7 +1137,9 @@ const MAX_SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 }
 const SESSIONS_WARN_BYTES: u64 = 100 * 1024 * 1024;
 
 fn dir_size(p: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return 0;
+    };
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_size(&e.path()),
@@ -1069,7 +1158,10 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     outln!("socket: {}", lifecycle::socket_path(home).display());
     outln!("lock:   {}", lifecycle::daemon_lock_path(home).display());
     if !home.is_dir() {
-        r.fail("home", "does not exist (nothing has run with this --home / PI_FAMULUS_HOME)");
+        r.fail(
+            "home",
+            "does not exist (nothing has run with this --home / PI_FAMULUS_HOME)",
+        );
         outln!("{} problem(s) found", r.failures);
         return 1;
     }
@@ -1107,23 +1199,43 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
         },
     }
     match crate::gc::retention_ms(home) {
-        Ok(ms) => r.ok("session retention", format!("gone sessions kept {}", crate::fmt::human_duration(ms))),
-        Err(e) => r.fail("session retention", format!("{e}; the daemon uses the default 24h")),
+        Ok(ms) => r.ok(
+            "session retention",
+            format!("gone sessions kept {}", crate::fmt::human_duration(ms)),
+        ),
+        Err(e) => r.fail(
+            "session retention",
+            format!("{e}; the daemon uses the default 24h"),
+        ),
     }
     match crate::gc::task_retention_ms(home) {
-        Ok(ms) => r.ok("task retention", format!("finished tasks kept {}", crate::fmt::human_duration(ms))),
-        Err(e) => r.fail("task retention", format!("{e}; the daemon uses the default 24h")),
+        Ok(ms) => r.ok(
+            "task retention",
+            format!("finished tasks kept {}", crate::fmt::human_duration(ms)),
+        ),
+        Err(e) => r.fail(
+            "task retention",
+            format!("{e}; the daemon uses the default 24h"),
+        ),
     }
     if let Some((p, source)) = &manager_path {
         if Path::new(p).is_file() {
             r.ok("manager path", format!("{p} ({source})"));
         } else {
-            r.fail("manager path", format!("{p} from {source} does not exist; the extension ignores it"));
+            r.fail(
+                "manager path",
+                format!("{p} from {source} does not exist; the extension ignores it"),
+            );
         }
     }
 
     match lifecycle::read_pid_file(home) {
-        Some(pf) => outln!("pid file: pid={} version={} started_at={}", pf.pid, pf.version, pf.started_at),
+        Some(pf) => outln!(
+            "pid file: pid={} version={} started_at={}",
+            pf.pid,
+            pf.version,
+            pf.started_at
+        ),
         None => outln!("pid file: absent"),
     }
     // Liveness is the daemon's lifetime lock on manager.lock, not the pid
@@ -1139,7 +1251,10 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                     }
                     Err(e) => r.fail("daemon", format!("holds the lock but status failed: {e}")),
                 },
-                Err(e) => r.fail("daemon", format!("holds the lock but the socket is NOT responding ({e}); not cleaning")),
+                Err(e) => r.fail(
+                    "daemon",
+                    format!("holds the lock but the socket is NOT responding ({e}); not cleaning"),
+                ),
             }
             true
         }
@@ -1148,7 +1263,10 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
                 r.ok("daemon", "not running; no stale files");
             }
             for p in &removed {
-                r.fixed("daemon", format!("not running; removed stale {}", p.display()));
+                r.fixed(
+                    "daemon",
+                    format!("not running; removed stale {}", p.display()),
+                );
             }
             false
         }
@@ -1161,7 +1279,13 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     // Protocol per connected session.
     let connected: HashSet<String> = status
         .as_ref()
-        .map(|st| st.sessions.iter().filter(|s| s.connected).map(|s| s.session_id.clone()).collect())
+        .map(|st| {
+            st.sessions
+                .iter()
+                .filter(|s| s.connected)
+                .map(|s| s.session_id.clone())
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(st) = &status {
         for s in st.sessions.iter().filter(|s| s.connected) {
@@ -1223,7 +1347,11 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
         ),
         Some(crate::intercom::mesh::identity::MeshIdentity::Ready(loaded)) => {
             let now = now_ms();
-            let role = if loaded.root.is_some() { "root" } else { "member" };
+            let role = if loaded.root.is_some() {
+                "root"
+            } else {
+                "member"
+            };
             if now >= loaded.not_after {
                 r.fail(
                     "mesh identity",
@@ -1255,7 +1383,10 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     }
     if daemon_running {
         if let Ok(mut c) = connect_existing(home, &HelloMode::Cli).await {
-            if let Ok(net) = c.roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus).await {
+            if let Ok(net) = c
+                .roundtrip::<NetworkStatusOk>(RequestKind::NetworkStatus)
+                .await
+            {
                 if net.error == crate::intercom::BRIDGE_ELSEWHERE {
                     r.warn("messaging bridge", net.error.clone());
                 } else if !net.error.is_empty() {
@@ -1300,8 +1431,17 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
     }
 
     // Stale agent records: running according to the file, session gone.
-    for a in inspect::load_agent_records(home, &connected).iter().filter(|a| a.stale) {
-        r.fail("agent record", format!("{} says running but session {} is gone", a.child_id, a.session_id));
+    for a in inspect::load_agent_records(home, &connected)
+        .iter()
+        .filter(|a| a.stale)
+    {
+        r.fail(
+            "agent record",
+            format!(
+                "{} says running but session {} is gone",
+                a.child_id, a.session_id
+            ),
+        );
     }
 
     // Orphan pids: task records still `running` with no daemon to own them.
@@ -1313,14 +1453,26 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
             if task::pid_alive(t.pid) {
                 r.fail("orphan pid", format!("{} (pid {}) still runs with no manager: its runner should have taken it down, or the pid now belongs to another process. The next manager marks it orphaned without signalling it; check `ps -p {}` and kill it if it is the task", t.task_id, t.pid, t.pid));
             } else {
-                r.ok("dead task", format!("{} will be marked orphaned when the manager starts", t.task_id));
+                r.ok(
+                    "dead task",
+                    format!(
+                        "{} will be marked orphaned when the manager starts",
+                        t.task_id
+                    ),
+                );
             }
         }
     }
 
     let size = dir_size(&home.join("sessions"));
     if size > SESSIONS_WARN_BYTES {
-        r.warn("sessions dir", format!("{} MiB (no rotation yet; consider pruning old sessions)", size >> 20));
+        r.warn(
+            "sessions dir",
+            format!(
+                "{} MiB (no rotation yet; consider pruning old sessions)",
+                size >> 20
+            ),
+        );
     } else {
         r.ok("sessions dir", format!("{} KiB", size >> 10));
     }
@@ -1346,7 +1498,8 @@ mod attach_only_tests {
     /// manager.log and ran the harness itself with `--home <home> daemon`.
     #[tokio::test]
     async fn a_program_that_declared_no_daemon_binary_never_starts_one() {
-        let home = std::env::temp_dir().join(format!("pi-famulus-attach-only-{}", std::process::id()));
+        let home =
+            std::env::temp_dir().join(format!("pi-famulus-attach-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let error = match connect(&home, &HelloMode::Cli).await {
             Ok(_) => panic!("nothing is running in a home that does not exist"),
@@ -1355,7 +1508,10 @@ mod attach_only_tests {
         let touched = home.exists();
         let _ = std::fs::remove_dir_all(&home);
         assert!(error.contains(NO_DAEMON), "the caller is told why: {error}");
-        assert!(!touched, "no home, spawn lock or manager.log is created when nothing may be started");
+        assert!(
+            !touched,
+            "no home, spawn lock or manager.log is created when nothing may be started"
+        );
     }
 }
 
@@ -1398,9 +1554,19 @@ mod reconnect_tests {
 
     /// What a reconnect reports for a daemon that lists one row per
     /// `(fingerprint, address, state)` and has `relay` for its relay.
-    fn line(rows: &[(&str, &str, &str)], relay: Option<RelayDetailStatus>) -> Result<String, String> {
-        let peers = rows.iter().map(|(fingerprint, address, state)| row(fingerprint, address, state)).collect();
-        reconnect_summary(Some(&NetworkStatusOk { peers, relay, ..Default::default() }))
+    fn line(
+        rows: &[(&str, &str, &str)],
+        relay: Option<RelayDetailStatus>,
+    ) -> Result<String, String> {
+        let peers = rows
+            .iter()
+            .map(|(fingerprint, address, state)| row(fingerprint, address, state))
+            .collect();
+        reconnect_summary(Some(&NetworkStatusOk {
+            peers,
+            relay,
+            ..Default::default()
+        }))
     }
 
     #[test]
@@ -1411,14 +1577,26 @@ mod reconnect_tests {
             "reconnect requested for 1 mesh peer (0 connected)"
         );
         assert_eq!(
-            line(&[("aa", "10.0.0.2:7447", "connected-outbound"), ("bb", "10.0.0.3:7447", "backoff")], link("retrying"))
-                .unwrap(),
+            line(
+                &[
+                    ("aa", "10.0.0.2:7447", "connected-outbound"),
+                    ("bb", "10.0.0.3:7447", "backoff")
+                ],
+                link("retrying")
+            )
+            .unwrap(),
             "reconnect requested for 2 mesh peers (1 connected) and the relay (retrying)"
         );
-        assert_eq!(line(&[], link("connected")).unwrap(), "reconnect requested for the relay (connected)");
+        assert_eq!(
+            line(&[], link("connected")).unwrap(),
+            "reconnect requested for the relay (connected)"
+        );
         assert_eq!(line(&[], None).unwrap_err(), NOTHING);
         // A daemon too old to describe its network still took the request.
-        assert_eq!(reconnect_summary(None).unwrap(), "reconnect requested for mesh peers and relay");
+        assert_eq!(
+            reconnect_summary(None).unwrap(),
+            "reconnect requested for mesh peers and relay"
+        );
     }
 
     /// The daemon lists a row for every address it dials a device at, and a
@@ -1430,10 +1608,19 @@ mod reconnect_tests {
             ("aa", "192.168.1.2:7447", "connecting"),
             ("AA", "[fd00::2]:7447", "connecting"),
         ];
-        assert_eq!(line(&one_device, None).unwrap(), "reconnect requested for 1 mesh peer (1 connected)");
+        assert_eq!(
+            line(&one_device, None).unwrap(),
+            "reconnect requested for 1 mesh peer (1 connected)"
+        );
         // Two addresses that no device has answered at are two peers to dial.
-        let unidentified = [("", "10.0.0.8:7447", "backoff"), ("", "10.0.0.9:7447", "connecting")];
-        assert_eq!(line(&unidentified, None).unwrap(), "reconnect requested for 2 mesh peers (0 connected)");
+        let unidentified = [
+            ("", "10.0.0.8:7447", "backoff"),
+            ("", "10.0.0.9:7447", "connecting"),
+        ];
+        assert_eq!(
+            line(&unidentified, None).unwrap(),
+            "reconnect requested for 2 mesh peers (0 connected)"
+        );
     }
 
     /// `mesh peers add` configures an address with no fingerprint. Once the
@@ -1443,13 +1630,24 @@ mod reconnect_tests {
         let row = |fingerprint: &str, address: &str, state: &str| PeerDetailStatus {
             all_addrs: ["10.0.0.2:7447", "192.168.1.2:7447"]
                 .iter()
-                .map(|addr| PeerAddrInfo { addr: addr.to_string(), source: "handshake".into(), last_seen_ms: 1 })
+                .map(|addr| PeerAddrInfo {
+                    addr: addr.to_string(),
+                    source: "handshake".into(),
+                    last_seen_ms: 1,
+                })
                 .collect(),
             ..row(fingerprint, address, state)
         };
-        let peers = vec![row("", "10.0.0.2:7447", "backoff"), row("aa", "192.168.1.2:7447", "connected-outbound")];
+        let peers = vec![
+            row("", "10.0.0.2:7447", "backoff"),
+            row("aa", "192.168.1.2:7447", "connected-outbound"),
+        ];
         assert_eq!(
-            reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() })).unwrap(),
+            reconnect_summary(Some(&NetworkStatusOk {
+                peers,
+                ..Default::default()
+            }))
+            .unwrap(),
             "reconnect requested for 1 mesh peer (1 connected)"
         );
     }
@@ -1481,31 +1679,63 @@ mod reconnect_tests {
             name: name.into(),
             all_addrs: recorded
                 .iter()
-                .map(|addr| PeerAddrInfo { addr: addr.to_string(), source: "handshake".into(), last_seen_ms: 1 })
+                .map(|addr| PeerAddrInfo {
+                    addr: addr.to_string(),
+                    source: "handshake".into(),
+                    last_seen_ms: 1,
+                })
                 .collect(),
             ..row(fingerprint, address, state)
         };
         // What `mesh status` says of the rows, and what a reconnect says.
         let both = |peers: Vec<PeerDetailStatus>| {
             let listed = headline(&devices(&peers));
-            let asked = reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() })).unwrap();
-            (listed, asked.strip_prefix("reconnect requested for ").unwrap().to_string())
+            let asked = reconnect_summary(Some(&NetworkStatusOk {
+                peers,
+                ..Default::default()
+            }))
+            .unwrap();
+            (
+                listed,
+                asked
+                    .strip_prefix("reconnect requested for ")
+                    .unwrap()
+                    .to_string(),
+            )
         };
         // Two addresses of a device the peer book calls cube, both added
         // without a key: no row has a fingerprint, and it is one device.
         assert_eq!(
-            both(vec![row("cube", "", "10.0.0.1:7447", "backoff"), row("cube", "", "10.0.0.2:7447", "connecting")]),
-            ("1 device, 0 connected".into(), "1 mesh peer (0 connected)".into())
+            both(vec![
+                row("cube", "", "10.0.0.1:7447", "backoff"),
+                row("cube", "", "10.0.0.2:7447", "connecting")
+            ]),
+            (
+                "1 device, 0 connected".into(),
+                "1 mesh peer (0 connected)".into()
+            )
         );
         // A key typed in capitals in the configuration.
         assert_eq!(
-            both(vec![row("cube", "AA", "10.0.0.1:7447", "backoff"), row("cube", "aa", "10.0.0.2:7447", "connected-outbound")]),
-            ("1 device, 1 connected".into(), "1 mesh peer (1 connected)".into())
+            both(vec![
+                row("cube", "AA", "10.0.0.1:7447", "backoff"),
+                row("cube", "aa", "10.0.0.2:7447", "connected-outbound")
+            ]),
+            (
+                "1 device, 1 connected".into(),
+                "1 mesh peer (1 connected)".into()
+            )
         );
         // A linked device: its other addresses are on standby.
         assert_eq!(
-            both(vec![row("cube", "aa", "10.0.0.1:7447", "standby"), row("cube", "aa", "10.0.0.2:7447", "connected-inbound")]),
-            ("1 device, 1 connected".into(), "1 mesh peer (1 connected)".into())
+            both(vec![
+                row("cube", "aa", "10.0.0.1:7447", "standby"),
+                row("cube", "aa", "10.0.0.2:7447", "connected-inbound")
+            ]),
+            (
+                "1 device, 1 connected".into(),
+                "1 mesh peer (1 connected)".into()
+            )
         );
         // Addresses where no device has answered are dialled like the rest.
         assert_eq!(
@@ -1514,13 +1744,22 @@ mod reconnect_tests {
                 row("", "", "10.0.0.8:7447", "backoff"),
                 row("", "", "10.0.0.9:7447", "backoff"),
             ]),
-            ("1 device, 1 connected, 2 unidentified addresses".into(), "3 mesh peers (1 connected)".into())
+            (
+                "1 device, 1 connected, 2 unidentified addresses".into(),
+                "3 mesh peers (1 connected)".into()
+            )
         );
         // The one difference that is meant: a device that left no address
         // is listed, and nothing dials it.
         assert_eq!(
-            both(vec![row("minis", "cc", "", "disconnected"), row("cube", "aa", "10.0.0.2:7447", "backoff")]),
-            ("2 devices, 0 connected".into(), "1 mesh peer (0 connected)".into())
+            both(vec![
+                row("minis", "cc", "", "disconnected"),
+                row("cube", "aa", "10.0.0.2:7447", "backoff")
+            ]),
+            (
+                "2 devices, 0 connected".into(),
+                "1 mesh peer (0 connected)".into()
+            )
         );
     }
 
@@ -1544,7 +1783,12 @@ mod reconnect_tests {
             retry_at_ms: None,
             ..row(fingerprint, "10.0.0.4:7447", "backoff")
         };
-        let asked = |peers| reconnect_summary(Some(&NetworkStatusOk { peers, ..Default::default() }));
+        let asked = |peers| {
+            reconnect_summary(Some(&NetworkStatusOk {
+                peers,
+                ..Default::default()
+            }))
+        };
         assert_eq!(asked(vec![no_pin("zz")]).unwrap_err(), NOTHING);
         assert_eq!(
             asked(vec![no_pin("zz"), row("bb", "10.0.0.3:7447", "backoff")]).unwrap(),
@@ -1560,24 +1804,40 @@ mod reconnect_tests {
 
 #[cfg(test)]
 mod resolve_tests {
-    use super::{cut_utf8, humanize_log_line, resolve_task_id};
     #[cfg(unix)]
     use super::same_file_by_path;
+    use super::{cut_utf8, humanize_log_line, resolve_task_id};
 
     #[test]
     fn exact_and_typo_prefix() {
         let known = vec!["mon_e1351cb1".into(), "sh_071f52c1".into()];
-        assert_eq!(resolve_task_id("mon_e1351cb1", &known).unwrap(), "mon_e1351cb1");
-        assert_eq!(resolve_task_id("cmon_e1351cb1", &known).unwrap(), "mon_e1351cb1");
+        assert_eq!(
+            resolve_task_id("mon_e1351cb1", &known).unwrap(),
+            "mon_e1351cb1"
+        );
+        assert_eq!(
+            resolve_task_id("cmon_e1351cb1", &known).unwrap(),
+            "mon_e1351cb1"
+        );
         assert_eq!(resolve_task_id("e1351cb1", &known).unwrap(), "mon_e1351cb1");
     }
 
     #[test]
     fn unknown_is_one_line_with_closest_only() {
-        let known: Vec<String> = vec!["mon_e1351cb1".into(), "sh_aaaaaaaa".into(), "ch_bbbbbbbb".into()];
+        let known: Vec<String> = vec![
+            "mon_e1351cb1".into(),
+            "sh_aaaaaaaa".into(),
+            "ch_bbbbbbbb".into(),
+        ];
         let err = resolve_task_id("mon_e1351zzz", &known).unwrap_err();
-        assert_eq!(err, "unknown id 'mon_e1351zzz' (did you mean 'mon_e1351cb1'?)");
-        assert!(!err.contains("sh_aaaaaaaa"), "must not dump every id: {err}");
+        assert_eq!(
+            err,
+            "unknown id 'mon_e1351zzz' (did you mean 'mon_e1351cb1'?)"
+        );
+        assert!(
+            !err.contains("sh_aaaaaaaa"),
+            "must not dump every id: {err}"
+        );
         let err = resolve_task_id("x", &[]).unwrap_err();
         assert!(!err.contains('\n'));
     }
@@ -1588,26 +1848,39 @@ mod resolve_tests {
         assert_eq!(cut_utf8("a中b", 4), "a中");
         assert_eq!(cut_utf8("ab", 9), "ab");
         let l = humanize_log_line("[1790000000123] daemon started");
-        assert!(l.ends_with("] daemon started") && l.contains(".123]") && !l.contains("1790000000123"), "{l}");
+        assert!(
+            l.ends_with("] daemon started") && l.contains(".123]") && !l.contains("1790000000123"),
+            "{l}"
+        );
         assert_eq!(humanize_log_line("plain"), "plain");
     }
 
     #[test]
     #[cfg(unix)]
     fn same_file_by_path_follows_symlinks() {
-        let dir = std::env::temp_dir().join(format!("pi-famulus-same-file-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-same-file-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let real = dir.join("real");
         std::fs::write(&real, b"x").unwrap();
         let link = dir.join("link");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(same_file_by_path(&real, &link), "a symlink and its target are the same file");
+        assert!(
+            same_file_by_path(&real, &link),
+            "a symlink and its target are the same file"
+        );
         let other = dir.join("other");
         std::fs::write(&other, b"y").unwrap();
-        assert!(!same_file_by_path(&real, &other), "two distinct files are not the same file");
+        assert!(
+            !same_file_by_path(&real, &other),
+            "two distinct files are not the same file"
+        );
         let missing = dir.join("missing");
-        assert!(!same_file_by_path(&real, &missing), "a real file differs from one that does not exist");
+        assert!(
+            !same_file_by_path(&real, &missing),
+            "a real file differs from one that does not exist"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
