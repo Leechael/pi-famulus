@@ -108,12 +108,49 @@ pub const DEFAULT_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Current file plus this many-1 rotated siblings (manager.log, .1, .2, .3).
 pub const DEFAULT_LOG_MAX_FILES: usize = 4;
 
+/// Cached `config.json` reader keyed by `(path, mtime, len)` so 250ms/500ms
+/// daemon loops do not repeatedly read and parse `config.json` from disk.
+pub fn cached_config_json(home: &Path) -> Option<serde_json::Value> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    #[derive(Clone)]
+    struct CacheEntry {
+        path: PathBuf,
+        stamp: Option<(Option<SystemTime>, u64)>,
+        value: Option<serde_json::Value>,
+    }
+
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let path = home.join("config.json");
+    let stamp = fs::metadata(&path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let g = lock.lock().unwrap();
+        if let Some(entry) = g.as_ref() {
+            if entry.path == path && entry.stamp == stamp {
+                return entry.value.clone();
+            }
+        }
+    }
+    let value = stamp.and_then(|_| {
+        fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    });
+    *lock.lock().unwrap() = Some(CacheEntry {
+        path,
+        stamp,
+        value: value.clone(),
+    });
+    value
+}
+
 /// `logMaxBytes` / `logMaxFiles` from config.json. `logMaxBytes: 0` disables rotation.
 pub fn log_limits(home: &Path) -> (u64, usize) {
-    let Ok(text) = fs::read_to_string(home.join("config.json")) else {
-        return (DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES);
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Some(v) = cached_config_json(home) else {
         return (DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES);
     };
     let max_bytes = v

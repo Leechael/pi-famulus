@@ -490,14 +490,15 @@ pub fn load_policy(home: &Path) -> Result<LoadPolicy, String> {
 }
 
 /// Read both `maxLoad` and `loadPolicy` from `config.json` in one pass,
-/// falling back to defaults if either is missing or invalid.
+/// falling back to defaults if either is missing or invalid. Uses the
+/// mtime-keyed config cache to avoid re-reading disk on every 500ms tick.
 pub fn load_config(home: &Path) -> (MaxLoadSetting, LoadPolicy) {
-    match config_value(&home.join("config.json")) {
-        Ok(val) => (
+    match crate::lifecycle::cached_config_json(home) {
+        Some(val) => (
             MaxLoadSetting::from_json(&val).unwrap_or(MaxLoadSetting::Auto),
             LoadPolicy::from_json(&val).unwrap_or(LoadPolicy::Hybrid),
         ),
-        Err(_) => (MaxLoadSetting::Auto, LoadPolicy::Hybrid),
+        None => (MaxLoadSetting::Auto, LoadPolicy::Hybrid),
     }
 }
 

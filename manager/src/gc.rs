@@ -18,14 +18,24 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Default retention for a gone session's files.
+/// Default retention for a gone session's files (sessions with tasks/agents).
 pub const DEFAULT_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Default retention for an empty gone session (no tasks/agents — only events.jsonl).
+pub const DEFAULT_EMPTY_RETENTION_MS: u64 = 5 * 60_000;
 /// Default retention for a finished task's files.
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Default retention for a parked hosted agent's record (`agents/<id>.json`).
+pub const DEFAULT_PARKED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Hard cardinality caps (oldest-first eviction beyond cap, never touching live/kept items).
+pub const MAX_EMPTY_SESSIONS: usize = 256;
+pub const MAX_RETAINED_SESSIONS: usize = 2_000;
+pub const MAX_PARKED_AGENTS: usize = 512;
 /// Sweep cadence bounds: short retentions are honoured within a second,
-/// long ones are checked at least hourly.
+/// long ones are checked at least hourly; fast empty-session sweeps run at least
+/// every 60s.
 const MIN_INTERVAL_MS: u64 = 1_000;
 const MAX_INTERVAL_MS: u64 = 3_600_000;
+pub const FAST_SWEEP_INTERVAL_MS: u64 = 60_000;
 
 /// `goneSessionRetention` from `<home>/config.json` ("24h", "30m", "0s"…).
 /// Absent or unreadable config means the default; an invalid value is an
@@ -34,9 +44,28 @@ pub fn retention_ms(home: &Path) -> Result<u64, String> {
     config_duration(home, "goneSessionRetention", DEFAULT_RETENTION_MS)
 }
 
+/// `emptySessionRetention` from `<home>/config.json` (default 5m).
+/// Always clamped to at most `gone_retention` so setting `goneSessionRetention: "0s"`
+/// sweeps empty sessions immediately too.
+pub fn empty_retention_ms(home: &Path, gone_retention: u64) -> Result<u64, String> {
+    Ok(
+        config_duration(home, "emptySessionRetention", DEFAULT_EMPTY_RETENTION_MS)?
+            .min(gone_retention),
+    )
+}
+
 /// `finishedTaskRetention` from `<home>/config.json`, like [`retention_ms`].
 pub fn task_retention_ms(home: &Path) -> Result<u64, String> {
     config_duration(home, "finishedTaskRetention", DEFAULT_TASK_RETENTION_MS)
+}
+
+/// `parkedAgentRetention` from `<home>/config.json` (default 24h).
+pub fn parked_agent_retention_ms(home: &Path) -> Result<u64, String> {
+    config_duration(
+        home,
+        "parkedAgentRetention",
+        DEFAULT_PARKED_AGENT_RETENTION_MS,
+    )
 }
 
 fn config_duration(home: &Path, key: &str, default: u64) -> Result<u64, String> {
@@ -50,8 +79,12 @@ fn config_duration(home: &Path, key: &str, default: u64) -> Result<u64, String> 
     };
     match v.get(key) {
         None | Some(serde_json::Value::Null) => Ok(default),
-        Some(serde_json::Value::String(s)) => crate::fmt::parse_duration(s).map_err(|e| format!("{key}: {e}")),
-        Some(other) => Err(format!("{key} must be a duration string such as \"24h\", got {other}")),
+        Some(serde_json::Value::String(s)) => {
+            crate::fmt::parse_duration(s).map_err(|e| format!("{key}: {e}"))
+        }
+        Some(other) => Err(format!(
+            "{key} must be a duration string such as \"24h\", got {other}"
+        )),
     }
 }
 
@@ -108,6 +141,19 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// True if a session directory has at least one file under `tasks/` or `agents/`.
+pub fn session_dir_has_artifacts(dir: &Path) -> bool {
+    for sub in ["tasks", "agents"] {
+        let p = dir.join(sub);
+        if let Ok(mut rd) = fs::read_dir(&p) {
+            if rd.next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Delete `sessions/<sid>/` for every session not in `keep` whose newest file
 /// is older than `retention_ms`. Returns the removed session ids.
 pub fn sweep(home: &Path, keep: &HashSet<String>, retention_ms: u64) -> Vec<String> {
@@ -115,10 +161,56 @@ pub fn sweep(home: &Path, keep: &HashSet<String>, retention_ms: u64) -> Vec<Stri
 }
 
 pub fn sweep_at(home: &Path, keep: &HashSet<String>, retention_ms: u64, now: u64) -> Vec<String> {
+    sweep_tiered_at(
+        home,
+        keep,
+        retention_ms,
+        retention_ms,
+        MAX_RETAINED_SESSIONS,
+        MAX_RETAINED_SESSIONS,
+        now,
+    )
+}
+
+/// Tiered session GC:
+/// - Empty gone sessions (no `tasks/` or `agents/` files) expire after
+///   `empty_retention_ms` AND are capped at `max_empty` (oldest-first).
+/// - Artifact-bearing gone sessions expire after `retention_ms` AND are capped
+///   at `max_retained` (oldest-first).
+///
+/// Sessions in `keep` (connected, or owning running/lingering work) are never touched.
+pub fn sweep_tiered(
+    home: &Path,
+    keep: &HashSet<String>,
+    retention_ms: u64,
+    empty_retention_ms: u64,
+) -> Vec<String> {
+    sweep_tiered_at(
+        home,
+        keep,
+        retention_ms,
+        empty_retention_ms,
+        MAX_RETAINED_SESSIONS,
+        MAX_EMPTY_SESSIONS,
+        now_ms(),
+    )
+}
+
+pub fn sweep_tiered_at(
+    home: &Path,
+    keep: &HashSet<String>,
+    retention_ms: u64,
+    empty_retention_ms: u64,
+    max_retained: usize,
+    max_empty: usize,
+    now: u64,
+) -> Vec<String> {
     let mut removed = Vec::new();
     let Ok(dirs) = fs::read_dir(home.join("sessions")) else {
         return removed;
     };
+    let mut kept_empty: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    let mut kept_artifacts: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
     for d in dirs.flatten() {
         if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
@@ -127,11 +219,106 @@ pub fn sweep_at(home: &Path, keep: &HashSet<String>, retention_ms: u64, now: u64
         if keep.contains(&sid) {
             continue;
         }
-        if now.saturating_sub(last_activity_ms(&d.path())) < retention_ms {
+        let path = d.path();
+        let has_artifacts = session_dir_has_artifacts(&path);
+        let ttl = if has_artifacts {
+            retention_ms
+        } else {
+            empty_retention_ms
+        };
+        let last = last_activity_ms(&path);
+        if now.saturating_sub(last) >= ttl {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed.push(sid);
+            }
             continue;
         }
-        if fs::remove_dir_all(d.path()).is_ok() {
-            removed.push(sid);
+        if has_artifacts {
+            kept_artifacts.push((last, sid, path));
+        } else {
+            kept_empty.push((last, sid, path));
+        }
+    }
+    // Enforce cardinality caps oldest-first so burst workloads cannot blow disk/RAM.
+    if kept_empty.len() > max_empty {
+        kept_empty.sort_by_key(|(ts, _, _)| *ts);
+        let excess = kept_empty.len() - max_empty;
+        for (_, sid, path) in kept_empty.into_iter().take(excess) {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed.push(sid);
+            }
+        }
+    }
+    if kept_artifacts.len() > max_retained {
+        kept_artifacts.sort_by_key(|(ts, _, _)| *ts);
+        let excess = kept_artifacts.len() - max_retained;
+        for (_, sid, path) in kept_artifacts.into_iter().take(excess) {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed.push(sid);
+            }
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Sweep `<home>/agents/*.json` files not in `keep_ids` whose mtime is older
+/// than `retention_ms` OR beyond `max_parked` (oldest-first). Returns the
+/// removed child IDs.
+pub fn sweep_agents_disk(
+    home: &Path,
+    keep_ids: &HashSet<String>,
+    retention_ms: u64,
+    max_parked: usize,
+) -> Vec<String> {
+    sweep_agents_disk_at(home, keep_ids, retention_ms, max_parked, now_ms())
+}
+
+pub fn sweep_agents_disk_at(
+    home: &Path,
+    keep_ids: &HashSet<String>,
+    retention_ms: u64,
+    max_parked: usize,
+    now: u64,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Ok(rd) = fs::read_dir(home.join("agents")) else {
+        return removed;
+    };
+    let mut kept: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.starts_with('.') || keep_ids.contains(stem) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if mtime > 0 && now.saturating_sub(mtime) >= retention_ms {
+            if fs::remove_file(&path).is_ok() {
+                removed.push(stem.to_string());
+            }
+        } else {
+            kept.push((mtime, stem.to_string(), path));
+        }
+    }
+    if kept.len() > max_parked {
+        kept.sort_by_key(|(ts, _, _)| *ts);
+        let excess = kept.len() - max_parked;
+        for (_, id, path) in kept.into_iter().take(excess) {
+            if fs::remove_file(&path).is_ok() {
+                removed.push(id);
+            }
         }
     }
     removed.sort();
@@ -147,7 +334,10 @@ mod tests {
         let ids: Vec<String> = (1..=12).map(|i| format!("sh_{i}")).collect();
         assert_eq!(log_ids(&ids[..3]), "sh_1 sh_2 sh_3");
         assert_eq!(log_ids(&ids[..LOG_IDS]), ids[..LOG_IDS].join(" "));
-        assert_eq!(log_ids(&ids), format!("{} (+2 more)", ids[..LOG_IDS].join(" ")));
+        assert_eq!(
+            log_ids(&ids),
+            format!("{} (+2 more)", ids[..LOG_IDS].join(" "))
+        );
     }
 
     fn home(tag: &str) -> std::path::PathBuf {
@@ -208,6 +398,60 @@ mod tests {
         assert!(retention_ms(&h).is_err());
         assert_eq!(interval_ms(0), 1_000);
         assert_eq!(interval_ms(DEFAULT_RETENTION_MS), 3_600_000);
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
+    fn tiered_sweep_expires_empty_sessions_faster_and_enforces_caps() {
+        let h = home("tiered");
+        session(&h, "with-task");
+        // Empty sessions (events.jsonl only, no tasks/ or agents/)
+        for sid in ["empty-1", "empty-2", "empty-3", "empty-4"] {
+            let d = h.join("sessions").join(sid);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("events.jsonl"), "{}\n").unwrap();
+        }
+        let keep: HashSet<String> = ["empty-4".to_string()].into();
+        let now = now_ms();
+        // Before 5m TTL, cap=1 evicts 2 of the 3 non-kept empty sessions while keeping with-task & empty-4.
+        let removed_cap = sweep_tiered_at(&h, &keep, 86_400_000, 300_000, 100, 1, now);
+        assert_eq!(
+            removed_cap.len(),
+            2,
+            "excess empty sessions capped: {removed_cap:?}"
+        );
+        assert!(h.join("sessions/with-task").exists());
+        assert!(h.join("sessions/empty-4").exists());
+        // After 10m (> 5m empty TTL, < 24h artifact TTL), remaining non-kept empty session expires; with-task survives.
+        let removed_ttl = sweep_tiered_at(&h, &keep, 86_400_000, 300_000, 100, 100, now + 600_000);
+        assert_eq!(
+            removed_ttl.len(),
+            1,
+            "remaining empty session expired: {removed_ttl:?}"
+        );
+        assert!(h.join("sessions/with-task").exists());
+        assert!(h.join("sessions/empty-4").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
+    fn sweep_agents_disk_respects_keep_ttl_and_cap() {
+        let h = home("agents-gc");
+        let dir = h.join("agents");
+        fs::create_dir_all(&dir).unwrap();
+        for id in ["ch_a", "ch_b", "ch_c", "ch_keep"] {
+            fs::write(dir.join(format!("{id}.json")), "{}").unwrap();
+        }
+        let keep: HashSet<String> = ["ch_keep".to_string()].into();
+        let now = now_ms();
+        // Cap=1 evicts 2 of the 3 non-kept agent files while preserving ch_keep.
+        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 1, now);
+        assert_eq!(removed_cap.len(), 2, "{removed_cap:?}");
+        assert!(dir.join("ch_keep.json").exists());
+        // Past retention, the last non-kept agent file is swept too.
+        let removed_ttl = sweep_agents_disk_at(&h, &keep, 60_000, 10, now + 120_000);
+        assert_eq!(removed_ttl.len(), 1, "{removed_ttl:?}");
+        assert!(dir.join("ch_keep.json").exists());
         fs::remove_dir_all(&h).ok();
     }
 }

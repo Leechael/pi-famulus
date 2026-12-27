@@ -183,9 +183,15 @@ pub struct RingBuffer {
 impl RingBuffer {
     pub fn new(cap: usize) -> Self {
         RingBuffer {
-            buf: VecDeque::with_capacity(cap.min(1024)),
+            buf: VecDeque::new(),
             cap,
         }
+    }
+
+    /// Free heap memory once the task has finished and flushed its output to disk.
+    pub fn release(&mut self) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
     }
 
     /// Hard capacity (always `RING_CAPACITY` for task output rings).
