@@ -1988,7 +1988,7 @@ async fn run_agent_gc(
     finished_agent_retention_ms: u64,
     subagent_session_retention_ms: u64,
 ) {
-    let (home, evicted, keep_ids, warm_ids, active_files) = {
+    let (home, evicted, keep_ids, warm_ids, referenced_files) = {
         let st = state.lock().unwrap();
         let evicted = st.hosted.evict_parked_for_gc(
             parked_retention_ms,
@@ -1998,8 +1998,14 @@ async fn run_agent_gc(
         );
         let keep_ids = st.hosted.all_ids();
         let warm_ids: HashSet<String> = st.hosted.warm_ids().into_iter().collect();
-        let active_files = st.hosted.active_session_files();
-        (st.home.clone(), evicted, keep_ids, warm_ids, active_files)
+        let referenced_files = st.hosted.referenced_session_files();
+        (
+            st.home.clone(),
+            evicted,
+            keep_ids,
+            warm_ids,
+            referenced_files,
+        )
     };
     let home_sweep = home.clone();
     let (removed_parked, removed_session_agents, removed_cold_sessions) =
@@ -2027,7 +2033,7 @@ async fn run_agent_gc(
             );
             let cold_sessions = crate::gc::sweep_subagent_sessions(
                 &home_sweep,
-                &active_files,
+                &referenced_files,
                 subagent_session_retention_ms,
             );
             (ids, session_agents, cold_sessions)
@@ -6631,6 +6637,45 @@ mod tests {
         assert!(!st.sessions.contains_key("restored"));
         assert!(!st.home.join("sessions/restored").exists());
         let _ = std::fs::remove_dir_all(&st.home);
+    }
+
+    /// A parked child can be resumed as long as the daemon knows it, so its
+    /// pi session file outlives even a zero `subagentSessionRetention`.
+    #[tokio::test]
+    async fn agent_gc_keeps_the_session_file_of_a_parked_child() {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-archive-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let archive = home.join("agents").join("sessions");
+        std::fs::create_dir_all(&archive).unwrap();
+        let parked = archive.join("parked.jsonl");
+        let orphan = archive.join("orphan.jsonl");
+        std::fs::write(&parked, "{}\n").unwrap();
+        std::fs::write(&orphan, "{}\n").unwrap();
+        std::fs::write(
+            home.join("agents/ch_parked.json"),
+            serde_json::json!({
+                "child_id": "ch_parked", "parent_session": "s1", "run_id": "r1",
+                "name": "a", "token": "t", "argv": [], "cwd": "/tmp", "env": {},
+                "residency": "parked", "activity": "idle", "driver": "parent",
+                "session_file": parked, "pi_session_id": null,
+                "cache_expires_at": null, "last_text": ""
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = Arc::new(Mutex::new(DaemonState::new(
+            home.clone(),
+            Registry::new(home.clone()),
+            false,
+        )));
+        let day = 86_400_000;
+        run_agent_gc(&state, day, day, 0).await;
+        assert!(parked.exists(), "resumable child lost its session");
+        assert!(!orphan.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test(start_paused = true)]

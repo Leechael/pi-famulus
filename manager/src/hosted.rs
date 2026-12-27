@@ -168,15 +168,14 @@ impl Hosted {
         ids
     }
 
-    /// Session files currently owned by warm, starting, running, or user-claimed
-    /// hosted children (protected from cold archive GC).
-    pub fn active_session_files(&self) -> HashSet<String> {
+    /// Session files still referenced by a control record. Any of these
+    /// children can be resumed, so cold archive GC must keep them all.
+    pub fn referenced_session_files(&self) -> HashSet<String> {
         self.inner
             .lock()
             .unwrap()
             .agents
             .values()
-            .filter(|a| a.protected_from_gc())
             .filter_map(|a| a.session_file.clone())
             .collect()
     }
@@ -2170,7 +2169,6 @@ mod tests {
             hosted.claim_owner("owner", Some(claimed_file)).as_deref(),
             Some("ch_claimed")
         );
-        assert!(hosted.active_session_files().contains(claimed_file));
 
         // TTL expiry.
         park("ch_expired", "owner", 100, None);
@@ -2204,7 +2202,6 @@ mod tests {
         let remaining = hosted.all_ids();
         assert!(!remaining.contains("ch_fill0"));
         assert!(remaining.contains("ch_claimed"));
-        assert!(hosted.active_session_files().contains(claimed_file));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
