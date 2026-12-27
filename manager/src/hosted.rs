@@ -1441,7 +1441,11 @@ impl Hosted {
             agent.residency = "parked".into();
             agent.activity = "idle".into();
             agent.env = disk.env;
-            agent.session_file = disk.session_file.clone();
+            let moved = disk.session_file.as_deref().and_then(|f| {
+                session_migration::repointed(&session_migration::archive_dir(&home), f)
+            });
+            let dirty = dirty || moved.is_some();
+            agent.session_file = moved.or(disk.session_file);
             agent.pi_session_id = disk.pi_session_id;
             agent.cache_expires_at = disk.cache_expires_at;
             agent.cache_lifetime_ms = disk.cache_lifetime_ms;

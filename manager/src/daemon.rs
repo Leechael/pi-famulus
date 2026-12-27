@@ -1664,6 +1664,13 @@ fn spawn_session_gc(state: &Shared) {
         // sessions have not reconnected yet, so it waits one interval.
         let trash_home = home.clone();
         let _ = tokio::task::spawn_blocking(move || crate::gc::empty_trash(&trash_home)).await;
+        // Before agent GC below evicts the records that name the directories.
+        let migration_home = home.clone();
+        let mut migration = tokio::task::spawn_blocking(move || {
+            crate::hosted::session_migration::Migration::discover(&migration_home)
+        })
+        .await
+        .ok();
         run_task_gc(&state2, task_retention).await;
         run_agent_gc(
             &state2,
@@ -1684,6 +1691,7 @@ fn spawn_session_gc(state: &Shared) {
                 break;
             }
             run_session_gc(&state2, retention, empty_retention).await;
+            run_session_migration(&state2, &mut migration).await;
             run_task_gc(&state2, task_retention).await;
             run_agent_gc(
                 &state2,
@@ -1753,6 +1761,33 @@ fn expired_finished_tasks<'a>(
             output_path: r.output_path.clone(),
         })
         .collect()
+}
+
+/// Most legacy child session files moved per GC tick.
+const SESSION_MIGRATION_BATCH: usize = 1_000;
+
+/// One migration pass, until one leaves nothing to do. Waits out the
+/// post-upgrade grace like the session sweep.
+async fn run_session_migration(
+    state: &Shared,
+    migration: &mut Option<crate::hosted::session_migration::Migration>,
+) {
+    let hosted = {
+        let st = state.lock().unwrap();
+        if st.hold_idle {
+            return;
+        }
+        st.hosted.clone()
+    };
+    let Some(mut running) = migration.take() else {
+        return;
+    };
+    *migration = tokio::task::spawn_blocking(move || {
+        running.pass(&hosted, now_ms(), SESSION_MIGRATION_BATCH);
+        (!running.done).then_some(running)
+    })
+    .await
+    .unwrap_or_default();
 }
 
 /// Delete finished task files past `retention_ms` OR beyond per-session/global

@@ -2408,6 +2408,51 @@ fn g1b_first_session_sweep_waits_one_interval() {
     );
 }
 
+/// The daemon moves a parked child's legacy session into its archive on a GC
+/// tick, not before the first interval.
+#[test]
+fn g1c_legacy_child_sessions_move_on_the_gc_tick() {
+    let home = Home::new("g1c");
+    let legacy = home
+        .path
+        .join("pi/sessions/--w--/2026-01-01_ch_0000000a.jsonl");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(home.path.join("agents")).unwrap();
+    std::fs::write(&legacy, "conversation").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&legacy)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+        .unwrap();
+    let record = json!({
+        "child_id": "ch_0000000a", "parent_session": "s1", "run_id": "r1", "name": "n",
+        "token": "t", "argv": ["pi"], "cwd": "/w", "env": {}, "residency": "parked",
+        "activity": "idle", "driver": "parent", "session_file": legacy,
+        "pi_session_id": null, "cache_expires_at": null, "last_text": "",
+    });
+    std::fs::write(
+        home.path.join("agents/ch_0000000a.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    let _d = home.start_daemon();
+    // A client keeps the daemon from idling out across the clock step.
+    let mut client = home.connect();
+    client.hello_cli();
+    let moved = home
+        .path
+        .join("agents/sessions/2026-01-01_ch_0000000a.jsonl");
+
+    home.advance_almost("gc", 60_000);
+    assert!(legacy.exists() && !moved.exists(), "moved before the tick");
+    home.advance_past();
+    assert!(
+        poll_true(S(10), || moved.exists() && !legacy.exists()),
+        "never migrated"
+    );
+}
+
 /// Finished-task retention: in every session, connected or not, a finished
 /// task's files (record, output, stderr) are deleted `finishedTaskRetention`
 /// after it ended. A pi session left open for days otherwise keeps every
