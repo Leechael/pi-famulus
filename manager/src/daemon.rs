@@ -1696,46 +1696,72 @@ fn spawn_session_gc(state: &Shared) {
     });
 }
 
+/// What task GC needs of a task it retires. Not the record: up to 2,000 of
+/// those, each with a command of up to 256 KiB, are too much to clone per tick
+/// under the state lock.
+struct ExpiredTask {
+    task_id: String,
+    session_id: String,
+    output_path: String,
+}
+
+/// The finished tasks GC retires: past `retention_ms`, then the oldest beyond
+/// the per-session and global caps. Tasks with live process groups never are.
+fn expired_finished_tasks<'a>(
+    tasks: impl Iterator<Item = &'a TaskEntry>,
+    now: u64,
+    retention_ms: u64,
+) -> Vec<ExpiredTask> {
+    let mut expired: Vec<&TaskRecord> = Vec::new();
+    let mut by_session: HashMap<&str, Vec<(u64, &TaskRecord)>> = HashMap::new();
+    for e in tasks {
+        if e.owns_live_group() || e.record.status == TaskStatus::Running {
+            continue;
+        }
+        let Some(ended_at) = e.record.ended_at else {
+            continue;
+        };
+        if now.saturating_sub(ended_at) >= retention_ms {
+            expired.push(&e.record);
+        } else {
+            by_session
+                .entry(e.record.session_id.as_str())
+                .or_default()
+                .push((ended_at, &e.record));
+        }
+    }
+    // Per-session FIFO cap, then global FIFO cap.
+    let mut survivors: Vec<(u64, &TaskRecord)> = Vec::new();
+    for (_, mut list) in by_session {
+        if list.len() > crate::gc::MAX_FINISHED_TASKS_PER_SESSION {
+            list.sort_by_key(|(ts, _)| *ts);
+            let excess = list.len() - crate::gc::MAX_FINISHED_TASKS_PER_SESSION;
+            expired.extend(list.drain(..excess).map(|(_, r)| r));
+        }
+        survivors.extend(list);
+    }
+    if survivors.len() > crate::gc::MAX_FINISHED_TASKS_GLOBAL {
+        survivors.sort_by_key(|(ts, _)| *ts);
+        let excess = survivors.len() - crate::gc::MAX_FINISHED_TASKS_GLOBAL;
+        expired.extend(survivors.into_iter().take(excess).map(|(_, r)| r));
+    }
+    expired
+        .into_iter()
+        .map(|r| ExpiredTask {
+            task_id: r.task_id.clone(),
+            session_id: r.session_id.clone(),
+            output_path: r.output_path.clone(),
+        })
+        .collect()
+}
+
 /// Delete finished task files past `retention_ms` OR beyond per-session/global
 /// FIFO caps (`MAX_FINISHED_TASKS_PER_SESSION` / `MAX_FINISHED_TASKS_GLOBAL`),
 /// outside `state.lock()`. Tasks with live process groups are never touched.
 async fn run_task_gc(state: &Shared, retention_ms: u64) {
     let (home, candidates) = {
         let st = state.lock().unwrap();
-        let now = now_ms();
-        let mut expired: Vec<TaskRecord> = Vec::new();
-        let mut by_session: HashMap<String, Vec<(u64, TaskRecord)>> = HashMap::new();
-        for e in st.registry.tasks.values() {
-            if e.owns_live_group() || e.record.status == TaskStatus::Running {
-                continue;
-            }
-            let Some(ended_at) = e.record.ended_at else {
-                continue;
-            };
-            if now.saturating_sub(ended_at) >= retention_ms {
-                expired.push(e.record.clone());
-            } else {
-                by_session
-                    .entry(e.record.session_id.clone())
-                    .or_default()
-                    .push((ended_at, e.record.clone()));
-            }
-        }
-        // Per-session FIFO cap, then global FIFO cap.
-        let mut survivors: Vec<(u64, TaskRecord)> = Vec::new();
-        for (_, mut list) in by_session {
-            if list.len() > crate::gc::MAX_FINISHED_TASKS_PER_SESSION {
-                list.sort_by_key(|(ts, _)| *ts);
-                let excess = list.len() - crate::gc::MAX_FINISHED_TASKS_PER_SESSION;
-                expired.extend(list.drain(..excess).map(|(_, r)| r));
-            }
-            survivors.extend(list);
-        }
-        if survivors.len() > crate::gc::MAX_FINISHED_TASKS_GLOBAL {
-            survivors.sort_by_key(|(ts, _)| *ts);
-            let excess = survivors.len() - crate::gc::MAX_FINISHED_TASKS_GLOBAL;
-            expired.extend(survivors.into_iter().take(excess).map(|(_, r)| r));
-        }
+        let expired = expired_finished_tasks(st.registry.tasks.values(), now_ms(), retention_ms);
         (st.home.clone(), expired)
     };
     if candidates.is_empty() {
@@ -6653,6 +6679,57 @@ mod tests {
         assert_eq!(left.len(), expected.len());
         assert_eq!(left, expected);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn task_gc_selects_by_ttl_then_session_cap_then_global_cap() {
+        let home = std::env::temp_dir();
+        let entry = |id: String, session: &str, ended_at: u64, status: TaskStatus| {
+            let mut rec = sample_shell(&home, &id, 0, false);
+            rec.session_id = session.into();
+            rec.status = status;
+            rec.ended_at = Some(ended_at);
+            let output = Arc::new(Mutex::new(task::OutputState::new(None, 0)));
+            TaskEntry::bare(rec, output)
+        };
+        let done = |id: String, session: &str, ended_at: u64| {
+            entry(id, session, ended_at, TaskStatus::Completed)
+        };
+        let (ttl, now) = (1_000_000, 2_000_000);
+        let per_session = crate::gc::MAX_FINISHED_TASKS_PER_SESSION;
+        let mut tasks = Vec::new();
+        // Five sessions of 450, finished one after another from s0 to s4.
+        for s in 0..5u64 {
+            for i in 0..450u64 {
+                let at = 1_500_000 + s * 1_000 + i;
+                tasks.push(done(format!("s{s}_{i:03}"), &format!("s{s}"), at));
+            }
+        }
+        // The newest session, 20 over its own cap.
+        for i in 0..per_session + 20 {
+            tasks.push(done(format!("big_{i:03}"), "big", 1_900_000 + i as u64));
+        }
+        for i in 0..3 {
+            tasks.push(done(format!("old_{i}"), "old", 10 + i));
+        }
+        tasks.push(entry("running".into(), "s0", 10, TaskStatus::Running));
+        let mut lingering = done("lingering".into(), "s0", 10);
+        lingering.group_lingering = true;
+        tasks.push(lingering);
+
+        // 2,750 survive the session cap; the global cap takes the oldest 750.
+        let mut expected: Vec<String> = (0..3).map(|i| format!("old_{i}")).collect();
+        expected.extend((0..20).map(|i| format!("big_{i:03}")));
+        expected.extend((0..450).map(|i| format!("s0_{i:03}")));
+        expected.extend((0..300).map(|i| format!("s1_{i:03}")));
+        expected.sort();
+        let mut selected: Vec<String> = expired_finished_tasks(tasks.iter(), now, ttl)
+            .into_iter()
+            .map(|t| t.task_id)
+            .collect();
+        selected.sort();
+        assert_eq!(selected.len(), expected.len());
+        assert_eq!(selected, expected);
     }
 
     #[tokio::test(start_paused = true)]
