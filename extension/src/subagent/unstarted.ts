@@ -18,17 +18,17 @@ export interface UnstartedChild {
 export interface ResumeSources {
   /** The task this process was given for the child. */
   heldTask: (childId: string) => string | undefined;
-  unstartedChild?: (childId: string) => UnstartedChild | undefined;
+  unstartedChild?: (childId: string) => Promise<UnstartedChild | undefined>;
   resolveAgent: (name: string) => AgentDefinition;
 }
 
 /** What to send when resuming `child`. Throws when its task is needed and lost. */
-export function resumePrompt(
+export async function resumePrompt(
   sources: ResumeSources,
   child: { childId: string; agent: string },
   message: string,
-): string {
-  const unstarted = sources.unstartedChild?.(child.childId);
+): Promise<string> {
+  const unstarted = await sources.unstartedChild?.(child.childId);
   if (!unstarted) return message;
   const task = sources.heldTask(child.childId) ?? unstarted.task;
   if (task === undefined) {

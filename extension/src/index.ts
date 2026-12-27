@@ -71,7 +71,7 @@ import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "
 import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
-import { childSessionExists, createHostedSessionFn } from "./subagent/hosted-session";
+import { childSessionExists, createHostedSessionFn, resolveResume } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
 import { resumePrompt, type UnstartedChild } from "./subagent/unstarted";
 import { HerdrStatusReporter } from "./herdr-status";
@@ -991,10 +991,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
     trusted: ctx?.isProjectTrusted() ?? false,
   });
-  /** A child with no answer on record and no session file has no memory of its task. */
-  const unstartedChild = (childId: string): UnstartedChild | undefined => {
+  /** A child with no answer on record and no file to reopen has no memory of its task. */
+  const unstartedChild = async (childId: string): Promise<UnstartedChild | undefined> => {
     const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
-    if (!rec || hadConversation(rec) || childSessionExists(home, childId, sessionLookup())) return undefined;
+    if (!rec || hadConversation(rec)) return undefined;
+    const { hosted, file } = await resolveResume(client, home, childId, rec.session_file, sessionLookup());
+    if (file || hosted?.had_turn === true) return undefined;
     const task = wholePrompt(rec.prompt_head);
     return task === undefined ? {} : { task };
   };
@@ -1002,7 +1004,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     getRegistry: () => subagentRegistry,
     getNotifyCenter: () => notifyCenter,
     onResumeAccepted: (childId) => watchResume(childId),
-    resumePrompt: (childId, message) => {
+    resumePrompt: async (childId, message) => {
       const child = subagentRegistry?.list().flatMap((run) => run.children).find((c) => c.childId === childId);
       if (!child) return message;
       return resumePrompt(

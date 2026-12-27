@@ -1,11 +1,23 @@
 /** A child that never had a conversation is resumed with its task, or not at all. */
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { headOf, writeAgentChildRecord } from "../../src/subagent/agent-records";
-import { resetHostedFakes, startHostedExtension, until, writeSessionFile } from "./hosted-fakes";
+import { hostedFakeState, resetHostedFakes, startHostedExtension, until, writeSessionFile } from "./hosted-fakes";
 import "../../src/index";
+
+/** Ids the registry draws first, as hex; then random ones. */
+const drawn = vi.hoisted(() => ({ ids: [] as string[] }));
+
+vi.mock("node:crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:crypto")>();
+  const randomBytes = (size: number) => {
+    const next = size === 4 ? drawn.ids.shift() : undefined;
+    return next === undefined ? actual.randomBytes(size) : Buffer.from(next, "hex");
+  };
+  return { ...actual, randomBytes };
+});
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/manager-client")>();
@@ -143,6 +155,60 @@ describe("resuming a child that never started", () => {
     seed("sess-whole", "ch_0000c003", { prompt_head: "work" });
     await withExtension("sess-whole", async (ext) => {
       await resumed(ext, "ch_0000c003", "work\n\nagain");
+    });
+  });
+
+  /** A session file of this name that holds no conversation of the child's. */
+  const UNUSABLE = [
+    ["a zero-byte file", ""],
+    ["another directory's file", `${JSON.stringify({ type: "session", cwd: "/elsewhere" })}\n`],
+  ] as const;
+
+  function archive(childId: string, content: string): void {
+    const dir = join(home, "agents", "sessions");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `2026-01-01_${childId}.jsonl`), content);
+  }
+
+  it.each(UNUSABLE.map(([what, content], n) => [what, `ch_0000d00${n}`, content]))(
+    "starts a child that has only %s on its task",
+    async (_what, childId, content) => {
+      seed(`sess-${childId}`, childId, { prompt_head: "work" });
+      archive(childId, content);
+      await withExtension(`sess-${childId}`, async (ext) => {
+        await resumed(ext, childId, "work\n\nagain");
+      });
+    },
+  );
+
+  it("refuses a child with a truncated task and only a zero-byte file, with no spawn", async () => {
+    const childId = "ch_0000d010";
+    seed("sess-empty-cut", childId, { prompt_head: headOf("y".repeat(3000)) });
+    archive(childId, "");
+    await withExtension("sess-empty-cut", async (ext) => {
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      await expect(ext.run({ action: "resume", child_id: childId, message: "again" })).rejects.toThrow(/never started.*no longer available/);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("sends the message only when the daemon knows where the conversation is", async () => {
+    const childId = "ch_0000d011";
+    seed("sess-daemon-file", childId, { prompt_head: "work" });
+    const file = writeSessionFile(join(home, "elsewhere"), childId, "/elsewhere");
+    await withExtension("sess-daemon-file", async (ext) => {
+      hostedFakeState().lookups.set(childId, { session_file: file });
+      await resumed(ext, childId, "again");
+    });
+  });
+
+  it("never issues a new child an id whose session file exists, even an empty one", async () => {
+    archive("ch_deadbeef", "");
+    await withExtension("sess-taken", async (ext) => {
+      // The first draw names the run, the second the child.
+      drawn.ids.push("deadbeef", "deadbeef");
+      expect(await ext.spawnChild("work")).not.toBe("ch_deadbeef");
+      expect(drawn.ids).toEqual([]);
     });
   });
 

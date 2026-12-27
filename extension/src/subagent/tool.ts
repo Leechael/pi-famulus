@@ -142,7 +142,7 @@ export interface SubagentToolDeps {
   /** Ids of this session's recorded children called `name`; none for a child id. */
   recordedChildrenNamed?: (name: string) => string[];
   /** Set for a child that never had a conversation; no side effects. */
-  unstartedChild?: (childId: string) => UnstartedChild | undefined;
+  unstartedChild?: (childId: string) => Promise<UnstartedChild | undefined>;
   /** The disk record's view of a child this session no longer holds; no side effects. */
   readChildRecord?: (childId: string) => RunRecord | undefined;
   /** The same for a run id. */
@@ -636,7 +636,7 @@ export function createSubagentTool(
     const named = found.childId;
 
     /** `message` as `childId` must receive it; see resumePrompt. */
-    const outgoing = (childId: string, message: string): string => {
+    const outgoing = (childId: string, message: string): Promise<string> => {
       const child = record.children.find((c) => c.childId === childId)!;
       return resumePrompt(
         { heldTask: (id) => registry.taskOf(id), unstartedChild: deps.unstartedChild, resolveAgent },
@@ -655,7 +655,7 @@ export function createSubagentTool(
       const restart = target !== undefined && !queued && !registry.live(target.childId);
       if (restart && target.conversationGone) throw new ConversationGoneError(target.childId);
       const ended = target !== undefined && target.status !== "running" && target.status !== "pending";
-      if (params.message && (restart || ended)) prompt = outgoing(target!.childId, params.message);
+      if (params.message && (restart || ended)) prompt = await outgoing(target!.childId, params.message);
       if (restart) {
         await deps.recoverChild?.(target.childId);
         record = resolveTarget(sources, { runId: record.runId })?.run ?? record;

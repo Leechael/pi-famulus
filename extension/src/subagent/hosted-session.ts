@@ -156,7 +156,7 @@ function sessionCwdOf(file: string): string | undefined {
 /** The dedicated directory for hosted children, shared by every cwd. */
 const archiveDir = (home: string): string => join(home, "agents", "sessions");
 
-/** Whether any session file on disk already carries this child id. */
+/** Whether any session file on disk already carries this child id, so the id is taken. */
 export function childSessionExists(home: string, childId: string, lookup: SessionLookup): boolean {
   return [archiveDir(home), ...legacySessionDirs(lookup).map((entry) => entry.dir)]
     .some((dir) => sessionFileIn(dir, childId) !== undefined);
@@ -193,6 +193,22 @@ function resumeFile(home: string, childId: string, known: string | undefined, lo
     if (found) return found;
   }
   return undefined;
+}
+
+/**
+ * The conversation a resume of this child would reopen: what the daemon says of
+ * the child, and the usable session file, if any. Read-only.
+ */
+export async function resolveResume(
+  client: ManagerClient | null,
+  home: string,
+  childId: string,
+  lastFile: string | undefined,
+  lookup: SessionLookup,
+): Promise<{ hosted: Record<string, unknown> | null; file: string | undefined }> {
+  const hosted = (await client?.hostedLookup({ sessionId: childId }).catch(() => null)) ?? null;
+  const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile;
+  return { hosted, file: resumeFile(home, childId, known, lookup) };
 }
 
 export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
@@ -256,10 +272,10 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       let session = ["--session-dir", sessionDir, "--session-id", req.childId];
       let sessionFile: string | undefined;
       if (exists) {
-        const hosted = await client.hostedLookup({ sessionId: req.childId }).catch(() => null);
+        const { hosted, file } = await resolveResume(
+          client, deps.getHome(), req.childId, lastFile ?? req.resume?.sessionFile, lookup,
+        );
         if (hosted?.had_turn === true) deps.noteConversation?.(req.childId);
-        const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile ?? req.resume?.sessionFile;
-        const file = resumeFile(deps.getHome(), req.childId, known, lookup);
         if (file) {
           session = ["--session", file];
           sessionFile = file;
