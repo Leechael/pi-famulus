@@ -1866,6 +1866,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       // `ctx` is null while a reload or teardown is in progress.
       fenced: () => ctx !== null && client === sessionClient && sessionClient.isAvailable() && !sessionClient.isRebound?.(),
       inRegistry: (runId) => registry.get(runId) !== undefined,
+      everHeld: (runId) => registry.everHeld(runId),
       holdsWarm: (childId) => registry.handle(childId)?.hosting?.()?.residency === "warm",
       daemonHolds: async (childId) => {
         const found = await sessionClient.hostedLookup({ sessionId: childId });

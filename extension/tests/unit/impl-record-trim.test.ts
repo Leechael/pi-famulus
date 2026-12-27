@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agentRecordPath, writeAgentChildRecord, type AgentChildRecord } from "../../src/subagent/agent-records";
 import { trimAgentRecords, type TrimDeps } from "../../src/subagent/record-trim";
+import { SubagentRegistry } from "../../src/subagent/registry";
 import { transcriptPath } from "../../src/subagent/transcript";
 
 const HOUR = 3_600_000;
@@ -53,6 +54,7 @@ function deps(overrides: Partial<TrimDeps> = {}): TrimDeps {
     retentionMs: () => 0,
     fenced: () => true,
     inRegistry: () => false,
+    everHeld: () => true,
     holdsWarm: () => false,
     daemonHolds: async () => false,
     forget: () => {},
@@ -162,5 +164,54 @@ describe("trimming this session's finished records", () => {
       },
     }));
     expect(present("ch_first")).toBe(true);
+  });
+});
+
+describe("records this process stamped under an earlier registry", () => {
+  /** As `/new` then `/resume` leaves them: same pid, and a registry that never held the run. */
+  function switched(daemonHolds: boolean, registry = new SubagentRegistry()) {
+    const asked: string[] = [];
+    return {
+      asked,
+      deps: deps({
+        inRegistry: (runId) => registry.get(runId) !== undefined,
+        everHeld: (runId) => registry.everHeld(runId),
+        daemonHolds: async (childId) => (asked.push(childId), daemonHolds),
+      }),
+    };
+  }
+
+  it("asks the daemon and keeps a child it still holds, then removes it once it does not", async () => {
+    write("ch_held");
+    const held = switched(true);
+    await trimAgentRecords(held.deps);
+    expect(held.asked).toEqual(["ch_held"]);
+    expect(present("ch_held")).toBe(true);
+
+    await trimAgentRecords(switched(false).deps);
+    expect(present("ch_held")).toBe(false);
+  });
+
+  it("keeps it while another child of its run is unfinished", async () => {
+    write("ch_done", { run_id: "run_shared" });
+    write("ch_busy", { run_id: "run_shared", status: "running", ended_at: undefined });
+    await trimAgentRecords(switched(false).deps);
+    expect(present("ch_done")).toBe(true);
+  });
+
+  it("removes without a lookup a record of a run this registry held and delivered", async () => {
+    const registry = new SubagentRegistry();
+    const { runId } = registry.createRun("tasks");
+    const childId = registry.addChild(runId, { name: "one", agent: "worker" });
+    registry.finalizeRun(runId, "never submitted");
+    registry.markDelivered(runId);
+    await registry.disposeRun(runId);
+    write(childId, { run_id: runId });
+
+    const { asked, deps: trim } = switched(true, registry);
+    await trimAgentRecords(trim);
+
+    expect(asked).toEqual([]);
+    expect(present(childId)).toBe(false);
   });
 });

@@ -39,6 +39,8 @@ export interface TrimDeps {
   /** False unless this process is connected, greeted and still owns the session. */
   fenced: () => boolean;
   inRegistry: (runId: string) => boolean;
+  /** Whether this session's registry instance ever held the run. */
+  everHeld: (runId: string) => boolean;
   holdsWarm: (childId: string) => boolean;
   /** Whether the daemon reports the child warm or running. A rejection counts as yes. */
   daemonHolds: (childId: string) => Promise<boolean>;
@@ -58,6 +60,14 @@ function pidAlive(pid: number): boolean {
 
 const endedAt = (rec: AgentChildRecord): number => rec.ended_at ?? rec.started_at;
 
+/**
+ * Written by this instance, whose run has since left the registry. The pid
+ * alone does not say so: a session switch replaces the registry in the same
+ * process.
+ */
+const owns = (deps: TrimDeps, rec: AgentChildRecord): boolean =>
+  rec.writer_pid === deps.pid && deps.everHeld(rec.run_id);
+
 /** The records that may be removed as they stand on disk, newest first. */
 function trimmable(deps: TrimDeps): AgentChildRecord[] {
   const alive = deps.isPidAlive ?? pidAlive;
@@ -67,10 +77,11 @@ function trimmable(deps: TrimDeps): AgentChildRecord[] {
     .filter((rec) => {
       if (isAgentStatusActive(rec.status) || rec.wake_due === true) return false;
       if (deps.inRegistry(rec.run_id) || deps.holdsWarm(rec.child_id)) return false;
-      if (rec.writer_pid === deps.pid) return true;
+      if (owns(deps, rec)) return true;
       if (unfinishedRuns.has(rec.run_id)) return false;
       if (rec.writer_pid === undefined) return deps.now() - endedAt(rec) >= UNSTAMPED_MIN_AGE_MS;
-      return !alive(rec.writer_pid);
+      // Inherited from an earlier registry of this process: the daemon decides.
+      return rec.writer_pid === deps.pid || !alive(rec.writer_pid);
     })
     .sort((a, b) => endedAt(b) - endedAt(a));
 }
@@ -81,7 +92,7 @@ export async function trimAgentRecords(deps: TrimDeps): Promise<void> {
   const due = trimmable(deps).filter((rec, rank) => rank >= MAX_FINISHED_RECORDS || deps.now() - endedAt(rec) >= retention);
   const released = new Set<string>();
   for (const rec of due) {
-    if (rec.writer_pid === deps.pid) {
+    if (owns(deps, rec)) {
       released.add(rec.child_id);
       continue;
     }
