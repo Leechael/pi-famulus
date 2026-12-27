@@ -289,6 +289,9 @@ impl Hosted {
         if g.agents.values().any(|a| owns(a) && a.protected_from_gc()) {
             return Outcome::Skipped { retry: true };
         }
+        if g.agents.values().any(|a| owns(a) && a.claimed) {
+            return Outcome::Skipped { retry: false };
+        }
         // The agent has moved on to another file: this one is not current.
         let current = g.agents.get(id).and_then(|a| a.session_file.as_deref());
         if current.is_some_and(|c| c != old && Path::new(c).exists()) {
@@ -490,6 +493,26 @@ mod tests {
         touch(&recent, 2 * HOUR);
         assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000d"]);
         legacy.assert_moved(&recent);
+    }
+
+    /// An interactive pi may still have a claimed file open: it appends by
+    /// path, and a restart forgets the claim's `driver`.
+    #[test]
+    fn a_claimed_child_keeps_its_file_across_restarts() {
+        let legacy = Legacy::new("claimed");
+        let file = legacy.child("ch_0000000c");
+        let claimed_file = file.to_string_lossy().into_owned();
+        let owner = legacy.load();
+        owner.claim_owner("owner", Some(&claimed_file)).unwrap();
+        drop(owner);
+        for _ in 0..2 {
+            let hosted = legacy.load();
+            let mut migration = Migration::discover(&legacy.home);
+            let done = pass(&mut migration, &hosted);
+            assert!(done.moved.is_empty(), "{done:?}");
+            assert!(migration.done);
+            legacy.assert_untouched(&file);
+        }
     }
 
     #[test]

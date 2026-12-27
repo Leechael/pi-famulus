@@ -63,6 +63,9 @@ struct Agent {
     cache_tier: Option<String>,
     pi_version: Option<String>,
     idle_since: Option<u64>,
+    /// An interactive pi has opened this session file. Outlives `driver`,
+    /// which a restart resets; session migration leaves such files in place.
+    claimed: bool,
     last_user_ms: Option<u64>,
     user_spoke: bool,
     last_text: String,
@@ -113,6 +116,8 @@ struct DiskAgent {
     /// Orders eviction across restarts (see `gc::record_idle_since`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claimed: bool,
 }
 
 impl Hosted {
@@ -396,6 +401,7 @@ impl Hosted {
         if let Some(agent) = g.agents.get_mut(&id) {
             agent.parent_session = session_id.to_string();
             agent.driver = "external".into();
+            agent.claimed = true;
             agent.persist(&home);
             return Some(id);
         }
@@ -1454,6 +1460,8 @@ impl Hosted {
                 proto::truncate_utf8_bytes(&disk.last_text, proto::MAX_LAST_TEXT_BYTES);
             agent.last_settle = disk.last_settle;
             agent.driver = "parent".into();
+            // Records claimed by an earlier daemon carry only the driver.
+            agent.claimed = disk.claimed || disk.driver == "external";
             agent.idle_since = Some(if idle_since > 0 { idle_since } else { now });
             // Only rewrite on disk when state actually changed (e.g. a crashed
             // daemon left residency == "warm"); avoids rewriting thousands of
@@ -1619,6 +1627,7 @@ impl Agent {
             cache_tier: None,
             pi_version: None,
             idle_since: None,
+            claimed: false,
             last_user_ms: None,
             user_spoke: false,
             last_text: String::new(),
@@ -1719,6 +1728,7 @@ impl Agent {
             last_text: self.last_text.clone(),
             last_settle: self.last_settle.clone(),
             idle_since: self.idle_since,
+            claimed: self.claimed,
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
             let path = dir.join(format!("{}.json", self.child_id));
