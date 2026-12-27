@@ -71,6 +71,8 @@ struct Cache {
     dirty: bool,
     /// The last full list stopped at the byte budget.
     partial: bool,
+    /// The rows only `thread/loaded/list` knew of, at its last answer.
+    loaded: HashSet<String>,
     overlay: Option<HashMap<String, Patch>>,
 }
 #[derive(Clone, Default)]
@@ -673,12 +675,34 @@ impl Client {
                 .full_at
                 .is_none_or(|at| now.saturating_sub(at) >= FULL_REFRESH)
         };
-        let (rows, partial) = connection.threads(full).await?;
+        let Listed {
+            mut rows,
+            partial,
+            loaded,
+        } = connection.threads(full).await?;
         if !self.current(&connection).await {
             return Err("codex connection changed during list".into());
         }
         let mut cache = self.inner.data.cache.lock().unwrap();
         if full {
+            match loaded {
+                Some(loaded) => cache.loaded = loaded,
+                // No answer says nothing about what is loaded: keep it.
+                None => {
+                    let listed: HashSet<&str> =
+                        rows.iter().map(|row| str_field(row, "id")).collect();
+                    let kept: Vec<Value> = cache
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            let id = str_field(row, "id");
+                            cache.loaded.contains(id) && !listed.contains(id)
+                        })
+                        .cloned()
+                        .collect();
+                    rows.extend(kept);
+                }
+            }
             cache.partial = partial;
             cache.rows = rows;
         } else {
@@ -969,8 +993,7 @@ impl Connection {
             .map_err(|e| e.message)?;
         route_state(&response, thread)
     }
-    /// The rows, and whether the byte budget cut them short.
-    async fn threads(&self, full: bool) -> Result<(Vec<Value>, bool), String> {
+    async fn threads(&self, full: bool) -> Result<Listed, String> {
         let started = Instant::now();
         let mut pages = 0usize;
         let mut bytes = 0usize;
@@ -982,10 +1005,6 @@ impl Connection {
         loop {
             if pages >= LIST_PAGE_LIMIT {
                 return Err("thread/list page limit reached".into());
-            }
-            if bytes > LIST_BYTES_LIMIT {
-                partial = true;
-                break;
             }
             if started.elapsed() > LIST_BUDGET {
                 return Err("thread/list budget exhausted".into());
@@ -1011,10 +1030,19 @@ impl Connection {
                 }
             }
             if !full {
-                return Ok((result, false));
+                return Ok(Listed {
+                    rows: result,
+                    partial: false,
+                    loaded: None,
+                });
             }
             cursor = next_cursor(&page)?;
             if cursor.is_empty() {
+                break;
+            }
+            // Judged on the page that crosses it: the catalog so far is kept.
+            if bytes > LIST_BYTES_LIMIT {
+                partial = true;
                 break;
             }
             if !cursors.insert(cursor.clone()) {
@@ -1023,7 +1051,9 @@ impl Connection {
         }
         // Older hosts may lack loaded/list; a successful stored catalog remains
         // useful, but never establishes ownership for send/idle observation.
+        let mut only_loaded = None;
         if let Ok(loaded) = self.loaded(Some(50)).await {
+            let added = only_loaded.insert(HashSet::new());
             for id in loaded {
                 if ids.contains(&format!("codex/{id}")) {
                     continue;
@@ -1036,13 +1066,26 @@ impl Connection {
                 }
                 if let Ok(row) = row(&response["thread"]) {
                     if ids.insert(str_field(&row, "id").to_string()) {
+                        added.insert(str_field(&row, "id").to_string());
                         result.push(row);
                     }
                 }
             }
         }
-        Ok((result, partial))
+        Ok(Listed {
+            rows: result,
+            partial,
+            loaded: only_loaded,
+        })
     }
+}
+/// One `thread/list` refresh.
+struct Listed {
+    rows: Vec<Value>,
+    /// The byte budget cut the list short.
+    partial: bool,
+    /// The ids `thread/loaded/list` added; `None` if it did not answer.
+    loaded: Option<HashSet<String>>,
 }
 fn next_cursor(page: &Value) -> Result<String, String> {
     match page.get("nextCursor") {
@@ -1670,6 +1713,63 @@ mod tests {
         let listed = port.handle(&json!({"op":"list"})).await.unwrap();
         assert_eq!(listed["sessions"].as_array().unwrap().len(), 3);
         assert_eq!(listed["truncated"], true, "{listed}");
+    }
+
+    /// The budget is met on the page that crosses it, before the page limit
+    /// can turn the same page into a failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_byte_budget_crossed_on_the_last_allowed_page_is_partial() {
+        let fixture = fixture(|req| {
+            let result = match str_field(req, "method") {
+                "thread/list" => json!({"data":[{"id":format!("t{}", req["id"]),"status":"idle"}],"nextCursor":format!("cursor-{}", req["id"]),"pad":"x".repeat(LIST_BYTES_LIMIT / LIST_PAGE_LIMIT)}),
+                "thread/loaded/list" => json!({"data":[]}),
+                method => panic!("unexpected method {method}"),
+            };
+            vec![json!({"id":req["id"],"result":result})]
+        })
+        .await;
+        fixture.client.refresh().await.unwrap();
+        assert!(fixture.client.partial());
+        assert_eq!(fixture.client.list().len(), LIST_PAGE_LIMIT);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_loaded_list_keeps_the_loaded_threads() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let fail = failing.clone();
+        let fixture = fixture(move |req| {
+            let result = match str_field(req, "method") {
+                "thread/list" => json!({"data":[{"id":"stored","status":"idle"}]}),
+                "thread/loaded/list" if fail.load(Ordering::SeqCst) => {
+                    return vec![json!({"id":req["id"],"error":{"code":-32000,"message":"busy"}})]
+                }
+                "thread/loaded/list" => json!({"data":["loaded"]}),
+                "thread/read" => json!({"thread":{"id":"loaded","status":"idle"}}),
+                method => panic!("unexpected method {method}"),
+            };
+            vec![json!({"id":req["id"],"result":result})]
+        })
+        .await;
+        let ids = || {
+            let mut ids: Vec<String> = fixture
+                .client
+                .list()
+                .iter()
+                .map(|row| str_field(row, "id").to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        fixture.client.refresh().await.unwrap();
+        assert_eq!(ids(), ["codex/loaded", "codex/stored"]);
+        failing.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            fixture.client.inner.data.cache.lock().unwrap().full_at = None;
+            fixture.client.refresh().await.unwrap();
+            assert_eq!(ids(), ["codex/loaded", "codex/stored"]);
+        }
     }
 
     #[cfg(unix)]

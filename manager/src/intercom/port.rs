@@ -327,8 +327,12 @@ impl Port {
                     if own(row) {
                         return true;
                     }
+                    // Sizing a row serializes it: not for one already out.
+                    if full {
+                        return false;
+                    }
                     let n = size(row);
-                    full |= used > 0 && used + n > byte_budget;
+                    full = used > 0 && used + n > byte_budget;
                     if !full {
                         used += n;
                     }
