@@ -1766,22 +1766,36 @@ async fn run_session_migration(
     state: &Shared,
     migration: &mut Option<crate::hosted::session_migration::Migration>,
 ) {
-    let hosted = {
+    let (hosted, home) = {
         let st = state.lock().unwrap();
         if st.hold_idle {
             return;
         }
-        st.hosted.clone()
+        (st.hosted.clone(), st.home.clone())
     };
     let Some(mut running) = migration.take() else {
         return;
     };
-    *migration = tokio::task::spawn_blocking(move || {
+    let pass = tokio::task::spawn_blocking(move || {
         running.pass(&hosted, now_ms(), SESSION_MIGRATION_BATCH);
         (!running.done).then_some(running)
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    *migration = match pass {
+        Ok(next) => next,
+        Err(e) => {
+            lifecycle::log_line(
+                &home,
+                &format!("session migration: pass failed, retrying next tick: {e}"),
+            );
+            // What it knew is on disk (`session-migration.json`).
+            tokio::task::spawn_blocking(move || {
+                crate::hosted::session_migration::Migration::discover(&home)
+            })
+            .await
+            .ok()
+        }
+    };
 }
 
 /// Delete finished task files past `retention_ms` OR beyond per-session/global
@@ -7294,6 +7308,27 @@ mod tests {
 
         let small = serde_json::json!({"type": "tool_execution_end", "toolCallId": "c"});
         assert_eq!(delivered_record(small.clone()).1, small);
+    }
+
+    /// A pass that panics is logged and tried again, not abandoned.
+    #[tokio::test]
+    async fn a_failed_migration_pass_is_retried_on_the_next_tick() {
+        let legacy = LegacyHome::new("panic");
+        let file = legacy.child("ch_0000000a", false, 2);
+        let (state, mut migration) = start_legacy(&legacy.home).await;
+        migration.as_mut().unwrap().panic_on_next_pass_for_test();
+
+        run_session_migration(&state, &mut migration).await;
+
+        assert!(migration.is_some(), "migration abandoned: {}", legacy.log());
+        assert!(
+            legacy.log().contains("session migration"),
+            "{}",
+            legacy.log()
+        );
+        legacy.assert_kept(&file, "ch_0000000a");
+        run_session_migration(&state, &mut migration).await;
+        assert!(legacy.archived(&file).exists());
     }
 
     /// Past the cap, memory drops the disconnected sessions longest unseen.

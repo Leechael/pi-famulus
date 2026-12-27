@@ -2,13 +2,15 @@
 //! theirs in pi's default per-cwd directories; they belong in
 //! `<home>/agents/sessions/`.
 //!
-//! A move is a plain `rename`, never over an existing file, and never of a file
-//! that may be in use: the record is persisted after it, and `load()` repairs
-//! one a crash left behind.
+//! A move is a `rename` (a copy, across devices), never over an existing file,
+//! and never of a file that may be in use: the record is persisted after it,
+//! and `load()` repairs one a crash left behind. Whatever fails to move stays
+//! on the list.
 
 use super::Hosted;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// A file written more recently than this may still have a pi appending to it.
@@ -29,6 +31,19 @@ pub(super) fn child_id_of(path: &Path) -> Option<&str> {
 /// records naming them are evicted long before.
 fn state_path(home: &Path) -> PathBuf {
     home.join("session-migration.json")
+}
+
+/// Atomically: a torn file would forget where to look.
+fn write_state(home: &Path, dirs: &[PathBuf]) {
+    let path = state_path(home);
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let written = serde_json::to_vec(dirs)
+        .map_err(std::io::Error::from)
+        .and_then(|bytes| fs::write(&tmp, bytes))
+        .and_then(|()| fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        crate::lifecycle::log_line(home, &format!("session migration: state not saved: {e}"));
+    }
 }
 
 /// Where `session_file` is now, if it left for the archive without the record
@@ -136,6 +151,22 @@ pub struct Pass {
     pub skipped: Vec<String>,
 }
 
+/// The filesystem calls tests stand in for.
+#[derive(Clone, Copy)]
+struct Io {
+    modified: fn(&Path) -> Option<u64>,
+    rename: fn(&Path, &Path) -> std::io::Result<()>,
+}
+
+impl Default for Io {
+    fn default() -> Io {
+        Io {
+            modified: modified_ms,
+            rename: |from, to| fs::rename(from, to),
+        }
+    }
+}
+
 /// Moves legacy child session files into the archive, a pass at a time. All
 /// of it blocks on the filesystem and runs off the state lock.
 pub struct Migration {
@@ -143,12 +174,17 @@ pub struct Migration {
     /// Parents of the session files the records named at start.
     dirs: Vec<PathBuf>,
     logged_skips: bool,
+    /// Kinds of move failure already in the log: one line each.
+    logged_failures: HashSet<ErrorKind>,
+    io: Io,
     /// Set by a pass that leaves nothing to come back for.
     pub done: bool,
 }
 
 enum Outcome {
     Moved,
+    /// The filesystem refused: always worth another try.
+    Failed(std::io::Error),
     /// `retry`: what stands in the way will pass.
     Skipped {
         retry: bool,
@@ -186,27 +222,30 @@ impl Migration {
         dirs.dedup();
         dirs.retain(|d| !same_dir(d, &archive_dir(home)));
         if !dirs.is_empty() {
-            let bytes = serde_json::to_vec(&dirs).unwrap_or_default();
-            let _ = fs::write(state_path(home), bytes);
+            write_state(home, &dirs);
         }
         Migration {
             home: home.to_path_buf(),
             dirs,
             logged_skips: false,
+            logged_failures: HashSet::new(),
+            io: Io::default(),
             done: false,
         }
     }
 
     /// Child session files under the known directories. A directory with pi's
-    /// per-cwd name stands for its whole sessions root.
+    /// per-cwd name stands for the per-cwd directories of its sessions root.
     fn scan(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut roots: HashSet<&Path> = HashSet::new();
-        for dir in &self.dirs {
-            let per_cwd = dir
-                .file_name()
+        let is_per_cwd = |dir: &Path| {
+            dir.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() >= 4 && n.starts_with("--") && n.ends_with("--"));
+                .is_some_and(|n| n.len() >= 4 && n.starts_with("--") && n.ends_with("--"))
+        };
+        for dir in &self.dirs {
+            let per_cwd = is_per_cwd(dir);
             match dir.parent().filter(|_| per_cwd) {
                 Some(root) if roots.insert(root) => dirs.extend(
                     fs::read_dir(root)
@@ -214,7 +253,8 @@ impl Migration {
                         .flatten()
                         .flatten()
                         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| e.path()),
+                        .map(|e| e.path())
+                        .filter(|p| is_per_cwd(p)),
                 ),
                 Some(_) => {}
                 None => dirs.push(dir.clone()),
@@ -243,8 +283,15 @@ impl Migration {
             return Pass::default();
         }
         let archive = archive_dir(&self.home);
-        let mut scanned = self.scan();
-        scanned.sort_by_key(|p| std::cmp::Reverse(modified_ms(p)));
+        // Each mtime read once: sorting must see one answer per file. One
+        // that cannot be read sorts first, so no older file of the same child
+        // overtakes it.
+        let mut scanned: Vec<(u64, PathBuf)> = self
+            .scan()
+            .into_iter()
+            .map(|p| ((self.io.modified)(&p).unwrap_or(u64::MAX), p))
+            .collect();
+        scanned.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         let mut by_child: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut pass = Pass::default();
         for (id, file) in hosted.named_session_files() {
@@ -255,7 +302,7 @@ impl Migration {
                 by_child.insert(id, file);
             }
         }
-        for file in scanned {
+        for (_, file) in scanned {
             let id = child_id_of(&file).unwrap_or_default().to_string();
             match by_child.get(&id) {
                 None => {
@@ -281,9 +328,20 @@ impl Migration {
             let outcome = if archived.contains(&id) {
                 Outcome::Skipped { retry: false }
             } else {
-                hosted.archive_session_file(&id, &file, &archive, now)
+                hosted.archive_session_file(&id, &file, &archive, now, self.io)
+            };
+            let outcome = match outcome {
+                Outcome::Failed(e) if e.kind() == ErrorKind::CrossesDevices => {
+                    self.copy_across(hosted, &id, &file, &archive, now)
+                }
+                other => other,
             };
             match outcome {
+                Outcome::Failed(e) => {
+                    again = true;
+                    pass.skipped.push(id);
+                    self.log_failure(&file, &e);
+                }
                 Outcome::Moved => pass.moved.push(id),
                 Outcome::Skipped { retry } => {
                     again |= retry;
@@ -311,6 +369,67 @@ impl Migration {
         }
         pass
     }
+
+    fn log_failure(&mut self, file: &Path, error: &std::io::Error) {
+        if self.logged_failures.insert(error.kind()) {
+            crate::lifecycle::log_line(
+                &self.home,
+                &format!(
+                    "session migration: cannot move {}: {error} (will retry)",
+                    file.display()
+                ),
+            );
+        }
+    }
+
+    /// The archive is on another device: copy there off the lock, then put the
+    /// copy in place if the file is still eligible and unchanged.
+    fn copy_across(
+        &self,
+        hosted: &Hosted,
+        id: &str,
+        file: &Path,
+        archive: &Path,
+        now: u64,
+    ) -> Outcome {
+        let Some(name) = file.file_name() else {
+            return Outcome::Gone;
+        };
+        // Not `.jsonl`: neither a session to open nor one to sweep.
+        let temp = archive.join(format!(".{}.copy", name.to_string_lossy()));
+        let outcome = match copy_aside(file, &temp) {
+            Ok(copied) => hosted.commit_copy(id, file, &temp, copied, archive, now, self.io),
+            Err(e) => Outcome::Failed(e),
+        };
+        let _ = fs::remove_file(&temp);
+        outcome
+    }
+}
+
+/// The length and mtime of the file a copy was made of.
+type Stamp = (u64, std::time::SystemTime);
+
+fn stamp_of(file: &Path) -> std::io::Result<Stamp> {
+    let meta = fs::metadata(file)?;
+    Ok((meta.len(), meta.modified()?))
+}
+
+/// A synced private copy of `file` at `temp`, carrying its mtime.
+fn copy_aside(file: &Path, temp: &Path) -> std::io::Result<Stamp> {
+    let stamp = stamp_of(file)?;
+    if let Some(dir) = temp.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let _ = fs::remove_file(temp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = options.open(temp)?;
+    std::io::copy(&mut fs::File::open(file)?, &mut out)?;
+    out.set_modified(stamp.1)?;
+    out.sync_all()?;
+    Ok(stamp)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -333,73 +452,158 @@ impl Hosted {
     }
 
     /// Move one child's session file into the archive and repoint its record.
-    /// Under the hosted lock: `spawn` marks an agent starting under it before
-    /// it looks for the session.
-    fn archive_session_file(&self, id: &str, file: &Path, archive: &Path, now: u64) -> Outcome {
+    /// Under the hosted lock, one file a hold: `spawn` marks an agent starting
+    /// under it before it looks for the session.
+    fn archive_session_file(
+        &self,
+        id: &str,
+        file: &Path,
+        archive: &Path,
+        now: u64,
+        io: Io,
+    ) -> Outcome {
         let mut g = self.inner.lock().unwrap();
-        let old = file.to_string_lossy().into_owned();
-        let owns = |a: &super::Agent| a.child_id == id || a.session_file.as_deref() == Some(&old);
-        if g.agents.values().any(|a| owns(a) && a.protected_from_gc()) {
-            return Outcome::Skipped { retry: true };
-        }
-        // By name: the reported path may spell the directory differently.
-        let open = g
-            .open_files
-            .values()
-            .any(|f| f.file_name() == file.file_name());
-        if open {
-            return Outcome::Skipped { retry: true };
-        }
-        if g.claims.holds(file) || g.agents.values().any(|a| owns(a) && a.claimed) {
-            return Outcome::Skipped { retry: false };
-        }
-        // A connected extension that writes no `owner.json` is an old one, and
-        // resumes its children by `--session-id` alone.
-        let resumed_by_id = g.connected.values().any(|sid| {
-            let dir = g.home.join("sessions").join(sid);
-            !dir.join("owner.json").exists()
-                && dir.join("agents").join(format!("{id}.json")).exists()
-        });
-        if resumed_by_id {
-            return Outcome::Skipped { retry: true };
-        }
-        // The agent has moved on to another file: this one is not current.
-        let current = g.agents.get(id).and_then(|a| a.session_file.as_deref());
-        if current.is_some_and(|c| c != old && Path::new(c).exists()) {
-            return Outcome::Skipped { retry: false };
-        }
-        let Some(modified) = modified_ms(file) else {
-            return Outcome::Gone;
+        let target = match eligible(&g, id, file, archive, now, io) {
+            Ok(target) => target,
+            Err(outcome) => return outcome,
         };
-        if now.saturating_sub(modified) < QUIET_MS {
-            return Outcome::Skipped { retry: true };
-        }
-        let Some(target) = file.file_name().map(|n| archive.join(n)) else {
-            return Outcome::Gone;
-        };
-        if target.symlink_metadata().is_ok()
-            || fs::create_dir_all(archive).is_err()
-            || fs::rename(file, &target).is_err()
-        {
-            return Outcome::Skipped { retry: false };
-        }
-        let new = target.to_string_lossy().into_owned();
-        let home = g.home.clone();
-        let owners: Vec<String> = g
-            .agents
-            .values()
-            .filter(|a| a.session_file.as_deref() == Some(&old))
-            .map(|a| a.child_id.clone())
-            .collect();
-        for owner in owners {
-            if let Some(agent) = g.agents.get_mut(&owner) {
-                agent.session_file = Some(new.clone());
-                agent.persist(&home);
+        match fs::create_dir_all(archive).and_then(|()| (io.rename)(file, &target)) {
+            Ok(()) => {
+                repoint(&mut g, file, &target);
+                Outcome::Moved
             }
-            g.by_file.remove(&old);
-            g.by_file.insert(new.clone(), owner);
+            Err(e) if e.kind() == ErrorKind::NotFound => Outcome::Gone,
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+
+    /// Put the copy of `file` in its place in the archive and drop the source.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_copy(
+        &self,
+        id: &str,
+        file: &Path,
+        temp: &Path,
+        copied: Stamp,
+        archive: &Path,
+        now: u64,
+        io: Io,
+    ) -> Outcome {
+        let mut g = self.inner.lock().unwrap();
+        let target = match eligible(&g, id, file, archive, now, io) {
+            Ok(target) => target,
+            Err(outcome) => return outcome,
+        };
+        if stamp_of(file).ok() != Some(copied) {
+            return Outcome::Skipped { retry: true };
+        }
+        // A link never replaces; the rename is for filesystems without links.
+        if let Err(e) = fs::hard_link(temp, &target) {
+            if target.symlink_metadata().is_ok() {
+                return Outcome::Skipped { retry: false };
+            }
+            if let Err(rename) = fs::rename(temp, &target) {
+                let kind = rename.kind();
+                return Outcome::Failed(std::io::Error::new(kind, format!("{e}; {rename}")));
+            }
+        }
+        repoint(&mut g, file, &target);
+        if let Err(e) = fs::remove_file(file) {
+            crate::lifecycle::log_line(
+                &g.home,
+                &format!(
+                    "session migration: copied {} but cannot remove it: {e}",
+                    file.display()
+                ),
+            );
         }
         Outcome::Moved
+    }
+}
+
+/// Where `file` may be moved to now, or why not.
+fn eligible(
+    g: &super::Inner,
+    id: &str,
+    file: &Path,
+    archive: &Path,
+    now: u64,
+    io: Io,
+) -> Result<PathBuf, Outcome> {
+    let old = file.to_string_lossy().into_owned();
+    let owns = |a: &super::Agent| a.child_id == id || a.session_file.as_deref() == Some(&old);
+    if g.agents.values().any(|a| owns(a) && a.protected_from_gc()) {
+        return Err(Outcome::Skipped { retry: true });
+    }
+    // By name: the reported path may spell the directory differently.
+    let open = g
+        .open_files
+        .values()
+        .any(|f| f.file_name() == file.file_name());
+    if open {
+        return Err(Outcome::Skipped { retry: true });
+    }
+    if g.claims.holds(file) || g.agents.values().any(|a| owns(a) && a.claimed) {
+        return Err(Outcome::Skipped { retry: false });
+    }
+    // A connected extension that writes no `owner.json` is an old one, and
+    // resumes its children by `--session-id` alone.
+    let resumed_by_id = g.connected.values().any(|sid| {
+        let dir = g.home.join("sessions").join(sid);
+        !dir.join("owner.json").exists() && dir.join("agents").join(format!("{id}.json")).exists()
+    });
+    if resumed_by_id {
+        return Err(Outcome::Skipped { retry: true });
+    }
+    // The agent has moved on to another file: this one is not current.
+    let current = g.agents.get(id).and_then(|a| a.session_file.as_deref());
+    if current.is_some_and(|c| c != old && Path::new(c).exists()) {
+        return Err(Outcome::Skipped { retry: false });
+    }
+    let Some(modified) = (io.modified)(file) else {
+        return Err(match file.exists() {
+            true => Outcome::Skipped { retry: true },
+            false => Outcome::Gone,
+        });
+    };
+    if now.saturating_sub(modified) < QUIET_MS {
+        return Err(Outcome::Skipped { retry: true });
+    }
+    let Some(target) = file.file_name().map(|n| archive.join(n)) else {
+        return Err(Outcome::Gone);
+    };
+    if target.symlink_metadata().is_ok() {
+        return Err(Outcome::Skipped { retry: false });
+    }
+    Ok(target)
+}
+
+/// Point the records that named `file` at `target`.
+fn repoint(g: &mut super::Inner, file: &Path, target: &Path) {
+    let old = file.to_string_lossy().into_owned();
+    let new = target.to_string_lossy().into_owned();
+    let home = g.home.clone();
+    let owners: Vec<String> = g
+        .agents
+        .values()
+        .filter(|a| a.session_file.as_deref() == Some(&old))
+        .map(|a| a.child_id.clone())
+        .collect();
+    for owner in owners {
+        if let Some(agent) = g.agents.get_mut(&owner) {
+            agent.session_file = Some(new.clone());
+            agent.persist(&home);
+        }
+        g.by_file.remove(&old);
+        g.by_file.insert(new.clone(), owner);
+    }
+}
+
+#[cfg(test)]
+impl Migration {
+    /// Make the next pass panic on the first file it reads.
+    pub(crate) fn panic_on_next_pass_for_test(&mut self) {
+        self.io.modified = |_| panic!("injected migration panic");
     }
 }
 
@@ -718,6 +922,94 @@ mod tests {
         assert_eq!(session_file(&hosted, "ch_0000000a"), Some(new.clone()));
         assert_eq!(legacy.recorded("ch_0000000a"), new);
         assert_eq!(legacy.recorded("ch_0000000b"), kept.to_string_lossy());
+    }
+
+    #[test]
+    fn a_file_whose_mtime_cannot_be_read_waits_and_the_pass_goes_on() {
+        let legacy = Legacy::new("no-mtime");
+        let unreadable = legacy.child("ch_0000000a");
+        let other = legacy.child("ch_0000000b");
+        let hosted = legacy.load();
+        let mut migration = Migration::discover(&legacy.home);
+        migration.io.modified = |p| {
+            let hidden = p.to_string_lossy().ends_with("ch_0000000a.jsonl");
+            (!hidden).then(|| modified_ms(p)).flatten()
+        };
+
+        let first = pass(&mut migration, &hosted);
+
+        assert_eq!(first.moved, ["ch_0000000b"]);
+        assert_eq!(first.skipped, ["ch_0000000a"]);
+        legacy.assert_moved(&other);
+        legacy.assert_untouched(&unreadable);
+        assert!(pass(&mut migration, &hosted).moved.is_empty());
+        assert!(!migration.done, "the file is still there");
+        migration.io = Io::default();
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000a"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_another_device_is_copied_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let legacy = Legacy::new("exdev");
+        let old = legacy.child("ch_0000000a");
+        let written = fs::metadata(&old).unwrap().modified().unwrap();
+        let hosted = legacy.load();
+        let mut migration = Migration::discover(&legacy.home);
+        migration.io.rename = |_, _| Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000a"]);
+
+        legacy.assert_moved(&old);
+        let new = legacy.archived(&old);
+        let meta = fs::metadata(&new).unwrap();
+        assert_eq!(meta.modified().unwrap(), written);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(legacy.recorded("ch_0000000a"), new.to_string_lossy());
+        assert_eq!(fs::read_dir(archive_dir(&legacy.home)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_rename_is_retried_and_keeps_the_state() {
+        let legacy = Legacy::new("rename-fails");
+        let old = legacy.child("ch_0000000a");
+        let hosted = legacy.load();
+        let mut migration = Migration::discover(&legacy.home);
+        migration.io.rename = |_, _| Err(std::io::ErrorKind::PermissionDenied.into());
+
+        let first = pass(&mut migration, &hosted);
+
+        assert!(first.moved.is_empty(), "{first:?}");
+        legacy.assert_untouched(&old);
+        assert!(!migration.done);
+        assert!(state_path(&legacy.home).exists());
+        let log = fs::read_to_string(legacy.home.join("manager.log")).unwrap();
+        assert!(log.contains("permission denied"), "{log}");
+
+        let mut migration = Migration::discover(&legacy.home);
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000a"]);
+        legacy.assert_moved(&old);
+    }
+
+    /// Only pi's per-cwd directories are its sessions; the rest of the root
+    /// is someone else's.
+    #[test]
+    fn a_sibling_that_is_not_a_per_cwd_directory_is_not_scanned() {
+        let legacy = Legacy::new("siblings");
+        legacy.child("ch_0000000a");
+        fs::create_dir_all(legacy.root.join("backups")).unwrap();
+        let elsewhere = legacy.file("backups", "2026-01-01_ch_0000000e.jsonl");
+        let sibling = legacy.file("--w-b--", "2026-01-01_ch_0000000f.jsonl");
+        let hosted = legacy.load();
+        let mut migration = Migration::discover(&legacy.home);
+
+        assert_eq!(
+            pass(&mut migration, &hosted).moved,
+            ["ch_0000000a", "ch_0000000f"]
+        );
+        legacy.assert_moved(&sibling);
+        legacy.assert_untouched(&elsewhere);
     }
 
     fn temp(tag: &str) -> PathBuf {
