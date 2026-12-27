@@ -123,6 +123,8 @@ export interface ChildSessionEvent {
   args?: unknown;
   isError?: boolean;
   usage?: ChildTokenUsage;
+  /** A tool end whose call cannot be named: an older daemon trimmed its ids away. */
+  unidentified?: boolean;
 }
 
 export interface ChildHandle {

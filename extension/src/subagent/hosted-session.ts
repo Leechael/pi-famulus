@@ -602,7 +602,10 @@ class HostedRpcSession implements ChildSessionAdapter {
       toolName?: string;
       args?: unknown;
       isError?: boolean;
+      original_type?: string;
     };
+    // An older daemon replaces an oversized event, ids and all, with this.
+    const unidentified = record.type === "truncated" && record.original_type === "tool_execution_end";
     const type = record.type ?? "";
     if (type === "agent_start") {
       this.streaming = true;
@@ -667,7 +670,8 @@ class HostedRpcSession implements ChildSessionAdapter {
       pushTurn(record.isError ? `tool ${name} error` : `tool ${name}`, text);
     }
     const adapted: ChildSessionEvent = {
-      type,
+      type: unidentified ? "tool_execution_end" : type,
+      ...(unidentified ? { unidentified } : {}),
       ...(record.message?.role ? { role: record.message.role } : {}),
       ...(record.toolCallId ? { toolCallId: record.toolCallId } : {}),
       ...(record.toolName ? { toolName: record.toolName } : {}),

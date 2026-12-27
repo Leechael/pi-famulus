@@ -46,6 +46,7 @@ import type {
   ChildRunRequest,
   ChildRunner,
   ChildSessionAdapter,
+  ChildSessionEvent,
   ChildStatus,
   ChildWallUsage,
   CreateSessionFn,
@@ -1006,7 +1007,7 @@ class InProcessChildHandle implements DisposableChildHandle {
     this.toolStartedAt = null;
   }
 
-  private handleSessionEvent(event: { type: string; role?: string; toolCallId?: string; toolName?: string; args?: unknown; usage?: { input: number; output: number } }): void {
+  private handleSessionEvent(event: ChildSessionEvent): void {
     const now = this.now();
     const active = this.status_ === "running";
     let currentToolEvent = false;
@@ -1026,7 +1027,11 @@ class InProcessChildHandle implements DisposableChildHandle {
         currentToolEvent = true;
       }
     } else if (event.type === "tool_execution_end") {
-      if (event.toolCallId) {
+      if (event.unidentified) {
+        // Close one open call without guessing which: a later end still pairs by its id.
+        currentToolEvent = active && this.toolDepth > 0;
+        if (active) this.wall.approximate = true;
+      } else if (event.toolCallId) {
         const generation = this.toolCallGenerations.get(event.toolCallId);
         this.toolCallGenerations.delete(event.toolCallId);
         currentToolEvent = active && generation === this.generation;
