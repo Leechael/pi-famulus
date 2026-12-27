@@ -156,6 +156,11 @@ interface InternalRun {
   status: RunRecord["status"];
   createdAt: number;
   children: InternalChild[];
+  /**
+   * A result the parent has yet to get, synchronously or as a wake. Such a
+   * run is not evicted: leaving the registry releases its records to trimming.
+   */
+  undelivered: boolean;
 }
 
 /** Error thrown by admission when a queued child is cancelled (fail_fast). */
@@ -268,6 +273,7 @@ export class SubagentRegistry implements RunRegistry {
       status: "running",
       createdAt: this.now(),
       children: [],
+      undelivered: true,
     };
     this.runs.set(run.runId, run);
     this.emit(run);
@@ -383,6 +389,8 @@ export class SubagentRegistry implements RunRegistry {
         status: info.live ? "running" : "interrupted",
         createdAt: info.startedAt ?? this.now(),
         children: [],
+        // A recovered idle child has nothing new to report.
+        undelivered: info.live === true,
       };
       this.runs.set(info.runId, run);
     }
@@ -480,6 +488,7 @@ export class SubagentRegistry implements RunRegistry {
     const run = this.runs.get(child.runId);
     if (run) {
       run.status = "running";
+      this.holdForDelivery(run);
       this.emit(run);
     }
     return handle;
@@ -660,6 +669,9 @@ export class SubagentRegistry implements RunRegistry {
     child.queueMs = 0;
     child.queueStartedAt = child.startedAt;
     child.turn += 1;
+    const held = this.runs.get(child.runId);
+    const wasUndelivered = held?.undelivered === true;
+    if (held) this.holdForDelivery(held);
     try {
       await accepted;
     } catch (err) {
@@ -674,6 +686,8 @@ export class SubagentRegistry implements RunRegistry {
         child.queueMs = previous.queueMs;
         child.queueStartedAt = previous.queueStartedAt;
       }
+      // The refused turn has nothing to deliver.
+      if (held && !wasUndelivered) this.markDelivered(held.runId);
       throw err;
     }
     // Wired at request time, not admission: a turn that never gets a slot
@@ -687,6 +701,23 @@ export class SubagentRegistry implements RunRegistry {
       }
     }
     return { queuedBehind };
+  }
+
+  /**
+   * The run's result reached the parent: returned as the tool result, or its
+   * wake handed to the notifier. Ignored while a child is still unfinished.
+   */
+  markDelivered(runId: string): void {
+    const run = this.runs.get(runId);
+    if (!run || run.status === "running") return;
+    run.undelivered = false;
+    this.enqueueCompletedRunFifo(runId);
+  }
+
+  private holdForDelivery(run: InternalRun): void {
+    run.undelivered = true;
+    const at = this.completedRunFifo.indexOf(run.runId);
+    if (at !== -1) this.completedRunFifo.splice(at, 1);
   }
 
   /** A child's cumulative usage, including what it did before being recovered. */
@@ -829,7 +860,7 @@ export class SubagentRegistry implements RunRegistry {
     else if (statuses.every((s) => s === "interrupted")) run.status = "interrupted";
     else if (statuses.every((s) => s === "failed")) run.status = "failed";
     else run.status = "partial";
-    this.enqueueCompletedRunFifo(run.runId);
+    if (!run.undelivered) this.enqueueCompletedRunFifo(run.runId);
   }
 
   /**

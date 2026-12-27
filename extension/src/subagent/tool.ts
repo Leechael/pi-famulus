@@ -331,6 +331,7 @@ export function createSubagentTool(
     try {
       deps.getNotifyCenter()?.notify(formatSubagentNotification(toNotificationInfo(record, clock.now())));
       runDoneSent.set(runId, terminalKey);
+      registry.markDelivered(runId);
       clearWakeRetry(attemptKey);
       wakeAttempts.delete(attemptKey);
     } catch (err) {
@@ -524,6 +525,7 @@ export function createSubagentTool(
       deliveredSync = true;
       settleSync();
       const record = registry.get(run.runId);
+      registry.markDelivered(run.runId);
       const text = record
         ? formatRunResults(record)
         : `Run ${run.runId} finished but its record is gone.`;

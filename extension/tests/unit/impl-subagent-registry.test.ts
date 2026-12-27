@@ -425,6 +425,7 @@ describe("SubagentRegistry", () => {
       const h = await registry.startChild(req);
       await h.result;
       await tick();
+      registry.markDelivered(run.runId);
     }
     expect(registry.list().map((r) => r.runId)).toEqual(runIds.slice(2));
     expect(evicted).toEqual(childIds.slice(0, 2));
