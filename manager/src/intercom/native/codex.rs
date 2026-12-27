@@ -69,6 +69,8 @@ struct Cache {
     at: Option<u64>,
     full_at: Option<u64>,
     dirty: bool,
+    /// The last full list stopped at the byte budget.
+    partial: bool,
     overlay: Option<HashMap<String, Patch>>,
 }
 #[derive(Clone, Default)]
@@ -372,6 +374,12 @@ impl Client {
         }
         cache.rows.clone()
     }
+
+    /// Whether [`Client::list`] is known to be missing threads.
+    pub(super) fn partial(&self) -> bool {
+        let cache = self.inner.data.cache.lock().unwrap();
+        cache.partial && !cache.rows.is_empty()
+    }
     pub async fn send(
         &self,
         thread: &str,
@@ -665,12 +673,13 @@ impl Client {
                 .full_at
                 .is_none_or(|at| now.saturating_sub(at) >= FULL_REFRESH)
         };
-        let rows = connection.threads(full).await?;
+        let (rows, partial) = connection.threads(full).await?;
         if !self.current(&connection).await {
             return Err("codex connection changed during list".into());
         }
         let mut cache = self.inner.data.cache.lock().unwrap();
         if full {
+            cache.partial = partial;
             cache.rows = rows;
         } else {
             merge(&mut cache.rows, rows);
@@ -960,7 +969,8 @@ impl Connection {
             .map_err(|e| e.message)?;
         route_state(&response, thread)
     }
-    async fn threads(&self, full: bool) -> Result<Vec<Value>, String> {
+    /// The rows, and whether the byte budget cut them short.
+    async fn threads(&self, full: bool) -> Result<(Vec<Value>, bool), String> {
         let started = Instant::now();
         let mut pages = 0usize;
         let mut bytes = 0usize;
@@ -968,11 +978,13 @@ impl Connection {
         let mut ids = HashSet::new();
         let mut cursors = HashSet::new();
         let mut cursor = String::new();
+        let mut partial = false;
         loop {
             if pages >= LIST_PAGE_LIMIT {
                 return Err("thread/list page limit reached".into());
             }
             if bytes > LIST_BYTES_LIMIT {
+                partial = true;
                 break;
             }
             if started.elapsed() > LIST_BUDGET {
@@ -999,7 +1011,7 @@ impl Connection {
                 }
             }
             if !full {
-                return Ok(result);
+                return Ok((result, false));
             }
             cursor = next_cursor(&page)?;
             if cursor.is_empty() {
@@ -1029,7 +1041,7 @@ impl Connection {
                 }
             }
         }
-        Ok(result)
+        Ok((result, partial))
     }
 }
 fn next_cursor(page: &Value) -> Result<String, String> {
@@ -1642,9 +1654,22 @@ mod tests {
         })
         .await;
         fixture.client.refresh().await.unwrap();
-        let cache = fixture.client.inner.data.cache.lock().unwrap();
-        assert_eq!(cache.rows.len(), 3, "{:?}", cache.rows);
-        assert!(cache.full_at.is_some());
+        {
+            let cache = fixture.client.inner.data.cache.lock().unwrap();
+            assert_eq!(cache.rows.len(), 3, "{:?}", cache.rows);
+            assert!(cache.full_at.is_some());
+        }
+        // The session list says it is not the whole directory.
+        use crate::intercom::port::{Port, PortOrigin};
+        let rt = crate::intercom::engine::transport_runtime_on(
+            Default::default(),
+            crate::clock::Clock::default(),
+        );
+        *rt.native.codex.lock().unwrap() = Some(fixture.client.clone());
+        let mut port = Port::new(rt, PortOrigin::Client);
+        let listed = port.handle(&json!({"op":"list"})).await.unwrap();
+        assert_eq!(listed["sessions"].as_array().unwrap().len(), 3);
+        assert_eq!(listed["truncated"], true, "{listed}");
     }
 
     #[cfg(unix)]

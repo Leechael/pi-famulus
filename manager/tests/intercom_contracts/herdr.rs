@@ -1016,7 +1016,7 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
     ]);
     let herdr_path = herdr.path.to_str().unwrap().to_string();
     start_mesh_root_leaf(&mut root, &mut leaf, &herdr_path);
-    let _pane = register_in_pane(&root, "pi-pane", "pi/missing", "pane-one");
+    let _pane = register_in_pane(&root, "pi-pane", "missing-pane", "pane-one");
     root.let_pass(500);
     leaf.let_pass(500);
     let deadline = leaf.deadline(TIMEOUT);
@@ -1055,14 +1055,14 @@ fn mesh_herdr_remote_ops_reach_only_local_agent_panes() {
         herdr.request("agent.send_keys")["params"]["target"],
         "pane-one"
     );
-    // This alias deliberately resembles a session ID, but the directory
-    // resolves it to pi/pi-pane. Only that canonical ID may cross the mesh.
-    local.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
+    // The directory resolves this alias to pi/pi-pane. Only that canonical
+    // ID may cross the mesh.
+    local.ok(json!({"op":"agent_keys","to":"missing-pane","keys":["Enter"]}));
     assert_eq!(
         herdr.request("agent.send_keys")["params"]["target"],
         "pane-one"
     );
-    cli.ok(json!({"op":"agent_keys","to":"pi/missing","keys":["Enter"]}));
+    cli.ok(json!({"op":"agent_keys","to":"missing-pane","keys":["Enter"]}));
     assert_eq!(
         herdr.request("agent.send_keys")["params"]["target"],
         "pane-one"

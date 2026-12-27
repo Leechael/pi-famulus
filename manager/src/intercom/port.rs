@@ -334,7 +334,7 @@ impl Port {
                     }
                     !full
                 });
-                let truncated = rows.len() < total;
+                let truncated = rows.len() < total || self.rt.native.partial();
                 let mut reply = json!({"sessions":rows});
                 if truncated {
                     reply["truncated"] = json!(true);
@@ -656,6 +656,23 @@ mod tests {
         }
         // Nothing a refused port sent reached the target.
         assert!(delivered.try_recv().is_err());
+    }
+
+    /// A session id names one session. Another whose name merely contains
+    /// it must not receive what was sent there.
+    #[tokio::test]
+    async fn a_session_id_resolves_exactly_or_not_at_all() {
+        let rt = engine::transport_runtime_on(Config::default(), crate::clock::Clock::default());
+        let (mut port, _pushes) = session_port(&rt, "other");
+        let mut req = register("other");
+        req["session"]["name"] = json!("reply to pi/gone and webhook/a:b+c");
+        port.handle(&req).await.unwrap();
+        for id in ["pi/gone", "webhook/a:b+c"] {
+            let got = rt.resolve_with_link(id).await.map(|(row, _)| row);
+            assert_eq!(got.unwrap_err(), format!("unknown session {id:?}"));
+        }
+        let (row, _) = rt.resolve_with_link("reply to").await.unwrap();
+        assert_eq!(row["id"], "pi/other");
     }
 
     /// The extension reads a list without its own row as a lost port, so the

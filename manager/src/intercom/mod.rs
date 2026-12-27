@@ -1247,6 +1247,7 @@ impl Runtime {
                     return Err(format!("ambiguous session {to:?}: {labels:?}"));
                 }
             }
+            _ if full_session_id(to) => return Err(format!("unknown session {to:?}")),
             _ => {
                 let query = to.to_lowercase();
                 let matches: Vec<_> = rows
@@ -1988,6 +1989,11 @@ pub(crate) fn valid_intercom_id(id: &str) -> bool {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
             && crate::daemon::valid_session_id(rest)
     })
+}
+/// A target that is a whole session id names that session or none: it is
+/// never matched against names.
+pub(crate) fn full_session_id(id: &str) -> bool {
+    valid_intercom_id(id) || crate::relay::endpoint::valid_id(id)
 }
 /// The directory row as published beyond this daemon: `_`-prefixed fields are
 /// internal routing state and the pid is only meaningful on this host.

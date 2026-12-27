@@ -277,6 +277,11 @@ impl Native {
             .for_each_concurrent(None, alias::retire)
             .await;
     }
+    /// Whether [`Native::list`] is known to be missing sessions.
+    pub fn partial(&self) -> bool {
+        let codex = self.codex.lock().unwrap().clone();
+        codex.is_some_and(|codex| codex.partial())
+    }
     pub async fn list(&self) -> Vec<Value> {
         let mut rows = self
             .rows

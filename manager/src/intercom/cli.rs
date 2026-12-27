@@ -764,6 +764,7 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
                     ));
                 }
             }
+            note_truncated(&listing);
             return Ok(());
         }
         Command::Send {
@@ -953,6 +954,9 @@ pub async fn run(home: PathBuf, options: Options, action: Command) -> Result<(),
         crate::out::line("ok");
         return Ok(());
     }
+    if op == "list" {
+        note_truncated(&r);
+    }
     let mut v = if collection.is_empty() {
         r
     } else {
@@ -1008,6 +1012,13 @@ fn no_daemon(error: &str) -> bool {
     error.starts_with("client daemon is not running (")
 }
 
+/// Tell the user on stderr that the rows printed are not all there are.
+fn note_truncated(reply: &Value) {
+    if reply["truncated"] == true {
+        eprintln!("note: the session list is truncated; some sessions are not shown");
+    }
+}
+
 async fn list_sessions(cfg: &Config, all: bool) -> Result<Value, String> {
     let reply =
         super::localrpc::call_raw(cfg, json!({"op":"list","all":all,"machines":true})).await?;
@@ -1027,7 +1038,9 @@ async fn resolve_target(cfg: &Config, target: &str) -> Result<String, String> {
 /// The id to send to for `target`, given the daemon's `list` reply.
 fn resolve_listed(reply: &Value, target: &str) -> Result<String, String> {
     let rows: Vec<&Value> = reply["sessions"].as_array().into_iter().flatten().collect();
-    if rows.iter().any(|row| text(row, "id") == target) {
+    // Ids are unique and the daemon checks them on send, listed or not.
+    let id = super::split_id_label(target).map_or(target, |(id, _)| id);
+    if rows.iter().any(|row| text(row, "id") == target) || super::full_session_id(id) {
         return Ok(target.into());
     }
     let hits: Vec<&str> = rows
@@ -1036,12 +1049,7 @@ fn resolve_listed(reply: &Value, target: &str) -> Result<String, String> {
         .map(|row| text(row, "id"))
         .collect();
     if reply["truncated"] == true {
-        // Ids are unique and the daemon checks them on send; a name can also
-        // belong to a row that was cut.
-        let id = super::split_id_label(target).map_or(target, |(id, _)| id);
-        if super::valid_intercom_id(id) {
-            return Ok(target.into());
-        }
+        // A name can also belong to a row that was cut.
         let visible = match hits.is_empty() {
             true => String::new(),
             false => format!("; visible matches: {}", hits.join(", ")),
@@ -1167,6 +1175,9 @@ fn resolve_machine(arg: &str, known: &[String]) -> Result<String, String> {
 /// sessions) and the owner of every listed session.
 #[derive(Default)]
 struct Machines {
+    /// The listing was cut, so an owner known only from its rows may be
+    /// missing.
+    truncated: bool,
     /// False for a daemon that predates the listing: names pass unchanged.
     listed: bool,
     /// This machine's identity, as session rows and the daemon spell it.
@@ -1193,6 +1204,7 @@ impl Machines {
             text(info, "label").to_string(),
         );
         let mut known = Self {
+            truncated: reply["truncated"] == true,
             listed: true,
             local,
             label,
@@ -1246,7 +1258,16 @@ impl Machines {
                 };
                 let mut known = self.remote.clone();
                 known.push(own.clone());
-                resolve_machine(arg, &known)?
+                resolve_machine(arg, &known).map_err(|error| {
+                    if self.truncated && error.starts_with("no machine named") {
+                        format!(
+                            "cannot resolve machine '{arg}': the session list is truncated and may be missing it; listed machines: {}",
+                            known.join(", ")
+                        )
+                    } else {
+                        error
+                    }
+                })?
             }
         };
         // This machine's label means this machine, unless a peer has it too.
@@ -1861,6 +1882,39 @@ mod tests {
             "claude/one"
         );
         assert_eq!(resolve_listed(&listing(false), "other").unwrap(), "other");
+    }
+
+    #[test]
+    fn webhook_ids_with_punctuation_are_ids_even_in_a_truncated_list() {
+        let listing = json!({"sessions": [], "truncated": true});
+        for id in ["webhook/ops:alerts", "webhook/a+b", "webhook/a+b@minis"] {
+            assert_eq!(resolve_listed(&listing, id).unwrap(), id);
+        }
+        // A session named like an id does not stand in for it.
+        let named = json!({"sessions": [{"id":"pi/other","name":"pi/gone"}]});
+        assert_eq!(resolve_listed(&named, "pi/gone").unwrap(), "pi/gone");
+    }
+
+    /// Relayed machines are known from their session rows alone, and a cut
+    /// list may have lost every one of them.
+    #[test]
+    fn a_truncated_list_never_says_a_machine_does_not_exist() {
+        let listing = |truncated: bool| {
+            json!({
+                "sessions": [{"id":"pi/here"}],
+                "machines": {"local":"alpha@host","label":"alpha","peers":[]},
+                "truncated": truncated,
+            })
+        };
+        let unknown = Machines::from_listing(&listing(false))
+            .resolve("minis")
+            .unwrap_err();
+        assert!(unknown.contains("no machine named"), "{unknown}");
+        let cut = Machines::from_listing(&listing(true))
+            .resolve("minis")
+            .unwrap_err();
+        assert!(cut.contains("truncated"), "{cut}");
+        assert!(!cut.contains("no machine named"), "{cut}");
     }
 
     #[test]
