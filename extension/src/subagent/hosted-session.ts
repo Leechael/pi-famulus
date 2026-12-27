@@ -78,6 +78,11 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     mkdirSync(promptPath, { recursive: true });
     const promptFile = join(promptPath, `${req.childId}.md`);
     writeFileSync(promptFile, req.agent.systemPrompt);
+    // Keep subagent Pi session JSONLs in a dedicated directory under famulus
+    // home (governed by `subagentSessionRetention`, default 60d) so ephemeral
+    // subagents never pollute the user's `~/.pi/agent/sessions/` or `pi -r`.
+    const sessionDir = join(deps.getHome(), "agents", "sessions");
+    mkdirSync(sessionDir, { recursive: true });
     const inherited = parentResourceArgs();
     const extensionPaths = inherited.filter((_, i) => inherited[i - 1] === "-e");
     const alreadyLoadsUs = extensionPaths.some((path) => path === deps.extensionEntry);
@@ -85,6 +90,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     const argv = [
       ...pi.argv,
       "--mode", "rpc",
+      "--session-dir", sessionDir,
       "--session-id", req.childId,
       "--name", `${req.agent.name}: ${req.name}`,
       ...inherited,
@@ -132,11 +138,12 @@ class HostedRpcSession implements ChildSessionAdapter {
   readonly resolvedModel?: string;
   readonly effectiveThinkingLevel?: string;
   private readonly listeners = new Set<(event: ChildSessionEvent) => void>();
-  private readonly unsubscribe: () => void;
+  private unsubscribe: (() => void) | null = null;
   private streaming = false;
   private lastText = "";
   private lastFailure: { stopReason: "error" | "aborted"; errorMessage?: string } | undefined;
-  private turns: { role: string; text: string }[] = [];
+  private turns: { role: string; text: string; seq: number }[] = [];
+  private nextTurnSeq = 0;
   private usage: ChildTokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   /** The prompt turn awaiting its own completion; null between turns. */
   private activeTurn: ActiveTurn | null = null;
@@ -160,7 +167,20 @@ class HostedRpcSession implements ChildSessionAdapter {
       sessionId: init.sessionId,
     };
     if (activity === "running") this.streaming = true;
-    this.unsubscribe = this.client.onEvent((event) => this.onManagerEvent(event as ManagerEvent & Record<string, unknown>));
+    this.ensureSubscribed();
+  }
+
+  private ensureSubscribed(): void {
+    if (this.disposed || this.unsubscribe) return;
+    this.unsubscribe = this.client.onEvent((event) =>
+      this.onManagerEvent(event as ManagerEvent & Record<string, unknown>),
+    );
+  }
+
+  private detachEvents(): void {
+    if (!this.unsubscribe) return;
+    this.unsubscribe();
+    this.unsubscribe = null;
   }
 
   hosting(): HostingView {
@@ -168,6 +188,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async prompt(text: string): Promise<void> {
+    this.ensureSubscribed();
     // A run already in flight is not ours: a user/UI attach or a sibling drove
     // it. Steering delivers this prompt into that run, and its settle is this
     // turn's completion — returning early would report the child finished while
@@ -193,10 +214,12 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async steer(text: string): Promise<void> {
+    this.ensureSubscribed();
     await this.client.agentInput(this.childId, "prompt_steer", text, "parent");
   }
 
   async followUp(text: string): Promise<void> {
+    this.ensureSubscribed();
     await this.client.agentInput(this.childId, "prompt_follow", text, "parent");
   }
 
@@ -215,6 +238,9 @@ class HostedRpcSession implements ChildSessionAdapter {
   async park(): Promise<void> {
     await this.client.agentPark(this.childId);
     this.hostingView.residency = "parked";
+    // Unsubscribe from daemon event fanout while parked; prompt/steer/followUp
+    // re-subscribe automatically if this child is resumed.
+    this.detachEvents();
   }
 
   async waitForIdle(): Promise<void> {
@@ -263,7 +289,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.unsubscribe();
+    this.detachEvents();
     if (this.activeTurn) this.finishTurn(this.activeTurn);
   }
 
@@ -406,7 +432,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     // late record from a drained generation must not rewrite this turn.
     const owned = this.streaming || this.activeTurn?.sawStart === true;
     const pushTurn = (role: string, text: string) => {
-      this.turns.push({ role, text });
+      this.turns.push({ role, text, seq: this.nextTurnSeq++ });
       if (this.turns.length > 200) {
         this.turns.splice(0, this.turns.length - 200);
       }

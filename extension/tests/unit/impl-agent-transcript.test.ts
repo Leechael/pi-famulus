@@ -65,6 +65,29 @@ describe("child transcript", () => {
     expect(agentEndReason("interrupted", { error: "cancelled (fail_fast)" })).toBe("interrupted");
     expect(agentEndReason("running", undefined)).toBeUndefined();
   });
+
+  it("preserves incremental transcript appends across FIFO-capped turn rings via monotonic seq", () => {
+    const home = tempHome();
+    const writer = new TranscriptWriter(home, new ManualClock(1_726_000_000_000));
+    // Simulate a 200-turn FIFO ring advancing from 0..200 to 50..250.
+    const batch1 = Array.from({ length: 200 }, (_, seq) => ({
+      role: "assistant",
+      text: `turn-${seq}`,
+      seq,
+    }));
+    const path = writer.sync("sess-fifo", "ch_fifo0001", batch1);
+    const batch2 = Array.from({ length: 200 }, (_, i) => {
+      const seq = 50 + i;
+      return { role: "assistant", text: `turn-${seq}`, seq };
+    });
+    writer.sync("sess-fifo", "ch_fifo0001", batch2);
+    const lines = readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { text: string });
+    expect(lines).toHaveLength(250);
+    expect(lines[0]?.text).toBe("turn-0");
+    expect(lines[200]?.text).toBe("turn-200");
+    expect(lines[249]?.text).toBe("turn-249");
+    writer.forget("ch_fifo0001");
+  });
 });
 
 // Contract check against the real CLI: what the extension writes is what

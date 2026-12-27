@@ -66,6 +66,8 @@ export interface ChildResult {
 export interface ConversationTurn {
   role: string;
   text: string;
+  /** Monotonic sequence index (0-based) so FIFO-capped turn rings preserve incremental transcript offsets. */
+  seq?: number;
 }
 
 export interface ChildRunRequest {

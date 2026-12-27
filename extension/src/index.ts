@@ -1539,11 +1539,13 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       });
     });
 
+    const transcripts = new TranscriptWriter(home, clock);
     // M3: subagent registry + in-process runner + fleet widget. The runner's
     // per-generation admission goes through the registry; the session factory
     // resolves models/cwd lazily from ctx.
     const registry = new SubagentRegistry({
       clock,
+      onEvictChild: (childId) => transcripts.forget(childId),
     });
     // M5: agent definitions, reloaded lazily (mtime-cached) per subagent call.
     agentLoader = createAgentLoader({
@@ -1578,7 +1580,6 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     // stale; its closures keep plain values instead.
     const sessionId = startCtx.sessionManager.getSessionId();
     const sessionCwd = startCtx.cwd;
-    const transcripts = new TranscriptWriter(home, clock);
     const syncTranscript = (childId: string): string | undefined => {
       const handle = registry.handle(childId);
       if (!handle) return undefined;

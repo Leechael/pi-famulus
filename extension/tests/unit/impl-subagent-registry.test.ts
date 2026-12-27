@@ -398,4 +398,35 @@ describe("SubagentRegistry", () => {
     await tick();
     expect(registry.activeChildren().map((c) => c.name)).toEqual(["b"]);
   });
+
+  it("evicts oldest settled runs via FIFO when maxCompletedRuns is exceeded", async () => {
+    const evicted: string[] = [];
+    const clock = new ManualClock();
+    const factory = new SessionFactory();
+    const registry = new SubagentRegistry({
+      clock,
+      maxCompletedRuns: 2,
+      onEvictChild: (id) => evicted.push(id),
+    });
+    const runner = new InProcessRunner({
+      createSession: factory.fn,
+      clock,
+      acquire: (req, ticket) => registry.admitChild(req.childId, ticket),
+    });
+    registry.setRunner(runner);
+
+    const runIds: string[] = [];
+    const childIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const run = registry.createRun("tasks");
+      runIds.push(run.runId);
+      const req = addReq(registry, run.runId, `w-${i}`);
+      childIds.push(req.childId);
+      const h = await registry.startChild(req);
+      await h.result;
+      await tick();
+    }
+    expect(registry.list().map((r) => r.runId)).toEqual(runIds.slice(2));
+    expect(evicted).toEqual(childIds.slice(0, 2));
+  });
 });

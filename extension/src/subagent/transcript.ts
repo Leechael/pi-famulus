@@ -50,8 +50,18 @@ export class TranscriptWriter {
   sync(sessionId: string, childId: string, turns: readonly ConversationTurn[]): string {
     const path = transcriptPath(this.home, sessionId, childId);
     const done = this.written.get(childId) ?? 0;
-    if (turns.length <= done) return path;
-    const fresh = turns.slice(done);
+    const hasSeq = turns.length > 0 && turns[turns.length - 1]?.seq !== undefined;
+    let fresh: readonly ConversationTurn[];
+    let nextDone: number;
+    if (hasSeq) {
+      fresh = turns.filter((t) => (t.seq ?? -1) >= done);
+      if (fresh.length === 0) return path;
+      nextDone = (fresh[fresh.length - 1]!.seq ?? done) + 1;
+    } else {
+      if (turns.length <= done) return path;
+      fresh = turns.slice(done);
+      nextDone = turns.length;
+    }
     const ts = this.clock.now();
     try {
       mkdirSync(dirname(path), { recursive: true });
@@ -59,10 +69,16 @@ export class TranscriptWriter {
     } catch {
       return path; // best-effort: a later sync retries the same turns
     }
-    this.written.set(childId, turns.length);
+    this.written.set(childId, nextDone);
     const tools = fresh.filter((t) => toolOf(t.role) !== undefined).length;
     this.toolCalls.set(childId, (this.toolCalls.get(childId) ?? 0) + tools);
     return path;
+  }
+
+  /** Drop in-memory counters for an evicted child. */
+  forget(childId: string): void {
+    this.written.delete(childId);
+    this.toolCalls.delete(childId);
   }
 
   toolCallCount(childId: string): number {

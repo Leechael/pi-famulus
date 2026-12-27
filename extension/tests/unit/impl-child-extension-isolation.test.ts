@@ -79,13 +79,26 @@ describe("hosted child isolation: what the parent hands the daemon", () => {
         return {
           childId: spawn.childId,
           sessionId: flag(spawn.argv, "--session-id"),
+          sessionDir: flag(spawn.argv, "--session-dir"),
           prompt,
           envName: spawn.env.PI_FAMULUS_CHILD_NAME,
         };
       }));
       expect(seen.sort((a, b) => a.childId.localeCompare(b.childId))).toEqual([
-        { childId: "ch_iso_a", sessionId: "ch_iso_a", prompt: "prompt for a", envName: "ch_iso_a" },
-        { childId: "ch_iso_b", sessionId: "ch_iso_b", prompt: "prompt for b", envName: "ch_iso_b" },
+        {
+          childId: "ch_iso_a",
+          sessionId: "ch_iso_a",
+          sessionDir: join(home, "agents", "sessions"),
+          prompt: "prompt for a",
+          envName: "ch_iso_a",
+        },
+        {
+          childId: "ch_iso_b",
+          sessionId: "ch_iso_b",
+          sessionDir: join(home, "agents", "sessions"),
+          prompt: "prompt for b",
+          envName: "ch_iso_b",
+        },
       ]);
       expect(manager.spawns[0].env).not.toBe(manager.spawns[1].env);
       expect(process.env.PI_FAMULUS_CHILD_NAME).toBeUndefined();

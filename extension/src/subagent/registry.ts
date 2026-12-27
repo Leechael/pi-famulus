@@ -86,6 +86,10 @@ export interface RunRegistry {
 export interface SubagentRegistryOptions {
   /** Shared time source. */
   clock?: Clock;
+  /** FIFO cap on settled (non-warm) runs retained in RAM (default 64). */
+  maxCompletedRuns?: number;
+  /** Optional cleanup hook called when a settled child is evicted from RAM. */
+  onEvictChild?: (childId: string) => void;
 }
 
 export interface StartChildOptions {
@@ -210,16 +214,23 @@ class FailedChildHandle implements ChildHandle {
   }
 }
 
+const DEFAULT_MAX_COMPLETED_RUNS = 64;
+
 export class SubagentRegistry implements RunRegistry {
   private readonly clock: Clock;
+  private readonly maxCompletedRuns: number;
+  private readonly onEvictChild?: (childId: string) => void;
 
   private runner: ChildRunner | null = null;
   private readonly runs = new Map<string, InternalRun>();
   private readonly children = new Map<string, InternalChild>();
+  private readonly completedRunFifo: string[] = [];
   private readonly transitionCbs = new Set<(run: RunRecord) => void>();
 
   constructor(opts: SubagentRegistryOptions = {}) {
     this.clock = opts.clock ?? realClock;
+    this.maxCompletedRuns = opts.maxCompletedRuns ?? DEFAULT_MAX_COMPLETED_RUNS;
+    this.onEvictChild = opts.onEvictChild;
   }
 
   private now(): number {
@@ -784,6 +795,55 @@ export class SubagentRegistry implements RunRegistry {
     else if (statuses.every((s) => s === "interrupted")) run.status = "interrupted";
     else if (statuses.every((s) => s === "failed")) run.status = "failed";
     else run.status = "partial";
+    this.enqueueCompletedRunFifo(run.runId);
+  }
+
+  /**
+   * Bound settled runs retained in RAM via FIFO eviction. Never evicts a run
+   * that is still running or has any warm hosted child; evicting disposes the
+   * handle (detaching event listeners) without interrupting the daemon child.
+   */
+  private enqueueCompletedRunFifo(runId: string): void {
+    const idx = this.completedRunFifo.indexOf(runId);
+    if (idx !== -1) this.completedRunFifo.splice(idx, 1);
+    this.completedRunFifo.push(runId);
+    if (this.completedRunFifo.length <= this.maxCompletedRuns) return;
+    let i = 0;
+    while (this.completedRunFifo.length > this.maxCompletedRuns && i < this.completedRunFifo.length) {
+      const candId = this.completedRunFifo[i]!;
+      if (candId === runId) {
+        i++;
+        continue;
+      }
+      const run = this.runs.get(candId);
+      if (!run) {
+        this.completedRunFifo.splice(i, 1);
+        continue;
+      }
+      const hasLiveOrWarm =
+        run.status === "running" ||
+        run.children.some((c) => {
+          if (c.status === "pending" || c.status === "running") return true;
+          const h = c.handle as { hosting?: () => { residency?: string } | undefined } | undefined;
+          return h?.hosting?.()?.residency === "warm";
+        });
+      if (hasLiveOrWarm) {
+        i++;
+        continue;
+      }
+      this.completedRunFifo.splice(i, 1);
+      this.runs.delete(candId);
+      for (const child of run.children) {
+        this.children.delete(child.childId);
+        const h = child.handle as DisposableChildHandle | undefined;
+        try {
+          void Promise.resolve(h?.dispose?.()).catch(() => {});
+        } catch {
+          /* ignore */
+        }
+        this.onEvictChild?.(child.childId);
+      }
+    }
   }
 
   private closeInitialQueue(child: InternalChild, at: number): void {
