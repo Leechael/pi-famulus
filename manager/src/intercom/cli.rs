@@ -1018,10 +1018,14 @@ async fn list_sessions(cfg: &Config, all: bool) -> Result<Value, String> {
 }
 
 async fn resolve_target(cfg: &Config, target: &str) -> Result<String, String> {
-    let reply = match list_sessions(cfg, false).await {
-        Ok(reply) => reply,
-        Err(_) => return Ok(target.into()),
-    };
+    match list_sessions(cfg, false).await {
+        Ok(reply) => resolve_listed(&reply, target),
+        Err(_) => Ok(target.into()),
+    }
+}
+
+/// The id to send to for `target`, given the daemon's `list` reply.
+fn resolve_listed(reply: &Value, target: &str) -> Result<String, String> {
     let rows: Vec<&Value> = reply["sessions"].as_array().into_iter().flatten().collect();
     if rows.iter().any(|row| text(row, "id") == target) {
         return Ok(target.into());
@@ -1031,6 +1035,21 @@ async fn resolve_target(cfg: &Config, target: &str) -> Result<String, String> {
         .filter(|row| !super::plaintext_target(row) && text(row, "name") == target)
         .map(|row| text(row, "id"))
         .collect();
+    if reply["truncated"] == true {
+        // Ids are unique and the daemon checks them on send; a name can also
+        // belong to a row that was cut.
+        let id = super::split_id_label(target).map_or(target, |(id, _)| id);
+        if super::valid_intercom_id(id) {
+            return Ok(target.into());
+        }
+        let visible = match hits.is_empty() {
+            true => String::new(),
+            false => format!("; visible matches: {}", hits.join(", ")),
+        };
+        return Err(format!(
+            "cannot resolve {target:?}: the session list is truncated, use an exact session id{visible}"
+        ));
+    }
     match hits.as_slice() {
         [] => Ok(target.into()),
         [id] => Ok((*id).into()),
@@ -1817,6 +1836,31 @@ mod tests {
         assert!(resolve_machine("bo", &known)
             .unwrap_err()
             .starts_with("no machine named 'bo'"));
+    }
+
+    #[test]
+    fn a_truncated_list_resolves_only_session_ids() {
+        let listing = |truncated: bool| {
+            json!({
+                "sessions": [{"id":"claude/one","name":"worker"}],
+                "truncated": truncated,
+            })
+        };
+        // A name can also belong to a session past the cut.
+        let refused = resolve_listed(&listing(true), "worker").unwrap_err();
+        assert!(refused.contains("truncated"), "{refused}");
+        assert!(refused.contains("claude/one"), "{refused}");
+        let unmatched = resolve_listed(&listing(true), "other").unwrap_err();
+        assert!(unmatched.contains("exact session id"), "{unmatched}");
+        // An id goes to the daemon as typed, listed or not.
+        for id in ["claude/one", "pi/cut-off", "pi/cut-off@minis"] {
+            assert_eq!(resolve_listed(&listing(true), id).unwrap(), id);
+        }
+        assert_eq!(
+            resolve_listed(&listing(false), "worker").unwrap(),
+            "claude/one"
+        );
+        assert_eq!(resolve_listed(&listing(false), "other").unwrap(), "other");
     }
 
     #[test]

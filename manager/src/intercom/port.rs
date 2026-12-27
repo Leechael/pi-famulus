@@ -316,18 +316,25 @@ impl Port {
                     PortOrigin::Client => 768 * 1024,
                     PortOrigin::Manager { .. } => 3 * 1024 * 1024,
                 };
-                let mut used = 0usize;
-                let mut take = 0usize;
-                for row in &rows {
-                    let n = serde_json::to_vec(row).map(|v| v.len() + 1).unwrap_or(0);
-                    if take > 0 && used + n > byte_budget {
-                        break;
+                // The caller's own row is counted first, so it always fits: a
+                // pi session takes a list without itself for a lost port.
+                let size = |row: &Value| serde_json::to_vec(row).map_or(0, |v| v.len() + 1);
+                let own = |row: &Value| str_field(row, "id") == self.bound;
+                let mut used: usize = rows.iter().filter(|row| own(row)).map(size).sum();
+                let total = rows.len();
+                let mut full = false;
+                rows.retain(|row| {
+                    if own(row) {
+                        return true;
                     }
-                    used += n;
-                    take += 1;
-                }
-                let truncated = take < rows.len();
-                rows.truncate(take);
+                    let n = size(row);
+                    full |= used > 0 && used + n > byte_budget;
+                    if !full {
+                        used += n;
+                    }
+                    !full
+                });
+                let truncated = rows.len() < total;
                 let mut reply = json!({"sessions":rows});
                 if truncated {
                     reply["truncated"] = json!(true);
@@ -649,5 +656,36 @@ mod tests {
         }
         // Nothing a refused port sent reached the target.
         assert!(delivered.try_recv().is_err());
+    }
+
+    /// The extension reads a list without its own row as a lost port, so the
+    /// caller's row is always inside the byte budget, wherever its id sorts.
+    #[tokio::test]
+    async fn a_truncated_list_keeps_the_callers_own_row() {
+        let rt = engine::transport_runtime_on(Config::default(), crate::clock::Clock::default());
+        let cwd = "d".repeat(64 * 1024);
+        let mut ports = Vec::new();
+        for n in 0..56 {
+            let name = if n == 0 {
+                "zzz".to_string()
+            } else {
+                format!("a{n:02}")
+            };
+            let (mut port, pushes) = session_port(&rt, &name);
+            let mut req = register(&name);
+            req["session"]["cwd"] = json!(cwd);
+            port.handle(&req).await.unwrap();
+            ports.push((port, pushes));
+        }
+        let listed = ports[0].0.handle(&json!({"op":"list"})).await.unwrap();
+        assert_eq!(listed["truncated"], true);
+        let ids: Vec<&str> = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| str_field(row, "id"))
+            .collect();
+        assert!(ids.contains(&"pi/zzz"), "{ids:?}");
+        assert!(serde_json::to_vec(&listed).unwrap().len() <= 3 * 1024 * 1024 + 64);
     }
 }
