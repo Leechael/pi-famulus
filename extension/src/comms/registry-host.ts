@@ -19,6 +19,8 @@ export interface RegistryHostDeps {
   } | null;
   /** The subagent tool registers this so a send-to-idle turn wakes the parent. */
   onResumeAccepted?: (childId: string) => void;
+  /** What a finished child must receive for `message`; throws to refuse. */
+  resumePrompt?: (childId: string, message: string) => string;
 }
 
 
@@ -76,7 +78,7 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
     async resumeChild(childId: string, message: string) {
       const registry = deps.getRegistry();
       if (!registry) throw new Error("subagent system is not initialized");
-      const accepted = await registry.resumeChild(childId, message);
+      const accepted = await registry.resumeChild(childId, deps.resumePrompt?.(childId, message) ?? message);
       deps.onResumeAccepted?.(childId);
       return accepted;
     },

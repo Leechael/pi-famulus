@@ -135,6 +135,8 @@ interface InternalChild {
   model?: string;
   status: ChildStatus;
   prompt?: string;
+  /** The whole task this process was given; unset for an adopted child. */
+  task?: string;
   preamble?: string;
   result?: ChildResult;
   startedAt: number;
@@ -297,6 +299,10 @@ export class SubagentRegistry implements RunRegistry {
 
   handle(childId: string): ChildHandle | undefined {
     return this.children.get(childId)?.handle;
+  }
+
+  taskOf(childId: string): string | undefined {
+    return this.children.get(childId)?.task;
   }
 
   /** Whether the child has a handle that can still reach a session. */
@@ -504,7 +510,7 @@ export class SubagentRegistry implements RunRegistry {
   }
 
   /** Allocate a pending child inside a run. Returns the child id. */
-  addChild(runId: string, info: { name: string; agent: string; workKind?: string }): string {
+  addChild(runId: string, info: { name: string; agent: string; workKind?: string; task?: string }): string {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`unknown run ${runId}`);
     const child: InternalChild = {
@@ -518,6 +524,7 @@ export class SubagentRegistry implements RunRegistry {
       queueStartedAt: this.now(),
       turn: 1,
       queueMs: 0,
+      task: info.task,
     };
     run.children.push(child);
     this.children.set(child.childId, child);
@@ -534,6 +541,7 @@ export class SubagentRegistry implements RunRegistry {
     const child = this.children.get(req.childId);
     if (!child) throw new Error(`unknown child ${req.childId} (addChild first)`);
     child.shouldStart = opts?.shouldStart;
+    child.task = req.taskPrompt ?? req.prompt;
     child.workKind = req.workKind ?? child.workKind ?? "other";
     child.prompt = req.taskPrompt ?? req.prompt;
     child.preamble = req.agent.systemPrompt || undefined;

@@ -25,9 +25,10 @@ import { truncateToWidth } from "../tui/pi-tui-load";
 import { scrubTty } from "../tui/conversation-view";
 import type { WorkIndex } from "../work-index";
 import { fill, PROMPTS } from "../prompts.generated";
-import { runChain, runTasks, validateChainSteps } from "./pool";
+import { isSelfContained, runChain, runTasks, validateChainSteps } from "./pool";
 import type { RunRecord, SubagentRegistry } from "./registry";
 import { resolveTarget } from "./resolve";
+import { buildPrompt, resumePrompt, type UnstartedChild } from "./unstarted";
 import { ConversationGoneError, type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest } from "./types";
 
 
@@ -140,6 +141,8 @@ export interface SubagentToolDeps {
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
   /** Ids of this session's recorded children called `name`; none for a child id. */
   recordedChildrenNamed?: (name: string) => string[];
+  /** Set for a child that never had a conversation; no side effects. */
+  unstartedChild?: (childId: string) => UnstartedChild | undefined;
   /** The disk record's view of a child this session no longer holds; no side effects. */
   readChildRecord?: (childId: string) => RunRecord | undefined;
   /** The same for a run id. */
@@ -176,12 +179,6 @@ function defaultResolveAgent(name: string | undefined): AgentDefinition {
 
 function errorText(message: string): never {
   throw new Error(message);
-}
-
-function buildPrompt(agent: AgentDefinition, prompt: string): string {
-  const system = agent.systemPrompt.trim();
-  if (!system) return prompt;
-  return `${system}\n\n---\n\n${prompt}`;
 }
 
 function clampTimeout(timeoutMs: number | undefined, fallback: number): number {
@@ -435,7 +432,12 @@ export function createSubagentTool(
 
     const run = registry.createRun(kind);
     const childIds = resolved.map((r) =>
-      registry.addChild(run.runId, { name: r.name, agent: r.agent.name }),
+      registry.addChild(run.runId, {
+        name: r.name,
+        agent: r.agent.name,
+        // A chain step that quotes earlier results has no task until it starts.
+        ...(kind === "tasks" || isSelfContained(r.prompt) ? { task: r.prompt } : {}),
+      }),
     );
 
     const makeRequest = (ordinal: number, prompt: string): ChildRunRequest => ({
@@ -633,12 +635,28 @@ export function createSubagentTool(
     let record = found.run;
     const named = found.childId;
 
+    /** `message` as `childId` must receive it; see resumePrompt. */
+    const outgoing = (childId: string, message: string): string => {
+      const child = record.children.find((c) => c.childId === childId)!;
+      return resumePrompt(
+        { heldTask: (id) => registry.taskOf(id), unstartedChild: deps.unstartedChild, resolveAgent },
+        child,
+        message,
+      );
+    };
+    // Composed before recovery: attaching may create the child's session file,
+    // and a child whose task is lost must not be started at all.
+    let prompt: string | undefined;
+
     // Only an action that needs a live child may start one, and only that one.
     if (action === "resume" || action === "steer") {
       const target = record.children.find((c) => c.childId === (named ?? soleTarget(action, record)));
       const queued = target?.status === "pending" && registry.get(record.runId)?.children.some((c) => c.childId === target.childId);
-      if (target && !queued && !registry.live(target.childId)) {
-        if (target.conversationGone) throw new ConversationGoneError(target.childId);
+      const restart = target !== undefined && !queued && !registry.live(target.childId);
+      if (restart && target.conversationGone) throw new ConversationGoneError(target.childId);
+      const ended = target !== undefined && target.status !== "running" && target.status !== "pending";
+      if (params.message && (restart || ended)) prompt = outgoing(target!.childId, params.message);
+      if (restart) {
         await deps.recoverChild?.(target.childId);
         record = resolveTarget(sources, { runId: record.runId })?.run ?? record;
       }
@@ -705,7 +723,7 @@ export function createSubagentTool(
       const childId = named ?? soleTarget(action, record);
       const target = record.children.find((c) => c.childId === childId);
       if (target && target.status !== "running" && target.status !== "pending") {
-        const { queuedBehind } = await registry.resumeChild(target.childId, params.message);
+        const { queuedBehind } = await registry.resumeChild(target.childId, prompt ?? params.message);
         armResumeWake(target.childId);
         return {
           content: [{
@@ -763,7 +781,7 @@ export function createSubagentTool(
     // request is accepted; it never waits for an admission slot.
     const { queuedBehind } = await registry.resumeChild(
       child.childId,
-      params.message,
+      prompt ?? params.message,
       params.timeout_ms === undefined ? {} : { timeoutMs: clampTimeout(params.timeout_ms, deps.defaultTimeoutMs) },
     );
     // Resume is asynchronous. If siblings are still running, hand this child

@@ -111,6 +111,11 @@ export interface RunChainOptions<T extends ChainStep> {
 
 const REF_PATTERN = /\{previous\}|\{outputs\.([A-Za-z0-9_-]+)\}/g;
 
+/** Whether a chain step's prompt is complete without earlier results. */
+export function isSelfContained(prompt: string): boolean {
+  return prompt.match(REF_PATTERN) === null;
+}
+
 /**
  * Validate every step's references before anything starts (§4.6: unknown
  * label reference -> immediate error, nothing launches).
@@ -205,4 +210,3 @@ export async function runChain<T extends ChainStep>(
   }
   return results;
 }
-

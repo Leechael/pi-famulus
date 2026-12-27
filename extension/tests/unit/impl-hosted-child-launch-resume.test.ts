@@ -142,7 +142,8 @@ async function restart(ext: Extension, sessionId: string): Promise<Extension> {
 
 /** The one spawn is a launch under the child's own id, and its turn completes. */
 async function expectRelaunch(ext: Extension, sessionId: string, childId: string): Promise<void> {
-  await until(() => ext.manager.inputs.some((input) => input.op === "prompt" && input.text === "more"), "the resumed prompt");
+  // It never answered, so the task goes with the message.
+  await until(() => ext.manager.inputs.some((input) => input.op === "prompt" && input.text.endsWith("work\n\nmore")), "the resumed prompt");
   expect(ext.manager.spawns.map((spawn) => spawn.childId)).toEqual([childId]);
   const argv = ext.manager.spawns[0].argv;
   expect(argv[argv.indexOf("--session-id") + 1]).toBe(childId);

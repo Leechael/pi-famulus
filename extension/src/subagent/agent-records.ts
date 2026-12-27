@@ -135,6 +135,11 @@ export function headOf(text: string): string {
   return text.length <= HEAD_TAIL_CHARS ? text : `${text.slice(0, HEAD_TAIL_CHARS)}…`;
 }
 
+/** A recorded `prompt_head`, unless there is none or `headOf` cut it. */
+export function wholePrompt(head: string | undefined): string | undefined {
+  return head && head.length <= HEAD_TAIL_CHARS ? head : undefined;
+}
+
 export function tailOf(text: string): string {
   return text.length <= HEAD_TAIL_CHARS ? text : `…${text.slice(-HEAD_TAIL_CHARS)}`;
 }

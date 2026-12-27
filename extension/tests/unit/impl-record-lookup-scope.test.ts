@@ -248,7 +248,7 @@ describe("one resolver over held and recorded children", () => {
       await ext.run({ async: true, tasks: [{ prompt: "work", name: "solo" }] });
       await until(() => ext.pi.sent.length > 0, "the failure wake");
       await ext.run({ action: "resume", child_id: "solo", message: "again" });
-      await prompted(ext, "again");
+      await until(() => ext.manager.inputs.some((input) => input.text.endsWith("work\n\nagain")), "the task and message");
       const [launch, retry] = spawn.mock.calls.map(([input]) => input.childId);
       expect(retry).toBe(launch);
     } finally {

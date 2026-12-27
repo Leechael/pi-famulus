@@ -49,6 +49,7 @@ import { ChildShellTracker, createOverrunNotifier } from "./subagent/overrun";
 import {
   agentEndReason,
   headOf,
+  wholePrompt,
   loadAgentChildRecords,
   findAgentChildRecord,
   agentRecordPath,
@@ -72,6 +73,7 @@ import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { childSessionExists, createHostedSessionFn } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
+import { resumePrompt, type UnstartedChild } from "./subagent/unstarted";
 import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
 import { isHostedChildProcess, registerChildMode } from "./child-mode";
@@ -978,10 +980,37 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   // instance lives at extension scope (mailbox is per-run namespaced; pending
   // waiters are resolved via dispose() on session_shutdown).
   let watchResume: (childId: string) => void = () => {};
+  const resolveChildAgent = (name: string | undefined) => {
+    const loader = agentLoader;
+    if (!loader) return resolveAgentDef([], name); // builtins-only fallback
+    return resolveAgentDef(loader.reload().definitions, name);
+  };
+  const sessionLookup = () => ({
+    cwd: ctx?.cwd ?? process.cwd(),
+    agentDir: getAgentDir(),
+    envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
+    trusted: ctx?.isProjectTrusted() ?? false,
+  });
+  /** A child with no answer on record and no session file has no memory of its task. */
+  const unstartedChild = (childId: string): UnstartedChild | undefined => {
+    const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
+    if (!rec || hadConversation(rec) || childSessionExists(home, childId, sessionLookup())) return undefined;
+    const task = wholePrompt(rec.prompt_head);
+    return task === undefined ? {} : { task };
+  };
   const commsHost = createRegistryCommsHost({
     getRegistry: () => subagentRegistry,
     getNotifyCenter: () => notifyCenter,
     onResumeAccepted: (childId) => watchResume(childId),
+    resumePrompt: (childId, message) => {
+      const child = subagentRegistry?.list().flatMap((run) => run.children).find((c) => c.childId === childId);
+      if (!child) return message;
+      return resumePrompt(
+        { heldTask: (id) => subagentRegistry?.taskOf(id), unstartedChild, resolveAgent: resolveChildAgent },
+        child,
+        message,
+      );
+    },
   });
   const comms: CommsWithOrigin = createComms(commsHost, {
     decisionTimeoutMs: subagentConfig.decisionTimeoutMs,
@@ -1027,11 +1056,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       registerResumeWatch: (watch) => {
         watchResume = watch;
       },
-      resolveAgent: (name) => {
-        const loader = agentLoader;
-        if (!loader) return resolveAgentDef([], name); // builtins-only fallback
-        return resolveAgentDef(loader.reload().definitions, name);
-      },
+      resolveAgent: resolveChildAgent,
+      unstartedChild,
       recordedChildrenNamed: (name) => {
         const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
         if (!sid) return [];
@@ -1642,12 +1668,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       // The archive outlives records by weeks; an id seen there is still spoken for.
       childIdTaken: (childId) =>
         existsSync(agentRecordPath(home, startCtx.sessionManager.getSessionId(), childId)) ||
-        childSessionExists(home, childId, {
-          cwd: ctx?.cwd ?? process.cwd(),
-          agentDir: getAgentDir(),
-          envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
-          trusted: ctx?.isProjectTrusted() ?? false,
-        }),
+        childSessionExists(home, childId, sessionLookup()),
     });
     // M5: agent definitions, reloaded lazily (mtime-cached) per subagent call.
     agentLoader = createAgentLoader({
