@@ -128,6 +128,51 @@ describe("a target that is a session id names that session or none", () => {
     await h.emit("session_shutdown", {});
   });
 
+  const onMachines = [
+    { id: "pi/aaa", name: "near", harness: "pi", machine_id: "host" },
+    { id: "pi/aaa", name: "far", harness: "pi", machine_id: "user@host" },
+  ];
+
+  it.each([
+    ["pi/aaa@user@host", "far@user@host"],
+    ["pi/aaa@host", "near@host"],
+  ])("reads %s as an id and its machine, and matches that machine's row", async (to, address) => {
+    const { h, send, sent, note } = await start(false, onMachines);
+    expect(await send(to)).toContain("Queued");
+    expect(sent()).toEqual([to]);
+    const mention = await note(to);
+    expect(mention).toContain('"total":1');
+    expect(mention).toContain(`"id":"${to}","name":"${address}"`);
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each(["pi/aaa@user@host", "webhook/hook@user@host"])("passes %s of a cut list through unchanged", async (to) => {
+    const { h, send, sent, note } = await start(true);
+    expect(await send(to)).toContain("Queued");
+    expect(sent()).toEqual([to]);
+    expect(await note(to)).toContain(`"id":"${to}"`);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("completes a name that reads as another id on a machine with an @ with its own id", async () => {
+    const { h, complete } = await start(false, [{ id: "pi/impostor", name: "pi/older", harness: "pi", machine_id: "user@host" }]);
+    const values = (await complete("impostor")).map((item: any) => item.value);
+    expect(values).toEqual([`@"pi/impostor"`]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("still handles a name containing @ as a name", async () => {
+    const rows = [{ id: "pi/lab", name: "review@lab", harness: "pi", machine_id: "user@host" }];
+    const whole = await start(false, rows);
+    expect(await whole.send("review@lab@user@host")).toContain("Queued");
+    expect(whole.sent()).toEqual(["pi/lab"]);
+    await whole.h.emit("session_shutdown", {});
+    const cut = await start(true, rows);
+    expect(await cut.send("review@lab")).toContain("exact session id");
+    expect(cut.sent()).toEqual([]);
+    await cut.h.emit("session_shutdown", {});
+  });
+
   it("completes a session named like another session's id with its own id", async () => {
     const { h, complete } = await start(false, [...listed, { id: "pi/impostor", name: "pi/older", harness: "pi" }]);
     const values = (await complete("impostor")).map((item: any) => item.value);

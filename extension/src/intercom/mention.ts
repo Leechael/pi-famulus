@@ -136,14 +136,15 @@ function isFullSessionId(id: string): boolean {
   return name !== "" && Buffer.byteLength(name) <= 128 && !/[@/\p{Cc}]/u.test(name);
 }
 
-/** A session id on its own or as `<id>@<machine>`, split at the last `@` the
- * way the daemon's `split_id_label` does. Undefined: the target is a name. */
+/** A session id on its own or as `<id>@<machine>`. An id never holds `@`, so
+ * the first one starts the machine label, which may hold more (`user@host`).
+ * Undefined: the target is a name. */
 export function parseSessionId(target: string): { id: string; machine?: string } | undefined {
-  const at = target.lastIndexOf("@");
-  const qualified = at > 0 && at < target.length - 1;
-  const id = qualified ? target.slice(0, at) : target;
-  if (!isFullSessionId(id)) return undefined;
-  return qualified ? { id, machine: target.slice(at + 1) } : { id };
+  const at = target.indexOf("@");
+  if (at === -1) return isFullSessionId(target) ? { id: target } : undefined;
+  const id = target.slice(0, at);
+  const machine = target.slice(at + 1);
+  return machine && isFullSessionId(id) ? { id, machine } : undefined;
 }
 
 /** Match complete human addresses, not an ambiguous split at the last @. */
