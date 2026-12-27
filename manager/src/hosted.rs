@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
@@ -304,6 +304,22 @@ impl Hosted {
             remove_agents(&mut g, &batch);
             evicted.extend(batch);
         }
+    }
+
+    /// Trash the records the disk sweep chose, for the caller to empty. One
+    /// now in memory, or changed since the scan, stays: every `persist` holds
+    /// this lock. Returns the ids removed.
+    pub fn commit_record_removals(&self, chosen: &[crate::gc::RecordRemoval]) -> Vec<String> {
+        let mut removed = Vec::new();
+        for batch in chosen.chunks(EVICT_BATCH) {
+            let g = self.inner.lock().unwrap();
+            for record in batch {
+                if !g.agents.contains_key(&record.id) && crate::gc::trash_record(&g.home, record) {
+                    removed.push(record.id.clone());
+                }
+            }
+        }
+        removed
     }
 
     /// Enforce the caps right after `child_id` parked or its process exited.
@@ -1563,7 +1579,7 @@ impl Hosted {
         // Only what the parked caps keep is loaded, judged over every record
         // at once; agent GC deletes the rest, and the expired, with the same
         // selection (`run_agent_gc`).
-        let parsed: Vec<(u64, DiskAgent)> = entries
+        let parsed: Vec<(u64, Option<SystemTime>, DiskAgent)> = entries
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
@@ -1576,14 +1592,12 @@ impl Hosted {
                     return None;
                 };
                 named.extend(disk.session_file.as_deref().map(PathBuf::from));
-                let mtime = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                let written = entry.metadata().ok().and_then(|m| m.modified().ok());
+                let mtime = written
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                Some((disk.idle_since.unwrap_or(mtime), disk))
+                Some((disk.idle_since.unwrap_or(mtime), written, disk))
             })
             .collect();
         // Before anything can evict or move, and before the daemon accepts: a
@@ -1595,7 +1609,7 @@ impl Hosted {
         {
             let archive = session_migration::archive_dir(&home);
             let mut g = self.inner.lock().unwrap();
-            for (_, disk) in &parsed {
+            for (_, _, disk) in &parsed {
                 // Records claimed by an earlier daemon carry only the driver.
                 if disk.claimed || disk.driver == "external" {
                     if let Some(file) = disk.session_file.as_deref() {
@@ -1608,11 +1622,14 @@ impl Hosted {
                 crate::lifecycle::log_line(&home, &format!("claimed sessions not saved: {e}"));
             }
         }
-        let mut records: Vec<(u64, bool, DiskAgent)> = parsed
+        // `given_back`: the file's mtime, for a record whose parent changes
+        // here.
+        let records: Vec<_> = parsed
             .into_iter()
-            .filter_map(|(idle_since, mut disk)| {
+            .filter_map(|(idle_since, written, mut disk)| {
                 // No claimer survives a restart.
                 let returned = disk.claimed_from.take();
+                let given_back = returned.as_ref().and(written);
                 let dirty = returned.is_some()
                     || disk.residency != "parked"
                     || disk.activity != "idle"
@@ -1621,12 +1638,12 @@ impl Hosted {
                     disk.parent_session = parent;
                 }
                 let expired = idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms;
-                (dirty || !expired).then_some((idle_since, dirty, disk))
+                (dirty || !expired).then_some((idle_since, dirty, given_back, disk))
             })
             .collect();
         let stamps = records
             .iter()
-            .map(|(idle_since, _, disk)| crate::gc::ParkedStamp {
+            .map(|(idle_since, _, _, disk)| crate::gc::ParkedStamp {
                 idle_since: *idle_since,
                 child_id: disk.child_id.clone(),
                 parent: Some(disk.parent_session.clone()),
@@ -1640,8 +1657,13 @@ impl Hosted {
         )
         .into_iter()
         .collect();
-        records.retain(|(_, _, disk)| !over.contains(&disk.child_id));
-        for (idle_since, dirty, disk) in records {
+        for (idle_since, dirty, given_back, disk) in records {
+            // Over the caps: not loaded, and agent GC deletes it. A parent
+            // given back is written first, for the disk selection to group by.
+            let loaded = !over.contains(&disk.child_id);
+            if !loaded && given_back.is_none() {
+                continue;
+            }
             let mut agent = Agent::new(
                 &disk.child_id,
                 &disk.parent_session,
@@ -1681,6 +1703,15 @@ impl Hosted {
             // unchanged parked files on every handover/startup.
             if dirty {
                 agent.persist(&home);
+            }
+            if !loaded {
+                // Not a new write: the sweep leaves those alone.
+                let path = home.join("agents").join(format!("{}.json", agent.child_id));
+                let file = std::fs::File::options().write(true).open(path);
+                if let (Ok(file), Some(written)) = (file, given_back) {
+                    let _ = file.set_modified(written);
+                }
+                continue;
             }
             let mut g = self.inner.lock().unwrap();
             if let Some(file) = agent.session_file.clone() {
@@ -2735,7 +2766,7 @@ mod tests {
         }
         let (tx, _rx) = mpsc::unbounded_channel();
         let hosted = Hosted::new(dir.clone(), tx);
-        crate::gc::sweep_agents_disk_at(
+        let chosen = crate::gc::scan_agent_records_at(
             &dir,
             &hosted.all_ids(),
             86_400_000,
@@ -2744,6 +2775,7 @@ mod tests {
             now_ms(),
             true,
         );
+        hosted.commit_record_removals(&chosen);
         let mut left: Vec<String> = std::fs::read_dir(dir.join("agents"))
             .unwrap()
             .flatten()

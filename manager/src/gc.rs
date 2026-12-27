@@ -457,19 +457,37 @@ pub fn over_parked_caps(
 struct RecordStamp {
     idle_since: Option<u64>,
     parent_session: Option<String>,
+    /// The parent a load gives a claimed record back to.
+    claimed_from: Option<String>,
     #[serde(default)]
     claimed: bool,
     driver: Option<String>,
 }
 
-/// Sweep `<home>/agents/*.json` files: those not in `keep_ids` older than
+/// A control record the disk sweep chose. Nothing is deleted until
+/// `Hosted::commit_record_removals` takes it under the hosted lock.
+pub struct RecordRemoval {
+    pub id: String,
+    /// The record and its prompt as they were when read.
+    record: Option<FileStamp>,
+    prompt: Option<FileStamp>,
+}
+
+type FileStamp = (u64, SystemTime);
+
+/// `None`: no file, or none that can be looked at.
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// Choose among `<home>/agents/*.json`, scan only: those not in `keep_ids` older than
 /// `retention_ms`, then whatever [`over_parked_caps`] selects among all records
 /// on disk, loaded or not. A record's age is its persisted `idle_since`, else
 /// its mtime. Records in `keep_ids` stay. `now` is when `keep_ids` was taken:
 /// neither rule removes a record written since. Without `claims_saved` a
-/// record carrying a user's claim is the only copy of it, and stays. Returns
-/// the removed child IDs.
-pub fn sweep_agents_disk_at(
+/// record carrying a user's claim is the only copy of it, and stays.
+pub fn scan_agent_records_at(
     home: &Path,
     keep_ids: &HashSet<String>,
     retention_ms: u64,
@@ -477,13 +495,13 @@ pub fn sweep_agents_disk_at(
     max_parked: usize,
     now: u64,
     claims_saved: bool,
-) -> Vec<String> {
-    let mut removed = Vec::new();
+) -> Vec<RecordRemoval> {
+    let mut chosen = Vec::new();
     let Ok(rd) = fs::read_dir(home.join("agents")) else {
-        return removed;
+        return chosen;
     };
     let mut records = Vec::new();
-    let mut paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut seen: HashMap<String, RecordRemoval> = HashMap::new();
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -502,6 +520,8 @@ pub fn sweep_agents_disk_at(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // Before the read: a change after this is seen at the commit.
+        let removal = RecordRemoval::of(home, stem);
         let stamp: RecordStamp = fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -514,31 +534,66 @@ pub fn sweep_agents_disk_at(
             || mtime.saturating_add(MTIME_SLACK_MS) > now
             || (claim && !claims_saved);
         if !held && idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms {
-            if fs::remove_file(&path).is_ok() {
-                removed.push(stem.to_string());
-            }
+            chosen.push(removal);
             continue;
         }
+        seen.insert(stem.to_string(), removal);
         records.push(ParkedStamp {
             idle_since,
             child_id: stem.to_string(),
-            parent: stamp.parent_session,
+            parent: stamp.claimed_from.or(stamp.parent_session),
             held,
         });
-        paths.insert(stem.to_string(), path);
     }
-    for id in over_parked_caps(records, max_per_parent, max_parked) {
-        if paths.get(&id).is_some_and(|p| fs::remove_file(p).is_ok()) {
-            removed.push(id);
+    let over = over_parked_caps(records, max_per_parent, max_parked);
+    chosen.extend(over.iter().filter_map(|id| seen.remove(id)));
+    chosen
+}
+
+impl RecordRemoval {
+    fn of(home: &Path, id: &str) -> RecordRemoval {
+        let (record, prompt) = record_paths(home, id);
+        RecordRemoval {
+            id: id.to_string(),
+            record: file_stamp(&record),
+            prompt: file_stamp(&prompt),
         }
     }
-    // Remove prompt files matching removed agents, plus any orphaned prompt
-    // files whose `<child_id>.json` no longer exists and that are past
-    // `ORPHAN_PROMPT_GRACE_MS`.
-    let prompts_dir = home.join("agents").join("prompts");
-    for id in &removed {
-        let _ = fs::remove_file(prompts_dir.join(format!("{id}.md")));
+}
+
+/// Move a chosen record and its prompt into the trash, for [`empty_trash`],
+/// unless either changed since the scan.
+pub(crate) fn trash_record(home: &Path, chosen: &RecordRemoval) -> bool {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let trash = trash_dir(home);
+    if fs::create_dir_all(&trash).is_err() {
+        return false;
     }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let target = |ext: &str| trash.join(format!("{}-r{seq}.{ext}", now_ms()));
+    let (record, prompt) = record_paths(home, &chosen.id);
+    if file_stamp(&record) != chosen.record || file_stamp(&prompt) != chosen.prompt {
+        return false;
+    }
+    if fs::rename(record, target("json")).is_err() {
+        return false;
+    }
+    let _ = fs::rename(prompt, target("md"));
+    true
+}
+
+fn record_paths(home: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let agents = home.join("agents");
+    (
+        agents.join(format!("{id}.json")),
+        agents.join("prompts").join(format!("{id}.md")),
+    )
+}
+
+/// Remove prompt files whose `<child_id>.json` does not exist and that are
+/// past `ORPHAN_PROMPT_GRACE_MS`.
+pub fn sweep_orphan_prompts(home: &Path, keep_ids: &HashSet<String>, now: u64) {
+    let prompts_dir = home.join("agents").join("prompts");
     if let Ok(prd) = fs::read_dir(&prompts_dir) {
         let agents_dir = home.join("agents");
         for entry in prd.flatten() {
@@ -563,8 +618,6 @@ pub fn sweep_agents_disk_at(
             }
         }
     }
-    removed.sort();
-    removed
 }
 
 // deferred: a count or byte cap on the subagent session archive, which has only a time limit (60d by default; owner 2026-12-28: watch it on the /famulus Storage page first) | impact: heavy subagent use can fill the disk within the retention | trigger: the Storage page shows the archive growing past what is acceptable
@@ -639,6 +692,35 @@ mod tests {
         let _ = fs::remove_dir_all(&h);
         fs::create_dir_all(h.join("sessions")).unwrap();
         h
+    }
+
+    /// Scan and commit with nothing in between.
+    fn sweep_agents_disk_at(
+        h: &Path,
+        keep: &HashSet<String>,
+        retention_ms: u64,
+        max_per_parent: usize,
+        max_parked: usize,
+        now: u64,
+        claims_saved: bool,
+    ) -> Vec<String> {
+        let chosen = scan_agent_records_at(
+            h,
+            keep,
+            retention_ms,
+            max_per_parent,
+            max_parked,
+            now,
+            claims_saved,
+        );
+        let mut removed: Vec<String> = chosen
+            .into_iter()
+            .filter(|c| trash_record(h, c))
+            .map(|c| c.id)
+            .collect();
+        sweep_orphan_prompts(h, keep, now);
+        removed.sort();
+        removed
     }
 
     fn session(h: &Path, sid: &str) {
@@ -840,6 +922,30 @@ mod tests {
         assert!(!prompts.join("ch_old.md").exists());
         assert!(!prompts.join("ch_orphan.md").exists());
         assert!(prompts.join("ch_keep.md").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    /// A claimed record is its original parent's again at the next load, and
+    /// is counted as such.
+    #[test]
+    fn sweep_agents_disk_counts_a_claimed_record_for_its_original_parent() {
+        let h = home("agents-claimed-parent");
+        fs::create_dir_all(h.join("agents")).unwrap();
+        let record = |id: &str, v: serde_json::Value| {
+            fs::write(h.join(format!("agents/{id}.json")), v.to_string()).unwrap();
+        };
+        let now = now_ms() + 5_000;
+        record(
+            "ch_taken",
+            serde_json::json!({"parent_session": "claimer", "claimed_from": "s1", "idle_since": now - 2_000}),
+        );
+        record(
+            "ch_own",
+            serde_json::json!({"parent_session": "s1", "idle_since": now - 1_000}),
+        );
+        let removed = sweep_agents_disk_at(&h, &HashSet::new(), 86_400_000, 1, 10, now, true);
+        assert_eq!(removed, ["ch_taken"]);
+        assert!(h.join("agents/ch_own.json").exists());
         fs::remove_dir_all(&h).ok();
     }
 

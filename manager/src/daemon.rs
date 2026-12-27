@@ -2109,7 +2109,7 @@ async fn run_agent_gc(
         // Taken before the ids: records written from here on are not in them.
         let ids_at = now_ms();
         let keep_ids = hosted.all_ids();
-        let disk_removed = crate::gc::sweep_agents_disk_at(
+        let chosen = crate::gc::scan_agent_records_at(
             &home_sweep,
             &keep_ids,
             parked_retention_ms,
@@ -2118,7 +2118,8 @@ async fn run_agent_gc(
             ids_at,
             claimed.is_ok(),
         );
-        ids.extend(disk_removed);
+        ids.extend(hosted.commit_record_removals(&chosen));
+        crate::gc::sweep_orphan_prompts(&home_sweep, &keep_ids, ids_at);
         ids.sort();
         ids.dedup();
         // Not during the post-upgrade grace: the pis that have these
@@ -7187,6 +7188,98 @@ mod tests {
             .map(|b| serde_json::from_slice(&b).unwrap())
             .unwrap_or_default();
         assert_eq!(found, [file.parent().unwrap().to_path_buf()]);
+    }
+
+    /// 64 parked children of `s1` and an older one another session had
+    /// claimed from it when the daemon stopped.
+    fn over_cap_with_a_claimed_child(tag: &str) -> (PathBuf, Vec<String>) {
+        let home = gc_home(tag);
+        let base = now_ms() - 3_600_000;
+        let own: Vec<String> = (1..=64).map(|i| format!("ch_{i:08x}")).collect();
+        for (i, id) in own.iter().enumerate() {
+            parked_record(&home, id, "s1", base + 1_000 + i as u64);
+        }
+        parked_record(&home, "ch_ffffffff", "claimer", base);
+        let record = home.join("agents/ch_ffffffff.json");
+        let mut v = json_at(&record);
+        v["claimed_from"] = serde_json::json!("s1");
+        v["claimed"] = serde_json::json!(true);
+        std::fs::write(&record, v.to_string()).unwrap();
+        set_age(&record, 60_000);
+        (home, own)
+    }
+
+    fn json_at(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_returned_claim_counts_against_its_original_parent_on_disk() {
+        let (home, own) = over_cap_with_a_claimed_child("returned-cap");
+        let state = daemon_over(&home);
+        let day = 86_400_000;
+        run_agent_gc(&state, day, Some(60 * day)).await;
+        assert_eq!(record_ids(&home), own);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Also when the caps leave it unloaded; and writing it does not make it
+    /// look just written to the sweep.
+    #[test]
+    fn a_returned_claim_is_written_back_as_the_records_load() {
+        let (home, _) = over_cap_with_a_claimed_child("returned-written");
+        let record = home.join("agents/ch_ffffffff.json");
+        let written = || std::fs::metadata(&record).unwrap().modified().unwrap();
+        let before = written();
+        let state = daemon_over(&home);
+
+        let v = json_at(&record);
+        assert_eq!(v["parent_session"], "s1", "{v}");
+        assert!(v.get("claimed_from").is_none(), "{v}");
+        assert_eq!(v["claimed"], true, "{v}");
+        assert_eq!(written(), before);
+        let loaded = state.lock().unwrap().hosted.all_ids();
+        assert!(!loaded.contains("ch_ffffffff"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_record_rewritten_between_the_disk_scan_and_its_commit_survives() {
+        let home = gc_home("record-commit");
+        let day = 86_400_000;
+        let old = now_ms() - 25 * 3_600_000;
+        let [again, running, prompted, gone] =
+            ["ch_0000000a", "ch_0000000b", "ch_0000000c", "ch_0000000d"];
+        let record = |id: &str| home.join(format!("agents/{id}.json"));
+        let prompt = |id: &str| home.join(format!("agents/prompts/{id}.md"));
+        std::fs::create_dir_all(home.join("agents/prompts")).unwrap();
+        for id in [again, running, prompted, gone] {
+            parked_record(&home, id, "s1", old);
+            std::fs::write(prompt(id), "prompt").unwrap();
+            set_age(&prompt(id), 60_000);
+        }
+        let state = daemon_over(&home);
+        let chosen =
+            crate::gc::scan_agent_records_at(&home, &HashSet::new(), day, 64, 256, now_ms(), true);
+        assert_eq!(chosen.len(), 4);
+
+        let hosted = state.lock().unwrap().hosted.clone();
+        parked_record(&home, again, "a-new-parent", now_ms());
+        std::fs::write(prompt(again), "the new prompt").unwrap();
+        hosted.insert_warm_for_test(running, "s1");
+        // Written for a spawn that has not reached the daemon yet.
+        std::fs::write(prompt(prompted), "the new prompt").unwrap();
+
+        assert_eq!(hosted.commit_record_removals(&chosen), [gone]);
+        assert_eq!(json_at(&record(again))["parent_session"], "a-new-parent");
+        let text = |id: &str| std::fs::read_to_string(prompt(id)).ok();
+        assert_eq!(text(again).as_deref(), Some("the new prompt"));
+        assert!(record(running).is_file());
+        assert_eq!(text(running).as_deref(), Some("prompt"));
+        assert!(record(prompted).is_file());
+        assert_eq!(text(prompted).as_deref(), Some("the new prompt"));
+        assert!(!record(gone).exists() && !prompt(gone).exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// An archived session file last written an hour ago.
