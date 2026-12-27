@@ -73,7 +73,7 @@ import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
 import { childSessionExists, createHostedSessionFn, resolveResume } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
-import { pickChild, resolveTarget } from "./subagent/resolve";
+import { resolveTarget } from "./subagent/resolve";
 import { reviveChild } from "./subagent/restart";
 import type { UnstartedChild } from "./subagent/unstarted";
 import { HerdrStatusReporter } from "./herdr-status";
@@ -1076,13 +1076,11 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       );
       return revived.prompt ?? message;
     },
-    recordedChild: (ref) => {
-      // The record read matches a name too, so only an id it holds counts as one.
-      const isId = recordSources.readChildRecord(ref)?.children.some((c) => c.childId === ref);
-      const childId = pickChild(ref, isId ? [ref] : [], () => recordSources.recordedChildrenNamed(ref));
-      const run = childId === undefined ? undefined : recordSources.readChildRecord(childId);
-      const child = run?.children.find((c) => c.childId === childId);
-      return run && child && { childId: child.childId, runId: run.runId, name: child.name, status: child.status };
+    recordedChildren: () => {
+      const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
+      if (!sid) return [];
+      return loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true })
+        .map((rec) => ({ childId: rec.child_id, runId: rec.run_id, name: rec.name, status: rec.status }));
     },
   });
   const comms: CommsWithOrigin = createComms(commsHost, {

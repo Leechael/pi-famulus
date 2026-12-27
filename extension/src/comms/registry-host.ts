@@ -24,9 +24,11 @@ export interface RegistryHostDeps {
    * session, and returns what it must receive; throws to refuse.
    */
   revive?: (childId: string, message: string) => Promise<string>;
-  /** A child the records hold, by id or name. Read-only. */
-  recordedChild?: (ref: string) => { childId: string; runId: string; name: string; status: ChildStatus } | undefined;
+  /** Every child this session's records hold. Read-only. */
+  recordedChildren?: () => ListedChild[];
 }
+
+type ListedChild = ReturnType<CommsHost["listChildren"]>[number];
 
 /** Stands in for the handle of a child with no session here; a send revives it first. */
 function detachedHandle(childId: string): ChildHandle {
@@ -59,18 +61,29 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
 
   const ended = (status: ChildStatus) => status !== "pending" && status !== "running";
 
-  /** A recorded child this session does not hold; one left running counts as interrupted. */
-  const recorded = (ref: string) => {
-    const found = deps.recordedChild?.(ref);
-    if (!found || locate(found.childId)) return undefined;
-    return ended(found.status) ? found : { ...found, status: "interrupted" as const };
+  /**
+   * Every child a send can reach, each id once, the held state winning. A
+   * recorded child this session does not hold and left running counts as
+   * interrupted.
+   */
+  const listChildren = (): ListedChild[] => {
+    const registry = deps.getRegistry();
+    if (!registry) return [];
+    const held = registry.list().flatMap((run) =>
+      run.children.map((c) => ({ childId: c.childId, runId: run.runId, name: c.name, status: c.status })),
+    );
+    const ids = new Set(held.map((c) => c.childId));
+    const stored = (deps.recordedChildren?.() ?? [])
+      .filter((c) => !ids.has(c.childId))
+      .map((c) => (ended(c.status) ? c : { ...c, status: "interrupted" as const }));
+    return [...held, ...stored];
   };
 
   return {
     getChild(childId) {
       const held = locate(childId);
       if (!held) {
-        const found = recorded(childId);
+        const found = listChildren().find((c) => c.childId === childId);
         return found && { handle: detachedHandle(found.childId), runId: found.runId, name: found.name, status: found.status };
       }
       const { run, child } = held;
@@ -80,20 +93,7 @@ export function createRegistryCommsHost(deps: RegistryHostDeps): CommsHost {
       return handle && { handle, runId: run.runId, name: child.name, status: child.status };
     },
 
-    findRecorded: recorded,
-
-    listChildren() {
-      const registry = deps.getRegistry();
-      if (!registry) return [];
-      return registry.list().flatMap((run) =>
-        run.children.map((c) => ({
-          childId: c.childId,
-          runId: run.runId,
-          name: c.name,
-          status: c.status,
-        })),
-      );
-    },
+    listChildren,
 
     sameRun(childIdA, childIdB) {
       const a = locate(childIdA);

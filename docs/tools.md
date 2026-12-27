@@ -59,7 +59,9 @@ Manage shell/monitor tasks held by the manager. For a running monitor, `task_lis
 ```
 agent_message({ action: "send|reply|broadcast|list", to?, message?, delivery?: "steer"|"queue" })
 ```
-Children additionally get `contact_supervisor({ reason: "need_decision"|"progress_update", message })` — `need_decision` blocks the child until the parent replies (10-minute timeout, `decisionTimeoutMs`). `agent_message` send to a finished child starts a new turn on it, like `subagent` `resume`, and the result says whether the turn started or is queued for a slot. A child that never had a conversation gets its task first, as above.
+Children additionally get `contact_supervisor({ reason: "need_decision"|"progress_update", message })` — `need_decision` blocks the child until the parent replies (10-minute timeout, `decisionTimeoutMs`). `agent_message` send to a finished child starts a new turn on it, like `subagent` `resume`, and the result says whether the turn started or is queued for a slot.
+
+In the parent session, `send` and `reply` take as `to` any child of the current session, whether held in memory or only listed by the session's records on disk, and `list` shows the same children. An exact id wins, and a value shaped like a child id is matched as an id only. A name must belong to one child among all of them, otherwise the call is an error that lists their ids, and nothing is sent, attached or started. A `send` to a child with no live session restarts it the way `subagent` `resume` does: a child that never had a conversation gets its task first, then the message, and the call is refused when its conversation is recorded as gone or its task is no longer available (see [subagent](#subagent)).
 
 ### SendMessage / ListSessions (cross-session messaging)
 Registered in every parent session under Linux and macOS: messaging is always on and has no setting that turns it off (see [config.md](config.md#messaging-bridge-settings)). Neither tool exists on Windows, where the daemon runs no bridge, or while `PI_FAMULUS_NO_INTERCOM` is set, which test harnesses do.

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
+import { writeAgentChildRecord } from "../../src/subagent/agent-records";
+import { resetHostedFakes, startHostedExtension, textOf, until, writeSessionFile } from "./hosted-fakes";
 import "../../src/index";
 
 vi.mock("../../src/manager-client", async (importOriginal) => {
@@ -60,6 +61,62 @@ describe("agent_message target", () => {
       await send(ext, "second");
       await until(() => delivered(ext).length > 0, "the message");
       expect(delivered(ext)).toEqual([b]);
+    });
+  });
+
+  /** A finished child that only the records hold, with a conversation on file. */
+  function record(sessionId: string, childId: string, name: string): void {
+    writeAgentChildRecord(home, {
+      v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name, agent: "worker",
+      status: "completed", started_at: Date.now() - 2000, ended_at: Date.now() - 1000,
+    });
+    writeSessionFile(join(home, "agents", "sessions"), childId, home);
+  }
+
+  it("reports a name a held and a recorded child share, and does nothing", async () => {
+    record("sess-msg-mixed", "ch_0000aa01", "twin");
+    await withChildren("sess-msg-mixed", ["twin"], async (ext, [held]) => {
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      const prompted = ext.manager.inputs.length;
+      const text = await send(ext, "twin");
+      expect(text).toMatch(/ambiguous/i);
+      expect(text).toContain(held);
+      expect(text).toContain("ch_0000aa01");
+      expect(ext.manager.inputs).toHaveLength(prompted);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["held", "recorded"])("delivers by id to the %s one of two namesakes", async (which) => {
+    const recordedId = which === "held" ? "ch_0000aa02" : "ch_0000aa03";
+    record(`sess-msg-pick-${which}`, recordedId, "twin");
+    await withChildren(`sess-msg-pick-${which}`, ["twin"], async (ext, [held]) => {
+      const target = which === "held" ? held : recordedId;
+      await send(ext, target);
+      await until(() => delivered(ext).length > 0, "the message");
+      expect(delivered(ext)).toEqual([target]);
+    });
+  });
+
+  it("delivers to a name unique among held and recorded children", async () => {
+    record("sess-msg-unique", "ch_0000aa04", "stored");
+    await withChildren("sess-msg-unique", ["first"], async (ext) => {
+      await send(ext, "stored");
+      await until(() => delivered(ext).length > 0, "the message");
+      expect(delivered(ext)).toEqual(["ch_0000aa04"]);
+    });
+  });
+
+  it("lists, and hints at, every child a send can reach, each once", async () => {
+    record("sess-msg-list", "ch_0000aa05", "stored");
+    await withChildren("sess-msg-list", ["first"], async (ext, [held]) => {
+      const listed = textOf(await ext.pi.tool("agent_message").execute("call", { action: "list" }, undefined, undefined, ext.ctx));
+      expect(listed).toContain("Children: 2");
+      expect(listed).toContain("ch_0000aa05");
+      expect(listed).toContain(held);
+      const unknown = await send(ext, "nobody");
+      expect(unknown).toContain(`${held} (first)`);
+      expect(unknown).toContain("ch_0000aa05 (stored)");
     });
   });
 });

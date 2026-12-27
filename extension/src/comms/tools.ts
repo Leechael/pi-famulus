@@ -253,8 +253,6 @@ export function createAgentMessageTool(
       let target: ChildRef | undefined;
       try {
         target = resolveChildRef(host, params.to);
-        // A send can restart a child, so it also reaches one only the records hold.
-        if (!target && action === "send" && !isChild) target = host.findRecorded?.(params.to);
       } catch (err) {
         return errorResult(action, err instanceof Error ? err.message : String(err));
       }
