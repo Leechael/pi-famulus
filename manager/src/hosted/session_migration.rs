@@ -223,6 +223,7 @@ pub struct Migration {
     /// Parents of the session files the records named at start.
     dirs: Vec<PathBuf>,
     logged_skips: bool,
+    logged_unread: bool,
     /// Kinds of move failure already in the log: one line each.
     logged_failures: HashSet<ErrorKind>,
     io: Io,
@@ -279,6 +280,7 @@ impl Migration {
             home: home.to_path_buf(),
             dirs,
             logged_skips: false,
+            logged_unread: false,
             logged_failures: HashSet::new(),
             io: Io::default(),
             done: false,
@@ -287,17 +289,28 @@ impl Migration {
 
     /// Child session files under the known directories. A directory with pi's
     /// per-cwd name stands for the per-cwd directories of its sessions root.
-    fn scan(&self) -> Vec<PathBuf> {
+    /// The second value: a directory that is there but could not be read, so
+    /// the files are not all of them.
+    fn scan(&self) -> (Vec<PathBuf>, Option<(PathBuf, std::io::Error)>) {
+        let mut unread = None;
+        let mut list = |dir: &Path| {
+            let entries: std::io::Result<Vec<fs::DirEntry>> =
+                fs::read_dir(dir).and_then(|entries| entries.collect());
+            entries.unwrap_or_else(|e| {
+                if e.kind() != ErrorKind::NotFound {
+                    unread = Some((dir.to_path_buf(), e));
+                }
+                Vec::new()
+            })
+        };
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut roots: HashSet<&Path> = HashSet::new();
         for dir in &self.dirs {
             let per_cwd = is_per_cwd(dir);
             match dir.parent().filter(|_| per_cwd) {
                 Some(root) if roots.insert(root) => dirs.extend(
-                    fs::read_dir(root)
+                    list(root)
                         .into_iter()
-                        .flatten()
-                        .flatten()
                         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                         .map(|e| e.path())
                         .filter(|p| is_per_cwd(p)),
@@ -310,12 +323,14 @@ impl Migration {
         dirs.dedup();
         let archive = archive_dir(&self.home);
         dirs.retain(|d| !same_dir(d, &archive));
-        dirs.iter()
-            .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+        let files = dirs
+            .iter()
+            .flat_map(|d| list(d))
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .map(|e| e.path())
             .filter(|p| child_id_of(p).is_some())
-            .collect()
+            .collect();
+        (files, unread)
     }
 
     /// Move up to `limit` files. One candidate per child: the file its agent
@@ -332,8 +347,8 @@ impl Migration {
         // Each mtime read once: sorting must see one answer per file. One
         // that cannot be read sorts first, so no older file of the same child
         // overtakes it.
-        let mut scanned: Vec<(u64, PathBuf)> = self
-            .scan()
+        let (files, unread) = self.scan();
+        let mut scanned: Vec<(u64, PathBuf)> = files
             .into_iter()
             .map(|p| ((self.io.modified)(&p).unwrap_or(u64::MAX), p))
             .collect();
@@ -365,7 +380,17 @@ impl Migration {
             .filter_map(|e| child_id_of(&e.path()).map(str::to_string))
             .collect();
 
-        let mut again = false;
+        let mut again = unread.is_some();
+        if let Some((dir, e)) = unread.filter(|_| !self.logged_unread) {
+            self.logged_unread = true;
+            crate::lifecycle::log_line(
+                &self.home,
+                &format!(
+                    "session migration: cannot read {}: {e} (will retry)",
+                    dir.display()
+                ),
+            );
+        }
         for (id, file) in by_child {
             if pass.moved.len() >= limit {
                 again = true;
@@ -1040,6 +1065,37 @@ mod tests {
 
     /// Only pi's per-cwd directories are its sessions; the rest of the root
     /// is someone else's.
+    /// "Nothing found" in a directory that cannot be read retires nothing.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_keeps_the_migration_for_a_later_pass() {
+        use std::os::unix::fs::PermissionsExt;
+        let legacy = Legacy::new("unreadable");
+        let file = legacy.child("ch_0000000a");
+        let mut migration = Migration::discover(&legacy.home);
+        fs::remove_file(legacy.home.join("agents/ch_0000000a.json")).unwrap();
+        let hosted = legacy.load();
+        let mode = |dir: &Path, mode: u32| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // The sessions root, then the one directory under it.
+        for dir in [legacy.root.clone(), legacy.root.join("--w-a--")] {
+            mode(&dir, 0o000);
+            let blocked = pass(&mut migration, &hosted);
+            mode(&dir, 0o755);
+            assert!(blocked.moved.is_empty());
+            assert!(!migration.done, "{}", dir.display());
+            assert!(state_path(&legacy.home).exists(), "{}", dir.display());
+            legacy.assert_untouched(&file);
+        }
+        let log = fs::read_to_string(legacy.home.join("manager.log")).unwrap();
+        assert!(log.contains("cannot read"), "{log}");
+
+        assert_eq!(pass(&mut migration, &hosted).moved, ["ch_0000000a"]);
+        legacy.assert_moved(&file);
+    }
+
     #[test]
     fn a_sibling_that_is_not_a_per_cwd_directory_is_not_scanned() {
         let legacy = Legacy::new("siblings");
