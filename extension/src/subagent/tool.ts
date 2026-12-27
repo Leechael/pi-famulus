@@ -25,10 +25,10 @@ import { truncateToWidth } from "../tui/pi-tui-load";
 import { scrubTty } from "../tui/conversation-view";
 import type { WorkIndex } from "../work-index";
 import { fill, PROMPTS } from "../prompts.generated";
-import { namesChild } from "./agent-records";
 import { runChain, runTasks, validateChainSteps } from "./pool";
 import type { RunRecord, SubagentRegistry } from "./registry";
-import type { AgentDefinition, ChildHandle, ChildResult, ChildRunRequest } from "./types";
+import { resolveTarget } from "./resolve";
+import { ConversationGoneError, type AgentDefinition, type ChildHandle, type ChildResult, type ChildRunRequest } from "./types";
 
 
 /** Overall result text cap (§4.6: truncateTail 512 lines / 48KB). */
@@ -563,28 +563,6 @@ export function createSubagentTool(
     return record;
   };
 
-  /**
-   * A run_id is an id over memory and the session's records together: a run, or
-   * a child of it, that has left the registry is read or recovered from disk.
-   */
-  const resolveRun = async (
-    registry: SubagentRegistry,
-    action: string,
-    runId: string,
-    childId: string | undefined,
-  ): Promise<RunRecord> => {
-    const held = registry.get(runId);
-    if (held && (!childId || held.children.some((c) => namesChild(c, childId)))) return held;
-    const live = action === "resume" || action === "steer";
-    const stored = live || action === "status" || action === "get" ? deps.readRunRecord?.(runId) : undefined;
-    if (!stored) return requireRun(registry, runId);
-    const target = childId
-      ? stored.children.find((c) => namesChild(c, childId))
-      : !held && stored.children.length === 1 ? stored.children[0] : undefined;
-    if (live && target && deps.recoverChild) return (await deps.recoverChild(target.childId)) ?? stored;
-    return held && !target ? held : stored;
-  };
-
   const runAction = async (params: SubagentParams): Promise<AgentToolResult<unknown>> => {
     const action = params.action!;
 
@@ -640,26 +618,30 @@ export function createSubagentTool(
       };
     }
 
-    let record = params.run_id
-      ? await resolveRun(registry, action, params.run_id, params.child_id)
-      : params.child_id
-        ? resolveRunByChild(registry, params.child_id, deps.recordedChildrenNamed)
-        : undefined;
-    if (params.child_id && !params.run_id) {
-      // Only an action that needs a live child may start one.
-      if (deps.recoverChild && (action === "resume" || action === "steer") &&
-        (!record || !registry.findChild(record.runId, params.child_id))) {
-        record = await deps.recoverChild(params.child_id);
-      } else if (!record && (action === "status" || action === "get")) {
-        record = deps.readChildRecord?.(params.child_id);
-      }
-    }
-    if (!record) {
-      if (params.child_id && !params.run_id) {
-        throw new Error(`unknown child "${params.child_id}" (no run in this session holds it)`);
-      }
+    const sources = {
+      held: () => registry.list(),
+      recordedChildrenNamed: deps.recordedChildrenNamed,
+      readChildRecord: deps.readChildRecord,
+      readRunRecord: deps.readRunRecord,
+    };
+    const ids = { runId: params.run_id, childId: params.child_id };
+    const found = resolveTarget(sources, ids);
+    if (!found) {
       requireRun(registry, params.run_id);
       throw new Error("run_id is required for this action");
+    }
+    let record = found.run;
+    const named = found.childId;
+
+    // Only an action that needs a live child may start one, and only that one.
+    if (action === "resume" || action === "steer") {
+      const target = record.children.find((c) => c.childId === (named ?? soleTarget(action, record)));
+      const queued = target?.status === "pending" && registry.get(record.runId)?.children.some((c) => c.childId === target.childId);
+      if (target && !queued && !registry.live(target.childId)) {
+        if (target.conversationGone) throw new ConversationGoneError(target.childId);
+        await deps.recoverChild?.(target.childId);
+        record = resolveTarget(sources, { runId: record.runId })?.run ?? record;
+      }
     }
 
     if (action === "get") {
@@ -696,18 +678,11 @@ export function createSubagentTool(
     }
 
     if (action === "interrupt") {
-      const targets = record.children.filter((c) => {
-        if (params.child_id && !namesChild(c, params.child_id)) return false;
-        return c.status === "running" || c.status === "pending";
-      });
-      if (params.child_id && !record.children.some((c) => namesChild(c, params.child_id!))) {
-        const known = record.children.map((c) => `${c.name} (${c.childId})`).join(", ");
-        throw new Error(`no child "${params.child_id}" in run ${record.runId} (children: ${known})`);
-      }
-      const idle = record.children.filter((c) => {
-        if (params.child_id && !namesChild(c, params.child_id)) return false;
-        return c.status === "completed" || c.status === "failed" || c.status === "interrupted";
-      });
+      const chosen = record.children.filter((c) => !named || c.childId === named);
+      // A child only the records hold has no session here to interrupt.
+      const held = new Set(registry.get(record.runId)?.children.map((c) => c.childId));
+      const targets = chosen.filter((c) => held.has(c.childId) && (c.status === "running" || c.status === "pending"));
+      const idle = chosen.filter((c) => held.has(c.childId) && c.status !== "running" && c.status !== "pending");
       for (const child of targets) {
         await registry.handle(child.childId)?.interrupt();
       }
@@ -716,34 +691,36 @@ export function createSubagentTool(
       }
       const interrupted = [...targets, ...idle].map((c) => c.childId);
       const scope = params.child_id ? `subagent ${params.child_id}` : `${interrupted.length} subagent(s)`;
+      const text = named && interrupted.length === 0
+        ? `Subagent ${params.child_id} in run ${record.runId} has no live session; nothing to interrupt.`
+        : `Interrupted ${scope} in run ${record.runId}.`;
       return {
-        content: [{ type: "text", text: `Interrupted ${scope} in run ${record.runId}.` }],
+        content: [{ type: "text", text }],
         details: { run_id: record.runId, interrupted },
       };
     }
 
     if (action === "steer") {
       if (!params.message) throw new Error("message is required for steer");
-      const named = params.child_id
-        ? record.children.find((c) => namesChild(c, params.child_id!))
-        : record.children.length === 1 ? record.children[0] : undefined;
-      if (named && named.status !== "running" && named.status !== "pending") {
-        const { queuedBehind } = await registry.resumeChild(named.childId, params.message);
-        armResumeWake(named.childId);
+      const childId = named ?? soleTarget(action, record);
+      const target = record.children.find((c) => c.childId === childId);
+      if (target && target.status !== "running" && target.status !== "pending") {
+        const { queuedBehind } = await registry.resumeChild(target.childId, params.message);
+        armResumeWake(target.childId);
         return {
           content: [{
             type: "text",
             text: fill("tools.subagent.result.resumed", {
-              name: named.name,
-              childId: named.childId,
+              name: target.name,
+              childId: target.childId,
               runId: record.runId,
               queued: queuedText(queuedBehind),
             }),
           }],
-          details: { run_id: record.runId, child_id: named.childId, queued_behind: queuedBehind },
+          details: { run_id: record.runId, child_id: target.childId, queued_behind: queuedBehind },
         };
       }
-      const handle = resolveSingleActiveChild(registry, record, params.child_id, "steer");
+      const handle = resolveSingleActiveChild(registry, record, childId, "steer");
       await handle.steer(params.message);
       return {
         content: [{ type: "text", text: `Steered subagent in run ${record.runId}: delivered "${params.message}".` }],
@@ -752,7 +729,7 @@ export function createSubagentTool(
     }
 
     if (action === "extend") {
-      const handle = resolveSingleActiveChild(registry, record, params.child_id, "extend");
+      const handle = resolveSingleActiveChild(registry, record, named, "extend");
       const child = record.children.find((c) => c.childId === handle.childId);
       const ms = params.timeout_ms === undefined ? undefined : clampTimeout(params.timeout_ms, deps.defaultTimeoutMs);
       const { deadlineAt, hardDeadlineAt } = handle.extend(ms);
@@ -780,7 +757,7 @@ export function createSubagentTool(
 
     // resume
     if (!params.message) throw new Error("message is required for resume");
-    const child = resolveSingleTerminalChild(record, params.child_id);
+    const child = resolveSingleTerminalChild(record, named);
     // A resume is a new turn with its own soft budget: timeout_ms when given,
     // else the child's spawn budget (the runner's default). Returns once the
     // request is accepted; it never waits for an admission slot.
@@ -909,23 +886,6 @@ export function createSubagentTool(
   };
 }
 
-/**
- * The run in memory that holds the child. A name is decided over the records
- * too: a child of an evicted run is only there, and still shares the name.
- */
-function resolveRunByChild(registry: SubagentRegistry, childIdOrName: string, recordedNamed?: (name: string) => string[]) {
-  const runs = registry.list();
-  const byId = runs.find((run) => run.children.some((c) => c.childId === childIdOrName));
-  if (byId) return byId;
-  // An id the registry does not hold is looked up in the records by the caller.
-  const held = runs.flatMap((run) => run.children).filter((c) => namesChild(c, childIdOrName)).map((c) => c.childId);
-  const ids = [...new Set([...held, ...(recordedNamed?.(childIdOrName) ?? [])])].sort();
-  if (ids.length > 1) {
-    throw new Error(`child name "${childIdOrName}" is ambiguous (${ids.join(", ")}); pass one of these child ids`);
-  }
-  return runs.find((run) => run.children.some((c) => namesChild(c, childIdOrName)));
-}
-
 /** Resume result clause for a turn waiting for an admission slot ("" when it started at once). */
 function queuedText(queuedBehind: number | null): string {
   if (queuedBehind === null) return "";
@@ -933,18 +893,24 @@ function queuedText(queuedBehind: number | null): string {
   return `Every subagent slot is busy${ahead}, so it is queued and starts when a slot frees. `;
 }
 
+/** The child a `resume` or `steer` that names none means, over the whole run. */
+function soleTarget(action: "resume" | "steer", record: RunRecord): string | undefined {
+  if (record.children.length === 1) return record.children[0].childId;
+  if (action === "resume") return undefined;
+  const running = record.children.filter((c) => c.status === "running");
+  return running.length === 1 ? running[0].childId : undefined;
+}
+
 function resolveSingleActiveChild(
   registry: SubagentRegistry,
   record: RunRecord,
-  childIdOrName: string | undefined,
+  childId: string | undefined,
   what: string,
 ) {
-  if (childIdOrName) {
-    const handle = registry.findChild(record.runId, childIdOrName);
-    if (!handle) {
-      const known = record.children.map((c) => `${c.name} (${c.childId})`).join(", ");
-      throw new Error(`no child "${childIdOrName}" in run ${record.runId} (children: ${known})`);
-    }
+  const listed = () => record.children.map((c) => `${c.name} (${c.childId}): ${c.status}`).join(", ") || "none";
+  if (childId) {
+    const handle = registry.handle(childId);
+    if (!handle) throw new Error(`cannot ${what}: subagent ${childId} has no live session (${listed()})`);
     return handle;
   }
   const active = record.children.filter((c) => c.status === "running");
@@ -953,20 +919,16 @@ function resolveSingleActiveChild(
     if (handle) return handle;
   }
   throw new Error(
-    `cannot ${what}: run ${record.runId} has ${active.length} running subagents; specify child_id ` +
-      `(${record.children.map((c) => `${c.name} (${c.childId}): ${c.status}`).join(", ") || "none"})`,
+    `cannot ${what}: run ${record.runId} has ${active.length} running subagents; specify child_id (${listed()})`,
   );
 }
 
-function resolveSingleTerminalChild(record: RunRecord, childIdOrName: string | undefined) {
+/** `childId` is one the resolver found in `record`. */
+function resolveSingleTerminalChild(record: RunRecord, childId: string | undefined) {
   const matches = (c: RunRecord["children"][number]) =>
     c.status === "completed" || c.status === "failed" || c.status === "interrupted";
-  if (childIdOrName) {
-    const child = record.children.find((c) => namesChild(c, childIdOrName));
-    if (!child) {
-      const known = record.children.map((c) => `${c.name} (${c.childId})`).join(", ");
-      throw new Error(`no child "${childIdOrName}" in run ${record.runId} (children: ${known})`);
-    }
+  if (childId) {
+    const child = record.children.find((c) => c.childId === childId)!;
     if (child.status === "pending") {
       // Queued for an admission slot (a launch or an earlier resume): steer
       // would fail too, and a second resume adds nothing.

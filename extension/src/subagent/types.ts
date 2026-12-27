@@ -135,6 +135,8 @@ export interface ChildHandle {
   // current generation's promise).
   steer(message: string): Promise<void>; // while running; terminal -> throw
   followUp(message: string): Promise<void>; // same, queued delivery
+  /** False when no session is behind this handle; absent means there is one. */
+  hasSession?(): boolean;
   /** terminal -> continue running; opts.timeoutMs is the new turn's soft budget (default: spawn budget). */
   resume(message: string, opts?: { timeoutMs?: number }): Promise<void>;
   /**

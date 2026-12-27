@@ -22,13 +22,46 @@ process.env.PI_FAMULUS_PI = JSON.stringify(["pi"]);
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 afterEach(() => resetHostedFakes());
 
-function seed(sessionId: string, childId: string, name: string): void {
+function seed(sessionId: string, childId: string, name: string, runId = `run_${childId}`, { sessionFile = true } = {}): void {
   writeAgentChildRecord(home, {
-    v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name, agent: "worker",
+    v: 1, kind: "agent", child_id: childId, run_id: runId, session_id: sessionId, name, agent: "worker",
     status: "completed", started_at: Date.now() - 2000, ended_at: Date.now() - 1000, result_tail: `result of ${childId}`,
   });
-  writeSessionFile(join(home, "agents", "sessions"), childId, home);
+  if (sessionFile) writeSessionFile(join(home, "agents", "sessions"), childId, home);
 }
+
+type Extension = Awaited<ReturnType<typeof startHostedExtension>>;
+
+/** Two completed children of one run that only the records hold. */
+async function withRecordedRun(
+  key: string,
+  [first, second]: [string, string],
+  body: (ext: Extension, ids: { runId: string; a: string; b: string }) => Promise<void>,
+  options: { sessionFile?: boolean } = {},
+): Promise<void> {
+  const sessionId = `sess-${key}`;
+  const runId = `run_${key}`;
+  const a = `ch_${key}01`.padEnd(11, "0");
+  const b = `ch_${key}02`.padEnd(11, "0");
+  seed(sessionId, a, first, runId, options);
+  seed(sessionId, b, second, runId, options);
+  const ext = await startHostedExtension({ sessionId, cwd: home });
+  try {
+    await body(ext, { runId, a, b });
+  } finally {
+    await ext.shutdown();
+  }
+}
+
+const spawnedIds = (ext: Extension) => ext.manager.spawns.map((spawn) => spawn.childId);
+const prompted = (ext: Extension, text: string) =>
+  until(() => ext.manager.inputs.some((input) => input.text === text), `the message "${text}"`);
+
+/** The daemon refuses the next spawn, as it does while the user has the session open. */
+const refuseNextSpawn = (ext: Extension) =>
+  vi.spyOn(ext.manager, "agentSpawn").mockImplementationOnce(async () => {
+    throw new Error("file is open in pi, close it first");
+  });
 
 describe("record lookup scope", () => {
   it("never reports or resumes another session's child, by name or id", async () => {
@@ -139,5 +172,123 @@ describe("record lookup scope", () => {
     } finally {
       await ext.shutdown();
     }
+  });
+});
+
+describe("one resolver over held and recorded children", () => {
+  it("reports a name two recorded children of a run share, and spawns neither", async () => {
+    await withRecordedRun("aaaa", ["twin", "twin"], async (ext, { runId, a, b }) => {
+      for (const action of ["resume", "get", "status", "steer", "interrupt", "extend"]) {
+        await expect(ext.run({ action, run_id: runId, child_id: "twin", message: "wrong?" }))
+          .rejects.toThrow(new RegExp(`ambiguous.*${a}.*${b}`));
+      }
+      expect(spawnedIds(ext)).toEqual([]);
+    });
+  });
+
+  it("counts a recorded sibling against a held child of the same name", async () => {
+    await withRecordedRun("abab", ["twin", "twin"], async (ext, { runId, a, b }) => {
+      await ext.run({ action: "resume", run_id: runId, child_id: a, message: "more" });
+      await prompted(ext, "more");
+      for (const action of ["get", "status", "resume", "steer", "interrupt", "extend"]) {
+        await expect(ext.run({ action, run_id: runId, child_id: "twin", message: "wrong?" }))
+          .rejects.toThrow(new RegExp(`ambiguous.*${a}.*${b}`));
+      }
+      expect(spawnedIds(ext)).toEqual([a]);
+      expect(ext.manager.inputs.filter((input) => input.text === "wrong?" || input.op === "abort")).toEqual([]);
+    });
+  });
+
+  it("keeps reporting a sibling after only one child of the run is resumed", async () => {
+    await withRecordedRun("bbbb", ["first", "second"], async (ext, { runId, a, b }) => {
+      expect(textOf(await ext.run({ action: "get", run_id: runId }))).toContain(`result of ${b}`);
+      await ext.run({ action: "resume", run_id: runId, child_id: a, message: "more" });
+      await prompted(ext, "more");
+      const got = textOf(await ext.run({ action: "get", run_id: runId }));
+      expect(got).toContain("running — 1/2");
+      expect(got).toContain(`result of ${b}`);
+      for (const params of [{ run_id: runId }, { child_id: a }]) {
+        const status = textOf(await ext.run({ action: "status", ...params }));
+        expect(status).toContain(`first (${a}): running`);
+        expect(status).toContain(`second (${b}): completed`);
+      }
+      expect(spawnedIds(ext)).toEqual([a]);
+    });
+  });
+
+  it("does not take a run for single-child because one child is held", async () => {
+    await withRecordedRun("bcbc", ["first", "second"], async (ext, { runId, a }) => {
+      await ext.run({ action: "resume", run_id: runId, child_id: a, message: "more" });
+      await prompted(ext, "more");
+      ext.manager.finish(a, { content: [{ type: "text", text: "DONE" }], stopReason: "stop" });
+      await until(() => ext.pi.sent.length > 0, "the wake");
+      await expect(ext.run({ action: "resume", run_id: runId, message: "again" })).rejects.toThrow(/resume requires child_id.*second/);
+      await expect(ext.run({ action: "steer", run_id: runId, message: "again" })).rejects.toThrow(/specify child_id.*second/);
+      expect(spawnedIds(ext)).toEqual([a]);
+      expect(ext.manager.inputs.filter((input) => input.text === "again")).toEqual([]);
+    });
+  });
+
+  it("spawns again on the retry after a refused spawn", async () => {
+    await withRecordedRun("cccc", ["first", "second"], async (ext, { runId, a, b }) => {
+      const spawn = refuseNextSpawn(ext);
+      const resume = () => ext.run({ action: "resume", run_id: runId, child_id: a, message: "again" });
+      await expect(resume()).rejects.toThrow(/file is open in pi/);
+      await resume();
+      await prompted(ext, "again");
+      expect(spawn.mock.calls.map(([input]) => input.childId)).toEqual([a, a]);
+      expect(textOf(await ext.run({ action: "status", run_id: runId }))).toContain(`second (${b}): completed`);
+    });
+  });
+
+  it("spawns again for a child whose launch was refused", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-refused-launch", cwd: home });
+    try {
+      const spawn = refuseNextSpawn(ext);
+      await ext.run({ async: true, tasks: [{ prompt: "work", name: "solo" }] });
+      await until(() => ext.pi.sent.length > 0, "the failure wake");
+      await ext.run({ action: "resume", child_id: "solo", message: "again" });
+      await prompted(ext, "again");
+      const [launch, retry] = spawn.mock.calls.map(([input]) => input.childId);
+      expect(retry).toBe(launch);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("keeps refusing a child whose conversation is gone, with no spawn", async () => {
+    await withRecordedRun("dddd", ["first", "second"], async (ext, { runId, a }) => {
+      const spawn = vi.spyOn(ext.manager, "agentSpawn");
+      for (const action of ["resume", "resume", "steer"]) {
+        await expect(ext.run({ action, run_id: runId, child_id: a, message: "more" })).rejects.toThrow(/conversation is gone/);
+      }
+      expect(spawn).not.toHaveBeenCalled();
+    }, { sessionFile: false });
+  });
+
+  it("takes an exact id over a sibling named like it", async () => {
+    await withRecordedRun("eeee", ["orig", "ch_eeee0100"], async (ext, { runId, a }) => {
+      await ext.run({ action: "resume", run_id: runId, child_id: a, message: "more" });
+      await prompted(ext, "more");
+      expect(spawnedIds(ext)).toEqual([a]);
+    });
+  });
+
+  it("resolves a unique name in a run and spawns that child only", async () => {
+    await withRecordedRun("ffff", ["first", "second"], async (ext, { runId, b }) => {
+      await ext.run({ action: "resume", run_id: runId, child_id: "second", message: "more" });
+      await prompted(ext, "more");
+      expect(spawnedIds(ext)).toEqual([b]);
+    });
+  });
+
+  it("rejects an id the run does not have, for reads as well", async () => {
+    await withRecordedRun("abcd", ["first", "second"], async (ext, { runId }) => {
+      for (const action of ["get", "status", "resume", "steer", "interrupt", "extend"]) {
+        await expect(ext.run({ action, run_id: runId, child_id: "ch_0000dead", message: "more" }))
+          .rejects.toThrow(/no child "ch_0000dead"/);
+      }
+      expect(spawnedIds(ext)).toEqual([]);
+    });
   });
 });

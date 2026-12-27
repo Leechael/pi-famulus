@@ -184,6 +184,10 @@ class FailedChildHandle implements ChildHandle {
     return Promise.resolve(this.failure);
   }
 
+  hasSession(): boolean {
+    return false;
+  }
+
   private dead(): Error {
     return new Error(`subagent ${this.childId} never started: ${this.failure.error ?? "failed"}`);
   }
@@ -293,6 +297,12 @@ export class SubagentRegistry implements RunRegistry {
 
   handle(childId: string): ChildHandle | undefined {
     return this.children.get(childId)?.handle;
+  }
+
+  /** Whether the child has a handle that can still reach a session. */
+  live(childId: string): boolean {
+    const handle = this.children.get(childId)?.handle;
+    return handle !== undefined && handle.hasSession?.() !== false;
   }
 
   findChild(runId: string, childIdOrName: string): ChildHandle | undefined {

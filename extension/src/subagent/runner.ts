@@ -596,6 +596,11 @@ class InProcessChildHandle implements DisposableChildHandle {
     await this.beginGeneration(message, false, false, gen);
   }
 
+  /** False once session creation has failed or never happened. */
+  hasSession(): boolean {
+    return this.session !== null || this.sessionCreation !== null;
+  }
+
   hosting(): { residency?: string; driver?: string; cacheExpiresAt?: number; sessionFile?: string; sessionId?: string } | undefined {
     const session = this.session as { hosting?: () => { residency?: string; driver?: string; cacheExpiresAt?: number; sessionFile?: string; sessionId?: string } } | null;
     return session?.hosting?.();

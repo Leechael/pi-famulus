@@ -78,9 +78,12 @@ export function runRecordOf(runId: string, records: readonly AgentChildRecord[])
         turn: prior.turn,
       };
     });
+  return { runId, kind: "tasks", status: runStatusOf(children), createdAt: children[0]?.startedAt ?? 0, children };
+}
+
+/** A run's status from its children's. */
+export function runStatusOf(children: RunRecord["children"]): RunRecord["status"] {
   const statuses = new Set(children.map((c) => c.status));
-  const status = statuses.has("running") || statuses.has("pending")
-    ? "running"
-    : statuses.size === 1 ? (children[0].status as RunRecord["status"]) : "partial";
-  return { runId, kind: "tasks", status, createdAt: children[0]?.startedAt ?? 0, children };
+  if (statuses.has("running") || statuses.has("pending")) return "running";
+  return statuses.size === 1 ? (children[0].status as RunRecord["status"]) : "partial";
 }

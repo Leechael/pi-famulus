@@ -125,7 +125,7 @@ export function namesChild(child: { childId: string; name?: string }, value: str
   return child.childId === value || (!isChildId(value) && child.name === value);
 }
 
-function isChildId(value: string): boolean {
+export function isChildId(value: string): boolean {
   return /^ch_[0-9a-f]{8}$/.test(value);
 }
 
