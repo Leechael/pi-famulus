@@ -450,7 +450,7 @@ fn a_session_file_a_connected_pi_reported_outlives_the_archive_retention() {
     });
     assert!(gone.is_some(), "disconnect was never recorded");
     tick(60_000);
-    assert!(!file.exists(), "expired and no longer open");
+    assert!(file.exists(), "a user's pi opened it: it is claimed");
 }
 
 /// `agent_spawn` of the fake pi with `flags` after the script. The second
@@ -689,4 +689,97 @@ fn a_cold_start_deletes_no_archive_before_the_first_tick() {
     home.wait_timer("gc", 60_000);
     assert!(open.exists());
     assert!(!unused.exists(), "no sweep on the first tick");
+}
+
+fn open_as_parent(home: &Home, session: &str, file: &std::path::Path) -> Conn {
+    let mut pi = home.connect();
+    pi.request_ok(json!({
+        "type": "hello", "client_kind": "extension", "session_id": session,
+        "pi_pid": std::process::id(), "session_file": file,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+    }));
+    pi
+}
+
+fn claimed_set(home: &Home) -> Vec<std::path::PathBuf> {
+    fs::read(home.path.join("claimed-sessions.json"))
+        .ok()
+        .map(|b| serde_json::from_slice(&b).unwrap())
+        .unwrap_or_default()
+}
+
+/// A user may open a child's session long after the daemon forgot the child.
+#[test]
+fn opening_a_child_file_without_a_record_claims_it() {
+    let home = Home::new("hosted-late-claim");
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"subagentSessionRetention":"0s"}"#,
+    )
+    .unwrap();
+    let _daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.wait_timer("gc", 10_000);
+    let old = |path: &std::path::Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{}\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
+    };
+    let archive = home.path.join("agents/sessions");
+    let child = archive.join("2026_ch_0c1a1000.jsonl");
+    let unopened = archive.join("2026_ch_0c1a1001.jsonl");
+    let ordinary = home.path.join("pi/sessions/--w--/2026_0199aaaa.jsonl");
+    for file in [&child, &unopened, &ordinary] {
+        old(file);
+    }
+
+    let mine = open_as_parent(&home, "sess-user", &child);
+    let other = open_as_parent(&home, "sess-plain", &ordinary);
+    assert_eq!(claimed_set(&home), [child.canonicalize().unwrap()]);
+    drop((mine, other));
+    let events = home.path.join("sessions/sess-user/events.jsonl");
+    let gone = poll_until(Duration::from_secs(5), || {
+        fs::read_to_string(&events)
+            .ok()?
+            .contains("session.disconnect")
+            .then_some(())
+    });
+    assert!(gone.is_some(), "disconnect was never recorded");
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+
+    assert!(child.exists(), "a user's file was deleted");
+    assert!(!unopened.exists());
+}
+
+/// A hosted child reports its own session file in every Hello.
+#[test]
+fn a_child_naming_its_own_file_claims_nothing() {
+    let home = Home::new("hosted-own-file");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-own");
+    let file = home.path.join("agents/sessions/2026_ch_0c1a2000.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{}\n").unwrap();
+    spawn_fake(&home, &mut parent, "ch_0c1a2000");
+    let record: Value =
+        serde_json::from_slice(&fs::read(home.path.join("agents/ch_0c1a2000.json")).unwrap())
+            .unwrap();
+
+    let mut child = home.connect();
+    child.request_ok(json!({
+        "type": "hello", "client_kind": "extension", "session_id": "pi-child",
+        "pi_pid": std::process::id(), "session_file": file,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+        "role": "child", "child_id": "ch_0c1a2000", "token": record["token"],
+    }));
+
+    assert!(claimed_set(&home).is_empty());
 }

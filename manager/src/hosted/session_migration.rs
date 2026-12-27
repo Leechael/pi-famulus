@@ -68,6 +68,37 @@ pub(super) fn session_exists(cwd: &str, archive: &Path, session_file: &str) -> b
             .is_some_and(|name| archive.join(name).exists())
 }
 
+/// A directory with the name pi gives a cwd's sessions.
+fn is_per_cwd(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.len() >= 4 && n.starts_with("--") && n.ends_with("--"))
+}
+
+/// Whether `file` is a hosted child's session file: anything in the archive,
+/// or a child's file where the migration looks or a record points.
+pub(super) fn is_child_session(home: &Path, recorded: &[PathBuf], file: &Path) -> bool {
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    if same_dir(dir, &archive_dir(home)) {
+        return true;
+    }
+    if child_id_of(file).is_none() {
+        return false;
+    }
+    let saved: Vec<PathBuf> = fs::read(state_path(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    saved.iter().chain(recorded).any(|known| {
+        same_dir(known, dir)
+            || (is_per_cwd(known)
+                && is_per_cwd(dir)
+                && matches!((known.parent(), dir.parent()), (Some(a), Some(b)) if same_dir(a, b)))
+    })
+}
+
 /// One of pi's session flags in argv: where it sits and what it names.
 struct Flag {
     at: usize,
@@ -248,11 +279,6 @@ impl Migration {
     fn scan(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut roots: HashSet<&Path> = HashSet::new();
-        let is_per_cwd = |dir: &Path| {
-            dir.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() >= 4 && n.starts_with("--") && n.ends_with("--"))
-        };
         for dir in &self.dirs {
             let per_cwd = is_per_cwd(dir);
             match dir.parent().filter(|_| per_cwd) {
@@ -1019,6 +1045,26 @@ mod tests {
         );
         legacy.assert_moved(&sibling);
         legacy.assert_untouched(&elsewhere);
+    }
+
+    /// Records are gone; the directories the migration knows are not.
+    #[test]
+    fn a_users_pi_claims_a_legacy_child_file_it_opens() {
+        let legacy = Legacy::new("late-claim");
+        legacy.child("ch_0000000a");
+        let mine = legacy.file("--w-b--", "2026-01-01_ch_0000000e.jsonl");
+        let other = legacy.file("--w-b--", "2026-01-01_ch_0000000f.jsonl");
+        Migration::discover(&legacy.home);
+        fs::remove_file(legacy.home.join("agents/ch_0000000a.json")).unwrap();
+        let hosted = legacy.load();
+
+        hosted.open_session(7, &mine.to_string_lossy(), Some("user"));
+        hosted.drop_conn(7);
+        let mut migration = Migration::discover(&legacy.home);
+        pass(&mut migration, &hosted);
+
+        legacy.assert_untouched(&mine);
+        legacy.assert_moved(&other);
     }
 
     fn temp(tag: &str) -> PathBuf {

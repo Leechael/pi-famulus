@@ -471,6 +471,7 @@ impl Hosted {
             .insert(conn_id, canonical(Path::new(session_file)));
         if let Some(session_id) = claimant {
             claim_locked(&mut g, conn_id, session_id, session_file);
+            claim_child_file(&mut g, Path::new(session_file));
         }
     }
 
@@ -1723,6 +1724,24 @@ fn child_by_file(g: &Inner, file: &str) -> Option<String> {
         .iter()
         .find(|(f, _)| Path::new(f).file_name() == Some(name) && canonical(Path::new(f)) == real)
         .map(|(_, id)| id.clone())
+}
+
+/// A user's pi opened a child's session file, record or no record: the file
+/// is theirs from now on.
+fn claim_child_file(g: &mut Inner, file: &Path) {
+    let recorded: Vec<PathBuf> = g
+        .agents
+        .values()
+        .filter_map(|a| Path::new(a.session_file.as_deref()?).parent())
+        .map(Path::to_path_buf)
+        .collect();
+    if !session_migration::is_child_session(&g.home, &recorded, file) {
+        return;
+    }
+    g.claims.add(file);
+    if let Err(e) = g.claims.sync() {
+        crate::lifecycle::log_line(&g.home, &format!("claimed sessions not saved: {e}"));
+    }
 }
 
 fn claim_locked(g: &mut Inner, conn_id: u64, session_id: &str, file: &str) -> Option<String> {
