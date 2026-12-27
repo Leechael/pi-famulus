@@ -185,6 +185,39 @@ pub fn session_dir_has_artifacts(dir: &Path) -> bool {
     false
 }
 
+// Here, not `sys::pid_alive`: on Windows that one answers "no" when it cannot
+// look, and a guard before a deletion must not act on a doubt.
+/// Whether `pid` may still be running: anything but "no such process" is
+/// taken to mean it is.
+#[cfg(unix)]
+fn pid_may_be_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 is a pure existence check; it delivers nothing.
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn pid_may_be_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: the handle is checked, used for one query and closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            // ERROR_INVALID_PARAMETER is OpenProcess for a pid that names no
+            // process; access denied and the rest leave the question open.
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let asked = GetExitCodeProcess(process, &mut code);
+        CloseHandle(process);
+        asked == 0 || code == STILL_ACTIVE
+    }
+}
+
 /// Whether the pi named in `<session dir>/owner.json` is still running. A
 /// session with such a pi may be written to without being connected. A pid
 /// that cannot be checked counts as alive; no marker, or one that does not
@@ -200,7 +233,7 @@ pub fn owner_alive(session_dir: &Path) -> bool {
     match owner.map(|o| u32::try_from(o.pid)) {
         None => false,
         // 0 and what does not fit a pid_t would probe something else.
-        Some(Ok(pid)) if pid > 0 && i32::try_from(pid).is_ok() => crate::task::pid_alive(pid),
+        Some(Ok(pid)) if pid > 0 && i32::try_from(pid).is_ok() => pid_may_be_alive(pid),
         Some(_) => true,
     }
 }
