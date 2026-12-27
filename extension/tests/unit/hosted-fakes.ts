@@ -93,6 +93,7 @@ export class FakeHostedManager {
   private connecting: Promise<boolean> | null = null;
   private readonly handlers: Array<(event: Record<string, unknown>) => void> = [];
   private readonly reconnectHandlers: Array<() => void> = [];
+  private readonly helloHandlers: Array<() => void> = [];
 
   constructor(readonly opts: Record<string, unknown> = {}) {
     const state = hostedFakeState();
@@ -108,6 +109,7 @@ export class FakeHostedManager {
         await gate;
       }
       this.connected = true;
+      this.fireHello();
       return true;
     })();
     return this.connecting;
@@ -143,6 +145,14 @@ export class FakeHostedManager {
       const i = this.handlers.indexOf(handler);
       if (i >= 0) this.handlers.splice(i, 1);
     };
+  }
+
+  onHello(handler: () => void): void {
+    this.helloHandlers.push(handler);
+  }
+
+  private fireHello(): void {
+    for (const handler of [...this.helloHandlers]) handler();
   }
 
   onReconnect(handler: () => void): void {
@@ -215,6 +225,7 @@ export class FakeHostedManager {
     this.closeCalls++;
     this.handlers.length = 0;
     this.reconnectHandlers.length = 0;
+    this.helloHandlers.length = 0;
   }
 
   async hostedLookup(query: { sessionId?: string; sessionFile?: string }): Promise<Record<string, unknown> | null> {
@@ -226,6 +237,7 @@ export class FakeHostedManager {
   }
 
   fireReconnect(): void {
+    this.fireHello();
     for (const handler of [...this.reconnectHandlers]) handler();
   }
 

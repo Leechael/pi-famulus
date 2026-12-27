@@ -616,6 +616,21 @@ describe("ManagerClient (integration, fake manager)", () => {
     await expect(client.list()).resolves.toEqual([]);
   }, 10000);
 
+  it("announces every acknowledged hello: first connect and reconnect", async () => {
+    const seen: boolean[] = [];
+    let again!: () => void;
+    const second = new Promise<void>((resolve) => { again = resolve; });
+    client.onHello(() => {
+      seen.push(client.isAvailable());
+      if (seen.length === 2) again();
+    });
+    await client.connect();
+    expect(seen).toEqual([true]);
+    for (const s of fake.sockets) s.destroy();
+    await second;
+    expect(seen).toEqual([true, true]);
+  }, 10000);
+
   it("marks itself unavailable when the manager is unreachable", async () => {
     await fake.close();
     const lone = new ManagerClient({ home, sessionId: "sess-2", managerPath: null });

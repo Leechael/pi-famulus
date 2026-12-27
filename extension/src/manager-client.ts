@@ -430,6 +430,7 @@ export class ManagerClient {
   private helloWaiter: { resolve: () => void; reject: (err: Error) => void } | null = null;
   private eventHandlers = new Set<EventHandler>();
   private reconnectHandlers = new Set<() => void>();
+  private helloHandlers = new Set<() => void>();
   private protocolLevel_ = 0;
   private daemonInfo: { version: string; pid: number } | null = null;
   private state: ClientState = "disconnected";
@@ -517,6 +518,22 @@ export class ManagerClient {
     return () => this.reconnectHandlers.delete(handler);
   }
 
+  /** Fired each time a Hello is acknowledged: the first connect and every reconnect. */
+  onHello(handler: () => void): () => void {
+    this.helloHandlers.add(handler);
+    return () => this.helloHandlers.delete(handler);
+  }
+
+  private announceHello(): void {
+    for (const handler of this.helloHandlers) {
+      try {
+        handler();
+      } catch (err) {
+        this.log(`hello handler error: ${(err as Error).message}`);
+      }
+    }
+  }
+
   /**
    * Connect to the manager, spawning it if necessary (§3.1 flow).
    * Returns true when connected and hello completed.
@@ -532,6 +549,7 @@ export class ManagerClient {
         this.checkStartupOpen();
         this.state = "connected";
         this.lastFailureMessage = "";
+        this.announceHello();
         return true;
       } catch (err) {
         this.state = this.intentionalClose ? "disconnected" : "unavailable";
@@ -850,6 +868,7 @@ export class ManagerClient {
     this.state = "disconnected";
     this.eventHandlers.clear();
     this.reconnectHandlers.clear();
+    this.helloHandlers.clear();
     this.failAllPending(new Error("manager client closed"));
     const socket = this.socket;
     this.socket = null;
@@ -1353,6 +1372,7 @@ export class ManagerClient {
         this.state = "connected";
         this.resendPending();
         this.log("reconnected to pi-famulus");
+        this.announceHello();
         for (const handler of this.reconnectHandlers) {
           try {
             handler();

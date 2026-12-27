@@ -58,6 +58,8 @@ import {
   acknowledgeWake,
 } from "./subagent/agent-records";
 import { TranscriptWriter } from "./subagent/transcript";
+import { finishedAgentRetentionMs, RecordTrimmer } from "./subagent/record-trim";
+import { removeSessionOwner, writeSessionOwner } from "./subagent/session-owner";
 import { FleetWidget } from "./subagent/fleet-widget";
 import { emitWarn, WARN_CODE, writeSessionHealth, type WarnCode } from "./operator-warn";
 import { pruneTaskMeta } from "./task-meta";
@@ -252,6 +254,13 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   let herdrStatus: HerdrStatusReporter | null = null;
   let osc7501: Osc7501StatusReporter | null = null;
   let agentLoader: AgentLoader | null = null;
+  let recordTrimmer: RecordTrimmer | null = null;
+  /** Session this process wrote `owner.json` for. */
+  let ownedSessionId: string | null = null;
+  const releaseSessionOwner = (): void => {
+    if (ownedSessionId !== null) removeSessionOwner(home, ownedSessionId);
+    ownedSessionId = null;
+  };
   /** task_id -> metadata, for notifications and the original manager task start time. */
   const taskMeta = new Map<string, { kind: string; command: string; cwd?: string; startedAt?: number; title?: string; queued?: boolean; nice?: number; endedAt?: number }>();
   /**
@@ -1824,6 +1833,30 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       osc7501?.onRunsChanged(liveChildren);
     });
     startFleetWidget(startCtx);
+    recordTrimmer?.dispose();
+    const trimmer = new RecordTrimmer({
+      home,
+      sessionId,
+      pid: process.pid,
+      now: () => clock.now(),
+      retentionMs: () => finishedAgentRetentionMs(join(home, "config.json")),
+      // `ctx` is null while a reload or teardown is in progress.
+      fenced: () => ctx !== null && client === sessionClient && sessionClient.isAvailable() && !sessionClient.isRebound?.(),
+      inRegistry: (runId) => registry.get(runId) !== undefined,
+      holdsWarm: (childId) => registry.handle(childId)?.hosting?.()?.residency === "warm",
+      daemonHolds: async (childId) => {
+        const found = await sessionClient.hostedLookup({ sessionId: childId });
+        return Boolean(found && (found.residency === "warm" || found.activity === "running" || found.activity === "starting"));
+      },
+      forget: (childId) => transcripts.forget(childId),
+    }, clock);
+    recordTrimmer = trimmer;
+    sessionClient.onHello?.(() => {
+      if (client !== sessionClient) return;
+      writeSessionOwner(home, sessionId, EXTENSION_VERSION, clock.now());
+      ownedSessionId = sessionId;
+      trimmer.start();
+    });
     let sessionRecovery: Promise<void> | null = null;
     const recoverSessionWork = (sid: string, file: string | undefined): Promise<void> => {
       sessionRecovery ??= (async () => {
@@ -1883,6 +1916,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     if (notice) await emitMonitorTeardownNotice(notice.reason, notice.dest);
     compactRecovery.dispose();
     deliverPendingMonitorTerminals(notice?.dest ?? "live");
+    recordTrimmer?.dispose();
+    recordTrimmer = null;
     exitWatchdog.dispose();
     fleetWidget?.dispose();
     fleetWidget = null;
@@ -1911,6 +1946,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         await current.close().catch(() => {});
       }
     }
+    // Last: the directory stays spared while the daemon stops this session's work.
+    releaseSessionOwner();
     ctx = null;
   };
   const runtime: FamulusRuntime = {
@@ -1971,12 +2008,15 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       fleetWidget = null;
       compactRecovery.dispose();
       exitWatchdog.dispose();
+      recordTrimmer?.dispose();
+      recordTrimmer = null;
       notifyCenter = null;
       binding.detach();
       ctx = null;
       const current = client;
       client = null;
       if (current) await current.close().catch(() => {});
+      releaseSessionOwner();
       return;
     }
     if (String((ctx as { mode?: string } | null)?.mode) === "print") {
