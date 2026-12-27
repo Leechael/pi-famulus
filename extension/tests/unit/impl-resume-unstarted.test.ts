@@ -1,9 +1,9 @@
 /** A child that never had a conversation is resumed with its task, or not at all. */
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { headOf, writeAgentChildRecord } from "../../src/subagent/agent-records";
+import { agentRecordPath, headOf, writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { hostedFakeState, resetHostedFakes, startHostedExtension, textOf, until, writeSessionFile } from "./hosted-fakes";
 import "../../src/index";
 
@@ -290,6 +290,27 @@ describe("agent_message send to a child with no live session", () => {
         const spawn = vi.spyOn(ext.manager, "agentSpawn");
         expect(await send(ext, to)).toContain("started a new turn");
         expect(await restartedWith(ext, spawn)).toBe("again");
+      });
+    },
+  );
+});
+
+describe("a call that is going to be rejected", () => {
+  it.each([["resume", "ch_0000f001"], ["steer", "ch_0000f002"]])(
+    "%s without a message starts nothing and leaves the record alone",
+    async (action, childId) => {
+      const sessionId = `sess-reject-${action}`;
+      writeAgentChildRecord(home, {
+        v: 1, kind: "agent", child_id: childId, run_id: `run_${childId}`, session_id: sessionId, name: "old", agent: "worker",
+        status: "failed", started_at: Date.now() - 2000, ended_at: Date.now() - 1000, prompt_head: "work",
+      });
+      const file = agentRecordPath(home, sessionId, childId);
+      const before = readFileSync(file, "utf8");
+      await withExtension(sessionId, async (ext) => {
+        const spawn = vi.spyOn(ext.manager, "agentSpawn");
+        await expect(ext.run({ action, child_id: childId })).rejects.toThrow(`message is required for ${action}`);
+        expect(spawn).not.toHaveBeenCalled();
+        expect(readFileSync(file, "utf8")).toBe(before);
       });
     },
   );

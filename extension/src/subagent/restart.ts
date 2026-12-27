@@ -20,7 +20,7 @@ export async function reviveChild(
   { registry, recoverChild, ...sources }: RestartDeps,
   run: RunRecord,
   childId: string,
-  message: string | undefined,
+  message: string,
 ): Promise<{ prompt?: string; restarted: boolean }> {
   const child = run.children.find((c) => c.childId === childId)!;
   // Held and waiting for a slot: it has a turn coming.
@@ -30,7 +30,7 @@ export async function reviveChild(
   const ended = child.status !== "running" && child.status !== "pending";
   // Composed before recovery: attaching may create the child's session file,
   // and a child whose task is lost must not be started at all.
-  const prompt = message && (restarted || ended)
+  const prompt = restarted || ended
     ? await resumePrompt({ ...sources, heldTask: (id) => registry.taskOf(id) }, child, message)
     : undefined;
   if (restarted) await recoverChild?.(childId);

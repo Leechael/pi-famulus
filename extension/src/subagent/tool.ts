@@ -621,6 +621,12 @@ export function createSubagentTool(
       };
     }
 
+    // Before anything is looked up: a call that is rejected must have no effect.
+    const message = params.message ?? "";
+    if ((action === "resume" || action === "steer") && !message) {
+      throw new Error(`message is required for ${action}`);
+    }
+
     const sources = {
       held: () => registry.list(),
       recordedChildrenNamed: deps.recordedChildrenNamed,
@@ -646,7 +652,7 @@ export function createSubagentTool(
           { registry, recoverChild: deps.recoverChild, unstartedChild: deps.unstartedChild, resolveAgent },
           record,
           childId,
-          params.message,
+          message,
         );
         prompt = revived.prompt;
         if (revived.restarted) record = resolveTarget(sources, { runId: record.runId })?.run ?? record;
@@ -710,11 +716,10 @@ export function createSubagentTool(
     }
 
     if (action === "steer") {
-      if (!params.message) throw new Error("message is required for steer");
       const childId = named ?? soleTarget(action, record);
       const target = record.children.find((c) => c.childId === childId);
       if (target && target.status !== "running" && target.status !== "pending") {
-        const { queuedBehind } = await registry.resumeChild(target.childId, prompt ?? params.message);
+        const { queuedBehind } = await registry.resumeChild(target.childId, prompt ?? message);
         armResumeWake(target.childId);
         return {
           content: [{
@@ -730,9 +735,9 @@ export function createSubagentTool(
         };
       }
       const handle = resolveSingleActiveChild(registry, record, childId, "steer");
-      await handle.steer(params.message);
+      await handle.steer(message);
       return {
-        content: [{ type: "text", text: `Steered subagent in run ${record.runId}: delivered "${params.message}".` }],
+        content: [{ type: "text", text: `Steered subagent in run ${record.runId}: delivered "${message}".` }],
         details: { run_id: record.runId },
       };
     }
@@ -765,14 +770,13 @@ export function createSubagentTool(
     }
 
     // resume
-    if (!params.message) throw new Error("message is required for resume");
     const child = resolveSingleTerminalChild(record, named);
     // A resume is a new turn with its own soft budget: timeout_ms when given,
     // else the child's spawn budget (the runner's default). Returns once the
     // request is accepted; it never waits for an admission slot.
     const { queuedBehind } = await registry.resumeChild(
       child.childId,
-      prompt ?? params.message,
+      prompt ?? message,
       params.timeout_ms === undefined ? {} : { timeoutMs: clampTimeout(params.timeout_ms, deps.defaultTimeoutMs) },
     );
     // Resume is asynchronous. If siblings are still running, hand this child
