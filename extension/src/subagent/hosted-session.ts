@@ -305,6 +305,8 @@ class HostedRpcSession implements ChildSessionAdapter {
   /** Re-creating an evicted child failed; cleared when a later attempt works. */
   private lost = false;
   private gone = false;
+  /** Counts hosting reports, so a slow reply cannot overwrite a newer one. */
+  private stateReports = 0;
   private recreating: Promise<void> | null = null;
 
   constructor(
@@ -389,6 +391,7 @@ class HostedRpcSession implements ChildSessionAdapter {
     this.recreating ??= (async () => {
       try {
         const spawned = await this.spawn(this.hostingView.sessionFile);
+        this.stateReports++;
         this.lost = false;
         this.gone = false;
         this.streaming = false;
@@ -426,15 +429,16 @@ class HostedRpcSession implements ChildSessionAdapter {
   }
 
   async park(): Promise<void> {
+    const reported = this.stateReports;
     try {
       await this.client.agentPark(this.childId);
     } catch (err) {
       if (!isUnknownChild(err)) throw err;
       // Evicted: there is no process to park. The next input re-creates it.
-      this.hostingView.residency = "none";
+      if (this.stateReports === reported) this.hostingView.residency = "none";
       return;
     }
-    this.hostingView.residency = "parked";
+    if (this.stateReports === reported) this.hostingView.residency = "parked";
   }
 
   async waitForIdle(): Promise<void> {
@@ -554,6 +558,7 @@ class HostedRpcSession implements ChildSessionAdapter {
   private onManagerEvent(event: ManagerEvent & Record<string, unknown>): void {
     if (event.child_id !== this.childId) return;
     if (event.event === "agent_state") {
+      this.stateReports++;
       this.hostingView = {
         residency: String(event.residency ?? this.hostingView.residency),
         activity: String(event.activity ?? this.hostingView.activity),
