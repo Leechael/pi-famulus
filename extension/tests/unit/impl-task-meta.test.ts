@@ -7,6 +7,19 @@ import { WORK_RETAIN_MS } from "../../src/work-index";
 import { resetHostedFakes, settleAsync, startHostedExtension } from "./hosted-fakes";
 import "../../src/index";
 
+/** The extension's own metadata map, as the prune is given it. */
+let pruned: ReadonlyMap<string, { endedAt?: number }> | undefined;
+vi.mock("../../src/task-meta", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/task-meta")>();
+  return {
+    ...actual,
+    pruneTaskMeta: (...args: Parameters<typeof actual.pruneTaskMeta>) => {
+      pruned = args[0];
+      actual.pruneTaskMeta(...args);
+    },
+  };
+});
+
 vi.mock("../../src/manager-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/manager-client")>();
   const { FakeHostedManager } = await import("./hosted-fakes");
@@ -85,6 +98,31 @@ describe("finished foreground commands and task_list", () => {
       const wakes = () => ext.pi.sent.map((sent) => sent.message.content ?? "").join("\n");
       await vi.waitFor(() => expect(wakes()).toContain("listed sh_unseen"));
       expect(wakes()).not.toContain("listed sh_0");
+    } finally {
+      await ext.shutdown();
+      resetHostedFakes();
+    }
+  });
+});
+
+describe("finished commands the parent will not be woken for", () => {
+  it("leave no metadata the prune cannot drop", async () => {
+    const ext = await startHostedExtension({ sessionId: "sess-skipped", cwd: home });
+    try {
+      await settleAsync();
+      const skipped = {
+        task_id: "sh_skipped", session_id: "sess-skipped", kind: "shell", command: "old", status: "killed",
+        end_reason: "manager-shutdown", started_at: Date.now() - 5, ended_at: Date.now(),
+      };
+      ext.manager.list = async () => [skipped];
+      await ext.pi.tool("task_list").execute("list", {}, undefined, undefined, ext.ctx);
+      await settleAsync();
+      // Any unwaited exit runs the prune.
+      ext.manager.emit({ event: "task_exited", task_id: "sh_other", exit_code: 0 });
+      expect(pruned).toBeDefined();
+      const entry = pruned!.get("sh_skipped");
+      expect(entry === undefined || entry.endedAt !== undefined).toBe(true);
+      expect(ext.pi.sent.map((sent) => sent.message.content ?? "").join("\n")).not.toContain("sh_skipped");
     } finally {
       await ext.shutdown();
       resetHostedFakes();

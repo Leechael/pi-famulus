@@ -387,6 +387,15 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       if (task.script_lease) continue;
       if (sid && task.session_id && task.session_id !== sid) continue;
       if (workIndex.get(task.task_id) || taskMeta.has(task.task_id)) continue;
+      const running = task.status === "running";
+      // A finished command that wakes nobody keeps no metadata: an entry without an end is never pruned.
+      if (!running) {
+        if (!recoverPreviousProcess) continue;
+        if (task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash") continue;
+        if (task.ended_at != null && now - task.ended_at > WORK_RETAIN_MS) continue;
+        if (task.status !== "completed" && task.status !== "failed" && task.status !== "killed") continue;
+        if (noticed.has(task.task_id)) continue;
+      }
       const startedAt = task.started_at ?? now;
       taskMeta.set(task.task_id, {
         kind: "shell",
@@ -396,17 +405,11 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         queued: task.queued === true,
         ...(typeof task.nice === "number" ? { nice: task.nice } : {}),
       });
-      if (task.status === "running") {
-        upsertBackgroundTask(task.task_id, startedAt);
+      upsertBackgroundTask(task.task_id, startedAt);
+      if (running) {
         markNotifyOnExit(task.task_id);
         continue;
       }
-      if (!recoverPreviousProcess) continue;
-      if (task.end_reason === "manager-shutdown" || task.end_reason === "manager-crash") continue;
-      if (task.ended_at != null && now - task.ended_at > WORK_RETAIN_MS) continue;
-      if (task.status !== "completed" && task.status !== "failed" && task.status !== "killed") continue;
-      if (noticed.has(task.task_id)) continue;
-      upsertBackgroundTask(task.task_id, startedAt);
       deliverExit(task.task_id, exitEventFromRecord(task));
     }
   };
