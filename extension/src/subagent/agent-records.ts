@@ -284,8 +284,24 @@ export function loadAgentChildRecords(
   return out;
 }
 
-/** One child by id or name, across every session under home. */
-export function findAgentChildRecord(home: string, childIdOrName: string): AgentChildRecord | undefined {
+/** One child by id or name; checks `preferredSessionId` first to avoid scanning every session dir. */
+export function findAgentChildRecord(
+  home: string,
+  childIdOrName: string,
+  preferredSessionId?: string,
+): AgentChildRecord | undefined {
+  if (preferredSessionId) {
+    const local = loadAgentChildRecords(home, {
+      sessionId: preferredSessionId,
+      includeTerminal: true,
+    });
+    const byId = local.find((rec) => rec.child_id === childIdOrName);
+    if (byId) return byId;
+    const named = local.filter((rec) => rec.name === childIdOrName);
+    if (named.length > 0) {
+      return named.reduce((best, rec) => (rec.started_at >= best.started_at ? rec : best));
+    }
+  }
   const recs = loadAgentChildRecords(home, { includeTerminal: true });
   const byId = recs.find((rec) => rec.child_id === childIdOrName);
   if (byId) return byId;

@@ -152,5 +152,6 @@ export class Mailbox {
       waiter.resolve(DECISION_TIMEOUT_MESSAGE);
     }
     this.waiters.clear();
+    this.rings.clear();
   }
 }

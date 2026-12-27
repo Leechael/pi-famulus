@@ -673,7 +673,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const childId = typeof extra.child_id === "string" ? extra.child_id : undefined;
     if (childId) {
       workIndex.patch(childId, { reconcileError: rec.message, reconcileCode: rec.code });
-      const existing = findAgentChildRecord(home, childId);
+      const existing = findAgentChildRecord(home, childId, sid || undefined);
       if (existing) {
         writeAgentChildRecord(home, {
           ...existing,
@@ -940,7 +940,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       onTerminalWake: (run) => {
         const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? "";
         for (const child of run.children) {
-          const rec = findAgentChildRecord(home, child.childId);
+          const rec = findAgentChildRecord(home, child.childId, sid || undefined);
           if (!rec || (sid && rec.session_id !== sid)) continue;
           writeAgentChildRecord(home, { ...rec, wake_due: true });
         }
@@ -953,7 +953,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         const run = subagentRegistry?.get(info.runId);
         for (const child of run?.children ?? []) {
           workIndex.patch(child.childId, { reconcileError: rec.message, reconcileCode: rec.code });
-          const existing = findAgentChildRecord(home, child.childId);
+          const existing = findAgentChildRecord(home, child.childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
           if (existing) {
             writeAgentChildRecord(home, {
               ...existing,
@@ -979,7 +979,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       recoverChild: async (childId) => {
         const registry = subagentRegistry;
         if (!registry) return undefined;
-        const rec = findAgentChildRecord(home, childId);
+        const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
         if (!rec) return undefined;
         if (registry.handle(rec.child_id)) {
           return registry.get(rec.run_id);
@@ -1463,6 +1463,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           orphanedRunningMonitors.delete(event.task_id);
           patchExited(event.task_id, event);
           const meta = taskMeta.get(event.task_id);
+          taskMeta.delete(event.task_id);
           const description = meta?.title || meta?.command || event.command || event.task_id;
           const status = event.end_reason === "timeout"
             ? "timeout"
@@ -1491,11 +1492,22 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         }
         // A known monitor closes (and patches the index via onExited); an
         // unknown id is buffered in case a monitor start is about to claim it.
-        if (monitorRegistry?.handleExit(event.task_id, event)) return;
+        if (monitorRegistry?.handleExit(event.task_id, event)) {
+          taskMeta.delete(event.task_id);
+          return;
+        }
         patchExited(event.task_id, event);
         // Exit may share a socket read with wait done:false, before bash marks
         // the id. Stash and fire on the late mark. Sync waits never mark.
-        if (exitGate.onExit(event.task_id, event, false) !== "notify") return;
+        if (exitGate.onExit(event.task_id, event, false) !== "notify") {
+          // Prune bounded taskMeta for non-backgrounded tasks once size grows
+          // (keeps recent entries briefly in case of a late markNotifyOnExit).
+          if (taskMeta.size > 512) {
+            const oldest = taskMeta.keys().next().value;
+            if (oldest !== undefined && !notifyOnExit.has(oldest)) taskMeta.delete(oldest);
+          }
+          return;
+        }
         deliverExit(event.task_id, event);
       }
     });

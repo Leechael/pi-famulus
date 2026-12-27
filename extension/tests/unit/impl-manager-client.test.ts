@@ -463,6 +463,13 @@ describe("ManagerClient (integration, fake manager)", () => {
     });
   });
 
+  it("sends include_sessions: false when requested on status()", async () => {
+    await client.connect();
+    await client.status({ includeSessions: false });
+    const req = fake.received.find((m) => m.type === "status");
+    expect(req).toMatchObject({ type: "status", include_sessions: false });
+  });
+
   it("dispatches server-pushed events to onEvent handlers", async () => {
     await client.connect();
     const events: ManagerEvent[] = [];

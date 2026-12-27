@@ -259,8 +259,16 @@ export interface LastUpgrade {
   trigger: string;
 }
 
+export interface SessionCounts {
+  connected: number;
+  disconnected: number;
+  total: number;
+}
+
 export interface ManagerStatusResponse {
   sessions: SessionInfo[];
+  session_counts?: SessionCounts;
+  sessions_truncated?: boolean;
   generation?: number;
   last_upgrade?: LastUpgrade | null;
   /** The messaging bridge's mesh state; absent from older managers. */
@@ -337,6 +345,9 @@ class FrameDecoder {
 
 function encodeFrame(message: Record<string, unknown>): Buffer {
   const payload = Buffer.from(JSON.stringify(message), "utf8");
+  if (payload.length > MAX_FRAME_BYTES) {
+    throw new Error(`pi-famulus outbound frame too large: ${payload.length} bytes`);
+  }
   const header = Buffer.alloc(4);
   header.writeUInt32BE(payload.length, 0);
   return Buffer.concat([header, payload]);
@@ -784,10 +795,17 @@ export class ManagerClient {
   }
 
   /** Daemon status, including optional in-place upgrade metadata. */
-  async status(): Promise<ManagerStatusResponse> {
-    const res = await this.request({ type: "status" });
+  async status(opts?: { includeSessions?: boolean; includeDisconnected?: boolean }): Promise<ManagerStatusResponse> {
+    const req: Record<string, unknown> = { type: "status" };
+    if (opts?.includeSessions !== undefined) req.include_sessions = opts.includeSessions;
+    if (opts?.includeDisconnected !== undefined) req.include_disconnected = opts.includeDisconnected;
+    const res = await this.request(req);
     return {
       sessions: (res.sessions as SessionInfo[] | undefined) ?? [],
+      ...(res.session_counts && typeof res.session_counts === "object"
+        ? { session_counts: res.session_counts as SessionCounts }
+        : {}),
+      ...(res.sessions_truncated === true ? { sessions_truncated: true } : {}),
       ...(typeof res.generation === "number" ? { generation: res.generation } : {}),
       ...(res.last_upgrade && typeof res.last_upgrade === "object"
         ? { last_upgrade: res.last_upgrade as LastUpgrade }

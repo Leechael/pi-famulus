@@ -405,11 +405,17 @@ class HostedRpcSession implements ChildSessionAdapter {
     // Content bookkeeping belongs only to work the parent is supervising: a
     // late record from a drained generation must not rewrite this turn.
     const owned = this.streaming || this.activeTurn?.sawStart === true;
+    const pushTurn = (role: string, text: string) => {
+      this.turns.push({ role, text });
+      if (this.turns.length > 200) {
+        this.turns.splice(0, this.turns.length - 200);
+      }
+    };
     if (owned && type === "message_end" && record.message?.role === "assistant") {
       const text = (record.message.content ?? []).map((part) => part.text ?? "").join("");
       if (text) {
         this.lastText = text;
-        this.turns.push({ role: "assistant", text });
+        pushTurn("assistant", text);
       }
       const stopReason = record.message.stopReason;
       if (stopReason === "error" || stopReason === "aborted") {
@@ -418,7 +424,7 @@ class HostedRpcSession implements ChildSessionAdapter {
           ...(record.message.errorMessage ? { errorMessage: record.message.errorMessage } : {}),
         };
         if (record.message.errorMessage) {
-          this.turns.push({ role: "assistant error", text: record.message.errorMessage });
+          pushTurn("assistant error", record.message.errorMessage);
         }
       } else {
         this.lastFailure = undefined;
@@ -433,15 +439,12 @@ class HostedRpcSession implements ChildSessionAdapter {
     }
     if (owned && type === "message_end" && record.message?.role === "user") {
       const text = (record.message.content ?? []).map((part) => part.text ?? "").join("");
-      if (text) this.turns.push({ role: "user", text });
+      if (text) pushTurn("user", text);
     }
     if (owned && type === "tool_execution_end") {
       const name = record.toolName ?? "tool";
       const text = record.args === undefined ? name : `${name} ${JSON.stringify(record.args)}`;
-      this.turns.push({
-        role: record.isError ? `tool ${name} error` : `tool ${name}`,
-        text,
-      });
+      pushTurn(record.isError ? `tool ${name} error` : `tool ${name}`, text);
     }
     const adapted: ChildSessionEvent = {
       type,

@@ -98,7 +98,7 @@ async function readMessaging(client: ManagerClient): Promise<MessagingStatus | n
     timer = setTimeout(() => resolve(null), STATUS_TIMEOUT_MS);
   });
   try {
-    const status = client.status().then((s) => s.messaging ?? null, () => null);
+    const status = client.status({ includeSessions: false }).then((s) => s.messaging ?? null, () => null);
     return await Promise.race([status, timeout]);
   } finally {
     clearTimeout(timer);

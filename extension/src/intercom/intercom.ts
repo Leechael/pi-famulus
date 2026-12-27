@@ -311,7 +311,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     const expectedEpoch = epoch;
     statusCheckEpoch = expectedEpoch;
     try {
-      const { messaging } = await client.status();
+      const { messaging } = await client.status({ includeSessions: false });
       if (stopped || epoch !== expectedEpoch || !lastCtx || !useContext(lastCtx)) return;
       if (messaging && (messaging.error || messaging.state === "unavailable")) {
         setMessagingFooter(messagingFooter(messaging));
