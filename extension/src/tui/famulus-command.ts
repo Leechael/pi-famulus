@@ -3,10 +3,14 @@
  * whether messaging reaches its mesh, and the settings pages.
  */
 import { execFile } from "node:child_process";
+import { dirname } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { ManagerError, type ManagerClient, type MessagingStatus, type NetworkStatusOk } from "../manager-client";
 import { SETTINGS_SECTIONS, listTheme, sectionPage } from "./famulus-settings";
+import { collectStorageReport } from "../storage-report";
+import { defaultSessionRoot } from "../subagent/hosted-session";
+import { sessionRetentionText, storagePage, type StorageSource } from "./storage-page";
 import { loadPiTui, truncateToWidth, wrapTextWithAnsi } from "./pi-tui-load";
 
 export interface FamulusCommandDeps {
@@ -20,6 +24,25 @@ export interface FamulusCommandDeps {
   messagingEnabled?: boolean;
   /** `<binary> --version`; null when it cannot be run. */
   binaryVersion?: (path: string) => Promise<string | null>;
+  /** pi's agent dir; defaults to pi.getAgentDir(). */
+  getAgentDir?: () => string;
+}
+
+/** What the Storage page scans. The famulus home is the config file's directory. */
+function storageSource(ctx: ExtensionCommandContext, deps: FamulusCommandDeps): StorageSource {
+  const home = dirname(deps.configPath);
+  const legacyDir = defaultSessionRoot(
+    ctx.cwd ?? process.cwd(),
+    deps.getAgentDir?.() ?? getAgentDir(),
+    process.env.PI_CODING_AGENT_SESSION_DIR,
+    ctx.isProjectTrusted?.() === true,
+  );
+  return {
+    home,
+    legacyDir,
+    retention: sessionRetentionText(deps.configPath),
+    collect: (signal) => collectStorageReport(home, legacyDir, { signal }),
+  };
 }
 
 export interface FamulusInfo {
@@ -164,6 +187,7 @@ function showOverview(
   ctx: ExtensionCommandContext,
   info: FamulusInfo,
   configPath: string,
+  storage: () => StorageSource,
 ): Promise<OverviewChoice> {
   const piTui = loadPiTui();
   if (!piTui) {
@@ -189,6 +213,13 @@ function showOverview(
         currentValue: "›",
         submenu: (_current: string, close: (value?: string) => void) => sectionPage(deps, section, () => close()),
       })),
+      {
+        id: "storage",
+        label: "Storage",
+        description: "Size of the stores under the famulus home",
+        currentValue: "›",
+        submenu: (_current: string, close: (value?: string) => void) => storagePage(deps, storage(), () => close()),
+      },
       ...(canReconnect(info.messaging) ? [{
         id: "reconnect",
         label: "Reconnect messaging now",
@@ -243,7 +274,7 @@ export function registerFamulusCommand(pi: ExtensionAPI, deps: FamulusCommandDep
         return;
       }
       while (true) {
-        const action = await showOverview(ctx, await collectFamulusInfo(deps), deps.configPath);
+        const action = await showOverview(ctx, await collectFamulusInfo(deps), deps.configPath, () => storageSource(ctx, deps));
         if (action === "reconnect") {
           const outcome = await requestMessagingReconnect(deps.getClient());
           ctx.ui.notify(outcome.text, outcome.error ? "error" : "info");

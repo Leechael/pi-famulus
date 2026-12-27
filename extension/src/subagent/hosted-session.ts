@@ -82,18 +82,28 @@ function sessionDirSetting(settingsFile: string): string | undefined {
   }
 }
 
-/**
- * The child's session file where a pi started without `--session-dir` keeps it:
- * PI_CODING_AGENT_SESSION_DIR, else the `sessionDir` setting, else the per-cwd
- * directory under the agent dir. Read-only, and pi's own helper for the last
- * one is not used because it creates the directory.
- */
-function findDefaultSessionFile(childId: string, cwd: string, agentDir: string, envDir: string | undefined, trusted: boolean): string | undefined {
+/** PI_CODING_AGENT_SESSION_DIR, else the `sessionDir` setting; undefined when pi uses its per-cwd default. */
+function configuredSessionDir(cwd: string, agentDir: string, envDir: string | undefined, trusted: boolean): string | undefined {
   const configured =
     envDir ||
     (trusted ? sessionDirSetting(join(cwd, CONFIG_DIR_NAME, "settings.json")) : undefined) ||
     sessionDirSetting(join(agentDir, "settings.json"));
-  if (configured) return sessionFileIn(resolve(cwd, configured.replace(/^~(?=$|[/\\])/, homedir())), childId);
+  return configured ? resolve(cwd, configured.replace(/^~(?=$|[/\\])/, homedir())) : undefined;
+}
+
+/** Where pi started without `--session-dir` puts sessions: one flat directory, or per-cwd directories under it. */
+export function defaultSessionRoot(cwd: string, agentDir: string, envDir: string | undefined, trusted: boolean): string {
+  return configuredSessionDir(cwd, agentDir, envDir, trusted) ?? join(agentDir, "sessions");
+}
+
+/**
+ * The child's session file where a pi started without `--session-dir` keeps it.
+ * Read-only, and pi's own helper for the per-cwd directory is not used because
+ * it creates the directory.
+ */
+function findDefaultSessionFile(childId: string, cwd: string, agentDir: string, envDir: string | undefined, trusted: boolean): string | undefined {
+  const configured = configuredSessionDir(cwd, agentDir, envDir, trusted);
+  if (configured) return sessionFileIn(configured, childId);
   // The child sees its cwd with symlinks resolved.
   let real = cwd;
   try {

@@ -97,6 +97,20 @@ function openMessagingMcpToken(screen: Component) {
   expect(screen.render(160).join("\n")).toContain("messaging.mcpToken");
 }
 
+describe("/famulus storage page", () => {
+  it("opens from the menu, shows the scan of the config file's home, and returns on esc", async () => {
+    const config = freshConfig('{"subagentSessionRetention":"14d"}');
+    await runInteractive(config, async (screen) => {
+      press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      await vi.waitFor(() => expect(screen.render(120).join("\n")).toContain("Home total"));
+      expect(screen.render(120).join("\n")).toContain("retention 14d");
+      press(screen, KEY.esc);
+      expect(screen.render(120).join("\n")).not.toContain("Home total");
+      press(screen, KEY.esc);
+    });
+  });
+});
+
 describe("/famulus status", () => {
   it("shows the binary path and version, the running manager, messaging, and the extension version", async () => {
     const info = await collectFamulusInfo({
@@ -431,7 +445,7 @@ describe("/famulus messaging status and reconnect", () => {
     const screens: string[] = [];
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
       screens.push(screen.render(120).join("\n"));
-      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // past Storage
       else press(screen, KEY.esc);
     }, { messaging: () => active(peers), messagingReconnect: reconnect });
     expect(reconnect).toHaveBeenCalledOnce();
@@ -446,7 +460,7 @@ describe("/famulus messaging status and reconnect", () => {
     [new ManagerError("E_BAD_REQUEST", "messaging is disabled"), "messaging is disabled"],
   ])("reports a failed reconnect as an error (%#)", async (error, text) => {
     const { notify } = await runInteractive(freshConfig(), (screen, round) => {
-      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter);
+      if (round === 0) press(screen, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.down, KEY.enter); // past Storage
       else press(screen, KEY.esc);
     }, { messaging: active(), messagingReconnect: async () => { throw error; } });
     expect(notify).toHaveBeenCalledWith(expect.stringContaining(text), "error");
