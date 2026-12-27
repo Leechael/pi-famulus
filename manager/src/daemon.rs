@@ -2007,6 +2007,7 @@ async fn run_agent_gc(
                 &home_sweep,
                 &keep_ids,
                 parked_retention_ms,
+                crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
                 crate::gc::MAX_PARKED_AGENTS,
                 ids_at,
             );
@@ -6663,6 +6664,113 @@ mod tests {
         assert!(parked.exists(), "resumable child lost its session");
         assert!(!orphan.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A parked control record on disk, last written a minute ago.
+    fn parked_record(home: &std::path::Path, id: &str, parent: &str, idle_since: u64) {
+        let path = home.join(format!("agents/{id}.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let record = serde_json::json!({
+            "child_id": id, "parent_session": parent, "run_id": "r1", "name": "n",
+            "token": "t", "argv": ["pi"], "cwd": "/tmp", "env": {},
+            "residency": "parked", "activity": "idle", "driver": "parent",
+            "session_file": null, "pi_session_id": null, "cache_expires_at": null,
+            "last_text": "", "idle_since": idle_since,
+        });
+        std::fs::write(&path, record.to_string()).unwrap();
+        set_age(&path, 60_000);
+    }
+
+    fn set_age(path: &std::path::Path, age_ms: u64) {
+        let at = std::time::SystemTime::now() - Duration::from_millis(age_ms);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    fn gc_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "pi-famulus-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn daemon_over(home: &std::path::Path) -> Shared {
+        Arc::new(Mutex::new(DaemonState::new(
+            home.to_path_buf(),
+            Registry::new(home.to_path_buf()),
+            false,
+        )))
+    }
+
+    fn record_ids(home: &std::path::Path) -> Vec<String> {
+        let mut ids: Vec<String> = std::fs::read_dir(home.join("agents"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().unwrap();
+                name.strip_suffix(".json").map(str::to_string)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Start a daemon over `records` (id, parent, idle order) and run one
+    /// agent GC tick. Returns the ids left on disk, which must be what is
+    /// in memory too.
+    async fn ids_after_a_tick(tag: &str, records: &[(String, String, u64)]) -> Vec<String> {
+        let home = gc_home(tag);
+        let base = now_ms() - 3_600_000;
+        for (id, parent, order) in records {
+            parked_record(&home, id, parent, base + order);
+        }
+        let state = daemon_over(&home);
+        let day = 86_400_000;
+        run_agent_gc(&state, day, day, 60 * day).await;
+        let left = record_ids(&home);
+        let mut loaded: Vec<String> = state.lock().unwrap().hosted.all_ids().into_iter().collect();
+        loaded.sort();
+        assert_eq!(loaded, left, "memory and disk must hold the same records");
+        let _ = std::fs::remove_dir_all(&home);
+        left
+    }
+
+    #[tokio::test]
+    async fn a_restart_holds_one_parent_to_its_cap_on_disk() {
+        let records: Vec<_> = (0..512u64)
+            .map(|i| (format!("ch_{i:04}"), "p".to_string(), i))
+            .collect();
+        let newest: Vec<String> = (448..512).map(|i| format!("ch_{i:04}")).collect();
+        assert_eq!(ids_after_a_tick("cap-one", &records).await, newest);
+    }
+
+    /// Eight parents at 64 each are within the per-parent cap; the global cap
+    /// keeps the newest 256, which is each parent's newest 32.
+    #[tokio::test]
+    async fn a_restart_holds_eight_parents_to_the_global_cap() {
+        let records: Vec<_> = (0..512u64)
+            .map(|i| (format!("ch_{i:04}"), format!("p{}", i % 8), i))
+            .collect();
+        let newest: Vec<String> = (256..512).map(|i| format!("ch_{i:04}")).collect();
+        assert_eq!(ids_after_a_tick("cap-eight", &records).await, newest);
+    }
+
+    #[tokio::test]
+    async fn a_parent_over_its_cap_loses_its_own_records_below_the_global_cap() {
+        let records: Vec<_> = (0..150u64)
+            .map(|i| {
+                let parent = if i < 50 { "quiet" } else { "busy" };
+                (format!("ch_{i:04}"), parent.to_string(), i)
+            })
+            .collect();
+        let kept: Vec<String> = (0..50)
+            .chain(86..150)
+            .map(|i| format!("ch_{i:04}"))
+            .collect();
+        assert_eq!(ids_after_a_tick("cap-mixed", &records).await, kept);
     }
 
     /// Past the cap, memory drops the disconnected sessions longest unseen.

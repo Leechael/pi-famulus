@@ -13,7 +13,7 @@
 //! it ended, so a pi session left open for days does not keep every
 //! command's output. A task whose process group still lingers is kept.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -303,29 +303,71 @@ const ORPHAN_PROMPT_GRACE_MS: u64 = 10 * 60 * 1000;
 /// room to spare.
 const MTIME_SLACK_MS: u64 = 2_000;
 
-/// When a control record's agent went idle: its persisted `idle_since`, else
-/// the file's mtime (records written before the field existed).
-pub fn record_idle_since(path: &Path, mtime: u64) -> u64 {
-    #[derive(serde::Deserialize)]
-    struct Stamp {
-        idle_since: Option<u64>,
-    }
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Stamp>(&b).ok())
-        .and_then(|s| s.idle_since)
-        .unwrap_or(mtime)
+/// A parked agent as the caps see it.
+pub struct ParkedStamp {
+    pub idle_since: u64,
+    pub child_id: String,
+    /// `None` for a record that cannot be read: only the global cap applies.
+    pub parent: Option<String>,
+    /// Stays whatever the caps say, but counts toward them.
+    pub held: bool,
 }
 
-/// Sweep `<home>/agents/*.json` files not in `keep_ids` that are older
-/// than `retention_ms`, then the oldest beyond what `max_parked` leaves after the
-/// `keep_ids` records. Age is `record_idle_since`. `now` is when `keep_ids` was
-/// taken: the cap never removes a record written since. Returns the
-/// removed child IDs.
+/// The one selection behind the parked caps, for memory and disk alike: the
+/// ids to remove, oldest `idle_since` first, taking each parent down to
+/// `max_per_parent` and then all down to `max_total`.
+pub fn over_parked_caps(
+    mut records: Vec<ParkedStamp>,
+    max_per_parent: usize,
+    max_total: usize,
+) -> Vec<String> {
+    records.sort_by(|a, b| {
+        (a.idle_since, &a.child_id, &a.parent).cmp(&(b.idle_since, &b.child_id, &b.parent))
+    });
+    let mut per_parent: HashMap<String, usize> = HashMap::new();
+    for parent in records.iter().filter_map(|r| r.parent.as_ref()) {
+        *per_parent.entry(parent.clone()).or_default() += 1;
+    }
+    let mut over: Vec<String> = Vec::new();
+    records.retain(|r| {
+        let Some(count) = r.parent.as_ref().and_then(|p| per_parent.get_mut(p)) else {
+            return true;
+        };
+        let evict = *count > max_per_parent && !r.held;
+        if evict {
+            *count -= 1;
+            over.push(r.child_id.clone());
+        }
+        !evict
+    });
+    let excess = records.len().saturating_sub(max_total);
+    over.extend(
+        records
+            .into_iter()
+            .filter(|r| !r.held)
+            .take(excess)
+            .map(|r| r.child_id),
+    );
+    over
+}
+
+/// What GC reads of a control record on disk.
+#[derive(Default, serde::Deserialize)]
+struct RecordStamp {
+    idle_since: Option<u64>,
+    parent_session: Option<String>,
+}
+
+/// Sweep `<home>/agents/*.json` files: those not in `keep_ids` older than
+/// `retention_ms`, then whatever [`over_parked_caps`] selects among all records
+/// on disk, loaded or not. A record's age is its persisted `idle_since`, else
+/// its mtime. Records in `keep_ids` stay. `now` is when `keep_ids` was taken:
+/// neither rule removes a record written since. Returns the removed child IDs.
 pub fn sweep_agents_disk_at(
     home: &Path,
     keep_ids: &HashSet<String>,
     retention_ms: u64,
+    max_per_parent: usize,
     max_parked: usize,
     now: u64,
 ) -> Vec<String> {
@@ -333,9 +375,8 @@ pub fn sweep_agents_disk_at(
     let Ok(rd) = fs::read_dir(home.join("agents")) else {
         return removed;
     };
-    let mut kept: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
-    // Records that stay whatever the cap says; they use up its allowance.
-    let mut held = 0usize;
+    let mut records = Vec::new();
+    let mut paths: HashMap<String, PathBuf> = HashMap::new();
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -347,10 +388,6 @@ pub fn sweep_agents_disk_at(
         if stem.starts_with('.') {
             continue;
         }
-        if keep_ids.contains(stem) {
-            held += 1;
-            continue;
-        }
         let mtime = entry
             .metadata()
             .ok()
@@ -358,25 +395,31 @@ pub fn sweep_agents_disk_at(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let idle_since = record_idle_since(&path, mtime);
-        if idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms {
+        let stamp: RecordStamp = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let idle_since = stamp.idle_since.unwrap_or(mtime);
+        // Before retention: a child spawned during this sweep is not in
+        // `keep_ids` yet, and its record is as old as its `idle_since` says.
+        let held = keep_ids.contains(stem) || mtime.saturating_add(MTIME_SLACK_MS) > now;
+        if !held && idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms {
             if fs::remove_file(&path).is_ok() {
                 removed.push(stem.to_string());
             }
-        } else if mtime.saturating_add(MTIME_SLACK_MS) > now {
-            held += 1;
-        } else {
-            kept.push((idle_since, stem.to_string(), path));
+            continue;
         }
+        records.push(ParkedStamp {
+            idle_since,
+            child_id: stem.to_string(),
+            parent: stamp.parent_session,
+            held,
+        });
+        paths.insert(stem.to_string(), path);
     }
-    let allowance = max_parked.saturating_sub(held);
-    if kept.len() > allowance {
-        kept.sort_by_key(|(ts, _, _)| *ts);
-        let excess = kept.len() - allowance;
-        for (_, id, path) in kept.into_iter().take(excess) {
-            if fs::remove_file(&path).is_ok() {
-                removed.push(id);
-            }
+    for id in over_parked_caps(records, max_per_parent, max_parked) {
+        if paths.get(&id).is_some_and(|p| fs::remove_file(p).is_ok()) {
+            removed.push(id);
         }
     }
     // Remove prompt files matching removed agents, plus any orphaned prompt
@@ -441,7 +484,6 @@ pub fn sweep_session_agents_at(
     global_cap: usize,
     now: u64,
 ) -> Vec<String> {
-    use std::collections::HashMap;
     let mut removed = Vec::new();
     let Ok(sessions) = fs::read_dir(home.join("sessions")) else {
         return removed;
@@ -743,13 +785,37 @@ mod tests {
         let now = now_ms();
         // Cap=1 evicts 2 of the 3 non-kept agent files while preserving ch_keep.
         // The kept record counts against the cap; the others are past the slack.
-        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 2, now + 5_000);
+        let removed_cap = sweep_agents_disk_at(&h, &keep, 86_400_000, 10, 2, now + 5_000);
         assert_eq!(removed_cap.len(), 2, "{removed_cap:?}");
         assert!(dir.join("ch_keep.json").exists());
         // Past retention, the last non-kept agent file is swept too.
-        let removed_ttl = sweep_agents_disk_at(&h, &keep, 60_000, 10, now + 120_000);
+        let removed_ttl = sweep_agents_disk_at(&h, &keep, 60_000, 10, 10, now + 120_000);
         assert_eq!(removed_ttl.len(), 1, "{removed_ttl:?}");
         assert!(dir.join("ch_keep.json").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    /// A child spawned during the sweep is not in `keep_ids` yet; even a zero
+    /// retention must leave what was just written for it.
+    #[test]
+    fn sweep_agents_disk_leaves_a_just_written_record_at_zero_retention() {
+        let h = home("agents-just-written");
+        let prompts = h.join("agents").join("prompts");
+        fs::create_dir_all(&prompts).unwrap();
+        let now = now_ms();
+        fs::write(h.join("agents/ch_new.json"), "{}").unwrap();
+        fs::write(prompts.join("ch_new.md"), "sys").unwrap();
+        fs::write(h.join("agents/ch_old.json"), "{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(h.join("agents/ch_old.json"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let removed = sweep_agents_disk_at(&h, &HashSet::new(), 0, 10, 10, now);
+        assert_eq!(removed, ["ch_old"]);
+        assert!(h.join("agents/ch_new.json").exists());
+        assert!(prompts.join("ch_new.md").exists());
         fs::remove_dir_all(&h).ok();
     }
 
@@ -761,9 +827,9 @@ mod tests {
         // The prompt is written before `agent_spawn` persists the record.
         fs::write(prompts.join("ch_spawning.md"), "sys").unwrap();
         let none = HashSet::new();
-        sweep_agents_disk_at(&h, &none, 0, 10, now_ms());
+        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms());
         assert!(prompts.join("ch_spawning.md").exists());
-        sweep_agents_disk_at(&h, &none, 0, 10, now_ms() + 3_600_000);
+        sweep_agents_disk_at(&h, &none, 0, 10, 10, now_ms() + 3_600_000);
         assert!(!prompts.join("ch_spawning.md").exists());
         fs::remove_dir_all(&h).ok();
     }
@@ -781,7 +847,7 @@ mod tests {
         fs::write(prompts.join("ch_keep.md"), "sys").unwrap();
         let keep: HashSet<String> = ["ch_keep".to_string()].into();
         let later = now_ms() + ORPHAN_PROMPT_GRACE_MS + 1_000;
-        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, later);
+        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, 10, later);
         assert_eq!(removed, ["ch_old"]);
         assert!(!prompts.join("ch_old.md").exists());
         assert!(!prompts.join("ch_orphan.md").exists());

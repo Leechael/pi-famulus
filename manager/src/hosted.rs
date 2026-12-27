@@ -1404,17 +1404,17 @@ impl Hosted {
         let retention_ms = crate::gc::parked_agent_retention_ms(&home)
             .unwrap_or(crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS);
         let now = now_ms();
-        // Sort newest-first by `idle_since` (file mtime for records without it)
-        // so a directory with thousands of historical parked records only loads
-        // recent entries within the cap (older expired records are swept
-        // asynchronously by `run_agent_gc`).
-        let mut files: Vec<(u64, PathBuf)> = rd
+        // Only what the parked caps keep is loaded, judged over every record
+        // at once; agent GC deletes the rest, and the expired, with the same
+        // selection (`run_agent_gc`).
+        let mut records: Vec<(u64, bool, DiskAgent)> = rd
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     return None;
                 }
+                let disk: DiskAgent = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
                 let mtime = entry
                     .metadata()
                     .ok()
@@ -1422,30 +1422,32 @@ impl Hosted {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                Some((crate::gc::record_idle_since(&path, mtime), path))
+                let idle_since = disk.idle_since.unwrap_or(mtime);
+                let dirty = disk.residency != "parked"
+                    || disk.activity != "idle"
+                    || disk.driver != "parent";
+                let expired = idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms;
+                (dirty || !expired).then_some((idle_since, dirty, disk))
             })
             .collect();
-        files.sort_by_key(|b| std::cmp::Reverse(b.0));
-        let mut loaded_parked = 0usize;
-        for (idle_since, path) in files {
-            // Fast skip: once we already loaded MAX_PARKED_AGENTS newer files,
-            // only inspect older files if they went idle within retention
-            // (and still skip parked ones beyond cap).
-            let expired = idle_since > 0 && now.saturating_sub(idle_since) >= retention_ms;
-            if expired && loaded_parked >= crate::gc::MAX_PARKED_AGENTS {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(disk) = serde_json::from_slice::<DiskAgent>(&bytes) else {
-                continue;
-            };
-            let dirty =
-                disk.residency != "parked" || disk.activity != "idle" || disk.driver != "parent";
-            if !dirty && (expired || loaded_parked >= crate::gc::MAX_PARKED_AGENTS) {
-                continue;
-            }
+        let stamps = records
+            .iter()
+            .map(|(idle_since, _, disk)| crate::gc::ParkedStamp {
+                idle_since: *idle_since,
+                child_id: disk.child_id.clone(),
+                parent: Some(disk.parent_session.clone()),
+                held: false,
+            })
+            .collect();
+        let over: HashSet<String> = crate::gc::over_parked_caps(
+            stamps,
+            crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
+            crate::gc::MAX_PARKED_AGENTS,
+        )
+        .into_iter()
+        .collect();
+        records.retain(|(_, _, disk)| !over.contains(&disk.child_id));
+        for (idle_since, dirty, disk) in records {
             let mut agent = Agent::new(
                 &disk.child_id,
                 &disk.parent_session,
@@ -1480,7 +1482,6 @@ impl Hosted {
             if dirty {
                 agent.persist(&home);
             }
-            loaded_parked += 1;
             let mut g = self.inner.lock().unwrap();
             if let Some(file) = agent.session_file.clone() {
                 g.by_file.insert(file, agent.child_id.clone());
@@ -1509,9 +1510,9 @@ fn remove_agents(g: &mut Inner, ids: &[String]) {
     }
 }
 
-/// Enforce the parked caps among agents GC may evict, oldest `idle_since`
-/// first: each parent down to `max_per_session`, then all down to
-/// `max_parked`. `keep` (the child that just parked) is counted, not evicted.
+/// Enforce the parked caps among agents GC may evict
+/// ([`crate::gc::over_parked_caps`]). `keep` (the child that just parked) is
+/// counted, not evicted.
 fn trim_parked(
     g: &mut Inner,
     keep: Option<&str>,
@@ -1519,41 +1520,18 @@ fn trim_parked(
     max_parked: usize,
     now: u64,
 ) -> Vec<String> {
-    let mut parked: Vec<(u64, &str, &str)> = g
+    let parked = g
         .agents
         .values()
         .filter(|a| !a.protected_from_gc())
-        .map(|a| {
-            (
-                a.idle_since.unwrap_or(now),
-                a.child_id.as_str(),
-                a.parent_session.as_str(),
-            )
+        .map(|a| crate::gc::ParkedStamp {
+            idle_since: a.idle_since.unwrap_or(now),
+            child_id: a.child_id.clone(),
+            parent: Some(a.parent_session.clone()),
+            held: keep == Some(a.child_id.as_str()),
         })
         .collect();
-    parked.sort_unstable();
-    let mut per_parent: HashMap<&str, usize> = HashMap::new();
-    for (_, _, parent) in &parked {
-        *per_parent.entry(parent).or_default() += 1;
-    }
-    let mut evicted: Vec<String> = Vec::new();
-    parked.retain(|&(_, id, parent)| {
-        let count = per_parent.entry(parent).or_default();
-        let over = *count > max_per_session && keep != Some(id);
-        if over {
-            *count -= 1;
-            evicted.push(id.to_string());
-        }
-        !over
-    });
-    let excess = parked.len().saturating_sub(max_parked);
-    evicted.extend(
-        parked
-            .iter()
-            .filter(|(_, id, _)| keep != Some(*id))
-            .take(excess)
-            .map(|(_, id, _)| id.to_string()),
-    );
+    let evicted = crate::gc::over_parked_caps(parked, max_per_session, max_parked);
     remove_agents(g, &evicted);
     evicted
 }
@@ -2373,6 +2351,7 @@ mod tests {
             &dir,
             &hosted.all_ids(),
             86_400_000,
+            crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
             crate::gc::MAX_PARKED_AGENTS,
             now_ms(),
         );
