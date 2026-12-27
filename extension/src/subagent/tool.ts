@@ -137,6 +137,8 @@ export interface SubagentToolDeps {
   registerResumeWatch?: (watch: (childId: string) => void) => void;
   /** Rebuild a child this session no longer holds so resume can use child_id. */
   recoverChild?: (childId: string) => Promise<RunRecord | undefined>;
+  /** Ids of this session's recorded children called `name`; none for a child id. */
+  recordedChildrenNamed?: (name: string) => string[];
   /** The disk record's view of a child this session no longer holds; no side effects. */
   readChildRecord?: (childId: string) => RunRecord | undefined;
   /** Persist that a subagent-done wake still needs to reach the session file. */
@@ -616,7 +618,7 @@ export function createSubagentTool(
     let record = params.run_id
       ? requireRun(registry, params.run_id)
       : params.child_id
-        ? resolveRunByChild(registry, params.child_id)
+        ? resolveRunByChild(registry, params.child_id, deps.recordedChildrenNamed)
         : undefined;
     if (params.child_id && !params.run_id) {
       // Only an action that needs a live child may start one.
@@ -882,16 +884,20 @@ export function createSubagentTool(
   };
 }
 
-function resolveRunByChild(registry: SubagentRegistry, childIdOrName: string) {
+/**
+ * The run in memory that holds the child. A name is decided over the records
+ * too: a child of an evicted run is only there, and still shares the name.
+ */
+function resolveRunByChild(registry: SubagentRegistry, childIdOrName: string, recordedNamed?: (name: string) => string[]) {
   const runs = registry.list();
-  const byId = runs.filter((run) => run.children.some((c) => c.childId === childIdOrName));
-  if (byId.length === 1) return byId[0];
-  const byName = runs.filter((run) => run.children.some((c) => c.name === childIdOrName));
-  if (byName.length > 1) {
-    const ids = byName.map((run) => run.runId).join(", ");
-    throw new Error(`child name "${childIdOrName}" is in more than one run (${ids}); pass run_id`);
+  const byId = runs.find((run) => run.children.some((c) => c.childId === childIdOrName));
+  if (byId) return byId;
+  const held = runs.flatMap((run) => run.children).filter((c) => c.name === childIdOrName).map((c) => c.childId);
+  const ids = [...new Set([...held, ...(recordedNamed?.(childIdOrName) ?? [])])].sort();
+  if (ids.length > 1) {
+    throw new Error(`child name "${childIdOrName}" is ambiguous (${ids.join(", ")}); pass one of these child ids`);
   }
-  return byName[0];
+  return runs.find((run) => run.children.some((c) => c.name === childIdOrName));
 }
 
 /** Resume result clause for a turn waiting for an admission slot ("" when it started at once). */

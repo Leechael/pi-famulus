@@ -1018,6 +1018,13 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         if (!loader) return resolveAgentDef([], name); // builtins-only fallback
         return resolveAgentDef(loader.reload().definitions, name);
       },
+      recordedChildrenNamed: (name) => {
+        const sid = ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined;
+        if (!sid) return [];
+        const records = loadAgentChildRecords(home, { sessionId: sid, includeTerminal: true });
+        if (records.some((rec) => rec.child_id === name)) return [];
+        return records.filter((rec) => rec.name === name).map((rec) => rec.child_id);
+      },
       readChildRecord: (childId) => {
         const rec = findAgentChildRecord(home, childId, ctx?.sessionManager.getSessionId() ?? noticeSessionId ?? undefined);
         if (!rec) return undefined;

@@ -61,4 +61,22 @@ describe("record lookup scope", () => {
       await ext.shutdown();
     }
   });
+
+  it("counts a child only on disk against a same-named child in memory", async () => {
+    // A child of a run that has left the registry: only its record names it.
+    seed("sess-evicted-twin", "ch_0000a004", "pair");
+    const ext = await startHostedExtension({ sessionId: "sess-evicted-twin", cwd: home });
+    try {
+      const childId = await ext.spawnChild("work", "pair");
+      const ambiguous = new RegExp(`ambiguous.*(ch_0000a004.*${childId}|${childId}.*ch_0000a004)`);
+      for (const action of ["get", "status", "resume", "steer", "interrupt"]) {
+        await expect(ext.run({ action, child_id: "pair", message: "more" })).rejects.toThrow(ambiguous);
+      }
+      expect(ext.manager.inputs.filter((input) => input.text === "more" || input.op === "abort")).toEqual([]);
+      expect(textOf(await ext.run({ action: "status", child_id: childId }))).toContain(childId);
+      expect(textOf(await ext.run({ action: "get", child_id: "ch_0000a004" }))).toContain("result of ch_0000a004");
+    } finally {
+      await ext.shutdown();
+    }
+  });
 });
