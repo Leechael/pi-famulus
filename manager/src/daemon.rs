@@ -4393,12 +4393,7 @@ fn handle_status(
     } else {
         // Sessions owning live/lingering tasks or warm agents stay visible even
         // after disconnect so `sessions`/`ls`/`top` never lose running work.
-        let mut live_work: HashSet<&str> = HashSet::new();
-        for e in st.registry.tasks.values() {
-            if e.record.status == TaskStatus::Running || e.owns_live_group() {
-                live_work.insert(e.record.session_id.as_str());
-            }
-        }
+        let live_work = active_session_ids_locked(&st);
         // Prioritize connected sessions, then disconnected-with-live-work, then
         // (only when `include_disconnected` is set) newest disconnected sessions.
         let mut selected: Vec<(&str, &SessionEntry, u8)> = st
@@ -4407,7 +4402,7 @@ fn handle_status(
             .filter_map(|(sid, s)| {
                 if s.conn_id.is_some() {
                     Some((sid.as_str(), s, 0u8))
-                } else if live_work.contains(sid.as_str()) {
+                } else if live_work.contains(sid) {
                     Some((sid.as_str(), s, 1u8))
                 } else if include_disconnected {
                     Some((sid.as_str(), s, 2u8))

@@ -2761,3 +2761,51 @@ fn scale_status_and_session_limits() {
     kill_group(busy_pid, 9);
     let _ = busy_task;
 }
+
+/// Just enough of `pi --mode rpc` for the daemon to hold a warm idle child.
+#[cfg(unix)]
+const IDLE_PI: &str = r#"
+import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    data = {"sessionId": "x", "isStreaming": False, "messageCount": 0}
+    print(json.dumps({"type": "response", "id": msg.get("id"), "command": msg.get("type"),
+                      "success": True, "data": data}), flush=True)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn active_status_keeps_a_disconnected_parent_of_a_warm_agent() {
+    let home = Home::new("status-warm-parent");
+    let script = home.path.join("idle-pi.py");
+    std::fs::write(&script, IDLE_PI).unwrap();
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    parent.request_ok(json!({
+        "type": "agent_spawn",
+        "child_id": "ch_parented",
+        "run_id": "run_1",
+        "name": "worker",
+        "argv": ["python3", script],
+        "cwd": "/tmp",
+        "env": task_env(),
+    }));
+    drop(parent);
+    let mut cli = home.connect();
+    cli.hello_cli();
+    let mut status = Value::Null;
+    assert!(
+        poll_true(S(5), || {
+            status = cli.request_ok(json!({"type": "status", "include_disconnected": false}));
+            status["session_counts"]["connected"] == json!(0)
+        }),
+        "the parent did not disconnect: {status}"
+    );
+    assert_eq!(status["warm_agents"], json!(["ch_parented"]), "{status}");
+    assert_eq!(
+        status["sessions"][0]["session_id"],
+        json!("sess-parent"),
+        "{status}"
+    );
+}
