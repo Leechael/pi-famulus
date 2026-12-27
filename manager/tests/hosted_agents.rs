@@ -9,7 +9,15 @@ use std::fs;
 use std::time::Duration;
 
 const FAKE_PI: &str = r#"
-import json, sys, os
+import json, sys, os, time
+def hold(var):
+    gate = os.environ.get(var, "")
+    if gate and os.path.exists(gate):
+        open(gate + ".held", "w").close()
+        for _ in range(2000):
+            if not os.path.exists(gate):
+                break
+            time.sleep(0.01)
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -26,6 +34,7 @@ for raw in sys.stdin:
     def reply(data):
         emit({"type": "response", "id": rid, "command": kind, "success": True, "data": data})
     if kind == "get_state":
+        hold("HOLD_STATE")
         reply({
             "sessionId": os.environ.get("PI_FAMULUS_CHILD_ID", "x"),
             "sessionFile": os.environ.get("FAKE_SESSION_FILE", "/tmp/fake-session.jsonl"),
@@ -53,6 +62,10 @@ for raw in sys.stdin:
         emit({"type": "agent_settled", "aborted": True})
     else:
         reply({})
+# stdin closed: the daemon parked this child, and it may still be working.
+if os.path.exists(os.environ.get("LATE_TURN", "")):
+    emit({"type": "agent_start"})
+    hold("LATE_TURN")
 "#;
 
 fn spawn_fake(home: &Home, conn: &mut Conn, child_id: &str) -> Value {
@@ -1210,4 +1223,78 @@ fn every_state_report_says_whether_the_child_ever_replied() {
         }));
         assert_eq!(hello["hosted"]["had_turn"], json!(replied), "{hello}");
     }
+}
+
+/// The extension trims finished records of children that `warm_agents` does
+/// not list, so it must hold every child the daemon runs or is bringing up.
+#[test]
+fn warm_agents_lists_every_child_that_is_live_or_being_brought_up() {
+    let home = Home::new("hosted-warm-list");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-list");
+    let mut cli = home.connect();
+    cli.hello_cli();
+    let script = home.path.join("fake-pi.py");
+    fs::write(&script, FAKE_PI).unwrap();
+    let starting = home.path.join("hold-state");
+    let working = home.path.join("late-turn");
+    let mut env = task_env();
+    env["FAKE_SESSION_FILE"] = json!(home.path.join("ch_0c1a9000.jsonl"));
+    env["HOLD_STATE"] = json!(starting);
+    env["LATE_TURN"] = json!(working);
+    parent.request_ok(json!({
+        "type": "agent_spawn", "child_id": "ch_0c1a9000", "run_id": "r",
+        "name": "worker", "argv": ["python3", script], "cwd": "/tmp", "env": env,
+    }));
+    let mut listed = || {
+        let status = cli.request_ok(json!({"type": "status"}));
+        status["warm_agents"] == json!(["ch_0c1a9000"])
+    };
+    let mut lookup = home.connect();
+    lookup.hello_cli();
+    let mut activity = |wanted: &str| {
+        poll_until(Duration::from_secs(10), || {
+            let found =
+                lookup.request(json!({"type": "hosted_lookup", "session_id": "ch_0c1a9000"}));
+            (found["hosted"]["activity"] == wanted).then_some(found)
+        })
+        .unwrap_or_else(|| panic!("never {wanted}"))
+    };
+    let held = |gate: &std::path::Path| {
+        let marker = std::path::PathBuf::from(format!("{}.held", gate.display()));
+        poll_until(Duration::from_secs(10), || marker.exists().then_some(()))
+            .unwrap_or_else(|| panic!("{} was never reached", gate.display()))
+    };
+
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a9000"}));
+    activity("idle");
+    assert!(!listed(), "a parked, idle child");
+
+    // Resumed: listed before the handshake is over.
+    fs::write(&starting, "").unwrap();
+    std::thread::scope(|scope| {
+        let resume = scope.spawn(|| {
+            let mut conn = home.connect();
+            conn.hello_cli();
+            conn.request_ok(json!({
+                "type": "agent_input", "child_id": "ch_0c1a9000", "op": "get_entries",
+                "text": "", "source": "parent",
+            }))
+        });
+        held(&starting);
+        assert!(listed(), "a child being resumed");
+        fs::remove_file(&starting).unwrap();
+        resume.join().unwrap();
+    });
+
+    // Parked while its process goes on working: still live.
+    fs::write(&working, "").unwrap();
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a9000"}));
+    held(&working);
+    assert_eq!(activity("running")["hosted"]["residency"], "parked");
+    assert!(listed(), "a parked child with a turn under way");
+    fs::remove_file(&working).unwrap();
+    activity("idle");
+    assert!(!listed(), "its process is done");
 }

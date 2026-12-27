@@ -214,7 +214,9 @@ impl Hosted {
         self.inner.lock().unwrap().agents.keys().cloned().collect()
     }
 
-    /// The warm hosted children and their parent sessions, by child id.
+    /// The hosted children that are live or being brought up, with their
+    /// parent sessions, by child id: the warm ones, and any whose process
+    /// still works after it was parked.
     pub fn warm_children(&self) -> Vec<(String, String)> {
         let mut warm: Vec<(String, String)> = self
             .inner
@@ -222,7 +224,9 @@ impl Hosted {
             .unwrap()
             .agents
             .values()
-            .filter(|a| a.residency == "warm")
+            .filter(|a| {
+                a.residency == "warm" || matches!(a.activity.as_str(), "starting" | "running")
+            })
             .map(|a| (a.child_id.clone(), a.parent_session.clone()))
             .collect();
         warm.sort();
