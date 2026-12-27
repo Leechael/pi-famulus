@@ -2383,6 +2383,31 @@ fn g1_gone_sessions_are_swept_after_retention() {
     kill_group(busy_pid, 9);
 }
 
+/// After a crash, live pi sessions are disconnected until their extension
+/// reconnects, so the first session sweep waits one GC interval.
+#[test]
+fn g1b_first_session_sweep_waits_one_interval() {
+    let home = Home::new("g1b");
+    std::fs::write(
+        home.path.join("config.json"),
+        r#"{"goneSessionRetention":"0s"}"#,
+    )
+    .unwrap();
+    let gone = home.path.join("sessions/sess-reconnecting");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("events.jsonl"), "{}\n").unwrap();
+    let _d = home.start_daemon();
+
+    // The interval timer is armed once the startup work is done.
+    home.advance_almost("gc", 1_000);
+    assert!(gone.exists(), "swept before the first interval elapsed");
+    home.advance_past();
+    assert!(
+        poll_true(S(10), || !gone.exists()),
+        "never swept after the interval"
+    );
+}
+
 /// Finished-task retention: in every session, connected or not, a finished
 /// task's files (record, output, stderr) are deleted `finishedTaskRetention`
 /// after it ended. A pi session left open for days otherwise keeps every

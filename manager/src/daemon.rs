@@ -1716,11 +1716,11 @@ fn spawn_session_gc(state: &Shared) {
     );
     let state2 = state.clone();
     tokio::spawn(async move {
-        // Initial sweep runs asynchronously so startup/handover accepts connections
-        // immediately even if tens of thousands of stale session dirs sit on disk.
+        // Startup sweeps run asynchronously so startup/handover accepts connections
+        // immediately. The session sweep is not among them: after a crash, live
+        // sessions have not reconnected yet, so it waits one interval.
         let trash_home = home.clone();
         let _ = tokio::task::spawn_blocking(move || crate::gc::empty_trash(&trash_home)).await;
-        run_session_gc(&state2, retention, empty_retention).await;
         run_task_gc(&state2, task_retention).await;
         run_agent_gc(
             &state2,
