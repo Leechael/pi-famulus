@@ -60,6 +60,8 @@ export interface AgentChildRecord {
   wake_due?: boolean;
   /** The child's Pi session file, once it has reported one. */
   session_file?: string;
+  /** Some turn of this child returned a result; never cleared once true. */
+  completed_turn?: boolean;
   /** A resume found no session file. */
   conversation_gone?: boolean;
   /** Process that last wrote this record; absent from older extensions. */
@@ -98,6 +100,14 @@ export function agentEndReason(
   return undefined;
 }
 
+/**
+ * Whether the child ever returned a result. A record without the flag is from
+ * an older extension, where a later turn is taken to follow a conversation.
+ */
+export function hasCompletedTurn(record: AgentChildRecord): boolean {
+  return record.completed_turn ?? (record.status === "completed" || (record.turn ?? 1) > 1);
+}
+
 const HEAD_TAIL_CHARS = 2000;
 
 export function headOf(text: string): string {
@@ -126,8 +136,10 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord, { 
   mkdirSync(dir, { recursive: true });
   const path = agentRecordPath(home, record.session_id, record.child_id);
   let next: AgentChildRecord = owned ? { ...record, writer_pid: process.pid } : record;
+  next = { ...next, completed_turn: record.completed_turn === true || record.status === "completed" };
   try {
     const prev = parseRecord(readFileSync(path, "utf8"));
+    if (prev && hasCompletedTurn(prev)) next = { ...next, completed_turn: true };
     if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
     if (record.session_file === undefined && prev?.session_file) next = { ...next, session_file: prev.session_file };
     if (!owned && prev) next = { ...next, writer_pid: prev.writer_pid };

@@ -2,11 +2,12 @@
  * Child ids must not collide with anything still on disk, and a child whose
  * conversation is gone is reported, not silently started over.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { ManagerError } from "../../src/manager-client";
 import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
 import { resetHostedFakes, startHostedExtension, textOf, until } from "./hosted-fakes";
 import "../../src/index";
@@ -101,6 +102,148 @@ describe("resuming a child whose conversation is gone", () => {
       expect(existsSync(file)).toBe(true);
     } finally {
       await second.shutdown();
+    }
+  });
+});
+
+type Extension = Awaited<ReturnType<typeof startHostedExtension>>;
+
+const recordOf = (sessionId: string, childId: string) => JSON.parse(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
+
+/** pi creates the file lazily: drop the one the fake wrote at launch. */
+function dropSessionFiles(childId: string): void {
+  const dir = join(home, "agents", "sessions");
+  for (const name of readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`))) rmSync(join(dir, name));
+}
+
+/** The daemon no longer knows the child: the next input re-creates it. */
+function evictOnce(ext: Extension): void {
+  const send = ext.manager.agentInput.bind(ext.manager);
+  vi.spyOn(ext.manager, "agentInput").mockImplementationOnce(async () => {
+    throw new ManagerError("E_NOT_FOUND", "unknown child");
+  }).mockImplementation(send);
+}
+
+async function complete(ext: Extension, sessionId: string, childId: string): Promise<void> {
+  ext.manager.finish(childId, { content: [{ type: "text", text: "FIRST" }], stopReason: "stop" });
+  await until(() => recordOf(sessionId, childId).status === "completed", "the first result");
+}
+
+async function interrupt(ext: Extension, sessionId: string, childId: string): Promise<void> {
+  await ext.run({ action: "interrupt", child_id: childId });
+  await until(() => recordOf(sessionId, childId).status === "interrupted", "the interrupt");
+}
+
+async function restart(ext: Extension, sessionId: string): Promise<Extension> {
+  await ext.shutdown();
+  resetHostedFakes();
+  return startHostedExtension({ sessionId, cwd: home, reason: "resume" });
+}
+
+/** The one spawn is a launch under the child's own id, and its turn completes. */
+async function expectRelaunch(ext: Extension, sessionId: string, childId: string): Promise<void> {
+  await until(() => ext.manager.inputs.some((input) => input.op === "prompt" && input.text === "more"), "the resumed prompt");
+  expect(ext.manager.spawns.map((spawn) => spawn.childId)).toEqual([childId]);
+  const argv = ext.manager.spawns[0].argv;
+  expect(argv[argv.indexOf("--session-id") + 1]).toBe(childId);
+  expect(argv[argv.indexOf("--session-dir") + 1]).toBe(join(home, "agents", "sessions"));
+  expect(argv).not.toContain("--session");
+  ext.manager.finish(childId, { content: [{ type: "text", text: "SECOND" }], stopReason: "stop" });
+  await until(() => recordOf(sessionId, childId).status === "completed", "the resumed result");
+  expect(recordOf(sessionId, childId).result_tail).toBe("SECOND");
+  expect(recordOf(sessionId, childId).conversation_gone).toBeUndefined();
+  expect(textOf(await ext.run({ action: "status", child_id: childId }))).not.toContain("not resumable");
+}
+
+describe("re-creating a child that never completed a turn", () => {
+  it("launches it again under its own id after the daemon dropped it", async () => {
+    const sid = "sess-early-evicted";
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await interrupt(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext.manager.spawns.length = 0;
+      evictOnce(ext);
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await expectRelaunch(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("launches it again after an extension restart, however often it was tried", async () => {
+    const sid = "sess-early-restart";
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await interrupt(ext, sid, childId);
+      // A second turn that also ends before any reply.
+      await ext.run({ action: "resume", child_id: childId, message: "again" });
+      await until(() => recordOf(sid, childId).status === "running", "the second turn");
+      await interrupt(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext = await restart(ext, sid);
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await expectRelaunch(ext, sid, childId);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+});
+
+describe("re-creating a child that completed a turn and lost its file", () => {
+  it("fails the turn without spawning after the daemon dropped it", async () => {
+    const sid = "sess-done-evicted";
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await complete(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext.manager.spawns.length = 0;
+      evictOnce(ext);
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await until(() => recordOf(sid, childId).status === "failed", "the refused turn");
+      expect(recordOf(sid, childId).error).toMatch(/conversation is gone/);
+      expect(recordOf(sid, childId).conversation_gone).toBe(true);
+      expect(ext.manager.spawns).toEqual([]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("fails after a restart, even when the latest turn was interrupted", async () => {
+    const sid = "sess-done-restart";
+    let ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      const childId = await ext.spawnChild("work");
+      await complete(ext, sid, childId);
+      await ext.run({ action: "resume", child_id: childId, message: "again" });
+      await until(() => recordOf(sid, childId).status === "running", "the second turn");
+      await interrupt(ext, sid, childId);
+      dropSessionFiles(childId);
+      ext = await restart(ext, sid);
+      await expect(ext.run({ action: "resume", child_id: childId, message: "more" })).rejects.toThrow(/conversation is gone/);
+      expect(ext.manager.spawns).toEqual([]);
+      expect(recordOf(sid, childId).conversation_gone).toBe(true);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("treats an older record of a later turn as having had a conversation", async () => {
+    const sid = "sess-old-record";
+    mkdirSync(join(home, "sessions", sid, "agents"), { recursive: true });
+    writeFileSync(agentRecordPath(home, sid, "ch_0000f002"), JSON.stringify({
+      v: 1, kind: "agent", child_id: "ch_0000f002", run_id: "run_old", session_id: sid, name: "old", agent: "worker",
+      status: "interrupted", turn: 2, started_at: Date.now() - 2000, prompt_head: "work",
+    }));
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      await expect(ext.run({ action: "resume", child_id: "ch_0000f002", message: "more" })).rejects.toThrow(/conversation is gone/);
+      expect(ext.manager.spawns).toEqual([]);
+    } finally {
+      await ext.shutdown();
     }
   });
 });

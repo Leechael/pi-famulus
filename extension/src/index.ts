@@ -52,6 +52,7 @@ import {
   loadAgentChildRecords,
   findAgentChildRecord,
   agentRecordPath,
+  hasCompletedTurn,
   tailOf,
   updateAgentChildMetrics,
   writeAgentChildRecord,
@@ -1643,6 +1644,10 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
       getProjectTrusted: () => ctx?.isProjectTrusted() ?? false,
       getClient: () => client,
       getHome: () => home,
+      hasCompletedTurn: (childId) => {
+        const rec = findAgentChildRecord(home, childId, sessionId);
+        return rec ? hasCompletedTurn(rec) : true;
+      },
       extensionEntry: fileURLToPath(import.meta.url),
       piCommand: subagentConfig.piCommand,
     });

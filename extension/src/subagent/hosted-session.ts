@@ -22,6 +22,11 @@ import {
 export interface HostedSessionDeps extends PiRuntimeDeps {
   getClient: () => ManagerClient | null;
   getHome: () => string;
+  /**
+   * Whether the child ever returned a result, so a session file must exist.
+   * Assumed so when absent.
+   */
+  hasCompletedTurn?: (childId: string) => boolean;
   /** This extension's entry file, passed to the child with -e. */
   extensionEntry: string;
   piCommand?: string | null;
@@ -203,8 +208,8 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
       envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
       trusted: deps.getProjectTrusted?.() === true,
     };
-    // A resume, including re-creating an evicted child, never launches:
-    // `--session-id` would silently start it over with no memory.
+    // A resume, including re-creating an evicted child, launches only a child
+    // with no conversation to lose: `--session-id` starts it with no memory.
     let exists = req.resume !== undefined;
     const inherited = parentResourceArgs();
     const extensionPaths = inherited.filter((_, i) => inherited[i - 1] === "-e");
@@ -241,13 +246,17 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
         const hosted = await client.hostedLookup({ sessionId: req.childId }).catch(() => null);
         const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile ?? req.resume?.sessionFile;
         const file = resumeFile(deps.getHome(), req.childId, known, lookup);
-        if (!file) {
+        if (file) {
+          session = ["--session", file];
+        } else if (hosted?.residency === "warm") {
           // A process the daemon still runs needs watching, not starting.
-          if (hosted?.residency !== "warm") throw new ConversationGoneError(req.childId);
           await client.agentWatch(req.childId);
           return hosted;
+        } else if (deps.hasCompletedTurn?.(req.childId) ?? true) {
+          // pi creates the file only once a conversation starts, so a child
+          // without a completed turn keeps the launch arguments.
+          throw new ConversationGoneError(req.childId);
         }
-        session = ["--session", file];
       }
       mkdirSync(promptPath, { recursive: true });
       writeFileSync(promptFile, req.agent.systemPrompt);
