@@ -65,6 +65,12 @@ export async function collectStorageReport(home: string, legacyDir: string, opts
     for (const store of [...stores, report.total]) store.complete = false;
   };
 
+  if (opts.signal?.aborted) {
+    const stores = [report.archive, report.control, report.agentFiles, report.taskFiles, report.logs, report.trash, report.legacy, report.total];
+    for (const store of stores) store.complete = false;
+    return { ...report, sessionDirs: null };
+  }
+
   const read = async (dir: string): Promise<{ entries: Dirent[]; complete: boolean }> => {
     try {
       return { entries: await readdir(dir, { withFileTypes: true }), complete: true };
@@ -93,8 +99,12 @@ export async function collectStorageReport(home: string, legacyDir: string, opts
     }
     return complete;
   };
-  const walk = async (dir: string, visit: (info: Stats, name: string) => void): Promise<boolean> => {
-    const { entries, complete: listed } = await list(dir);
+  const walk = async (
+    dir: string,
+    visit: (info: Stats, name: string) => void,
+    listing?: { entries: Dirent[]; complete: boolean },
+  ): Promise<boolean> => {
+    const { entries, complete: listed } = listing ?? (await list(dir));
     let complete = (await sizeFiles(dir, names(entries, "file"), visit)) && listed;
     for (const sub of names(entries, "dir")) complete = (await walk(join(dir, sub), visit)) && complete;
     return complete;
@@ -139,18 +149,6 @@ export async function collectStorageReport(home: string, legacyDir: string, opts
     }
   }
 
-  // Outside the home, so not part of the total: its own completeness only.
-  const addLegacy = (info: Stats) => add(report.legacy, info);
-  const sizeLegacy = async (dir: string, entries: Dirent[]) =>
-    sizeFiles(dir, names(entries, "file").filter((name) => CHILD_SESSION_FILE.test(name)), addLegacy);
-  const legacy = await list(legacyDir);
-  let legacyComplete = (await sizeLegacy(legacyDir, legacy.entries)) && legacy.complete;
-  for (const sub of names(legacy.entries, "dir")) {
-    const inner = await list(join(legacyDir, sub));
-    legacyComplete = (await sizeLegacy(join(legacyDir, sub), inner.entries)) && inner.complete && legacyComplete;
-  }
-  report.legacy.complete = legacyComplete;
-
   mark(sessions.complete, report.agentFiles, report.taskFiles);
   mark(await sizeFiles(sessionsRoot, names(sessions.entries, "file"), toTotal));
   if (sessionNames.length > (opts.sessionLimit ?? SESSION_SIZING_LIMIT)) {
@@ -187,6 +185,19 @@ export async function collectStorageReport(home: string, legacyDir: string, opts
   const trash = await list(trashDir);
   report.trash = { entries: trash.entries.length, complete: trash.complete };
   mark(trash.complete);
-  mark(await walk(trashDir, toTotal));
+  mark(await walk(trashDir, toTotal, trash));
+
+  // Outside the home, so not part of the total: its own completeness only.
+  // Last, so that a large one cannot spend the budget of the home's stores.
+  const addLegacy = (info: Stats) => add(report.legacy, info);
+  const sizeLegacy = async (dir: string, entries: Dirent[]) =>
+    sizeFiles(dir, names(entries, "file").filter((name) => CHILD_SESSION_FILE.test(name)), addLegacy);
+  const legacy = await list(legacyDir);
+  let legacyComplete = (await sizeLegacy(legacyDir, legacy.entries)) && legacy.complete;
+  for (const sub of names(legacy.entries, "dir")) {
+    const inner = await list(join(legacyDir, sub));
+    legacyComplete = (await sizeLegacy(join(legacyDir, sub), inner.entries)) && inner.complete && legacyComplete;
+  }
+  report.legacy.complete = legacyComplete;
   return report;
 }
