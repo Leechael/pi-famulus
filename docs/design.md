@@ -68,6 +68,7 @@ Conventional paths (Unix; Windows uses the named pipe `\\.\pipe\pi-famulus-<fnv1
 ├── events.jsonl          # daemon-level events (start/shutdown/upgrade, session.gc, capacity.changed)
 ├── handover.json         # written only during an in-place upgrade
 ├── session-migration.json # only while older child sessions are still being moved
+├── claimed-sessions.json # child session files a user's pi has opened; never moved or deleted
 ├── agents/
 │   ├── <child_id>.json   # hosted child control record
 │   ├── prompts/          # hosted children's system prompts
@@ -75,6 +76,7 @@ Conventional paths (Unix; Windows uses the named pipe `\\.\pipe\pi-famulus-<fnv1
 ├── trash/                # session directories being deleted
 └── sessions/<session_id>/
     ├── events.jsonl                  # the session's event log
+    ├── owner.json                    # {pid, started_at, extension_version} of the owning pi
     ├── agents/                       # agent records and transcripts
     └── tasks/
         ├── <task_id>.json          # task state
@@ -134,7 +136,7 @@ Ownership of `manager.pid` and the socket: daemon identity = the exclusive flock
   - `status` adds `generation` (in-place upgrades experienced by this pid) and `last_upgrade` (`at, ok, from_version, to_version?, error?, trigger: "cli"|"binary-changed"`).
   - `status` also has an optional `messaging` (`state: "inactive"|"localOnly"|"active"|"unavailable"`, `name`: the machine's device name in its mesh, and outside one `messaging.name` or the hostname, `connected_peers`, and `error?` when the bridge is not running; the `messaging_reconnect` request wakes the mesh dialers and the relay connection; it is refused when no bridge runs, when messaging is local-only, and when the mesh is not active and no relay is configured); `/famulus` and `pi-famulus top` show it, and older managers omit it.
 - **One-time name transition**: switching to this project name, binary name, environment namespace, and home directory is a breaking installation change, not an in-place upgrade. Wait for existing work to finish or stop it, close the sessions using the previous installation, and wait for its daemon to exit before reinstalling and reopening sessions. Migrate configuration only into `~/.pi/agent/pi-famulus/config.json`, updating explicit binary/home paths and environment overrides. Do not move runtime state or history wholesale: task and agent records contain absolute output/transcript paths, and moving their directory does not rewrite those references. Keep previous history separately if needed. Subsequent compatible upgrades under the same name and home retain the in-place handover support above.
-- **Disconnected-session retention**: sessions leave `ls` / `sessions` immediately after disconnecting, unless they still run something. Their directories are removed by retention and caps, and finished tasks and agent records are removed inside connected sessions too. The sweep runs every 60s (sooner for shorter retentions), first one interval after start; a session that is connected, owns running tasks or live process groups, or owns a warm hosted child is not removed. It is re-checked under the state lock, renamed into `<home>/trash/`, and deleted from there. Each store, its default and its cap: [`cli.md`, retention and caps](cli.md#retention-and-caps).
+- **Disconnected-session retention**: sessions leave `ls` / `sessions` immediately after disconnecting, unless they still run something. The daemon removes whole session directories by retention and caps, and finished tasks inside connected sessions too; it never deletes a single agent record (the owning extension trims those, §3.3 "Agent records"). The sweep runs every 60s (sooner for shorter retentions), first one interval or 10s after start, whichever is sooner; a daemon about to shut down idle that has not completed one runs one bounded sweep and migration pass first. A session is not removed while it is connected, owns running tasks or live process groups, owns a warm hosted child, has an `owner.json` naming a live process, or holds a finished record with `wake_due` (no expiry). The removal is re-checked under the state lock against a session connect/disconnect counter, renamed into `<home>/trash/`, and deleted from there. Each store, its default and its cap: [`cli.md`, retention and caps](cli.md#retention-and-caps).
 
 ### 3.3 Transport and protocol
 
@@ -304,6 +306,8 @@ Protocol 5 preserves the immediate `global_capacity` rejection when the machine 
 
 Note: `task_exited`'s "always" means while the daemon lives. When the crash scan (§3.4) marks still-running records orphaned, it **pushes no events**—the old daemon is dead, with no session to push to. Clients learn the change through `list` after reconnect (the extension's reconnect reconcile) or `wait`; do not wait for an event that will never arrive.
 
+An `agent_rpc` event too large for a frame keeps its type and identifiers; its payload is cut and the record gains `payload_truncated: true` and `original_bytes`.
+
 #### Event log (events.jsonl)
 
 - File: `<home>/sessions/<session_id>/events.jsonl`, append-only, one JSON object per line; sessionless daemon events go to `<home>/events.jsonl`
@@ -316,8 +320,9 @@ Note: `task_exited`'s "always" means while the daemon lives. When the crash scan
 
 #### Agent records (extension-owned, `<home>/sessions/<sid>/agents/`)
 
-- `<ch>.json`: `{child_id, run_id, session_id, name, agent, work_kind, queue_ms?, model?, status, started_at, ended_at?, error?, attempts?(total generation count, written only if >1), end_reason?(completed|failed|model-error|stalled|timeout|interrupted|disposed), prompt_head(task prompt only, no agent preamble, ≤2000), result_tail(≤2000), tool_calls, tokens_input?, tokens_output?, tokens_cache_read?, tokens_cache_write?, llm_ms?, tool_ms?, wall_other_ms?, wall_approximate?, transcript}`. Token totals count provider-reported assistant message_end usage (`input` stays as reported; cache read/write remain separate); `llm_ms` sums assistant message_start..message_end intervals, `tool_ms` sums tool_execution_start..tool_execution_end, and `queue_ms` sums admission waits. Time outside observed boundaries is retained as `wall_other_ms` and marked approximate, never guessed into LLM/tool.
+- `<ch>.json`: `{child_id, run_id, session_id, name, agent, work_kind, queue_ms?, model?, status, started_at, ended_at?, error?, attempts?(total generation count, written only if >1), end_reason?(completed|failed|model-error|stalled|timeout|interrupted|disposed), prompt_head(task prompt only, no agent preamble, ≤2000), result_tail(≤2000), tool_calls, tokens_input?, tokens_output?, tokens_cache_read?, tokens_cache_write?, llm_ms?, tool_ms?, wall_other_ms?, wall_approximate?, transcript, wake_due?, session_file?, completed_turn?, conversation_gone?, writer_pid?}`. `completed_turn` is set by the first completed turn and never cleared; `conversation_gone` marks a child whose session file a resume could not find; `writer_pid` is the process that holds the child's run. Token totals count provider-reported assistant message_end usage (`input` stays as reported; cache read/write remain separate); `llm_ms` sums assistant message_start..message_end intervals, `tool_ms` sums tool_execution_start..tool_execution_end, and `queue_ms` sums admission waits. Time outside observed boundaries is retained as `wall_other_ms` and marked approximate, never guessed into LLM/tool.
 - `<ch>.jsonl` transcript: one message per line `{role, text, tool?, args?, isError?, ts}`, appended live
+- The extension that owns the session trims its own finished records and transcripts by `finishedAgentRetention` (200 per session; `record-trim.ts`), with the exemptions and ownership proof in [`cli.md`, retention and caps](cli.md#retention-and-caps). It keeps `owner.json` in the session directory while it owns the session. Lookups by id or name stay inside the current session; a duplicate name is an ambiguity error.
 - The CLI only reads these files (`ls`/`show`/`agent`/`log`); if a record says running but its owning session is disconnected, the CLI treats it as `interrupted` and `doctor` reports a stale record
 
 #### Error codes
@@ -376,7 +381,7 @@ manager/
     ├── registry.rs   # task registry + session namespaces + disk persistence
     ├── lifecycle.rs  # spawn lock, pid claim, startup scan after crash (mark orphaned)
     ├── capacity.rs   # machine-wide agent-slot budget and per-kind limits
-    ├── gc.rs         # retention of gone sessions and finished tasks
+    ├── gc.rs         # retention of gone sessions, finished tasks, parked agent records, session archive
     ├── clock.rs      # the daemon's time source for its own timers
     ├── workkind.rs   # shell-command work-kind classifier
     ├── stats.rs      # `stats`: shell time and CPU by agent / work kind
@@ -531,15 +536,17 @@ Attributes use kebab-case, values are XML-escaped. All child-element text is esc
 
 ### 4.6 subagent tool (M3)
 
-Modules: `src/subagent/` (types.ts / runner.ts / registry.ts / pool.ts / tool.ts / child-bash.ts / hosted-session.ts / fleet-widget.ts) and `src/child-mode.ts`.
+Modules: `src/subagent/` (types.ts / runner.ts / registry.ts / pool.ts / tool.ts / child-bash.ts / hosted-session.ts / agent-records.ts / record-trim.ts / session-owner.ts / fleet-widget.ts) and `src/child-mode.ts`.
 
 Each subagent is a daemon-owned `pi --mode rpc` process (`pi-famulus __rpc`), not an in-process `createAgentSession`. The extension runner (`InProcessRunner` over `createHostedSessionFn`) still owns budgets, stalls, wakes, and the permit. The daemon tracks residency from `agent_start`, `agent_settled`, and process exit, plus the retention timer, and relays JSONL. The production session factory is `createHostedSessionFn`. Tests inject a fake `CreateSessionFn`. If the daemon or pi is missing, that subagent call fails; bash, monitor, and `task_*` keep working. There is no in-process fallback.
 
 **Child-session construction**: the daemon spawns pi with the parent's resource flags and a file-backed session in `<home>/agents/sessions/` (see "Child session files" below). Model resolution uses `ctx.modelRegistry.find(provider, id)` / `getAvailable()`; default model = parent session's current model (`ctx.model`). A parked child respawns on the next prompt, steer, or follow-up, reusing the session file. The daemon drops parked records by retention and caps without a notice; the extension then re-creates the child under the same id on the next input. The spawn environment (provider credentials included) is stored with the agent record so a daemon restart can respawn it. "Resume" is another `prompt` on that process. Takeover aborts the process and waits until it exits before interactive pi opens the file.
 
-**Child session files**: a new child is started with `--session-dir <home>/agents/sessions --session-id <child id>`, so its file is not in pi's session directory and does not appear in `pi -r`. When that directory already holds the child's file, the daemon starts pi with `--session <that file>`. A child created by an earlier version keeps its conversation: the daemon moves such files into the archive (never one in use, claimed, reported by a connected pi session, written in the last hour, or already present there), and the extension passes `--session <old file>` for one that has not moved. Files are kept for `subagentSessionRetention` (60d) after their last write. User-facing description: [`cli.md`, subagent session files](cli.md#subagent-session-files).
+**Child session files**: a new child is launched with `--session-dir <home>/agents/sessions --session-id <child id>`, so its file is not in pi's session directory and does not appear in `pi -r`. A resume passes `--session <file>`. The extension picks the file by the name the daemon or the agent record holds, else by child id among this working directory's sessions; if a child that completed a turn has none, the resume fails with "conversation is gone". The daemon opens only the file in its record or the explicit `--session` (or the same file name in the archive), never one matched by child id; it refuses the spawn if that file is missing, or if the child exists under another run id, and starts a child that never got a reply as a new launch. New child ids avoid ids present in the archive, the legacy directory or the session's records.
 
-**Children of old runs**: the registry keeps 64 finished runs. `get` and `status` for a child of an older run are answered from its agent record; `resume` and `steer` adopt it again, keeping its status, turn, usage and result until the new turn settles.
+A child created by an earlier version keeps its conversation: the daemon moves such files into the archive (never one in use, claimed, reported by a connected pi session, belonging to a child of a connected extension without `owner.json`, written in the last hour, or already present there), and the extension passes `--session <old file>` for one that has not moved. Files are kept for `subagentSessionRetention` (60d) after their last write; what is in use is re-checked when a deletion is committed. A child's file opened in another pi is claimed in `<home>/claimed-sessions.json`, never moved or deleted by the daemon; the takeover of the child ends when that pi disconnects. User-facing description: [`cli.md`, subagent session files](cli.md#subagent-session-files).
+
+**Children of old runs**: the registry keeps 64 finished runs whose result was delivered (an undelivered run does not count and is not evicted). `get` and `status` for a child of an older run are answered from its agent record; `resume` and `steer` adopt it again, keeping its status, turn, usage and result until the new turn settles.
 
 **Tool schema** (typebox, field-name contract):
 
@@ -676,7 +683,7 @@ You are an explorer agent. ... (body = appended system prompt segment)
 
 ### 4.9 Configuration
 
-`~/.pi/agent/pi-famulus/config.json` is read by both sides: the extension reads `foregroundBudgetMs`, `managerPath` and the `subagent` object; the daemon reads `goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `finishedAgentRetention`, `subagentSessionRetention`, `maxLoad` and `maxWarmAgents`. Keys, defaults and meanings: `docs/configuration.md`.
+`~/.pi/agent/pi-famulus/config.json` is read by both sides: the extension reads `foregroundBudgetMs`, `managerPath` and the `subagent` object; the daemon reads `goneSessionRetention`, `emptySessionRetention`, `finishedTaskRetention`, `parkedAgentRetention`, `subagentSessionRetention`, `maxLoad` and `maxWarmAgents`; `finishedAgentRetention` is applied by the extension, which trims its own session's records. Keys, defaults and meanings: `docs/configuration.md`.
 
 ## 5. Testing strategy
 

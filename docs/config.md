@@ -24,7 +24,7 @@ Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to th
 | `goneSessionRetention` | `"24h"` | Daemon | Retention for files belonging to disconnected sessions. |
 | `emptySessionRetention` | `"5m"` | Daemon | Retention for a disconnected session with no tasks or agent records; never longer than `goneSessionRetention`. |
 | `parkedAgentRetention` | `"24h"` | Daemon | Retention for a parked hosted child's control record. |
-| `finishedAgentRetention` | `"24h"` | Daemon | Retention for finished subagent records and transcripts. |
+| `finishedAgentRetention` | `"24h"` | Extension; `doctor` | Retention for finished subagent records and transcripts, in sessions a pi has open. |
 | `subagentSessionRetention` | `"60d"` | Daemon | Retention for hosted children's pi session files. |
 | `finishedTaskRetention` | `"24h"` | Daemon | Retention for finished task records and output. |
 | `maxLoad` | `auto` (CPU count) | Daemon | Host/managed load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |

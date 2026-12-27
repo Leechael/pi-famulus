@@ -28,6 +28,8 @@ A delivery that produces no extension `message_end` (a compaction flush, leftove
 
 Invalid: treating persist or `runDoneSent` as an ack (`[rejected]` — that is the qualification bug).
 
+Retention honours the flag. The daemon does not remove a gone session's directory while a finished agent record in it has `wake_due: true`, with no expiry and without counting it toward the session cap; the extension's record trim skips such a record.
+
 ## Invariants
 
 1. A terminal child result reaches the parent session, or `wake_due` remains true (with a `WAKE_UNDELIVERED` record once the retry budget is spent).

@@ -7,8 +7,9 @@
 > **Amendment 2026-12-28** (§5, §6, §12). The text below is the original design. What changed since:
 >
 > - Child sessions live in `<home>/agents/sessions/`, not in pi's default session directory, and no longer appear in `pi -r`. Older children's files are moved there.
-> - A new child is started with `--session-dir <home>/agents/sessions --session-id <child_id>`; an existing file there is opened with `--session <file>`.
-> - Parked children do not stay reusable for as long as pi keeps the file: the daemon drops parked records after a retention and beyond caps, and the session files are removed 60 days after their last write.
+> - A new child is started with `--session-dir <home>/agents/sessions --session-id <child_id>`; a resume passes `--session <file>`, and fails if a child that completed a turn has no file.
+> - Parked children do not stay reusable for as long as pi keeps the file: the daemon drops parked records after a retention and beyond caps, and session files are removed 60 days after their last write unless still in use or claimed.
+> - Opening a child's session file in another pi claims the file for good; the takeover of the child ends when that pi disconnects.
 >
 > Current description: `docs/design.md` §4.6 and `docs/cli.md`, "Subagent session files" and "Retention and caps".
 

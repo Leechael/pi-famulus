@@ -50,10 +50,10 @@ The daemon reads these keys from the same file:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `goneSessionRetention` | `"24h"` | How long a disconnected session's files stay on disk. See [CLI: retention and caps](cli.md#retention-and-caps). |
+| `goneSessionRetention` | `"24h"` | How long a disconnected session's files stay on disk (longer while it owes a subagent completion wake). See [CLI: retention and caps](cli.md#retention-and-caps). |
 | `emptySessionRetention` | `"5m"` | The same for a disconnected session with no tasks or agent records; never longer than `goneSessionRetention`. |
 | `parkedAgentRetention` | `"24h"` | How long an idle, parked hosted child's control record is kept. |
-| `finishedAgentRetention` | `"24h"` | How long a finished subagent's record and transcript are kept. |
+| `finishedAgentRetention` | `"24h"` | How long a finished subagent's record and transcript are kept in a session a pi has open. Applied by the extension, not the daemon. |
 | `subagentSessionRetention` | `"60d"` | How long a hosted child's pi session file is kept after its last write. See [CLI: subagent session files](cli.md#subagent-session-files). |
 | `finishedTaskRetention` | `"24h"` | How long a finished task's record and output stay on disk, even in a connected session. |
 | `hosted.parentDisconnectGraceMs` | `0` | How long a crashed parent may stay gone before running hosted children are aborted (ms). `0` aborts immediately. A same-session Hello cancels the abort. |
@@ -62,7 +62,7 @@ The daemon reads these keys from the same file:
 | `maxLoad` | auto (CPU count) | Host/managed load cap for shell queueing. Change with `pi-famulus config set max-load`; see [global capacity](global-capacity.md). |
 | `loadPolicy` | `"hybrid"` | Shell load scheduling policy (`"hybrid"`, `"managed"`, `"host"`). Change with `pi-famulus config set load-policy`; see [global capacity](global-capacity.md). |
 
-The retention keys take a duration such as `"30m"` or `"0s"` and are read when the daemon starts, so restart the daemon after changing them. An invalid value falls back to that key's default and is reported by `pi-famulus doctor`.
+The retention keys take a duration such as `"30m"` or `"0s"`. The daemon reads its keys when it starts, so restart it after changing them; the extension reads `finishedAgentRetention` at each trim. An invalid value falls back to that key's default and is reported by `pi-famulus doctor`.
 
 **Monitors after a parent restart:** a new pi process does not re-watch previous-process monitors and does not restore `wake_on`, `timeout_ms` / `persistent`, or `stall_after_ms`. It sends one custom message (`details.kind: "session-recovery"`, plain-text body, not an XML `<pi-famulus-wake>` envelope) listing each of this session's monitors (still running, or ended while the parent was gone) with status, unread output if any, and the log path. Structured copies of those facts are also on `details.monitorFacts`. The model decides whether to `task_output`, `task_stop`, or start a new monitor. A second restart does not repeat ids already in that wake. Unwatched running monitors are not timed out by this process; when one later exits, a `monitor-terminal` wake is sent immediately and starts a turn (it is not coalesced into the 10s watched-monitor batch, and it is not the passive clean-exit path). Same-process `/reload` keeps watching as before.
 
