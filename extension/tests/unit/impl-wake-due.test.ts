@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { agentRecordPath, writeAgentChildRecord, type AgentChildRecord } from "../../src/subagent/agent-records";
+import { FAMULUS_WAKE_CUSTOM_TYPE } from "../../src/wake";
 import { hostedFakeState, resetHostedFakes, settleAsync, startHostedExtension, until, wakeDetails } from "./hosted-fakes";
 import "../../src/index";
 
@@ -45,7 +46,74 @@ function seed(sessionId: string, childId: string, extra: Partial<AgentChildRecor
 
 const doneWakes = (ext: Ext) =>
   ext.pi.sent.filter((sent) => (sent.message.details as { kind?: string })?.kind === "subagent-done");
+/** pi's message_end for a sent wake: it appends the entry only after the listeners return. */
+const inject = (ext: Ext, sent: Ext["pi"]["sent"][number]) =>
+  ext.pi.emit("message_end", { message: { role: "custom", ...sent.message } }, ext.ctx);
+const nextEvent = (ext: Ext) => ext.pi.emit("agent_settled", {}, ext.ctx);
+
+async function finishedChild(sessionId: string) {
+  const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: sessionFile() });
+  const childId = await ext.spawnChild("work");
+  ext.manager.finish(childId, { content: [{ type: "text", text: "FIRST" }], stopReason: "stop" });
+  await until(() => doneWakes(ext).length === 1, "the first wake");
+  return { ext, childId };
+}
+
 describe("wake_due", () => {
+  it("1: is cleared once the wake is in the session, not before the entry can be", async () => {
+    const { ext, childId } = await finishedChild("sess-ack");
+    try {
+      expect(record("sess-ack", childId).wake_due).toBe(true);
+      await inject(ext, doneWakes(ext)[0]);
+      expect(record("sess-ack", childId).wake_due).toBe(true);
+      await nextEvent(ext);
+      expect(record("sess-ack", childId).wake_due).toBe(false);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("2: a delivery for an earlier turn or another run clears nothing", async () => {
+    const { ext, childId } = await finishedChild("sess-turns");
+    try {
+      await ext.run({ action: "resume", child_id: childId, message: "more" });
+      await until(() => ext.manager.inputs.some((input) => input.text === "more"), "the resumed prompt");
+      expect(record("sess-turns", childId).wake_due).toBe(false);
+      ext.manager.finish(childId, { content: [{ type: "text", text: "SECOND" }], stopReason: "stop" });
+      await until(() => doneWakes(ext).length === 2, "the second wake");
+
+      await inject(ext, doneWakes(ext)[0]);
+      const second = doneWakes(ext)[1];
+      const details = second.message.details as { runId: string };
+      await inject(ext, { ...second, message: { ...second.message, details: { ...details, runId: "run_other" } } });
+      await nextEvent(ext);
+      expect(record("sess-turns", childId)).toMatchObject({ turn: 2, wake_due: true });
+
+      await inject(ext, second);
+      await nextEvent(ext);
+      expect(record("sess-turns", childId).wake_due).toBe(false);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
+  it("3: is cleared when replay finds the wake already in the session file", async () => {
+    const childId = "ch_0000c003";
+    const file = sessionFile();
+    seed("sess-skip", childId, { wake_due: true, ended_at: Date.now() - 100 });
+    SessionManager.open(file).appendCustomMessageEntry(FAMULUS_WAKE_CUSTOM_TYPE, "done", true, {
+      kind: "subagent-done", runId: `run_${childId}`, children: [{ childId, turn: 1 }],
+    });
+    const ext = await startHostedExtension({ sessionId: "sess-skip", cwd: home, sessionFile: file, reason: "resume" });
+    try {
+      await settleAsync(10);
+      expect(doneWakes(ext)).toHaveLength(0);
+      expect(record("sess-skip", childId).wake_due).toBe(false);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
   it("4: keeps counting turns after a restart adopts a running child", async () => {
     const childId = "ch_0000c004";
     seed("sess-mono", childId, { status: "running", turn: 3 });

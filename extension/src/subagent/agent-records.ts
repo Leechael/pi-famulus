@@ -179,6 +179,22 @@ export function updateAgentChildTokens(
   });
 }
 
+/**
+ * The completion wake for (run, child, turn) is in the parent session: clear
+ * `wake_due`, unless the record has since moved on to another run or turn.
+ */
+export function acknowledgeWake(home: string, sessionId: string, runId: string, childId: string, turn: number): void {
+  let record: AgentChildRecord | null;
+  try {
+    record = parseRecord(readFileSync(agentRecordPath(home, sessionId, childId), "utf8"));
+  } catch {
+    return;
+  }
+  if (!record || record.run_id !== runId || record.wake_due !== true || (record.turn ?? 1) !== turn) return;
+  if (isAgentStatusActive(record.status)) return;
+  writeAgentChildRecord(home, { ...record, wake_due: false });
+}
+
 export function removeAgentChildRecord(home: string, sessionId: string, childId: string): void {
   try {
     unlinkSync(agentRecordPath(home, sessionId, childId));

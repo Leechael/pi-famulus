@@ -44,7 +44,7 @@ import { EXTENSION_VERSION, ManagerClient, type ListTasksOptions, type ManagerEv
 import { messagingAvailable, registerIntercom } from "./intercom/intercom";
 import { createMonitorTool, exitEventFromRecord, MonitorRegistry } from "./monitor";
 import { attachCompactRecovery, NotifyCenter } from "./notify";
-import { onWakeMessageEnd, registryStatusLookup } from "./wake-delivery";
+import { onWakeMessageEnd, registryStatusLookup, famulusWakeDetails } from "./wake-delivery";
 import { ChildShellTracker, createOverrunNotifier } from "./subagent/overrun";
 import {
   agentEndReason,
@@ -55,6 +55,7 @@ import {
   updateAgentChildMetrics,
   writeAgentChildRecord,
   type AgentChildRecord,
+  acknowledgeWake,
 } from "./subagent/agent-records";
 import { TranscriptWriter } from "./subagent/transcript";
 import { FleetWidget } from "./subagent/fleet-widget";
@@ -267,6 +268,28 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   /** Running monitors left unwatched after a parent restart; later exits still get a terminal wake. */
   const orphanedRunningMonitors = new Set<string>();
   const replayedChildWakes = new Set<string>();
+  /**
+   * subagent-done wakes seen at `message_end`. pi appends the entry only after
+   * those listeners return, so the next event proves it is in the session.
+   */
+  const unackedWakes: { sessionId: string; runId: string; childId: string; turn: number }[] = [];
+  const queueWakeAcks = (message: unknown): void => {
+    const details = famulusWakeDetails(message);
+    const sessionId = ctx?.sessionManager.getSessionId() ?? noticeSessionId;
+    if (details?.kind !== "subagent-done" || !sessionId) return;
+    const { runId, children } = details as unknown as { runId?: string; children?: { childId: string; turn?: number }[] };
+    if (!runId) return;
+    for (const child of children ?? []) unackedWakes.push({ sessionId, runId, childId: child.childId, turn: child.turn ?? 1 });
+  };
+  const ackDeliveredWakes = (): void => {
+    for (const wake of unackedWakes.splice(0)) {
+      try {
+        acknowledgeWake(home, wake.sessionId, wake.runId, wake.childId, wake.turn);
+      } catch {
+        // A flag left set is repaired when replay finds the wake in the file.
+      }
+    }
+  };
   const exitGate = new ExitNotifyGate<ManagerEvent>({ clock });
   const workIndex = new WorkIndex({ clock });
   const patchExited = (taskId: string, event: ManagerEvent): void => {
@@ -1052,8 +1075,12 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
         const turn = rec.turn && rec.turn > 1 ? rec.turn : 1;
         const genKey = `${rec.run_id}:${rec.child_id}:${turn}`;
         const runChildKey = `${rec.run_id}:${rec.child_id}`;
-        if (replayedChildWakes.has(genKey) || noticed.has(genKey)) continue;
-        if (turn === 1 && (replayedChildWakes.has(runChildKey) || noticed.has(runChildKey) || noticed.has(rec.child_id))) continue;
+        if (noticed.has(genKey) || (turn === 1 && (noticed.has(runChildKey) || noticed.has(rec.child_id)))) {
+          // Already in the session file: drop a flag that was never cleared.
+          acknowledgeWake(home, rec.session_id, rec.run_id, rec.child_id, turn);
+          continue;
+        }
+        if (replayedChildWakes.has(genKey) || (turn === 1 && replayedChildWakes.has(runChildKey))) continue;
         const dueTerminal = rec.wake_due === true && rec.status !== "running" && rec.status !== "pending";
         /** `stored` is what the record becomes: written ahead of the wake, never unfinished. */
         const replayFromRecord = (childStatus: "completed" | "failed" | "interrupted", text: string, error?: string, stored: AgentChildRecord = rec) => {
@@ -1974,6 +2001,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
   });
 
   pi.on("agent_settled", async () => {
+    ackDeliveredWakes();
     notifyCenter?.settled();
     // The stock herdr integration just reported the main loop's idle (herdr
     // renders it done); reassert the fleet state so it wins the seq gate.
@@ -2010,6 +2038,8 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
 
   // A wake entering the model's context (steer / triggerTurn); see wake-delivery.ts.
   pi.on("message_end", async (event) => {
+    ackDeliveredWakes();
+    queueWakeAcks(event.message);
     const message = onWakeMessageEnd(event.message, {
       now: () => clock.now(),
       logEvent,
