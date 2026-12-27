@@ -1807,9 +1807,14 @@ fn child_by_file(g: &Inner, file: &str) -> Option<String> {
     }
     let name = Path::new(file).file_name()?;
     let real = canonical(Path::new(file));
+    // Under either name: `file` may be a symlink to the recorded one.
     g.by_file
         .iter()
-        .find(|(f, _)| Path::new(f).file_name() == Some(name) && canonical(Path::new(f)) == real)
+        .find(|(f, _)| {
+            let recorded = Path::new(f).file_name();
+            (recorded == Some(name) || recorded == real.file_name())
+                && canonical(Path::new(f)) == real
+        })
         .map(|(_, id)| id.clone())
 }
 
@@ -1827,10 +1832,15 @@ fn holder_of(g: &Inner, cwd: &str, argv: &[String]) -> Option<String> {
 /// Someone other than the child opened a child's session file, record or no
 /// record: the file is theirs from now on.
 fn claim_child_file(g: &mut Inner, file: &Path) {
-    if !session_migration::is_child_session(&g.home, file) {
+    // Under either name: a symlink to a child's file is that file, and the
+    // claim is kept by what it resolves to.
+    let real = canonical(file);
+    if !session_migration::is_child_session(&g.home, file)
+        && !session_migration::is_child_session(&g.home, &real)
+    {
         return;
     }
-    g.claims.add(file);
+    g.claims.add(&real);
     if let Err(e) = g.claims.sync() {
         crate::lifecycle::log_line(&g.home, &format!("claimed sessions not saved: {e}"));
     }

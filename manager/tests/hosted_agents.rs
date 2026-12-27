@@ -905,3 +905,94 @@ fn a_child_that_never_replied_is_launched_again_over_an_empty_session_file() {
     assert_eq!(reply["ok"], json!(true), "{reply}");
     assert_eq!(started_with(&log), [flags, flags]);
 }
+
+/// pi reports the path it was given: a symlink to a child's session file is
+/// that file, and the daemon must not delete it later.
+#[test]
+fn a_child_file_opened_through_a_symlink_is_claimed_and_kept() {
+    let home = Home::new("hosted-link");
+    fs::write(
+        home.path.join("config.json"),
+        r#"{"subagentSessionRetention":"0s"}"#,
+    )
+    .unwrap();
+    let mut daemon = home.start_daemon();
+    let mut cli = home.connect();
+    cli.hello_cli();
+    home.wait_timer("gc", 10_000);
+    let old = |path: &std::path::Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{}\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(61 * 86_400))
+            .unwrap();
+    };
+    let archive = home.path.join("agents/sessions");
+    let child = archive.join("2026-01-01_ch_1234abcd.jsonl");
+    let unopened = archive.join("2026-01-01_ch_1234abce.jsonl");
+    let ordinary = home.path.join("pi/sessions/--w--/2026_0199aaaa.jsonl");
+    for file in [&child, &unopened, &ordinary] {
+        old(file);
+    }
+    let alias = home.path.join("favorite.jsonl");
+    let plain_alias = home.path.join("plain.jsonl");
+    std::os::unix::fs::symlink(&child, &alias).unwrap();
+    std::os::unix::fs::symlink(&ordinary, &plain_alias).unwrap();
+    let kept = child.canonicalize().unwrap();
+
+    let mine = open_as_parent(&home, "sess-user", &alias);
+    let other = open_as_parent(&home, "sess-plain", &plain_alias);
+    assert_eq!(claimed_set(&home), std::slice::from_ref(&kept));
+    drop((mine, other));
+    for session in ["sess-user", "sess-plain"] {
+        let events = home.path.join(format!("sessions/{session}/events.jsonl"));
+        let gone = poll_until(Duration::from_secs(5), || {
+            fs::read_to_string(&events)
+                .ok()?
+                .contains("session.disconnect")
+                .then_some(())
+        });
+        assert!(gone.is_some(), "{session}: disconnect was never recorded");
+    }
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+    assert!(child.exists(), "a user's file was deleted");
+    assert!(!unopened.exists(), "no sweep ran");
+
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    old(&unopened);
+    let _restarted = home.start_daemon();
+    home.wait_timer("gc", 10_000);
+    home.advance("gc", 10_000);
+    home.wait_timer("gc", 60_000);
+    assert!(child.exists(), "a user's file was deleted after a restart");
+    assert!(!unopened.exists(), "no sweep ran after the restart");
+    assert_eq!(claimed_set(&home), [kept]);
+}
+
+/// A parked child is the claimer's however it spelled the file.
+#[test]
+fn a_parked_child_opened_through_a_symlink_is_taken_over() {
+    let home = Home::new("hosted-link-take");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-parent");
+    let spawned = spawn_fake(&home, &mut parent, "ch_c1a1ed01");
+    let session = std::path::PathBuf::from(spawned["session_file"].as_str().unwrap());
+    fs::write(&session, "{}\n").unwrap();
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_c1a1ed01"}));
+    let alias = home.path.join("favorite.jsonl");
+    std::os::unix::fs::symlink(&session, &alias).unwrap();
+
+    let _claimer = open_as_parent(&home, "sess-claimer", &alias);
+
+    let record: Value =
+        serde_json::from_slice(&fs::read(home.path.join("agents/ch_c1a1ed01.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["parent_session"], "sess-claimer", "{record}");
+    assert_eq!(record["driver"], "external", "{record}");
+}
