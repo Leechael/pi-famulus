@@ -110,6 +110,46 @@ describe("a truncated session directory", () => {
     await h.emit("session_shutdown", {});
   });
 
+  it("sends to an exact id qualified with a machine", async () => {
+    const { h, ops, send } = await start();
+    expect(await send("pi/019a-cut@desk")).toContain("Queued");
+    expect(ops("send").map((req) => req.to)).toEqual(["pi/019a-cut@desk"]);
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each([true, false])("never claims a unique mention from a cut list (truncated %s)", async (truncated) => {
+    const { h } = await start(truncated);
+    const result: any = await h.emit("input", { text: "ask @worker", source: "interactive" });
+    const note = String(result.text);
+    expect(note.includes("truncated")).toBe(truncated);
+    expect(note.includes("pi/aaa")).toBe(!truncated);
+    expect(note.includes('"total":1')).toBe(!truncated);
+    await h.emit("session_shutdown", {});
+  });
+
+  it("resolves a mention that is itself an exact session id in a cut list", async () => {
+    const { h } = await start();
+    const result: any = await h.emit("input", { text: 'ask @"pi/019a-cut@desk" and @"pi/bbb"', source: "rpc" });
+    const note = String(result.text);
+    expect(note).toContain('"id":"pi/019a-cut@desk"');
+    expect(note).toContain('"id":"pi/bbb"');
+    expect(note).not.toContain('"total"');
+    await h.emit("session_shutdown", {});
+  });
+
+  it.each([true, false])("marks completion suggestions from a cut list (truncated %s)", async (truncated) => {
+    const { h } = await start(truncated);
+    let provider: any;
+    const ctx = { ...h.ctx, ui: { ...h.ctx.ui, addAutocompleteProvider(factory: any) {
+      provider = factory({ getSuggestions: async () => null, applyCompletion: vi.fn() });
+    } } };
+    await h.emit("session_start", {}, ctx);
+    const result = await provider.getSuggestions(["@work"], 0, 5, { signal: new AbortController().signal });
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].description.includes("incomplete list")).toBe(truncated);
+    await h.emit("session_shutdown", {});
+  });
+
   it("resolves the same name when the list is complete", async () => {
     const { h, ops, send } = await start(false);
     expect(await send("worker")).toContain("Queued");

@@ -33,7 +33,7 @@ import { ChatCard, ChatText, formatTimestamp } from "./widgets";
 import { buildEnvelope, crossSessionPrompt, SEND_MESSAGE_DESCRIPTION, SEND_MESSAGE_JSON_SCHEMA, xmlAttr } from "./surface.ts";
 import { fuzzyFilter } from "./fuzzy";
 import type { AutocompleteItem, AutocompleteProvider } from "./mention";
-import { displayText, extractAgentMention, filterAgentItems, matchesSessionAddress, sessionAddress, submittedMentionContext, updatedLabel } from "./mention";
+import { displayText, extractAgentMention, filterAgentItems, isExactSessionId, matchesSessionAddress, sessionAddress, submittedMentionContext, updatedLabel } from "./mention";
 
 export { IntercomError } from "./transport";
 export { buildEnvelope } from "./surface.ts";
@@ -102,10 +102,6 @@ function listSessionsParams(): unknown {
 // is a paused feature rather than a session error.
 const BRIDGE_DOWN =
   "the pi-famulus manager is not running on this machine, so cross-session messaging is unavailable";
-
-/** `<harness>/<session id>`, the form of a directory row's id (the daemon's
- * `valid_intercom_id`). */
-const FULL_SESSION_ID = /^[a-z0-9]+\/[A-Za-z0-9._-]{1,128}$/;
 
 const TRUNCATED_NOTE =
   "Note: the session directory was truncated, so this list is incomplete. Only exact session ids are reliable.";
@@ -813,7 +809,7 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     if (q.startsWith("webhook/")) return { id: q, name: q };
     if (truncated) {
       // The row may have been cut; the daemon accepts or rejects a full id.
-      if (FULL_SESSION_ID.test(q)) return { id: q, name: q };
+      if (isExactSessionId(q)) return { id: q, name: q };
       // A name that looks unique here may be shared with a row that was cut.
       const candidates = rows.filter((r) => !isPlaintextTarget(r) && matchesSessionAddress(r, q)).map((r) => r.id);
       return {
@@ -1065,9 +1061,9 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
     if (!event.text.includes("@") || !useContext(ctx) || !registered || !transport.isUp()) return;
     const inputEpoch = epoch;
     try {
-      const { rows } = await listSessions(true);
+      const { rows, truncated } = await listSessions(true);
       if (epoch !== inputEpoch || !useContext(ctx)) return;
-      const note = submittedMentionContext(event.text, rows, sessionId);
+      const note = submittedMentionContext(event.text, rows, sessionId, truncated);
       if (note) return { action: "transform" as const, text: `${event.text}\n\n${note}` };
     } catch {
       // Directory failure never eats the user's input or guesses a target.
@@ -1292,11 +1288,11 @@ export function registerIntercom(pi: ExtensionAPI, deps: IntercomDeps): void {
           return current.getSuggestions(lines, cursorLine, cursorCol, options);
         }
         try {
-          const { rows } = await listSessions();
+          const { rows, truncated } = await listSessions();
           if (options.signal.aborted) {
             return current.getSuggestions(lines, cursorLine, cursorCol, options);
           }
-          const items = filterAgentItems(rows, mention.query, { id: sessionId, name: sessionName });
+          const items = filterAgentItems(rows, mention.query, { id: sessionId, name: sessionName }, { truncated });
           if (!items.length) {
             return current.getSuggestions(lines, cursorLine, cursorCol, options);
           }
