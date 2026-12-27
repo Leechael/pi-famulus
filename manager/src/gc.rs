@@ -268,7 +268,7 @@ pub fn empty_trash(home: &Path) {
 /// Whether a finished agent of the session still owes its parent the
 /// completion wake (`docs/decisions/async-rejection-delivery.md`). What
 /// cannot be read is taken to; what does not parse, not.
-fn owes_wake(session_dir: &Path) -> bool {
+pub(crate) fn owes_wake(session_dir: &Path) -> bool {
     #[derive(serde::Deserialize)]
     struct Record {
         status: Option<String>,
@@ -305,8 +305,8 @@ fn owes_wake(session_dir: &Path) -> bool {
 ///   at `max_retained` (oldest-first).
 ///
 /// Sessions in `keep` (connected, or owning running/lingering work) are never
-/// candidates. Neither is one that [`owes_wake`], however old, and it does not
-/// count toward the cap.
+/// candidates, nor are those whose pi is alive ([`owner_alive`]). Neither is
+/// one that [`owes_wake`], however old. None of these counts toward a cap.
 pub fn scan_tiered(
     home: &Path,
     keep: &HashSet<String>,
@@ -348,6 +348,11 @@ pub fn scan_tiered_at(
             continue;
         }
         let path = d.path();
+        // Not left to the commit: by then its teardown may have removed the
+        // marker and written what this scan did not read.
+        if owner_alive(&path) {
+            continue;
+        }
         let has_artifacts = session_dir_has_artifacts(&path);
         let ttl = if has_artifacts {
             retention_ms

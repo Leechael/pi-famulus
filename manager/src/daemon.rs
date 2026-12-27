@@ -1964,7 +1964,8 @@ const SESSION_GC_COMMIT_BATCH: usize = 256;
 ///
 /// Spared: sessions active now, sessions that connected or disconnected after
 /// `since` (`activity_seq` before the scan), sessions whose owning pi is alive
-/// ([`crate::gc::owner_alive`]), and all of them during the post-upgrade grace
+/// ([`crate::gc::owner_alive`]) or that owe a wake now
+/// ([`crate::gc::owes_wake`]), and all of them during the post-upgrade grace
 /// (`hold_idle`), when restored sessions have not reconnected yet.
 fn commit_session_removals(
     st: &mut DaemonState,
@@ -1983,7 +1984,13 @@ fn commit_session_removals(
     let mut removed = Vec::new();
     for c in batch {
         let seen_since = st.sessions.get(&c.sid).is_some_and(|s| s.activity > since);
-        if seen_since || active.contains(&c.sid) || crate::gc::owner_alive(&c.path) {
+        // The owner before the wake: a pi records the wake before it lets go
+        // of its marker, so one found gone has written all it will.
+        if seen_since
+            || active.contains(&c.sid)
+            || crate::gc::owner_alive(&c.path)
+            || crate::gc::owes_wake(&c.path)
+        {
             continue;
         }
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7340,6 +7347,84 @@ mod tests {
             assert!(st.sessions.contains_key(sid), "{sid}");
         }
         let _ = std::fs::remove_dir_all(&st.home);
+    }
+
+    /// A gone session with one finished agent record, owned by `pid`.
+    fn gone_session(home: &std::path::Path, sid: &str, pid: u32) {
+        let dir = home.join("sessions").join(sid);
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        write_agent_record(&dir, false);
+        let owner = serde_json::json!({"pid": pid, "started_at": 1, "extension_version": "t"});
+        std::fs::write(dir.join("owner.json"), owner.to_string()).unwrap();
+    }
+
+    /// Replaced atomically, as the extension writes it.
+    fn write_agent_record(session: &std::path::Path, wake_due: bool) {
+        let record = serde_json::json!({"status": "completed", "wake_due": wake_due});
+        let tmp = session.join("agents/.ch_0000000a.tmp");
+        std::fs::write(&tmp, record.to_string()).unwrap();
+        std::fs::rename(tmp, session.join("agents/ch_0000000a.json")).unwrap();
+    }
+
+    fn dead_pid() -> u32 {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "exit"])
+        } else {
+            ("true", &[])
+        };
+        let mut child = crate::sys::command_std(program).args(args).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn scan_gone(home: &std::path::Path) -> (Shared, Vec<crate::gc::Candidate>, u64) {
+        let state = daemon_over(home);
+        let since = state.lock().unwrap().activity_seq;
+        let found = crate::gc::scan_tiered(home, &HashSet::new(), 0, 0);
+        (state, found, since)
+    }
+
+    /// The teardown of a pi: the wake is recorded, then the owner marker
+    /// goes. Both can fall between the scan and the commit of its session.
+    #[test]
+    fn a_session_owned_at_scan_is_not_removed_when_its_teardown_records_a_wake() {
+        let home = gc_home("wake-teardown");
+        let dead = dead_pid();
+        gone_session(&home, "a-first", dead);
+        gone_session(&home, "z-last", std::process::id());
+        let last = home.join("sessions/z-last");
+        let (state, found, since) = scan_gone(&home);
+        let (first, rest) = found.split_at(1);
+
+        let mut st = state.lock().unwrap();
+        let mut removed = commit_session_removals(&mut st, first, since);
+        write_agent_record(&last, true);
+        std::fs::remove_file(last.join("owner.json")).unwrap();
+        removed.extend(commit_session_removals(&mut st, rest, since));
+
+        assert_eq!(removed, ["a-first"]);
+        assert!(last.join("agents/ch_0000000a.json").is_file());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_wake_recorded_between_scan_and_commit_spares_the_session() {
+        let home = gc_home("wake-late");
+        let dead = dead_pid();
+        gone_session(&home, "owes", dead);
+        gone_session(&home, "unchanged", dead);
+        let (state, found, since) = scan_gone(&home);
+        let ids: Vec<&str> = found.iter().map(|c| c.sid.as_str()).collect();
+        assert_eq!(ids, ["owes", "unchanged"]);
+
+        write_agent_record(&home.join("sessions/owes"), true);
+        let removed = commit_session_removals(&mut state.lock().unwrap(), &found, since);
+
+        assert_eq!(removed, ["unchanged"]);
+        assert!(home.join("sessions/owes/agents/ch_0000000a.json").is_file());
+        assert!(!home.join("sessions/unchanged").exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The scan and a whole reconnect can fall in one millisecond.
