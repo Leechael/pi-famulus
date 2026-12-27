@@ -4579,9 +4579,12 @@ fn handle_status(
     })
 }
 
+/// Longest identifier or lifecycle string a trimmed event carries.
+const EVENT_ID_MAX_BYTES: usize = 4 << 10;
+
 /// `value` with its payload cut down: strings to `text` bytes, arrays and
-/// objects to `items` entries. What says which event this is, and of what,
-/// stays whole; the other lifecycle fields stay, cut down like any value.
+/// objects to `items` entries. What names a part of it stays, as do the other
+/// lifecycle fields, cut down like any value.
 fn trim_payload(value: &serde_json::Value, text: usize, items: usize) -> serde_json::Value {
     use serde_json::Value;
     match value {
@@ -4595,12 +4598,15 @@ fn trim_payload(value: &serde_json::Value, text: usize, items: usize) -> serde_j
             let mut others = 0;
             let kept = fields.iter().filter_map(|(key, v)| {
                 let v = match key.as_str() {
-                    "type" | "id" | "role" | "toolCallId" | "toolName" | "stopReason" | "usage" => {
-                        v.clone()
+                    // A name only while it is a plain value: anything nested
+                    // under such a key is payload like the rest.
+                    "type" | "id" | "role" | "toolCallId" | "toolName" | "stopReason"
+                        if !v.is_object() && !v.is_array() =>
+                    {
+                        trim_payload(v, EVENT_ID_MAX_BYTES, items)
                     }
-                    "isError" | "aborted" | "message" | "errorMessage" | "content" | "args" => {
-                        trim_payload(v, text, items)
-                    }
+                    "usage" | "isError" | "aborted" | "message" | "errorMessage" | "content"
+                    | "args" => trim_payload(v, text, items),
                     _ => {
                         others += 1;
                         if others > items {
@@ -4617,6 +4623,32 @@ fn trim_payload(value: &serde_json::Value, text: usize, items: usize) -> serde_j
     }
 }
 
+/// Copy onto `trimmed` what says which event `record` is, of what and how it
+/// ended: its own fields and its `message`'s, however large the rest of either.
+/// Identifiers are cut to [`EVENT_ID_MAX_BYTES`], never dropped.
+fn keep_identity(trimmed: &mut serde_json::Value, record: &serde_json::Value, usage: bool) {
+    for key in [
+        "type",
+        "id",
+        "role",
+        "toolCallId",
+        "toolName",
+        "stopReason",
+        "isError",
+        "aborted",
+    ] {
+        if let Some(v) = record.get(key).filter(|v| !v.is_object() && !v.is_array()) {
+            trimmed[key] = trim_payload(v, EVENT_ID_MAX_BYTES, 0);
+        }
+    }
+    if let Some(v) = record.get("usage").filter(|_| usage) {
+        trimmed["usage"] = trim_payload(v, 64, 16);
+    }
+    if let Some(message) = record.get("message").filter(|m| m.is_object()) {
+        keep_identity(&mut trimmed["message"], message, usage);
+    }
+}
+
 /// An oversized `agent_rpc` record: the same event, marked
 /// `payload_truncated`, with as much of its payload as fits a frame.
 fn encode_trimmed_rpc(child_id: &str, record: &serde_json::Value, original: usize) -> OutFrame {
@@ -4630,15 +4662,25 @@ fn encode_trimmed_rpc(child_id: &str, record: &serde_json::Value, original: usiz
             record,
         })
     };
+    let fits = |frame: &OutFrame| frame.bytes.len() <= MAX_FRAME_SIZE as usize;
+    let identified = |mut trimmed: serde_json::Value, usage: bool| {
+        if trimmed.is_object() {
+            keep_identity(&mut trimmed, record, usage);
+        }
+        encode(trimmed)
+    };
     for (text, items) in [(64 << 10, 1_000), (4 << 10, 100), (256, 8), (64, 0)] {
-        let frame = encode(trim_payload(record, text, items));
-        if frame.bytes.len() <= MAX_FRAME_SIZE as usize {
+        let frame = identified(trim_payload(record, text, items), true);
+        if fits(&frame) {
             return frame;
         }
     }
-    // The identifiers themselves are too big: the event's name alone.
-    let kind = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    encode(serde_json::json!({"type": crate::proto::truncate_utf8_bytes(kind, 256)}))
+    // No payload at all. Without `usage` this is a handful of bounded strings.
+    let frame = identified(serde_json::json!({}), true);
+    if fits(&frame) {
+        return frame;
+    }
+    identified(serde_json::json!({}), false)
 }
 
 /// Encode an `EventKind` safely within `MAX_FRAME_SIZE`, replacing an oversized
@@ -7676,6 +7718,52 @@ mod tests {
 
         let small = serde_json::json!({"type": "tool_execution_end", "toolCallId": "c"});
         assert_eq!(delivered_record(small.clone()).1, small);
+    }
+
+    /// However large the payload, and wherever in it: the event still says
+    /// what it is and of which call.
+    #[test]
+    fn a_trimmed_agent_event_keeps_its_identity_whatever_the_payload_holds() {
+        let big = "x".repeat(MAX_FRAME_SIZE as usize);
+        let many: Vec<_> = (0..200_000).map(|i| format!("{i:032}")).collect();
+        for args in [
+            serde_json::json!({"id": big}),
+            serde_json::json!({"usage": {"all": many}}),
+            serde_json::json!({"type": many, "toolName": {"deeper": big}}),
+        ] {
+            let (len, record) = delivered_record(serde_json::json!({
+                "type": "tool_execution_end", "toolCallId": "call_1", "toolName": "read",
+                "isError": true, "args": args,
+            }));
+            assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+            assert_eq!(record["type"], "tool_execution_end");
+            assert_eq!(record["toolCallId"], "call_1");
+            assert_eq!(record["toolName"], "read");
+            assert_eq!(record["isError"], true);
+        }
+
+        // An identifier too long to carry is cut, not dropped.
+        let (len, record) = delivered_record(serde_json::json!({
+            "type": "message_end",
+            "toolCallId": big,
+            "message": {
+                "role": "toolResult", "toolCallId": "call_2", "toolName": big,
+                "stopReason": "stop", "usage": {"output": 9},
+                "content": [{"type": "text", "id": big}],
+            },
+        }));
+        assert!(len <= MAX_FRAME_SIZE as usize, "{len}");
+        assert_eq!(record["type"], "message_end");
+        let cut = record["toolCallId"].as_str().expect("toolCallId");
+        assert!(cut.len() <= 4096, "{}", cut.len());
+        assert!(cut.len() > 4000 && big.starts_with(cut.trim_end_matches('…')));
+        assert_eq!(record["message"]["role"], "toolResult");
+        assert_eq!(record["message"]["toolCallId"], "call_2");
+        assert_eq!(record["message"]["stopReason"], "stop");
+        assert_eq!(record["message"]["usage"]["output"], 9);
+        assert!(record["message"]["toolName"]
+            .as_str()
+            .is_some_and(|n| n.len() <= 4096));
     }
 
     /// A pass that panics is logged and tried again, not abandoned.
