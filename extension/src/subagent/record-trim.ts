@@ -5,6 +5,7 @@
  */
 import { unlinkSync } from "node:fs";
 import { realClock, type Clock } from "../clock";
+import { parseDuration } from "../config";
 import { readConfig } from "../tui/famulus-settings";
 import { agentRecordPath, isAgentStatusActive, loadAgentChildRecords, type AgentChildRecord } from "./agent-records";
 import { transcriptPath } from "./transcript";
@@ -14,14 +15,13 @@ const MAX_FINISHED_RECORDS = 200;
 /** A record without a writer stamp may belong to an older extension still running. */
 const UNSTAMPED_MIN_AGE_MS = 24 * 3_600_000;
 const DEFAULT_RETENTION_MS = 24 * 3_600_000;
-const UNIT_MS: Record<string, number> = { ms: 1, "": 1000, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 /** `finishedAgentRetention` as the daemon reads it; anything it rejects means its default. */
 export function finishedAgentRetentionMs(configPath: string): number {
   try {
     const value = readConfig(configPath).finishedAgentRetention;
-    const match = typeof value === "string" ? /^(\d+)(ms|s|m|h|d|)$/.exec(value.trim()) : null;
-    if (match) return Number(match[1]) * UNIT_MS[match[2]!]!;
+    const parsed = typeof value === "string" ? parseDuration(value) : undefined;
+    if (parsed !== undefined) return parsed;
   } catch {
     // An unreadable config means the daemon runs with its default too.
   }

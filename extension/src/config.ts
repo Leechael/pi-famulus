@@ -9,6 +9,14 @@ import { homedir } from "node:os";
 import { delimiter, join, win32 } from "node:path";
 import { describeNativeLookup, resolveNativeManagerPath } from "./native-manager.js";
 
+const DURATION_UNIT_MS: Record<string, number> = { ms: 1, "": 1000, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** A duration string as the daemon reads it, in ms; undefined for what it rejects. */
+export function parseDuration(value: string): number | undefined {
+  const match = /^(\d+)(ms|s|m|h|d|)$/.exec(value.trim());
+  return match ? Number(match[1]) * DURATION_UNIT_MS[match[2]!]! : undefined;
+}
+
 export interface FamulusCodemodeConfig {
   mode?: "off" | "on" | "only";
 }

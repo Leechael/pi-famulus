@@ -168,6 +168,19 @@ describe("storage page", () => {
     expect(sessionRetentionText(config)).toBe("14d");
   });
 
+  it.each([
+    ["an empty string", '""'],
+    ["not a duration", '"soon"'],
+    ["a number", "14"],
+    ["an object", "{}"],
+    ["an unknown unit", '"2w"'],
+  ])("shows the default the daemon falls back to for %s", (_label, value) => {
+    mkdirSync(home, { recursive: true });
+    const config = join(home, "config.json");
+    writeFileSync(config, `{"subagentSessionRetention":${value}}`);
+    expect(sessionRetentionText(config)).toBe("60d (default)");
+  });
+
   it("aborts the scan when closed", () => {
     let signal: AbortSignal | undefined;
     let closed = false;

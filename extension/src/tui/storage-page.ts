@@ -2,6 +2,7 @@
 import { MAX_PARKED_AGENTS } from "../storage-report";
 import type { StorageReport, StoreUsage } from "../storage-report";
 import { wrapTextWithAnsi, type PiTuiInteractive, type PiTuiModule } from "./pi-tui-load";
+import { parseDuration } from "../config";
 import { readConfig } from "./famulus-settings";
 
 export function formatBytes(bytes: number): string {
@@ -26,7 +27,7 @@ function formatStorageAge(ms: number): string {
 export function sessionRetentionText(configPath: string): string {
   try {
     const value = readConfig(configPath).subagentSessionRetention;
-    if (value !== undefined && value !== null) return String(value);
+    if (typeof value === "string" && parseDuration(value) !== undefined) return value.trim();
   } catch {
     // An unreadable config means the daemon runs with its default too.
   }
