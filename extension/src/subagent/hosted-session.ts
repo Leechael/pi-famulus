@@ -3,8 +3,10 @@
  * The runner's timers stay; only the session lives in another process.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ManagerClient, ManagerEvent } from "../manager-client";
 import { parentResourceArgs, resolvePiArgv } from "../pi-command";
 import { resolveChildModel, type PiRuntimeDeps } from "./pi-runtime";
@@ -61,6 +63,52 @@ interface ActiveTurn {
   joinedRun: boolean;
 }
 
+function sessionFileIn(dir: string, childId: string): string | undefined {
+  try {
+    // pi names it `<timestamp>_<sessionId>.jsonl`; the newest wins.
+    const name = readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`)).sort().at(-1);
+    return name === undefined ? undefined : join(dir, name);
+  } catch {
+    return undefined;
+  }
+}
+
+function sessionDirSetting(settingsFile: string): string | undefined {
+  try {
+    const value = (JSON.parse(readFileSync(settingsFile, "utf8")) as { sessionDir?: unknown }).sessionDir;
+    return typeof value === "string" && value ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The child's session file where a pi started without `--session-dir` keeps it:
+ * PI_CODING_AGENT_SESSION_DIR, else the `sessionDir` setting, else the per-cwd
+ * directory under the agent dir. Read-only, and pi's own helper for the last
+ * one is not used because it creates the directory.
+ */
+function findDefaultSessionFile(childId: string, cwd: string, agentDir: string, envDir: string | undefined, trusted: boolean): string | undefined {
+  const configured =
+    envDir ||
+    (trusted ? sessionDirSetting(join(cwd, CONFIG_DIR_NAME, "settings.json")) : undefined) ||
+    sessionDirSetting(join(agentDir, "settings.json"));
+  if (configured) return sessionFileIn(resolve(cwd, configured.replace(/^~(?=$|[/\\])/, homedir())), childId);
+  // The child sees its cwd with symlinks resolved.
+  let real = cwd;
+  try {
+    real = realpathSync(cwd);
+  } catch {
+    // A missing cwd fails the spawn itself.
+  }
+  for (const dir of new Set([resolve(real), resolve(cwd)])) {
+    const name = `--${dir.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+    const found = sessionFileIn(join(agentDir, "sessions", name), childId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn {
   return async (req) => {
     const client = deps.getClient();
@@ -80,6 +128,17 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     // home (governed by `subagentSessionRetention`, default 60d) so ephemeral
     // subagents never pollute the user's `~/.pi/agent/sessions/` or `pi -r`.
     const sessionDir = join(deps.getHome(), "agents", "sessions");
+    // A child created before the dedicated directory reopens its own file;
+    // `--session-id` there would silently start it over with no memory.
+    const earlier = sessionFileIn(sessionDir, req.childId)
+      ? undefined
+      : findDefaultSessionFile(
+          req.childId,
+          cwd,
+          deps.getAgentDir?.() ?? getAgentDir(),
+          process.env.PI_CODING_AGENT_SESSION_DIR,
+          deps.getProjectTrusted?.() === true,
+        );
     const inherited = parentResourceArgs();
     const extensionPaths = inherited.filter((_, i) => inherited[i - 1] === "-e");
     const alreadyLoadsUs = extensionPaths.some((path) => path === deps.extensionEntry);
@@ -87,8 +146,7 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     const argv = [
       ...pi.argv,
       "--mode", "rpc",
-      "--session-dir", sessionDir,
-      "--session-id", req.childId,
+      ...(earlier ? ["--session", earlier] : ["--session-dir", sessionDir, "--session-id", req.childId]),
       "--name", `${req.agent.name}: ${req.name}`,
       ...inherited,
       ...(alreadyLoadsUs ? [] : ["-e", deps.extensionEntry]),
