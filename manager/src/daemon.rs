@@ -988,9 +988,11 @@ async fn writer_task<W: tokio::io::AsyncWrite + Unpin>(
         // replay it.
         if write_result.is_ok() {
             if let Some((task, cursor)) = frame.output {
-                let mut m = written.lock().unwrap();
-                let e = m.entry(task).or_insert(0);
-                *e = (*e).max(cursor);
+                // Every watch makes its entry before its first frame. None
+                // here: the task was collected while this one was queued.
+                if let Some(e) = written.lock().unwrap().get_mut(&task) {
+                    *e = (*e).max(cursor);
+                }
             }
         }
         let failed = write_result.is_err();
@@ -1927,13 +1929,7 @@ async fn run_task_gc(state: &Shared, retention_ms: u64) {
         for id in &removed {
             st.registry.tasks.remove(id);
         }
-        // Prune removed task ids from connection written-cursor maps.
-        for conn in st.conns.values() {
-            let mut w = conn.written.lock().unwrap();
-            for id in &removed {
-                w.remove(id);
-            }
-        }
+        forget_cursors(&st, &removed);
     }
     lifecycle::log_line(
         &home,
@@ -1943,6 +1939,16 @@ async fn run_task_gc(state: &Shared, retention_ms: u64) {
             crate::gc::log_ids(&removed)
         ),
     );
+}
+
+/// Drop collected tasks from every connection's written-cursor map.
+fn forget_cursors(st: &DaemonState, task_ids: &[String]) {
+    for conn in st.conns.values() {
+        let mut written = conn.written.lock().unwrap();
+        for id in task_ids {
+            written.remove(id);
+        }
+    }
 }
 
 /// Remove a file, treating "already gone" as success.
@@ -1994,9 +2000,15 @@ fn commit_session_removals(
     }
     if !removed.is_empty() {
         let gone: HashSet<&String> = removed.iter().collect();
-        st.registry
-            .tasks
-            .retain(|_, e| !gone.contains(&e.record.session_id));
+        let mut tasks = Vec::new();
+        st.registry.tasks.retain(|id, e| {
+            let keep = !gone.contains(&e.record.session_id);
+            if !keep {
+                tasks.push(id.clone());
+            }
+            keep
+        });
+        forget_cursors(st, &tasks);
         st.sessions.retain(|sid, _| !gone.contains(sid));
     }
     removed
@@ -7456,6 +7468,48 @@ mod tests {
         remove_conn(&mut st, 1, "closed");
         assert_eq!(st.sessions.len(), cap);
         assert!(!st.sessions.contains_key("s0000"));
+        let _ = std::fs::remove_dir_all(&st.home);
+    }
+
+    /// A backlog flushed after its task was collected must not put the id
+    /// back into the connection's cursor map.
+    #[tokio::test]
+    async fn the_writer_keeps_no_cursor_for_a_collected_task() {
+        let written: Written = Arc::new(Mutex::new(HashMap::from([("sh_live".to_string(), 1)])));
+        let (tx, rx) = mpsc::channel(8);
+        for task in ["sh_live", "sh_gone"] {
+            let frame = OutFrame::output(Arc::new(b"{}".to_vec()), task, 9);
+            assert!(tx.try_send(frame).is_ok());
+        }
+        drop(tx);
+        let live = CountGuard::new(&Default::default());
+        writer_task(tokio::io::sink(), rx, written.clone(), live).await;
+        assert_eq!(
+            *written.lock().unwrap(),
+            HashMap::from([("sh_live".to_string(), 9)])
+        );
+    }
+
+    #[tokio::test]
+    async fn session_removal_drops_its_tasks_cursors() {
+        let (state, found, since) = gc_fixture("cursors", &["gone"]);
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(8);
+        install_test_session(&state, tx, writer);
+        let mut st = state.lock().unwrap();
+        gc_task(&mut st, "gone", "sh_gone", TaskStatus::Completed);
+        let written = st.conns[&1].written.clone();
+        written
+            .lock()
+            .unwrap()
+            .extend([("sh_gone".to_string(), 4), ("sh_other".to_string(), 7)]);
+
+        assert_eq!(commit_session_removals(&mut st, &found, since), ["gone"]);
+
+        assert_eq!(
+            *written.lock().unwrap(),
+            HashMap::from([("sh_other".to_string(), 7)])
+        );
         let _ = std::fs::remove_dir_all(&st.home);
     }
 
