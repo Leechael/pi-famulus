@@ -18,6 +18,7 @@ import {
   startHostedExtension,
   until,
   wakeDetails,
+  writeSessionFile,
 } from "./hosted-fakes";
 import "../../src/index";
 
@@ -60,6 +61,7 @@ describe("reconnect adoption", () => {
       started_at: Date.now() - 1000,
       prompt_head: "work",
     });
+    writeSessionFile(join(home, "agents", "sessions"), childId, home);
     hostedFakeState().lookups.set(childId, { activity: "running", residency: "warm" });
     const ext = await startHostedExtension({ sessionId, cwd: home, sessionFile: file, reason: "resume" });
     try {

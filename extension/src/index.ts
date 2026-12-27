@@ -21,11 +21,11 @@ import { ExitNotifyGate } from "./exit-notify-gate";
 import { ExitWatchdog } from "./exit-watchdog";
 import { createExtensionEventLog } from "./events";
 import { readFileTail } from "./file-tail";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, SessionManager, type ExtensionAPI, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { resolveAgent as resolveAgentDef } from "./agents/definition";
 import { createAgentLoader, type AgentLoader } from "./agents/loader";
 import { createBashOverride, describeBashTool } from "./bash-override";
@@ -51,6 +51,7 @@ import {
   headOf,
   loadAgentChildRecords,
   findAgentChildRecord,
+  agentRecordPath,
   tailOf,
   updateAgentChildMetrics,
   writeAgentChildRecord,
@@ -67,7 +68,7 @@ import { printModeDropWarning, WORK_RETAIN_MS, WorkIndex, type WorkItem } from "
 import { fileURLToPath } from "node:url";
 import { AGENT_WORK_KINDS, type AgentWorkKind } from "./subagent/types";
 import { isFamulusChildSession, modelCandidates } from "./subagent/pi-runtime";
-import { createHostedSessionFn } from "./subagent/hosted-session";
+import { childSessionExists, createHostedSessionFn } from "./subagent/hosted-session";
 import { priorStateOf, runRecordOf } from "./subagent/stored-run";
 import { HerdrStatusReporter } from "./herdr-status";
 import { Osc7501StatusReporter } from "./osc7501-status";
@@ -1049,6 +1050,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           agent,
           timeoutMs: subagentConfig.timeoutMs,
           depth: 1,
+          resume: { sessionFile: rec.session_file },
           ...(workKind ? { workKind } : {}),
         });
         return registry.get(rec.run_id);
@@ -1153,6 +1155,7 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
               agent,
               timeoutMs: subagentConfig.timeoutMs,
               depth: 1,
+              resume: { sessionFile: rec.session_file },
               ...(workKind ? { workKind } : {}),
             });
           } catch {
@@ -1601,6 +1604,15 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
     const registry = new SubagentRegistry({
       clock,
       onEvictChild: (childId) => transcripts.forget(childId),
+      // The archive outlives records by weeks; an id seen there is still spoken for.
+      childIdTaken: (childId) =>
+        existsSync(agentRecordPath(home, startCtx.sessionManager.getSessionId(), childId)) ||
+        childSessionExists(home, childId, {
+          cwd: ctx?.cwd ?? process.cwd(),
+          agentDir: getAgentDir(),
+          envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
+          trusted: ctx?.isProjectTrusted() ?? false,
+        }),
     });
     // M5: agent definitions, reloaded lazily (mtime-cached) per subagent call.
     agentLoader = createAgentLoader({
@@ -1790,6 +1802,9 @@ function createFamulusRuntime(retiring?: Promise<unknown>): FamulusRuntime {
           ...(c.result?.stalls ? { stalls: c.result.stalls } : {}),
           ...(c.prompt !== undefined ? { prompt_head: headOf(c.prompt) } : {}),
         };
+        const sessionFile = hosting?.sessionFile;
+        if (sessionFile) rec.session_file = sessionFile;
+        if (c.conversationGone) rec.conversation_gone = true;
         const resultText = c.result?.text ?? c.restored?.resultText;
         if (resultText) rec.result_tail = tailOf(resultText);
         const endReason = agentEndReason(c.status, c.result);

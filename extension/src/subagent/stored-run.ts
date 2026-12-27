@@ -71,6 +71,7 @@ export function runRecordOf(runId: string, records: readonly AgentChildRecord[])
         agent: rec.agent,
         status: rec.status,
         ...(rec.model !== undefined ? { model: rec.model } : {}),
+        ...(rec.conversation_gone ? { resumable: false, conversationGone: true } : {}),
         ...(prior.result ? { result: prior.result } : {}),
         startedAt: rec.started_at,
         ...(rec.ended_at !== undefined ? { endedAt: rec.ended_at } : {}),

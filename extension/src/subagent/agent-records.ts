@@ -58,6 +58,10 @@ export interface AgentChildRecord {
   transcript?: string;
   /** A subagent-done wake still needs to land in the session file. */
   wake_due?: boolean;
+  /** The child's Pi session file, once it has reported one. */
+  session_file?: string;
+  /** A resume found no session file. */
+  conversation_gone?: boolean;
   /** Process that last wrote this record; absent from older extensions. */
   writer_pid?: number;
   /** Last coded reconcile/delivery warning for this child, if any. */
@@ -121,6 +125,7 @@ export function writeAgentChildRecord(home: string, record: AgentChildRecord): v
   try {
     const prev = parseRecord(readFileSync(path, "utf8"));
     if (record.wake_due !== false && prev?.wake_due === true) next = { ...next, wake_due: true };
+    if (record.session_file === undefined && prev?.session_file) next = { ...next, session_file: prev.session_file };
     if (record.reconcile_error === undefined && prev?.reconcile_error) {
       next = {
         ...next,

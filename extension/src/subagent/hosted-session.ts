@@ -3,15 +3,16 @@
  * The runner's timers stay; only the session lives in another process.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ManagerClient, ManagerEvent } from "../manager-client";
 import { parentResourceArgs, resolvePiArgv } from "../pi-command";
 import { resolveChildModel, type PiRuntimeDeps } from "./pi-runtime";
-import type {
-  ChildRunRequest,
+import {
+  ConversationGoneError,
+  type ChildRunRequest,
   ChildSessionAdapter,
   ChildSessionEvent,
   ChildTokenUsage,
@@ -35,6 +36,8 @@ interface HostingView {
   sessionFile?: string;
   sessionId?: string;
 }
+
+type InputOp = "prompt" | "prompt_steer" | "prompt_follow";
 
 /**
  * One prompt whose turn the parent supervises.
@@ -63,10 +66,11 @@ interface ActiveTurn {
   joinedRun: boolean;
 }
 
-function sessionFileIn(dir: string, childId: string): string | undefined {
+function sessionFileIn(dir: string, childId: string, accept: (file: string) => boolean = () => true): string | undefined {
   try {
     // pi names it `<timestamp>_<sessionId>.jsonl`; the newest wins.
-    const name = readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`)).sort().at(-1);
+    const names = readdirSync(dir).filter((file) => file.endsWith(`_${childId}.jsonl`)).sort().reverse();
+    const name = names.find((file) => accept(join(dir, file)));
     return name === undefined ? undefined : join(dir, name);
   } catch {
     return undefined;
@@ -96,24 +100,79 @@ export function defaultSessionRoot(cwd: string, agentDir: string, envDir: string
   return configuredSessionDir(cwd, agentDir, envDir, trusted) ?? join(agentDir, "sessions");
 }
 
+interface SessionDir {
+  dir: string;
+  /** Only this cwd's sessions live there, so an id found in it is this child's. */
+  ownCwd: boolean;
+}
+
+export interface SessionLookup {
+  cwd: string;
+  agentDir: string;
+  envDir: string | undefined;
+  trusted: boolean;
+}
+
 /**
- * The child's session file where a pi started without `--session-dir` keeps it.
+ * Where a pi started without `--session-dir` keeps this cwd's sessions.
  * Read-only, and pi's own helper for the per-cwd directory is not used because
  * it creates the directory.
  */
-function findDefaultSessionFile(childId: string, cwd: string, agentDir: string, envDir: string | undefined, trusted: boolean): string | undefined {
+function legacySessionDirs({ cwd, agentDir, envDir, trusted }: SessionLookup): SessionDir[] {
   const configured = configuredSessionDir(cwd, agentDir, envDir, trusted);
-  if (configured) return sessionFileIn(configured, childId);
+  if (configured) return [{ dir: configured, ownCwd: false }];
   // The child sees its cwd with symlinks resolved.
-  let real = cwd;
+  return [...new Set([realCwd(cwd), resolve(cwd)])].map((dir) => ({
+    dir: join(agentDir, "sessions", `--${dir.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`),
+    ownCwd: true,
+  }));
+}
+
+function realCwd(cwd: string): string {
   try {
-    real = realpathSync(cwd);
+    return realpathSync(cwd);
   } catch {
-    // A missing cwd fails the spawn itself.
+    return resolve(cwd);
   }
-  for (const dir of new Set([resolve(real), resolve(cwd)])) {
-    const name = `--${dir.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-    const found = sessionFileIn(join(agentDir, "sessions", name), childId);
+}
+
+/** The cwd pi recorded in a session file's header line. */
+function sessionCwdOf(file: string): string | undefined {
+  try {
+    const header = JSON.parse(readFileSync(file, "utf8").split("\n", 1)[0]!) as { cwd?: unknown };
+    return typeof header.cwd === "string" ? header.cwd : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The dedicated directory for hosted children, shared by every cwd. */
+const archiveDir = (home: string): string => join(home, "agents", "sessions");
+
+/** Whether any session file on disk already carries this child id. */
+export function childSessionExists(home: string, childId: string, lookup: SessionLookup): boolean {
+  return [archiveDir(home), ...legacySessionDirs(lookup).map((entry) => entry.dir)]
+    .some((dir) => sessionFileIn(dir, childId) !== undefined);
+}
+
+/**
+ * The file an existing child reopens: archive first, then where it was before.
+ * A known file name is the only one accepted; without it the id has to be
+ * found among this cwd's sessions.
+ */
+function resumeFile(home: string, childId: string, known: string | undefined, lookup: SessionLookup): string | undefined {
+  const dirs: SessionDir[] = [{ dir: archiveDir(home), ownCwd: false }, ...legacySessionDirs(lookup)];
+  if (known) {
+    const name = basename(known);
+    return [join(dirs[0]!.dir, name), known, ...dirs.slice(1).map((entry) => join(entry.dir, name))].find((path) => existsSync(path));
+  }
+  const cwd = realCwd(lookup.cwd);
+  for (const { dir, ownCwd } of dirs) {
+    const found = sessionFileIn(dir, childId, (file) => {
+      if (ownCwd) return true;
+      const recorded = sessionCwdOf(file);
+      return recorded !== undefined && realCwd(recorded) === cwd;
+    });
     if (found) return found;
   }
   return undefined;
@@ -137,26 +196,24 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     // Keep subagent Pi session JSONLs in a dedicated directory under famulus
     // home (governed by `subagentSessionRetention`, default 60d) so ephemeral
     // subagents never pollute the user's `~/.pi/agent/sessions/` or `pi -r`.
-    const sessionDir = join(deps.getHome(), "agents", "sessions");
-    // A child created before the dedicated directory reopens its own file;
-    // `--session-id` there would silently start it over with no memory.
-    const earlier = sessionFileIn(sessionDir, req.childId)
-      ? undefined
-      : findDefaultSessionFile(
-          req.childId,
-          cwd,
-          deps.getAgentDir?.() ?? getAgentDir(),
-          process.env.PI_CODING_AGENT_SESSION_DIR,
-          deps.getProjectTrusted?.() === true,
-        );
+    const sessionDir = archiveDir(deps.getHome());
+    const lookup: SessionLookup = {
+      cwd,
+      agentDir: deps.getAgentDir?.() ?? getAgentDir(),
+      envDir: process.env.PI_CODING_AGENT_SESSION_DIR,
+      trusted: deps.getProjectTrusted?.() === true,
+    };
+    // A resume, including re-creating an evicted child, never launches:
+    // `--session-id` would silently start it over with no memory.
+    let exists = req.resume !== undefined;
     const inherited = parentResourceArgs();
     const extensionPaths = inherited.filter((_, i) => inherited[i - 1] === "-e");
     const alreadyLoadsUs = extensionPaths.some((path) => path === deps.extensionEntry);
     const trustInherited = inherited.some((arg) => arg === "-a" || arg === "--approve" || arg === "-na" || arg === "--no-approve");
-    const argv = [
+    const argvFor = (session: string[]) => [
       ...pi.argv,
       "--mode", "rpc",
-      ...(earlier ? ["--session", earlier] : ["--session-dir", sessionDir, "--session-id", req.childId]),
+      ...session,
       "--name", `${req.agent.name}: ${req.name}`,
       ...inherited,
       ...(alreadyLoadsUs ? [] : ["-e", deps.extensionEntry]),
@@ -178,7 +235,20 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
     env.PI_FAMULUS_CHILD_NAME = req.name;
     // Also re-creates a child whose record the daemon evicted, which deletes
     // its prompt file along with it.
-    const spawn = async () => {
+    const spawn = async (lastFile?: string): Promise<Record<string, unknown>> => {
+      let session = ["--session-dir", sessionDir, "--session-id", req.childId];
+      if (exists) {
+        const hosted = await client.hostedLookup({ sessionId: req.childId }).catch(() => null);
+        const known = typeof hosted?.session_file === "string" ? hosted.session_file : lastFile ?? req.resume?.sessionFile;
+        const file = resumeFile(deps.getHome(), req.childId, known, lookup);
+        if (!file) {
+          // A process the daemon still runs needs watching, not starting.
+          if (hosted?.residency !== "warm") throw new ConversationGoneError(req.childId);
+          await client.agentWatch(req.childId);
+          return hosted;
+        }
+        session = ["--session", file];
+      }
       mkdirSync(promptPath, { recursive: true });
       writeFileSync(promptFile, req.agent.systemPrompt);
       mkdirSync(sessionDir, { recursive: true });
@@ -186,10 +256,14 @@ export function createHostedSessionFn(deps: HostedSessionDeps): CreateSessionFn 
         childId: req.childId,
         runId: req.runId,
         name: req.name,
-        argv,
+        argv: argvFor(session),
         cwd,
         env,
+      }).catch((err: unknown) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(`subagent ${req.childId} was not started: ${reason}`, { cause: err });
       });
+      exists = true;
       await client.agentWatch(req.childId);
       return spawned;
     };
@@ -230,12 +304,13 @@ class HostedRpcSession implements ChildSessionAdapter {
   private disposed = false;
   /** Re-creating an evicted child failed; cleared when a later attempt works. */
   private lost = false;
+  private gone = false;
   private recreating: Promise<void> | null = null;
 
   constructor(
     private readonly client: ManagerClient,
     private readonly childId: string,
-    private readonly spawn: () => Promise<Record<string, unknown>>,
+    private readonly spawn: (lastFile?: string) => Promise<Record<string, unknown>>,
     init: { warning?: string; resolvedModel?: string; effectiveThinkingLevel?: string; sessionFile?: string; sessionId?: string; activity?: string },
   ) {
     this.warning = init.warning;
@@ -268,7 +343,8 @@ class HostedRpcSession implements ChildSessionAdapter {
     if (this.activeTurn) this.finishTurn(this.activeTurn);
     const turn = this.beginTurn(joinedRun);
     try {
-      const response = await this.input(joinedRun ? "prompt_steer" : "prompt", text, () => this.activeTurn === turn);
+      // Re-read on a retry: a re-created child has no run to join.
+      const response = await this.input(() => (turn.joinedRun ? "prompt_steer" : "prompt"), text, () => this.activeTurn === turn);
       this.acceptPrompt(turn, response);
     } catch (err) {
       this.finishTurn(turn);
@@ -289,12 +365,16 @@ class HostedRpcSession implements ChildSessionAdapter {
     return !this.lost;
   }
 
+  conversationGone(): boolean {
+    return this.gone;
+  }
+
   /**
    * Send input, re-creating a child the daemon no longer knows (it drops old
    * parked records without a notice). One re-creation and one retry.
    */
-  private async input(op: "prompt" | "prompt_steer" | "prompt_follow", text: string, stillWanted = () => true): Promise<Record<string, unknown>> {
-    const send = () => this.client.agentInput(this.childId, op, text, "parent");
+  private async input(op: InputOp | (() => InputOp), text: string, stillWanted = () => true): Promise<Record<string, unknown>> {
+    const send = () => this.client.agentInput(this.childId, typeof op === "function" ? op() : op, text, "parent");
     try {
       return await send();
     } catch (err) {
@@ -308,9 +388,12 @@ class HostedRpcSession implements ChildSessionAdapter {
   private recreate(): Promise<void> {
     this.recreating ??= (async () => {
       try {
-        const spawned = await this.spawn();
+        const spawned = await this.spawn(this.hostingView.sessionFile);
         this.lost = false;
+        this.gone = false;
         this.streaming = false;
+        // The run a waiting prompt meant to join died with the old process.
+        if (this.activeTurn) Object.assign(this.activeTurn, { joinedRun: false, sawStart: false, settled: false });
         this.hostingView = {
           ...this.hostingView,
           residency: "warm",
@@ -319,6 +402,7 @@ class HostedRpcSession implements ChildSessionAdapter {
         };
       } catch (err) {
         this.lost = true;
+        this.gone = err instanceof ConversationGoneError;
         this.hostingView.residency = "none";
         const reason = err instanceof Error ? err.message : String(err);
         throw new Error(`subagent ${this.childId} cannot be resumed: the daemon no longer holds it and re-creating it failed: ${reason}`);

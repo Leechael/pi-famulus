@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { agentRecordPath, writeAgentChildRecord } from "../../src/subagent/agent-records";
-import { hostedFakeState, resetHostedFakes, settleAsync, startHostedExtension, textOf, until } from "./hosted-fakes";
+import { hostedFakeState, resetHostedFakes, settleAsync, startHostedExtension, textOf, until, writeSessionFile } from "./hosted-fakes";
 // Load the extension at collection time, outside the first test's timeout (see startHostedExtension).
 import "../../src/index";
 
@@ -36,6 +36,7 @@ describe("resume a hosted child by child_id after the parent dies", () => {
       name: "worker", agent: "worker", status: "running", started_at: Date.now() - 1_000,
     });
     hostedFakeState().lookups.set(childId, { child_id: childId, residency: "warm", activity: "idle", parent_session: sessionId });
+    writeSessionFile(join(home, "agents", "sessions"), childId, home);
     const ext = await startHostedExtension({ sessionId, cwd: home });
     try {
       const spawn = ext.manager.agentSpawn.bind(ext.manager);
@@ -70,6 +71,7 @@ describe("resume a hosted child by child_id after the parent dies", () => {
         name: childId, agent: "worker", status: "running", started_at: Date.now() - 60_000,
       });
       hostedFakeState().lookups.set(childId, { child_id: childId, residency: "warm", activity: "idle", parent_session: sessionId });
+      writeSessionFile(join(home, "agents", "sessions"), childId, home);
     }
     const ext = await startHostedExtension({ sessionId, cwd: home });
     try {
@@ -101,6 +103,8 @@ describe("resume a hosted child by child_id after the parent dies", () => {
       activity: "idle",
       parent_session: SESSION,
     });
+
+    writeSessionFile(join(home, "agents", "sessions"), CHILD, home);
 
     const ext = await startHostedExtension({ sessionId: SESSION, cwd: home });
     try {

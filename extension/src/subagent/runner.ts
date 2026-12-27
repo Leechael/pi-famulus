@@ -310,6 +310,10 @@ class InProcessChildHandle implements DisposableChildHandle {
     return this.session?.resumable?.() ?? true;
   }
 
+  conversationGone(): boolean {
+    return this.session?.conversationGone?.() ?? false;
+  }
+
   resolvedModel(): string | undefined {
     return this.resolvedModel_ ?? this.session?.resolvedModel;
   }
@@ -374,7 +378,7 @@ class InProcessChildHandle implements DisposableChildHandle {
    * The previous parent died; this generation is interrupted, not prompted.
    */
   async attachIdle(): Promise<void> {
-    this.sessionCreation = this.createSession(this.req);
+    this.sessionCreation = this.createSession({ ...this.req, resume: this.req.resume ?? {} });
     const created =
       await this.sessionCreation;
     this.sessionCreation = null;
@@ -392,7 +396,7 @@ class InProcessChildHandle implements DisposableChildHandle {
 
   /** Bind a hosted child whose turn is still running and wait for it to settle. */
   async attachLive(): Promise<void> {
-    this.sessionCreation = this.createSession(this.req);
+    this.sessionCreation = this.createSession({ ...this.req, resume: this.req.resume ?? {} });
     const created = await this.sessionCreation;
     this.sessionCreation = null;
     if (this.disposed) return;

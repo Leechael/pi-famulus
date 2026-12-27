@@ -84,6 +84,19 @@ export interface ChildRunRequest {
   /** Soft budget per turn: reaching it wakes the parent; it does not abort. */
   timeoutMs: number;
   depth: number; // main session = 0, child = 1
+  /**
+   * Present when the child already exists: its own session file is reopened,
+   * never a new one. `sessionFile` is the last one it was known to use.
+   */
+  resume?: { sessionFile?: string };
+}
+
+/** A resume found no session file: starting one would lose the child's memory unnoticed. */
+export class ConversationGoneError extends Error {
+  constructor(childId: string) {
+    super(`subagent ${childId} cannot be resumed: its conversation is gone (no session file for it)`);
+    this.name = "ConversationGoneError";
+  }
 }
 
 export interface ChildTokenUsage {
@@ -146,6 +159,7 @@ export interface ChildHandle {
   hosting?(): { residency?: string; driver?: string; cacheExpiresAt?: number; sessionFile?: string; sessionId?: string } | undefined;
   /** False once the child's session is known to be unrecoverable. */
   resumable?(): boolean;
+  conversationGone?(): boolean;
 }
 
 /**
@@ -178,6 +192,8 @@ export interface ChildSessionAdapter {
   isStreaming(): boolean;
   /** False once the session cannot be brought back for another turn. */
   resumable?(): boolean;
+  /** The session file could not be found again. */
+  conversationGone?(): boolean;
   /** Current queued steering drain mode, when supported by the runtime. */
   getSteeringMode?(): "all" | "one-at-a-time";
   subscribe(listener: (event: ChildSessionEvent) => void): () => void;

@@ -31,6 +31,7 @@ import type {
   DisposableChildHandle,
 } from "./types";
 import type { PriorChildState } from "./stored-run";
+import { ConversationGoneError } from "./types";
 
 async function awaitDisposals(disposals: Array<void | Promise<void>>): Promise<void> {
   const results = await Promise.allSettled(disposals);
@@ -55,6 +56,8 @@ export interface RunRecord {
     status: ChildStatus;
     /** Set to false once the child's session cannot be brought back. */
     resumable?: boolean;
+    /** Why, when its session file is what is missing. */
+    conversationGone?: boolean;
     /** User-authored prompt (after chain interpolation), without injected preamble. */
     prompt?: string;
     /** Agent-authored instructions prepended to the task prompt. */
@@ -93,6 +96,8 @@ export interface SubagentRegistryOptions {
   clock?: Clock;
   /** FIFO cap on settled (non-warm) runs retained in RAM (default 64). */
   maxCompletedRuns?: number;
+  /** True for an id that something outside this registry already holds. */
+  childIdTaken?: (childId: string) => boolean;
   /** Optional cleanup hook called when a settled child is evicted from RAM. */
   onEvictChild?: (childId: string) => void;
 }
@@ -135,6 +140,7 @@ interface InternalChild {
   endedAt?: number;
   turn: number;
   handle?: ChildHandle;
+  conversationGone?: boolean;
   starting?: Promise<ChildHandle>;
   shouldStart?: () => boolean;
   /** Initial admission wait while runner.start() has not returned its handle. */
@@ -227,6 +233,7 @@ export class SubagentRegistry implements RunRegistry {
   private readonly clock: Clock;
   private readonly maxCompletedRuns: number;
   private readonly onEvictChild?: (childId: string) => void;
+  private readonly childIdTaken?: (childId: string) => boolean;
 
   private runner: ChildRunner | null = null;
   private readonly runs = new Map<string, InternalRun>();
@@ -238,6 +245,7 @@ export class SubagentRegistry implements RunRegistry {
     this.clock = opts.clock ?? realClock;
     this.maxCompletedRuns = opts.maxCompletedRuns ?? DEFAULT_MAX_COMPLETED_RUNS;
     this.onEvictChild = opts.onEvictChild;
+    this.childIdTaken = opts.childIdTaken;
   }
 
   private now(): number {
@@ -419,9 +427,11 @@ export class SubagentRegistry implements RunRegistry {
       const failed = child.handle as DisposableChildHandle | undefined;
       child.handle = undefined;
       await failed?.dispose?.();
+      this.noteAttachFailure(child, error);
       throw error;
     }
     if (!this.children.has(child.childId)) return handle;
+    child.conversationGone = false;
     child.handle = handle;
     handle.result.then((result) => this.settleChild(child.childId, result));
     const resolved = handle.resolvedModel();
@@ -456,6 +466,7 @@ export class SubagentRegistry implements RunRegistry {
       const failed = child.handle as DisposableChildHandle | undefined;
       child.handle = undefined;
       await failed?.dispose?.();
+      this.noteAttachFailure(child, error);
       throw error;
     }
     if (!this.children.has(child.childId)) return handle;
@@ -479,7 +490,7 @@ export class SubagentRegistry implements RunRegistry {
     const run = this.runs.get(runId);
     if (!run) throw new Error(`unknown run ${runId}`);
     const child: InternalChild = {
-      childId: this.newId("ch_"),
+      childId: this.newId("ch_", this.childIdTaken),
       runId,
       name: info.name,
       agent: info.agent,
@@ -879,10 +890,17 @@ export class SubagentRegistry implements RunRegistry {
     }
   }
 
-  private newId(prefix: string): string {
+  private noteAttachFailure(child: InternalChild, error: unknown): void {
+    if (!(error instanceof ConversationGoneError)) return;
+    child.conversationGone = true;
+    const run = this.runs.get(child.runId);
+    if (run) this.emit(run);
+  }
+
+  private newId(prefix: string, taken?: (id: string) => boolean): string {
     for (;;) {
       const id = prefix + randomBytes(4).toString("hex");
-      if (!this.runs.has(id) && !this.children.has(id)) return id;
+      if (!this.runs.has(id) && !this.children.has(id) && !taken?.(id)) return id;
     }
   }
 
@@ -903,6 +921,7 @@ function snapshot(run: InternalRun, now: number): RunRecord {
       ...(c.model !== undefined ? { model: c.model } : {}),
       status: c.status,
       ...(c.handle?.resumable?.() === false ? { resumable: false } : {}),
+      ...(c.conversationGone || c.handle?.conversationGone?.() ? { resumable: false, conversationGone: true } : {}),
       ...(c.prompt !== undefined ? { prompt: c.prompt } : {}),
       ...(c.preamble !== undefined ? { preamble: c.preamble } : {}),
       result: c.result,

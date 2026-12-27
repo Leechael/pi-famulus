@@ -8,6 +8,8 @@
  * State lives on globalThis: tests that call vi.resetModules() load a new
  * copy of this module through the mock, and both copies must share it.
  */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export interface SpawnCall {
@@ -250,6 +252,7 @@ export class FakeHostedManager {
   async agentSpawn(input: SpawnCall): Promise<Record<string, unknown>> {
     this.requireHostedProtocol();
     this.spawns.push(input);
+    writeLaunchedSession(input);
     const found = hostedFakeState().lookups.get(input.childId);
     const activity = typeof found?.activity === "string" ? found.activity : "idle";
     const residency = typeof found?.residency === "string" ? found.residency : "warm";
@@ -281,6 +284,20 @@ export class FakeHostedManager {
   }
 
   async agentCache(): Promise<void> {}
+}
+
+/** What a launched pi leaves in `--session-dir`, so that a later resume finds it. */
+function writeLaunchedSession({ argv, cwd, childId }: SpawnCall): void {
+  const dir = argv[argv.indexOf("--session-dir") + 1];
+  if (argv.includes("--session-dir") && dir) writeSessionFile(dir, childId, cwd);
+}
+
+/** A child's session file, as pi names it and heads it. */
+export function writeSessionFile(dir: string, childId: string, cwd: string): string {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `2026-12-01T00-00-00-000Z_${childId}.jsonl`);
+  writeFileSync(file, `${JSON.stringify({ type: "session", id: childId, cwd })}\n`);
+  return file;
 }
 
 export type Handler = (event: unknown, ctx: unknown) => unknown;
