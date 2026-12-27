@@ -45,9 +45,9 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
-    /// The session file each connected pi session named in its Hello. Session
-    /// migration leaves these alone.
-    open_files: HashMap<u64, PathBuf>,
+    /// The session file each connection named in its Hello. Session migration
+    /// leaves these alone, and no child is started on one of another pi's.
+    open_files: HashMap<u64, OpenFile>,
     /// The pi session of each connected extension.
     connected: HashMap<u64, String>,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
@@ -55,6 +55,13 @@ struct Inner {
     claims: claims::Claims,
     /// Found while loading the records, until the daemon takes it.
     migration: Option<session_migration::Migration>,
+}
+
+struct OpenFile {
+    /// Canonical.
+    file: PathBuf,
+    /// Reported by the hosted child whose conversation it is.
+    by_child: bool,
 }
 
 struct Agent {
@@ -240,7 +247,7 @@ impl Hosted {
                 .filter_map(|a| a.session_file.as_deref())
                 .map(|f| canonical(Path::new(f)))
                 .collect();
-            let open: HashSet<&PathBuf> = g.open_files.values().collect();
+            let open: HashSet<&PathBuf> = g.open_files.values().map(|o| &o.file).collect();
             let trash = crate::gc::trash_dir(&g.home);
             std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {e}", trash.display()))?;
             for file in batch {
@@ -486,8 +493,8 @@ impl Hosted {
         claimant: Option<&str>,
     ) {
         let mut g = self.inner.lock().unwrap();
-        g.open_files
-            .insert(conn_id, canonical(Path::new(session_file)));
+        let file = canonical(Path::new(session_file));
+        g.open_files.insert(conn_id, OpenFile { file, by_child });
         if let Some(session_id) = claimant {
             claim_locked(&mut g, conn_id, session_id, session_file);
         }
@@ -577,6 +584,15 @@ impl Hosted {
             let start_argv =
                 session_migration::session_argv(argv.clone(), &cwd, &archive, recorded)
                     .map_err(|e| ProtoError::new(E_BAD_REQUEST, e))?;
+            // Claimed or not, loaded or not: one file has one writer.
+            if let Some(holder) = holder_of(&g, &cwd, &start_argv) {
+                return Err(ProtoError::new(
+                    E_FORBIDDEN,
+                    format!(
+                        "the session file of {child_id} is open in pi session {holder}; close it there first"
+                    ),
+                ));
+            }
             let generation = g
                 .agents
                 .get(child_id)
@@ -1764,6 +1780,17 @@ fn child_by_file(g: &Inner, file: &str) -> Option<String> {
         .iter()
         .find(|(f, _)| Path::new(f).file_name() == Some(name) && canonical(Path::new(f)) == real)
         .map(|(_, id)| id.clone())
+}
+
+/// The connected pi session, other than a hosted child, that has open the
+/// file `argv` would open.
+fn holder_of(g: &Inner, cwd: &str, argv: &[String]) -> Option<String> {
+    let wanted = session_migration::session_file_of(argv)?;
+    let real = canonical(&Path::new(cwd).join(wanted));
+    g.open_files
+        .iter()
+        .find(|(_, open)| !open.by_child && open.file == real)
+        .map(|(conn, _)| g.connected.get(conn).cloned().unwrap_or_default())
 }
 
 /// Someone other than the child opened a child's session file, record or no

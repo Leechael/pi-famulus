@@ -797,3 +797,68 @@ fn a_child_naming_its_own_file_claims_nothing() {
 
     assert!(claimed_set(&home).is_empty());
 }
+
+/// A claim protects the file from GC; it does not let two pi processes
+/// append to it.
+#[test]
+fn a_session_file_open_in_a_users_pi_is_not_started_by_its_parent() {
+    let home = Home::new("hosted-two-writers");
+    let _daemon = home.start_daemon();
+    // Only the archive file: no record, and no agent in memory.
+    let file = home.path.join("agents/sessions/2026_ch_0c1a3000.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{}\n").unwrap();
+    let user = open_as_parent(&home, "sess-user", &file);
+    assert_eq!(claimed_set(&home), [file.canonicalize().unwrap()]);
+    let mut parent = home.connect();
+    parent.hello_ext("sess-origin");
+    let path = file.to_str().unwrap().to_string();
+    let flags = ["--session", path.as_str()];
+
+    let (refused, log) = spawn_with(&home, &mut parent, "ch_0c1a3000", "r", &flags);
+
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert!(refused.to_string().contains("sess-user"), "{refused}");
+    assert!(started_with(&log).is_empty(), "a second writer was started");
+    assert!(!home.path.join("agents/ch_0c1a3000.json").exists());
+
+    drop(user);
+    let accepted = poll_until(Duration::from_secs(5), || {
+        let (reply, _) = spawn_with(&home, &mut parent, "ch_0c1a3000", "r", &flags);
+        (reply["ok"] == json!(true)).then_some(())
+    });
+    assert!(accepted.is_some(), "still refused after the user's pi left");
+    assert_eq!(started_with(&log), [flags]);
+}
+
+/// The child's own report of its file is not a second writer.
+#[test]
+fn a_child_reporting_its_own_file_does_not_block_its_next_start() {
+    let home = Home::new("hosted-own-respawn");
+    let _daemon = home.start_daemon();
+    let mut parent = home.connect();
+    parent.hello_ext("sess-own");
+    let file = home.path.join("agents/sessions/2026_ch_0c1a4000.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{}\n").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let flags = ["--session", path.as_str()];
+    let (reply, log) = spawn_with(&home, &mut parent, "ch_0c1a4000", "r", &flags);
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    let record: Value =
+        serde_json::from_slice(&fs::read(home.path.join("agents/ch_0c1a4000.json")).unwrap())
+            .unwrap();
+    let mut child = home.connect();
+    child.request_ok(json!({
+        "type": "hello", "client_kind": "extension", "session_id": "pi-child",
+        "pi_pid": std::process::id(), "session_file": file,
+        "protocol": pi_famulus::proto::PROTOCOL, "extension_version": "test",
+        "role": "child", "child_id": "ch_0c1a4000", "token": record["token"],
+    }));
+    parent.request_ok(json!({"type": "agent_park", "child_id": "ch_0c1a4000"}));
+
+    let (reply, _) = spawn_with(&home, &mut parent, "ch_0c1a4000", "r", &flags);
+
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(started_with(&log).len(), 2);
+}

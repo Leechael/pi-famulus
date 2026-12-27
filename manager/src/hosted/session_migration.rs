@@ -135,6 +135,14 @@ fn session_flags(argv: &[String]) -> Vec<Flag> {
     found
 }
 
+/// The session file `argv` tells pi to open.
+pub(super) fn session_file_of(argv: &[String]) -> Option<String> {
+    session_flags(argv)
+        .into_iter()
+        .find(|f| f.name == "--session")
+        .map(|f| f.value)
+}
+
 /// The argv to start a child with. `recorded` is the session file in the
 /// daemon's record of the child: it, else an explicit `--session`, must be
 /// opened, at its own path or under the same base name in the archive, or the
@@ -571,7 +579,7 @@ fn eligible(
     let open = g
         .open_files
         .values()
-        .any(|f| f.file_name() == file.file_name());
+        .any(|o| o.file.file_name() == file.file_name());
     if open {
         return Err(Outcome::Skipped { retry: true });
     }
