@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agentRecordPath, writeAgentChildRecord, type AgentChildRecord } from "../../src/subagent/agent-records";
 import { trimAgentRecords, type TrimDeps } from "../../src/subagent/record-trim";
 import { SubagentRegistry } from "../../src/subagent/registry";
+import { ManagerClient } from "../../src/manager-client";
 import { transcriptPath } from "../../src/subagent/transcript";
 
 const HOUR = 3_600_000;
@@ -54,9 +55,8 @@ function deps(overrides: Partial<TrimDeps> = {}): TrimDeps {
     retentionMs: () => 0,
     fenced: () => true,
     inRegistry: () => false,
-    everHeld: () => true,
     holdsWarm: () => false,
-    daemonHolds: async () => false,
+    warmChildren: async () => [],
     forget: () => {},
     ...overrides,
   };
@@ -123,15 +123,8 @@ describe("trimming this session's finished records", () => {
     writeUnstamped("ch_done", { ...dead, run_id: "run_half" });
     writeUnstamped("ch_still", { ...dead, run_id: "run_half", status: "running" });
     writeUnstamped("ch_held", dead);
-    writeUnstamped("ch_unsure", dead);
-    await trimAgentRecords(deps({
-      isPidAlive: () => false,
-      daemonHolds: async (id) => {
-        if (id === "ch_unsure") throw new Error("lookup failed");
-        return id === "ch_held";
-      },
-    }));
-    for (const id of ["ch_done", "ch_still", "ch_held", "ch_unsure"]) expect(present(id), id).toBe(true);
+    await trimAgentRecords(deps({ isPidAlive: () => false, warmChildren: async () => ["ch_held"] }));
+    for (const id of ["ch_done", "ch_still", "ch_held"]) expect(present(id), id).toBe(true);
   });
 
   it("takes an unstamped record only when it ended at least 24 hours ago", async () => {
@@ -152,66 +145,123 @@ describe("trimming this session's finished records", () => {
     expect([0, 1, 2].every((i) => present(`ch_pin${i}`))).toBe(true);
   });
 
+  it("counts the cap over the records the daemon lets go, not over its warm children", async () => {
+    const ids = Array.from({ length: 205 }, (_, i) => `ch_${String(i).padStart(3, "0")}`);
+    ids.forEach((id, i) => write(id, { ended_at: NOW - HOUR + i }));
+    const warm = ids.slice(-3);
+    let asked = 0;
+    await trimAgentRecords(deps({ retentionMs: () => 24 * HOUR, warmChildren: async () => (asked++, warm) }));
+    expect(asked, "one status call for the whole pass").toBe(1);
+    expect(ids.filter((id) => !present(id))).toEqual(ids.slice(0, 2));
+  });
+
+  it("removes nothing of 201 records when the newest is warm and 200 are left", async () => {
+    const ids = Array.from({ length: 201 }, (_, i) => `ch_${String(i).padStart(3, "0")}`);
+    ids.forEach((id, i) => write(id, { ended_at: NOW - HOUR + i }));
+    await trimAgentRecords(deps({ retentionMs: () => 24 * HOUR, warmChildren: async () => [ids[200]!] }));
+    expect(ids.filter((id) => !present(id))).toEqual([]);
+  });
+
+  /** The list as the real client reads it from a status reply. */
+  const warmIn = (reply: Record<string, unknown>) => async () => {
+    const wire = { request: async () => reply } as unknown as ManagerClient;
+    return (await ManagerClient.prototype.status.call(wire, { includeSessions: false })).warm_agents;
+  };
+
+  it.each([
+    ["has no warm_agents", {}],
+    ["has a warm_agents that is not a list", { warm_agents: "ch_old" }],
+    ["has a warm_agents that lists something else", { warm_agents: [1] }],
+  ])("trims nothing when the status reply %s", async (_label, reply) => {
+    write("ch_old");
+    await trimAgentRecords(deps({ warmChildren: warmIn(reply) }));
+    expect(present("ch_old")).toBe(true);
+    expect(existsSync(transcriptOf("ch_old"))).toBe(true);
+  });
+
+  it("trims when the status reply lists no warm child, and keeps one it lists", async () => {
+    write("ch_old");
+    write("ch_attached");
+    await trimAgentRecords(deps({ warmChildren: warmIn({ warm_agents: ["ch_attached"] }) }));
+    expect([present("ch_old"), present("ch_attached")]).toEqual([false, true]);
+    await trimAgentRecords(deps({ warmChildren: warmIn({ warm_agents: [] }) }));
+    expect(present("ch_attached")).toBe(false);
+  });
+
+  it("trims nothing when the status call fails", async () => {
+    write("ch_old");
+    await trimAgentRecords(deps({ warmChildren: async () => { throw new Error("status failed"); } }));
+    expect(present("ch_old")).toBe(true);
+  });
+
   it("stops when the fence closes during a daemon lookup", async () => {
     writeUnstamped("ch_first", { writer_pid: 999_999 });
     let open = true;
     await trimAgentRecords(deps({
       isPidAlive: () => false,
       fenced: () => open,
-      daemonHolds: async () => {
+      warmChildren: async () => {
         open = false;
-        return false;
+        return [];
       },
     }));
     expect(present("ch_first")).toBe(true);
   });
 });
 
-describe("records this process stamped under an earlier registry", () => {
-  /** As `/new` then `/resume` leaves them: same pid, and a registry that never held the run. */
-  function switched(daemonHolds: boolean, registry = new SubagentRegistry()) {
-    const asked: string[] = [];
-    return {
-      asked,
-      deps: deps({
-        inRegistry: (runId) => registry.get(runId) !== undefined,
-        everHeld: (runId) => registry.everHeld(runId),
-        daemonHolds: async (childId) => (asked.push(childId), daemonHolds),
-      }),
-    };
+describe("records this process stamped", () => {
+  /** A registry and the deps reading it, with a daemon holding `warm`. */
+  function withRegistry(warm: string[], registry: SubagentRegistry) {
+    return deps({
+      inRegistry: (runId) => registry.get(runId) !== undefined,
+      warmChildren: async () => warm,
+    });
   }
 
-  it("asks the daemon and keeps a child it still holds, then removes it once it does not", async () => {
-    write("ch_held");
-    const held = switched(true);
-    await trimAgentRecords(held.deps);
-    expect(held.asked).toEqual(["ch_held"]);
-    expect(present("ch_held")).toBe(true);
+  /** A delivered run of one child that a later run has pushed out of a registry holding one. */
+  function evictedRun(registry: SubagentRegistry) {
+    const [first] = ["one", "two"].map((name) => {
+      const { runId } = registry.createRun("tasks");
+      const childId = registry.addChild(runId, { name, agent: "worker" });
+      registry.finalizeRun(runId, "never submitted");
+      registry.markDelivered(runId);
+      return { runId, childId };
+    });
+    expect(registry.get(first!.runId)).toBeUndefined();
+    return first!;
+  }
 
-    await trimAgentRecords(switched(false).deps);
+  it("under an earlier registry: keeps a child the daemon still holds, then removes it once it does not", async () => {
+    write("ch_held");
+    await trimAgentRecords(withRegistry(["ch_held"], new SubagentRegistry()));
+    expect(present("ch_held")).toBe(true);
+    await trimAgentRecords(withRegistry([], new SubagentRegistry()));
     expect(present("ch_held")).toBe(false);
   });
 
   it("keeps it while another child of its run is unfinished", async () => {
     write("ch_done", { run_id: "run_shared" });
     write("ch_busy", { run_id: "run_shared", status: "running", ended_at: undefined });
-    await trimAgentRecords(switched(false).deps);
+    await trimAgentRecords(withRegistry([], new SubagentRegistry()));
     expect(present("ch_done")).toBe(true);
   });
 
-  it("removes without a lookup a record of a run this registry held and delivered", async () => {
-    const registry = new SubagentRegistry();
-    const { runId } = registry.createRun("tasks");
-    const childId = registry.addChild(runId, { name: "one", agent: "worker" });
-    registry.finalizeRun(runId, "never submitted");
-    registry.markDelivered(runId);
-    await registry.disposeRun(runId);
+  it("asks the daemon about a child of a run this registry evicted", async () => {
+    const registry = new SubagentRegistry({ maxCompletedRuns: 1 });
+    const { runId, childId } = evictedRun(registry);
     write(childId, { run_id: runId });
-
-    const { asked, deps: trim } = switched(true, registry);
-    await trimAgentRecords(trim);
-
-    expect(asked).toEqual([]);
+    await trimAgentRecords(withRegistry([childId], registry));
+    expect(present(childId)).toBe(true);
+    await trimAgentRecords(withRegistry([], registry));
     expect(present(childId)).toBe(false);
+  });
+
+  it("is remembered by no registry collection once its run is gone", async () => {
+    const registry = new SubagentRegistry({ maxCompletedRuns: 1 });
+    const { runId, childId } = evictedRun(registry);
+    const kept = Object.values(registry).filter((value) => value instanceof Map || value instanceof Set || Array.isArray(value))
+      .flatMap((value) => [...(value as Iterable<unknown>)].flat());
+    expect(kept).not.toContain(runId);
+    expect(kept).not.toContain(childId);
   });
 });

@@ -245,8 +245,6 @@ export class SubagentRegistry implements RunRegistry {
   private readonly runs = new Map<string, InternalRun>();
   private readonly children = new Map<string, InternalChild>();
   private readonly completedRunFifo: string[] = [];
-  /** Every run this instance ever held, kept after the run leaves `runs`. */
-  private readonly heldRunIds = new Set<string>();
   private readonly transitionCbs = new Set<(run: RunRecord) => void>();
 
   constructor(opts: SubagentRegistryOptions = {}) {
@@ -279,14 +277,8 @@ export class SubagentRegistry implements RunRegistry {
       undelivered: true,
     };
     this.runs.set(run.runId, run);
-    this.heldRunIds.add(run.runId);
     this.emit(run);
     return snapshot(run, this.now());
-  }
-
-  /** Whether this instance ever held the run, evicted or disposed since. */
-  everHeld(runId: string): boolean {
-    return this.heldRunIds.has(runId);
   }
 
   get(runId: string): RunRecord | undefined {
@@ -400,7 +392,6 @@ export class SubagentRegistry implements RunRegistry {
         undelivered: info.live === true,
       };
       this.runs.set(info.runId, run);
-      this.heldRunIds.add(info.runId);
     }
     const child: InternalChild = {
       childId: info.childId,

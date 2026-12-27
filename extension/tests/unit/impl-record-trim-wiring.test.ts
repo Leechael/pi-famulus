@@ -101,6 +101,25 @@ describe("record trimming in a session", () => {
     }
   });
 
+  it("keeps a child the daemon's status reports warm, and trims nothing without that list", async () => {
+    const sid = "sess-warm-elsewhere";
+    const ext = await startHostedExtension({ sessionId: sid, cwd: home });
+    try {
+      await settleAsync();
+      // A child of a run this registry does not hold, warmed again by /attach.
+      seedOld(sid, "ch_attached");
+      seedOld(sid, "ch_gone");
+      hostedFakeState().warmAgents = null;
+      await nextTrim();
+      expect([present(sid, "ch_attached"), present(sid, "ch_gone")]).toEqual([true, true]);
+      hostedFakeState().warmAgents = ["ch_attached"];
+      await nextTrim();
+      expect([present(sid, "ch_attached"), present(sid, "ch_gone")]).toEqual([true, false]);
+    } finally {
+      await ext.shutdown();
+    }
+  });
+
   it("trims at session start only after Hello, and not once shut down", async () => {
     const sid = "sess-after-hello";
     seedOld(sid, "ch_left");

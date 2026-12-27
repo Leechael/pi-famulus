@@ -39,11 +39,9 @@ export interface TrimDeps {
   /** False unless this process is connected, greeted and still owns the session. */
   fenced: () => boolean;
   inRegistry: (runId: string) => boolean;
-  /** Whether this session's registry instance ever held the run. */
-  everHeld: (runId: string) => boolean;
   holdsWarm: (childId: string) => boolean;
-  /** Whether the daemon reports the child warm or running. A rejection counts as yes. */
-  daemonHolds: (childId: string) => Promise<boolean>;
+  /** The children the daemon holds warm; undefined or a rejection: unknown. */
+  warmChildren: () => Promise<readonly string[] | undefined>;
   forget: (childId: string) => void;
 }
 
@@ -60,14 +58,6 @@ function pidAlive(pid: number): boolean {
 
 const endedAt = (rec: AgentChildRecord): number => rec.ended_at ?? rec.started_at;
 
-/**
- * Written by this instance, whose run has since left the registry. The pid
- * alone does not say so: a session switch replaces the registry in the same
- * process.
- */
-const owns = (deps: TrimDeps, rec: AgentChildRecord): boolean =>
-  rec.writer_pid === deps.pid && deps.everHeld(rec.run_id);
-
 /** The records that may be removed as they stand on disk, newest first. */
 function trimmable(deps: TrimDeps): AgentChildRecord[] {
   const alive = deps.isPidAlive ?? pidAlive;
@@ -77,10 +67,9 @@ function trimmable(deps: TrimDeps): AgentChildRecord[] {
     .filter((rec) => {
       if (isAgentStatusActive(rec.status) || rec.wake_due === true) return false;
       if (deps.inRegistry(rec.run_id) || deps.holdsWarm(rec.child_id)) return false;
-      if (owns(deps, rec)) return true;
       if (unfinishedRuns.has(rec.run_id)) return false;
       if (rec.writer_pid === undefined) return deps.now() - endedAt(rec) >= UNSTAMPED_MIN_AGE_MS;
-      // Inherited from an earlier registry of this process: the daemon decides.
+      // This process's own: the daemon decides, as for every candidate.
       return rec.writer_pid === deps.pid || !alive(rec.writer_pid);
     })
     .sort((a, b) => endedAt(b) - endedAt(a));
@@ -89,21 +78,19 @@ function trimmable(deps: TrimDeps): AgentChildRecord[] {
 export async function trimAgentRecords(deps: TrimDeps): Promise<void> {
   if (!deps.fenced()) return;
   const retention = deps.retentionMs();
-  const due = trimmable(deps).filter((rec, rank) => rank >= MAX_FINISHED_RECORDS || deps.now() - endedAt(rec) >= retention);
-  const released = new Set<string>();
+  const isDue = (rec: AgentChildRecord, rank: number) => rank >= MAX_FINISHED_RECORDS || deps.now() - endedAt(rec) >= retention;
+  const candidates = trimmable(deps);
+  if (!candidates.some(isDue)) return;
+  // A child can be warmed from outside this registry (/attach): only the daemon knows.
+  const listed = await deps.warmChildren().catch(() => undefined);
+  if (!listed || !deps.fenced()) return;
+  const warm = new Set(listed);
+  const asked = new Set(candidates.map((rec) => rec.child_id));
+  // Judged again after the lookup, with nothing awaited before the unlinks.
+  const due = trimmable(deps)
+    .filter((rec) => asked.has(rec.child_id) && !warm.has(rec.child_id))
+    .filter(isDue);
   for (const rec of due) {
-    if (owns(deps, rec)) {
-      released.add(rec.child_id);
-      continue;
-    }
-    const held = await deps.daemonHolds(rec.child_id).catch(() => true);
-    if (!deps.fenced()) return;
-    if (!held) released.add(rec.child_id);
-  }
-  if (released.size === 0) return;
-  // Judged again after the lookups, with nothing awaited before the unlinks.
-  for (const rec of trimmable(deps)) {
-    if (!released.has(rec.child_id)) continue;
     try {
       unlinkSync(transcriptPath(deps.home, deps.sessionId, rec.child_id));
     } catch {

@@ -48,6 +48,8 @@ interface HostedFakeState {
   available: boolean;
   /** hostedLookup answers keyed by session/child id. */
   lookups: Map<string, Record<string, unknown>>;
+  /** `warm_agents` of the status reply; null leaves the field out. */
+  warmAgents: string[] | null;
   /** When set, shutdownSession() rejects. */
   shutdownError: Error | null;
 }
@@ -63,6 +65,7 @@ export function hostedFakeState(): HostedFakeState {
     listError: null,
     available: true,
     lookups: new Map(),
+    warmAgents: [],
     shutdownError: null,
   };
   scope[KEY].lookups ??= new Map();
@@ -80,6 +83,7 @@ export function resetHostedFakes(): void {
   state.available = true;
   state.lookups.clear();
   state.shutdownError = null;
+  state.warmAgents = [];
 }
 
 export class FakeHostedManager {
@@ -229,6 +233,11 @@ export class FakeHostedManager {
     this.handlers.length = 0;
     this.reconnectHandlers.length = 0;
     this.helloHandlers.length = 0;
+  }
+
+  async status(): Promise<{ sessions: unknown[]; warm_agents?: string[] }> {
+    const warm = hostedFakeState().warmAgents;
+    return { sessions: [], ...(warm ? { warm_agents: [...warm] } : {}) };
   }
 
   async hostedLookup(query: { sessionId?: string; sessionFile?: string }): Promise<Record<string, unknown> | null> {
