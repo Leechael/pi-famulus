@@ -7225,14 +7225,12 @@ mod tests {
     /// A pi can be alive and writing without a connection; `owner.json` says so.
     #[test]
     fn session_removal_spares_a_session_whose_owner_is_alive() {
-        let mut child = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .args(["/C", "exit"])
-                .spawn()
-                .unwrap()
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            ("cmd", &["/C", "exit"])
         } else {
-            std::process::Command::new("true").spawn().unwrap()
+            ("true", &[])
         };
+        let mut child = crate::sys::command_std(program).args(args).spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
         let (state, found, since) =
@@ -7290,6 +7288,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn session_ids(home: &std::path::Path) -> Vec<String> {
         let mut ids: Vec<String> = std::fs::read_dir(home.join("sessions"))
             .unwrap()
@@ -7302,6 +7301,7 @@ mod tests {
 
     /// One session GC and one agent GC, the latter with an archive retention
     /// of zero when `no_archive` says so (in the config too).
+    #[cfg(unix)]
     async fn gc_tick(home: &std::path::Path, retention_ms: u64, no_archive: bool) {
         let day = 86_400_000;
         if no_archive {
