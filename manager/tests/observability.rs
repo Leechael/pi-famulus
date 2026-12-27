@@ -2453,6 +2453,52 @@ fn g1c_legacy_child_sessions_move_on_the_gc_tick() {
     );
 }
 
+/// The session file a pi session names in its Hello is not migrated while that
+/// session is connected.
+#[test]
+fn g1e_a_session_file_named_in_hello_is_not_migrated() {
+    let home = Home::new("g1e");
+    let dir = home.path.join("pi/sessions/--w--");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(home.path.join("agents")).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(7_200);
+    let files = ["t_ch_0000000a.jsonl", "t_ch_0000000b.jsonl"].map(|name| {
+        let path = dir.join(name);
+        std::fs::write(&path, "conversation").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        path
+    });
+    // One record is enough for the daemon to find the directory.
+    let record = json!({
+        "child_id": "ch_0000000b", "parent_session": "s1", "run_id": "r1", "name": "n",
+        "token": "t", "argv": ["pi"], "cwd": "/w", "env": {}, "residency": "parked",
+        "activity": "idle", "driver": "parent", "session_file": files[1],
+        "pi_session_id": null, "cache_expires_at": null, "last_text": "",
+    });
+    std::fs::write(
+        home.path.join("agents/ch_0000000b.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    let _d = home.start_daemon();
+    let mut user = home.connect();
+    user.hello(json!({
+        "type": "hello", "client_kind": "extension", "session_id": "sess-g1e",
+        "pi_pid": std::process::id(), "session_file": files[0],
+    }));
+
+    home.advance("gc", 60_000);
+    // The other file moving shows the pass ran.
+    assert!(poll_true(S(10), || !files[1].exists()), "no pass ran");
+    home.settle();
+    assert!(files[0].exists(), "moved while a session had it open");
+}
+
 /// What the runner executes for a child with an archived session names the
 /// file, whatever directory the child is spawned from.
 #[cfg(unix)]

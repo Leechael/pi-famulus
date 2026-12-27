@@ -306,6 +306,14 @@ impl Hosted {
         if g.agents.values().any(|a| owns(a) && a.protected_from_gc()) {
             return Outcome::Skipped { retry: true };
         }
+        // By name: the reported path may spell the directory differently.
+        let open = g
+            .open_files
+            .values()
+            .any(|f| f.file_name() == file.file_name());
+        if open {
+            return Outcome::Skipped { retry: true };
+        }
         if g.agents.values().any(|a| owns(a) && a.claimed) {
             return Outcome::Skipped { retry: false };
         }
@@ -530,6 +538,31 @@ mod tests {
             assert!(migration.done);
             legacy.assert_untouched(&file);
         }
+    }
+
+    /// pi appends by path, claim or no claim: what a connected session has
+    /// open stays, whether a record names it or only the scan finds it.
+    #[test]
+    fn a_file_a_connected_session_has_open_stays() {
+        let legacy = Legacy::new("open");
+        let recorded = legacy.child("ch_0000000a");
+        let unrecorded = legacy.file("--w-b--", "2026-01-01_ch_0000000e.jsonl");
+        let hosted = legacy.load();
+        hosted.session_opened(7, &recorded.to_string_lossy());
+        hosted.session_opened(8, &unrecorded.to_string_lossy());
+        let mut migration = Migration::discover(&legacy.home);
+
+        let first = pass(&mut migration, &hosted);
+
+        assert!(first.moved.is_empty(), "{first:?}");
+        assert!(!migration.done);
+        legacy.assert_untouched(&recorded);
+        legacy.assert_untouched(&unrecorded);
+        hosted.drop_conn(7);
+        hosted.drop_conn(8);
+        assert_eq!(pass(&mut migration, &hosted).moved.len(), 2);
+        legacy.assert_moved(&recorded);
+        legacy.assert_moved(&unrecorded);
     }
 
     #[test]

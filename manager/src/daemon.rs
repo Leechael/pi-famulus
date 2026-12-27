@@ -1171,6 +1171,12 @@ async fn handle_conn(state: Shared, stream: crate::ipc::Incoming) {
     };
     let (started_at, hosted_notice) = {
         let st = state.lock().unwrap();
+        // Still registered: a rebind may already have dropped this connection.
+        if let Some(file) = notice_file.as_deref() {
+            if st.conns.contains_key(&conn_id) {
+                st.hosted.session_opened(conn_id, file);
+            }
+        }
         let notice = if notice_role != ConnRole::Child {
             st.hosted
                 .lookup(notice_session.as_deref(), notice_file.as_deref())

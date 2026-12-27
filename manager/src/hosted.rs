@@ -39,6 +39,9 @@ struct Inner {
     home: PathBuf,
     agents: HashMap<String, Agent>,
     by_file: HashMap<String, String>,
+    /// The session file each connected pi session named in its Hello. Session
+    /// migration leaves these alone.
+    open_files: HashMap<u64, PathBuf>,
     /// Parent sessions whose disconnect abort is waiting for reconnect.
     parent_close: HashMap<String, u64>,
 }
@@ -127,6 +130,7 @@ impl Hosted {
                 home: home.clone(),
                 agents: HashMap::new(),
                 by_file: HashMap::new(),
+                open_files: HashMap::new(),
                 parent_close: HashMap::new(),
             })),
             notices,
@@ -691,8 +695,15 @@ impl Hosted {
         }
     }
 
+    /// A connected pi session has `session_file` open.
+    pub fn session_opened(&self, conn_id: u64, session_file: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.open_files.insert(conn_id, PathBuf::from(session_file));
+    }
+
     pub fn drop_conn(&self, conn_id: u64) {
         let mut g = self.inner.lock().unwrap();
+        g.open_files.remove(&conn_id);
         for agent in g.agents.values_mut() {
             agent.watchers.remove(&conn_id);
             if agent.child_conn == Some(conn_id) {
