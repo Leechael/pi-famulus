@@ -154,6 +154,10 @@ pub struct DaemonState {
     /// Active (hello-completed) connections; the §3.2 idle rule counts these.
     pub conns: HashMap<u64, ConnHandle>,
     pub sessions: HashMap<String, SessionEntry>,
+    /// O(1) FIFO order for disconnected sessions (oldest at front).
+    pub disconnected_sessions_fifo: std::collections::VecDeque<String>,
+    /// O(1) FIFO order for recently disconnected empty sessions on disk.
+    pub empty_sessions_fifo: std::collections::VecDeque<String>,
     pub next_conn_id: u64,
     pub idle_timer: Option<tokio::task::JoinHandle<()>>,
     pub shutdown: bool,
@@ -259,6 +263,8 @@ impl DaemonState {
             registry,
             conns: HashMap::new(),
             sessions: HashMap::new(),
+            disconnected_sessions_fifo: std::collections::VecDeque::new(),
+            empty_sessions_fifo: std::collections::VecDeque::new(),
             next_conn_id: 1,
             idle_timer: None,
             shutdown: false,
@@ -459,7 +465,9 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
     });
     // Refresh manager.pid so `version` reflects the upgraded binary.
     let _ = lifecycle::write_pid_file(&home, std::process::id());
-    for s in &snap.sessions {
+    let mut restored_sessions: Vec<&_> = snap.sessions.iter().collect();
+    restored_sessions.sort_by_key(|s| s.last_seen);
+    for s in restored_sessions {
         st.sessions.insert(
             s.session_id.clone(),
             SessionEntry {
@@ -473,6 +481,8 @@ async fn run_restored(home: PathBuf, path: PathBuf) -> i32 {
                 ended_clean: false,
             },
         );
+        st.disconnected_sessions_fifo
+            .push_back(s.session_id.clone());
     }
     // Immediately shed excess disconnected sessions carried from an older
     // daemon image so `status` and memory recover on handover without restart.
@@ -1429,6 +1439,7 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                 }
             }
         }
+        let mut evicted_empty_dir: Option<(PathBuf, String)> = None;
         if let Some(sid) = &h.session_id {
             let home = st.home.clone();
             let owns = st
@@ -1451,6 +1462,26 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
                         None,
                         serde_json::json!({ "reason": reason }),
                     );
+                    st.disconnected_sessions_fifo.push_back(sid.clone());
+                    let has_tasks = st
+                        .registry
+                        .tasks
+                        .values()
+                        .any(|e| e.record.session_id == *sid);
+                    if !has_tasks {
+                        st.empty_sessions_fifo.push_back(sid.clone());
+                        while st.empty_sessions_fifo.len() > crate::gc::MAX_EMPTY_SESSIONS {
+                            let Some(oldest) = st.empty_sessions_fifo.pop_front() else {
+                                break;
+                            };
+                            if oldest != *sid
+                                && st.sessions.get(&oldest).is_none_or(|e| e.conn_id.is_none())
+                            {
+                                evicted_empty_dir = Some((home.clone(), oldest));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1459,6 +1490,16 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         }
         prune_disconnected_sessions_locked(st);
         st.load_notify.notify_one();
+        if let Some((home, oldest_sid)) = evicted_empty_dir {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let dir = home.join("sessions").join(&oldest_sid);
+                    if dir.is_dir() && !crate::gc::session_dir_has_artifacts(&dir) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -1596,27 +1637,40 @@ pub(crate) fn active_session_ids_locked(st: &DaemonState) -> HashSet<String> {
 }
 
 /// Cap disconnected, workless sessions in `st.sessions` to
-/// [`DISCONNECTED_SESSIONS_MEM_MAX`] (oldest `last_seen` evicted first).
-/// Decouples daemon RAM and `StatusOk` from disk retention and prevents
-/// unbounded growth when sessions churn rapidly or their dir disappears.
+/// [`DISCONNECTED_SESSIONS_MEM_MAX`] in O(1) amortized time using
+/// `disconnected_sessions_fifo` (falling back to a sort only if the FIFO
+/// somehow runs dry). Decouples daemon RAM and `StatusOk` from disk retention.
 pub(crate) fn prune_disconnected_sessions_locked(st: &mut DaemonState) {
     if st.sessions.len() <= DISCONNECTED_SESSIONS_MEM_MAX {
         return;
     }
     let keep = active_session_ids_locked(st);
-    let mut evictable: Vec<(u64, String)> = st
-        .sessions
-        .iter()
-        .filter(|(sid, _)| !keep.contains(*sid))
-        .map(|(sid, s)| (s.last_seen, sid.clone()))
-        .collect();
-    if evictable.len() <= DISCONNECTED_SESSIONS_MEM_MAX {
-        return;
+    let mut disconnected = st.sessions.len().saturating_sub(keep.len());
+    while disconnected > DISCONNECTED_SESSIONS_MEM_MAX {
+        let Some(sid) = st.disconnected_sessions_fifo.pop_front() else {
+            break;
+        };
+        if keep.contains(&sid) {
+            continue;
+        }
+        if st.sessions.remove(&sid).is_some() {
+            disconnected = disconnected.saturating_sub(1);
+        }
     }
-    evictable.sort_by_key(|(ts, _)| *ts);
-    let excess = evictable.len() - DISCONNECTED_SESSIONS_MEM_MAX;
-    for (_, sid) in evictable.into_iter().take(excess) {
-        st.sessions.remove(&sid);
+    if disconnected > DISCONNECTED_SESSIONS_MEM_MAX {
+        let mut evictable: Vec<(u64, String)> = st
+            .sessions
+            .iter()
+            .filter(|(sid, _)| !keep.contains(*sid))
+            .map(|(sid, s)| (s.last_seen, sid.clone()))
+            .collect();
+        evictable.sort_by_key(|(ts, _)| *ts);
+        let excess = evictable
+            .len()
+            .saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
+        for (_, sid) in evictable.into_iter().take(excess) {
+            st.sessions.remove(&sid);
+        }
     }
 }
 
@@ -1629,7 +1683,7 @@ fn spawn_session_gc(state: &Shared) {
     let read = |r: Result<u64, String>, default: u64| match r {
         Ok(ms) => ms,
         Err(e) => {
-            lifecycle::log_line(&home, &format!("config: {e}; using the default 24h"));
+            lifecycle::log_line(&home, &format!("config: {e}; using the default"));
             default
         }
     };
@@ -1649,13 +1703,27 @@ fn spawn_session_gc(state: &Shared) {
         crate::gc::parked_agent_retention_ms(&home),
         crate::gc::DEFAULT_PARKED_AGENT_RETENTION_MS,
     );
+    let finished_agent_retention = read(
+        crate::gc::finished_agent_retention_ms(&home),
+        crate::gc::DEFAULT_FINISHED_AGENT_RETENTION_MS,
+    );
+    let subagent_session_retention = read(
+        crate::gc::subagent_session_retention_ms(&home),
+        crate::gc::DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
+    );
     let state2 = state.clone();
     tokio::spawn(async move {
         // Initial sweep runs asynchronously so startup/handover accepts connections
         // immediately even if tens of thousands of stale session dirs sit on disk.
         run_session_gc(&state2, retention, empty_retention).await;
-        run_task_gc(&state2, task_retention);
-        run_agent_gc(&state2, agent_retention).await;
+        run_task_gc(&state2, task_retention).await;
+        run_agent_gc(
+            &state2,
+            agent_retention,
+            finished_agent_retention,
+            subagent_session_retention,
+        )
+        .await;
         let every = Duration::from_millis(crate::gc::interval_ms(
             retention
                 .min(task_retention)
@@ -1668,54 +1736,83 @@ fn spawn_session_gc(state: &Shared) {
                 break;
             }
             run_session_gc(&state2, retention, empty_retention).await;
-            run_task_gc(&state2, task_retention);
-            run_agent_gc(&state2, agent_retention).await;
+            run_task_gc(&state2, task_retention).await;
+            run_agent_gc(
+                &state2,
+                agent_retention,
+                finished_agent_retention,
+                subagent_session_retention,
+            )
+            .await;
         }
     });
 }
 
-/// Delete the files of tasks that ended more than `retention_ms` ago and
-/// forget them, in every session. A task whose group still lingers is kept.
-fn run_task_gc(state: &Shared, retention_ms: u64) {
+/// Delete finished task files past `retention_ms` OR beyond per-session/global
+/// FIFO caps (`MAX_FINISHED_TASKS_PER_SESSION` / `MAX_FINISHED_TASKS_GLOBAL`),
+/// outside `state.lock()`. Tasks with live process groups are never touched.
+async fn run_task_gc(state: &Shared, retention_ms: u64) {
     let (home, candidates) = {
         let st = state.lock().unwrap();
         let now = now_ms();
-        let candidates: Vec<TaskRecord> = st
-            .registry
-            .tasks
-            .values()
-            .filter(|e| !e.owns_live_group())
-            .filter(|e| {
-                e.record
-                    .ended_at
-                    .is_some_and(|t| now.saturating_sub(t) >= retention_ms)
-            })
-            .map(|e| e.record.clone())
-            .collect();
-        (st.home.clone(), candidates)
+        let mut expired: Vec<TaskRecord> = Vec::new();
+        let mut by_session: HashMap<String, Vec<(u64, TaskRecord)>> = HashMap::new();
+        for e in st.registry.tasks.values() {
+            if e.owns_live_group() || e.record.status == TaskStatus::Running {
+                continue;
+            }
+            let Some(ended_at) = e.record.ended_at else {
+                continue;
+            };
+            if now.saturating_sub(ended_at) >= retention_ms {
+                expired.push(e.record.clone());
+            } else {
+                by_session
+                    .entry(e.record.session_id.clone())
+                    .or_default()
+                    .push((ended_at, e.record.clone()));
+            }
+        }
+        // Per-session FIFO cap, then global FIFO cap.
+        let mut survivors: Vec<(u64, TaskRecord)> = Vec::new();
+        for (_, mut list) in by_session {
+            if list.len() > crate::gc::MAX_FINISHED_TASKS_PER_SESSION {
+                list.sort_by_key(|(ts, _)| *ts);
+                let excess = list.len() - crate::gc::MAX_FINISHED_TASKS_PER_SESSION;
+                expired.extend(list.drain(..excess).map(|(_, r)| r));
+            }
+            survivors.extend(list);
+        }
+        if survivors.len() > crate::gc::MAX_FINISHED_TASKS_GLOBAL {
+            survivors.sort_by_key(|(ts, _)| *ts);
+            let excess = survivors.len() - crate::gc::MAX_FINISHED_TASKS_GLOBAL;
+            expired.extend(survivors.into_iter().take(excess).map(|(_, r)| r));
+        }
+        (st.home.clone(), expired)
     };
     if candidates.is_empty() {
         return;
     }
-    // Delete files with the state lock released, so an hourly sweep over a
-    // large home does not block every status/ls/output/tail handler for the
-    // whole batch. A task is forgotten only once its files are gone; a
-    // failed remove is retried on the next sweep instead of the record
-    // vanishing while the file it named stays behind, unreachable.
-    let removed: Vec<String> = candidates
-        .into_iter()
-        .filter(|r| {
-            let output = PathBuf::from(&r.output_path);
-            remove_file_if_present(&crate::task::stderr_path_for(&output))
-                && remove_file_if_present(&output)
-                && remove_file_if_present(&registry::task_json_path(
-                    &home,
-                    &r.session_id,
-                    &r.task_id,
-                ))
-        })
-        .map(|r| r.task_id)
-        .collect();
+    let home_sweep = home.clone();
+    // Delete files off the async runtime with `state.lock()` released.
+    let removed: Vec<String> = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .filter(|r| {
+                let output = PathBuf::from(&r.output_path);
+                remove_file_if_present(&crate::task::stderr_path_for(&output))
+                    && remove_file_if_present(&output)
+                    && remove_file_if_present(&registry::task_json_path(
+                        &home_sweep,
+                        &r.session_id,
+                        &r.task_id,
+                    ))
+            })
+            .map(|r| r.task_id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     if removed.is_empty() {
         return;
     }
@@ -1804,49 +1901,86 @@ async fn run_session_gc(state: &Shared, retention_ms: u64, empty_retention_ms: u
     );
 }
 
-/// Sweep expired/excess parked hosted agent records from RAM and `<home>/agents/`.
-async fn run_agent_gc(state: &Shared, retention_ms: u64) {
-    let (home, evicted, keep_ids) = {
+/// Sweep expired/excess parked hosted agent control records (`agents/<id>.json`
+/// and `agents/prompts/<id>.md`), finished session agent inspection records
+/// (`sessions/<sid>/agents/*`), and expired cold subagent Pi session archives
+/// (`agents/sessions/*.jsonl`, default 60d retention for plugin debugging).
+async fn run_agent_gc(
+    state: &Shared,
+    parked_retention_ms: u64,
+    finished_agent_retention_ms: u64,
+    subagent_session_retention_ms: u64,
+) {
+    let (home, evicted, keep_ids, warm_ids, active_files) = {
         let st = state.lock().unwrap();
-        let active = active_session_ids_locked(&st);
         let evicted = st.hosted.evict_parked_for_gc(
-            retention_ms,
+            parked_retention_ms,
             crate::gc::MAX_PARKED_AGENTS,
-            &active,
+            crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
             now_ms(),
         );
         let keep_ids = st.hosted.all_ids();
-        (st.home.clone(), evicted, keep_ids)
+        let warm_ids: HashSet<String> = st.hosted.warm_ids().into_iter().collect();
+        let active_files = st.hosted.active_session_files();
+        (st.home.clone(), evicted, keep_ids, warm_ids, active_files)
     };
     let home_sweep = home.clone();
-    let removed = tokio::task::spawn_blocking(move || {
-        let mut ids: Vec<String> = Vec::new();
-        for (id, path) in evicted {
-            if remove_file_if_present(&path) {
-                ids.push(id);
+    let (removed_parked, removed_session_agents, removed_cold_sessions) =
+        tokio::task::spawn_blocking(move || {
+            let mut ids: Vec<String> = Vec::new();
+            for (id, json_path, prompt_path) in evicted {
+                let _ = remove_file_if_present(&prompt_path);
+                if remove_file_if_present(&json_path) {
+                    ids.push(id);
+                }
             }
-        }
-        let disk_removed = crate::gc::sweep_agents_disk(
-            &home_sweep,
-            &keep_ids,
-            retention_ms,
-            crate::gc::MAX_PARKED_AGENTS,
-        );
-        ids.extend(disk_removed);
-        ids.sort();
-        ids.dedup();
-        ids
-    })
-    .await
-    .unwrap_or_default();
-    if !removed.is_empty() {
+            let disk_removed = crate::gc::sweep_agents_disk(
+                &home_sweep,
+                &keep_ids,
+                parked_retention_ms,
+                crate::gc::MAX_PARKED_AGENTS,
+            );
+            ids.extend(disk_removed);
+            ids.sort();
+            ids.dedup();
+            let session_agents = crate::gc::sweep_session_agents(
+                &home_sweep,
+                &warm_ids,
+                finished_agent_retention_ms,
+            );
+            let cold_sessions = crate::gc::sweep_subagent_sessions(
+                &home_sweep,
+                &active_files,
+                subagent_session_retention_ms,
+            );
+            (ids, session_agents, cold_sessions)
+        })
+        .await
+        .unwrap_or_default();
+    if !removed_parked.is_empty() {
         lifecycle::log_line(
             &home,
             &format!(
                 "gc: removed {} parked agent(s): {}",
-                removed.len(),
-                crate::gc::log_ids(&removed)
+                removed_parked.len(),
+                crate::gc::log_ids(&removed_parked)
             ),
+        );
+    }
+    if !removed_session_agents.is_empty() {
+        lifecycle::log_line(
+            &home,
+            &format!(
+                "gc: removed {} finished agent record(s): {}",
+                removed_session_agents.len(),
+                crate::gc::log_ids(&removed_session_agents)
+            ),
+        );
+    }
+    if removed_cold_sessions > 0 {
+        lifecycle::log_line(
+            &home,
+            &format!("gc: removed {removed_cold_sessions} expired subagent session archive(s)"),
         );
     }
 }

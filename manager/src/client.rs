@@ -1217,6 +1217,19 @@ pub async fn cmd_doctor(home: &Path) -> i32 {
             format!("{e}; the daemon uses the default 24h"),
         ),
     }
+    match crate::gc::subagent_session_retention_ms(home) {
+        Ok(ms) => r.ok(
+            "subagent session retention",
+            format!(
+                "cold subagent sessions kept {}",
+                crate::fmt::human_duration(ms)
+            ),
+        ),
+        Err(e) => r.fail(
+            "subagent session retention",
+            format!("{e}; the daemon uses the default 60d"),
+        ),
+    }
     if let Some((p, source)) = &manager_path {
         if Path::new(p).is_file() {
             r.ok("manager path", format!("{p} ({source})"));

@@ -24,12 +24,22 @@ pub const DEFAULT_RETENTION_MS: u64 = 24 * 3_600_000;
 pub const DEFAULT_EMPTY_RETENTION_MS: u64 = 5 * 60_000;
 /// Default retention for a finished task's files.
 pub const DEFAULT_TASK_RETENTION_MS: u64 = 24 * 3_600_000;
-/// Default retention for a parked hosted agent's record (`agents/<id>.json`).
+/// Default retention for a parked hosted agent's control record (`agents/<id>.json`).
 pub const DEFAULT_PARKED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
-/// Hard cardinality caps (oldest-first eviction beyond cap, never touching live/kept items).
+/// Default retention for finished session agent records & transcripts (`sessions/<sid>/agents/`).
+pub const DEFAULT_FINISHED_AGENT_RETENTION_MS: u64 = 24 * 3_600_000;
+/// Default retention for cold subagent Pi session JSONL archives (`agents/sessions/`),
+/// kept ~2 months (60 days) by default for plugin debugging, decoupled from hot FIFO RAM.
+pub const DEFAULT_SUBAGENT_SESSION_RETENTION_MS: u64 = 60 * 86_400_000;
+/// Hard FIFO cardinality caps (oldest-first eviction beyond cap, never touching live/kept items).
 pub const MAX_EMPTY_SESSIONS: usize = 256;
 pub const MAX_RETAINED_SESSIONS: usize = 2_000;
-pub const MAX_PARKED_AGENTS: usize = 512;
+pub const MAX_PARKED_AGENTS: usize = 256;
+pub const MAX_PARKED_AGENTS_PER_SESSION: usize = 64;
+pub const MAX_FINISHED_AGENTS_PER_SESSION: usize = 200;
+pub const MAX_FINISHED_AGENTS_GLOBAL: usize = 1_000;
+pub const MAX_FINISHED_TASKS_PER_SESSION: usize = 500;
+pub const MAX_FINISHED_TASKS_GLOBAL: usize = 2_000;
 /// Sweep cadence bounds: short retentions are honoured within a second,
 /// long ones are checked at least hourly; fast empty-session sweeps run at least
 /// every 60s.
@@ -65,6 +75,25 @@ pub fn parked_agent_retention_ms(home: &Path) -> Result<u64, String> {
         home,
         "parkedAgentRetention",
         DEFAULT_PARKED_AGENT_RETENTION_MS,
+    )
+}
+
+/// `finishedAgentRetention` from `<home>/config.json` (default 24h).
+pub fn finished_agent_retention_ms(home: &Path) -> Result<u64, String> {
+    config_duration(
+        home,
+        "finishedAgentRetention",
+        DEFAULT_FINISHED_AGENT_RETENTION_MS,
+    )
+}
+
+/// `subagentSessionRetention` from `<home>/config.json` (default 60d / ~2 months).
+/// Governs cold subagent Pi session JSONL files under `<home>/agents/sessions/`.
+pub fn subagent_session_retention_ms(home: &Path) -> Result<u64, String> {
+    config_duration(
+        home,
+        "subagentSessionRetention",
+        DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
     )
 }
 
@@ -321,7 +350,202 @@ pub fn sweep_agents_disk_at(
             }
         }
     }
+    // Remove prompt files matching removed agents, plus any orphaned prompt
+    // files whose `<child_id>.json` no longer exists.
+    let prompts_dir = home.join("agents").join("prompts");
+    for id in &removed {
+        let _ = fs::remove_file(prompts_dir.join(format!("{id}.md")));
+    }
+    if let Ok(prd) = fs::read_dir(&prompts_dir) {
+        let agents_dir = home.join("agents");
+        for entry in prd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !keep_ids.contains(stem) && !agents_dir.join(format!("{stem}.json")).exists() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
     removed.sort();
+    removed
+}
+
+/// Sweep finished session agent inspection records & compact transcripts under
+/// `<home>/sessions/*/agents/<ch_id>.{json,jsonl}` using both TTL and
+/// per-session + global FIFO caps. Protects `pending`/`running` agents,
+/// currently `warm` hosted agents, and records with `wake_due == true`.
+pub fn sweep_session_agents(
+    home: &Path,
+    warm_ids: &HashSet<String>,
+    retention_ms: u64,
+) -> Vec<String> {
+    sweep_session_agents_at(
+        home,
+        warm_ids,
+        retention_ms,
+        MAX_FINISHED_AGENTS_PER_SESSION,
+        MAX_FINISHED_AGENTS_GLOBAL,
+        now_ms(),
+    )
+}
+
+pub fn sweep_session_agents_at(
+    home: &Path,
+    warm_ids: &HashSet<String>,
+    retention_ms: u64,
+    per_session_cap: usize,
+    global_cap: usize,
+    now: u64,
+) -> Vec<String> {
+    use std::collections::HashMap;
+    let mut removed = Vec::new();
+    let Ok(sessions) = fs::read_dir(home.join("sessions")) else {
+        return removed;
+    };
+    let mut per_session: HashMap<String, Vec<(u64, String, std::path::PathBuf)>> = HashMap::new();
+    for s in sessions.flatten() {
+        let agents_dir = s.path().join("agents");
+        let Ok(files) = fs::read_dir(&agents_dir) else {
+            continue;
+        };
+        let sid = s.file_name().to_string_lossy().into_owned();
+        for f in files.flatten() {
+            let path = f.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+            if !matches!(status, "completed" | "failed" | "interrupted") {
+                continue;
+            }
+            if v.get("wake_due").and_then(|x| x.as_bool()) == Some(true) {
+                continue;
+            }
+            let child_id = v
+                .get("child_id")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    path.file_stem()
+                        .and_then(|x| x.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if child_id.is_empty() || warm_ids.contains(&child_id) {
+                continue;
+            }
+            let ts = v
+                .get("ended_at")
+                .and_then(|x| x.as_u64())
+                .or_else(|| v.get("started_at").and_then(|x| x.as_u64()))
+                .unwrap_or_else(|| last_activity_ms(&path));
+            if now.saturating_sub(ts) >= retention_ms {
+                if remove_session_agent_files(&path) {
+                    removed.push(child_id);
+                }
+            } else {
+                per_session
+                    .entry(sid.clone())
+                    .or_default()
+                    .push((ts, child_id, path));
+            }
+        }
+    }
+    // Per-session FIFO cap first, then global FIFO cap.
+    let mut survivors: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
+    for (_, mut list) in per_session {
+        if list.len() > per_session_cap {
+            list.sort_by_key(|(ts, _, _)| *ts);
+            let excess = list.len() - per_session_cap;
+            for (_, id, path) in list.drain(..excess) {
+                if remove_session_agent_files(&path) {
+                    removed.push(id);
+                }
+            }
+        }
+        survivors.extend(list);
+    }
+    if survivors.len() > global_cap {
+        survivors.sort_by_key(|(ts, _, _)| *ts);
+        let excess = survivors.len() - global_cap;
+        for (_, id, path) in survivors.into_iter().take(excess) {
+            if remove_session_agent_files(&path) {
+                removed.push(id);
+            }
+        }
+    }
+    removed.sort();
+    removed
+}
+
+fn remove_session_agent_files(json_path: &Path) -> bool {
+    let transcript = json_path.with_extension("jsonl");
+    let _ = fs::remove_file(&transcript);
+    fs::remove_file(json_path).is_ok()
+}
+
+/// Sweep expired cold subagent Pi session JSONL archives under
+/// `<home>/agents/sessions/` older than `retention_ms` (default 60d / 2 months).
+/// Never touches files listed in `keep_files` (currently warm/open/claimed).
+pub fn sweep_subagent_sessions(
+    home: &Path,
+    keep_files: &HashSet<String>,
+    retention_ms: u64,
+) -> usize {
+    sweep_subagent_sessions_at(home, keep_files, retention_ms, now_ms())
+}
+
+pub fn sweep_subagent_sessions_at(
+    home: &Path,
+    keep_files: &HashSet<String>,
+    retention_ms: u64,
+    now: u64,
+) -> usize {
+    let root = home.join("agents").join("sessions");
+    let Ok(rd) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let mut visit_file = |path: &Path| {
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            return;
+        }
+        let path_str = path.to_string_lossy();
+        if keep_files.contains(path_str.as_ref()) {
+            return;
+        }
+        let mtime = fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if mtime > 0 && now.saturating_sub(mtime) >= retention_ms && fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(inner) = fs::read_dir(&path) {
+                for f in inner.flatten() {
+                    visit_file(&f.path());
+                }
+            }
+            let _ = fs::remove_dir(&path); // only succeeds when empty
+        } else {
+            visit_file(&path);
+        }
+    }
     removed
 }
 
@@ -452,6 +676,105 @@ mod tests {
         let removed_ttl = sweep_agents_disk_at(&h, &keep, 60_000, 10, now + 120_000);
         assert_eq!(removed_ttl.len(), 1, "{removed_ttl:?}");
         assert!(dir.join("ch_keep.json").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
+    fn sweep_agents_disk_cleans_prompts_and_orphans() {
+        let h = home("agents-prompts");
+        let dir = h.join("agents");
+        let prompts = dir.join("prompts");
+        fs::create_dir_all(&prompts).unwrap();
+        fs::write(dir.join("ch_old.json"), "{}").unwrap();
+        fs::write(prompts.join("ch_old.md"), "sys").unwrap();
+        fs::write(prompts.join("ch_orphan.md"), "sys").unwrap();
+        fs::write(dir.join("ch_keep.json"), "{}").unwrap();
+        fs::write(prompts.join("ch_keep.md"), "sys").unwrap();
+        let keep: HashSet<String> = ["ch_keep".to_string()].into();
+        let removed = sweep_agents_disk_at(&h, &keep, 0, 10, now_ms() + 1_000);
+        assert_eq!(removed, ["ch_old"]);
+        assert!(!prompts.join("ch_old.md").exists());
+        assert!(!prompts.join("ch_orphan.md").exists());
+        assert!(prompts.join("ch_keep.md").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
+    fn sweep_session_agents_protects_live_warm_wake_due_and_enforces_fifo() {
+        let h = home("sess-agents-gc");
+        let adir = h.join("sessions/s1/agents");
+        fs::create_dir_all(&adir).unwrap();
+        let write_rec = |id: &str, status: &str, ended_at: u64, wake_due: bool| {
+            let v = serde_json::json!({
+                "v": 1, "kind": "agent", "child_id": id, "session_id": "s1",
+                "status": status, "started_at": ended_at.saturating_sub(10),
+                "ended_at": ended_at, "wake_due": wake_due
+            });
+            fs::write(adir.join(format!("{id}.json")), v.to_string()).unwrap();
+            fs::write(adir.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        };
+        let now = 1_000_000;
+        write_rec("ch_run", "running", now, false);
+        write_rec("ch_warm", "completed", now - 10_000, false);
+        write_rec("ch_wake", "completed", now - 10_000, true);
+        write_rec("ch_done1", "completed", now - 5_000, false);
+        write_rec("ch_done2", "completed", now - 3_000, false);
+        write_rec("ch_done3", "completed", now - 1_000, false);
+
+        let warm: HashSet<String> = ["ch_warm".to_string()].into();
+        // Per-session cap = 1 keeps only newest finished (ch_done3); live/warm/wake stay.
+        let removed = sweep_session_agents_at(&h, &warm, 86_400_000, 1, 10, now);
+        assert_eq!(removed, ["ch_done1", "ch_done2"]);
+        assert!(!adir.join("ch_done1.json").exists());
+        assert!(!adir.join("ch_done1.jsonl").exists());
+        assert!(adir.join("ch_done3.json").exists());
+        assert!(adir.join("ch_run.json").exists());
+        assert!(adir.join("ch_warm.json").exists());
+        assert!(adir.join("ch_wake.json").exists());
+        fs::remove_dir_all(&h).ok();
+    }
+
+    #[test]
+    fn sweep_subagent_sessions_defaults_to_60d_and_respects_keep_files() {
+        let h = home("subagent-sessions");
+        assert_eq!(
+            subagent_session_retention_ms(&h),
+            Ok(DEFAULT_SUBAGENT_SESSION_RETENTION_MS)
+        );
+        assert_eq!(DEFAULT_SUBAGENT_SESSION_RETENTION_MS, 60 * 86_400_000);
+        fs::write(
+            h.join("config.json"),
+            r#"{"subagentSessionRetention":"14d"}"#,
+        )
+        .unwrap();
+        assert_eq!(subagent_session_retention_ms(&h), Ok(14 * 86_400_000));
+
+        let sdir = h.join("agents/sessions");
+        fs::create_dir_all(&sdir).unwrap();
+        let active = sdir.join("2026-12-27_ch_live.jsonl");
+        let old = sdir.join("2026-10-01_ch_old.jsonl");
+        fs::write(&active, "{}\n").unwrap();
+        fs::write(&old, "{}\n").unwrap();
+
+        let keep: HashSet<String> = [active.to_string_lossy().into_owned()].into();
+        let now = now_ms();
+        // Within 60d: nothing removed.
+        assert_eq!(
+            sweep_subagent_sessions_at(&h, &keep, DEFAULT_SUBAGENT_SESSION_RETENTION_MS, now),
+            0
+        );
+        // Past 60d: old archive removed, active kept.
+        assert_eq!(
+            sweep_subagent_sessions_at(
+                &h,
+                &keep,
+                DEFAULT_SUBAGENT_SESSION_RETENTION_MS,
+                now + 61 * 86_400_000
+            ),
+            1
+        );
+        assert!(active.exists());
+        assert!(!old.exists());
         fs::remove_dir_all(&h).ok();
     }
 }
