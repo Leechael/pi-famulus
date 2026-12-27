@@ -22,11 +22,15 @@ Set `PI_FAMULUS_HOME` to move the Famulus home directory, or pass `--home` to th
 | `logLevel` | `"info"` | Extension | Accepted values: `debug`, `info`, `warn`, `error`. Currently parsed but not otherwise used. |
 | `maxWarmAgents` | `4` | Daemon | Maximum number of warm hosted agents. |
 | `goneSessionRetention` | `"24h"` | Daemon | Retention for files belonging to disconnected sessions. |
+| `emptySessionRetention` | `"5m"` | Daemon | Retention for a disconnected session with no tasks or agent records; never longer than `goneSessionRetention`. |
+| `parkedAgentRetention` | `"24h"` | Daemon | Retention for a parked hosted child's control record. |
+| `finishedAgentRetention` | `"24h"` | Daemon | Retention for finished subagent records and transcripts. |
+| `subagentSessionRetention` | `"60d"` | Daemon | Retention for hosted children's pi session files. |
 | `finishedTaskRetention` | `"24h"` | Daemon | Retention for finished task records and output. |
 | `maxLoad` | `auto` (CPU count) | Daemon | Host/managed load cap for shell queueing. `0`/unset/`auto` = logical CPUs; `"off"`/`null` disables queueing. |
 | `loadPolicy` | `"hybrid"` | Daemon | Shell load scheduling policy: `"hybrid"` (managed + host with floor), `"managed"` (managed tasks only), or `"host"`. |
 
-Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`.
+Retention values are durations such as `"30m"`, `"24h"`, `"7d"`, or `"0s"`. Caps and enforcement times are in [CLI: retention and caps](cli.md#retention-and-caps).
 
 ## Subagent settings
 
