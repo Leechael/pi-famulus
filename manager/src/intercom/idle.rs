@@ -234,9 +234,9 @@ impl<'a> SessionTarget<'a> {
         let mut matches = rows.iter().filter(|row| {
             !self.id.is_empty()
                 && str_field(row, "id") == self.id
-                && self.label.is_none_or(|label| {
-                    !label.is_empty() && str_field(row, "machine_id") == label
-                })
+                && self
+                    .label
+                    .is_none_or(|label| !label.is_empty() && str_field(row, "machine_id") == label)
         });
         let row = matches.next();
         if matches.next().is_some() {
@@ -479,7 +479,9 @@ impl Runtime {
                 let link_id = remote_link.ok_or("remote target has no link provenance")?;
                 let (writer, generation) = {
                     let state = self.state.lock().unwrap();
-                    let link = state.links.try_get(link_id)
+                    let link = state
+                        .links
+                        .try_get(link_id)
                         .ok_or_else(|| engine::missing_link(link_id, "subscribe to idle"))?;
                     let connection = &link.connection;
                     let writer = connection.writer.clone().ok_or("not connected to peer")?;
@@ -803,7 +805,7 @@ impl Runtime {
             .map(|target| async move {
                 let observation = if target.starts_with("pi/") {
                     let state = self.state.lock().unwrap();
-                    if state.exited.contains(&target) {
+                    if state.exited.contains_key(&target) {
                         Ok(("exited".into(), "pi-explicit-exit".into()))
                     } else if let Some(session) = state
                         .sessions
@@ -916,7 +918,13 @@ impl Runtime {
             }
             self.refresh_idle().await;
             self.native.maintain_idle(self).await;
-            let expired = self.state.lock().unwrap().mesh.receipts.expire(self.clock.now_ms());
+            let expired = self
+                .state
+                .lock()
+                .unwrap()
+                .mesh
+                .receipts
+                .expire(self.clock.now_ms());
             for (device, receipt) in expired {
                 let why = "the device did not connect within 10 minutes";
                 super::link::log_lost_receipt(device, &receipt, why);
@@ -925,6 +933,21 @@ impl Runtime {
                 let mut state = self.state.lock().unwrap();
                 let now = self.clock.now_ms();
                 state.prune_deliveries(now);
+                state
+                    .exited
+                    .retain(|_, at| now.saturating_sub(*at) < super::EXITED_TTL_MS);
+                if state.exited.len() > super::EXITED_LIMIT {
+                    let mut oldest: Vec<(u64, String)> = state
+                        .exited
+                        .iter()
+                        .map(|(id, at)| (*at, id.clone()))
+                        .collect();
+                    oldest.sort_by_key(|(at, _)| *at);
+                    let excess = oldest.len() - super::EXITED_LIMIT;
+                    for (_, id) in oldest.into_iter().take(excess) {
+                        state.exited.remove(&id);
+                    }
+                }
                 state.subscriptions.retain(|_, record| {
                     record.status == "subscribed"
                         || record.admitting
@@ -1028,7 +1051,7 @@ mod tests {
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 unpublished: HashMap::new(),
-                exited: HashSet::new(),
+                exited: HashMap::new(),
                 messages: HashMap::new(),
                 history: HashSet::new(),
                 pending_local: HashSet::new(),
@@ -1067,7 +1090,10 @@ mod tests {
             .subscriptions
             .insert(known.clone(), admitted);
         let mut request = json!({"type":"idle_cancel","id":"unknown-cancel-request","origin_machine":"machine-A", "subscription_id":unknown,"watcher":"codex/remote-watcher","session_id":"pi/target"});
-        let response = runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap();
+        let response = runtime
+            .idle_wire_on(TEST_LINK, request.clone())
+            .await
+            .unwrap();
         assert_eq!(response["type"], "error");
         assert_eq!(response["id"], request["id"]);
         assert_eq!(response["code"], "unavailable");
@@ -1093,7 +1119,10 @@ mod tests {
         );
         request["id"] = json!("known-cancel-request");
         assert_eq!(
-            runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap()["type"],
+            runtime
+                .idle_wire_on(TEST_LINK, request.clone())
+                .await
+                .unwrap()["type"],
             "idle_cancel"
         );
         assert_eq!(
@@ -1101,7 +1130,10 @@ mod tests {
             "unavailable"
         );
         request["id"] = json!("known-cancel-retry");
-        let retry = runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap();
+        let retry = runtime
+            .idle_wire_on(TEST_LINK, request.clone())
+            .await
+            .unwrap();
         assert_eq!(retry["type"], "idle_cancel");
         assert_eq!(retry["id"], request["id"]);
         assert_eq!(
@@ -1110,7 +1142,10 @@ mod tests {
         );
         request["origin_machine"] = json!("machine-B");
         assert_eq!(
-            runtime.idle_wire_on(TEST_LINK, request.clone()).await.unwrap()["type"],
+            runtime
+                .idle_wire_on(TEST_LINK, request.clone())
+                .await
+                .unwrap()["type"],
             "error"
         );
         assert_eq!(
@@ -1169,10 +1204,7 @@ mod tests {
             runtime.state.lock().unwrap().subscriptions[&subscription_id].status,
             "subscribed"
         );
-        assert!(runtime
-            .idle_wire_on(TEST_LINK, notice)
-            .await
-            .is_none());
+        assert!(runtime.idle_wire_on(TEST_LINK, notice).await.is_none());
         assert_eq!(
             runtime.state.lock().unwrap().subscriptions[&subscription_id].status,
             "idle"
@@ -1350,7 +1382,10 @@ mod tests {
         assert_eq!(row["id"], "pi/actual");
         assert_eq!(row["machine_id"], "office@host");
         for target in ["pi/actual@wrong", "pi/actual@office", "pi/act@office@host"] {
-            assert!(target_row(&rows, target, false).is_err(), "resolved {target}");
+            assert!(
+                target_row(&rows, target, false).is_err(),
+                "resolved {target}"
+            );
         }
         assert!(target_row(&rows, "pi/actual", false)
             .unwrap_err()

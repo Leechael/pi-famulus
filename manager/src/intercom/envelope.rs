@@ -323,7 +323,14 @@ fn open(
     prekeys: &mut PrekeyRing,
     now_ms: u64,
 ) -> Result<OpenedEnvelope, EnvelopeError> {
-    open_with_gate(envelope, expected_recipient, sender, prekeys, now_ms, || true)
+    open_with_gate(
+        envelope,
+        expected_recipient,
+        sender,
+        prekeys,
+        now_ms,
+        || true,
+    )
 }
 
 pub(crate) fn open_with_gate(
@@ -440,8 +447,12 @@ fn verify_signature(
     if parsed.sender_device_key_id != sender.device_id {
         return Err(EnvelopeError::SenderKeyMismatch);
     }
-    identity::verify_device_signature(&sender.spki, &signed_message(parsed.unsigned), parsed.signature)
-        .map_err(|_| EnvelopeError::InvalidSignature)
+    identity::verify_device_signature(
+        &sender.spki,
+        &signed_message(parsed.unsigned),
+        parsed.signature,
+    )
+    .map_err(|_| EnvelopeError::InvalidSignature)
 }
 
 fn map_prekey_error(error: PrekeyError) -> EnvelopeError {

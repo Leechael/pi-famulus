@@ -25,7 +25,7 @@ pub(super) struct Ingress {
     pub(super) direct_only_fallback: bool,
     changed: std::sync::Arc<tokio::sync::Notify>,
     pub(super) relay_status: super::relay_link::LinkStatus,
-    pub(super) relay:  Option<super::relay_link::Handle>,
+    pub(super) relay: Option<super::relay_link::Handle>,
     #[cfg(test)]
     pub(super) relay_admitting: bool,
     pub(super) relay_generation: u64,
@@ -64,14 +64,22 @@ pub(super) enum InjectionOutcome {
 
 impl Runtime {
     pub(super) fn has_ingress_store(&self) -> bool {
-        self.cfg.state_dir.join("mesh").join("device-ingress.sqlite3").exists()
+        self.cfg
+            .state_dir
+            .join("mesh")
+            .join("device-ingress.sqlite3")
+            .exists()
     }
 
     #[cfg(feature = "test-clock")]
     pub(crate) async fn collect_ingress_for_test_clock(self: &Shared) -> Result<(), &'static str> {
         if self.has_ingress_store() {
             let rt = self.clone();
-            let result = tokio::task::spawn_blocking(move || rt.with_ingress(|db| db.floor(rt.clock.now_ms())).and_then(|r| r)).await;
+            let result = tokio::task::spawn_blocking(move || {
+                rt.with_ingress(|db| db.floor(rt.clock.now_ms()))
+                    .and_then(|r| r)
+            })
+            .await;
             if !matches!(result, Ok(Ok(_))) {
                 return Err("cannot collect ingress on manual clock advance");
             }
@@ -121,7 +129,13 @@ impl Runtime {
 
     pub(super) fn ingress_forward_jump(&self) -> Option<u64> {
         // Status (also available over the mesh) must not queue behind writes.
-        self.persistence.ledger.try_lock().ok()?.as_ref()?.forward_jump().ok()
+        self.persistence
+            .ledger
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .forward_jump()
+            .ok()
     }
 
     pub(super) fn with_ingress<T>(
@@ -203,7 +217,8 @@ impl Runtime {
                 if self.persistence.epoch.to_string() != *epoch {
                     return;
                 }
-                let receipt = json!({"type":"receipt","from":target,"message_id":key.id,"status":status});
+                let receipt =
+                    json!({"type":"receipt","from":target,"message_id":key.id,"status":status});
                 super::link_rpc::owe_receipt(self, link, Some(&key.root), receipt);
             }
             PathTaken::Relay { .. } => {
@@ -237,12 +252,9 @@ impl Runtime {
         InjectionOutcome::ProvenNoWrite
     }
 
-    async fn reject_retryable_relay(
-        &self,
-        verified: &Verified,
-        target: &str,
-    ) -> InjectionOutcome {
-        self.settle_replay_rejection(verified, target, "dropped").await;
+    async fn reject_retryable_relay(&self, verified: &Verified, target: &str) -> InjectionOutcome {
+        self.settle_replay_rejection(verified, target, "dropped")
+            .await;
         if matches!(verified.path, PathTaken::Relay { .. }) {
             InjectionOutcome::RetryableNoWrite
         } else {
@@ -250,7 +262,12 @@ impl Runtime {
         }
     }
 
-    pub(super) async fn inject_replay(&self, verified: Verified, label: &str, frame: &Value) -> InjectionOutcome {
+    pub(super) async fn inject_replay(
+        &self,
+        verified: Verified,
+        label: &str,
+        frame: &Value,
+    ) -> InjectionOutcome {
         use InjectionOutcome::*;
 
         let target = str_field(frame, "session_id");
@@ -263,10 +280,21 @@ impl Runtime {
         // Address the exact local session, not a matching display name or
         // a remote row. Do not await unrelated directory or overlay RPCs in
         // the gap between HPKE open and the durable injection reservation.
-        let plugin = self.state.lock().unwrap().sessions.get(target).map(|s| s.value.clone());
+        let plugin = self
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(target)
+            .map(|s| s.value.clone());
         let row = match plugin {
             Some(row) => Some(row),
-            None => self.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
+            None => self
+                .native
+                .list()
+                .await
+                .into_iter()
+                .find(|row| str_field(row, "id") == target),
         };
         let Some(row) = row.filter(|row| self.local_agent(row)) else {
             return self.reject_retryable_relay(&verified, target).await;
@@ -316,7 +344,11 @@ impl Runtime {
                         id.to_owned()
                     }
                 };
-                let from = if semantics.from.is_empty() { label.to_owned() } else { qualify(semantics.from) };
+                let from = if semantics.from.is_empty() {
+                    label.to_owned()
+                } else {
+                    qualify(semantics.from)
+                };
                 let local_frame = json!({"type":"deliver","session_id":target,
                     "from":from, "machine_id": label,
                     "body":semantics.body,"reply_to":qualify(semantics.reply_to),"message_id":attempt.local_id});
@@ -333,7 +365,9 @@ impl Runtime {
                     Ok(Ok(proof)) => {
                         match (proof, result) {
                             (Some(proof), _) => (Written(proof), proof.as_str()),
-                            (None, ProvenNoWrite) if matches!(verified.path, PathTaken::Relay { .. }) => {
+                            (None, ProvenNoWrite)
+                                if matches!(verified.path, PathTaken::Relay { .. }) =>
+                            {
                                 // No terminal relay receipt: reconnect so the relay releases
                                 // this claim and may retry the exact queued delivery.
                                 return RetryableNoWrite;
@@ -415,17 +449,29 @@ pub(super) async fn direct(
     if rt.cfg.remote_messages == "refuse" {
         return error("refused", super::delivery::REMOTE_REFUSED);
     }
-    let plugin = rt.state.lock().unwrap().sessions.get(target).map(|session| session.value.clone());
+    let plugin = rt
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .get(target)
+        .map(|session| session.value.clone());
     let row = match plugin {
         Some(row) => Some(row),
-        None => rt.native.list().await.into_iter().find(|row| str_field(row, "id") == target),
+        None => rt
+            .native
+            .list()
+            .await
+            .into_iter()
+            .find(|row| str_field(row, "id") == target),
     };
     if row.as_ref().is_none_or(|row| !rt.local_agent(row)) {
         return error("unknown_session", "unknown exact local device session");
     }
     // Once a direct-only manager falls back, stay on the M1 dedup path for
     // this daemon incarnation. Switching during recovery could inject a copy.
-    let direct_only = |state: &super::State| rt.cfg.relay.is_none() && state.incoming.replay.relay.is_none();
+    let direct_only =
+        |state: &super::State| rt.cfg.relay.is_none() && state.incoming.replay.relay.is_none();
     let degraded = {
         let state = rt.state.lock().unwrap();
         direct_only(&state) && state.incoming.replay.direct_only_fallback

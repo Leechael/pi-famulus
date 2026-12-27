@@ -1,7 +1,4 @@
-use super::{
-    link::LinkId,
-    str_field, Runtime, Shared,
-};
+use super::{link::LinkId, str_field, Runtime, Shared};
 use serde_json::{json, Value};
 
 type Abandon<T> = std::sync::Arc<dyn Fn(Vec<T>) + Send + Sync>;
@@ -70,7 +67,12 @@ pub(super) struct LaneCaps {
     pub(super) max_items: usize,
 }
 impl<T: Send + 'static> Lanes<T> {
-    pub(super) fn new(caps: LaneCaps, size: fn(&T) -> usize, run: Runner<T>, abandon: Abandon<T>) -> Self {
+    pub(super) fn new(
+        caps: LaneCaps,
+        size: fn(&T) -> usize,
+        run: Runner<T>,
+        abandon: Abandon<T>,
+    ) -> Self {
         Self {
             inner: std::sync::Arc::new(LanesInner {
                 queues: std::sync::Mutex::new(LaneQueues {
@@ -224,7 +226,9 @@ pub(super) fn delivery_lanes(rt: &Shared) -> Lanes<MeshDelivery> {
         // Charge the complete encoded frame, not just the body: the queue
         // retains the whole Value and headers/metadata can dominate a small
         // body, so sizing by body would let frames under-report their cost.
-        |delivery: &MeshDelivery| delivery.frame.to_string().len() + delivery.peer_label.len() + 256,
+        |delivery: &MeshDelivery| {
+            delivery.frame.to_string().len() + delivery.peer_label.len() + 256
+        },
         {
             let rt = rt.clone();
             std::sync::Arc::new(move |delivery| Box::pin(deliver(rt.clone(), delivery)))
@@ -259,7 +263,14 @@ fn abandon_deliveries(rt: &Shared, frames: Vec<MeshDelivery>) {
     };
     let rt = rt.clone();
     handle.spawn(async move {
-        for MeshDelivery { from_link, frame, replay, webhook_ack, .. } in frames {
+        for MeshDelivery {
+            from_link,
+            frame,
+            replay,
+            webhook_ack,
+            ..
+        } in frames
+        {
             if replay.is_some() {
                 continue;
             }
@@ -282,7 +293,13 @@ pub(super) fn deliver_target(v: &Value) -> &str {
 }
 /// Reports what became of a message to the device that sent it: on the
 /// connection its link uses, or on its next one while the link is down.
-pub(super) async fn send_receipt(rt: &Runtime, link_id: LinkId, mid: &str, target: &str, status: &str) {
+pub(super) async fn send_receipt(
+    rt: &Runtime,
+    link_id: LinkId,
+    mid: &str,
+    target: &str,
+    status: &str,
+) {
     let receipt = json!({"type":"receipt","message_id":mid,"from":target,"status":status});
     super::link_rpc::owe_receipt(rt, link_id, None, receipt);
 }
@@ -310,7 +327,10 @@ async fn deliver(rt: Shared, delivery: MeshDelivery) {
         let _ = ack.await;
         let row = json!({"id":target,"harness":"webhook"});
         let frame = json!({"message_id":mid,"from":label,"body":v["body"]});
-        let status = match rt.inject_from_link(link_id, &row, frame, "", false, None).await {
+        let status = match rt
+            .inject_from_link(link_id, &row, frame, "", false, None)
+            .await
+        {
             Ok(_) => "delivered",
             Err(error) if error.starts_with("injection outcome unknown:") => "unknown",
             Err(_) => "dropped",

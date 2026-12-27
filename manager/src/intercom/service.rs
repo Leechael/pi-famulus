@@ -82,8 +82,7 @@ pub async fn run(
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(
-                        "service is not installed; run `pi-famulus service install` first"
-                            .into(),
+                        "service is not installed; run `pi-famulus service install` first".into(),
                     );
                 }
                 Err(e) => return Err(e.to_string()),
@@ -214,7 +213,9 @@ fn read_config(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
         Err(e) => Err(format!("read config {}: {e}", path.display())),
     }
 }
-fn file_section(values: &serde_json::Map<String, Value>) -> Option<&serde_json::Map<String, Value>> {
+fn file_section(
+    values: &serde_json::Map<String, Value>,
+) -> Option<&serde_json::Map<String, Value>> {
     values.get("messaging").and_then(Value::as_object)
 }
 #[cfg(test)]
@@ -236,10 +237,7 @@ type McpPersistPlan = (Option<String>, Option<String>, Vec<&'static str>);
 /// MCP CLI overrides must be persisted before installing the launch agent,
 /// or the installed manager would launch with different settings. Detect that
 /// case: an explicit CLI override is itself consent to persist that MCP setting.
-fn mcp_persist_plan(
-    values: &serde_json::Map<String, Value>,
-    cfg: &Config,
-) -> McpPersistPlan {
+fn mcp_persist_plan(values: &serde_json::Map<String, Value>, cfg: &Config) -> McpPersistPlan {
     let section = file_section(values);
     let saved_listen = section
         .and_then(|section| section.get("mcpListen"))
@@ -270,8 +268,7 @@ fn mcp_persist_plan(
 async fn prepare(home: &Path, cfg: &Config) -> Result<Detected, String> {
     let config_path = super::config::unified_path(home);
     let values = read_config(&config_path)?;
-    let (mcp_listen_save, mcp_token_save, mut would_save) =
-        mcp_persist_plan(&values, cfg);
+    let (mcp_listen_save, mcp_token_save, mut would_save) = mcp_persist_plan(&values, cfg);
     if cfg.local_only && !file_local_only(&values) {
         would_save.push("local_only=true");
     }
@@ -296,7 +293,10 @@ async fn prepare(home: &Path, cfg: &Config) -> Result<Detected, String> {
 }
 
 fn launchd_socket(values: &serde_json::Map<String, Value>) -> PathBuf {
-    match file_section(values).and_then(|section| section.get("sock")).and_then(Value::as_str) {
+    match file_section(values)
+        .and_then(|section| section.get("sock"))
+        .and_then(Value::as_str)
+    {
         Some(sock) if !sock.is_empty() => PathBuf::from(sock),
         _ => std::env::temp_dir().join(format!("pi-famulus-{}/client.sock", uid())),
     }
@@ -451,8 +451,7 @@ fn persist_install_config(
     if !changed {
         return Ok(());
     }
-    super::config::write_json(path, &values)
-        .map_err(|e| format!("persist install config: {e}"))
+    super::config::write_json(path, &values).map_err(|e| format!("persist install config: {e}"))
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8], private_parent: bool) -> Result<(), String> {
@@ -1222,13 +1221,12 @@ mod tests {
                 vec!["mcp_listen to config", "mcp_token to config"]
             )
         );
-        let values = object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"cli-token"}}));
-        assert_eq!(
-            mcp_persist_plan(&values, &cfg),
-            (None, None, Vec::new())
-        );
+        let values =
+            object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"cli-token"}}));
+        assert_eq!(mcp_persist_plan(&values, &cfg), (None, None, Vec::new()));
         cfg.mcp_token.clear();
-        let saved = object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"file-token"}}));
+        let saved =
+            object(json!({"messaging":{"mcpListen":cfg.mcp_listen,"mcpToken":"file-token"}}));
         assert_eq!(
             mcp_persist_plan(&saved, &cfg),
             (None, Some(String::new()), vec!["mcp_token to config"])
@@ -1240,15 +1238,12 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("config.json");
         std::fs::write(&path, "{\"messaging\":{\"localOnly\":true}}\n").unwrap();
-        persist_install_config(
-            &path,
-            false,
-            Some("127.0.0.1:7"),
-            Some("mcp-secret"),
-        )
-        .unwrap();
+        persist_install_config(&path, false, Some("127.0.0.1:7"), Some("mcp-secret")).unwrap();
         let values = read_config(&path).unwrap();
-        assert_eq!(values["messaging"]["mcpListen"].as_str(), Some("127.0.0.1:7"));
+        assert_eq!(
+            values["messaging"]["mcpListen"].as_str(),
+            Some("127.0.0.1:7")
+        );
         assert_eq!(values["messaging"]["mcpToken"].as_str(), Some("mcp-secret"));
         assert_eq!(values["messaging"]["localOnly"].as_bool(), Some(true));
         persist_install_config(&path, false, Some(""), Some("")).unwrap();
@@ -1293,7 +1288,8 @@ mod tests {
                 "localOnly":true,
                 "sock":sock,
                 "stateDir":root.join("state")
-            }})).unwrap(),
+            }}))
+            .unwrap(),
         )
         .unwrap();
         let bin = root.join("bin");
@@ -1518,7 +1514,8 @@ mod tests {
         });
         let text = format_status(&st, Some(&report), Path::new("/cli.sock"), "");
         assert!(text.starts_with("Launch agent: running (pid 123)\nInstalled: true\nPlist: /agent.plist\nLogs: /client.log\n"));
-        assert!(text.contains("Daemon: running (pid 456)\nMesh: active · 2 peers\nSocket: /other.sock\n"));
+        assert!(text
+            .contains("Daemon: running (pid 456)\nMesh: active · 2 peers\nSocket: /other.sock\n"));
         assert!(!text.contains("Relay:"));
         assert!(
             text.contains("Warning: CLI socket /cli.sock differs from daemon socket /other.sock")
@@ -1530,7 +1527,8 @@ mod tests {
         let no_mesh = format_status(&st, Some(&leased), Path::new("/cli.sock"), "");
         assert!(no_mesh.contains("Mesh: not configured\n"));
         assert!(!no_mesh.contains("Warning"));
-        let local = json!({"daemon":"running","pid":456,"mesh":{"state":"inactive","reason":"local_only"}});
+        let local =
+            json!({"daemon":"running","pid":456,"mesh":{"state":"inactive","reason":"local_only"}});
         assert!(format_status(&st, Some(&local), Path::new(""), "").contains("Mesh: local-only\n"));
         st.loaded = false;
         assert!(format_status(&st, Some(&leased), Path::new(""), "")
@@ -1566,7 +1564,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shell_path_marker_uses_last_marker_and_ignores_shell_noise() {
-        assert_eq!(parse_login_shell_path("noise\n__PI_FAMULUS_PATH__/old\nnoise\n__PI_FAMULUS_PATH__/bin:/opt/bin\nbye"), vec![PathBuf::from("/bin"), PathBuf::from("/opt/bin")]);
+        assert_eq!(
+            parse_login_shell_path(
+                "noise\n__PI_FAMULUS_PATH__/old\nnoise\n__PI_FAMULUS_PATH__/bin:/opt/bin\nbye"
+            ),
+            vec![PathBuf::from("/bin"), PathBuf::from("/opt/bin")]
+        );
         assert!(parse_login_shell_path("no marker").is_empty());
         assert_eq!(comment_value("x--y\nz&\""), "x- -y z&amp;&#34;");
     }
@@ -1586,19 +1589,36 @@ mod tests {
         let dir = temp_dir();
         let started = dir.join("started");
         let shell = dir.join("shell");
-        std::fs::write(&shell, format!("#!/bin/sh\n: > '{}'\nexec /bin/sleep 30\n", started.display())).unwrap();
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\n: > '{}'\nexec /bin/sleep 30\n",
+                started.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut fds = [0; 2];
         // SAFETY: `pipe` fills the array we own; both fds are then owned below.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         // SAFETY: F_SETFL on an fd we just created.
         unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
-        let (mut rd, wr) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+        let (mut rd, wr) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
         let probe_shell = shell.clone();
-        let probe = tokio::spawn(async move { read_login_shell_path(probe_shell.as_os_str(), Duration::from_secs(20)).await });
+        let probe = tokio::spawn(async move {
+            read_login_shell_path(probe_shell.as_os_str(), Duration::from_secs(20)).await
+        });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !started.exists() {
-            assert!(tokio::time::Instant::now() < deadline, "the probe shell did not start");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the probe shell did not start"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         drop(wr);
@@ -1619,7 +1639,10 @@ mod tests {
         probe.abort();
         let _ = probe.await;
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(eof, "the login-shell probe kept another pipe's write end open");
+        assert!(
+            eof,
+            "the login-shell probe kept another pipe's write end open"
+        );
     }
 
     #[cfg(unix)]
@@ -1632,7 +1655,11 @@ mod tests {
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
         // macOS checks a new executable on its first run (hundreds of ms, more
         // under load), so the timed run below must not be the first.
-        assert!(crate::sys::command_std(&shell).arg("warm").status().unwrap().success());
+        assert!(crate::sys::command_std(&shell)
+            .arg("warm")
+            .status()
+            .unwrap()
+            .success());
         // The shell prints at once and then outlives the wait, which only has
         // to be long against starting a shell.
         let started = std::time::Instant::now();
@@ -1640,7 +1667,10 @@ mod tests {
             read_login_shell_path(shell.as_os_str(), Duration::from_secs(5)).await,
             vec![PathBuf::from("/from/login"), PathBuf::from("/bin")]
         );
-        assert!(started.elapsed() < Duration::from_secs(30), "the wait must end before the shell does");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the wait must end before the shell does"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

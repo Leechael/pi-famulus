@@ -1,6 +1,6 @@
-use super::*;
 use super::super::frame::MAX_FRAME;
 use super::super::link::LinkId;
+use super::*;
 use crate::intercom::Runtime;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +17,7 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
         sync::Mutex,
     };
     let rt = Arc::new(Runtime {
-            persistence: Default::default(),
+        persistence: Default::default(),
         cfg,
         clock,
         machine: "transport-fixture".into(),
@@ -30,7 +30,7 @@ pub(in crate::intercom) fn transport_runtime_on(cfg: Config, clock: crate::clock
         state: Mutex::new(super::super::State {
             sessions: HashMap::new(),
             unpublished: HashMap::new(),
-            exited: HashSet::new(),
+            exited: HashMap::new(),
             messages: HashMap::new(),
             history: HashSet::new(),
             pending_local: HashSet::new(),
@@ -122,12 +122,7 @@ fn setup_time_control_drain_takes_only_the_selected_links_outbox() {
         "setup drain selected another link's parked control"
     );
     assert_eq!(
-        rt.state
-            .lock()
-            .unwrap()
-            .links
-            .get(TEST_LINK)
-            .control_outbox[0]["id"],
+        rt.state.lock().unwrap().links.get(TEST_LINK).control_outbox[0]["id"],
         "mesh-parked"
     );
 }
@@ -325,7 +320,10 @@ async fn mesh_queued_ack_is_protocol_error_at_the_caller() {
         .unwrap()
         .unwrap();
     assert!(
-        result.get("error").and_then(Value::as_str).is_some_and(|e| e.contains("protocol")),
+        result
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.contains("protocol")),
         "{result}"
     );
 }
@@ -432,7 +430,9 @@ async fn mcp_rejects_bodies_larger_than_one_message_frame_at_ingress() {
         .await
         .unwrap();
     let url = rt.mcp_url.lock().unwrap().clone();
-    let response = super::super::config::http_client().build().unwrap()
+    let response = super::super::config::http_client()
+        .build()
+        .unwrap()
         .post(url)
         .bearer_auth("secret")
         .header("content-type", "application/json")
@@ -794,15 +794,17 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         state.links.get_mut(TEST_LINK).connection.generation = 1;
         state.links.get_mut(TEST_LINK).connection.writer = Some(dead_tx);
     }
-    enqueue_control_on(
-        &rt,
-        TEST_LINK,
-        json!({"type":"idle_notice","id":"parked"}),
-    )
+    enqueue_control_on(&rt, TEST_LINK, json!({"type":"idle_notice","id":"parked"}))
         .await
         .unwrap();
     assert_eq!(
-        rt.state.lock().unwrap().links.get(TEST_LINK).control_outbox.len(),
+        rt.state
+            .lock()
+            .unwrap()
+            .links
+            .get(TEST_LINK)
+            .control_outbox
+            .len(),
         1,
         "failed send must park the control frame"
     );
@@ -814,11 +816,7 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         state.links.get_mut(TEST_LINK).connection.generation = 2;
         state.links.get_mut(TEST_LINK).connection.writer = Some(live_tx);
     }
-    enqueue_control_on(
-        &rt,
-        TEST_LINK,
-        json!({"type":"idle_cancel","id":"fresh"}),
-    )
+    enqueue_control_on(&rt, TEST_LINK, json!({"type":"idle_cancel","id":"fresh"}))
         .await
         .unwrap();
     let first = live_rx.recv().await.unwrap().value;
@@ -829,7 +827,14 @@ async fn enqueue_control_retries_the_new_writer_and_flushes_the_parked_outbox() 
         "parked",
         "the outbox frame stranded after the healthy connection took over"
     );
-    assert!(rt.state.lock().unwrap().links.get(TEST_LINK).control_outbox.is_empty());
+    assert!(rt
+        .state
+        .lock()
+        .unwrap()
+        .links
+        .get(TEST_LINK)
+        .control_outbox
+        .is_empty());
 }
 
 #[tokio::test]

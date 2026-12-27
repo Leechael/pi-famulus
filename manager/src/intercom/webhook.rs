@@ -70,10 +70,10 @@ fn webhook_client(one_shot: bool) -> Result<reqwest::Client, String> {
     let roots = super::tls::native_roots();
     let provider = std::sync::Arc::new(super::mesh::pqc_kx::pqc_ring_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()
-    .map_err(|error| error.to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let builder = super::config::http_client();
     let builder = if one_shot {
         // No library-level retries either: classification is for one POST.
@@ -81,7 +81,8 @@ fn webhook_client(one_shot: bool) -> Result<reqwest::Client, String> {
     } else {
         builder
     };
-    builder.use_preconfigured_tls(tls)
+    builder
+        .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -93,7 +94,9 @@ pub(super) async fn post_webhook_message(
     message: &WebhookMessage<'_>,
     clock: &crate::clock::Clock,
 ) -> Result<String, String> {
-    post(endpoint, message, clock, 3).await.map_err(|err| err.detail)
+    post(endpoint, message, clock, 3)
+        .await
+        .map_err(|err| err.detail)
 }
 
 struct PostError {
@@ -103,7 +106,10 @@ struct PostError {
 
 impl From<String> for PostError {
     fn from(detail: String) -> Self {
-        Self { pre_transmission: true, detail }
+        Self {
+            pre_transmission: true,
+            detail,
+        }
     }
 }
 
@@ -181,7 +187,10 @@ async fn post(
         .body(raw)
         .build()
         .map_err(|e| format!("endpoint {}: {e}", endpoint.name))?;
-    let mut error = PostError { pre_transmission: false, detail: String::new() };
+    let mut error = PostError {
+        pre_transmission: false,
+        detail: String::new(),
+    };
     for attempt in 0..attempts {
         if attempt > 0 {
             clock
@@ -226,10 +235,12 @@ async fn post(
                     match response.chunk().await {
                         Ok(Some(chunk)) => bytes
                             .extend_from_slice(&chunk[..chunk.len().min((8 << 10) - bytes.len())]),
-                        Err(_) if attempts == 1 => return Err(PostError {
-                            pre_transmission: false,
-                            detail: format!("endpoint {}: incomplete response", endpoint.name),
-                        }),
+                        Err(_) if attempts == 1 => {
+                            return Err(PostError {
+                                pre_transmission: false,
+                                detail: format!("endpoint {}: incomplete response", endpoint.name),
+                            })
+                        }
                         _ => break,
                     }
                 }

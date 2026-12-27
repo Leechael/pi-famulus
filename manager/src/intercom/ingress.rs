@@ -178,7 +178,11 @@ impl Ledger {
                 .ok()?;
             }
             endpoint::migrate(&tx).ok()?;
-            if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0)).ok()? == 3 {
+            if tx
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0))
+                .ok()?
+                == 3
+            {
                 // Preserve the old FIFO order and make existing rows immediately due.
                 tx.execute_batch("ALTER TABLE receipt_outbox RENAME TO receipt_outbox_v3;
                     CREATE TABLE receipt_outbox (
@@ -194,12 +198,19 @@ impl Ledger {
                     CREATE INDEX receipt_due ON receipt_outbox(scope,next_try,seq);
                     PRAGMA user_version=4;").ok()?;
             }
-            if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0)).ok()? == 4 {
+            if tx
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0))
+                .ok()?
+                == 4
+            {
                 // Earlier owners recorded all POST failures as dropped. Do
                 // not re-attest that unproven result after migration.
-                tx.execute_batch("ALTER TABLE meta ADD COLUMN forward_jump INTEGER NOT NULL DEFAULT 0;
+                tx.execute_batch(
+                    "ALTER TABLE meta ADD COLUMN forward_jump INTEGER NOT NULL DEFAULT 0;
                     UPDATE endpoint_post SET outcome=NULL WHERE outcome='dropped';
-                    PRAGMA user_version=5;").ok()?;
+                    PRAGMA user_version=5;",
+                )
+                .ok()?;
             }
             endpoint::migrate(&tx).ok()?;
             let secret: Vec<u8> = tx
@@ -224,13 +235,21 @@ impl Ledger {
     }
 
     pub(super) fn forward_jump(&self) -> Result<u64, Unavailable> {
-        self.db.query_row("SELECT forward_jump FROM meta WHERE id=1", [], |r| r.get::<_, i64>(0))
-            .map(|jump| jump as u64).map_err(|_| Unavailable)
+        self.db
+            .query_row("SELECT forward_jump FROM meta WHERE id=1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|jump| jump as u64)
+            .map_err(|_| Unavailable)
     }
 
     pub(super) fn observed_now(&self, now: u64) -> Result<u64, Unavailable> {
-        self.db.query_row("SELECT floor FROM meta WHERE id=1", [], |r| r.get::<_, i64>(0))
-            .map(|floor| now.max(floor as u64)).map_err(|_| Unavailable)
+        self.db
+            .query_row("SELECT floor FROM meta WHERE id=1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|floor| now.max(floor as u64))
+            .map_err(|_| Unavailable)
     }
 
     pub(super) fn floor(&mut self, now: u64) -> Result<u64, Unavailable> {
@@ -295,10 +314,12 @@ impl Ledger {
     }
 
     pub(super) fn release_open(&mut self, key: &Key) -> Result<(), Unavailable> {
-        self.db.execute(
-            "DELETE FROM relay_open WHERE root=?1 AND origin=?2 AND id=?3",
-            params![key.root, key.origin, key.id],
-        ).map_err(|_| Unavailable)?;
+        self.db
+            .execute(
+                "DELETE FROM relay_open WHERE root=?1 AND origin=?2 AND id=?3",
+                params![key.root, key.origin, key.id],
+            )
+            .map_err(|_| Unavailable)?;
         Ok(())
     }
 
@@ -486,11 +507,30 @@ impl Ledger {
             Proven::Delivered => "UPDATE ingress SET state=3 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,1) RETURNING root,origin,id,path,boundary",
             Proven::Read => "UPDATE ingress SET state=4 WHERE local_id=?1 AND target=?2 AND boundary>=?3 AND state IN (0,1,3) RETURNING root,origin,id,path,boundary",
         };
-        let attempt = tx.query_row(sql, params![id,reporter,now as i64], |r| {
-            let path: String = r.get(3)?;
-            let path = serde_json::from_str(&path).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into()))?;
-            Ok(Attempt { key: Key {root:r.get(0)?, origin:r.get(1)?, id:r.get(2)?}, path, target:reporter.to_owned(), local_id:id.to_owned(), boundary:r.get::<_,i64>(4)? as u64 })
-        }).optional().map_err(|_| Unavailable)?;
+        let attempt = tx
+            .query_row(sql, params![id, reporter, now as i64], |r| {
+                let path: String = r.get(3)?;
+                let path = serde_json::from_str(&path).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        e.into(),
+                    )
+                })?;
+                Ok(Attempt {
+                    key: Key {
+                        root: r.get(0)?,
+                        origin: r.get(1)?,
+                        id: r.get(2)?,
+                    },
+                    path,
+                    target: reporter.to_owned(),
+                    local_id: id.to_owned(),
+                    boundary: r.get::<_, i64>(4)? as u64,
+                })
+            })
+            .optional()
+            .map_err(|_| Unavailable)?;
         let inserted = if let Some(a) = &attempt {
             queue(&tx, &a.key, &a.target, &a.path, a.boundary, proof.as_str())?
         } else {
@@ -578,8 +618,8 @@ impl Ledger {
         now: u64,
     ) -> Result<(), Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
-        let inserted = advance(&tx, now)? <= boundary
-            && queue(&tx, key, target, path, boundary, status)?;
+        let inserted =
+            advance(&tx, now)? <= boundary && queue(&tx, key, target, path, boundary, status)?;
         tx.commit().map_err(|_| Unavailable)?;
         self.receipt_dirty |= inserted;
         Ok(())
@@ -591,9 +631,14 @@ impl Ledger {
         now: u64,
     ) -> Result<Vec<PendingReceipt>, Unavailable> {
         let now = i64::try_from(now).map_err(|_| Unavailable)?;
-        let mut stmt = self.db.prepare("SELECT seq,route,status,attempts FROM receipt_outbox
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT seq,route,status,attempts FROM receipt_outbox
             WHERE scope=?1 AND boundary>=max(?2,(SELECT floor FROM meta))
-              AND next_try<=max(?2,(SELECT floor FROM meta)) ORDER BY next_try,seq LIMIT 4").map_err(|_| Unavailable)?;
+              AND next_try<=max(?2,(SELECT floor FROM meta)) ORDER BY next_try,seq LIMIT 4",
+            )
+            .map_err(|_| Unavailable)?;
         let rows = stmt
             .query_map(params![scope, now], |r| {
                 Ok((
@@ -605,40 +650,51 @@ impl Ledger {
             })
             .map_err(|_| Unavailable)?;
         rows.map(|r| {
-                let (seq, route, status, attempts) = r.map_err(|_| Unavailable)?;
-                Ok(PendingReceipt {
-                    seq,
-                    route: serde_json::from_str(&route).map_err(|_| Unavailable)?,
-                    status,
-                    attempts,
-                })
+            let (seq, route, status, attempts) = r.map_err(|_| Unavailable)?;
+            Ok(PendingReceipt {
+                seq,
+                route: serde_json::from_str(&route).map_err(|_| Unavailable)?,
+                status,
+                attempts,
             })
-            .collect()
+        })
+        .collect()
     }
 
     pub(super) fn next_receipt(&self, scope: &str, now: u64) -> Result<Option<u64>, Unavailable> {
         // If the persisted clock is ahead and a row is already due under it,
         // let the scheduler run now rather than waiting for wall time to catch up.
-        self.db.query_row(
-            "SELECT min(CASE WHEN next_try<=(SELECT floor FROM meta) THEN ?2 ELSE next_try END)
+        self.db
+            .query_row(
+                "SELECT min(CASE WHEN next_try<=(SELECT floor FROM meta) THEN ?2 ELSE next_try END)
             FROM receipt_outbox WHERE scope=?1 AND boundary>=max(?2,(SELECT floor FROM meta))
               AND next_try<=boundary",
-            params![scope, i64::try_from(now).map_err(|_| Unavailable)?],
-            |r| r.get::<_, Option<i64>>(0),
-        ).map(|due| due.map(|ms| ms as u64)).map_err(|_| Unavailable)
+                params![scope, i64::try_from(now).map_err(|_| Unavailable)?],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map(|due| due.map(|ms| ms as u64))
+            .map_err(|_| Unavailable)
     }
 
     // Reserve the next attempt before calling the relay. Transport loss can
     // hide an ack; a reconnect retries safely, but not in a tight loop.
-    pub(super) fn defer_receipt(&mut self, scope: &str, receipt: &PendingReceipt, now: u64) -> Result<bool, Unavailable> {
+    pub(super) fn defer_receipt(
+        &mut self,
+        scope: &str,
+        receipt: &PendingReceipt,
+        now: u64,
+    ) -> Result<bool, Unavailable> {
         let delay = (100_i64 << receipt.attempts.min(9)).min(30_000);
         let now = i64::try_from(now).map_err(|_| Unavailable)?;
-        self.db.execute(
-            "UPDATE receipt_outbox SET attempts=min(attempts+1,10),
+        self.db
+            .execute(
+                "UPDATE receipt_outbox SET attempts=min(attempts+1,10),
              next_try=min(9223372036854775807-?4,max(?3,(SELECT floor FROM meta)))+?4
              WHERE seq=?1 AND scope=?2 AND boundary>=max(?3,(SELECT floor FROM meta))",
-            params![receipt.seq, scope, now, delay],
-        ).map(|n| n != 0).map_err(|_| Unavailable)
+                params![receipt.seq, scope, now, delay],
+            )
+            .map(|n| n != 0)
+            .map_err(|_| Unavailable)
     }
 
     pub(super) fn ack(&mut self, scope: &str, receipt: &PendingReceipt) -> Result<(), Unavailable> {
@@ -720,7 +776,8 @@ fn advance(tx: &Transaction<'_>, now: u64) -> Result<u64, Unavailable> {
 // `jumps` is whether a step of the floor may be recorded as a forward jump.
 fn advance_floor(tx: &Transaction<'_>, now: u64, jumps: bool) -> Result<u64, Unavailable> {
     let now = i64::try_from(now).map_err(|_| Unavailable)?;
-    let previous: i64 = tx.query_row("SELECT floor FROM meta WHERE id=1", [], |r| r.get(0))
+    let previous: i64 = tx
+        .query_row("SELECT floor FROM meta WHERE id=1", [], |r| r.get(0))
         .map_err(|_| Unavailable)?;
     let floor = previous.max(now);
     if floor > previous {
@@ -728,9 +785,18 @@ fn advance_floor(tx: &Transaction<'_>, now: u64, jumps: bool) -> Result<u64, Una
         // The initial epoch is not a jump. Status reports only the largest
         // forward delta over the clock-skew allowance, never an identity or
         // the persisted absolute clock.
-        tx.execute("UPDATE meta SET floor=?1, forward_jump=max(forward_jump,?2) WHERE id=1",
-            params![floor, if jumps && previous != 0 && jump > CLOCK_SKEW_MS as i64 { jump } else { 0 }])
-            .map_err(|_| Unavailable)?;
+        tx.execute(
+            "UPDATE meta SET floor=?1, forward_jump=max(forward_jump,?2) WHERE id=1",
+            params![
+                floor,
+                if jumps && previous != 0 && jump > CLOCK_SKEW_MS as i64 {
+                    jump
+                } else {
+                    0
+                }
+            ],
+        )
+        .map_err(|_| Unavailable)?;
     }
     tx.execute("DELETE FROM ingress WHERE rowid IN (SELECT rowid FROM ingress WHERE state<>0 AND boundary<?1 ORDER BY boundary LIMIT ?2)", params![floor, GC_BATCH]).map_err(|_| Unavailable)?;
     tx.execute("DELETE FROM receipt_outbox WHERE seq IN (SELECT seq FROM receipt_outbox WHERE boundary<?1 ORDER BY seq LIMIT ?2)", params![floor,GC_BATCH]).map_err(|_| Unavailable)?;

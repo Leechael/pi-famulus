@@ -274,13 +274,9 @@ impl PrekeyRing {
         expected_credential: Option<&[u8]>,
         effective_now: u64,
     ) -> Option<&PrivatePrekey> {
-        let current = self
-            .entries
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.current && entry.suite == SUITE_ID && effective_now < entry.not_after_ms
-            })?;
+        let current = self.entries.iter().rev().find(|entry| {
+            entry.current && entry.suite == SUITE_ID && effective_now < entry.not_after_ms
+        })?;
         let (embedded_credential, _) = parse_announcement(&current.announcement).ok()?;
         if expected_credential.is_some_and(|expected| expected != embedded_credential) {
             return None;
@@ -1043,7 +1039,9 @@ mod tests {
             entry.not_after_ms,
         );
         declaration.extend_from_slice(
-            &device.sign(&signed_message(PREKEY_DOMAIN, &declaration)).unwrap(),
+            &device
+                .sign(&signed_message(PREKEY_DOMAIN, &declaration))
+                .unwrap(),
         );
         encode_announcement(credential, &declaration).unwrap()
     }
@@ -1241,7 +1239,8 @@ mod tests {
                 now,
             )
             .unwrap();
-        let renewed = initialized.authority
+        let renewed = initialized
+            .authority
             .issue_for(initialized.device.spki(), now, 14 * PREKEY_LIFETIME_MS)
             .unwrap();
         let (_, declaration) = parse_announcement(&announcement).unwrap();
@@ -1418,8 +1417,7 @@ mod tests {
             )
             .unwrap();
         let state = b_ring.encode_secret_state().unwrap();
-        let mut restored =
-            PrekeyRing::decode_secret_state(state, b.authority.root_spki()).unwrap();
+        let mut restored = PrekeyRing::decode_secret_state(state, b.authority.root_spki()).unwrap();
 
         let returned = restored
             .current_or_rotate(
@@ -1556,7 +1554,10 @@ mod tests {
 
         assert_ne!(returned, first);
         assert!(announcement_uses(&returned, renewed.as_bytes()));
-        assert!(!announcement_uses(&returned, initialized.credential.as_bytes()));
+        assert!(!announcement_uses(
+            &returned,
+            initialized.credential.as_bytes()
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1756,7 +1757,8 @@ mod tests {
                 initialized.credential.as_bytes(),
                 initialized.authority.root_spki(),
                 now,
-            ).unwrap();
+            )
+            .unwrap();
             ring
         };
 
@@ -1770,11 +1772,14 @@ mod tests {
         let mut bad_id = make_ring();
         bad_id.entries[0].prekey_id = [7; ID_LEN];
         bad_id.entries[0].announcement = signed_entry_announcement(
-            &bad_id.entries[0], &initialized.device, initialized.credential.as_bytes(),
+            &bad_id.entries[0],
+            &initialized.device,
+            initialized.credential.as_bytes(),
         );
         assert!(matches!(
             PrekeyRing::decode_secret_state(
-                bad_id.encode_secret_state().unwrap(), initialized.authority.root_spki(),
+                bad_id.encode_secret_state().unwrap(),
+                initialized.authority.root_spki(),
             ),
             Err(PrekeyError::PrekeyMismatch)
         ));
@@ -1793,11 +1798,14 @@ mod tests {
             overlong.entries[0].not_after_ms,
         );
         overlong.entries[0].announcement = signed_entry_announcement(
-            &overlong.entries[0], &initialized.device, initialized.credential.as_bytes(),
+            &overlong.entries[0],
+            &initialized.device,
+            initialized.credential.as_bytes(),
         );
         assert!(matches!(
             PrekeyRing::decode_secret_state(
-                overlong.encode_secret_state().unwrap(), initialized.authority.root_spki(),
+                overlong.encode_secret_state().unwrap(),
+                initialized.authority.root_spki(),
             ),
             Err(PrekeyError::InvalidValidity)
         ));
@@ -1822,8 +1830,13 @@ mod tests {
         let verified =
             verify_announcement(initialized.authority.root_spki(), &announcement, now).unwrap();
         let mut encoded = ring.encode_secret_state().unwrap();
-        let retain_until_offset =
-            SECRET_STATE_HEADER_LEN + 1 + 2 + ID_LEN + PRIVATE_KEY_LEN + verified.public_key().len() + 2 * 8;
+        let retain_until_offset = SECRET_STATE_HEADER_LEN
+            + 1
+            + 2
+            + ID_LEN
+            + PRIVATE_KEY_LEN
+            + verified.public_key().len()
+            + 2 * 8;
         let stale_deadline = verified.not_after_ms + QUEUE_TTL_MS + CLOCK_SKEW_MS;
         encoded.0[retain_until_offset..retain_until_offset + 8]
             .copy_from_slice(&stale_deadline.to_be_bytes());
@@ -1878,11 +1891,8 @@ mod tests {
             .unwrap();
         let encoded = ring.encode_secret_state().unwrap();
         assert_eq!(encoded.0.capacity(), encoded.as_bytes().len());
-        let mut restored = PrekeyRing::decode_secret_state(
-            encoded,
-            initialized.authority.root_spki(),
-        )
-        .unwrap();
+        let mut restored =
+            PrekeyRing::decode_secret_state(encoded, initialized.authority.root_spki()).unwrap();
         assert_eq!(restored.current_announcement(now), None);
 
         let rotated = restored

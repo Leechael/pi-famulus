@@ -202,11 +202,7 @@ async fn supervise(
             }
             Err(Failure::Protocol) => {
                 failures = failures.saturating_add(1);
-                (
-                    "retrying",
-                    UNAVAILABLE,
-                    next_delay(&mut backoff, failures),
-                )
+                ("retrying", UNAVAILABLE, next_delay(&mut backoff, failures))
             }
         };
         status(rt, state, reason, Some(delay));

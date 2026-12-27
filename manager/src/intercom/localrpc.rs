@@ -60,7 +60,10 @@ pub async fn bind(path: &Path) -> Result<(tokio::net::UnixListener, (u64, u64)),
 pub fn bind_private(path: &Path) -> Result<tokio::net::UnixListener, String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let parent = path.parent().ok_or("socket parent required")?;
-    let staging = parent.join(format!(".{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let staging = parent.join(format!(
+        ".{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&staging)
@@ -289,7 +292,11 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{attempt}: {error}"));
             assert_eq!(
-                std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o600
             );
             drop(listener);

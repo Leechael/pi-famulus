@@ -24,12 +24,15 @@ fn endpoint_posts_survive_expiry_and_skew_with_recorded_or_uncertain_outcomes() 
     let recorded = binding("recorded", [1; 32]);
     let uncertain = binding("uncertain", [2; 32]);
     assert!(matches!(
-        db.reserve_endpoint_post(&recorded, expiry, expiry - 1).unwrap(),
+        db.reserve_endpoint_post(&recorded, expiry, expiry - 1)
+            .unwrap(),
         Post::New
     ));
-    db.complete_endpoint_post(&recorded, Status::Delivered).unwrap();
+    db.complete_endpoint_post(&recorded, Status::Delivered)
+        .unwrap();
     assert!(matches!(
-        db.reserve_endpoint_post(&uncertain, expiry, expiry - 1).unwrap(),
+        db.reserve_endpoint_post(&uncertain, expiry, expiry - 1)
+            .unwrap(),
         Post::New
     ));
 
@@ -38,7 +41,8 @@ fn endpoint_posts_survive_expiry_and_skew_with_recorded_or_uncertain_outcomes() 
         Post::Recorded(Status::Delivered)
     ));
     assert!(matches!(
-        db.reserve_endpoint_post(&uncertain, expiry, expiry).unwrap(),
+        db.reserve_endpoint_post(&uncertain, expiry, expiry)
+            .unwrap(),
         Post::Uncertain
     ));
     db.floor(expiry + CLOCK_SKEW_MS).unwrap();
@@ -46,7 +50,10 @@ fn endpoint_posts_survive_expiry_and_skew_with_recorded_or_uncertain_outcomes() 
         .db
         .query_row("SELECT COUNT(*) FROM endpoint_post", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(count, 2, "endpoint POST evidence was collected inside skew grace");
+    assert_eq!(
+        count, 2,
+        "endpoint POST evidence was collected inside skew grace"
+    );
     db.floor(expiry + CLOCK_SKEW_MS + 1).unwrap();
     let count: i64 = db
         .db
@@ -79,7 +86,8 @@ fn expired_endpoint_posts_beyond_gc_batch_do_not_block_reused_ids() {
     db.floor(now).unwrap();
     assert_eq!(
         db.db
-            .query_row("SELECT COUNT(*) FROM endpoint_post", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM endpoint_post", [], |row| row
+                .get::<_, i64>(0))
             .unwrap(),
         1,
         "bounded GC did not leave the target row behind"
@@ -138,7 +146,10 @@ fn receipt_outbox_fifo_cap_and_reconnect() {
     }
     let batch = db.receipts("relay", 100).unwrap();
     assert_eq!(
-        batch.iter().map(|r| r.route.0.id.as_str()).collect::<Vec<_>>(),
+        batch
+            .iter()
+            .map(|r| r.route.0.id.as_str())
+            .collect::<Vec<_>>(),
         ["1", "2", "3", "4"]
     );
     db.defer_receipt("relay", &batch[0], 100).unwrap();
@@ -166,7 +177,9 @@ fn receipt_outbox_fifo_cap_and_reconnect() {
 fn receipt_outbox_migrates_old_rows_and_never_reuses_a_sequence() {
     let dir = crate::relay::tests::TempDir::new();
     let db = Ledger::open(&dir.0).unwrap();
-    db.db.execute_batch("DROP TABLE receipt_outbox;
+    db.db
+        .execute_batch(
+            "DROP TABLE receipt_outbox;
         ALTER TABLE meta DROP COLUMN forward_jump;
         ALTER TABLE endpoint_ingress DROP COLUMN target;
         CREATE TABLE receipt_outbox (
@@ -175,17 +188,27 @@ fn receipt_outbox_migrates_old_rows_and_never_reuses_a_sequence() {
             route TEXT NOT NULL, boundary INTEGER NOT NULL,
             UNIQUE(scope,origin,id,status,commitment));
         INSERT INTO endpoint_post VALUES ('root','owner','origin','id',X'00',9000,'dropped');
-        PRAGMA user_version=3;").unwrap();
+        PRAGMA user_version=3;",
+        )
+        .unwrap();
     let path = PathTaken::Relay {
         scope: "relay".into(),
         generation: 1,
         recipient: "recipient".into(),
         commitment: [7; 32],
     };
-    let key = Key { root: "root".into(), origin: "origin".into(), id: "id".into() };
+    let key = Key {
+        root: "root".into(),
+        origin: "origin".into(),
+        id: "id".into(),
+    };
     let route = serde_json::to_string(&(&key, "pi/target", &path)).unwrap();
-    db.db.execute("INSERT INTO receipt_outbox VALUES (13,'relay','origin','id','read',X'00',?1,9000)",
-        [route]).unwrap();
+    db.db
+        .execute(
+            "INSERT INTO receipt_outbox VALUES (13,'relay','origin','id','read',X'00',?1,9000)",
+            [route],
+        )
+        .unwrap();
     drop(db);
 
     let mut db = Ledger::open(&dir.0).unwrap();
@@ -194,10 +217,17 @@ fn receipt_outbox_migrates_old_rows_and_never_reuses_a_sequence() {
     assert_eq!(rows[0].seq, 13);
     assert_eq!(rows[0].status, "read");
     db.ack("relay", &rows[0]).unwrap();
-    db.queue(&key, "pi/target", &path, 9000, "read", 100).unwrap();
+    db.queue(&key, "pi/target", &path, 9000, "read", 100)
+        .unwrap();
     assert!(db.receipts("relay", 100).unwrap()[0].seq > 13);
-    let old_outcome: Option<String> = db.db.query_row("SELECT outcome FROM endpoint_post", [], |r| r.get(0)).unwrap();
-    assert_eq!(old_outcome, None, "old signed-dropped decisions were not proven");
+    let old_outcome: Option<String> = db
+        .db
+        .query_row("SELECT outcome FROM endpoint_post", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        old_outcome, None,
+        "old signed-dropped decisions were not proven"
+    );
 }
 
 #[test]
@@ -387,15 +417,25 @@ fn ledger_read_settles_an_unknown_state_row() {
         epoch: "epoch".into(),
     };
     let Reservation::New(attempt) = db
-        .reserve(key.clone(), &semantics, path.clone(), lifetime.created_at_ms)
+        .reserve(
+            key.clone(),
+            &semantics,
+            path.clone(),
+            lifetime.created_at_ms,
+        )
         .unwrap()
     else {
         panic!("expected a new reservation")
     };
     assert_eq!(db.finish(&attempt, Err(true)).unwrap(), None);
     assert_eq!(
-        db.reserve(key.clone(), &semantics, path.clone(), lifetime.created_at_ms)
-            .unwrap(),
+        db.reserve(
+            key.clone(),
+            &semantics,
+            path.clone(),
+            lifetime.created_at_ms
+        )
+        .unwrap(),
         Reservation::Existing(None),
         "ambiguous injection must persist as state=1"
     );
@@ -545,7 +585,9 @@ fn persisted_floor(db: &Ledger) -> u64 {
 
 fn rows(db: &Ledger, table: &str) -> i64 {
     db.db
-        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
         .unwrap()
 }
 
@@ -667,7 +709,10 @@ fn collect_works_through_a_backlog_one_bounded_pass_at_a_time() {
     assert_eq!(rows(&db, "endpoint_ingress"), GC_BATCH + 2);
     assert!(db.collect(now).unwrap());
     assert_eq!(rows(&db, "endpoint_ingress"), 2);
-    assert!(!db.collect(now).unwrap(), "a finished backlog asked for another pass");
+    assert!(
+        !db.collect(now).unwrap(),
+        "a finished backlog asked for another pass"
+    );
     assert_eq!(rows(&db, "endpoint_ingress"), 1);
     assert_eq!(
         db.endpoint_projection("young").unwrap().unwrap().0,

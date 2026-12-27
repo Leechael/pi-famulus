@@ -190,7 +190,11 @@ impl Runtime {
                 response["status"] = json!(status);
             }
             Err(error) => {
-                let status = if error.contains("outcome unknown") { "unknown" } else { "dropped" };
+                let status = if error.contains("outcome unknown") {
+                    "unknown"
+                } else {
+                    "dropped"
+                };
                 self.record_status(&id, status, false);
                 response["status"] = json!(status);
                 response["error"] = json!(error);
@@ -250,8 +254,11 @@ mod tests {
         let cfg = Config {
             state_dir: dir.0.clone(),
             endpoints: vec![Endpoint {
-                name: "alerts".into(), url: "http://127.0.0.1:9/hook".into(),
-                secret: "secret".into(), auth: "hmac".into(), relay_plaintext: false,
+                name: "alerts".into(),
+                url: "http://127.0.0.1:9/hook".into(),
+                secret: "secret".into(),
+                auth: "hmac".into(),
+                relay_plaintext: false,
             }],
             ..Config::default()
         };
@@ -259,18 +266,31 @@ mod tests {
         clock.resume_at(1_000_000);
         let rt = engine::transport_runtime_on(cfg, clock);
         let (tx, mut rx) = mpsc::channel(1);
-        rt.state.lock().unwrap().sessions.insert("pi/target".into(), Session {
-            value: json!({"id":"pi/target","harness":"pi"}),
-            owner: 1, epoch: 1, tx, disconnect: None,
-            caps: Default::default(), idle_since: None,
-        });
+        rt.state.lock().unwrap().sessions.insert(
+            "pi/target".into(),
+            Session {
+                value: json!({"id":"pi/target","harness":"pi"}),
+                owner: 1,
+                epoch: 1,
+                tx,
+                disconnect: None,
+                caps: Default::default(),
+                idle_since: None,
+            },
+        );
         let request = Ingress::Local(LocalIngress {
-            endpoint: "webhook/alerts".into(), secret: "secret".into(),
-            to: "pi/target".into(), body: "body".into(), recipient_device: None,
+            endpoint: "webhook/alerts".into(),
+            secret: "secret".into(),
+            to: "pi/target".into(),
+            body: "body".into(),
+            recipient_device: None,
         });
         let observe = async {
             let push = rx.recv().await.unwrap();
-            push.written.unwrap().send(Err("plugin write outcome unknown".into())).unwrap();
+            push.written
+                .unwrap()
+                .send(Err("plugin write outcome unknown".into()))
+                .unwrap();
         };
         let (response, ()) = tokio::join!(rt.endpoint_ingress(request), observe);
         let response = response.unwrap();

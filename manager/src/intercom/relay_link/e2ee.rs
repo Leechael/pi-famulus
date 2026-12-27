@@ -199,10 +199,17 @@ pub(super) async fn validate(
         return Err(Invalid);
     }
     let local_origin_collision = if let Some(origin_session) = r.reply_to.as_deref() {
-        rt.state.lock().unwrap().sessions.contains_key(origin_session)
-            || rt.native.list().await.iter().any(|row| {
-                super::str_field(row, "id") == origin_session && rt.local_agent(row)
-            })
+        rt.state
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(origin_session)
+            || rt
+                .native
+                .list()
+                .await
+                .iter()
+                .any(|row| super::str_field(row, "id") == origin_session && rt.local_agent(row))
     } else {
         false
     };

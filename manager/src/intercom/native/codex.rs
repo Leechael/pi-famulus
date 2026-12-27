@@ -22,7 +22,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 /// endless unique cursors would otherwise stall sends indefinitely. Exhausted
 /// budgets fail as ownership/observation errors before any mutation.
 const LIST_PAGE_LIMIT: usize = 64;
-const LIST_BYTES_LIMIT: usize = 16 << 20;
+const LIST_BYTES_LIMIT: usize = 512 << 10;
 const LIST_BUDGET: Duration = Duration::from_secs(30);
 const OPT_OUT: [&str; 14] = [
     "item/started",

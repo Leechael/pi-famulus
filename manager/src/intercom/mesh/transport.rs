@@ -4910,7 +4910,7 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
         }
         Some((seq, digest, doc))
     });
-    let local = state.sessions.keys().cloned().collect::<Vec<_>>();
+    let local: std::collections::HashSet<String> = state.sessions.keys().cloned().collect();
     let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
     let mut filtered: Vec<Value> = sessions
         .into_iter()
@@ -4925,7 +4925,7 @@ fn apply_snapshot(rt: &Shared, id: LinkId, generation: u64, v: Value) {
             if sid.starts_with("webhook/")
                 || row["harness"] == "webhook"
                 || row.get("plaintext").is_some()
-                || local.iter().any(|id| id == sid)
+                || local.contains(sid)
             {
                 return None;
             }
@@ -5501,6 +5501,17 @@ fn log_refusal(rt: &Shared, ip: &str, message: &str) {
             .is_some_and(|at| now.saturating_sub(*at) < REFUSAL_LOG_MS)
         {
             return;
+        }
+        if state.mesh.last_refusal.len() >= 1024 && !state.mesh.last_refusal.contains_key(ip) {
+            if let Some(oldest) = state
+                .mesh
+                .last_refusal
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone())
+            {
+                state.mesh.last_refusal.remove(&oldest);
+            }
         }
         state.mesh.last_refusal.insert(ip.to_string(), now);
     }
@@ -6730,7 +6741,7 @@ mod tests {
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 unpublished: HashMap::new(),
-                exited: HashSet::new(),
+                exited: HashMap::new(),
                 messages: HashMap::new(),
                 history: HashSet::new(),
                 pending_local: HashSet::new(),

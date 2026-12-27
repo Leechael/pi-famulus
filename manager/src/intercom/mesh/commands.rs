@@ -358,7 +358,9 @@ pub fn invite_with_options(
     if let Some(explicit) = addr.map(str::trim).filter(|s| !s.is_empty()) {
         // A machine that joins records only what it can dial.
         if !super::peers::dialable(explicit) {
-            return Err(format!("invalid invite address {explicit:?}; expected host:port"));
+            return Err(format!(
+                "invalid invite address {explicit:?}; expected host:port"
+            ));
         }
         peer_hints.push(encode_invite_peer(explicit, &device_fp, &loaded.name));
     } else {
@@ -408,7 +410,11 @@ pub fn invite_with_options(
         return Ok(output);
     }
     let mut output = CommandOutput::secret(token.expose_secret().to_string());
-    output.stderr = if note.is_empty() { format!("invite-id {id}") } else { format!("invite-id {id}\n{note}") };
+    output.stderr = if note.is_empty() {
+        format!("invite-id {id}")
+    } else {
+        format!("invite-id {id}\n{note}")
+    };
     Ok(output)
 }
 
@@ -501,7 +507,11 @@ pub fn join_with_home(
     let hints = parse_invite_hints(&joined.peers);
     // An invite is text from the machine that made it. What it lists is
     // recorded only where it is an address this machine can dial.
-    let undialable = hints.peers.iter().filter(|peer| !super::peers::dialable(&peer.address)).count();
+    let undialable = hints
+        .peers
+        .iter()
+        .filter(|peer| !super::peers::dialable(&peer.address))
+        .count();
     for peer in &hints.peers {
         let _ = super::peers::upsert_peer_addr(
             &config.state_dir,
@@ -562,7 +572,11 @@ pub fn join_with_home(
     }
     let mut output = CommandOutput::line(summary);
     if undialable > 0 {
-        let (what, were) = if undialable == 1 { ("address", "it was") } else { ("addresses", "they were") };
+        let (what, were) = if undialable == 1 {
+            ("address", "it was")
+        } else {
+            ("addresses", "they were")
+        };
         output.stderr = format!(
             "note: the invite lists {undialable} {what} that this machine cannot dial; {were} not recorded"
         );
@@ -785,7 +799,9 @@ pub fn pubkey(config: &Config, format: &str, out: Option<&Path>) -> Result<Comma
             std::fs::write(path, &loaded.root_spki).map_err(|e| e.to_string())?;
             Ok(CommandOutput::line(format!("wrote {}", path.display())))
         }
-        other => Err(format!("unknown format {other:?}; expected text, hex, or der")),
+        other => Err(format!(
+            "unknown format {other:?}; expected text, hex, or der"
+        )),
     }
 }
 
@@ -826,8 +842,8 @@ fn normalize_relay_url_for(raw: &str, transport: &str) -> Result<String, String>
     } else {
         format!("{expected_scheme}://{trimmed}")
     };
-    let mut url = reqwest::Url::parse(&with_scheme)
-        .map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
+    let mut url =
+        reqwest::Url::parse(&with_scheme).map_err(|e| format!("invalid relay URL {raw:?}: {e}"))?;
     if url.scheme() != expected_scheme {
         return Err(format!(
             "relay URL must use {expected_scheme}:// (got {}://)",
@@ -897,8 +913,8 @@ pub fn relay_set(
         relay["transport"] = json!(transport);
     }
     if transport == "ohttp" {
-        let r = ohttp_relay
-            .ok_or("--ohttp-relay <https://...> is required when --transport ohttp")?;
+        let r =
+            ohttp_relay.ok_or("--ohttp-relay <https://...> is required when --transport ohttp")?;
         relay["ohttpRelay"] = json!(validate_https_option("--ohttp-relay", r)?);
         if let Some(g) = ohttp_gateway {
             relay["ohttpGateway"] = json!(validate_https_option("--ohttp-gateway", g)?);
@@ -947,7 +963,8 @@ pub fn revoke(
             .map_err(|error| error.to_string())?;
         return Ok(CommandOutput::line(format!("revoked invite {invite_id}")));
     }
-    let device = device.ok_or_else(|| "device name, fingerprint, or --invite is required".to_string())?;
+    let device =
+        device.ok_or_else(|| "device name, fingerprint, or --invite is required".to_string())?;
     let wanted = authority.resolve_member_fingerprint(device)?;
     if wanted == fingerprint(loaded.device.spki()) {
         return Err("refusing to revoke this machine's device".into());
@@ -982,7 +999,11 @@ pub fn rename(config: &Config, device: Option<&str>, name: &str) -> Result<Comma
             || own[..12].to_string(),
             |device| device.chars().filter(|ch| !ch.is_control()).collect(),
         );
-        let dashes = if device.starts_with('-') || name.starts_with('-') { "-- " } else { "" };
+        let dashes = if device.starts_with('-') || name.starts_with('-') {
+            "-- "
+        } else {
+            ""
+        };
         return Err(format!(
             "this machine is not the mesh root; run this on the root machine{}: pi-famulus mesh rename {dashes}{} {}",
             inviter(config, &loaded),
@@ -1026,7 +1047,9 @@ pub fn rename(config: &Config, device: Option<&str>, name: &str) -> Result<Comma
 /// `arg` as one word of a POSIX shell command line.
 fn shell_word(arg: &str) -> String {
     let plain = !arg.is_empty()
-        && arg.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+        && arg
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
     if plain {
         arg.to_string()
     } else {
@@ -1085,16 +1108,26 @@ pub fn peers_ls(config: &Config, as_json: bool) -> Result<CommandOutput, String>
             let fp = if peer.key.is_empty() {
                 "auto".to_string()
             } else {
-                super::peers::device_fingerprint(&peer.key).chars().take(12).collect()
+                super::peers::device_fingerprint(&peer.key)
+                    .chars()
+                    .take(12)
+                    .collect()
             };
             lines.push(format!("configured  {:<30}  fp={}", peer.address, fp));
         }
         for peer in &book.peers {
-            let fp: String = super::peers::device_fingerprint(&peer.fingerprint).chars().take(12).collect();
+            let fp: String = super::peers::device_fingerprint(&peer.fingerprint)
+                .chars()
+                .take(12)
+                .collect();
             // A recorded name and address are what an invite or another
             // machine supplied: they are printed without anything that could
             // redraw the terminal.
-            let printable = |text: &str| text.chars().filter(|ch| !ch.is_control()).collect::<String>();
+            let printable = |text: &str| {
+                text.chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect::<String>()
+            };
             let name = super::transport::sanitise_peer_name(&peer.name);
             let addrs: Vec<String> = peer
                 .addresses
@@ -1146,7 +1179,9 @@ pub fn peers_add(home: &Path, addr: &str) -> Result<CommandOutput, String> {
     if added {
         Ok(CommandOutput::line(format!("added peer {addr}")))
     } else {
-        Ok(CommandOutput::line(format!("peer {addr} already configured")))
+        Ok(CommandOutput::line(format!(
+            "peer {addr} already configured"
+        )))
     }
 }
 
@@ -1179,7 +1214,9 @@ pub fn peers_rm(home: &Path, config: &Config, addr: &str) -> Result<CommandOutpu
     match super::peers::remove_peer(&config.state_dir, addr) {
         Ok(forgotten) => removed |= forgotten,
         Err(error) if !removed => {
-            return Err(format!("peer {addr} was not forgotten: the peer book could not be changed: {error}"));
+            return Err(format!(
+                "peer {addr} was not forgotten: the peer book could not be changed: {error}"
+            ));
         }
         Err(error) => {
             return Err(format!(
@@ -1297,7 +1334,10 @@ mod tests {
     fn invited_to(listen: &str) -> (Vec<String>, String) {
         let (home, joiner) = (temp("invite-listen"), temp("invite-listen-joiner"));
         let mut cfg = config_at(&home);
-        cfg.mesh = Some(MeshConfig { listen: Some(listen.into()), ..Default::default() });
+        cfg.mesh = Some(MeshConfig {
+            listen: Some(listen.into()),
+            ..Default::default()
+        });
         create(&cfg, Some("rooty"), 1_000).unwrap();
         let made = invite(&cfg, Some("1h"), false, 1_000).unwrap();
         join(&config_at(&joiner), &made.stdout, Some("leaf"), 1_000).unwrap();
@@ -1305,7 +1345,12 @@ mod tests {
         for dir in [home, joiner] {
             std::fs::remove_dir_all(dir).unwrap();
         }
-        let mut recorded: Vec<String> = book.peers.into_iter().flat_map(|peer| peer.addresses).map(|at| at.addr).collect();
+        let mut recorded: Vec<String> = book
+            .peers
+            .into_iter()
+            .flat_map(|peer| peer.addresses)
+            .map(|at| at.addr)
+            .collect();
         recorded.sort();
         (recorded, made.stderr)
     }
@@ -1319,7 +1364,9 @@ mod tests {
     fn an_invite_carries_the_addresses_a_listener_for_mesh_listen_is_told_as() {
         // The machine this test runs on may have no address to tell: it is
         // given two.
-        let given = ["192.168.50.5", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
+        let given = ["192.168.50.5", "fd12:3456:789a::5"]
+            .map(|ip| ip.parse().unwrap())
+            .to_vec();
         super::super::net::TEST_LOCAL_IPS.set(Some(given));
         assert_eq!(invited_to("localhost:7447").0, ["localhost:7447"]);
         #[cfg(unix)]
@@ -1338,7 +1385,10 @@ mod tests {
         }
         let (recorded, stderr) = invited_to(listen);
         assert_eq!(recorded, [listen]);
-        assert!(stderr.contains("no-such-host.invalid did not resolve on this machine"), "{stderr}");
+        assert!(
+            stderr.contains("no-such-host.invalid did not resolve on this machine"),
+            "{stderr}"
+        );
         // A name without a port names no listener.
         assert!(invited_to("no-such-host.invalid:0").0.is_empty());
     }
@@ -1417,7 +1467,14 @@ mod tests {
 
         let backup_dir = temp("backup");
         let backup_path = backup_dir.join("root.backup");
-        export_root(&root_cfg, backup_path.to_str().unwrap(), "correct horse", false, now).unwrap();
+        export_root(
+            &root_cfg,
+            backup_path.to_str().unwrap(),
+            "correct horse",
+            false,
+            now,
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1758,7 +1815,9 @@ mod tests {
             let link = temp("link").join("root.link");
             std::os::unix::fs::symlink(&key, &link).unwrap();
             let before = std::fs::read(&key).unwrap();
-            assert!(export_root(&cfg, link.to_str().unwrap(), "twelve chars!!", false, now).is_err());
+            assert!(
+                export_root(&cfg, link.to_str().unwrap(), "twelve chars!!", false, now).is_err()
+            );
             assert_eq!(std::fs::read(&key).unwrap(), before);
         }
         let secret = format!("{:?}", invite(&cfg, None, false, now).unwrap());
@@ -1901,7 +1960,8 @@ mod tests {
                 eprintln!("skip: re-export failure via 0o555 does not apply as root");
             } else {
                 std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o555)).unwrap();
-                let failed = export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!", false, now);
+                let failed =
+                    export_root(&cfg, dest.to_str().unwrap(), "twelve chars!!", false, now);
                 std::fs::set_permissions(&bak, mode).unwrap();
                 assert!(failed.is_err());
             }
@@ -2053,15 +2113,32 @@ mod tests {
             .unwrap(),
         ));
         create(&root_cfg, Some("root-node"), now).unwrap();
-        let token = invite_with_options(&root_cfg, Some("1h"), Some("192.168.1.50:7447"), false, false, now)
-            .unwrap()
-            .stdout;
+        let token = invite_with_options(
+            &root_cfg,
+            Some("1h"),
+            Some("192.168.1.50:7447"),
+            false,
+            false,
+            now,
+        )
+        .unwrap()
+        .stdout;
 
         let leaf_home = temp("sc-leaf-home");
         let leaf_cfg = config_at(&leaf_home);
-        let out = join_with_home(Some(&leaf_home), &leaf_cfg, &token, Some("leaf-node"), now).unwrap();
-        assert!(out.stdout.contains("recorded 1 peer address(es) from invite"), "{}", out.stdout);
-        assert!(out.stdout.contains("configured relay from invite"), "{}", out.stdout);
+        let out =
+            join_with_home(Some(&leaf_home), &leaf_cfg, &token, Some("leaf-node"), now).unwrap();
+        assert!(
+            out.stdout
+                .contains("recorded 1 peer address(es) from invite"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("configured relay from invite"),
+            "{}",
+            out.stdout
+        );
 
         let book = super::super::peers::load_peers(&leaf_cfg.state_dir);
         assert_eq!(book.peers.len(), 1);
@@ -2070,8 +2147,12 @@ mod tests {
         assert_eq!(book.peers[0].addresses[0].source, "invite");
 
         let saved_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved_cfg["messaging"]["relay"]["url"], "wss://relay.example.com:7443/relay/v1");
+            serde_json::from_str(&std::fs::read_to_string(leaf_home.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            saved_cfg["messaging"]["relay"]["url"],
+            "wss://relay.example.com:7443/relay/v1"
+        );
         assert_eq!(saved_cfg["messaging"]["relay"]["key"], pin);
     }
 

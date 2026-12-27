@@ -310,8 +310,14 @@ async fn direct_mesh_missing_lifetime_never_reaches_m1_dedup() {
         assert_eq!(response["code"], "protocol", "{response}");
         assert!(gate.is_none());
     }
-    assert!(plugin.try_recv().is_err(), "missing lifetime reached the local writer");
-    assert!(receipts.try_recv().is_err(), "missing lifetime reached M1 receipt handling");
+    assert!(
+        plugin.try_recv().is_err(),
+        "missing lifetime reached the local writer"
+    );
+    assert!(
+        receipts.try_recv().is_err(),
+        "missing lifetime reached M1 receipt handling"
+    );
     lanes.shutdown().await;
 }
 
@@ -542,17 +548,25 @@ async fn o10_direct_wins_and_only_fenced_prewrite_loss_falls_back() {
         commitment: [0; 32],
     };
     queue_receipt(&rx_mgr, &gone, TARGET, &path, NOW + 15_001, "delivered");
-    let db = rusqlite::Connection::open(rx_mgr.cfg.state_dir.join("mesh/device-ingress.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(rx_mgr.cfg.state_dir.join("mesh/device-ingress.sqlite3"))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1)",
-                [&gone.id], |r| r.get(0)).unwrap();
+            let present: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM receipt_outbox WHERE id=?1)",
+                    [&gone.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
             if !present {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("terminal relay error did not remove the receipt");
+    })
+    .await
+    .expect("terminal relay error did not remove the receipt");
     receiver.stop().await;
     rx_mgr.local_receipt(&local_id, TARGET, "read").await;
     // The original ingress was relay; read is durable even when that relay
@@ -587,7 +601,8 @@ async fn network_status_reports_a_relay_only_session_as_relay_and_a_mesh_linked_
     // `direct`, which the relay has never seen. `far` is on the relay only.
     let (_both_link, _both_writer) =
         install_mesh(&local, both.device.spki(), &root, "both", "pi/both");
-    let (_direct_link, _direct_writer) = install_mesh(&local, &[21; 32], &root, "direct", "pi/direct");
+    let (_direct_link, _direct_writer) =
+        install_mesh(&local, &[21; 32], &root, "direct", "pi/direct");
     let peer = |device, credential| {
         Arc::new(Peer {
             addr: fixture.addr,
@@ -599,9 +614,12 @@ async fn network_status_reports_a_relay_only_session_as_relay_and_a_mesh_linked_
             ohttp: None,
         })
     };
-    let both_relay = attach(&both_mgr, peer(both.device, both_member.as_bytes().to_vec()))
-        .await
-        .unwrap();
+    let both_relay = attach(
+        &both_mgr,
+        peer(both.device, both_member.as_bytes().to_vec()),
+    )
+    .await
+    .unwrap();
     let far_relay = attach(&far_mgr, peer(far.device, far_member.as_bytes().to_vec()))
         .await
         .unwrap();
@@ -614,7 +632,13 @@ async fn network_status_reports_a_relay_only_session_as_relay_and_a_mesh_linked_
     let mut reached: Vec<(&str, &str, &str)> = network
         .remote_sessions
         .iter()
-        .map(|session| (session.id.as_str(), session.machine_id.as_str(), session.via.as_str()))
+        .map(|session| {
+            (
+                session.id.as_str(),
+                session.machine_id.as_str(),
+                session.via.as_str(),
+            )
+        })
         .collect();
     reached.sort();
     assert_eq!(
@@ -627,7 +651,11 @@ async fn network_status_reports_a_relay_only_session_as_relay_and_a_mesh_linked_
         ]
     );
     // The directory rows themselves say nothing about the route.
-    assert!(local.directory().await.iter().all(|row| row.get("via_relay").is_none()));
+    assert!(local
+        .directory()
+        .await
+        .iter()
+        .all(|row| row.get("via_relay").is_none()));
 
     local_relay.stop().await;
     far_relay.stop().await;
@@ -641,29 +669,50 @@ async fn direct_only_mesh_without_durable_ingress_uses_m1_dedup_and_reports_erro
     let (rt, mut plugin) = manager(&tmp.0, TARGET);
     let ledger_owner = crate::intercom::ingress::Ledger::open(&tmp.0.join("mesh")).unwrap();
     let sender = identity::RootAuthority::init(&tmp.0.join("peer"), "peer", NOW, 100_000).unwrap();
-    let (link, mut receipts) = install_mesh(&rt, sender.device.spki(), sender.authority.root_spki(), "peer", SOURCE);
+    let (link, mut receipts) = install_mesh(
+        &rt,
+        sender.device.spki(),
+        sender.authority.root_spki(),
+        "peer",
+        SOURCE,
+    );
     let lanes = engine::delivery_lanes(&rt);
     let frame = json!({"type":"send","to":TARGET,"reply_to":SOURCE,"body":"direct only",
         "message_id":"direct-only-retry","created_at_ms":NOW,"expires_at_ms":NOW+5000});
     let mut gate = None;
-    assert_eq!(handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"], "accepted");
+    assert_eq!(
+        handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"],
+        "accepted"
+    );
     let push = next(&mut plugin).await;
     assert_eq!(push.value["body"], "direct only");
     push.written.unwrap().send(Ok(())).unwrap();
-    assert_eq!(next(&mut receipts).await.value["message_id"], "direct-only-retry");
-    assert!(str_field(&rt.status_report().await["mesh"], "ingressError").contains("direct-only dedup"));
+    assert_eq!(
+        next(&mut receipts).await.value["message_id"],
+        "direct-only-retry"
+    );
+    assert!(
+        str_field(&rt.status_report().await["mesh"], "ingressError").contains("direct-only dedup")
+    );
 
     // Even if the lock becomes available, the M1 dedup record still governs
     // retries for the rest of this daemon's lifetime.
     drop(ledger_owner);
-    assert_eq!(handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"], "accepted");
+    assert_eq!(
+        handle_mesh_send(&rt, link, 1, &frame, &lanes, &mut gate).await["status"],
+        "accepted"
+    );
     assert_eq!(next(&mut receipts).await.value["status"], "delivered");
     assert!(plugin.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
 async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
-    use crate::relay::{manifest::Row, tests::TempDir, wire::{Deliver, Listed}};
+    use crate::relay::{
+        manifest::Row,
+        tests::TempDir,
+        wire::{Deliver, Listed},
+    };
 
     // Regression: exercise both real ingress paths below the socket. TLS and
     // relay RPC deadlines are unrelated to the reservation/receipt interleaving.
@@ -722,23 +771,45 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     };
     let announcement = keys.publish(&receiver, NOW).unwrap();
     let manifest = Publisher {
-        state: &mesh_dir, root, device: &receiver.device, credential: &receiver.credential,
+        state: &mesh_dir,
+        root,
+        device: &receiver.device,
+        credential: &receiver.credential,
     }
-    .publish_e2ee(NOW, vec![Row {
-        id: TARGET.into(), harness: "pi".into(), name: None, cwd: None,
-        plaintext: None, endpoint: None,
-    }], &announcement).unwrap();
+    .publish_e2ee(
+        NOW,
+        vec![Row {
+            id: TARGET.into(),
+            harness: "pi".into(),
+            name: None,
+            cwd: None,
+            plaintext: None,
+            endpoint: None,
+        }],
+        &announcement,
+    )
+    .unwrap();
     let recipient_fp = identity::fingerprint(receiver.device.spki());
     let target = {
         let mut directory = handle.directory.lock().unwrap();
-        directory.refresh(vec![Listed {
-            manifest: base64_encode(&manifest),
-            member: base64_encode(&receiver.credential),
-            online: vec![TARGET.into()],
-        }], NOW).unwrap();
-        directory.resolve(&format!("{TARGET}@{recipient_fp}"), NOW).unwrap()
+        directory
+            .refresh(
+                vec![Listed {
+                    manifest: base64_encode(&manifest),
+                    member: base64_encode(&receiver.credential),
+                    online: vec![TARGET.into()],
+                }],
+                NOW,
+            )
+            .unwrap();
+        directory
+            .resolve(&format!("{TARGET}@{recipient_fp}"), NOW)
+            .unwrap()
     };
-    let expires = manifest::member(root, sender.credential.clone(), NOW).unwrap().evidence.not_after_ms;
+    let expires = manifest::member(root, sender.credential.clone(), NOW)
+        .unwrap()
+        .evidence
+        .not_after_ms;
     let lanes = engine::delivery_lanes(&rx_mgr);
     let body = "race body";
     let direct_frame = |mid| {
@@ -783,14 +854,24 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     let mid = "race-mid";
     let mut ack_gate = None;
     assert_eq!(
-        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
+        handle_mesh_send(
+            &rx_mgr,
+            b_link,
+            1,
+            &direct_frame(mid),
+            &lanes,
+            &mut ack_gate
+        )
+        .await["status"],
         "accepted"
     );
     assert!(ack_gate.is_none());
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
     let local_id = str_field(&local.value, "message_id").to_owned();
-    let (verified, label, frame, _) = e2ee::validate(&rx_mgr, &handle, &keys, &relay_copy(mid)).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rx_mgr, &handle, &keys, &relay_copy(mid))
+        .await
+        .unwrap();
     let path = verified.path.clone();
     let mut duplicate = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
     assert!(
@@ -825,16 +906,29 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
     // Flip the winner: reserve from the relay first, then race a direct copy.
     let mid = "relay-first";
     let wire = relay_copy(mid);
-    let (verified, label, frame, _) = e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.unwrap();
+    let (verified, label, frame, _) = e2ee::validate(&rx_mgr, &handle, &keys, &wire)
+        .await
+        .unwrap();
     let path = verified.path.clone();
     let mut first = std::pin::pin!(rx_mgr.inject_replay(verified, &label, &frame));
     assert!(futures_util::poll!(&mut first).is_pending());
     let local = next(&mut plugin).await;
     assert_eq!(local.value["body"], body);
-    assert_eq!(local.value["reply_to"], format!("{SOURCE}@{}", wire.origin_device_id));
+    assert_eq!(
+        local.value["reply_to"],
+        format!("{SOURCE}@{}", wire.origin_device_id)
+    );
     let mut ack_gate = None;
     assert_eq!(
-        handle_mesh_send(&rx_mgr, b_link, 1, &direct_frame(mid), &lanes, &mut ack_gate).await["status"],
+        handle_mesh_send(
+            &rx_mgr,
+            b_link,
+            1,
+            &direct_frame(mid),
+            &lanes,
+            &mut ack_gate
+        )
+        .await["status"],
         "accepted"
     );
     assert!(ack_gate.is_none());
@@ -859,7 +953,9 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         .unwrap()
         .unwrap();
     rx_mgr.persistence.ledger.lock().unwrap().take();
-    assert!(e2ee::validate(&rx_mgr, &handle, &keys, &wire).await.is_err());
+    assert!(e2ee::validate(&rx_mgr, &handle, &keys, &wire)
+        .await
+        .is_err());
     assert!(
         plugin.try_recv().is_err(),
         "reopened ledger allowed relay replay"
@@ -868,7 +964,11 @@ async fn o10_racing_copies_use_one_injection_and_their_own_receipts() {
         direct.try_recv().is_err(),
         "relay replay emitted a direct receipt"
     );
-    assert_eq!(receipts().len(), 1, "rejected reopen must not create another receipt");
+    assert_eq!(
+        receipts().len(),
+        1,
+        "rejected reopen must not create another receipt"
+    );
 }
 
 #[tokio::test]

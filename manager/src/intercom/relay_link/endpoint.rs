@@ -144,7 +144,10 @@ pub(super) async fn submit(
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
-    if !h.active_config(rt) || !h.permits_peer(rt, target.spki()) || !h.directory.lock().unwrap().still_pinned(&target, now) {
+    if !h.active_config(rt)
+        || !h.permits_peer(rt, target.spki())
+        || !h.directory.lock().unwrap().still_pinned(&target, now)
+    {
         return Ok(Err("verified plaintext endpoint route expired or changed"));
     }
     let ep = target.endpoint().ok_or(Invalid)?;
@@ -198,11 +201,15 @@ pub(super) fn verified_receipt_status(
     receipt: &Receipt,
     now: u64,
 ) -> Option<Status> {
-    receipt.verify(binding, &h.config.root, now).ok()
+    receipt
+        .verify(binding, &h.config.root, now)
+        .ok()
         .filter(|(_, owner)| {
             h.permits_peer(rt, &owner.spki)
                 && h.directory.lock().unwrap().accepts_sender(
-                    &binding.endpoint.owner, &owner.evidence.signed_bytes, now,
+                    &binding.endpoint.owner,
+                    &owner.evidence.signed_bytes,
+                    now,
                 )
         })
         .map(|(status, _)| status)
@@ -228,11 +235,19 @@ pub(super) async fn poll_receipt(
     )
     .await?;
     let now = persistence_io(rt, |db, now| db.floor(now)).await?;
-    let unsigned_unknown = matches!(&result, Outcome::EndpointState { unknown: true, receipt: None, .. });
-    let status = match result {
-        Outcome::EndpointState { receipt: Some(receipt), .. } => {
-            verified_receipt_status(rt, h, &pending.binding, &receipt, now)
+    let unsigned_unknown = matches!(
+        &result,
+        Outcome::EndpointState {
+            unknown: true,
+            receipt: None,
+            ..
         }
+    );
+    let status = match result {
+        Outcome::EndpointState {
+            receipt: Some(receipt),
+            ..
+        } => verified_receipt_status(rt, h, &pending.binding, &receipt, now),
         _ => None,
     };
     let projected = status.map(Status::as_str).or_else(|| {
@@ -243,7 +258,10 @@ pub(super) async fn poll_receipt(
         }
     });
     let (scope, mid_owned) = (h.scope.clone(), mid.clone());
-    persistence_io(rt, move |db, _| db.update_endpoint(&scope, &mid_owned, projected, now)).await?;
+    persistence_io(rt, move |db, _| {
+        db.update_endpoint(&scope, &mid_owned, projected, now)
+    })
+    .await?;
     if let Some(status) = status {
         let id = &pending.binding.endpoint.id;
         let tx = rt
@@ -420,16 +438,22 @@ pub(super) async fn deliver(
                 reply_to: &reply,
                 body: &verified.submission().body,
             };
-            let status = match webhook::post_claimed_webhook(endpoint_cfg, &message, &rt.clock).await {
-                webhook::ClaimedOutcome::Delivered => Status::Delivered,
-                webhook::ClaimedOutcome::Dropped => Status::Dropped,
-                webhook::ClaimedOutcome::Unknown => return Ok(Finish::Unknown),
-            };
+            let status =
+                match webhook::post_claimed_webhook(endpoint_cfg, &message, &rt.clock).await {
+                    webhook::ClaimedOutcome::Delivered => Status::Delivered,
+                    webhook::ClaimedOutcome::Dropped => Status::Dropped,
+                    webhook::ClaimedOutcome::Unknown => return Ok(Finish::Unknown),
+                };
             rt.with_ingress(|db| db.complete_endpoint_post(&b, status))
                 .map_err(|_| Invalid)?
                 .map_err(|_| Invalid)?;
             status
         }
     };
-    Ok(Finish::Proven(Box::new(Receipt::sign(b, outcome, &p.device, &p.credential)?)))
+    Ok(Finish::Proven(Box::new(Receipt::sign(
+        b,
+        outcome,
+        &p.device,
+        &p.credential,
+    )?)))
 }

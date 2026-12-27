@@ -202,9 +202,7 @@ impl Port {
                 {
                     let mut s = self.rt.state.lock().unwrap();
                     if s.unpublished.get(&id).is_some_and(|(_, blocked)| *blocked) {
-                        return Err(
-                            "session is unpublished; restore it with the local CLI".into()
-                        );
+                        return Err("session is unpublished; restore it with the local CLI".into());
                     }
                     if !self.bound.is_empty()
                         && *self.bound != id
@@ -216,7 +214,12 @@ impl Port {
                             cancelled.push((self.bound.clone(), old.epoch));
                             absences.push((self.bound.clone(), old.owner, old.epoch));
                         }
-                        s.exited.insert(self.bound.clone());
+                        s.exited.insert(self.bound.clone(), self.rt.clock.now_ms());
+                        if s.exited.len() > super::EXITED_LIMIT * 2 {
+                            let now = self.rt.clock.now_ms();
+                            s.exited
+                                .retain(|_, at| now.saturating_sub(*at) < super::EXITED_TTL_MS);
+                        }
                     }
                     let previous = s
                         .sessions
@@ -280,7 +283,13 @@ impl Port {
                         .is_some_and(|session| session.owner == conn)
                     {
                         let removed = state.sessions.remove(&self.bound);
-                        state.exited.insert(self.bound.clone());
+                        let now = self.rt.clock.now_ms();
+                        state.exited.insert(self.bound.clone(), now);
+                        if state.exited.len() > super::EXITED_LIMIT * 2 {
+                            state
+                                .exited
+                                .retain(|_, at| now.saturating_sub(*at) < super::EXITED_TTL_MS);
+                        }
                         removed.map(|session| (self.bound.clone(), session.epoch))
                     } else {
                         None
@@ -290,7 +299,10 @@ impl Port {
                 if let Some((watcher, epoch)) = removed {
                     super::mesh::transport::note_local_sessions_changed(&self.rt);
                     self.rt.cancel_idle_watcher(&watcher, epoch).await;
-                    self.rt.native.source_unpublished(&watcher, conn, epoch).await;
+                    self.rt
+                        .native
+                        .source_unpublished(&watcher, conn, epoch)
+                        .await;
                 }
                 Ok(json!({}))
             }
@@ -299,7 +311,27 @@ impl Port {
                 if req["all"] != true {
                     rows.retain(|r| r["all"] != true);
                 }
+                // Keep the response safely inside client.sock (1 MiB) or manager.sock (4 MiB).
+                let byte_budget = match self.origin {
+                    PortOrigin::Client => 768 * 1024,
+                    PortOrigin::Manager { .. } => 3 * 1024 * 1024,
+                };
+                let mut used = 0usize;
+                let mut take = 0usize;
+                for row in &rows {
+                    let n = serde_json::to_vec(row).map(|v| v.len() + 1).unwrap_or(0);
+                    if take > 0 && used + n > byte_budget {
+                        break;
+                    }
+                    used += n;
+                    take += 1;
+                }
+                let truncated = take < rows.len();
+                rows.truncate(take);
                 let mut reply = json!({"sessions":rows});
+                if truncated {
+                    reply["truncated"] = json!(true);
+                }
                 // The CLI resolves `--machine` against this. A pi session
                 // does not ask for it.
                 if req["machines"] == true && matches!(self.origin, PortOrigin::Client) {
@@ -368,7 +400,9 @@ impl Port {
                     .subscriptions
                     .get(str_field(req, "subscription_id"))
                     .ok_or("unknown subscription id")?;
-                Ok(json!({"subscription_id":req["subscription_id"],"status":w.status,"from":w.target,"delivery_mode":w.mode}))
+                Ok(
+                    json!({"subscription_id":req["subscription_id"],"status":w.status,"from":w.target,"delivery_mode":w.mode}),
+                )
             }
             "session_registrations" | "session_unpublish" | "session_restore" => {
                 if !str_field(req, "machine").is_empty() {
@@ -378,11 +412,13 @@ impl Port {
                     let mut absences = Vec::new();
                     let mut s = self.rt.state.lock().unwrap();
                     if op == "session_registrations" {
-                        let mut rows: Vec<_> = s.sessions.values().map(|v| v.value.clone()).collect();
+                        let mut rows: Vec<_> =
+                            s.sessions.values().map(|v| v.value.clone()).collect();
                         if req["all"] == true {
                             for (v, blocked) in s.unpublished.values() {
                                 let mut v = v.clone();
-                                v["status"] = json!(if *blocked { "unpublished" } else { "restoring" });
+                                v["status"] =
+                                    json!(if *blocked { "unpublished" } else { "restoring" });
                                 rows.push(v);
                             }
                         }
@@ -448,7 +484,10 @@ impl Port {
                 Ok(json!({}))
             }
             "message_status" => {
-                if let Some((status, updated, inbound)) = self.rt.endpoint_message_status(str_field(req, "message_id")) {
+                if let Some((status, updated, inbound)) = self
+                    .rt
+                    .endpoint_message_status(str_field(req, "message_id"))
+                {
                     let mut output = json!({"message_id":req["message_id"],"status":status,"updated_at":updated,
                         "last_hop":crate::relay::endpoint::LAST_HOP});
                     if inbound {
@@ -516,7 +555,10 @@ impl Port {
         let _ = self.disconnect.send(true);
         if let Some((id, epoch)) = removed {
             self.rt.cancel_idle_watcher(&id, epoch).await;
-            self.rt.native.source_unpublished(&id, self.conn, epoch).await;
+            self.rt
+                .native
+                .source_unpublished(&id, self.conn, epoch)
+                .await;
             self.bound.clear();
             return Some(id);
         }
@@ -584,16 +626,26 @@ mod tests {
         let (mut second, _second_frames) = session_port(&rt, "owner");
         second.handle(&register("owner")).await.unwrap();
         for op in &session_ops {
-            assert_eq!(first.handle(op).await.unwrap_err(), "session ownership ended", "{op}");
+            assert_eq!(
+                first.handle(op).await.unwrap_err(),
+                "session ownership ended",
+                "{op}"
+            );
         }
         second.handle(&send).await.unwrap();
         assert_eq!(delivered.recv().await.unwrap()["from"], "pi/owner");
 
         // The CLI unpublishes the session.
         let mut cli = Port::new(rt.clone(), PortOrigin::Client);
-        cli.handle(&json!({"op":"session_unpublish","args":["pi/owner"]})).await.unwrap();
+        cli.handle(&json!({"op":"session_unpublish","args":["pi/owner"]}))
+            .await
+            .unwrap();
         for op in &session_ops {
-            assert_eq!(second.handle(op).await.unwrap_err(), "session ownership ended", "{op}");
+            assert_eq!(
+                second.handle(op).await.unwrap_err(),
+                "session ownership ended",
+                "{op}"
+            );
         }
         // Nothing a refused port sent reached the target.
         assert!(delivered.try_recv().is_err());

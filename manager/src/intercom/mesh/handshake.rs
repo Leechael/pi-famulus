@@ -228,7 +228,9 @@ impl LocalIdentity {
     /// On the root, the name its registry held for this device when this
     /// identity was loaded.
     pub(super) fn registry_name(&self) -> Option<String> {
-        self.root_authority.as_ref()?.member_name(self.device.spki())
+        self.root_authority
+            .as_ref()?
+            .member_name(self.device.spki())
     }
 
     pub fn with_replaced_presentation(&self, presentation: Vec<u8>) -> Arc<Self> {
@@ -4046,7 +4048,10 @@ mod tests {
         let root_dir = TempDir::new("longest-name-root");
         let member_dir = TempDir::new("longest-name-member");
         let mut mesh = RootAuthority::init(&root_dir.0, &name, 1_000, 100_000).unwrap();
-        let token = mesh.authority.create_invite(1_000, 50_000, Vec::new()).unwrap();
+        let token = mesh
+            .authority
+            .create_invite(1_000, 50_000, Vec::new())
+            .unwrap();
         // The credential of an invite is the longest a device presents.
         join_local(&member_dir.0, token.expose_secret(), &name, 1_000).unwrap();
         for dir in [&root_dir.0, &member_dir.0] {

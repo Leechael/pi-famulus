@@ -33,9 +33,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u8>(0))? == 5 {
         // Old rows have no authenticated recipient binding, so leave their
         // target empty: a late read must fail closed rather than guess.
-        tx.execute_batch("ALTER TABLE endpoint_ingress
+        tx.execute_batch(
+            "ALTER TABLE endpoint_ingress
               ADD COLUMN target TEXT NOT NULL DEFAULT '';
-            PRAGMA user_version=6;")?;
+            PRAGMA user_version=6;",
+        )?;
     }
     Ok(())
 }
@@ -44,7 +46,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 fn retention(now: u64) -> [(&'static str, u64, &'static str); 3] {
     [
         ("endpoint_post", now.saturating_sub(CLOCK_SKEW_MS), "<"),
-        ("endpoint_submission", now.saturating_sub(QUEUE_TTL_MS), "<="),
+        (
+            "endpoint_submission",
+            now.saturating_sub(QUEUE_TTL_MS),
+            "<=",
+        ),
         ("endpoint_ingress", now.saturating_sub(QUEUE_TTL_MS), "<="),
     ]
 }
@@ -101,9 +107,7 @@ fn classify_endpoint_post(
         Some((_, _, Some(status))) if status == "delivered" => {
             Some(Post::Recorded(Status::Delivered))
         }
-        Some((_, _, Some(status))) if status == "dropped" => {
-            Some(Post::Recorded(Status::Dropped))
-        }
+        Some((_, _, Some(status))) if status == "dropped" => Some(Post::Recorded(Status::Dropped)),
         Some(_) => return Err(Unavailable),
         None => None,
     })
@@ -401,12 +405,15 @@ impl Ledger {
     ) -> Result<bool, Unavailable> {
         let tx = self.db.transaction().map_err(|_| Unavailable)?;
         let now = advance(&tx, now)?;
-        let changed = tx.execute(
-            "UPDATE endpoint_ingress SET status='read',updated=?3
+        let changed = tx
+            .execute(
+                "UPDATE endpoint_ingress SET status='read',updated=?3
              WHERE id=?1 AND target=?2 AND expiry>=?3
                AND status IN ('unknown','delivered')",
-            params![id,target,now as i64],
-        ).map_err(|_| Unavailable)? == 1;
+                params![id, target, now as i64],
+            )
+            .map_err(|_| Unavailable)?
+            == 1;
         tx.commit().map_err(|_| Unavailable)?;
         Ok(changed)
     }
@@ -427,7 +434,11 @@ impl Ledger {
             .map_err(|_| Unavailable)?;
         row.map(|(status, updated, ingress)| {
             Ok((
-                if status == "settled_unknown" { "unknown".into() } else { status },
+                if status == "settled_unknown" {
+                    "unknown".into()
+                } else {
+                    status
+                },
                 updated.try_into().map_err(|_| Unavailable)?,
                 ingress,
             ))

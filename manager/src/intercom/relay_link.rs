@@ -209,8 +209,7 @@ pub(crate) async fn attach(rt: &Shared, peer: Arc<Peer>) -> Result<Running, Inva
 }
 
 async fn agent_rows(rt: &Runtime) -> Vec<manifest::Row> {
-    rt
-        .directory_with_routes()
+    rt.directory_with_routes()
         .await
         .0
         .into_iter()
@@ -226,11 +225,19 @@ async fn agent_rows(rt: &Runtime) -> Vec<manifest::Row> {
         .collect()
 }
 
-fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Result<(Request, u64), Invalid> {
+fn snapshot(
+    rt: &Runtime,
+    handle: &Handle,
+    mut rows: Vec<manifest::Row>,
+) -> Result<(Request, u64), Invalid> {
     let now = e2ee::local_now(rt)?;
     let p = &handle.config;
     let member = manifest::member(&p.root, p.credential.clone(), now)?;
-    rows.extend(super::endpoints::relay_rows(rt, p.device.spki(), &member.machine)?);
+    rows.extend(super::endpoints::relay_rows(
+        rt,
+        p.device.spki(),
+        &member.machine,
+    )?);
     let publisher = Publisher {
         state: &rt.cfg.state_dir.join("mesh"),
         root: &p.root,
@@ -244,7 +251,8 @@ fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Resu
         Crypto::Hpke(keys) => {
             let announcement = keys.publish(p, now)?;
             let expires = super::prekey::verify_announcement(&p.root, &announcement, now)
-                .map_err(|_| Invalid)?.not_after_ms();
+                .map_err(|_| Invalid)?
+                .not_after_ms();
             (publisher.publish_e2ee(now, rows, &announcement)?, expires)
         }
         #[cfg(test)]
@@ -253,12 +261,15 @@ fn snapshot(rt: &Runtime, handle: &Handle, mut rows: Vec<manifest::Row>) -> Resu
             (publisher.publish(now, expires, rows, None)?, expires)
         }
     };
-    Ok((Request::Snapshot {
-        v: VERSION,
-        id: rpc_id(),
-        member: base64_encode(&p.credential),
-        manifest: base64_encode(&manifest),
-    }, expires))
+    Ok((
+        Request::Snapshot {
+            v: VERSION,
+            id: rpc_id(),
+            member: base64_encode(&p.credential),
+            manifest: base64_encode(&manifest),
+        },
+        expires,
+    ))
 }
 
 async fn call(client: &mut Client, request: Request) -> Result<Outcome, Invalid> {
@@ -285,7 +296,8 @@ async fn list(rt: &Shared, handle: &Handle, client: &mut Client) -> Result<(), I
     let now = observed_now(rt).await?;
     let directory = handle.directory.clone();
     tokio::task::spawn_blocking(move || directory.lock().unwrap().refresh(manifests, now))
-        .await.map_err(|_| Invalid)?
+        .await
+        .map_err(|_| Invalid)?
 }
 
 async fn drive(
@@ -469,10 +481,8 @@ async fn drive(
     drop(inbox);
     // A lost or unfinished RPC leaves unsent rows in SQLite for reconnect.
     if *stop.borrow() || *closing.borrow() {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            flush(&rt, &handle, &mut client),
-        ).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), flush(&rt, &handle, &mut client))
+            .await;
     }
     // Release server-side delivery claims before waiting for local side
     // effects to settle. The supervisor reconnects only after this drain.
@@ -658,14 +668,19 @@ async fn publish(rt: &Shared, h: &Handle, client: &mut Client) -> Result<(), Inv
     // Config (including endpoint opt-ins) and credentials are immutable for
     // this handle. A new connection forces publication; a live one needs
     // another sequence only for different rows or an expired prekey.
-    if h.published.lock().unwrap().as_ref()
+    if h.published
+        .lock()
+        .unwrap()
+        .as_ref()
         .is_some_and(|p| now < p.expires && p.rows == rows)
     {
         return Ok(());
     }
     let (rt_owned, h_owned, snapshot_rows) = (rt.clone(), h.clone(), rows.clone());
-    let (request, expires) = tokio::task::spawn_blocking(move || snapshot(&rt_owned, &h_owned, snapshot_rows))
-        .await.map_err(|_| Invalid)??;
+    let (request, expires) =
+        tokio::task::spawn_blocking(move || snapshot(&rt_owned, &h_owned, snapshot_rows))
+            .await
+            .map_err(|_| Invalid)??;
     if !h.active_config(rt) || !matches!(call(client, request).await?, Outcome::Snapshot { .. }) {
         return Err(Invalid);
     }
@@ -678,11 +693,7 @@ async fn observed_now(rt: &Shared) -> Result<u64, Invalid> {
 }
 
 impl Handle {
-    fn peer_permission(
-        &self,
-        rt: &Runtime,
-        spki: &[u8],
-    ) -> Result<bool, identity::IdentityError> {
+    fn peer_permission(&self, rt: &Runtime, spki: &[u8]) -> Result<bool, identity::IdentityError> {
         identity::RootAuthority::relay_peer_permission(
             &rt.cfg.state_dir.join("mesh"),
             &self.config.root,
@@ -694,7 +705,12 @@ impl Handle {
         self.peer_permission(rt, spki).unwrap_or(false)
     }
 
-    fn resolve_target(&self, rt: &Runtime, query: &str, now: u64) -> Result<Option<Target>, &'static str> {
+    fn resolve_target(
+        &self,
+        rt: &Runtime,
+        query: &str,
+        now: u64,
+    ) -> Result<Option<Target>, &'static str> {
         let Ok(target) = self.directory.lock().unwrap().resolve(query, now) else {
             return Ok(None);
         };
@@ -723,7 +739,11 @@ async fn submit(
 ) -> Result<Response, Invalid> {
     let p = &h.config;
     let now = e2ee::local_now(rt)?;
-    if target.endpoint().is_some() || !h.active_config(rt) || !h.permits_peer(rt, target.spki()) || !h.directory.lock().unwrap().still_pinned(&target, now) {
+    if target.endpoint().is_some()
+        || !h.active_config(rt)
+        || !h.permits_peer(rt, target.spki())
+        || !h.directory.lock().unwrap().still_pinned(&target, now)
+    {
         return Ok(Err("verified relay route expired or changed"));
     }
     let sub = match &h.crypto {
@@ -782,9 +802,9 @@ async fn submit(
     match outcome {
         Outcome::Accepted {
             message_id, status, ..
-        } if message_id == routing.message_id => {
-            Ok(Ok(json!({"message_id":message_id,"status":status,"authority":"relay"})))
-        }
+        } if message_id == routing.message_id => Ok(Ok(
+            json!({"message_id":message_id,"status":status,"authority":"relay"}),
+        )),
         Outcome::Error { code, .. } => {
             let code = match code.as_str() {
                 "not_found" => "not_found",
@@ -938,7 +958,8 @@ pub(super) fn queue_receipt(
 async fn persistence_io<T: Send + 'static>(
     rt: &Shared,
     f: impl FnOnce(&mut super::ingress::Ledger, u64) -> Result<T, super::ingress::Unavailable>
-        + Send + 'static,
+        + Send
+        + 'static,
 ) -> Result<T, Invalid> {
     let rt = rt.clone();
     tokio::task::spawn_blocking(move || rt.with_ingress(|db| f(db, rt.clock.now_ms())))
@@ -985,7 +1006,8 @@ async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u6
         let scope = h.scope.clone();
         let (live, receipt) = persistence_io(rt, move |db, now| {
             Ok((db.defer_receipt(&scope, &receipt, now)?, receipt))
-        }).await?;
+        })
+        .await?;
         if !live || !h.same_identity(rt) {
             continue;
         }
@@ -1003,7 +1025,8 @@ async fn flush(rt: &Shared, h: &Handle, client: &mut Client) -> Result<Option<u6
         .await?;
         match outcome {
             Outcome::ReceiptAck { .. } => {}
-            Outcome::Error { code, .. } if matches!(code.as_str(), "not_found" | "invalid_argument") => {}
+            Outcome::Error { code, .. }
+                if matches!(code.as_str(), "not_found" | "invalid_argument") => {}
             Outcome::Error { .. } => continue, // Retry transient/unknown errors.
             _ => return Err(Invalid),
         }
@@ -1026,7 +1049,9 @@ pub(super) async fn send(
     let h = rt.state.lock().unwrap().incoming.replay.relay.clone()?;
     // A fingerprint is an identity selector, not a direct peer's mutable
     // display label. Resolve a verified pinned route before trying its link.
-    let by_fingerprint = query.rsplit_once('@').is_some_and(|(_, selector)| manifest::fingerprint(selector));
+    let by_fingerprint = query
+        .rsplit_once('@')
+        .is_some_and(|(_, selector)| manifest::fingerprint(selector));
     let direct = if by_fingerprint {
         None
     } else {
@@ -1260,7 +1285,8 @@ pub(super) fn merge(rt: &Runtime, rows: &mut Vec<Value>) {
             continue;
         }
         // Relay evidence alone cannot establish machine-name uniqueness.
-        let mut row = json!({"id":r.id,"machine_id":device,"name":r.name,"harness":r.harness,"cwd":r.cwd});
+        let mut row =
+            json!({"id":r.id,"machine_id":device,"name":r.name,"harness":r.harness,"cwd":r.cwd});
         if let Some(ep) = r.endpoint {
             row["plaintext"] = json!(true);
             row["machine_name"] = json!(ep.machine);

@@ -1583,10 +1583,7 @@ mod tests {
 
     #[cfg(unix)]
     fn runtime() -> Shared {
-        use crate::intercom::{
-            config::Config,
-            Runtime, State,
-        };
+        use crate::intercom::{config::Config, Runtime, State};
         let (stop, _) = watch::channel(false);
         let (closing, _) = watch::channel(false);
         let runtime = Arc::new(Runtime {
@@ -1607,7 +1604,7 @@ mod tests {
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 unpublished: HashMap::new(),
-                exited: HashSet::new(),
+                exited: HashMap::new(),
                 messages: HashMap::new(),
                 history: HashSet::new(),
                 pending_local: HashSet::new(),
@@ -2386,10 +2383,8 @@ mod tests {
             runtime.end_idle(&mut state, &id, "idle").unwrap()
         };
         runtime.native.maintain_idle(&runtime).await;
-        let ((), (delivered, stream)) = tokio::join!(
-            runtime.dispatch_idle(&id, record, route),
-            source.request()
-        );
+        let ((), (delivered, stream)) =
+            tokio::join!(runtime.dispatch_idle(&id, record, route), source.request());
         drop(stream);
         assert_eq!(delivered["action"], "peer_idle_notice");
         assert_eq!(delivered["state"], "idle");
@@ -2439,7 +2434,12 @@ mod tests {
                 "subscribed"
             );
             assert!(
-                runtime.native.idle_returns.lock().unwrap().contains_key(&id),
+                runtime
+                    .native
+                    .idle_returns
+                    .lock()
+                    .unwrap()
+                    .contains_key(&id),
                 "round {round}: a pending subscription lost its route"
             );
             runtime.state.lock().unwrap().subscriptions.remove(&id);
@@ -2482,8 +2482,15 @@ mod tests {
             child(&fixture.runtime, &second, "pi/second", &target);
             let generation = Generation::from_endpoint(&endpoint);
             let now = fixture.runtime.clock.now_ms();
-            let step =
-                native.admit_native_child(&mut requests, &target, "pi/second", &second, endpoint, generation, now);
+            let step = native.admit_native_child(
+                &mut requests,
+                &target,
+                "pi/second",
+                &second,
+                endpoint,
+                generation,
+                now,
+            );
             (pass, step)
         };
         let serial = match step {
@@ -2500,12 +2507,17 @@ mod tests {
         callback(&fixture.peer.endpoint, &request, "idle").await;
         for (watcher, id) in [("first", &first), ("second", &second)] {
             let told = tokio::time::timeout(Duration::from_secs(2), async {
-                while fixture.runtime.state.lock().unwrap().subscriptions[id.as_str()].status != "idle" {
+                while fixture.runtime.state.lock().unwrap().subscriptions[id.as_str()].status
+                    != "idle"
+                {
                     tokio::task::yield_now().await;
                 }
             })
             .await;
-            assert!(told.is_ok(), "the {watcher} watcher was not told that the target went idle");
+            assert!(
+                told.is_ok(),
+                "the {watcher} watcher was not told that the target went idle"
+            );
         }
     }
     #[cfg(unix)]

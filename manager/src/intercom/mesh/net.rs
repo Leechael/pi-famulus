@@ -28,7 +28,11 @@ pub fn usable_by_peers(addr: &str) -> bool {
 fn is_usable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast() && !is_fake_ip_range(v4)
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !is_fake_ip_range(v4)
         }
         IpAddr::V6(v6) => {
             !v6.is_loopback()
@@ -78,7 +82,8 @@ fn backed_by_hardware(interface: &Path, depth: u8) -> bool {
         || (depth > 0
             && std::fs::read_dir(interface).is_ok_and(|entries| {
                 entries.flatten().any(|entry| {
-                    entry.file_name().to_string_lossy().starts_with("lower_") && backed_by_hardware(&entry.path(), depth - 1)
+                    entry.file_name().to_string_lossy().starts_with("lower_")
+                        && backed_by_hardware(&entry.path(), depth - 1)
                 })
             }))
 }
@@ -91,23 +96,36 @@ fn backed_by_hardware(interface: &Path, depth: u8) -> bool {
 fn container_interface(sysfs: &Path, name: &str) -> bool {
     let entry = sysfs.join(name);
     if entry.exists() {
-        return name.starts_with("veth") || (entry.join("bridge").is_dir() && !backed_by_hardware(&entry, 4));
+        return name.starts_with("veth")
+            || (entry.join("bridge").is_dir() && !backed_by_hardware(&entry, 4));
     }
-    let vmnet_bridge = name.strip_prefix("bridge").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 100);
+    let vmnet_bridge = name
+        .strip_prefix("bridge")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n >= 100);
     vmnet_bridge
-        || ["docker", "br-", "veth", "cni", "podman", "virbr", "vmnet", "vnic"].iter().any(|prefix| name.starts_with(prefix))
+        || [
+            "docker", "br-", "veth", "cni", "podman", "virbr", "vmnet", "vnic",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// The addresses of `interfaces` that other machines can be expected to
 /// reach, the one the default route uses first.
-fn usable_ips(sysfs: &Path, interfaces: &[(String, IpAddr)], primary: Option<IpAddr>) -> Vec<IpAddr> {
+fn usable_ips(
+    sysfs: &Path,
+    interfaces: &[(String, IpAddr)],
+    primary: Option<IpAddr>,
+) -> Vec<IpAddr> {
     let mut raw: Vec<IpAddr> = interfaces
         .iter()
         .filter(|(name, ip)| is_usable_ip(*ip) && !container_interface(sysfs, name))
         .map(|(_, ip)| *ip)
         .collect();
     // Where interfaces cannot be listed, the route's source address is all there is.
-    let primary = primary.filter(|ip| is_usable_ip(*ip) && (interfaces.is_empty() || raw.contains(ip)));
+    let primary =
+        primary.filter(|ip| is_usable_ip(*ip) && (interfaces.is_empty() || raw.contains(ip)));
     raw.extend(primary);
     let mut seen = HashSet::new();
     raw.retain(|ip| seen.insert(*ip));
@@ -139,14 +157,22 @@ fn interface_addrs() -> Vec<(String, IpAddr)> {
         let up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
         let loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
         if up && !loopback && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
-            let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+            let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
             let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
             if family == libc::AF_INET {
                 let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                out.push((name, IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))));
+                out.push((
+                    name,
+                    IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))),
+                ));
             } else if family == libc::AF_INET6 {
                 let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                out.push((name, IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr))));
+                out.push((
+                    name,
+                    IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)),
+                ));
             }
         }
         cur = ifa.ifa_next;
@@ -198,7 +224,11 @@ thread_local! {
     pub(crate) static TEST_LOCAL_IPS: std::cell::RefCell<Option<Vec<IpAddr>>> = const { std::cell::RefCell::new(None) };
 }
 
-fn advertised_from(listen: &str, bound: Option<Bound>, local_ips: impl FnOnce() -> Vec<IpAddr>) -> Vec<String> {
+fn advertised_from(
+    listen: &str,
+    bound: Option<Bound>,
+    local_ips: impl FnOnce() -> Vec<IpAddr>,
+) -> Vec<String> {
     let Some(Bound { addr, takes_v4 }) = bound.filter(|bound| bound.addr.port() != 0) else {
         return Vec::new();
     };
@@ -208,11 +238,16 @@ fn advertised_from(listen: &str, bound: Option<Bound>, local_ips: impl FnOnce() 
         let taken = |ip: &IpAddr| Bound { addr, takes_v4 }.takes(*ip);
         return local_ips().into_iter().filter(taken).map(at).collect();
     }
-    let Some((host, _)) = listen.rsplit_once(':').filter(|_| listen.parse::<SocketAddr>().is_err()) else {
+    let Some((host, _)) = listen
+        .rsplit_once(':')
+        .filter(|_| listen.parse::<SocketAddr>().is_err())
+    else {
         return vec![at(addr.ip())];
     };
     let reachable = local_ips().contains(&addr.ip()).then(|| at(addr.ip()));
-    std::iter::once(format!("{host}:{}", addr.port())).chain(reachable).collect()
+    std::iter::once(format!("{host}:{}", addr.port()))
+        .chain(reachable)
+        .collect()
 }
 
 /// Where a listener takes connections: the address it is bound to and, for
@@ -227,7 +262,9 @@ pub struct Bound {
 /// address of this machine that a link to it leaves from. None when the
 /// listener takes no connection there, or when that address is not known.
 pub fn port_at(bound: Option<Bound>, from: Option<IpAddr>) -> Option<u16> {
-    bound.filter(|bound| from.is_some_and(|from| bound.takes(from))).map(|bound| bound.addr.port())
+    bound
+        .filter(|bound| from.is_some_and(|from| bound.takes(from)))
+        .map(|bound| bound.addr.port())
 }
 
 /// The port of the listener, to announce in a LAN beacon. A machine that
@@ -280,13 +317,20 @@ pub fn source_toward(dest: SocketAddr) -> Option<IpAddr> {
     let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     probe.set_broadcast(true).ok()?;
     probe.connect(dest).ok()?;
-    probe.local_addr().ok().map(|addr| addr.ip()).filter(|ip| !ip.is_unspecified())
+    probe
+        .local_addr()
+        .ok()
+        .map(|addr| addr.ip())
+        .filter(|ip| !ip.is_unspecified())
 }
 
 /// Where `listener` takes connections, as its socket says once it is bound.
 pub fn bound(listener: &tokio::net::TcpListener) -> Option<Bound> {
     let addr = listener.local_addr().ok()?;
-    Some(Bound { addr, takes_v4: takes_v4(listener) })
+    Some(Bound {
+        addr,
+        takes_v4: takes_v4(listener),
+    })
 }
 
 /// Where a listener for `listen` would take connections. A listener binds
@@ -295,9 +339,13 @@ pub fn bound(listener: &tokio::net::TcpListener) -> Option<Bound> {
 /// is made by a process that has no listener to ask, on a machine whose
 /// daemon may hold the port.
 pub fn would_bind(listen: &str) -> Option<Bound> {
-    let addr = std::net::ToSocketAddrs::to_socket_addrs(listen).ok()?.next()?;
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(listen)
+        .ok()?
+        .next()?;
     let wildcard = || std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, 0));
-    let takes_v4 = addr.is_ipv6() && addr.ip().is_unspecified() && wildcard().is_ok_and(|probe| takes_v4(&probe));
+    let takes_v4 = addr.is_ipv6()
+        && addr.ip().is_unspecified()
+        && wildcard().is_ok_and(|probe| takes_v4(&probe));
     Some(Bound { addr, takes_v4 })
 }
 
@@ -312,7 +360,13 @@ fn takes_v4(socket: &impl std::os::fd::AsRawFd) -> bool {
     // SAFETY: the descriptor is open while `socket` is borrowed, and `only`
     // is as long as `len` says.
     let read = unsafe {
-        libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, (&raw mut only).cast(), &raw mut len)
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&raw mut only).cast(),
+            &raw mut len,
+        )
     };
     read != 0 || only == 0
 }
@@ -403,7 +457,12 @@ pub fn bind_lan_udp() -> std::io::Result<tokio::net::UdpSocket> {
         );
     }
     let addr = libc::sockaddr_in {
-        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
         sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
         sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: LAN_DISCOVERY_PORT.to_be(),
@@ -429,7 +488,10 @@ pub fn bind_lan_udp() -> std::io::Result<tokio::net::UdpSocket> {
 
 #[cfg(not(unix))]
 pub fn bind_lan_udp() -> std::io::Result<tokio::net::UdpSocket> {
-    let sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT)))?;
+    let sock = UdpSocket::bind(SocketAddr::from((
+        Ipv4Addr::UNSPECIFIED,
+        LAN_DISCOVERY_PORT,
+    )))?;
     let _ = sock.join_multicast_v4(&LAN_DISCOVERY_GROUP, &Ipv4Addr::UNSPECIFIED);
     let _ = sock.set_multicast_loop_v4(false);
     let _ = sock.set_broadcast(true);
@@ -456,12 +518,18 @@ mod tests {
     }
 
     fn bound_at(addr: &str, takes_v4: bool) -> Option<Bound> {
-        Some(Bound { addr: addr.parse().unwrap(), takes_v4 })
+        Some(Bound {
+            addr: addr.parse().unwrap(),
+            takes_v4,
+        })
     }
 
     #[test]
     fn advertised_addrs_keeps_loopback_isolated_and_tells_nothing_without_a_listener() {
-        assert_eq!(advertised_addrs("127.0.0.1:0", bound_at("127.0.0.1:54321", false)), ["127.0.0.1:54321"]);
+        assert_eq!(
+            advertised_addrs("127.0.0.1:0", bound_at("127.0.0.1:54321", false)),
+            ["127.0.0.1:54321"]
+        );
         for listen in ["off", "", "0.0.0.0:7447", "castle.local:7447"] {
             assert!(advertised_addrs(listen, None).is_empty(), "{listen}");
         }
@@ -496,7 +564,11 @@ mod tests {
         let dir = crate::relay::tests::TempDir::new();
         let mkdir = |path: &str| std::fs::create_dir_all(dir.0.join(path)).unwrap();
         let lower = |upper: &str, name: &str| {
-            std::os::unix::fs::symlink(format!("../{name}"), dir.0.join(upper).join(format!("lower_{name}"))).unwrap()
+            std::os::unix::fs::symlink(
+                format!("../{name}"),
+                dir.0.join(upper).join(format!("lower_{name}")),
+            )
+            .unwrap()
         };
         for name in ["utun4", "tailscale0", "veth49d4efc", "bond0"] {
             mkdir(name);
@@ -516,7 +588,11 @@ mod tests {
     fn peers_are_told_only_addresses_they_can_reach() {
         let sysfs = sysfs();
         let primary: Option<IpAddr> = Some("198.18.0.1".parse().unwrap());
-        let told = |at: &str| advertised_from(at, bound_at(at, true), || usable_ips(&sysfs.0, &interfaces(), primary));
+        let told = |at: &str| {
+            advertised_from(at, bound_at(at, true), || {
+                usable_ips(&sysfs.0, &interfaces(), primary)
+            })
+        };
         let reachable = [
             "192.168.50.5:7447",
             "192.168.60.1:7447",
@@ -542,13 +618,28 @@ mod tests {
     /// of its listener, by the address the listener is bound to.
     #[test]
     fn peers_are_told_where_the_listener_is_bound() {
-        let local = || ["192.168.50.5", "100.86.59.51", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
-        let told = |listen: &str, at: &str, takes_v4: bool| advertised_from(listen, bound_at(at, takes_v4), local);
+        let local = || {
+            ["192.168.50.5", "100.86.59.51", "fd12:3456:789a::5"]
+                .map(|ip| ip.parse().unwrap())
+                .to_vec()
+        };
+        let told = |listen: &str, at: &str, takes_v4: bool| {
+            advertised_from(listen, bound_at(at, takes_v4), local)
+        };
         // One address: that one alone, at the port the listener has.
-        for named in ["192.168.50.5:7447", "10.9.9.9:7447", "127.0.0.1:7447", "[fd12:3456:789a::5]:7447", "[::1]:7447"] {
+        for named in [
+            "192.168.50.5:7447",
+            "10.9.9.9:7447",
+            "127.0.0.1:7447",
+            "[fd12:3456:789a::5]:7447",
+            "[::1]:7447",
+        ] {
             assert_eq!(told(named, named, true), [named]);
         }
-        assert_eq!(told("192.168.50.5:0", "192.168.50.5:40123", true), ["192.168.50.5:40123"]);
+        assert_eq!(
+            told("192.168.50.5:0", "192.168.50.5:40123", true),
+            ["192.168.50.5:40123"]
+        );
         // The IPv4 wildcard takes IPv4 connections and no others.
         let v4 = ["192.168.50.5:7447", "100.86.59.51:7447"];
         assert_eq!(told("0.0.0.0:7447", "0.0.0.0:7447", true), v4);
@@ -556,23 +647,44 @@ mod tests {
         let both = [v4[0], v4[1], "[fd12:3456:789a::5]:7447"];
         assert_eq!(told("[::]:7447", "[::]:7447", true), both);
         assert_eq!(told("[::]:7447", "[::]:7447", false), both[2..]);
-        assert_eq!(told("[::]:0", "[::]:40123", false), ["[fd12:3456:789a::5]:40123"]);
+        assert_eq!(
+            told("[::]:0", "[::]:40123", false),
+            ["[fd12:3456:789a::5]:40123"]
+        );
         // A name is told as it is written, which is what an invite carries
         // and a peer resolves, and then the address it led the listener to,
         // which is what a peer takes over a link.
-        assert_eq!(told("castle.local:7447", "192.168.50.5:7447", true), ["castle.local:7447", "192.168.50.5:7447"]);
-        assert_eq!(told("castle.local:0", "192.168.50.5:40123", true), ["castle.local:40123", "192.168.50.5:40123"]);
+        assert_eq!(
+            told("castle.local:7447", "192.168.50.5:7447", true),
+            ["castle.local:7447", "192.168.50.5:7447"]
+        );
+        assert_eq!(
+            told("castle.local:0", "192.168.50.5:40123", true),
+            ["castle.local:40123", "192.168.50.5:40123"]
+        );
         // The address a name led to is whichever the system resolved the
         // name to. It is told like the addresses of a wildcard: if another
         // machine can be expected to reach it, which the address of a
         // container bridge and a loopback address are not.
-        assert_eq!(told("castle.local:7447", "172.17.0.1:7447", true), ["castle.local:7447"]);
-        assert_eq!(told("localhost:7447", "127.0.0.1:7447", true), ["localhost:7447"]);
+        assert_eq!(
+            told("castle.local:7447", "172.17.0.1:7447", true),
+            ["castle.local:7447"]
+        );
+        assert_eq!(
+            told("localhost:7447", "127.0.0.1:7447", true),
+            ["localhost:7447"]
+        );
         // An address that `mesh.listen` gives itself is told whatever it is.
-        assert_eq!(told("172.17.0.1:7447", "172.17.0.1:7447", true), ["172.17.0.1:7447"]);
+        assert_eq!(
+            told("172.17.0.1:7447", "172.17.0.1:7447", true),
+            ["172.17.0.1:7447"]
+        );
         // A link-local address is told without the zone of its listener,
         // which numbers an interface of this machine and no other.
-        assert_eq!(told("[fe80::1%3]:7447", "[fe80::1%3]:7447", true), ["[fe80::1]:7447"]);
+        assert_eq!(
+            told("[fe80::1%3]:7447", "[fe80::1%3]:7447", true),
+            ["[fe80::1]:7447"]
+        );
         // A listener without a port.
         assert!(told("192.168.50.5:0", "192.168.50.5:0", true).is_empty());
     }
@@ -582,7 +694,11 @@ mod tests {
     /// is told as one on 0.0.0.0 is.
     #[test]
     fn the_mapped_ipv4_wildcard_is_told_as_the_addresses_of_the_machine() {
-        let local = || ["192.168.50.5", "100.86.59.51", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
+        let local = || {
+            ["192.168.50.5", "100.86.59.51", "fd12:3456:789a::5"]
+                .map(|ip| ip.parse().unwrap())
+                .to_vec()
+        };
         for takes_v4 in [true, false] {
             let listen = "[::ffff:0.0.0.0]:7447";
             let told = advertised_from(listen, bound_at(listen, takes_v4), local);
@@ -596,7 +712,9 @@ mod tests {
     /// dials the address the beacon came from.
     #[test]
     fn the_port_is_told_only_for_an_address_the_listener_takes() {
-        let port = |at: &str, takes_v4: bool, from: &str| port_at(bound_at(at, takes_v4), Some(from.parse().unwrap()));
+        let port = |at: &str, takes_v4: bool, from: &str| {
+            port_at(bound_at(at, takes_v4), Some(from.parse().unwrap()))
+        };
         // A listener on one address: that address, and no other.
         assert_eq!(port("127.0.0.1:7447", false, "127.0.0.1"), Some(7447));
         assert_eq!(port("127.0.0.1:7447", false, "::1"), None);
@@ -611,8 +729,14 @@ mod tests {
         assert_eq!(port("[::]:7447", true, "192.168.50.5"), Some(7447));
         assert_eq!(port("[::]:7447", true, "::ffff:192.168.50.5"), Some(7447));
         // The IPv4 wildcard in its mapped form is a listener on IPv4 alone.
-        assert_eq!(port("[::ffff:0.0.0.0]:7447", true, "::ffff:192.168.50.5"), Some(7447));
-        assert_eq!(port("[::ffff:0.0.0.0]:7447", true, "fd12:3456:789a::5"), None);
+        assert_eq!(
+            port("[::ffff:0.0.0.0]:7447", true, "::ffff:192.168.50.5"),
+            Some(7447)
+        );
+        assert_eq!(
+            port("[::ffff:0.0.0.0]:7447", true, "fd12:3456:789a::5"),
+            None
+        );
         // No listener, or no address to tell it for.
         assert_eq!(port_at(None, Some(Ipv4Addr::LOCALHOST.into())), None);
         assert_eq!(port_at(bound_at("0.0.0.0:7447", false), None), None);
@@ -631,7 +755,10 @@ mod tests {
         assert_eq!(beacon("127.0.0.1:7447"), Some(7447));
         assert_eq!(beacon("127.0.0.2:7447"), None);
         assert_eq!(beacon("[::]:7447"), None);
-        assert_eq!(beacon_port(bound_at("[::]:7447", true), || source_toward(dest)), Some(7447));
+        assert_eq!(
+            beacon_port(bound_at("[::]:7447", true), || source_toward(dest)),
+            Some(7447)
+        );
     }
 
     /// The system does not always say which address a beacon leaves from:
@@ -648,15 +775,29 @@ mod tests {
             let beacon = |at: &str, takes_v4: bool| beacon_port(bound_at(at, takes_v4), || unknown);
             assert_eq!(beacon("0.0.0.0:7447", false), Some(7447), "{unknown:?}");
             assert_eq!(beacon("[::]:7447", true), Some(7447), "{unknown:?}");
-            assert_eq!(beacon("[::ffff:0.0.0.0]:7447", true), Some(7447), "{unknown:?}");
+            assert_eq!(
+                beacon("[::ffff:0.0.0.0]:7447", true),
+                Some(7447),
+                "{unknown:?}"
+            );
             assert_eq!(beacon("[::]:7447", false), None, "{unknown:?}");
             assert_eq!(beacon("192.168.50.5:7447", false), None, "{unknown:?}");
-            assert_eq!(beacon("[fd12:3456:789a::5]:7447", false), None, "{unknown:?}");
+            assert_eq!(
+                beacon("[fd12:3456:789a::5]:7447", false),
+                None,
+                "{unknown:?}"
+            );
         }
         // The address is not asked for where it decides nothing.
         let unasked = || -> Option<IpAddr> { panic!("the source of a beacon was asked for") };
-        assert_eq!(beacon_port(bound_at("0.0.0.0:7447", false), unasked), Some(7447));
-        assert_eq!(beacon_port(bound_at("[::]:7447", true), unasked), Some(7447));
+        assert_eq!(
+            beacon_port(bound_at("0.0.0.0:7447", false), unasked),
+            Some(7447)
+        );
+        assert_eq!(
+            beacon_port(bound_at("[::]:7447", true), unasked),
+            Some(7447)
+        );
         assert_eq!(beacon_port(None, unasked), None);
     }
 
@@ -666,11 +807,21 @@ mod tests {
     /// machine to itself.
     #[test]
     fn a_name_that_leads_to_a_wildcard_is_told_as_the_addresses_of_the_machine() {
-        let local = || ["192.168.50.5", "fd12:3456:789a::5"].map(|ip| ip.parse().unwrap()).to_vec();
-        assert_eq!(advertised_from("0:7447", bound_at("0.0.0.0:7447", false), local), ["192.168.50.5:7447"]);
+        let local = || {
+            ["192.168.50.5", "fd12:3456:789a::5"]
+                .map(|ip| ip.parse().unwrap())
+                .to_vec()
+        };
+        assert_eq!(
+            advertised_from("0:7447", bound_at("0.0.0.0:7447", false), local),
+            ["192.168.50.5:7447"]
+        );
         // The same for an invite, which is made without a listener to ask.
         #[cfg(unix)]
-        assert_eq!(advertised_from("0:7447", would_bind("0:7447"), local), ["192.168.50.5:7447"]);
+        assert_eq!(
+            advertised_from("0:7447", would_bind("0:7447"), local),
+            ["192.168.50.5:7447"]
+        );
     }
 
     /// The daemon leaves it to the system whether its listener on the IPv6
@@ -683,20 +834,47 @@ mod tests {
         let Ok(listener) = std::net::TcpListener::bind("[::]:0") else {
             return;
         };
-        let over_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
-        let taken = std::net::TcpStream::connect_timeout(&over_v4, std::time::Duration::from_secs(5)).is_ok();
+        let over_v4 =
+            SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
+        let taken =
+            std::net::TcpStream::connect_timeout(&over_v4, std::time::Duration::from_secs(5))
+                .is_ok();
         assert_eq!(takes_v4(&listener), taken);
         // What an invite is made from, with no listener to ask.
-        assert_eq!(would_bind("[::]:7447").map(|bound| bound.takes_v4), Some(taken));
-        assert_eq!(would_bind("0:7447").map(|bound| bound.addr), Some("0.0.0.0:7447".parse().unwrap()));
+        assert_eq!(
+            would_bind("[::]:7447").map(|bound| bound.takes_v4),
+            Some(taken)
+        );
+        assert_eq!(
+            would_bind("0:7447").map(|bound| bound.addr),
+            Some("0.0.0.0:7447".parse().unwrap())
+        );
         assert!(would_bind("").is_none() && would_bind("off").is_none());
     }
 
     #[test]
     fn without_sysfs_container_and_vm_interfaces_are_told_by_name() {
         let nowhere = Path::new("/nonexistent/sys/class/net");
-        let dropped = ["docker0", "br-82573706527d", "veth49d4efc", "cni0", "podman0", "virbr0", "bridge100", "vmnet8", "vnic0"];
-        let kept = ["en0", "bridge0", "utun3", "tailscale0", "wg0", "eth0", "br0"];
+        let dropped = [
+            "docker0",
+            "br-82573706527d",
+            "veth49d4efc",
+            "cni0",
+            "podman0",
+            "virbr0",
+            "bridge100",
+            "vmnet8",
+            "vnic0",
+        ];
+        let kept = [
+            "en0",
+            "bridge0",
+            "utun3",
+            "tailscale0",
+            "wg0",
+            "eth0",
+            "br0",
+        ];
         for name in dropped {
             assert!(container_interface(nowhere, name), "{name}");
         }
@@ -704,7 +882,10 @@ mod tests {
             assert!(!container_interface(nowhere, name), "{name}");
         }
         let lan: IpAddr = "192.168.1.20".parse().unwrap();
-        let interfaces = [("en0".to_string(), lan), ("bridge100".to_string(), "192.168.64.1".parse().unwrap())];
+        let interfaces = [
+            ("en0".to_string(), lan),
+            ("bridge100".to_string(), "192.168.64.1".parse().unwrap()),
+        ];
         assert_eq!(usable_ips(nowhere, &interfaces, Some(lan)), [lan]);
         // No interface list at all: the route's source address is advertised.
         assert_eq!(usable_ips(nowhere, &[], Some(lan)), [lan]);
@@ -716,7 +897,14 @@ mod tests {
         for addr in ["198.18.0.1:7447", "198.19.255.254:7447"] {
             assert!(!usable_by_peers(addr), "{addr}");
         }
-        for addr in ["198.17.255.1:7447", "198.20.0.1:7447", "192.168.50.5:7447", "100.86.59.51:7447", "[fd7a:115c:a1e0::1]:7447", "castle.local:7447"] {
+        for addr in [
+            "198.17.255.1:7447",
+            "198.20.0.1:7447",
+            "192.168.50.5:7447",
+            "100.86.59.51:7447",
+            "[fd7a:115c:a1e0::1]:7447",
+            "castle.local:7447",
+        ] {
             assert!(usable_by_peers(addr), "{addr}");
         }
     }

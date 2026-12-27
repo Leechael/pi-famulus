@@ -1,25 +1,27 @@
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(super) use tests::transport_runtime_on;
-#[cfg(test)]
 use super::webhook::{post_webhook, post_webhook_message, webhook_timestamp, WebhookMessage};
 #[cfg(test)]
 use super::{config::Config, str_field, Shared};
 #[cfg(test)]
 use serde_json::{json, Value};
 use std::time::Duration;
+#[cfg(test)]
+pub(super) use tests::transport_runtime_on;
 
 #[allow(unused_imports)]
-pub(super) use super::delivery::{delivery_lanes, deliver_target, send_receipt, Lanes, LaneCaps, MeshDelivery, REMOTE_REFUSED};
-#[allow(unused_imports)]
-pub(super) use super::link_rpc::{
-    call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link, park_controls,
-    send_on, snapshot_rows, spawn_remote_op, status_from_call_error,
-    REMOTE_OP_TASKS,
+pub(super) use super::delivery::{
+    deliver_target, delivery_lanes, send_receipt, LaneCaps, Lanes, MeshDelivery, REMOTE_REFUSED,
 };
 #[cfg(test)]
 use super::link_rpc::take_parked_controls;
+#[allow(unused_imports)]
+pub(super) use super::link_rpc::{
+    call_machine, call_on, call_on_link, enqueue_control_on, is_control, missing_link,
+    park_controls, send_on, snapshot_rows, spawn_remote_op, status_from_call_error,
+    REMOTE_OP_TASKS,
+};
 
 pub(crate) const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(30);

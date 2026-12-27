@@ -1188,7 +1188,11 @@ mod tests {
         assert!(!unset.leftover_event_log_size());
         assert!(!unset.leftover_enabled());
         // What never was a size is still refused.
-        for value in [serde_json::json!("big"), serde_json::json!(-1), serde_json::json!(1.5)] {
+        for value in [
+            serde_json::json!("big"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
             let error =
                 serde_json::from_value::<Config>(serde_json::json!({"eventLogSize": value}))
                     .unwrap_err();
@@ -1204,10 +1208,19 @@ mod tests {
             (serde_json::json!({"enabled": false}), false),
             (serde_json::json!({"enabled": true}), false),
             (serde_json::json!({"enabled": null}), false),
-            (serde_json::json!({"enabled": false, "localOnly": false}), false),
+            (
+                serde_json::json!({"enabled": false, "localOnly": false}),
+                false,
+            ),
             // `localOnly` is the setting, whatever `enabled` says beside it.
-            (serde_json::json!({"enabled": false, "localOnly": true}), true),
-            (serde_json::json!({"enabled": true, "localOnly": true}), true),
+            (
+                serde_json::json!({"enabled": false, "localOnly": true}),
+                true,
+            ),
+            (
+                serde_json::json!({"enabled": true, "localOnly": true}),
+                true,
+            ),
         ] {
             let dir = crate::relay::tests::TempDir::new();
             std::fs::write(
@@ -1217,14 +1230,21 @@ mod tests {
             .unwrap();
             let config = Config::load(&dir.0, &opts).unwrap();
             assert_eq!(config.local_only, local_only, "{messaging}");
-            assert_eq!(config.effective_mesh_listen().is_empty(), local_only, "{messaging}");
+            assert_eq!(
+                config.effective_mesh_listen().is_empty(),
+                local_only,
+                "{messaging}"
+            );
         }
     }
 
     #[test]
     fn mesh_listen_defaults_to_7447_and_can_be_turned_off() {
         assert_eq!(mesh_listen_or_default(None), "0.0.0.0:7447");
-        assert_eq!(mesh_listen_or_default(Some("127.0.0.1:0".into())), "127.0.0.1:0");
+        assert_eq!(
+            mesh_listen_or_default(Some("127.0.0.1:0".into())),
+            "127.0.0.1:0"
+        );
         // An empty value names no address. Taken as one, it would turn the
         // listener off, as an empty `mesh.listen` does.
         assert_eq!(mesh_listen_or_default(Some(String::new())), "0.0.0.0:7447");
