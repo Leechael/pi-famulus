@@ -176,12 +176,7 @@ impl Hosted {
             .unwrap()
             .agents
             .values()
-            .filter(|a| {
-                a.residency == "warm"
-                    || a.activity == "running"
-                    || a.activity == "starting"
-                    || a.driver == "user"
-            })
+            .filter(|a| a.protected_from_gc())
             .filter_map(|a| a.session_file.clone())
             .collect()
     }
@@ -207,11 +202,7 @@ impl Hosted {
         let mut by_parent: HashMap<String, Vec<(u64, String)>> = HashMap::new();
 
         for (id, agent) in &g.agents {
-            if agent.residency == "warm"
-                || agent.activity == "running"
-                || agent.activity == "starting"
-                || agent.driver == "user"
-            {
+            if agent.protected_from_gc() {
                 continue;
             }
             let ts = agent.idle_since.unwrap_or(0);
@@ -279,12 +270,7 @@ impl Hosted {
             g.parked_fifo.push_back(child_id.to_string());
             let mut to_remove: Vec<String> = Vec::new();
 
-            let is_evictable = |a: &Agent| {
-                a.residency != "warm"
-                    && a.activity != "running"
-                    && a.activity != "starting"
-                    && a.driver != "user"
-            };
+            let is_evictable = |a: &Agent| !a.protected_from_gc();
             let mut parked_total = g.agents.values().filter(|a| is_evictable(a)).count();
             let mut parent_parked = g
                 .agents
@@ -1672,6 +1658,14 @@ impl Agent {
         }
     }
 
+    /// Live (warm, running, starting) or in a user's hands: attached and
+    /// typing (`user`), or opened by an interactive pi (`external`).
+    fn protected_from_gc(&self) -> bool {
+        self.residency == "warm"
+            || matches!(self.activity.as_str(), "running" | "starting")
+            || matches!(self.driver.as_str(), "user" | "external")
+    }
+
     fn parent_session_claimed_externally(&self) -> bool {
         self.residency == "parked" && self.driver == "external"
     }
@@ -2142,6 +2136,73 @@ mod tests {
         assert!(remaining.contains("ch_warm"));
         assert!(remaining.contains("ch_user"));
         assert!(remaining.contains("ch_p3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_claimed_parked_agent_is_protected_from_every_gc_path() {
+        let dir =
+            std::env::temp_dir().join(format!("pi-famulus-hosted-claimed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hosted = Hosted::new(dir.clone(), tx);
+        let claimed_file = "/sessions/claimed.jsonl";
+        // A parked child of `parent`, listed in the parked FIFO.
+        let park = |id: &str, parent: &str, idle: u64, file: Option<&str>| {
+            let mut g = hosted.inner.lock().unwrap();
+            let mut a = Agent::new(id, parent, "r1", id, "t", vec![], "/tmp".into());
+            a.residency = "parked".into();
+            a.activity = "idle".into();
+            a.idle_since = Some(idle);
+            a.session_file = file.map(str::to_string);
+            if let Some(file) = file {
+                g.by_file.insert(file.to_string(), id.to_string());
+            }
+            g.agents.insert(id.into(), a);
+            g.parked_fifo.push_back(id.to_string());
+        };
+        park("ch_claimed", "parent", 100, Some(claimed_file));
+        // An interactive pi opens the parked child's session file.
+        assert_eq!(
+            hosted.claim_owner("owner", Some(claimed_file)).as_deref(),
+            Some("ch_claimed")
+        );
+        assert!(hosted.active_session_files().contains(claimed_file));
+
+        // TTL expiry.
+        park("ch_expired", "owner", 100, None);
+        let evicted: Vec<String> = hosted
+            .evict_parked_for_gc(10, 100, 100, 1_000)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(evicted, vec!["ch_expired"]);
+        assert!(hosted.all_ids().contains("ch_claimed"));
+
+        // Per-session and global cap overflow.
+        for (per_session, global) in [(0, 100), (100, 0)] {
+            park("ch_over", "owner", 500, None);
+            let evicted: Vec<String> = hosted
+                .evict_parked_for_gc(86_400_000, global, per_session, 1_000)
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            assert_eq!(evicted, vec!["ch_over"]);
+            assert!(hosted.all_ids().contains("ch_claimed"));
+        }
+
+        // Immediate trim when one more child parks past the per-session cap.
+        // The claimed child is the oldest FIFO entry.
+        let cap = crate::gc::MAX_PARKED_AGENTS_PER_SESSION;
+        for i in 0..=cap {
+            park(&format!("ch_fill{i}"), "owner", 600 + i as u64, None);
+        }
+        hosted.record_parked_and_trim(&format!("ch_fill{cap}"), "owner");
+        let remaining = hosted.all_ids();
+        assert!(!remaining.contains("ch_fill0"));
+        assert!(remaining.contains("ch_claimed"));
+        assert!(hosted.active_session_files().contains(claimed_file));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
