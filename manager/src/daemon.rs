@@ -1425,6 +1425,15 @@ fn register_conn(
 }
 
 fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
+    if remove_conn_unpruned(st, conn_id, why) {
+        prune_disconnected_sessions_locked(st);
+    }
+}
+
+/// [`remove_conn`] without the prune. `true`: a session was disconnected, so
+/// there may now be more to remember than the cap allows.
+fn remove_conn_unpruned(st: &mut DaemonState, conn_id: u64, why: &str) -> bool {
+    let mut disconnected = false;
     if let Some(h) = st.conns.remove(&conn_id) {
         if h.supervisor {
             let _ = st.supervision.send(SupervisionRequest {
@@ -1460,6 +1469,7 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
             }
             if let Some(s) = st.sessions.get_mut(sid) {
                 if s.conn_id == Some(conn_id) {
+                    disconnected = true;
                     st.activity_seq += 1;
                     s.activity = st.activity_seq;
                     s.conn_id = None; // session now disconnected (§3.2)
@@ -1479,9 +1489,9 @@ fn remove_conn(st: &mut DaemonState, conn_id: u64, why: &str) {
         for t in st.registry.tasks.values_mut() {
             t.watchers.remove(&conn_id);
         }
-        prune_disconnected_sessions_locked(st);
         st.load_notify.notify_one();
     }
+    disconnected
 }
 
 /// A session's subscription to carry over an upgrade, and how far its
@@ -1525,8 +1535,9 @@ pub fn close_all_connections(
         if let Some(h) = st.conns.get(&id) {
             h.die.notify_one();
         }
-        remove_conn(&mut st, id, why);
+        remove_conn_unpruned(&mut st, id, why);
     }
+    prune_disconnected_sessions_locked(&mut st);
     (carried, writers)
 }
 
@@ -1598,6 +1609,11 @@ fn resume_carried_watches(state: &Shared, conn_id: u64, tx: &OutTx) {
 /// currently connected sessions, sessions owning running/lingering tasks,
 /// and sessions owning warm hosted subagents.
 pub(crate) fn active_session_ids_locked(st: &DaemonState) -> HashSet<String> {
+    active_session_ids_with(st, &st.hosted.warm_children())
+}
+
+/// [`active_session_ids_locked`] over a list of warm children already read.
+fn active_session_ids_with(st: &DaemonState, warm: &[(String, String)]) -> HashSet<String> {
     let mut keep: HashSet<String> = st
         .sessions
         .iter()
@@ -1609,11 +1625,7 @@ pub(crate) fn active_session_ids_locked(st: &DaemonState) -> HashSet<String> {
             keep.insert(e.record.session_id.clone());
         }
     }
-    for cid in st.hosted.warm_ids() {
-        if let Some(parent) = st.hosted.parent_of(&cid) {
-            keep.insert(parent);
-        }
-    }
+    keep.extend(warm.iter().map(|(_, parent)| parent.clone()));
     keep
 }
 
@@ -1621,21 +1633,32 @@ pub(crate) fn active_session_ids_locked(st: &DaemonState) -> HashSet<String> {
 /// [`DISCONNECTED_SESSIONS_MEM_MAX`], dropping the longest unseen first.
 /// Decouples daemon RAM and `StatusOk` from disk retention.
 pub(crate) fn prune_disconnected_sessions_locked(st: &mut DaemonState) {
-    if st.sessions.len() <= DISCONNECTED_SESSIONS_MEM_MAX {
+    let disconnected = st.sessions.values().filter(|s| s.conn_id.is_none()).count();
+    if disconnected <= DISCONNECTED_SESSIONS_MEM_MAX {
         return;
     }
     let keep = active_session_ids_locked(st);
-    let mut evictable: Vec<(u64, String)> = st
+    let working = keep
+        .iter()
+        .filter(|sid| st.sessions.get(*sid).is_some_and(|s| s.conn_id.is_none()))
+        .count();
+    let excess = (disconnected - working).saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
+    if excess == 0 {
+        return;
+    }
+    let mut evictable: Vec<(u64, &String)> = st
         .sessions
         .iter()
         .filter(|(sid, _)| !keep.contains(*sid))
-        .map(|(sid, s)| (s.last_seen, sid.clone()))
+        .map(|(sid, s)| (s.last_seen, sid))
         .collect();
     evictable.sort_unstable();
-    let excess = evictable
-        .len()
-        .saturating_sub(DISCONNECTED_SESSIONS_MEM_MAX);
-    for (_, sid) in evictable.into_iter().take(excess) {
+    let gone: Vec<String> = evictable
+        .into_iter()
+        .take(excess)
+        .map(|(_, sid)| sid.clone())
+        .collect();
+    for sid in gone {
         st.sessions.remove(&sid);
     }
 }
@@ -2056,11 +2079,16 @@ async fn run_agent_gc(
     parked_retention_ms: u64,
     subagent_session_retention_ms: u64,
 ) {
-    let (home, evicted, ids_at, keep_ids, claimed, hosted, hold_idle) = {
+    // Everything below unlinks files: none of it under the state lock.
+    let (home, hosted, hold_idle) = {
         let st = state.lock().unwrap();
+        (st.home.clone(), st.hosted.clone(), st.hold_idle)
+    };
+    let home_sweep = home.clone();
+    let (removed_parked, removed_cold_sessions) = tokio::task::spawn_blocking(move || {
         // First, so eviction knows whether claims are safe without records.
-        let claimed = st.hosted.claimed_files();
-        let evicted = st.hosted.evict_parked_for_gc(
+        let claimed = hosted.claimed_files();
+        let mut ids = hosted.evict_parked_for_gc(
             parked_retention_ms,
             crate::gc::MAX_PARKED_AGENTS,
             crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
@@ -2068,20 +2096,7 @@ async fn run_agent_gc(
         );
         // Taken before the ids: records written from here on are not in them.
         let ids_at = now_ms();
-        let keep_ids = st.hosted.all_ids();
-        (
-            st.home.clone(),
-            evicted,
-            ids_at,
-            keep_ids,
-            claimed,
-            st.hosted.clone(),
-            st.hold_idle,
-        )
-    };
-    let home_sweep = home.clone();
-    let (removed_parked, removed_cold_sessions) = tokio::task::spawn_blocking(move || {
-        let mut ids = evicted;
+        let keep_ids = hosted.all_ids();
         let disk_removed = crate::gc::sweep_agents_disk_at(
             &home_sweep,
             &keep_ids,
@@ -4462,13 +4477,15 @@ fn handle_status(
         disconnected: total_count.saturating_sub(connected_count),
         total: total_count,
     };
-    let warm_agents = st.hosted.warm_ids();
+    // One read, so `warm_agents` and `sessions` cannot disagree.
+    let warm = st.hosted.warm_children();
+    let warm_agents = warm.iter().map(|(child, _)| child.clone()).collect();
     let (sessions, sessions_truncated) = if include_sessions == Some(false) {
         (Vec::new(), false)
     } else {
         // Sessions owning live/lingering tasks or warm agents stay visible even
         // after disconnect so `sessions`/`ls`/`top` never lose running work.
-        let live_work = active_session_ids_locked(&st);
+        let live_work = active_session_ids_with(&st, &warm);
         // Prioritize connected sessions, then disconnected-with-live-work, then
         // (only when `include_disconnected` is set) newest disconnected sessions.
         let mut selected: Vec<(&str, &SessionEntry, u8)> = st
@@ -7405,6 +7422,41 @@ mod tests {
         legacy.assert_kept(&file, "ch_0000000a");
         run_session_migration(&state, &mut migration, usize::MAX).await;
         assert!(legacy.archived(&file).exists());
+    }
+
+    /// Pruning walks every session; only a session's disconnect pays for it.
+    #[tokio::test]
+    async fn disconnecting_a_cli_connection_does_not_prune() {
+        let state = daemon_over(&gc_home("prune-cli"));
+        let writer = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        let (tx, _rx) = mpsc::channel(8);
+        install_test_session(&state, tx, writer);
+        let mut st = state.lock().unwrap();
+        let cap = DISCONNECTED_SESSIONS_MEM_MAX;
+        for i in 0..cap + 10 {
+            st.sessions
+                .insert(format!("s{i:04}"), gc_session(None, i as u64));
+        }
+        let cli = ConnHandle {
+            kind: crate::proto::ClientKind::Cli,
+            role: ConnRole::Cli,
+            child_id: None,
+            session_id: None,
+            tx: st.conns[&1].tx.clone(),
+            die: st.conns[&1].die.clone(),
+            written: st.conns[&1].written.clone(),
+            writer: st.conns[&1].writer.clone(),
+            supervisor: false,
+        };
+        st.conns.insert(2, cli);
+
+        remove_conn(&mut st, 2, "closed");
+        assert_eq!(st.sessions.len(), cap + 11);
+
+        remove_conn(&mut st, 1, "closed");
+        assert_eq!(st.sessions.len(), cap);
+        assert!(!st.sessions.contains_key("s0000"));
+        let _ = std::fs::remove_dir_all(&st.home);
     }
 
     /// Past the cap, memory drops the disconnected sessions longest unseen.

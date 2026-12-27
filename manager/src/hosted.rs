@@ -26,6 +26,8 @@ pub(crate) use claims::canonical;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Archive removals committed per hold of the hosted lock.
 const ARCHIVE_COMMIT_BATCH: usize = 64;
+/// Parked agents evicted per hold of the hosted lock.
+const EVICT_BATCH: usize = 64;
 
 #[derive(Clone)]
 pub struct Hosted {
@@ -185,19 +187,19 @@ impl Hosted {
         self.inner.lock().unwrap().agents.keys().cloned().collect()
     }
 
-    /// IDs of currently warm hosted children (for `StatusOk.warm_agents`).
-    pub fn warm_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
+    /// The warm hosted children and their parent sessions, by child id.
+    pub fn warm_children(&self) -> Vec<(String, String)> {
+        let mut warm: Vec<(String, String)> = self
             .inner
             .lock()
             .unwrap()
             .agents
             .values()
             .filter(|a| a.residency == "warm")
-            .map(|a| a.child_id.clone())
+            .map(|a| (a.child_id.clone(), a.parent_session.clone()))
             .collect();
-        ids.sort();
-        ids
+        warm.sort();
+        warm
     }
 
     /// Remove the scanned archives that nothing uses, judged now, under the
@@ -243,8 +245,9 @@ impl Hosted {
     }
 
     /// Evict parked agents past `retention_ms`, then enforce the caps
-    /// ([`trim_parked`]). Returns the evicted child ids; their records and
-    /// prompts are already unlinked. Cold subagent Pi session JSONL files under
+    /// ([`over_parked`]). Returns the evicted child ids; their records and
+    /// prompts are already unlinked. The lock is let go every
+    /// `EVICT_BATCH` agents. Cold subagent Pi session JSONL files under
     /// `agents/sessions/` are not touched.
     pub fn evict_parked_for_gc(
         &self,
@@ -253,33 +256,43 @@ impl Hosted {
         max_per_session: usize,
         now: u64,
     ) -> Vec<String> {
-        let mut g = self.inner.lock().unwrap();
-        let mut evicted: Vec<String> = g
-            .agents
-            .values()
-            .filter(|a| {
-                evictable(a, g.claims.durable)
-                    && now.saturating_sub(a.idle_since.unwrap_or(now)) >= retention_ms
-            })
-            .map(|a| a.child_id.clone())
-            .collect();
-        evicted.sort();
-        remove_agents(&mut g, &evicted);
-        evicted.extend(trim_parked(&mut g, None, max_per_session, max_parked, now));
-        evicted
+        let mut evicted = Vec::new();
+        loop {
+            let mut g = self.inner.lock().unwrap();
+            let mut batch: Vec<String> = g
+                .agents
+                .values()
+                .filter(|a| {
+                    evictable(a, g.claims.durable)
+                        && now.saturating_sub(a.idle_since.unwrap_or(now)) >= retention_ms
+                })
+                .map(|a| a.child_id.clone())
+                .collect();
+            batch.sort();
+            if batch.is_empty() {
+                batch = over_parked(&g, None, max_per_session, max_parked, now);
+            }
+            if batch.is_empty() {
+                return evicted;
+            }
+            batch.truncate(EVICT_BATCH);
+            remove_agents(&mut g, &batch);
+            evicted.extend(batch);
+        }
     }
 
     /// Enforce the caps right after `child_id` parked or its process exited.
     fn trim_after_park(&self, child_id: &str) {
         let (home, evicted) = {
             let mut g = self.inner.lock().unwrap();
-            let evicted = trim_parked(
-                &mut g,
+            let evicted = over_parked(
+                &g,
                 Some(child_id),
                 crate::gc::MAX_PARKED_AGENTS_PER_SESSION,
                 crate::gc::MAX_PARKED_AGENTS,
                 now_ms(),
             );
+            remove_agents(&mut g, &evicted);
             (g.home.clone(), evicted)
         };
         if !evicted.is_empty() {
@@ -385,16 +398,6 @@ impl Hosted {
         let g = self.inner.lock().unwrap();
         let id = resolve_id(&g, session_id, session_file)?;
         g.agents.get(&id).map(|a| a.notice())
-    }
-
-    /// Parent session that owns this hosted child.
-    pub fn parent_of(&self, child_id: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .agents
-            .get(child_id)
-            .map(|a| a.parent_session.clone())
     }
 
     /// Same-run siblings, including the caller. A hosted child uses this to address peers.
@@ -1621,11 +1624,11 @@ fn remove_agents(g: &mut Inner, ids: &[String]) {
     }
 }
 
-/// Enforce the parked caps among agents GC may evict
+/// Which agents GC may evict are over the parked caps
 /// ([`crate::gc::over_parked_caps`]). `keep` (the child that just parked) is
-/// counted, not evicted.
-fn trim_parked(
-    g: &mut Inner,
+/// counted, not picked.
+fn over_parked(
+    g: &Inner,
     keep: Option<&str>,
     max_per_session: usize,
     max_parked: usize,
@@ -1642,9 +1645,7 @@ fn trim_parked(
             held: keep == Some(a.child_id.as_str()),
         })
         .collect();
-    let evicted = crate::gc::over_parked_caps(parked, max_per_session, max_parked);
-    remove_agents(g, &evicted);
-    evicted
+    crate::gc::over_parked_caps(parked, max_per_session, max_parked)
 }
 
 /// GC may drop this agent and its record. One whose claim is not yet in the
